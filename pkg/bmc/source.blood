@@ -1,0 +1,159 @@
+// Where chunks come from: made by mcchunk's threads, or copies of one flat chunk, or kept from before.
+namespace bmc
+
+/// A chunk with what it brings along besides blocks and light.
+pub struct Arrived {
+    pub chunk: mcworld.Chunk
+    /// What only generation and saving know: kept as it came.
+    pub rest: Option<mcchunk.Rest>
+    pub block_ticks: Vec<mcticket.SavedTick>
+    pub fluid_ticks: Vec<mcticket.SavedTick>
+    /// Its block entities; one without data is a new one of its block.
+    pub tiles: Vec<mcfeat.BlockEntity>
+    /// It was in the world before: the blocks at its edges have met their neighbours, and it differs from
+    /// what would be made again.
+    pub settled: bool
+    pub changed: bool
+}
+
+/// PLUG POINT: `want` asks for a chunk, `take` gives the finished ones, `put_back` takes one that left
+/// the world. Saved chunks go behind these.
+pub struct ChunkSource {
+    /// The level's number, which is its number for the threads too.
+    pub dim: u8
+    flat: Option<mcworld.Chunk>
+    /// Chunks that need no thread.
+    at_hand: std.VecDeque<i64>
+    /// Chunks being made, with the priority they were last asked for with.
+    coming: mcticket.LongMap<u32>
+    /// Asked for while the threads had no room to listen.
+    unheard: std.VecDeque<i64>
+    /// Changed chunks nobody needs at the moment, until they can be saved.
+    kept: mcticket.LongMap<Arrived>
+    /// What the threads finished for this level, see `Game.sort_answers`.
+    pub finished: std.VecDeque<mcchunk.Made>
+    /// Why chunks could not be made, to be logged.
+    pub faults: Vec<str>
+}
+
+/// `flat` is every chunk of a flat world; without it the threads of `Wires.making` make them.
+pub fn ChunkSource.new(move flat: Option<mcworld.Chunk>) -> ChunkSource {
+    ChunkSource { dim: OVERWORLD, flat, at_hand: std.VecDeque.new(), coming: mcticket.LongMap.new(256), unheard: std.VecDeque.new(), kept: mcticket.LongMap.new(16), finished: std.VecDeque.new(), faults: [] }
+}
+
+/// Asks for a chunk; a smaller priority comes first.
+pub fn ChunkSource.want(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32) {
+    if s.flat is .Some(_) || s.kept.contains(chunk) {
+        s.at_hand.push_back(chunk)
+        return
+    }
+    if s.coming.get_cloned(chunk) is .Some(old) { if old == priority { return } }
+    s.coming.insert(chunk, priority)
+    s.ask(w, chunk, priority)
+}
+
+/// Another priority for a chunk that has not come yet.
+pub fn ChunkSource.hurry(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32) { if s.coming.contains(chunk) { s.want(w, chunk, priority) } }
+
+pub fn ChunkSource.unwant(mut s: ChunkSource, w: Wires, chunk: i64) {
+    // What is made all the same is dropped by `take`, or by who took it.
+    if s.coming.remove(chunk) { let _ = w.making.unwant(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk)) }
+}
+
+priv fn ChunkSource.ask(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32) {
+    if !w.making.want(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk), .Full, priority) { s.unheard.push_back(chunk) }
+}
+
+/// Whether a chunk is still to come.
+pub fn ChunkSource.expects(s: ChunkSource, chunk: i64) -> bool { s.coming.contains(chunk) }
+
+/// The chunks still being made.
+pub fn ChunkSource.coming_chunks(s: ChunkSource) -> Vec<i64> { s.coming.keys_order() }
+
+/// The next finished chunk, if there is one.
+pub fn ChunkSource.take(mut s: ChunkSource, w: Wires) -> Option<Arrived> {
+    if s.at_hand.pop_front() is .Some(chunk) {
+        if s.kept.get_view(chunk) is .Some(k) {
+            let old: Arrived = k.to_owned()
+            let _ = s.kept.remove(chunk)
+            return .Some(old)
+        }
+        if s.flat is .Some(all) {
+            let c = all.clone()
+            c.x = mcticket.unpack_chunk_x(chunk)
+            c.z = mcticket.unpack_chunk_z(chunk)
+            return .Some(Arrived { chunk: c, rest: .None, block_ticks: [], fluid_ticks: [], tiles: [], settled: true, changed: false })
+        }
+    }
+    for _ in 0..s.unheard.len() {
+        let .Some(chunk) = s.unheard.pop_front() else { break }
+        let .Some(priority) = s.coming.get_cloned(chunk) else { continue }
+        let waiting = s.unheard.len()
+        s.ask(w, chunk, priority)
+        if s.unheard.len() > waiting { break }
+    }
+    while s.finished.pop_front() is .Some(made) {
+        let mcchunk.Made { x, z, outcome, .. } = move made
+        let known = s.coming.remove(mcticket.pack_chunk(x, z))
+        match move outcome {
+            .Full { chunk, rest } => {
+                if !known { continue }
+                let mcchunk.Rest { extras, starts, references } = move rest
+                let block_ticks = saved_ticks(extras.block_ticks)
+                let fluid_ticks = saved_ticks(extras.fluid_ticks)
+                let tiles = std.mem.take(mut extras.block_entities)
+                return .Some(Arrived { chunk, rest: .Some(mcchunk.Rest { extras, starts, references }), block_ticks, fluid_ticks, tiles, settled: false, changed: false })
+            },
+            .Failed { why } => s.faults.push("Chunk ${x}, ${z} cannot be made: ${why}"),
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Generation gives its ticks no delay.
+priv fn saved_ticks(made: [mcfeat.GenTick]) -> Vec<mcticket.SavedTick> {
+    let out: Vec<mcticket.SavedTick> = Vec.with_capacity(made.len())
+    for t in made { out.push(mcticket.SavedTick { kind: t.kind, x: t.pos.x, y: t.pos.y, z: t.pos.z, delay: 0, priority: t.priority }) }
+    out
+}
+
+/// Gives back a chunk that changed.
+pub fn ChunkSource.put_back(mut s: ChunkSource, move c: Arrived) { s.kept.insert(mcticket.pack_chunk(c.chunk.x, c.chunk.z), c) }
+
+/// `WorldOptions.parseSeed`: a number, or the hash code of any other text; none for no text.
+pub fn parse_seed(typed: str) -> Option<i64> {
+    let text = typed.trim()
+    if text.is_empty() { return .None }
+    if java_long(text) is .Some(n) { return .Some(n) }
+    .Some(mccoll.string_hash(text).to_i64())
+}
+
+/// `Long.parseLong`.
+priv fn java_long(text: str) -> Option<i64> {
+    let b = std.bytes.of_str(text)
+    let minus = b[0] == '-'
+    let at: u64 = if minus || b[0] == '+' { 1 } else { 0 }
+    if at == b.len() { return .None }
+    let most: u64 = if minus { 1 << 63 } else { (1 << 63) - 1 }
+    let n: u64 = 0
+    while at < b.len() {
+        if b[at] < '0' || b[at] > '9' { return .None }
+        let digit = (b[at] - '0').to_u64()
+        if n > (most - digit) / 10 { return .None }
+        n = n * 10 + digit
+        at += 1
+    }
+    .Some(if minus { 0i64.wrapping_sub(n.cast_signed()) } else { n.cast_signed() })
+}
+
+test "seeds are numbers or the hash of a text" {
+    assert parse_seed("  ") is .None
+    assert parse_seed(" 42 ") == .Some(42i64)
+    assert parse_seed("+7") == .Some(7i64)
+    assert parse_seed("-9223372036854775808") == .Some(i64.MIN)
+    // One too many for a long: a text then. Both from Java's String.hashCode.
+    assert parse_seed("9223372036854775808") == .Some(-1773151197i64)
+    assert parse_seed("Blood") == .Some(64280026i64)
+    assert parse_seed("-") == .Some(45i64)
+}

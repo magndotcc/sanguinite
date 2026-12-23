@@ -1,0 +1,139 @@
+// What a client is told: `update_advancements` and `select_advancements_tab`.
+namespace mcadv
+
+const TEXT_MAX: u64 = 32767
+
+fn put_text(mut b: std.bytes.Bytes, s: str) {
+    mcwire.write_string(mut b, s, TEXT_MAX) catch { _ => mcwire.write_var_int(mut b, 0) }
+}
+
+fn put_count(mut b: std.bytes.Bytes, n: u64) { mcwire.write_var_int(mut b, n.to_i32()) }
+
+/// `AdvancementHolder.STREAM_CODEC`, which leaves out what only the server needs.
+fn write_advancement(mut b: std.bytes.Bytes, s: Advancements, a: u32, regs: mcslot.Registries) {
+    let x: view Advancement = s.all[a]
+    put_text(mut b, x.id)
+    mcwire.write_bool(mut b, x.parent is .Some(_))
+    if x.parent is .Some(p) { put_text(mut b, p) }
+    mcwire.write_bool(mut b, x.display is .Some(_))
+    if x.display is .Some(d) { write_display(mut b, d, regs) }
+    put_count(mut b, s.group_count(a))
+    for g in 0..s.group_count(a) {
+        let group = s.group(a, g)
+        put_count(mut b, group.len())
+        for c in group { put_text(mut b, s.criteria[c].name) }
+    }
+    mcwire.write_bool(mut b, x.telemetry)
+}
+
+fn write_display(mut b: std.bytes.Bytes, d: Display, regs: mcslot.Registries) {
+    put_component(mut b, d.title)
+    put_component(mut b, d.description)
+    let ctx = mcslot.Ctx.with(regs)
+    let from = b.len()
+    let sent = true
+    mcslot.encode_template(d.icon, mut b, mut ctx) catch { e => sent = false }
+    if !sent {
+        // An icon that can't be sent, a plain stone instead; the reader lets none through.
+        b.truncate(from)
+        for n in [1i32, 1, 0, 0] { mcwire.write_var_int(mut b, n) }
+    }
+    mcwire.write_var_int(mut b, match d.frame { .Task => 0, .Challenge => 1, .Goal => 2 })
+    let flags: i32 = 0
+    if d.background is .Some(_) { flags += 1 }
+    if d.toast { flags += 2 }
+    if d.hidden { flags += 4 }
+    mcwire.write_i32(mut b, flags)
+    if d.background is .Some(id) { put_text(mut b, id) }
+}
+
+fn put_component(mut b: std.bytes.Bytes, c: mctext.Component) {
+    let bytes: Vec<u8> = c.to_nbt_bytes() catch { mctext.Error { .. } => [10, 0] }
+    b.push_bytes(bytes)
+}
+
+/// Writes what changed since the last time for `update_advancements`, and forgets it. False if there is
+/// nothing to send. `show` is whether the client pops up toasts (`showAdvancements`): a tick passes true,
+/// and `/advancement grant everything` false. Call it once a tick for each player; it costs two looks when
+/// nothing happened.
+pub fn PlayerAdvancements.flush(mut p: PlayerAdvancements, s: Advancements, mut b: std.bytes.Bytes, show: bool) -> bool {
+    let reset = p.first
+    p.first = false
+    if p.roots.is_empty() && p.changed.is_empty() { return false }
+    let added: mccoll.HashSet<Key> = mccoll.HashSet.new()
+    let removed: mccoll.HashSet<Key> = mccoll.HashSet.new()
+    let look = Look.new()
+    let seen: Vec<(u32, bool)> = []
+    let r = p.roots.map.cursor()
+    while p.roots.map.advance(mut r) {
+        seen.clear()
+        s.tree.look(mut look, p.roots.map.entries[r.at].key.index, { a => s.shown_as(a) }, { a => p.finished.has(a) }, mut seen)
+        for x in seen {
+            if x.1 {
+                if p.visible.has(x.0) { continue }
+                p.visible.add(x.0)
+                let _ = added.insert(s.key(x.0))
+                let _ = p.changed.insert(s.key(x.0))
+            } else if p.visible.has(x.0) {
+                p.visible.drop(x.0)
+                let _ = removed.insert(s.key(x.0))
+            }
+        }
+    }
+    p.roots.clear()
+    let progress: mccoll.HashSet<Key> = mccoll.HashSet.new()
+    let c = p.changed.map.cursor()
+    while p.changed.map.advance(mut c) {
+        let k = p.changed.map.entries[c.at].key
+        if p.visible.has(k.index) { let _ = progress.insert(k) }
+    }
+    p.changed.clear()
+    if progress.is_empty() && added.is_empty() && removed.is_empty() { return false }
+
+    mcwire.write_bool(mut b, reset)
+    put_count(mut b, added.len())
+    let i = added.map.cursor()
+    while added.map.advance(mut i) {
+        let a = added.map.entries[i.at].key.index
+        let wire = s.all[a].wire
+        b.push_bytes(s.wires.view_of()[wire.0..wire.1])
+        mcwire.write_f32(mut b, s.tree.x[a])
+        mcwire.write_f32(mut b, s.tree.y[a])
+    }
+    put_count(mut b, removed.len())
+    let i = removed.map.cursor()
+    while removed.map.advance(mut i) { put_text(mut b, s.all[removed.map.entries[i.at].key.index].id) }
+    put_count(mut b, progress.len())
+    let i = progress.map.cursor()
+    while progress.map.advance(mut i) {
+        let a = progress.map.entries[i.at].key.index
+        put_text(mut b, s.all[a].id)
+        let order = p.order_of(s, a)
+        put_count(mut b, order.len())
+        for x in order {
+            put_text(mut b, s.criteria[x].name)
+            match p.time_of(x) {
+                .Some(t) => { mcwire.write_bool(mut b, true); mcwire.write_i64(mut b, t) },
+                .None => mcwire.write_bool(mut b, false),
+            }
+        }
+    }
+    mcwire.write_bool(mut b, show)
+    true
+}
+
+fn Advancements.shown_as(s: Advancements, a: u32) -> u8 {
+    match s.all[a].display { .Some(d) => if d.hidden { 2 } else { 1 }, .None => 0 }
+}
+
+/// The client looks at the tab of `a` (`seen_advancements`), or at none. Writes `select_advancements_tab` and
+/// returns true if that is another one than before. Only shown roots have tabs.
+pub fn PlayerAdvancements.select_tab(mut p: PlayerAdvancements, s: Advancements, a: Option<u32>, mut b: std.bytes.Bytes) -> bool {
+    let want: Option<u32> = .None
+    if a is .Some(x) { if s.all[x].parent is .None && s.all[x].display is .Some(_) { want = .Some(x) } }
+    if want == p.tab { return false }
+    p.tab = want
+    mcwire.write_bool(mut b, want is .Some(_))
+    if want is .Some(x) { put_text(mut b, s.all[x].id) }
+    true
+}

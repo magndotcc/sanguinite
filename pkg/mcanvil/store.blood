@@ -1,0 +1,311 @@
+// A dimension's chunks on disk: region files, the pure chunk code, and little else.
+namespace mcanvil
+
+/// How many region files stay open, as many as vanilla keeps.
+priv const OPEN_REGIONS: u64 = 256
+
+priv struct OpenRegion {
+    x: i32,
+    z: i32,
+    /// When it was last used, by the store's own count.
+    used: u64,
+    /// Whether there is such a file. If not, `file` is blank.
+    there: bool,
+    file: RegionFile,
+}
+
+/// A folder of region files, vanilla's `RegionFileStorage`: `region`, `entities` or `poi`. It
+/// holds chunks as NBT bytes and doesn't look inside them.
+pub struct RegionStore {
+    /// The folder.
+    pub folder: str,
+    /// How new chunks are compressed; any vanilla compression can be read.
+    pub compression: Compression,
+    /// Whether every write waits until the disk has it (`sync-chunk-writes`). Then even a power
+    /// cut leaves each chunk as its last or its previous save. Without it, only a crash of the
+    /// server does.
+    pub sync: bool,
+    /// Where a copy is kept of a region file whose header can't be right, before anything is
+    /// written to it. Vanilla writes over what such a file still holds. Empty: no copies.
+    pub damaged: str,
+    priv open: Vec<OpenRegion>,
+    priv count: u64,
+}
+
+/// The region files in `folder`, which is made when something is first saved there.
+pub fn RegionStore.open(folder: str, compression: Compression, sync: bool) -> RegionStore {
+    RegionStore { folder: folder.clone(), compression, sync, damaged: "", open: Vec.new(), count: 0 }
+}
+
+/// Where in `open` the region of a chunk is. Without `create`, a region that has no file gives
+/// one that says so.
+priv fn RegionStore.region(mut s: RegionStore, x: i32, z: i32, create: bool, mut lines: Vec<LogLine>) -> u64 needs { std.sys.Fs } fails { ChunkError } {
+    let (rx, rz) = region_coords_of_chunk(x, z)
+    s.count += 1
+    for i in 0..s.open.len() {
+        if s.open[i].x == rx && s.open[i].z == rz {
+            s.open[i].used = s.count
+            if create && !s.open[i].there {
+                s.open[i].file = s.open_file(x, z, mut lines)?
+                s.open[i].there = true
+            }
+            return i
+        }
+    }
+    let path = path_join(s.folder, region_file_name(x, z))
+    let there = create || fs_is_file(path)
+    let file = if there { s.open_file(x, z, mut lines)? } else { blank_region(path, s.folder) }
+    if s.open.len() >= OPEN_REGIONS {
+        let oldest: u64 = 0
+        for i in 1..s.open.len() {
+            if s.open[i].used < s.open[oldest].used { oldest = i }
+        }
+        s.close_region(oldest)?
+        s.open.swap(oldest, s.open.len() - 1)
+        s.open.truncate(s.open.len() - 1)
+    }
+    s.open.push(OpenRegion { x: rx, z: rz, used: s.count, there, file })
+    s.open.len() - 1
+}
+
+priv fn io_failed(e: std.sys.IoError, path: str) -> ChunkError {
+    ChunkError { exception: "IOException", message: fs_exception(e, path) }
+}
+
+priv fn RegionStore.open_file(s: RegionStore, x: i32, z: i32, mut lines: Vec<LogLine>) -> RegionFile needs { std.sys.Fs } fails { ChunkError } {
+    let top = existing_folder(s.folder)
+    match make_dirs_safe(s.folder) {
+        .Ok(_) => {},
+        .Err(message) => fail ChunkError { exception: "IOException", message },
+    }
+    let path = path_join(s.folder, region_file_name(x, z))
+    let new = !fs_exists(path)
+    let said = lines.len()
+    let file = RegionFile.open(path, s.folder, mut lines) catch { e => fail io_failed(e, path) }
+    if s.damaged.len() > 0 && (lines.len() > said || file.overlaps()) { s.keep_copy(path, mut lines)? }
+    if new && s.sync { sync_folders(s.folder, top) catch { e => fail io_failed(e, s.folder) } }
+    file
+}
+
+// Copies a region file as it is, once for each state it's found in.
+priv fn RegionStore.keep_copy(s: RegionStore, path: str, mut lines: Vec<LogLine>) needs { std.sys.Fs } fails { ChunkError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_failed(e, path) }
+    match keep_damaged(s.damaged, base_path(path), bytes.view_of()) {
+        .Ok(copy) => lines.push(LogLine.warn("Region file ${path} is damaged; a copy of it is kept as ${copy}")),
+        .Err(message) => fail ChunkError { exception: "IOException", message },
+    }
+}
+
+/// Keeps `bytes`, which can't be read, in `folder` as `name` with their checksum, and gives the
+/// path. What is there already isn't written again.
+pub fn keep_damaged(folder: str, name: str, bytes: [u8]) -> Result<str, str> needs { std.sys.Fs } {
+    let path = path_join(folder, "${name}.${std.hash.xxh64(bytes, 0)}")
+    if fs_is_file(path) { return .Ok(path) }
+    make_dirs_safe(folder)?
+    replace_file(path, bytes) catch { e => return .Err(fs_exception(e, path)) }
+    .Ok(path)
+}
+
+priv fn RegionStore.close_region(mut s: RegionStore, i: u64) needs { std.sys.Fs } fails { ChunkError } {
+    if !s.open[i].there { return }
+    s.open[i].file.close() catch { e => fail io_failed(e, s.open[i].file.path) }
+}
+
+/// The chunk's sectors, not decompressed yet: [`unpack_chunk`] does that, on any thread.
+pub fn RegionStore.read_stored(mut s: RegionStore, x: i32, z: i32, mut lines: Vec<LogLine>) -> Option<Stored> needs { std.sys.Fs } fails { ChunkError } {
+    let i = s.region(x, z, false, mut lines)?
+    s.open[i].file.read_stored(x, z) catch { e => fail read_failed(e) }
+}
+
+priv fn read_failed(e: ReadError) -> ChunkError {
+    ChunkError { exception: e.exception.clone(), message: e.message.clone() }
+}
+
+/// The chunk's NBT bytes, or none if it isn't saved or can't be found where the header says, which
+/// `lines` then tells.
+pub fn RegionStore.read(mut s: RegionStore, x: i32, z: i32, mut lines: Vec<LogLine>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ChunkError } {
+    match s.read_stored(x, z, mut lines)? {
+        .Some(stored) => unpack_chunk(x, z, stored, mut lines) catch { e => fail read_failed(e) },
+        .None => .None,
+    }
+}
+
+/// Saves a chunk's NBT bytes, with `now` in seconds since 1970.
+pub fn RegionStore.write(mut s: RegionStore, x: i32, z: i32, nbt: [u8], now: i32, mut lines: Vec<LogLine>) needs { std.sys.Fs } fails { ChunkError } {
+    let packed = encode_chunk(nbt, s.compression)
+    s.write_packed(x, z, packed, now, mut lines)?
+}
+
+/// Saves what [`encode_chunk`] gave, so that compressing can happen on another thread.
+pub fn RegionStore.write_packed(mut s: RegionStore, x: i32, z: i32, packed: Vec<u8>, now: i32, mut lines: Vec<LogLine>) needs { std.sys.Fs } fails { ChunkError } {
+    let i = s.region(x, z, true, mut lines)?
+    let sync = s.sync
+    s.open[i].file.write_chunk(x, z, packed, now, sync, mut lines) catch { e => fail io_failed(e, s.open[i].file.path) }
+}
+
+/// Takes a chunk out of its region file. Gives whether it was there.
+pub fn RegionStore.delete(mut s: RegionStore, x: i32, z: i32, now: i32, mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } fails { ChunkError } {
+    let i = s.region(x, z, false, mut lines)?
+    let sync = s.sync
+    if !s.open[i].file.has_chunk(x, z) { return false }
+    s.open[i].file.clear(x, z, now, sync) catch { e => fail io_failed(e, s.open[i].file.path) }
+    true
+}
+
+/// Whether the chunk is saved, by its region file's header alone.
+pub fn RegionStore.has(mut s: RegionStore, x: i32, z: i32, mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } fails { ChunkError } {
+    let i = s.region(x, z, false, mut lines)?
+    s.open[i].file.has_chunk(x, z)
+}
+
+/// Every saved chunk's position, region by region.
+pub fn RegionStore.list(s: RegionStore, mut lines: Vec<LogLine>) -> Vec<(i32, i32)> needs { std.sys.Fs } fails { ChunkError } {
+    let out: Vec<(i32, i32)> = Vec.new()
+    if !fs_is_dir(s.folder) { return out }
+    let entries = std.sys.Fs.list(s.folder) catch { e => fail io_failed(e, s.folder) }
+    let regions: Vec<(i32, i32)> = Vec.new()
+    for e in entries {
+        if region_of_name(e.name) is .Some(at) { regions.push(at) }
+    }
+    regions.sort()
+    for (rx, rz) in regions {
+        let path = path_join(s.folder, region_file_name(rx * 32, rz * 32))
+        let said = lines.len()
+    let file = RegionFile.open(path, s.folder, mut lines) catch { e => fail io_failed(e, path) }
+    if s.damaged.len() > 0 && (lines.len() > said || file.overlaps()) { s.keep_copy(path, mut lines)? }
+        for z in 0..32i32 {
+            for x in 0..32i32 {
+                if file.has_chunk(x, z) { out.push((rx * 32 + x, rz * 32 + z)) }
+            }
+        }
+    }
+    out
+}
+
+/// The region a file name such as `r.-1.2.mca` is for. Regions past the last chunk have none.
+priv fn region_of_name(name: str) -> Option<(i32, i32)> {
+    if !name.starts_with("r.") || !name.ends_with(".mca") { return .None }
+    let parts = name.split(".")
+    if parts.len() != 4 { return .None }
+    let x = part_number(parts, 1)?
+    let z = part_number(parts, 2)?
+    let far: i64 = 1 << 26
+    if x < 0 - far || x >= far || z < 0 - far || z >= far { return .None }
+    // Vanilla writes no "+1", "-0" or "01".
+    if name != "r.${x}.${z}.mca" { return .None }
+    .Some((x.to_i32(), z.to_i32()))
+}
+
+/// Waits until the disk has everything written so far.
+pub fn RegionStore.flush(s: RegionStore) needs { std.sys.Fs } fails { ChunkError } {
+    for r in s.open {
+        if r.there { r.file.flush() catch { e => fail io_failed(e, r.file.path) } }
+    }
+}
+
+/// Finishes every open region file as vanilla does. The store can be used again afterwards. If
+/// some can't be, the others still are, and the first problem is given.
+pub fn RegionStore.close(mut s: RegionStore) needs { std.sys.Fs } fails { ChunkError } {
+    let first: Option<ChunkError> = .None
+    for i in 0..s.open.len() {
+        s.close_region(i) catch { e => { if first.is_none() { first = .Some(e) } } }
+    }
+    s.open.clear()
+    if first is .Some(e) { fail e.clone() }
+}
+
+/// A dimension's chunks in vanilla's format.
+///
+/// The slow parts need no store and no disk, so worker threads can do them: [`unpack_chunk`],
+/// [`ChunkReader.read`] and [`SavedChunk.from_nbt`] to load, [`ChunkWriter.write_chunk`] and
+/// [`encode_chunk`] to save. `load` and `save` do it all in one go.
+pub struct ChunkStore {
+    /// The region files.
+    pub regions: RegionStore,
+    /// The dimension its chunks are in.
+    pub dimension: mcworld.Dimension,
+    /// The world's lowest section and how many it has.
+    pub min_section: i32,
+    pub sections: i32,
+    priv reader: ChunkReader,
+    priv writer: ChunkWriter,
+    priv buffer: std.bytes.Bytes,
+}
+
+/// The chunks of the dimension kept in `folder` (see [`dimension_folder`]), in its `region` folder.
+pub fn ChunkStore.open(folder: str, dimension: mcworld.Dimension, min_section: i32, sections: i32, compression: Compression, sync: bool) -> ChunkStore {
+    ChunkStore {
+        regions: RegionStore.open(path_join(folder, "region"), compression, sync),
+        dimension,
+        min_section,
+        sections,
+        reader: ChunkReader.new(),
+        writer: ChunkWriter.new(),
+        buffer: std.bytes.Bytes.new(),
+    }
+}
+
+/// Reads the chunk at `x, z`, or none if it isn't saved. Call [`SavedChunk.finish`] on it before
+/// using it.
+pub fn ChunkStore.load<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut s: ChunkStore,
+    names: ChunkNames<B, Bio, St, Fl>,
+    x: i32,
+    z: i32,
+    mut lines: Vec<LogLine>,
+) -> Option<SavedChunk> needs { std.sys.Fs } fails { ChunkError } {
+    let bytes = s.regions.read(x, z, mut lines)? ?? return .None
+    let nbt = s.reader.read(names, s.min_section, s.sections, bytes.view_of(), mut lines)? ?? return .None
+    place_chunk(mut nbt, x, z, mut lines)
+    .Some(SavedChunk.from_nbt(nbt, s.dimension, status_id(names.statuses, "minecraft:full")?, status_id(names.statuses, "minecraft:terrain")?)?)
+}
+
+/// Makes a chunk one of the place it was read from, as vanilla does, logging it if it says it's
+/// from somewhere else.
+pub fn place_chunk(mut nbt: ChunkNbt, x: i32, z: i32, mut lines: Vec<LogLine>) {
+    if nbt.x == x && nbt.z == z { return }
+    lines.push(LogLine.error("Chunk file at [${x}, ${z}] is in the wrong location; relocating. (Expected [${x}, ${z}], got [${nbt.x}, ${nbt.z}])"))
+    nbt.x = x
+    nbt.z = z
+}
+
+priv fn status_id<St: NameLookup>(statuses: St, name: str) -> u32 fails { ChunkError } {
+    match statuses.parse_name(name) {
+        .Ok(id) => id,
+        .Err(message) => fail ChunkError { exception: "IllegalStateException", message },
+    }
+}
+
+/// Saves a chunk and what goes beside it, at `rest`'s position, with `now` in seconds since 1970.
+pub fn ChunkStore.save<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut s: ChunkStore,
+    names: ChunkNames<B, Bio, St, Fl>,
+    chunk: mcworld.Chunk,
+    rest: ChunkNbt,
+    now: i32,
+    mut lines: Vec<LogLine>,
+) needs { std.sys.Fs } fails { ChunkError } {
+    s.buffer.clear()
+    s.writer.write_chunk(names, chunk, rest, mut s.buffer)?
+    s.regions.write(rest.x, rest.z, s.buffer.view_of(), now, mut lines)?
+}
+
+/// Takes a chunk out of the world, so that it's generated again. Gives whether it was there.
+pub fn ChunkStore.delete(mut s: ChunkStore, x: i32, z: i32, now: i32, mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } fails { ChunkError } {
+    s.regions.delete(x, z, now, mut lines)?
+}
+
+/// Every saved chunk's position.
+pub fn ChunkStore.list(s: ChunkStore, mut lines: Vec<LogLine>) -> Vec<(i32, i32)> needs { std.sys.Fs } fails { ChunkError } {
+    s.regions.list(mut lines)?
+}
+
+/// Waits until the disk has everything saved so far.
+pub fn ChunkStore.flush(s: ChunkStore) needs { std.sys.Fs } fails { ChunkError } {
+    s.regions.flush()?
+}
+
+/// Finishes every open region file.
+pub fn ChunkStore.close(mut s: ChunkStore) needs { std.sys.Fs } fails { ChunkError } {
+    s.regions.close()?
+}

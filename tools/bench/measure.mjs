@@ -1,0 +1,322 @@
+// Runs on the test machine, inside a namespace without internet (tools/bench/run makes it): starts each
+// server the same way, on the same processors, one at a time, and writes one JSON object a line per result.
+import fs from 'fs'
+import net from 'net'
+import path from 'path'
+import { spawn, execSync } from 'child_process'
+import { Worker } from 'worker_threads'
+import { Writer, Reader } from '../bot/lib/wire.mjs'
+import * as P from '../bot/lib/packets.mjs'
+import { Bot } from '../bot/bot.mjs'
+import { decodeLevelChunk } from '../bot/lib/chunks.mjs'
+
+const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', out: '/dev/stdout' }
+for (let i = 2; i < process.argv.length; i += 2) opt[process.argv[i].slice(2)] = process.argv[i + 1]
+const ROOT = process.env.BENCH_ROOT ?? '/data/workspace/bench'
+const PORT = 25571
+const SERVER_CPUS = '0-3'; const BOT_WORKERS = 4 // the bots have processors 4 to 7
+const SEED = '114862964781274189'
+const VIEW = 10
+const HZ = 100
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const median = v => { const s = [...v].sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null }
+const at = (v, q) => { const s = [...v].sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.floor(s.length * q))] : null }
+
+// ---- the servers
+const properties = (flat, view) => `online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port=${PORT}\nmax-players=1000\nview-distance=${view}\nsimulation-distance=${VIEW}\ndifficulty=peaceful\nlevel-seed=${SEED}\ngenerate-structures=${!flat}\nnetwork-compression-threshold=256\nspawn-protection=0\n${flat ? 'level-type=minecraft:flat\n' : ''}`
+
+const servers = {
+  bmc: {
+    terrain: true,
+    prepare (dir, flat, view) { fs.writeFileSync(dir + '/server.properties', properties(flat, view)) },
+    command: () => [`${ROOT}/bmc/bmc`],
+    files: () => fs.readdirSync(ROOT + '/bmc').filter(f => !['run', 'version', 'last.log'].includes(f)).map(f => `${ROOT}/bmc/${f}`),
+    tickThread: true, console: true
+  },
+  pumpkin: {
+    terrain: true,
+    prepare (dir, flat, view) {
+      fs.writeFileSync(dir + '/pumpkin.toml', `seed = "${SEED}"
+default_difficulty = "Peaceful"
+allow_nether = false
+allow_end = false
+spawn_protection = 0
+[networking.java]
+address = "127.0.0.1:${PORT}"
+online_mode = false
+encryption = false
+max_players = 1000
+view_distance = ${view}
+simulation_distance = ${VIEW}
+[networking.java.compression]
+enabled = true
+threshold = 256
+level = 4
+[networking.bedrock]
+enabled = false
+[commands]
+use_tty = false
+[update_checker]
+enabled = false
+[telemetry]
+enabled = false
+`)
+      if (flat) fs.cpSync(`${ROOT}/pumpkin/flat-world`, dir + '/world', { recursive: true })
+    },
+    command: () => [`${ROOT}/pumpkin/glibc/ld-linux-x86-64.so.2`, '--library-path', `${ROOT}/pumpkin/glibc`, `${ROOT}/pumpkin/dl/server`],
+    files: () => [`${ROOT}/pumpkin/dl/server`], console: true, mobsOff: 'gamerule spawn_mobs false'
+  },
+  calcite: {
+    terrain: true,
+    prepare (dir, flat, view) {
+      fs.writeFileSync(dir + '/server.properties', properties(flat, view))
+      fs.writeFileSync(dir + '/eula.txt', 'eula=true\n')
+      fs.writeFileSync(dir + '/calcite.properties', 'console-dashboard=off\nrecord-inputs=false\nheartbeat=false\nauto-update=off\nprofile-upload=false\n')
+      fs.cpSync(`${ROOT}/calcite/first/cache`, dir + '/cache', { recursive: true })
+    },
+    command: () => [`${ROOT}/calcite/app/calcite`],
+    files: () => ['calcite', 'libwasmtime.so'].map(f => `${ROOT}/calcite/app/${f}`).concat(fs.readdirSync(`${ROOT}/calcite/first/cache`).map(f => `${ROOT}/calcite/first/cache/${f}`)),
+    console: true, mobsOff: 'gamerule spawn_mobs false'
+  }
+}
+
+// ---- processes
+function tree (pid) {
+  const kids = {}
+  for (const d of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(d)) continue
+    try { const s = fs.readFileSync(`/proc/${d}/stat`, 'utf8'); (kids[s.slice(s.lastIndexOf(')') + 2).split(' ')[1]] ??= []).push(+d) } catch {}
+  }
+  const all = [pid]
+  for (let i = 0; i < all.length; i++) all.push(...(kids[all[i]] ?? []))
+  return all
+}
+function cpuMs (pids) {
+  let t = 0
+  for (const p of pids) try { const s = fs.readFileSync(`/proc/${p}/stat`, 'utf8'); const f = s.slice(s.lastIndexOf(')') + 2).split(' '); t += +f[11] + +f[12] } catch {}
+  return t * 1000 / HZ
+}
+function memory (pids) {
+  const m = { rss: 0, pss: 0, own: 0, peak: 0 }
+  for (const p of pids) {
+    try {
+      const st = fs.readFileSync(`/proc/${p}/status`, 'utf8'); const ro = fs.readFileSync(`/proc/${p}/smaps_rollup`, 'utf8')
+      const v = (t, k) => +(t.match(new RegExp(`^${k}:\\s+(\\d+)`, 'm'))?.[1] ?? 0) / 1024
+      m.rss += v(st, 'VmRSS'); m.peak += v(st, 'VmHWM'); m.own += v(st, 'RssAnon'); m.pss += v(ro, 'Pss')
+    } catch {}
+  }
+  return m
+}
+const threadTimes = pid => Object.fromEntries(fs.readdirSync(`/proc/${pid}/task`).map(t => {
+  try { const [run, , n] = fs.readFileSync(`/proc/${pid}/task/${t}/schedstat`, 'utf8').split(' ').map(Number); return [t, [run, n]] } catch { return [t, [0, 0]] }
+}))
+
+function status (port) {
+  return new Promise(resolve => {
+    const s = net.createConnection({ host: '127.0.0.1', port }); let got = Buffer.alloc(0)
+    const end = v => { s.destroy(); resolve(v) }
+    s.setTimeout(3000, () => end(null)); s.on('error', () => end(null)); s.on('close', () => resolve(null))
+    const framed = (id, w) => { const b = Buffer.concat([Buffer.from([id]), w ? w.bytes() : Buffer.alloc(0)]); return Buffer.concat([Buffer.from([b.length]), b]) }
+    s.on('connect', () => s.write(Buffer.concat([framed(0, P.handshake(P.PROTOCOL, '127.0.0.1', port, 1)), framed(0)])))
+    s.on('data', d => {
+      got = Buffer.concat([got, d])
+      try { const r = new Reader(got); const n = r.varint(); if (got.length < n) return; r.varint(); end(JSON.parse(r.string(1 << 20))) } catch {}
+    })
+  })
+}
+
+class Server {
+  constructor (name) { this.name = name; this.s = servers[name]; this.log = '' }
+  // A folder with nothing of the last run in it, unless `keep`.
+  async start ({ flat = true, view = VIEW, keep = false } = {}) {
+    const dir = this.dir = `${ROOT}/${this.name}/run`
+    if (!keep) { fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true }); this.s.prepare(dir, flat, view) }
+    const hidden = Object.keys(servers).filter(n => n !== this.name).map(n => `${ROOT}/${n}`).concat(`${ROOT}/tool`, '/data/home').filter(d => fs.existsSync(d))
+    const line = hidden.map(d => `mount -t tmpfs none ${d}`).join(' && ') + ` && cd ${dir} && exec taskset -c ${SERVER_CPUS} "$@"`
+    this.exit = undefined; this.log = ''
+    const t0 = performance.now()
+    this.p = spawn('unshare', ['-m', 'sh', '-c', line, 'sh', ...this.s.command()], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8' } })
+    this.p.stdin.on('error', () => {})
+    this.p.stdout.on('data', d => { this.log += d }); this.p.stderr.on('data', d => { this.log += d })
+    this.gone = new Promise(resolve => this.p.on('exit', (c, sig) => { this.exit = c ?? sig; resolve() }))
+    for (;;) {
+      const s = await status(PORT)
+      if (s) { this.info = s; break }
+      if (this.exit !== undefined || performance.now() - t0 > 60000) throw new Error(`${this.name} did not start (exit ${this.exit}): ${this.log.slice(-1500)}`)
+      await sleep(2)
+    }
+    this.startMs = performance.now() - t0
+    if (this.s.mobsOff) { await sleep(500); this.say(this.s.mobsOff) }
+  }
+
+  say (line) { this.p.stdin.write(line + '\n') }
+  pids () { return tree(this.p.pid) }
+  async stop () {
+    this.p.kill('SIGTERM')
+    const late = setTimeout(() => { for (const p of this.pids()) try { process.kill(p, 'SIGKILL') } catch {} }, 30000)
+    await this.gone; clearTimeout(late)
+    fs.writeFileSync(`${ROOT}/${this.name}/last.log`, this.log)
+  }
+
+  // The thread that wakes twenty times a second while nobody is here.
+  async findTick () {
+    if (!this.s.tickThread) return
+    const a = threadTimes(this.p.pid); await sleep(3000); const b = threadTimes(this.p.pid)
+    this.tick = Object.keys(b).map(t => [t, Math.abs((b[t][1] - (a[t]?.[1] ?? 0)) / 3 - 20)]).sort((x, y) => x[1] - y[1])[0][0]
+  }
+}
+
+class Swarm {
+  constructor (n, { view = VIEW, batch = 25 } = {}) {
+    this.n = n; this.next = 1
+    const k = Math.min(BOT_WORKERS, n)
+    this.workers = Array.from({ length: k }, (_, i) => ({ first: i, w: new Worker(new URL('./swarm.mjs', import.meta.url), { workerData: { ids: Array.from({ length: n }, (_, j) => j).filter(j => j % k === i), opts: { port: PORT, view, batch } } }) }))
+  }
+
+  async ask (m) {
+    const id = this.next++
+    const got = await Promise.all(this.workers.map(({ w, first }) => new Promise((resolve, reject) => {
+      const f = r => { if (r.id === id) { w.off('message', f); w.off('error', reject); resolve(r) } }
+      w.on('message', f); w.once('error', reject)
+      w.postMessage({ ...m, id, first, stride: this.workers.length })
+    })))
+    return { bots: got.flatMap(g => g.bots ?? []), lag: Math.max(...got.map(g => g.lagP99 ?? 0)) }
+  }
+
+  // Every bot has the `want` chunks its view holds and none came for 1.5 s. A server that sends nothing for
+  // 10 s before that has stalled.
+  async settled (want = 473, limit = 30000) {
+    const t0 = Date.now(); let pause = 0
+    for (;;) {
+      const r = await this.ask({ do: 'look' })
+      const last = Math.max(...r.bots.map(b => b.lastChunk ?? 0))
+      const fewest = Math.min(...r.bots.map(b => b.total.chunks)); const quiet = last ? Date.now() - last : 0
+      if (fewest < want) pause = Math.max(pause, quiet)
+      if (fewest >= want && quiet > 1500) return { ...r, last, pause }
+      if (quiet > 10000 || Date.now() - t0 > limit) return { ...r, last, pause, fewest, unfinished: true }
+      await sleep(250)
+    }
+  }
+}
+
+// ---- the measurements
+const out = fs.openSync(opt.out, 'a')
+// Processor time the host gave to others while we wanted it, in % of all we had, since the last result.
+const cpuLine = () => fs.readFileSync('/proc/stat', 'utf8').split('\n')[0].split(/\s+/).slice(1, 9).map(Number)
+let line0 = cpuLine()
+function stolen () { const now = cpuLine(); const d = now.map((v, i) => v - line0[i]); line0 = now; return d[7] / Math.max(1, d.reduce((a, b) => a + b)) * 100 }
+const put = r => {
+  if (r.run) r.stolenPercent = stolen()
+  fs.writeSync(out, JSON.stringify(r) + '\n'); process.stderr.write(JSON.stringify(r).slice(0, 260) + '\n') }
+const only = new Set(opt.only.split(','))
+const problems = bots => { const e = bots.filter(b => b.error); return e.length ? { failed: e.length, why: [...new Set(e.map(b => b.error))].slice(0, 3) } : { failed: 0 } }
+
+async function measureStart (name, run) {
+  const s = new Server(name); await s.start()
+  const fresh = s.startMs; await sleep(1000); await s.stop()
+  await s.start({ keep: true }); const again = s.startMs
+  await s.stop()
+  put({ what: 'start', name, run, freshMs: fresh, againMs: again })
+}
+async function measureIdle (name, run) {
+  const s = new Server(name); await s.start(); await sleep(10000)
+  const c0 = cpuMs(s.pids()); const t0 = performance.now(); await sleep(15000)
+  const c1 = cpuMs(s.pids()); const t1 = performance.now()
+  put({ what: 'idle', name, run, cpuPercent: (c1 - c0) / (t1 - t0) * 100, memory: memory(s.pids()), threads: s.pids().reduce((n, p) => n + fs.readdirSync(`/proc/${p}/task`).length, 0) })
+  await s.stop()
+}
+async function measureJoin (name, run) {
+  const n = 200; const s = new Server(name); await s.start(); await sleep(3000)
+  const w = new Swarm(n); const c0 = cpuMs(s.pids())
+  const r = await w.ask({ do: 'join', gap: 0 })
+  const ok = r.bots.filter(b => b.joined)
+  const first = Math.min(...r.bots.map(b => b.started)); const last = Math.max(...ok.map(b => b.started + b.joinMs))
+  const done = await w.settled()
+  put({ what: 'join', name, run, bots: n, ...problems(done.bots), joinsPerSecond: ok.length / (last - first) * 1000, joinMsMedian: median(ok.map(b => b.joinMs)), allChunksMs: done.last - first, unfinished: done.unfinished, fewestChunks: done.fewest, longestPauseMs: done.pause, chunksEach: median(done.bots.map(b => b.total.chunks)), kbEach: median(done.bots.map(b => b.total.bytes)) / 1024, cpuMsPerJoin: (cpuMs(s.pids()) - c0) / n, peakMb: memory(s.pids()).peak })
+  await w.ask({ do: 'close' }); await s.stop()
+}
+async function measureLoad (name, run, n, mode) {
+  const s = new Server(name); await s.start(); await sleep(2000); await s.findTick()
+  const w = new Swarm(n)
+  await w.ask({ do: 'join', gap: 20 })
+  const ready = await w.settled()
+  await w.ask({ do: 'mode', mode }); await sleep(3000)
+  await w.ask({ do: 'mark' })
+  const seconds = +opt.seconds; const own = []; const slices = []
+  const pids = s.pids(); const c0 = cpuMs(pids); const b0 = process.cpuUsage(); const t0 = performance.now()
+  let last = s.tick && [threadTimes(s.p.pid)[s.tick][0], t0]
+  const mark = s.log.length
+  let asked = 0
+  while (performance.now() - t0 < seconds * 1000) {
+    await sleep(50)
+    if (s.tick) { const now = [threadTimes(s.p.pid)[s.tick][0], performance.now()]; slices.push((now[0] - last[0]) / 1e6 / (now[1] - last[1]) * 50); last = now }
+    if (s.s.console && performance.now() - t0 > (asked + 1) * 5000) { asked++; s.say('tick query') }
+  }
+  const c1 = cpuMs(pids); const t1 = performance.now(); const bu = process.cpuUsage(b0); const m = memory(pids)
+  const r = await w.ask({ do: 'look' })
+  const said = s.log.slice(mark)
+  for (const x of said.matchAll(/verage time per tick: ([\d.]+) ?ms/g)) own.push(+x[1])
+  const p99 = [...said.matchAll(/P99: ([\d.]+) ?ms/g)].map(x => +x[1])
+  const secs = (t1 - t0) / 1000; const alive = r.bots.filter(b => b.joined && !b.closed)
+  const sum = k => alive.reduce((a, b) => a + b.during[k], 0)
+  const tps = median(alive.map(b => b.tps).filter(x => x))
+  put({
+    what: 'load', name, run, bots: n, mode, unfinished: ready.unfinished, fewestChunks: ready.fewest, seconds: secs, ...problems(r.bots),
+    cpuPercent: (c1 - c0) / (t1 - t0) * 100, tps, cpuMsPerTick: (c1 - c0) / secs / (tps ?? 20),
+    tickMs: own.length ? median(own) : slices.length ? slices.reduce((a, b) => a + b) / slices.length : null,
+    tickP99: p99.length ? median(p99) : slices.length ? at(slices, 0.99) : null, tickFrom: own.length ? 'its own' : 'thread',
+    threadMs: slices.length ? slices.reduce((a, b) => a + b) / slices.length : undefined, threadP99: slices.length ? at(slices, 0.99) : undefined,
+    memory: m, kbPerBotSecond: alive.length ? sum('bytes') / 1024 / alive.length / secs : null, framesPerBotSecond: sum('frames') / alive.length / secs,
+    chunksPerBotSecond: sum('chunks') / alive.length / secs, corrections: sum('corrections'), spawnY: alive[0]?.at.y,
+    botLagP99: r.lag, botCpuPercent: (bu.user + bu.system) / 1000 / (t1 - t0) * 100
+  })
+  await w.ask({ do: 'close' }); await s.stop()
+}
+async function measureChunks (name, run) { // one player with the widest view, in terrain nobody has seen
+  if (!servers[name].terrain) { put({ what: 'chunks', name, run, skipped: 'its world is flat' }); return }
+  const s = new Server(name); await s.start({ flat: false, view: 32 }); await sleep(5000)
+  const w = new Swarm(1, { view: 32, batch: 64 }); const c0 = cpuMs(s.pids())
+  const r = await w.ask({ do: 'join', gap: 0 }); const done = await w.settled(3725, 120000); const b = done.bots[0]
+  put({ what: 'chunks', name, run, ...problems(r.bots), chunks: b.total.chunks, seconds: (done.last - b.started) / 1000, perSecond: b.total.chunks / (done.last - b.started) * 1000, kbPerChunk: b.total.bytes / 1024 / b.total.chunks, cpuMsPerChunk: (cpuMs(s.pids()) - c0) / b.total.chunks, peakMb: memory(s.pids()).peak, unfinished: done.unfinished, fewestChunks: done.fewest })
+  await w.ask({ do: 'close' }); await s.stop()
+}
+// What one chunk costs on the wire, and which part of it: the same place in the flat world for everyone.
+async function measurePackets (name, run) {
+  const s = new Server(name); await s.start(); await sleep(1000)
+  const b = new Bot({ port: PORT, name: 'Prober', viewDistance: VIEW }); const seen = []
+  const inflate = b.conn.decompress.bind(b.conn)
+  b.conn.decompress = body => {
+    const raw = inflate(body); const r = new Reader(raw)
+    if (b.state === 'play' && r.varint() === P.ID.play.s2c.level_chunk_with_light) {
+      const c = decodeLevelChunk(r.rest())
+      seen.push({ sent: body.length, whole: raw.length, sections: c.sectionBytes, sky: c.light.sky.length, block: c.light.block.length, heightmaps: c.heightmaps.length, bits: c.sections.map(x => `${x.blocks.bits}/${x.biomes.bits}`).join(' '), header: body.subarray(2, 6).toString('hex') })
+    }
+    return raw
+  }
+  await b.login(); const t0 = Date.now()
+  while (Date.now() - t0 < 4000) await sleep(100)
+  const mid = k => median(seen.map(c => c[k]))
+  put({ what: 'packets', name, run, chunks: seen.length, chunkBytes: mid('sent'), chunkWhole: mid('whole'), sectionBytes: mid('sections'), skyLayers: mid('sky'), blockLayers: mid('block'), heightmaps: mid('heightmaps'), bits: seen[0]?.bits, header: seen[0]?.header })
+  b.close(); await s.stop()
+}
+
+const size = f => fs.statSync(f).isDirectory() ? fs.readdirSync(f).reduce((a, x) => a + size(path.join(f, x)), 0) : fs.statSync(f).size
+put({ what: 'machine', time: new Date().toISOString(), cpu: execSync('lscpu').toString().match(/Model name:\s+(.*)/)[1], cpus: +execSync('nproc'), memoryMb: Math.round(+fs.readFileSync('/proc/meminfo', 'utf8').match(/\d+/)[0] / 1024), kernel: execSync('uname -r').toString().trim(), node: process.version, load: fs.readFileSync('/proc/loadavg', 'utf8').split(' ')[0], options: opt })
+const names = opt.servers.split(',')
+for (const name of names) {
+  const s = new Server(name); await s.start(); const info = s.info; await sleep(500); await s.stop()
+  const files = servers[name].files().map(f => [path.basename(f), size(f)])
+  put({ what: 'server', name, version: fs.existsSync(`${ROOT}/${name}/version`) ? fs.readFileSync(`${ROOT}/${name}/version`, 'utf8').trim() : '', says: info.version, files, bytes: files.reduce((a, f) => a + f[1], 0) })
+}
+const attempt = async (what, name, run, f) => { try { await f() } catch (e) { put({ what, name, run, broke: e.message.slice(0, 600) }); try { execSync(`pkill -9 -f ${ROOT}/${name}/`) } catch {} await sleep(1000) } }
+for (let run = 1; run <= +opt.runs; run++) {
+  // The servers take turns, so that a change of the machine's mood hits all of them.
+  const turn = names.map((_, i) => names[(i + run - 1) % names.length])
+  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['packets', measurePackets], ['chunks', measureChunks]]) {
+    if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
+  }
+  if (only.has('load')) {
+    for (const n of opt.bots.split(',').map(Number)) for (const mode of n === 1 ? ['spread'] : opt.modes.split(',')) for (const name of turn) await attempt('load', name, run, () => measureLoad(name, run, n, mode))
+  }
+}
+process.exit(0)

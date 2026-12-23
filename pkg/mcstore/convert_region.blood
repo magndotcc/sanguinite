@@ -1,0 +1,320 @@
+// Converts one region file. The new file appears whole, under its own name, or not at all.
+namespace mcstore
+
+/// A region to convert, or a file to copy.
+struct ConvertItem {
+    /// Path below the world.
+    rel: str
+    size: u64
+    modified: i64
+    /// The region's position, if it is one.
+    at: Option<(i32, i32)>
+}
+
+/// What became of an item. The journal keeps it.
+struct ItemResult {
+    rel: str
+    size: u64
+    modified: i64
+    is_region: bool
+    chunks: u64 = 0
+    other_version: u64 = 0
+    partial: u64 = 0
+    failed: u64 = 0
+    /// `.mcc` files the region refers to.
+    external: u64 = 0
+    written: u64 = 0
+    problems: Vec<str> = Vec.new()
+    names: Vec<str> = Vec.new()
+}
+
+fn ItemResult.of(item: ConvertItem) -> ItemResult {
+    ItemResult { rel: item.rel.clone(), size: item.size, modified: item.modified, is_region: item.at.is_some() }
+}
+
+/// The part of a path before its last `/`, or "".
+fn folder_of(rel: str) -> str {
+    let end: u64 = 0
+    for i in 0..rel.len() { if rel.byte(i) == '/' { end = i } }
+    rel[0..end].clone()
+}
+
+fn file_of(rel: str) -> str {
+    let dir = folder_of(rel)
+    if dir == "" { rel.clone() } else { rel[dir.len() + 1..].clone() }
+}
+
+/// `folder` below `root`, where either may be "".
+fn below(root: str, rel: str) -> str {
+    if rel == "" { root.clone() } else { "$root/$rel" }
+}
+
+/// Fails if the source's file is not what the plan saw.
+fn check_unchanged(source: str, item: ConvertItem) needs { std.sys.Fs } fails { StoreError } {
+    let path = below(source, item.rel)
+    let same = match stat_of(path) {
+        .Some(st) => st.len == item.size && st.modified.ns == item.modified,
+        .None => false,
+    }
+    if !same { fail StoreError.new(.SourceChanged, "$path changed while it was converted; is a server using the world?") }
+}
+
+fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st)
+}
+
+/// Vanilla's shape for the dimension whose region folder is `rel`, in this version's layout or the
+/// one before it.
+priv fn known_shape(rel: str) -> WorldShape {
+    let dir = folder_of(rel)
+    if dir.ends_with("the_nether") || dir.ends_with("DIM-1") { return WorldShape { dimension: .Nether, min_section: 0, sections: 16 } }
+    if dir.ends_with("the_end") || dir.ends_with("DIM1") { return WorldShape { dimension: .End, min_section: 0, sections: 16 } }
+    WorldShape { dimension: .Overworld, min_section: -4, sections: 24 }
+}
+
+priv fn is_vanilla(folder: str) -> bool {
+    for name in ["region", "DIM-1/region", "DIM1/region", "dimensions/minecraft/overworld/region", "dimensions/minecraft/the_nether/region", "dimensions/minecraft/the_end/region"] {
+        if folder == name { return true }
+    }
+    false
+}
+
+/// The caller's shape for the dimension, or vanilla's stretched to hold the chunk's sections.
+priv fn shape_of(options: ConvertOptions, folder: str, root: mcnbt.Compound) -> WorldShape {
+    for s in options.shapes {
+        if s.0 == folder_of(folder) { return s.1 }
+    }
+    let shape = known_shape(folder)
+    let low = shape.min_section
+    let high = low + shape.sections.to_i32()
+    if !is_vanilla(folder) && root.get_int("yPos") is .Some(y) && y >= -128 && y < high {
+        // Another dimension: the chunk says where it starts, and its sections where it ends.
+        low = y
+        high = y + 1
+    }
+    for tag in root.get_list("sections") ?? [] {
+        let .Some(s) = tag.as_compound() else { continue }
+        if !s.contains("block_states") { continue }
+        let y = (s.get_byte("Y") ?? 0).to_i32()
+        low = std.num.min(low, y)
+        high = std.num.max(high, y + 1)
+    }
+    // Section numbers are bytes, so there are at most 256; the format holds 254.
+    let count = std.num.min((high - low).to_u64(), MAX_SECTIONS)
+    WorldShape { dimension: shape.dimension, min_section: low, sections: count }
+}
+
+/// Where the new file is made.
+struct RegionOut {
+    store: Vec<RegionFile>
+    anvil: Vec<mcanvil.RegionStore>
+}
+
+fn chunk_error(e: mcanvil.ChunkError, x: i32, z: i32) -> StoreError {
+    StoreError.at(.Io, x, z, "${e.exception} ${e.message}")
+}
+
+/// A chunk's NBT as a file has it.
+fn nbt_bytes(root: mcnbt.Compound, x: i32, z: i32) -> Vec<u8> fails { StoreError } {
+    let bytes = std.bytes.Bytes.new()
+    mcnbt.write_file(.Compound(root.clone()), mcnbt.WriteOptions { java_order: true }, mut bytes) catch {
+        _ => fail StoreError.at(.TooLarge, x, z, "the chunk's NBT cannot be written")
+    }
+    bytes.into_vec()
+}
+
+fn RegionOut.put<N: NameLookup>(mut out: RegionOut, options: ConvertOptions, folder: str, c: ChunkIn, x: i32, z: i32, mut keep: KeepNames<N>, mut result: ItemResult) needs { std.sys.Fs } fails { StoreError } {
+    if (c.root.get_int("DataVersion") ?? 0) != mcanvil.DATA_VERSION { result.other_version += 1 }
+    if !out.store.is_empty() {
+        let chunk = from_nbt(c.root, mut keep, shape_of(options, folder, c.root), (x, z))?
+        chunk.saved_at = c.saved_at
+        if chunk.partial { result.partial += 1 }
+        out.store[0].stage_chunk(chunk, keep)?
+        return
+    }
+    if c.partial { result.partial += 1 }
+    let bytes = nbt_bytes(c.root, x, z)?
+    let lines: Vec<mcanvil.LogLine> = Vec.new()
+    out.anvil[0].write(x, z, bytes.view_of(), c.saved_at.to_i32(), mut lines) catch { e => fail chunk_error(e, x, z) }
+}
+
+/// Converts the region `item` of the world `source` into the world `target`. Chunks that cannot be
+/// converted are counted, and the region is then also kept as it is.
+fn convert_region<N: NameLookup + std.Clone>(source: str, target: str, item: ConvertItem, options: ConvertOptions, names: N) -> ItemResult needs { std.sys.Fs } fails { StoreError } {
+    let result = ItemResult.of(item)
+    let (rx, rz) = item.at ?? (0, 0)
+    let folder = folder_of(item.rel)
+    let from: WorldFormat = if options.to is .Anvil { .Mcstore } else { .Anvil }
+    let home = below(target, folder)
+    let place = "$home/r.$rx.$rz${options.to.suffix()}"
+    let temp = "$home/r.$rx.$rz.converting"
+    remove_all(temp)?
+    if options.to is .Anvil && stat_of(place) is .Some(_) { remove_external(home, rx, rz)? }
+
+    let keep = KeepNames.new(names.clone())
+    let bad = Vec.filled(REGION_CHUNK_COUNT, false)
+    try {
+        let opened = RegionIn.open(from, below(source, item.rel), below(source, folder), rx, rz) catch { e => {
+            if e.kind is .Io { fail e }
+            result.failed += 1
+            result.problems.push("${item.rel}: ${e.detail}")
+            fail e
+        } }
+        fill_region(mut opened, source, temp, item, options, mut keep, mut bad, mut result)?
+        if options.verify && result.chunks != 0 { verify_region(mut opened, source, temp, item, options, mut keep, mut bad, mut result)? }
+    } catch { e => if result.failed == 0 || result.chunks != 0 { fail e } }
+    if result.chunks != 0 {
+        result.written = publish(options.to, home, temp, place, rx, rz)?
+    } else {
+        remove_all(temp)?
+        remove_all(place)?
+    }
+    if result.failed != 0 { keep_region(source, target, item)? }
+    result.names = keep.added_names()
+    check_unchanged(source, item)?
+    result
+}
+
+priv fn note(mut result: ItemResult, mut bad: Vec<bool>, i: u64, rel: str, e: StoreError) {
+    bad[i] = true
+    result.failed += 1
+    if result.problems.len() < MAX_PROBLEMS { result.problems.push("$rel: chunk ${e.chunk_x} ${e.chunk_z}: ${e.detail}") }
+}
+
+/// The position of place `i` in region `(rx, rz)`.
+priv fn chunk_at(rx: i32, rz: i32, i: u64) -> (i32, i32) {
+    (rx * 32 + (i % 32).to_i32(), rz * 32 + (i / 32).to_i32())
+}
+
+priv fn fill_region<N: NameLookup>(mut input: RegionIn, source: str, temp: str, item: ConvertItem, options: ConvertOptions, mut keep: KeepNames<N>, mut bad: Vec<bool>, mut result: ItemResult) needs { std.sys.Fs } fails { StoreError } {
+    let (rx, rz) = item.at ?? (0, 0)
+    let folder = folder_of(item.rel)
+    let fd = fs_open(below(source, item.rel), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = RegionOut { store: Vec.new(), anvil: Vec.new() }
+    if options.to is .Mcstore {
+        out.store.push(RegionFile.open_with_options(temp, rx, rz, RegionOptions { sync: false })?)
+    } else {
+        ensure_dirs(temp)?
+        out.anvil.push(mcanvil.RegionStore.open(temp, options.compression, false))
+    }
+    for i in 0..REGION_CHUNK_COUNT {
+        if !input.has(i) { continue }
+        let (x, z) = chunk_at(rx, rz, i)
+        let read: Option<ChunkIn> = try { input.read(fd, x, z, mut keep)? } catch { e => {
+            note(mut result, mut bad, i, item.rel, e)
+            .None
+        } }
+        let .Some(c) = read else { continue }
+        let put = try { out.put(options, folder, c, x, z, mut keep, mut result)?; true } catch { e => {
+            if e.kind is .Io { fail e }
+            note(mut result, mut bad, i, item.rel, e)
+            false
+        } }
+        if put { result.chunks += 1 }
+    }
+    if options.to is .Mcstore {
+        let _ = out.store[0].flush(keep)?
+    } else {
+        out.anvil[0].close() catch { e => fail chunk_error(e, 0, 0) }
+        return
+    }
+    result.external = external_files(input.anvil[0])?.len()
+}
+
+/// Reads the new file and compares each chunk with the source.
+priv fn verify_region<N: NameLookup>(mut input: RegionIn, source: str, temp: str, item: ConvertItem, options: ConvertOptions, mut keep: KeepNames<N>, mut bad: Vec<bool>, mut result: ItemResult) needs { std.sys.Fs } fails { StoreError } {
+    let (rx, rz) = item.at ?? (0, 0)
+    let path = if options.to is .Anvil { "$temp/r.$rx.$rz.mca" } else { temp.clone() }
+    let made = RegionIn.open(options.to, path, temp, rx, rz)?
+    let fd = fs_open(below(source, item.rel), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let new = fs_open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move new)
+    for i in 0..REGION_CHUNK_COUNT {
+        if !input.has(i) || bad[i] { continue }
+        let (x, z) = chunk_at(rx, rz, i)
+        let same = try {
+            match (input.read(fd, x, z, mut keep)?, made.read(new, x, z, mut keep)?) {
+                (.Some(a), .Some(b)) => a.saved_at == b.saved_at && same_compound(a.root, b.root),
+                _ => false,
+            }
+        } catch { StoreError { .. } => false }
+        if !same {
+            result.chunks -= 1
+            note(mut result, mut bad, i, item.rel, StoreError.at(.NotIdentical, x, z, "the new file does not hold the same chunk"))
+        }
+    }
+}
+
+priv fn same_compound(a: mcnbt.Compound, b: mcnbt.Compound) -> bool {
+    if a.len() != b.len() { return false }
+    for e in a.entries() {
+        let same = if b.get(e.key) is .Some(t) { same_tag(e.value, t) } else { false }
+        if !same { return false }
+    }
+    true
+}
+
+/// Puts the finished file in its place, with everything it needs on the disk first. Returns bytes.
+priv fn publish(to: WorldFormat, home: str, temp: str, place: str, rx: i32, rz: i32) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    match to {
+        .Mcstore => {
+            let len = sync_file(temp)?
+            move_file(temp, place)?
+            sync_parent_dir(place)?
+            len
+        },
+        .Anvil => {
+            let len: u64 = 0
+            let entries = std.sys.Fs.list(temp) catch { std.sys.IoError { .. } => fail io_error("cannot list $temp") }
+            for e in entries { len += sync_file("$temp/${e.name}")? }
+            for e in entries { if e.name.ends_with(".mcc") { move_file("$temp/${e.name}", "$home/${e.name}")? } }
+            sync_parent_dir(place)?
+            move_file("$temp/r.$rx.$rz.mca", place)?
+            sync_parent_dir(place)?
+            remove_all(temp)?
+            len
+        },
+    }
+}
+
+/// The names of the `.mcc` files the region's chunks are in.
+priv fn external_files(a: AnvilIn) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<str> = Vec.new()
+    let fd = fs_open(a.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for i in 0..REGION_CHUNK_COUNT {
+        let at = (a.offsets[i] >> 8).to_u64() * 4096
+        if a.offsets[i] == 0 || at + 5 > a.size { continue }
+        let (x, z) = chunk_at(a.rx, a.rz, i)
+        if read_at_bytes(fd, at, 5, x, z)?[4] & 128 != 0 && mcanvil.fs_is_file("${a.folder}/${external_name(x, z)}") {
+            out.push(external_name(x, z))
+        }
+    }
+    out
+}
+
+/// Copies a region that lost chunks to `UNCONVERTED`, as it is.
+priv fn keep_region(source: str, target: str, item: ConvertItem) needs { std.sys.Fs } fails { StoreError } {
+    let folder = folder_of(item.rel)
+    let to = "$target/$UNCONVERTED/$folder"
+    ensure_dirs(to)?
+    let _ = copy_synced(below(source, item.rel), "$to/${file_of(item.rel)}")?
+    let (rx, rz) = item.at ?? (0, 0)
+    if item.rel.ends_with(".mca") {
+        for name in external_files(AnvilIn.open(below(source, item.rel), below(source, folder), rx, rz)?)? {
+            let _ = copy_synced("${below(source, folder)}/$name", "$to/$name")?
+        }
+    }
+    mcanvil.sync_folders(to, target) catch { std.sys.IoError { .. } => fail io_error("cannot sync $to") }
+}
+
+/// Removes the `.mcc` files that an earlier run left for region `(rx, rz)`.
+priv fn remove_external(home: str, rx: i32, rz: i32) needs { std.sys.Fs } fails { StoreError } {
+    for i in 0..REGION_CHUNK_COUNT {
+        let (x, z) = chunk_at(rx, rz, i)
+        remove_all("$home/${external_name(x, z)}")?
+    }
+}

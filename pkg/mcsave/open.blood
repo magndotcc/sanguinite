@@ -1,0 +1,127 @@
+// Opening a world's folder as vanilla's `Main` does, before its dimensions are known.
+namespace mcsave
+
+/// How a world is to be opened.
+@derive(Copy)
+pub struct OpenOptions {
+    /// The format the config asks for. A world with chunks in the other one is refused.
+    pub format: Format = .Vanilla
+    /// Whether a world saved by an older version is upgraded. If not, it's refused, untouched.
+    pub upgrade: bool = true
+}
+
+/// What `server.properties` says of a world that is new.
+pub struct NewWorld {
+    pub name: str
+    pub game_type: mcanvil.GameType
+    pub difficulty: mcanvil.Difficulty
+    pub hardcore: bool
+}
+
+/// `Main.createNewWorldData`: the level data of a world nobody has been in. Set `packs` and
+/// `features` once the data packs are chosen.
+pub fn NewWorld.level(n: NewWorld) -> mcanvil.LevelData {
+    mcanvil.LevelData {
+        name: n.name.clone(),
+        game_type: n.game_type,
+        difficulty: mcanvil.DifficultySettings { difficulty: n.difficulty, hardcore: n.hardcore, locked: false },
+        commands: false,
+        time: 0,
+        spawn: mcanvil.Spawn { dimension: "minecraft:overworld", x: 0, y: 0, z: 0, yaw: 0.0f32, pitch: 0.0f32 },
+        initialized: false,
+        brands: [],
+        modded: false,
+        removed_features: [],
+        history: [],
+        player: .None,
+        packs: .None,
+        features: mcanvil.VANILLA_FEATURES,
+    }
+}
+
+/// A world's folder, locked, and what its level.dat says. Load the data packs next, then call
+/// `begin`, and make the `Store` of the folder.
+pub struct OpenWorld {
+    pub folder: mcanvil.WorldFolder
+    /// None for a new world: take `NewWorld.level`.
+    pub level: Option<mcanvil.LevelData>
+}
+
+/// Opens the world `name` in the folder `universe`, new or not, and keeps other servers out of it.
+/// Fails with why the server can't start; the folder is then let go and nothing in it is lost.
+/// An upgrade of a big old world can take long.
+pub fn open_world(universe: str, name: str, options: OpenOptions, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<mcfix.UpgradeNote>) -> Result<OpenWorld, str> needs { std.sys.Fs, std.sys.Clock } {
+    let folder = mcanvil.WorldFolder.open(universe, name, mut lines)?
+    match read_world(mut folder, options, mut lines, mut notes) {
+        .Ok(level) => .Ok(OpenWorld { folder, level: level.clone() }),
+        .Err(why) => {
+            folder.close()
+            .Err(why.clone())
+        },
+    }
+}
+
+fn read_world(mut folder: mcanvil.WorldFolder, options: OpenOptions, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<mcfix.UpgradeNote>) -> Result<Option<mcanvil.LevelData>, str> needs { std.sys.Fs, std.sys.Clock } {
+    check_format(folder, options.format)?
+    if !folder.has_level() { return .Ok(.None) }
+    let wall = std.sys.Clock.wall()
+    let now = std.time.local(wall) catch { std.sys.IoError { .. } => std.time.utc(wall) }
+    let .Some(data) = folder.load_level(now, mut lines) else {
+        return .Err("Failed to load world data. World files may be corrupted. Shutting down.")
+    }
+    match mcanvil.openable(data)? {
+        .Yes => {},
+        .Old => return .Err("This world must be opened in an older version (like 1.6.4) to be safely converted"),
+        .Incompatible => return .Err("This world was created by an incompatible version."),
+    }
+    let version = mcanvil.data_version(data)
+    if version > mcanvil.DATA_VERSION {
+        return .Err("This world was saved by a newer version of the game (data version $version, this server has ${mcanvil.DATA_VERSION}). Opening it would lose what is new in it, so it was left as it is.")
+    }
+    if version < mcanvil.DATA_VERSION && !options.upgrade {
+        return .Err("This world was saved by an older version of the game (data version $version, this server has ${mcanvil.DATA_VERSION}) and upgrading is turned off. It was left as it is.")
+    }
+    let fixed = mcfix.fix_world(mut folder, data, wall.ns / 1_000_000, mut lines, mut notes)?
+    .Ok(.Some(mcanvil.LevelData.parse(fixed)))
+}
+
+/// Writes level.dat as the server starts, `Main`'s `saveDataTag`; the one before it becomes
+/// `level.dat_old`. False if it couldn't, with the reason in `lines`: nothing can be saved then.
+pub fn OpenWorld.begin(w: OpenWorld, level: mcanvil.LevelData, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    w.folder.save_level(level.write(std.sys.Clock.wall().ns / 1_000_000), mut lines)
+}
+
+// Refuses chunks in the other format, which would look like a world without any: the server would
+// generate new ones beside them.
+fn check_format(folder: mcanvil.WorldFolder, wanted: Format) -> Result<(), str> needs { std.sys.Fs } {
+    if mcanvil.fs_exists(folder.resource(mcstore.CONVERT_MARKER)) {
+        return .Err("This world is the unfinished result of a conversion. Run the conversion again to finish it, or open the world it was made from.")
+    }
+    let other = if wanted == .Vanilla { ".mcs" } else { ".mca" }
+    let found: Option<str> = .None
+    for top in ["region", "DIM-1/region", "DIM1/region"] { if found.is_none() { found = region_file(folder.resource(top), other) } }
+    if found.is_none() { found = find_regions(folder.resource("dimensions"), other, 0) }
+    let .Some(file) = found else { return .Ok(()) }
+    let (is, asked) = if wanted == .Vanilla { ("bmc's compact format", "vanilla's") } else { ("vanilla's format", "bmc's compact format") }
+    .Err("This world has chunks in $is ($file), but the config asks for $asked. Convert the world or change the config; nothing was touched.")
+}
+
+// The deepest a dimension's ID can reasonably nest folders.
+const DEEPEST: u64 = 16
+
+fn find_regions(dir: str, ending: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > DEEPEST { return .None }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        let path = mcanvil.path_join(dir, e.name)
+        if e.name == "region" { if region_file(path, ending) is .Some(f) { return .Some(f.clone()) } }
+        if e.kind is .Dir { if find_regions(path, ending, depth + 1) is .Some(f) { return .Some(f.clone()) } }
+    }
+    .None
+}
+
+fn region_file(dir: str, ending: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for e in entries { if e.name.starts_with("r.") && e.name.ends_with(ending) { return .Some(mcanvil.path_join(dir, e.name)) } }
+    .None
+}

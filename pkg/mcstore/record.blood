@@ -1,0 +1,75 @@
+// A chunk record: what a region file holds for one chunk. FORMAT.md, "Chunk record".
+namespace mcstore
+
+/// Compresses payloads into records and back, reusing its memory. Pure: no file access.
+pub struct Packer {
+    priv enc: std.compress.zstd.CompressScratch
+    priv dec: std.compress.zstd.DecompressScratch
+    priv frame: Vec<u8>
+}
+
+/// A packer with empty buffers.
+pub fn Packer.new() -> Packer {
+    Packer {
+        enc: std.compress.zstd.CompressScratch.new(),
+        dec: std.compress.zstd.DecompressScratch.new(),
+        frame: Vec.new(),
+    }
+}
+
+/// Compresses `payload`, saved at `saved_at`, into a record in `out`, replacing its contents.
+pub fn Packer.pack(mut p: Packer, payload: [u8], saved_at: u32, mut out: std.bytes.Bytes) fails { StoreError } {
+    if payload.len() == 0 || payload.len() > MAX_CHUNK_PAYLOAD {
+        fail StoreError.new(.TooLarge, "chunk payload of ${payload.len()} bytes")
+    }
+    p.frame.clear()
+    let _ = std.compress.zstd.compress_with_scratch_into(payload, mut p.enc, mut p.frame)
+    if p.frame.len() + RECORD_HEADER_BYTES > MAX_CHUNK_RECORD {
+        fail StoreError.new(.TooLarge, "chunk record exceeds $MAX_CHUNK_RECORD bytes")
+    }
+    out.clear()
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(saved_at)
+    out.push_u64_le(record_sum(p.frame.view_of(), payload.len(), saved_at))
+    out.push_bytes(p.frame.view_of())
+}
+
+/// The checksum of a frame covers the record's header too.
+fn record_sum(frame: [u8], len: u64, saved_at: u32) -> u64 {
+    std.hash.xxh64(frame, (saved_at.to_u64() << 32) | len)
+}
+
+/// Checks a record's length and checksum without decompressing it. Returns the payload's length
+/// and when it was saved.
+pub fn inspect_record(record: [u8], cx: i32, cz: i32) -> (u64, u32) fails { StoreError } {
+    if record.len() <= RECORD_HEADER_BYTES {
+        fail StoreError.at(.Truncated, cx, cz, "chunk record of ${record.len()} bytes")
+    }
+    let r = std.bytes.Reader.new(record)
+    let len = rd_u32_le(mut r, cx, cz)?.to_u64()
+    let saved_at = rd_u32_le(mut r, cx, cz)?
+    let sum = rd_u64_le(mut r, cx, cz)?
+    if record_sum(record[RECORD_HEADER_BYTES..], len, saved_at) != sum {
+        fail StoreError.at(.ChecksumMismatch, cx, cz, "chunk checksum mismatch")
+    }
+    if len == 0 || len > MAX_CHUNK_PAYLOAD {
+        fail StoreError.at(.TooLarge, cx, cz, "chunk record declares a payload of $len bytes")
+    }
+    (len, saved_at)
+}
+
+/// Verifies `record`, then decompresses it into `out`, replacing its contents. The checksum
+/// covers the declared length, which bounds the output. Returns when it was saved.
+pub fn Packer.unpack(mut p: Packer, record: [u8], mut out: Vec<u8>, cx: i32, cz: i32) -> u32 fails { StoreError } {
+    let (len, saved_at) = inspect_record(record, cx, cz)?
+    out.clear()
+    let got = try {
+        std.compress.zstd.decompress_with_scratch_into(record[RECORD_HEADER_BYTES..], len, mut p.dec, mut out)?
+    } catch {
+        _ => fail StoreError.at(.Compression, cx, cz, "zstd decode failed"),
+    }
+    if got != len || out.len() != len {
+        fail StoreError.at(.CorruptPayload, cx, cz, "record gives ${out.len()} bytes, not $len")
+    }
+    saved_at
+}

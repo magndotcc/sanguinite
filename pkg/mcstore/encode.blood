@@ -1,0 +1,323 @@
+// Turns a chunk into its payload, the bytes that are then compressed. FORMAT.md, "Chunk payload".
+namespace mcstore
+
+/// Flag bit: the payload holds light.
+const FLAG_LIGHT: u8 = 1
+/// Flag bit: `light_correct`.
+const FLAG_LIGHT_CORRECT: u8 = 2
+/// Flag bit: `partial`.
+const FLAG_PARTIAL: u8 = 4
+
+/// `extra` of a full chunk outside every structure: `{structures:{References:{},starts:{}}}`.
+pub const PLAIN_EXTRA: [u8; 40] = b"\x0a\x0a\x00\x0astructures\x0a\x00\x0aReferences\x00\x0a\x00\x06starts\x00\x00\x00"
+
+/// Encodes chunks into payloads. It owns a file's string table, the names already looked up, and
+/// all working memory, so after a few chunks encoding allocates nothing. Use one per file and
+/// thread, always with the same `NameLookup`.
+pub struct Encoder {
+    /// The file's string table; encoding adds the names a chunk needs.
+    pub table: StringTable
+    priv state_sid: Vec<u32>
+    priv biome_sid: Vec<u32>
+    priv blocks: LayerEnc
+    priv biomes: LayerEnc
+    priv heights: Heights
+    priv light: Lights
+    priv scratch: StreamScratch
+    priv streams: std.bytes.Bytes
+}
+
+/// An encoder for a new file.
+pub fn Encoder.new() -> Encoder {
+    Encoder.with_table(StringTable.new())
+}
+
+/// An encoder that continues an existing file's string table.
+pub fn Encoder.with_table(move table: StringTable) -> Encoder {
+    Encoder {
+        table, state_sid: Vec.filled(65536, 0u32), biome_sid: Vec.filled(65536, 0u32),
+        blocks: LayerEnc.new(), biomes: LayerEnc.new(), heights: Heights.new(),
+        light: Lights.new(), scratch: StreamScratch.new(), streams: std.bytes.Bytes.new(),
+    }
+}
+
+/// Encodes `data` into `out`, replacing its contents. No file access. On failure the string table
+/// is as it was.
+pub fn Encoder.encode_into<N: NameLookup>(
+    mut e: Encoder,
+    data: StoredChunk,
+    names: N,
+    mut out: std.bytes.Bytes,
+) fails { StoreError } {
+    let before = e.table.checkpoint()
+    try {
+        out.clear()
+        encode_body(mut e, data, names, mut out)?
+    } catch {
+        err => {
+            if e.table.len() != before {
+                e.table.rollback(before)
+                e.state_sid.items.fill(0)
+                e.biome_sid.items.fill(0)
+            }
+            fail annotate_chunk(err, data.chunk.x, data.chunk.z)
+        },
+    }
+}
+
+/// Encodes `data` to a new buffer.
+pub fn Encoder.encode<N: NameLookup>(mut e: Encoder, data: StoredChunk, names: N) -> Vec<u8> fails { StoreError } {
+    let out = std.bytes.Bytes.with_capacity(16384)
+    e.encode_into(data, names, mut out)?
+    out.into_vec()
+}
+
+priv fn intern_id<N: NameLookup>(mut table: StringTable, names: N, kind: NameKind, id: u32) -> u32 fails { StoreError } {
+    match NameLookup.name_of(names, kind, id) {
+        .Some(name) => table.intern(name)?,
+        .None => {
+            let what: ErrorKind = if kind is .BlockState { .UnknownBlock } else if kind is .Biome { .UnknownBiome } else { .UnknownName }
+            fail StoreError.new(what, "no name for ${kind.word()} $id")
+        },
+    }
+}
+
+/// Makes sure that every id of `ids` has its string id in `sids`.
+priv fn resolve_sids<N: NameLookup>(
+    mut table: StringTable,
+    names: N,
+    kind: NameKind,
+    ids: Vec<u16>,
+    mut sids: Vec<u32>,
+) fails { StoreError } {
+    for id in ids {
+        if sids[id.to_u64()] == 0 {
+            let sid = intern_id(mut table, names, kind, id.to_u32())?
+            sids[id.to_u64()] = sid + 1
+        }
+    }
+}
+
+priv fn encode_body<N: NameLookup>(mut e: Encoder, data: StoredChunk, names: N, mut out: std.bytes.Bytes) fails { StoreError } {
+    let c: view mcworld.Chunk = data.chunk
+    let n = c.sections.len()
+    if n == 0 || n > MAX_SECTIONS || c.world_height.to_i64() != n.to_i64() * 16 {
+        fail StoreError.new(.InvalidChunk, "$n sections do not make a world ${c.world_height} blocks high")
+    }
+    if c.block_light.len() != n || c.sky_light.len() != n {
+        fail StoreError.new(.InvalidChunk, "the chunk needs one block and one sky light section for each of its $n sections")
+    }
+    if data.light_absent.len() != 0 && data.light_absent.len() != n {
+        fail StoreError.new(.InvalidChunk, "light_absent must be empty or have $n entries")
+    }
+    if data.status.len() > MAX_STATUS_LEN {
+        fail StoreError.new(.TooLarge, "chunk status is longer than $MAX_STATUS_LEN bytes")
+    }
+
+    e.blocks.begin(n)
+    e.biomes.begin(n)
+    for s in c.sections {
+        add_blocks(mut e.blocks, s.blocks)
+        add_biomes(mut e.biomes, s.biomes)
+    }
+    e.blocks.close_group()
+    e.biomes.close_group()
+    resolve_sids(mut e.table, names, .BlockState, e.blocks.entries, mut e.state_sid)?
+    resolve_sids(mut e.table, names, .Biome, e.biomes.entries, mut e.biome_sid)?
+    let status = e.table.intern(data.status)?
+
+    out.push_byte(PAYLOAD_VERSION)
+    out.push_byte((if data.save_light { FLAG_LIGHT } else { 0u8 }) | (if data.light_correct { FLAG_LIGHT_CORRECT } else { 0u8 }) |
+        (if data.partial { FLAG_PARTIAL } else { 0u8 }))
+    out.push_byte(match c.dimension {
+        .Overworld => 0u8,
+        .Nether => 1u8,
+        .End => 2u8,
+    })
+    put_signed(mut out, c.x.to_i64())
+    put_signed(mut out, c.z.to_i64())
+    put_signed(mut out, c.world_min_y.to_i64())
+    put_varint(mut out, n)
+    put_signed(mut out, data.data_version.to_i64())
+    put_signed(mut out, data.last_update)
+    put_signed(mut out, data.inhabited_time)
+    put_varint(mut out, status.to_u64())
+    e.blocks.put_meta(e.state_sid, mut out)
+    e.biomes.put_meta(e.biome_sid, mut out)
+    put_heights(mut e.heights, e.blocks, c, data.heightmaps, mut out)
+    put_ticks(mut e.table, names, .Block, c.block_ticks, mut out)?
+    put_ticks(mut e.table, names, .Fluid, c.fluid_ticks, mut out)?
+    put_block_entities(mut e.table, names, c, mut out)?
+    put_varint(mut out, data.post_processing.len())
+    for list in data.post_processing {
+        put_varint(mut out, list.len())
+        let last: i64 = 0
+        for v in list {
+            put_signed(mut out, v.to_i64() - last)
+            last = v.to_i64()
+        }
+    }
+    let plain_extra = std.slice.eq(data.extra.view_of(), PLAIN_EXTRA)
+    if data.extra.len() > MAX_OPAQUE_BYTES || data.exact.len() > MAX_OPAQUE_BYTES {
+        fail StoreError.new(.TooLarge, "a chunk's extra NBT exceeds $MAX_OPAQUE_BYTES bytes")
+    }
+    put_varint(mut out, if plain_extra { 1 } else if data.extra.len() == 0 { 0 } else { data.extra.len() + 1 })
+    put_varint(mut out, data.exact.len())
+
+    put_varint(mut out, e.blocks.flat_n)
+    put_varint(mut out, e.blocks.mixed_n)
+    put_varint(mut out, e.blocks.unused.len())
+    put_varint(mut out, e.biomes.flat_n)
+    put_varint(mut out, e.biomes.mixed_n)
+    put_varint(mut out, e.biomes.unused.len())
+    e.streams.clear()
+    if data.save_light {
+        put_light(mut e.light, c.block_light, data, 1, mut e.scratch, mut out, mut e.streams)
+        put_light(mut e.light, c.sky_light, data, 2, mut e.scratch, mut out, mut e.streams)
+    }
+    out.push_bytes(e.blocks.unused.view_of())
+    e.blocks.put_streams(false, mut e.scratch, mut out)
+    out.push_bytes(e.biomes.unused.view_of())
+    e.biomes.put_streams(true, mut e.scratch, mut out)
+    out.push_bytes(e.streams.view_of())
+    for b in c.block_entities {
+        out.push_bytes(b.data.view_of())
+    }
+    if !plain_extra {
+        out.push_bytes(data.extra.view_of())
+    }
+    out.push_bytes(data.exact.view_of())
+    if out.len() > MAX_CHUNK_PAYLOAD {
+        fail StoreError.new(.TooLarge, "chunk payload exceeds $MAX_CHUNK_PAYLOAD bytes")
+    }
+}
+
+priv fn add_blocks(mut e: LayerEnc, p: mcworld.BlockPalette) {
+    if p.is_single() {
+        e.add_uniform(p.palette_entry(0))
+    } else if p.is_direct() {
+        p.decode_into(mut e.wide)
+        e.add_wide()
+    } else {
+        e.add_packed(p.words_view(), p.palette_view(), p.word_bits().to_u64())
+    }
+}
+
+priv fn add_biomes(mut e: LayerEnc, p: mcworld.BiomePalette) {
+    if p.is_single() {
+        e.add_uniform(p.palette_entry(0))
+    } else if p.is_direct() {
+        p.decode_into(mut e.wide)
+        e.add_wide()
+    } else {
+        e.add_packed(p.words_view(), p.palette_view(), p.word_bits().to_u64())
+    }
+}
+
+/// Heightmaps: which kinds exist, which are learnt, the kinds each block entry counts for, then
+/// the words of the others.
+@overflow(wrap)
+priv fn put_heights(mut t: Heights, blocks: LayerEnc, c: mcworld.Chunk, present: u8, mut out: std.bytes.Bytes) {
+    let kinds = present & 63
+    let bits = mcworld.heightmap_bits_for(c.world_height).to_u64()
+    let wanted: u8 = 0
+    for k in 0..HEIGHT_KINDS {
+        let bit = 1u8 << k.to_u8()
+        if kinds & bit != 0 && t.load(k, c.heightmaps.by_id(k.to_i32()), bits) {
+            wanted |= bit
+        }
+    }
+    let learnt = t.explain(blocks, wanted)
+    out.push_byte(kinds)
+    out.push_byte(learnt)
+    if learnt != 0 {
+        out.push_bytes(t.at_top.view_of())
+    }
+    for k in 0..HEIGHT_KINDS {
+        let bit = 1u8 << k.to_u8()
+        if kinds & bit != 0 && learnt & bit == 0 {
+            let m = c.heightmaps.by_id(k.to_i32())
+            for i in 0..(256 + 64 / bits - 1) / (64 / bits) {
+                out.push_u64_le(m.raw_word(i))
+            }
+        }
+    }
+}
+
+/// One kind of scheduled tick, field by field.
+@overflow(wrap)
+priv fn put_ticks<N: NameLookup>(
+    mut table: StringTable,
+    names: N,
+    kind: NameKind,
+    ticks: Vec<mcworld.ScheduledTick>,
+    mut out: std.bytes.Bytes,
+) fails { StoreError } {
+    if ticks.len() > MAX_TICKS {
+        fail StoreError.new(.TooLarge, "chunk has more than $MAX_TICKS scheduled ticks")
+    }
+    put_varint(mut out, ticks.len())
+    let last: i64 = 0
+    for t in ticks {
+        put_signed(mut out, t.y.to_i64() - last)
+        last = t.y.to_i64()
+    }
+    for t in ticks { put_signed(mut out, t.x.to_i64()) }
+    for t in ticks { put_signed(mut out, t.z.to_i64()) }
+    for t in ticks { put_signed(mut out, t.delay.to_i64()) }
+    for t in ticks { put_signed(mut out, t.priority.to_i64()) }
+    let known: Option<(u32, u32)> = .None
+    for t in ticks {
+        let sid: u32 = 0
+        if known is .Some(k) && k.0 == t.type_id {
+            sid = k.1
+        } else {
+            sid = intern_id(mut table, names, kind, t.type_id)?
+            known = .Some((t.type_id, sid))
+        }
+        put_varint(mut out, sid.to_u64())
+    }
+}
+
+/// Block entities without their NBT, which goes to the end of the payload.
+priv fn put_block_entities<N: NameLookup>(mut table: StringTable, names: N, c: mcworld.Chunk, mut out: std.bytes.Bytes) fails { StoreError } {
+    if c.block_entities.len() > MAX_BLOCK_ENTITIES {
+        fail StoreError.new(.TooLarge, "chunk has more than $MAX_BLOCK_ENTITIES block entities")
+    }
+    put_varint(mut out, c.block_entities.len())
+    for b in c.block_entities {
+        if b.data.len() > MAX_BLOCK_ENTITY_BYTES {
+            fail StoreError.new(.TooLarge, "block entity at ${b.x} ${b.y} ${b.z} exceeds $MAX_BLOCK_ENTITY_BYTES bytes")
+        }
+        let sid = intern_id(mut table, names, .BlockEntity, b.type_id)?
+        put_varint(mut out, sid.to_u64())
+        put_signed(mut out, b.x.to_i64())
+        put_signed(mut out, b.y.to_i64())
+        put_signed(mut out, b.z.to_i64())
+        put_varint(mut out, b.data.len())
+    }
+}
+
+/// One kind of light: a tag a section, from the one below the world to the one above it, to
+/// `meta`, and the bytes to `streams`. `absent` is this kind's bit in `light_absent`.
+priv fn put_light(
+    mut t: Lights,
+    sections: Vec<mcworld.LightSection>,
+    data: StoredChunk,
+    absent: u8,
+    mut scratch: StreamScratch,
+    mut meta: std.bytes.Bytes,
+    mut streams: std.bytes.Bytes,
+) {
+    t.begin(sections.len() + 2)
+    meta.push_byte(if data.outer_light(false, absent) is .Some(s) { t.add(s) } else { LIGHT_ABSENT })
+    for i in 0..sections.len() {
+        if data.lacks_light(i, absent) {
+            meta.push_byte(LIGHT_ABSENT)
+        } else {
+            meta.push_byte(t.add(sections[i]))
+        }
+    }
+    meta.push_byte(if data.outer_light(true, absent) is .Some(s) { t.add(s) } else { LIGHT_ABSENT })
+    put_masks(mut t.bytes, t.n * LIGHT_BYTES, mut scratch, mut streams)
+}

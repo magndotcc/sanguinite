@@ -1,0 +1,460 @@
+// Runs a compiled Java pattern over a text. Java's nodes call each other, which overflows its
+// stack on long texts; here what is still to be done after a node is kept in a list instead.
+namespace mcanvil
+
+// How many steps may still be taken, and whether one was wanted when there were none. A run that
+// stops for that gives false, which then says nothing about the text.
+priv struct StepBudget {
+    left: u64,
+    out: bool,
+}
+
+priv fn take_steps(mut b: StepBudget, n: u64) -> bool {
+    if n > b.left {
+        b.left = 0
+        b.out = true
+        return false
+    }
+    b.left -= n
+    true
+}
+
+// What to do at `node` once what it called has an answer. The numbers are its own.
+@derive(Copy)
+priv struct Frame {
+    node: i32,
+    phase: u32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    e: i32,
+    f: i32,
+}
+
+priv struct Matching {
+    // The text in UTF-16, as Java counts it.
+    text: Vec<u16>,
+    to: i32,
+    // Whether the match must end where the text does.
+    whole: bool,
+    groups: Vec<i32>,
+    locals: Vec<i32>,
+    // For each loop that can, the places known to lead nowhere.
+    seen: Vec<Vec<u64>>,
+    // Where the last part matched by itself ended.
+    last: i32,
+    behind_to: i32,
+    frames: Vec<Frame>,
+}
+
+@derive(Copy, Eq)
+priv enum Doing {
+    // Try `node` at `i`.
+    Call
+    // `ok` is the answer for what was called last.
+    Answer
+    CurlyLeast
+    CurlyMost
+    CurlyMore
+    CurlyLess
+    GroupLeast
+    GroupMost
+    GroupMore
+    GroupLess
+    GroupRest
+}
+
+// Where the run is.
+@derive(Copy)
+priv struct Spot {
+    doing: Doing,
+    node: i32,
+    i: i32,
+    ok: bool,
+    j: i32,
+    k: i32,
+    // The least turns to go back to, and the group before the loop.
+    floor: i32,
+    old_from: i32,
+    old_to: i32,
+}
+
+fn Matching.new(p: JavaPattern, text: str, whole: bool) -> Matching {
+    let units = std.utf16.utf8_to_utf16(text)
+    Matching {
+        to: units.len().to_i32(),
+        text: units,
+        whole,
+        groups: Vec.filled(p.groups * 2, -1),
+        locals: Vec.filled(p.locals, -1),
+        seen: Vec.filled(p.seen, Vec.new()),
+        last: 0,
+        behind_to: 0,
+        frames: Vec.new(),
+    }
+}
+
+priv fn unit_at(text: [u16], i: i32) -> u32 { text[i.to_u64()].to_u32() }
+
+priv fn units_of(c: u32) -> i32 { if c >= 0x10000 { 2 } else { 1 } }
+
+/// `Character.codePointAt`.
+priv fn char_at(text: [u16], i: i32) -> u32 {
+    let a = unit_at(text, i)
+    if a < 0xd800 || a > 0xdbff || i.to_u64() + 1 >= text.len() { return a }
+    let b = unit_at(text, i + 1)
+    if b < 0xdc00 || b > 0xdfff { a } else { 0x10000 + (a - 0xd800) * 1024 + (b - 0xdc00) }
+}
+
+/// `Character.codePointBefore`.
+priv fn char_before(text: [u16], i: i32) -> u32 {
+    let b = unit_at(text, i - 1)
+    if b < 0xdc00 || b > 0xdfff || i < 2 { return b }
+    let a = unit_at(text, i - 2)
+    if a < 0xd800 || a > 0xdbff { b } else { 0x10000 + (a - 0xd800) * 1024 + (b - 0xdc00) }
+}
+
+priv fn set_of(p: JavaPattern, set: u32) -> [CharRange] {
+    let s = p.sets[set.to_u64()]
+    p.ranges[s.at..s.at + s.len]
+}
+
+priv fn push_frame(mut m: Matching, node: i32, phase: u32, a: i32, b: i32) {
+    m.frames.push(Frame { node, phase, a, b, c: 0, d: 0, e: 0, f: 0 })
+}
+
+priv fn go_to(mut at: Spot, node: i32, i: i32) {
+    at.doing = .Call
+    at.node = node
+    at.i = i
+}
+
+priv fn answer(mut at: Spot, ok: bool) {
+    at.doing = .Answer
+    at.ok = ok
+}
+
+/// Whether the pattern matches from `from` on.
+priv fn run_from(p: JavaPattern, mut m: Matching, from: i32, mut budget: StepBudget) -> bool {
+    m.frames.clear()
+    let at = Spot { doing: .Call, node: p.root, i: from, ok: false, j: 0, k: 0, floor: 0, old_from: 0, old_to: 0 }
+    loop {
+        if budget.out { return false }
+        match at.doing {
+            .Call => {
+                if !take_steps(mut budget, 1) { return false }
+                try_node(p, mut m, mut at, mut budget)
+            },
+            .Answer => {
+                if m.frames.len() == 0 { return at.ok }
+                let f = m.frames[m.frames.len() - 1]
+                m.frames.truncate(m.frames.len() - 1)
+                resume_node(p, mut m, mut at, f, mut budget)
+            },
+            .CurlyLeast | .CurlyMost | .CurlyMore | .CurlyLess => {
+                let kind = p.nodes[at.node.to_u64()].kind
+                if kind is .Curly(c) { curly_step(p, mut m, mut at, c) }
+            },
+            _ => {
+                let kind = p.nodes[at.node.to_u64()].kind
+                if kind is .GroupCurly { loop_of, group, .. } { group_step(p, mut m, mut at, loop_of, group) }
+            },
+        }
+    }
+}
+
+priv fn try_node(p: JavaPattern, mut m: Matching, mut at: Spot, mut budget: StepBudget) {
+    let node = at.node
+    let i = at.i
+    let n = p.nodes[node.to_u64()]
+    match n.kind {
+        .Accept => {
+            m.last = i
+            answer(mut at, true)
+        },
+        .Last => {
+            let ok = !m.whole || i == m.to
+            if ok { m.last = i }
+            answer(mut at, ok)
+        },
+        .BehindEnd => answer(mut at, i == m.behind_to),
+        .One(set) => {
+            if i >= m.to { return answer(mut at, false) }
+            let c = char_at(m.text, i)
+            if has_char(set_of(p, set), c) { go_to(mut at, n.next, i + units_of(c)) } else { answer(mut at, false) }
+        },
+        .Run { set, least } => {
+            let chars = set_of(p, set)
+            let end = i
+            let count: i32 = 0
+            while end < m.to {
+                let c = char_at(m.text, end)
+                if !has_char(chars, c) { break }
+                end += units_of(c)
+                count += 1
+            }
+            if !take_steps(mut budget, count.to_u64()) { return }
+            if count < least { return answer(mut at, false) }
+            m.frames.push(Frame { node, phase: 0, a: end, b: count, c: i, d: 0, e: 0, f: 0 })
+            go_to(mut at, n.next, end)
+        },
+        .Slice { at: first, len, fold } => {
+            let end = i
+            for k in 0..len.to_u64() {
+                if end >= m.to { return answer(mut at, false) }
+                let c = char_at(m.text, end)
+                let want = p.letters[first + k]
+                let same = c == want || (match fold {
+                    .Exact => false,
+                    .Ascii => ascii_lower(c) == want,
+                    .Unicode => fold_of(p.cases, c) == want,
+                })
+                if !same { return answer(mut at, false) }
+                end += units_of(c)
+                if !take_steps(mut budget, 1) { return }
+            }
+            go_to(mut at, n.next, end)
+        },
+        .GroupHead(local) => {
+            push_frame(mut m, node, 0, m.locals[local], 0)
+            m.locals[local] = i
+            go_to(mut at, n.next, i)
+        },
+        .GroupTail { local, group } => {
+            if m.locals[local] < 0 {
+                m.last = i
+                return answer(mut at, true)
+            }
+            push_frame(mut m, node, 0, m.groups[group], m.groups[group + 1])
+            m.groups[group] = m.locals[local]
+            m.groups[group + 1] = i
+            go_to(mut at, n.next, i)
+        },
+        .Maybe { atom, how } => {
+            push_frame(mut m, node, if how is .Lazy { 2 } else { 0 }, i, 0)
+            go_to(mut at, if how is .Lazy { n.next } else { atom }, i)
+        },
+        .Curly(_) => {
+            at.j = 0
+            at.doing = .CurlyLeast
+        },
+        .GroupCurly { local, group, .. } => {
+            m.frames.push(Frame { node, phase: 0, a: m.locals[local], b: m.groups[group], c: m.groups[group + 1], d: 0, e: 0, f: 0 })
+            m.locals[local] = -1
+            at.j = 0
+            at.doing = .GroupLeast
+        },
+        .Branch { list, join } => try_choice(p, mut m, mut at, node, list, join, 0, i),
+        .Join => go_to(mut at, n.next, i),
+        .Loop { .. } => try_loop(p, mut m, mut at, mut budget),
+        .LoopStart(around) => start_loop(p, mut m, mut at, around),
+        .Ahead { cond, .. } => {
+            push_frame(mut m, node, 0, i, 0)
+            go_to(mut at, cond, i)
+        },
+        .Behind { cond, most, least, pairs, .. } => {
+            let far = if pairs { units_back(m.text, i, most, mut budget) } else { most }
+            let near = if pairs { units_back(m.text, i, least, mut budget) } else { least }
+            let stop = std.num.max(i.wrapping_sub(far), 0)
+            let first = i.wrapping_sub(near)
+            m.frames.push(Frame { node, phase: 0, a: i, b: first, c: stop, d: m.behind_to, e: 0, f: 0 })
+            m.behind_to = i
+            if first < stop || first > m.to { return answer(mut at, false) }
+            go_to(mut at, cond, first)
+        },
+        .BackRef { group, fold } => {
+            let from = if group < m.groups.len() { m.groups[group] } else { -1 }
+            if from < 0 { return answer(mut at, false) }
+            let len = m.groups[group + 1] - from
+            if len > m.to - i { return answer(mut at, false) }
+            if !take_steps(mut budget, len.to_u64()) { return }
+            if same_text(p, m.text, from, i, len, fold) { go_to(mut at, n.next, i + len) } else { answer(mut at, false) }
+        },
+        .LineEnding => {
+            let c = if i < m.to { unit_at(m.text, i) } else { 0 }
+            if c == 13 && i + 1 < m.to && unit_at(m.text, i + 1) == 10 {
+                push_frame(mut m, node, 0, i + 1, 0)
+                return go_to(mut at, n.next, i + 2)
+            }
+            if (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029 { go_to(mut at, n.next, i + 1) } else { answer(mut at, false) }
+        },
+        .Grapheme => {
+            if i >= m.to { return answer(mut at, false) }
+            let end = grapheme_end(p.graphemes, m.text, i, m.to)
+            if take_steps(mut budget, (end - i).to_u64()) { go_to(mut at, n.next, end) }
+        },
+        _ => {
+            if stands_at(p, m, n.kind, i, mut budget) { go_to(mut at, n.next, i) } else { answer(mut at, false) }
+        },
+    }
+}
+
+// Whether a node that takes no text holds at `i`.
+priv fn stands_at(p: JavaPattern, m: Matching, kind: NodeKind, i: i32, mut budget: StepBudget) -> bool {
+    match kind {
+        // A search starts at 0, which is also where `\G` stands.
+        .Begin | .LastMatch => i == 0,
+        .End => i == m.to,
+        .LineBegin => {
+            if i == m.to { return false }
+            if i == 0 { return true }
+            let before = unit_at(m.text, i - 1)
+            line_end(before) && !(before == 13 && unit_at(m.text, i) == 10)
+        },
+        .UnixLineBegin => i != m.to && (i == 0 || unit_at(m.text, i - 1) == 10),
+        .Dollar(lines) => {
+            if i >= m.to { return true }
+            let c = unit_at(m.text, i)
+            if !lines && i < m.to - 1 && !(i == m.to - 2 && c == 13 && unit_at(m.text, i + 1) == 10) { return false }
+            line_end(c) && !(c == 10 && i > 0 && unit_at(m.text, i - 1) == 13)
+        },
+        .UnixDollar(lines) => i >= m.to || (unit_at(m.text, i) == 10 && (lines || i == m.to - 1)),
+        .WordEdge { wanted, unicode } => {
+            let before = i > 0 && in_word(p, m.text, char_before(m.text, i), i - 1, unicode, mut budget)
+            let after = i < m.to && in_word(p, m.text, char_at(m.text, i), i, unicode, mut budget)
+            (before != after) == wanted
+        },
+        .GraphemeEdge => {
+            if i == 0 || i >= m.to { return true }
+            let before = unit_at(m.text, i - 1)
+            let after = unit_at(m.text, i)
+            if before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff { return false }
+            if m.last >= m.to { return true }
+            let edge = grapheme_end(p.graphemes, m.text, m.last, m.to)
+            let _ = take_steps(mut budget, (edge - m.last).to_u64())
+            edge <= i
+        },
+        _ => false,
+    }
+}
+
+// Whether `\b` takes `c` for part of a word: a mark is one after a letter or digit. `i` is where
+// it is, or its second half.
+priv fn in_word(p: JavaPattern, text: [u16], c: u32, i: i32, unicode: bool, mut budget: StepBudget) -> bool {
+    if c < 128 { return ascii_letter(c) || ascii_digit(c) || c == '_' }
+    if unicode && has_char(p.words, c) { return true }
+    if !has_char(p.marks, c) { return false }
+    let x = i
+    while x >= 0 {
+        let d = char_at(text, x)
+        if has_char(p.bases, d) { return true }
+        if !has_char(p.marks, d) || !take_steps(mut budget, 1) { return false }
+        x -= 1
+    }
+    false
+}
+
+priv fn same_text(p: JavaPattern, text: [u16], from: i32, to: i32, len: i32, fold: Folding) -> bool {
+    if fold is .Exact {
+        for k in 0..len { if unit_at(text, from + k) != unit_at(text, to + k) { return false } }
+        return true
+    }
+    let left = len
+    let a = from
+    let b = to
+    let k: i32 = 0
+    while k < left {
+        // Java counts characters here, and the last may reach past the group.
+        if a.to_u64() >= text.len() || b.to_u64() >= text.len() { return false }
+        let x = char_at(text, b)
+        let y = char_at(text, a)
+        let same = x == y || (match fold {
+            .Unicode => upper_of(p.cases, x) == upper_of(p.cases, y) || fold_of(p.cases, x) == fold_of(p.cases, y),
+            _ => ascii_lower(x) == ascii_lower(y),
+        })
+        if !same { return false }
+        b += units_of(x)
+        a += units_of(y)
+        if x >= 0x10000 { left -= 1 }
+        k += 1
+    }
+    true
+}
+
+// How many units the `n` characters before `i` take, or less than nothing for those after it if
+// `n` is, as Java's count of a lookbehind may be after it wrapped.
+priv fn units_back(text: [u16], i: i32, n: i32, mut budget: StepBudget) -> i32 {
+    let x = i
+    let left = n.to_i64()
+    if left <= 0 {
+        while left < 0 && x.to_u64() < text.len() && take_steps(mut budget, 1) {
+            x += units_of(char_at(text, x))
+            left += 1
+        }
+        return x - i
+    }
+    while left > 0 && x > 0 && take_steps(mut budget, 1) {
+        x -= units_of(char_before(text, x))
+        left -= 1
+    }
+    i - x
+}
+
+// Goes on at the node of `f`, which now knows whether what it called matched.
+priv fn resume_node(p: JavaPattern, mut m: Matching, mut at: Spot, f: Frame, mut budget: StepBudget) {
+    let n = p.nodes[f.node.to_u64()]
+    let ok = at.ok
+    match n.kind {
+        .Run { least, .. } => {
+            if ok || f.b == least { return }
+            let end = std.num.max(f.c, f.a - units_of(char_before(m.text, f.a)))
+            m.frames.push(Frame { node: f.node, phase: 0, a: end, b: f.b - 1, c: f.c, d: 0, e: 0, f: 0 })
+            go_to(mut at, n.next, end)
+        },
+        .GroupHead(local) => m.locals[local] = f.a,
+        .GroupTail { group, .. } => if !ok {
+            m.groups[group] = f.a
+            m.groups[group + 1] = f.b
+        },
+        .Maybe { atom, how } => match how {
+            .Greedy => {
+                if f.phase == 1 {
+                    if !ok { go_to(mut at, n.next, f.a) }
+                } else if ok {
+                    push_frame(mut m, f.node, 1, f.a, 0)
+                    go_to(mut at, n.next, m.last)
+                } else {
+                    go_to(mut at, n.next, f.a)
+                }
+            },
+            .Lazy => {
+                if f.phase == 2 {
+                    if ok { return }
+                    push_frame(mut m, f.node, 3, f.a, 0)
+                    go_to(mut at, atom, f.a)
+                } else if ok {
+                    go_to(mut at, n.next, m.last)
+                }
+            },
+            .Possessive => go_to(mut at, n.next, if ok { m.last } else { f.a }),
+            .Atomic => if ok { go_to(mut at, n.next, m.last) },
+        },
+        .Curly(c) => curly_answer(p, mut m, mut at, f, c),
+        .GroupCurly { loop_of, local, group } => group_answer(p, mut m, mut at, f, loop_of, local, group),
+        .Branch { list, join } => if !ok { try_choice(p, mut m, mut at, f.node, list, join, f.b + 1, f.a) },
+        .Loop { .. } => loop_answer(p, mut m, mut at, f, mut budget),
+        .Ahead { wanted, .. } => if ok == wanted { go_to(mut at, n.next, f.a) } else { answer(mut at, false) },
+        .Behind { cond, wanted, pairs, .. } => {
+            if !ok && f.b > f.c {
+                let back = if pairs { units_of(char_before(m.text, f.b)) } else { 1 }
+                if f.b - back >= f.c {
+                    m.frames.push(Frame { node: f.node, phase: 0, a: f.a, b: f.b - back, c: f.c, d: f.d, e: 0, f: 0 })
+                    return go_to(mut at, cond, f.b - back)
+                }
+            }
+            m.behind_to = f.d
+            if ok == wanted { go_to(mut at, n.next, f.a) } else { answer(mut at, false) }
+        },
+        .LineEnding => if !ok { go_to(mut at, n.next, f.a) },
+        _ => {},
+    }
+}
+
+// Tries the choices of a branch from the `k`th on.
+priv fn try_choice(p: JavaPattern, mut m: Matching, mut at: Spot, node: i32, list: u64, join: i32, k: i32, i: i32) {
+    if k.to_u64() >= p.choices[list].len() { return answer(mut at, false) }
+    push_frame(mut m, node, 0, i, k)
+    let atom = p.choices[list][k.to_u64()]
+    go_to(mut at, if atom < 0 { p.nodes[join.to_u64()].next } else { atom }, i)
+}

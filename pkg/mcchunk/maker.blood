@@ -1,0 +1,157 @@
+// What every worker reads and none changes: the generators, the structures and the block facts.
+namespace mcchunk
+
+/// Why a dimension can't be made from the data there is.
+pub struct NotMade {
+    pub why: str
+}
+
+/// One dimension.
+pub struct World {
+    /// As it was added: "minecraft:overworld".
+    pub name: str
+    pub gen: mcgen.WorldGen
+    /// Where structures go, if the world has any.
+    pub sites: Option<mcstruct.Sites>
+    /// The level's, which can be more than its generator fills.
+    pub min_y: i32
+    pub height: i32
+    pub sky: bool
+    /// The order its biomes give their features, if the maker has any.
+    pub order: Option<mcfeat.StepOrder>
+}
+
+/// Everything generation needs, for all dimensions.
+pub struct Maker {
+    pub facts: Facts
+    pub library: Option<mcstruct.Library>
+    /// Chunks name their dimension by its place here.
+    pub worlds: Vec<World>
+    /// What there is to place, once `load_features` has read it.
+    pub features: Option<FeatureSet>
+    /// Whether chunks are decorated. Those that aren't don't wait for their neighbours.
+    pub decorated: bool
+}
+
+/// A data pack's features and what placing them reads.
+pub struct FeatureSet {
+    pub features: mcfeat.Features
+    pub blocks: mcblock.Blocks
+    pub facts: mcfeat.RegionFacts
+    /// The features structures' pools place, if there is a library.
+    pub pools: Option<mcstruct.PoolFeatures>
+}
+
+/// A maker without dimensions. `library` is what structures.dat holds; without it, or with
+/// `generate-structures` off, no structures are made.
+pub fn Maker.new(d: mcdata.Dataset, move library: Option<mcstruct.Library>) -> Maker fails { NotMade } {
+    let biomes = mcgen.Biomes.new(d) catch { mcgen.Unreadable { why } => fail NotMade { why: why } }
+    let facts = Facts.new(d, biomes.names.len().to_u32()) catch { mcworld.TooManyLightClasses { .. } => fail NotMade { why: "block states have too many kinds of light" } }
+    Maker { facts: move facts, library: move library, worlds: [], features: .None, decorated: false }
+}
+
+/// Reads the features of a data pack. Call it before `add`.
+pub fn Maker.load_features(mut m: Maker, pack: mcgen.PackFiles, d: mcdata.Dataset) fails { NotMade } {
+    let set = read_features(m.library, pack, d) catch {
+        mcgen.Unreadable { why } => fail NotMade { why: "features: $why" },
+        mcblock.BadBlocks { what } => fail NotMade { why: "features: $what" },
+    }
+    m.features = .Some(move set)
+    m.decorated = true
+}
+
+priv fn read_features(library: Option<mcstruct.Library>, pack: mcgen.PackFiles, d: mcdata.Dataset) -> FeatureSet fails { mcgen.Unreadable, mcblock.BadBlocks } {
+    let c = mcfeat.Reader.new(pack.clone(), mcgen.GenBlocks.new(d)?, mcblock.Blocks.new(d)?, mcgen.Biomes.new(d)?)
+    for id in pack.templates.keys() {
+        let bytes = pack.template(id) ?? continue
+        let nbt = mcnbt.read_named(bytes[0..bytes.len()], TEMPLATE_MAX) catch { _ => fail mcgen.Unreadable { why: "template `$id` is not NBT" } }
+        let .Some(tag) = nbt.tag.as_compound() else { fail mcgen.Unreadable { why: "template `$id` is not a compound" } }
+        c.templates.insert(id.clone(), mcfeat.read_template(c.b, c.blocks, tag))
+    }
+    let features = mcfeat.Features.load(d, mut c)?
+    let pools: Option<mcstruct.PoolFeatures> = .None
+    if library is .Some(l) { pools = .Some(mcstruct.PoolFeatures.load(l, mut features, mut c)?) }
+    let facts = mcfeat.RegionFacts.new(c.b)
+    FeatureSet { features: move features, blocks: c.b.clone(), facts: move facts, pools: move pools }
+}
+
+/// The most memory a template's NBT may take.
+const TEMPLATE_MAX: u64 = 1 << 28
+
+/// Adds a dimension of the `normal` world preset for a seed and returns its number. The strongholds'
+/// places are found here, which takes a moment in the overworld.
+pub fn Maker.add(mut m: Maker, pack: mcgen.PackFiles, d: mcdata.Dataset, name: str, seed: u64) -> u8 needs { std.tasks.Tasks } fails { NotMade } {
+    let made = read_world(m.library, m.features, pack, d, name, seed) catch {
+        mcgen.Unreadable { why } => fail NotMade { why: "$name: $why" },
+        mcgen.Thrown { exception, message } => fail NotMade { why: "$name: $exception: $message" },
+        std.json.Bad { .. } => fail NotMade { why: "$name: damaged JSON" },
+    }
+    m.worlds.push(move made)
+    (m.worlds.len() - 1).to_u8()
+}
+
+priv fn read_world(library: Option<mcstruct.Library>, features: Option<FeatureSet>, pack: mcgen.PackFiles, d: mcdata.Dataset, name: str, seed: u64) -> World needs { std.tasks.Tasks } fails { mcgen.Unreadable, mcgen.Thrown, std.json.Bad } {
+    let preset = pack.find("worldgen/world_preset", "minecraft:normal") ?? fail mcgen.Unreadable { why: "no world preset" }
+    let doc = std.json.Doc.parse(preset)?
+    let dimension = mcgen.field_of(mcgen.field_of(doc.root(), "dimensions")?, name)?
+    let generator = mcgen.field_of(dimension, "generator")?
+    let kind_text = pack.find("dimension_type", mcgen.read_id(mcgen.field_of(dimension, "type")?)?) ?? fail mcgen.Unreadable { why: "no dimension type" }
+    let kind = std.json.Doc.parse(kind_text)?
+    let min_y = mcgen.read_i32(mcgen.field_of(kind.root(), "min_y")?)?
+    let height = mcgen.read_i32(mcgen.field_of(kind.root(), "height")?)?
+    if height < 16 || height % 16 != 0 || min_y % 16 != 0 || height > 4064 { fail mcgen.Unreadable { why: "a height that isn't whole sections" } }
+    let sky = mcgen.read_bool(mcgen.field_of(kind.root(), "has_skylight")?)?
+    let blocks = mcgen.GenBlocks.new(d)?
+    let biomes = mcgen.Biomes.new(d)?
+    let parts = mcgen.GenParts.read(pack, blocks, biomes, mcgen.read_id(mcgen.field_of(generator, "settings")?)?, mcgen.field_of(generator, "biome_source")?)?
+    let gen = mcgen.WorldGen.build(pack, move blocks, move biomes, move parts, seed)?
+    let sites: Option<mcstruct.Sites> = .None
+    if library is .Some(l) {
+        let s = mcstruct.Sites.new(l, gen, min_y, height)
+        find_rings(l, gen, mut s)?
+        sites = .Some(move s)
+    }
+    let order: Option<mcfeat.StepOrder> = .None
+    if features is .Some(f) { order = .Some(f.features.order(gen.source.possible())?) }
+    World { order: move order, name: name.clone(), gen: move gen, sites: move sites, min_y: min_y, height: height, sky: sky }
+}
+
+/// How many tasks share the ring searches of a dimension, about 130 of them.
+const RING_TASKS: u64 = 16
+
+/// `Sites.find_rings` with its searches shared out: they don't depend on each other.
+priv fn find_rings(l: mcstruct.Library, gen: mcgen.WorldGen, mut s: mcstruct.Sites) needs { std.tasks.Tasks } fails { mcgen.Thrown } {
+    let searches = s.ring_searches(l)
+    if searches.len() == 0 {
+        let w = mcgen.GenWorker.new()
+        s.find_rings(l, gen, mut w)?
+        return
+    }
+    let tasks: Vec<u64> = []
+    for i in 0..RING_TASKS { tasks.push(i) }
+    let found = std.tasks.par_map_dynamic(tasks, 1, { task => try search_rings(l, gen, searches, task) })
+    for one in found {
+        if one is .Err(e) { fail e.clone() }
+    }
+    for set in s.possible.clone() {
+        if !(l.sets[set.to_u64()].layout is .Rings { .. }) { continue }
+        let chunks: Vec<(i32, i32)> = []
+        for i in 0..searches.len() {
+            if searches[i].set != set { continue }
+            if found[i % RING_TASKS] is .Ok(places) { chunks.push(places[i / RING_TASKS]) }
+        }
+        s.set_rings(set, move chunks)
+    }
+}
+
+/// Every 16th search from `first`.
+priv fn search_rings(l: mcstruct.Library, gen: mcgen.WorldGen, searches: [mcstruct.RingSearch], first: u64) -> Vec<(i32, i32)> fails { mcgen.Thrown } {
+    let out: Vec<(i32, i32)> = []
+    let w = mcgen.GenWorker.new()
+    let i = first
+    while i < searches.len() {
+        out.push(mcstruct.ring_search(l, gen, mut w, searches[i].clone())?)
+        i += RING_TASKS
+    }
+    out
+}

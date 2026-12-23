@@ -1,0 +1,192 @@
+// The whole pipeline on threads, as a server runs it.
+namespace mcchunk
+
+/// A worker that places vanilla's features, or scribbles.
+fn test_worker(ports: Ports, m: Maker, real: bool) {
+    if real { make_chunks(ports, m, FeatureDecorator.new()) } else { make_chunks(ports, m, Scribbler { done: 0 }) }
+}
+
+/// Makes an area with a number of workers and returns the hashes by `x` then `z`.
+fn hashes_with(m: Maker, real: bool, dims: u8, workers: u64, x: i32, z: i32, side: i32) -> Vec<u64> needs { std.tasks.Tasks } {
+    let ports = Ports.new(workers)
+    ports.limits.as_asked = false
+    let n = (side * side).to_u64()
+    let out: Vec<u64> = Vec.filled(n * dims.to_u64(), 0u64)
+    let refused = false
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { plan_chunks(ports, m) })
+        for _ in 0..workers { tasks.push_linear(fork { test_worker(ports, m, real) }) }
+        for dim in 0u8..dims {
+            for i in 0..n {
+                // Another order for each number of workers.
+                let at = ((i * 7 + workers) % n).to_i32()
+                refused = !ports.want(dim, x + at / side, z + at % side, .Full, (i % 5).to_u32()) || refused
+            }
+        }
+        for _ in 0..out.len() {
+            let .Some(made) = ports.wait() else { break }
+            out[made.dim.to_u64() * n + ((made.x - x) * side + made.z - z).to_u64()] = made_hash(made.outcome)
+        }
+        ports.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    ports.release()
+    assert !refused
+    out
+}
+
+/// Compares what a number of workers make with the plain way, in the first `dims` of `picked`.
+fn same_as_plain(picked: [u64], workers: u64, x: i32, z: i32, side: i32) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, mcgen.BadPacked, mcdata.Error, mcstruct.DataError, NotMade, mcgen.Thrown } {
+    let m = test_maker(picked, true, true)?
+    let plain: Vec<u64> = []
+    let scribe = Scribbler { done: 0 }
+    for dim in 0..picked.len() { plain.append_cloned(plain_hashes(m, mut scribe, dim, x, z, side)?) }
+    for i in 1..plain.len() { assert plain[i] != plain[0] && plain[i] != 0 }
+    assert hashes_with(m, false, picked.len().to_u8(), workers, x, z, side) == plain
+}
+
+test "1 worker makes the same chunks as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { same_as_plain([1, 2], 1, 5, -3, 3)? }
+}
+
+test "2 workers make the same chunks as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { same_as_plain([1, 2], 2, 5, -3, 3)? }
+}
+
+test "8 workers make the same chunks as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { same_as_plain([1, 2], 8, 5, -3, 3)? }
+}
+
+test "24 workers make the same chunks as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { same_as_plain([1, 2], 24, 5, -3, 3)? }
+}
+
+test "24 workers make the same overworld as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { same_as_plain([0], 24, 100, 57, 2)? }
+}
+
+test "vanilla's features come out the same from 8 threads as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+        let pack = mcgen.PackFiles.read_packed(read_fixture("mcgen/mcgen.dat")?.view_of())?
+        let m = Maker.new(d, .None)?
+        m.load_features(pack, d)?
+        let _ = m.add(pack, d, "minecraft:overworld", 20261223)?
+        let one = FeatureDecorator.new()
+        let plain = plain_hashes(m, mut one, 0, 30, 30, 2)?
+        for i in 1..plain.len() { assert plain[i] != plain[0] && plain[i] != 0 }
+        assert hashes_with(m, true, 1, 8, 30, 30, 2) == plain
+        // And there are features: without them the chunks are others.
+        let bare = test_maker([0], false, false)?
+        let without = plain_hashes(bare, mut one, 0, 30, 30, 2)?
+        for i in 0..plain.len() { assert without[i] != plain[i] }
+    }
+}
+
+/// Counts the pieces that placing changes.
+struct Counted {
+    real: FeatureDecorator
+    changes: u64
+}
+
+impl Decorator for Counted {
+    fn decorate(mut d: Counted, m: Maker, dim: u64, mut nine: Vec<Proto>, near: NearStarts, mut changes: Vec<mcstruct.PieceChange>) fails { mcgen.Thrown } {
+        d.real.decorate(m, dim, mut nine, near, mut changes)?
+        d.changes += changes.len()
+    }
+}
+
+/// Structures of vanilla's own, placed by 8 threads and the plain way, around the first start of one of
+/// `kinds` that is found. That pieces changed shows that they were placed.
+fn structures_same(name: str, kinds: [mcstruct.Kind], side: i32) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, mcgen.BadPacked, mcdata.Error, mcstruct.DataError, NotMade, mcgen.Thrown } {
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let pack = mcgen.PackFiles.read_packed(read_fixture("mcgen/mcgen.dat")?.view_of())?
+    let m = Maker.new(d, .Some(mcstruct.load(read_fixture("mcstruct/structures.dat")?.view_of(), d)?))?
+    m.load_features(pack, d)?
+    let _ = m.add(pack, d, name, 20261223)?
+    let found: Option<(i32, i32)> = .None
+    let starter = mcstruct.StartWorker.new()
+    if m.library is .Some(l) && m.worlds[0].sites is .Some(sites) {
+        for i in 0i32..6400 {
+            if found.is_some() { break }
+            for s in mcstruct.create_starts(l, m.worlds[0].gen, sites, mut starter, i / 80, i % 80)? {
+                for kind in kinds {
+                    if l.structures[s.structure.to_u64()].kind == kind { found = .Some((i / 80, i % 80)) }
+                }
+            }
+        }
+    }
+    assert found.is_some()
+    let at = found ?? (0, 0)
+    let x = at.0 - side / 2
+    let z = at.1 - side / 2
+    let one = Counted { real: FeatureDecorator.new(), changes: 0 }
+    let plain = plain_hashes(m, mut one, 0, x, z, side)?
+    dbg("$name: a start at ${at.0}, ${at.1}, ${one.changes} pieces changed")
+    assert one.changes > 0
+    assert hashes_with(m, true, 1, 8, x, z, side) == plain
+}
+
+test "a fortress comes out the same from 8 threads as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { structures_same("minecraft:the_nether", [.Fortress], 4)? }
+}
+
+test "a shipwreck or temple comes out the same from 8 threads as the plain way" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { structures_same("minecraft:overworld", [.Shipwreck, .DesertPyramid, .JungleTemple, .SwampHut, .OceanRuin], 2)? }
+}
+
+/// A worker of a server that keeps its chunks.
+fn saving_worker(ports: Ports, m: Maker, shelf: std.sync.Mutex<Shelf>) needs { std.sys.Fs, std.sys.Clock } {
+    provide { SavedChunks.Shelved(shelf) } { go_on_with_chunks(ports, m, Scribbler { done: 0 }) }
+}
+
+/// Makes the columns `from` to `to` of an area of `side` by `side` chunks at 0, 0 on threads, saves what
+/// is finished and then all that isn't, and says how many chunks were as in `plain`.
+fn columns_on_threads(m: Maker, shelf: std.sync.Mutex<Shelf>, workers: u64, from: i32, to: i32, side: i32, plain: [u64]) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let ports = Ports.new(workers)
+    ports.limits.as_asked = false
+    ports.saves = true
+    let right: u64 = 0
+    let flushed = false
+    let lost = false
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { plan_chunks(ports, m) })
+        for _ in 0..workers { tasks.push_linear(fork { saving_worker(ports, m, shelf) }) }
+        for x in from..to {
+            for z in 0..side { lost = !ports.want(0, x, z, .Full, z.to_u32()) || lost }
+        }
+        for _ in 0..(to - from) * side {
+            let .Some(made) = ports.wait() else { break }
+            let Made { dim: _, x, z, outcome } = move made
+            if move outcome is .Full { chunk, rest } {
+                if full_hash(chunk, rest) == plain[(x * side + z).to_u64()] { right += 1 }
+                let done = SavedChunk { status: SAVED_FULL, chunk: chunk, worldgen_heights: [], noise_biomes: [], rest: rest }
+                shelf.with { s => s.chunks.insert(place_key(x, z), move done) }
+            }
+        }
+        lost = !ports.flush() || lost
+        if ports.wait() is .Some(last) { flushed = last.outcome is .Flushed }
+        ports.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    ports.release()
+    assert flushed && !lost
+    right
+}
+
+test "8 workers that share what is saved go on where others stopped, and make the same chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([2], true, true)?
+        let scribe = Scribbler { done: 0 }
+        let plain = plain_hashes(m, mut scribe, 0, 0, 0, 5)?
+        let shelf = std.sync.Mutex.new(Shelf.new())
+        let first = columns_on_threads(m, shelf, 8, 0, 2, 5, plain)
+        let half_made = shelf.with { s => s.saves }
+        let second = columns_on_threads(m, shelf, 8, 2, 5, 5, plain)
+        let shelved = std.sync.Mutex.into_inner(move shelf)
+        assert first == 10 && second == 15
+        assert half_made > 20 && shelved.loads > 20
+    }
+}

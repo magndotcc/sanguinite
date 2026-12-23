@@ -1,0 +1,208 @@
+// How a map in a hand paints what is around its holder (`MapItem.update`), sixteen columns apart each tick.
+namespace mcmap
+
+/// The world as a map looks at it. `enter` comes before the questions about a chunk.
+pub trait MapLand {
+    /// Goes to a chunk and tells whether there is one. Vanilla loads it if it must.
+    fn enter(mut w: Self, chunk_x: i32, chunk_z: i32) -> bool
+    /// The highest block that isn't air in a column of that chunk (`WORLD_SURFACE`), below the world's least height for none.
+    fn top(w: Self, x: i32, z: i32) -> i32
+    /// The state of a block in it.
+    fn state(w: Self, x: i32, y: i32, z: i32) -> i32
+    /// The banner somewhere, for marks whose banner may be gone.
+    fn banner(w: Self, at: Pos) -> Option<BannerSeen>
+}
+
+/// The colours of all block states, looked up once.
+pub struct Palette {
+    // By state: its colour, that of its fluid instead where a fluid covers it, and whether it has a fluid.
+    plain: Vec<u8>
+    wet: Vec<u8>
+    fluid: Vec<bool>
+    bedrock: u8
+    dirt: u8
+    stone: u8
+}
+
+const WATER: u8 = 12
+
+/// `MapColor.Brightness`.
+const LOW: u8 = 0
+const NORMAL: u8 = 1
+const HIGH: u8 = 2
+const LOWEST: u8 = 3
+
+fn shade(color: u8, light: u8) -> u8 { (color << 2) | light }
+
+priv fn color_named(d: mcdata.Dataset, block: str) -> u8 {
+    match mcdata.block_find(d, block) { .Some(b) => mcdata.state_map_color(d, mcdata.block_default_state(d, b)), .None => 0 }
+}
+
+/// Reads the colours of all states.
+pub fn Palette.load(d: mcdata.Dataset) -> Palette {
+    let p = Palette {
+        plain: [], wet: [], fluid: [], bedrock: color_named(d, "minecraft:bedrock"), dirt: color_named(d, "minecraft:dirt"), stone: color_named(d, "minecraft:stone")
+    }
+    let water = color_named(d, "minecraft:water")
+    let lava = color_named(d, "minecraft:lava")
+    let fluids = mcdata.registry_find(d, "minecraft:fluid")
+    for s in 0..mcdata.block_states_count(d) {
+        let plain = mcdata.state_map_color(d, s)
+        let f = mcdata.state_fluid(d, s)
+        p.plain.push(plain)
+        p.fluid.push(f.id != 0)
+        // `getCorrectStateForFluidBlock`: what stands in a fluid shows only if its top is whole.
+        if f.id == 0 || mcdata.state_is_face_sturdy(d, s, 1, mcdata.SUPPORT_FULL) { p.wet.push(plain); continue }
+        let hot = match fluids { .Some(r) => mcdata.registry_entry_name(d, r, f.id.to_u16()).ends_with("lava"), .None => false }
+        p.wet.push(if hot { lava } else { water })
+    }
+    p
+}
+
+@inline
+fn Palette.at(p: Palette, state: i32) -> u64 { if state >= 0 && state.to_u64() < p.plain.len() { state.to_u64() } else { 0 } }
+
+// The banner marks in a column whose banner is no longer what the mark says.
+fn Map.check_banners<W: MapLand>(mut m: Map, w: W, x: i32, z: i32) {
+    let gone: Vec<str> = []
+    let c = m.banners.cursor()
+    while m.banners.advance(mut c) {
+        let b: view Banner = m.banners.entries[c.at].val
+        if b.pos.x != x || b.pos.z != z { continue }
+        let same = match MapLand.banner(w, b.pos) { .Some(now) => now.color == b.color && sent_name(now.name) == b.sent, .None => false }
+        if !same { gone.push(m.banners.entries[c.at].key.clone()) }
+    }
+    for key in gone {
+        let _ = m.banners.remove(key)
+        m.unmark(key)
+        m.dirty = true
+    }
+}
+
+// The colours in the area of one spot, by when they came.
+struct Tally {
+    colors: [u8; 64]
+    counts: [i32; 64]
+    len: u64
+}
+
+@inline
+@overflow(wrap)
+fn Tally.add(mut t: Tally, color: u8) {
+    for i in 0..t.len { if t.colors[i] == color { t.counts[i] += 1; return } }
+    if t.len < 64 {
+        t.colors[t.len] = color
+        t.counts[t.len] = 1
+        t.len += 1
+    }
+}
+
+// The commonest, the first to come of those that are as common.
+fn Tally.most(t: Tally) -> u8 {
+    let best: u64 = 0
+    for i in 1..t.len { if t.counts[i] > t.counts[best] { best = i } }
+    if t.len == 0 { 0 } else { t.colors[best] }
+}
+
+/// What a map does each tick in a hand of a player in its dimension, unless it is locked: it looks again at every
+/// sixteenth column around them, and at those beside one that changed. `x` and `z` are where the player is. `low` is
+/// the world's least height; under a `ceiling` maps show only noise.
+@overflow(wrap)
+pub fn Map.scan<W: MapLand>(mut m: Map, mut w: W, p: Palette, player: i32, name: str, x: f64, z: f64, low: i32, ceiling: bool) {
+    let scale = 1i32 << m.scale.to_i32()
+    let at_x = floor_int(x - m.center_x.to_f64()) / scale + 64
+    let at_y = floor_int(z - m.center_z.to_f64()) / scale + 64
+    let radius = 128 / scale
+    if ceiling { radius /= 2 }
+    let h = m.holder(player, name)
+    m.holders[h].step += 1
+    let step = m.holders[h].step
+    let near = radius * radius
+    let clear = (radius - 2) * (radius - 2)
+    let area = scale * scale
+    let again = false
+    // The columns of spots with a banner in them, for the others not to look for any.
+    let bannered: [bool; 128] = [false; 128]
+    let c = m.banners.cursor()
+    while m.banners.advance(mut c) {
+        let b: view Banner = m.banners.entries[c.at].val
+        let ix = (b.pos.x - (m.center_x / scale - 64) * scale) >> m.scale.to_i32()
+        if ix >= 0 && ix < 128 { bannered[ix.to_u64()] = true }
+    }
+    let tally = Tally { colors: [0; 64], counts: [0; 64], len: 0 }
+    let chunk = (0i32, 0i32)
+    let known = false
+    let there = false
+    for ix in at_x - radius + 1..at_x + radius {
+        if ix & 15 != step & 15 && !again { continue }
+        again = false
+        if ix < 0 || ix >= 128 { continue }
+        let before: f64 = 0.0
+        for iy in std.num.max(at_y - radius - 1, -1)..std.num.min(at_y + radius, 128) {
+            let away = (ix - at_x) * (ix - at_x) + (iy - at_y) * (iy - at_y)
+            let from_x = (m.center_x / scale + ix - 64) * scale
+            let from_z = (m.center_z / scale + iy - 64) * scale
+            let now = (from_x >> 4, from_z >> 4)
+            if !known || now.0 != chunk.0 || now.1 != chunk.1 {
+                chunk = now
+                known = true
+                there = MapLand.enter(mut w, now.0, now.1)
+            }
+            if !there { continue }
+            let depth: i32 = 0
+            let height: f64 = 0.0
+            let color: u8 = 0
+            if ceiling {
+                let noise = from_x + from_z * 231871
+                noise = noise * noise * 31287121 + noise * 11
+                color = if (noise >> 20) & 1 == 0 { p.dirt } else { p.stone }
+                height = 100.0
+            } else {
+                tally.len = 0
+                for dx in 0..scale {
+                    for dz in 0..scale {
+                        let bx = from_x + dx
+                        let bz = from_z + dz
+                        let y = MapLand.top(w, bx, bz) + 1
+                        let seen = p.bedrock
+                        if y > low {
+                            let s: u64 = 0
+                            while true {
+                                y -= 1
+                                s = p.at(MapLand.state(w, bx, y, bz))
+                                if p.plain[s] != 0 || y <= low { break }
+                            }
+                            seen = p.plain[s]
+                            if y > low && p.fluid[s] {
+                                let under = y - 1
+                                while true {
+                                    let below = p.at(MapLand.state(w, bx, under, bz))
+                                    under -= 1
+                                    depth += 1
+                                    if under <= low || !p.fluid[below] { break }
+                                }
+                                seen = p.wet[s]
+                            }
+                        }
+                        if bannered[ix.to_u64()] { m.check_banners(w, bx, bz) }
+                        height += y.to_f64() / area.to_f64()
+                        tally.add(seen)
+                    }
+                }
+                color = tally.most()
+            }
+            depth /= area
+            let odd = (ix + iy) & 1
+            let light = NORMAL
+            if color == WATER {
+                let diff = depth.to_f64() * 0.1 + odd.to_f64() * 0.2
+                light = if diff < 0.5 { HIGH } else if diff > 0.9 { LOW } else { NORMAL }
+            } else {
+                let diff = (height - before) * 4.0 / (scale + 4).to_f64() + (odd.to_f64() - 0.5) * 0.4
+                light = if diff > 0.6 { HIGH } else if diff < -0.6 { LOW } else { NORMAL }
+            }
+            before = height
+            if iy >= 0 && away < near && (away <= clear || odd != 0) { if m.repaint(ix, iy, shade(color, light)) { again = true } }
+        }
+    }
+}

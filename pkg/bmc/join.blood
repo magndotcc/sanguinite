@@ -1,0 +1,174 @@
+// Entering and leaving the world: the packets of vanilla's `PlayerList.placeNewPlayer` and
+// `remove`, in their order.
+namespace bmc
+
+const INFO_ALL: u8 = 255
+/// `PlayerModelPart.HAT`.
+const MODEL_HAT: u8 = 64
+
+/// `placeNewPlayer` for `g.players[i]`, who is the last in the list.
+pub fn Game.place(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    let name = g.players[i].profile.name.clone()
+    let at = g.players[i].at
+    w.log("${name} logged in with entity id ${g.players[i].entity} at (${at.x}, ${at.y}, ${at.z})")
+    g.players[i].send_login(g.rules, g.level.w.spawn_info(), g.enforces_secure_chat(), g.level.w.rules)
+    g.send_recipes(i)
+    g.send_permission_level(i)
+    g.send_recipe_book(i)
+    g.show_scores(i)
+    w.log("${name} joined the game")
+    g.announce("multiplayer.player.joined", i)
+    g.players[i].teleport(at)
+    if !g.players[i].transferred { g.players[i].send_server_data(g.rules) }
+    // First the others to the new player, then the new player to everybody.
+    let others: Vec<u64> = []
+    for j in 0..i { others.push(j) }
+    g.send_info(i, others)
+    for j in 0..g.players.len() { g.send_info(j, [i]) }
+    let conn = g.players[i].conn
+    mctravel.level_info(mut g, conn, g.dim)
+    g.show_bars(i)
+    let chunk = at.chunk()
+    g.players[i].chunk = chunk
+    g.chunks.tickets.add_player(chunk, g.players[i].entity)
+    g.players[i].retrack(g.rules.view_distance)
+    g.players[i].menu.open(g.data, g.item_rules, mut g.players[i].items)
+    g.send_menu(i)
+    g.players[i].send_body()
+}
+
+/// Everything `placeNewPlayer` sends before the player gets a position.
+priv fn Player.send_login(mut p: Player, r: WorldRules, move spawn: mcplay.SpawnInfo, secure: bool, rules: GameRules) {
+    p.out.begin(mcplay.ID_LOGIN)
+    spawn.game_type = p.mode
+    let ok = try {
+        mcplay.encode_login(mut p.out.bytes, p.entity, r.hardcore, DIMENSIONS, r.max_players, r.view_distance, r.simulation_distance, rules.on(GR_REDUCED_DEBUG_INFO), !rules.on(GR_IMMEDIATE_RESPAWN), rules.on(GR_LIMITED_CRAFTING), spawn, r.online_mode, secure)?
+        true
+    } catch { _ => false }
+    p.out.finish_if(ok)
+    p.out.begin(mcplay.ID_CHANGE_DIFFICULTY)
+    mcplay.encode_change_difficulty(mut p.out.bytes, r.difficulty, false)
+    p.out.finish()
+    p.send_abilities()
+    p.out.begin(mcplay.ID_SET_HELD_SLOT)
+    mcplay.encode_set_held_slot(mut p.out.bytes, p.items.selected)
+    p.out.finish()
+}
+
+/// `onUpdateAbilities`.
+fn Player.send_abilities(mut p: Player) {
+    let flags: u8 = match p.mode {
+        1 => mcplay.ABILITY_INVULNERABLE | mcplay.ABILITY_MAY_FLY | mcplay.ABILITY_INSTABUILD,
+        3 => mcplay.ABILITY_INVULNERABLE | mcplay.ABILITY_MAY_FLY,
+        _ => 0,
+    }
+    if p.flying { flags |= mcplay.ABILITY_FLYING }
+    p.out.begin(mcplay.ID_PLAYER_ABILITIES)
+    mcplay.encode_player_abilities(mut p.out.bytes, flags, 0.05, 0.1)
+    p.out.finish()
+}
+
+priv fn Player.send_server_data(mut p: Player, r: WorldRules) {
+    p.out.begin(mcplay.ID_SERVER_DATA)
+    let ok = try { mcplay.encode_server_data(mut p.out.bytes, r.motd, !r.icon.is_empty(), r.icon)?; true } catch { _ => false }
+    p.out.finish_if(ok)
+}
+
+/// Health and experience, which vanilla sends in the first tick.
+pub fn Player.send_body(mut p: Player) {
+    p.out.begin(mcplay.ID_SET_HEALTH)
+    mcplay.encode_set_health(mut p.out.bytes, 20.0, 20, 5.0)
+    p.out.finish()
+    p.out.begin(mcplay.ID_SET_EXPERIENCE)
+    mcplay.encode_set_experience(mut p.out.bytes, 0.0, 0, 0)
+    p.out.finish()
+}
+
+/// Tells `g.players[to]` who `of` are, with everything the tab list shows.
+priv fn Game.send_info(mut g: Game, to: u64, of: [u64]) {
+    let body = std.mem.take(mut g.scratch)
+    body.clear()
+    body.push_byte(INFO_ALL)
+    mcwire.write_var_int(mut body, of.len().to_i32())
+    let ok = try {
+        for j in of { body.push_bytes(g.players[j].info_entry(INFO_ALL)?.view_of()[2..]) }
+        true
+    } catch { _ => false }
+    if ok { g.players[to].out.put(mcplay.ID_PLAYER_INFO_UPDATE, body) }
+    g.scratch = body
+}
+
+/// Tells everybody but `g.players[about]` a yellow line about them.
+priv fn Game.announce(mut g: Game, key: str, about: u64) {
+    let text = mctext.Component.translatable(key, [display_name(g.players[about].profile)]).color_named("yellow")
+    let nbt = text.to_nbt_bytes() catch { mctext.Error { .. } => return }
+    for j in 0..g.players.len() {
+        if j == about { continue }
+        g.players[j].tell(nbt, false)
+    }
+}
+
+/// `handleClientInformation`: the view distance may change, and the hat layer in the tab list.
+pub fn Game.take_client_information(mut g: Game, i: u64, info: mcproto.ClientInformation) {
+    let hat = (g.players[i].info.model_customisation & MODEL_HAT) != (info.model_customisation & MODEL_HAT)
+    g.players[i].info = info.clone()
+    g.players[i].retrack(g.rules.view_distance)
+    if !hat { return }
+    let body = g.players[i].info_entry(mcplay.PLAYER_INFO_UPDATE_HAT) catch { _ => return }
+    for p in mut g.players { p.out.put(mcplay.ID_PLAYER_INFO_UPDATE, body) }
+}
+
+/// `ServerGamePacketListenerImpl.removePlayerFromWorld` and `PlayerList.remove`.
+pub fn Game.leave_world(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    w.log("${g.players[i].profile.name} left the game")
+    g.announce("multiplayer.player.left", i)
+    if !g.players[i].trip.away {
+        g.chunks.tickets.remove_player(g.players[i].chunk, g.players[i].entity)
+        g.take_away(g.players[i].body)
+    }
+    g.forget_bars(g.players[i].conn)
+    let id = g.players[i].profile.id
+    for j in 0..g.players.len() {
+        if j == i { continue }
+        g.players[j].out.begin(mcplay.ID_PLAYER_INFO_REMOVE)
+        mcplay.encode_player_info_remove(mut g.players[j].out.bytes, [id])
+        g.players[j].out.finish()
+    }
+}
+
+/// The periodic `forceGameTimeSynchronization`: the time alone, without clocks.
+pub fn Game.sync_time(mut g: Game) {
+    let time = g.time
+    for p in mut g.players {
+        p.out.begin(mcplay.ID_SET_TIME)
+        mcplay.encode_set_time(mut p.out.bytes, time, [])
+        p.out.finish()
+    }
+}
+
+/// A `player_info_update` about this player alone: the actions, a count of one, then the entry.
+pub fn Player.info_entry(p: Player, actions: u8) -> std.bytes.Bytes fails { mcwire.Error } {
+    let properties: Vec<mcplay.PlayerProperty> = []
+    for q in p.profile.properties {
+        properties.push(mcplay.PlayerProperty { name: q.name.clone(), value: q.value.clone(), has_signature: q.signature is .Some(_), signature: match q.signature { .Some(s) => s.clone(), .None => "" } })
+    }
+    let session = mcproto.ChatSession { session_id: mcwire.Uuid { high: 0, low: 0 }, expires_at: 0, key: [], key_signature: [] }
+    if p.chat.chain is .Some(c) { session = c.session.clone() }
+    let b = std.bytes.Bytes.new()
+    mcplay.encode_player_info_update(mut b, actions, [mcplay.PlayerInfoEntry {
+        id: p.profile.id,
+        name: p.profile.name.clone(),
+        properties,
+        has_chat_session: p.chat.chain is .Some(_),
+        session_id: session.session_id,
+        expires_at: session.expires_at,
+        chat_key: session.key,
+        chat_key_signature: session.key_signature,
+        game_type: p.mode,
+        listed: p.info.allows_listing,
+        latency: p.latency_ms,
+        display_name: b"",
+        show_hat: (p.info.model_customisation & MODEL_HAT) != 0,
+    }])?
+    b
+}

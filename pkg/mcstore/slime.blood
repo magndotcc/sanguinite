@@ -1,0 +1,242 @@
+// Imports a Slime file, the one-file worlds of Slime World Manager and Advanced Slime Paper.
+// FORMAT.md, "Slime files".
+namespace mcstore
+
+/// Makes the new dimension folder `target` from the Slime file `file`: `region` in the format asked
+/// for, `entities` and `poi` as vanilla has them, and `SLIME_REST` for the world's own data, maps,
+/// and whatever else has no place. `target` must be missing or an empty folder. It appears whole
+/// or not at all; until then the work is in `<target>.importing`.
+///
+/// Reads versions 3 to 13. Fails for a damaged file: nothing of it is guessed or left out. Chunks
+/// of older game versions come out as vanilla had them then and need the game's upgrade.
+pub fn import_slime<N: NameLookup + std.Clone>(file: str, target: str, options: SlimeOptions, names: N) -> SlimeReport needs { std.sys.Fs } fails { StoreError } {
+    let .Some(st) = stat_of(file) else { fail io_error("cannot find $file") }
+    if st.len > MAX_PACKED_FILE { fail slime_error(.TooLarge, "${st.len} bytes") }
+    if mcanvil.fs_exists(target) && !is_empty_folder(target)? { fail StoreError.new(.BadFolder, "$target is there already") }
+    let work = "$target.importing"
+    if mcanvil.fs_exists(work) && !is_empty_folder(work)? && !mcanvil.fs_is_file("$work/$CONVERT_MARKER") {
+        fail StoreError.new(.BadFolder, "$work is in the way")
+    }
+    let data = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail io_error("cannot read $file") }
+    let f = SlimeFile.read(data)?
+
+    // The marker says that the folder is this function's to remove, so it comes first and goes last.
+    clear_work(work)?
+    ensure_dirs(work)?
+    std.sys.Fs.write("$work/$CONVERT_MARKER", b"slime".to_vec()) catch { std.sys.IoError { .. } => fail io_error("cannot write in $work") }
+    let _ = sync_file("$work/$CONVERT_MARKER")?
+    sync_parent_dir("$work/$CONVERT_MARKER")?
+    let saved_at = std.num.clamp(st.modified.ns / 1_000_000_000, 0, 0x7FFF_FFFF).to_u32()
+    let report = try { write_slime(f, "$work/world", options, KeepNames.new(names.clone()), saved_at)? } catch { e => {
+        clear_work(work) catch { StoreError { .. } => fail e }
+        fail e
+    } }
+    sync_tree("$work/world")?
+    if mcanvil.fs_exists(target) { remove_all(target)? }
+    move_file("$work/world", target)?
+    sync_parent_dir(target)?
+    clear_work(work)?
+    report
+}
+
+priv fn clear_work(work: str) needs { std.sys.Fs } fails { StoreError } {
+    if !mcanvil.fs_exists(work) { return }
+    remove_all("$work/world")?
+    sync_parent_dir("$work/world")?
+    remove_all(work)?
+}
+
+priv fn is_empty_folder(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !mcanvil.fs_is_dir(path) { return false }
+    let entries = std.sys.Fs.list_lossless(path) catch { std.sys.IoError { .. } => fail io_error("cannot list $path") }
+    entries.entries.is_empty() && entries.invalid.is_empty()
+}
+
+/// Waits until the disk has everything in the new folder, which is two levels deep.
+priv fn sync_tree(root: str) needs { std.sys.Fs } fails { StoreError } {
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => fail io_error("cannot list $root") }
+    for e in entries {
+        if e.kind is .Dir {
+            let inside = std.sys.Fs.list("$root/${e.name}") catch { std.sys.IoError { .. } => fail io_error("cannot list $root") }
+            for i in inside { let _ = sync_file("$root/${e.name}/${i.name}")? }
+            sync_parent_dir("$root/${e.name}/x")?
+        } else { let _ = sync_file("$root/${e.name}")? }
+    }
+    sync_parent_dir("$root/x")?
+}
+
+/// Tags in the order of the chunks they are in.
+priv struct ByChunk {
+    tags: Vec<mcnbt.Tag>
+    /// Chunk, and place in `tags`; sorted.
+    order: Vec<(i32, i32, u64)>
+    /// Of `tags`.
+    used: Vec<bool>
+}
+
+priv fn ByChunk.of(tags: Vec<mcnbt.Tag>, places: Vec<(i32, i32)>) -> ByChunk {
+    let order: Vec<(i32, i32, u64)> = [(places[i].0, places[i].1, i) for i in 0..places.len()]
+    order.sort()
+    ByChunk { tags: tags.clone(), order, used: Vec.filled(tags.len(), false) }
+}
+
+/// The tags of a chunk, in the file's order.
+priv fn ByChunk.take(mut b: ByChunk, x: i32, z: i32) -> Vec<mcnbt.Tag> {
+    let low: u64 = 0
+    let high = b.order.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if (b.order[mid].0, b.order[mid].1) < (x, z) { low = mid + 1 } else { high = mid }
+    }
+    let out: Vec<mcnbt.Tag> = Vec.new()
+    while low < b.order.len() && b.order[low].0 == x && b.order[low].1 == z {
+        let i = b.order[low].2
+        out.push(b.tags[i].clone())
+        b.used[i] = true
+        low += 1
+    }
+    out
+}
+
+/// Those no chunk took.
+priv fn ByChunk.rest(b: ByChunk) -> Vec<mcnbt.Tag> { [b.tags[i].clone() for i in 0..b.tags.len() if !b.used[i]] }
+
+/// The chunk of an entity: its `Pos`, or none that a chunk can have.
+priv fn entity_place(t: mcnbt.Tag) -> (i32, i32) {
+    let nowhere = (i32.MIN, i32.MIN)
+    let .Some(c) = t.as_compound() else { return nowhere }
+    let .Some(pos) = c.get_list("Pos") else { return nowhere }
+    if pos.len() != 3 { return nowhere }
+    let x = pos[0].as_double() ?? std.f64.NAN
+    let z = pos[2].as_double() ?? std.f64.NAN
+    if !(std.f64.abs(x) < 3.0e7) || !(std.f64.abs(z) < 3.0e7) { return nowhere }
+    (std.f64.floor(x / 16.0).to_i32(), std.f64.floor(z / 16.0).to_i32())
+}
+
+priv fn tile_place(t: mcnbt.Tag) -> (i32, i32) {
+    let nowhere = (i32.MIN, i32.MIN)
+    let .Some(c) = t.as_compound() else { return nowhere }
+    if c.get_int("x") is .Some(x) && c.get_int("z") is .Some(z) { return (x >> 4, z >> 4) }
+    nowhere
+}
+
+priv fn environment_of(extra: mcnbt.Compound) -> str {
+    let .Some(p) = extra.get_compound("properties") else { return "" }
+    let .Some(s) = p.get_string("environment") else { return "" }
+    if s.len() > MAX_STATUS_LEN { "" } else { "$s" }
+}
+
+/// Vanilla region files that are only made if something is in them.
+priv fn put_beside(folder: str, compression: mcanvil.Compression, chunks: Vec<(i32, i32, mcnbt.Compound)>, saved_at: u32) needs { std.sys.Fs } fails { StoreError } {
+    if chunks.is_empty() { return }
+    ensure_dirs(folder)?
+    let store = mcanvil.RegionStore.open(folder, compression, false)
+    let lines: Vec<mcanvil.LogLine> = Vec.new()
+    for (x, z, root) in chunks {
+        let bytes = nbt_bytes(root, x, z)?
+        store.write(x, z, bytes.view_of(), saved_at.to_i32(), mut lines) catch { e => fail chunk_error(e, x, z) }
+    }
+    store.close() catch { e => fail chunk_error(e, 0, 0) }
+}
+
+priv fn entity_root(data_version: i32, x: i32, z: i32, entities: Vec<mcnbt.Tag>) -> mcnbt.Compound {
+    let root = mcnbt.Compound.new()
+    root.put_int("DataVersion", data_version)
+    root.put_int_array("Position", [x, z])
+    root.put_list("Entities", entities.clone())
+    root
+}
+
+priv fn write_slime<N: NameLookup>(f: SlimeFile, work: str, options: SlimeOptions, move keep: KeepNames<N>, saved_at: u32) -> SlimeReport needs { std.sys.Fs } fails { StoreError } {
+    let environment = environment_of(f.extra)
+    let old = f.version < 10
+    let report = SlimeReport {
+        version: f.version, data_version: f.data_version, guessed_version: old, environment: environment.clone(),
+        chunks: f.chunks.len(), entities: f.entities.len(), maps: f.maps.len(), unused_bytes: f.unused_bytes,
+    }
+    let dimension: mcworld.Dimension = match environment { "nether" => .Nether, "the_end" => .End, _ => .Overworld }
+    let low = if old { 0 } else { options.min_section ?? (if dimension is .Overworld { -4 } else { 0 }) }
+    let count: u64 = 1
+    for s in f.chunks { count = std.num.max(count, s.sections) }
+    if low < -128 || low + count.to_i32() > 128 { fail slime_error(.InvalidChunk, "$count sections from section $low") }
+    let to = ConvertOptions { to: options.to, compression: options.compression, shapes: [("", WorldShape { dimension, min_section: low, sections: count })] }
+
+    let tiles = ByChunk.of(f.tiles, [tile_place(t) for t in f.tiles])
+    let entities = ByChunk.of(f.entities, [entity_place(t) for t in f.entities])
+
+    // Region by region, so that one file is open at a time.
+    let result = ItemResult.of(ConvertItem { rel: "", size: 0, modified: 0, at: .None })
+    ensure_dirs("$work/region")?
+    let next: u64 = 0
+    while next < f.chunks.len() {
+        let here = region_of(f.chunks[next])
+        let (rx, rz) = here
+        let out = RegionOut { store: Vec.new(), anvil: Vec.new() }
+        if options.to is .Mcstore {
+            out.store.push(RegionFile.open_with_options("$work/region/r.$rx.$rz.mcs", rx, rz, RegionOptions { sync: false })?)
+        } else {
+            out.anvil.push(mcanvil.RegionStore.open("$work/region", options.compression, false))
+        }
+        let with_entities: Vec<(i32, i32, mcnbt.Compound)> = Vec.new()
+        let with_poi: Vec<(i32, i32, mcnbt.Compound)> = Vec.new()
+        while next < f.chunks.len() && region_of(f.chunks[next]) == here {
+            let spot = f.chunks[next]
+            next += 1
+            let (x, z) = (spot.x, spot.z)
+            let own = tiles.take(x, z)
+            if old {
+                report.block_entities += own.len()
+                let root = old_chunk_nbt(f, spot, own, entities.take(x, z)) catch { e => fail StoreError.at(e.kind, x, z, e.detail) }
+                out.put(to, "region", ChunkIn { root, saved_at, partial: false }, x, z, mut keep, mut result)?
+                continue
+            }
+            let c = new_chunk_nbt(f, spot, low, own) catch { e => fail StoreError.at(e.kind, x, z, e.detail) }
+            report.block_entities += c.tiles
+            report.entities += c.entities.len()
+            if !c.entities.is_empty() { with_entities.push((x, z, entity_root(f.data_version, x, z, c.entities))) }
+            if !c.poi.is_empty() {
+                let root = mcnbt.Compound.new()
+                root.put_int("DataVersion", f.data_version)
+                root.put_compound("Sections", c.poi.clone())
+                with_poi.push((x, z, root))
+            }
+            out.put(to, "region", ChunkIn { root: c.root.clone(), saved_at, partial: false }, x, z, mut keep, mut result)?
+        }
+        if options.to is .Mcstore { let _ = out.store[0].flush(keep)? } else { out.anvil[0].close() catch { e => fail chunk_error(e, 0, 0) } }
+        put_beside("$work/entities", options.compression, with_entities, saved_at)?
+        put_beside("$work/poi", options.compression, with_poi, saved_at)?
+        report.regions += 1
+    }
+    // Version 10 keeps entities apart from the chunks; they may stand where no chunk is.
+    if !old {
+        let apart: Vec<(i32, i32, mcnbt.Compound)> = Vec.new()
+        let last = (i32.MIN, i32.MIN)
+        for i in 0..entities.order.len() {
+            let (x, z) = (entities.order[i].0, entities.order[i].1)
+            if (x, z) == last { continue }
+            last = (x, z)
+            let here = entities.take(x, z)
+            apart.push((x, z, entity_root(f.data_version, x, z, here)))
+        }
+        put_beside("$work/entities", options.compression, apart, saved_at)?
+    }
+    report.partial = result.partial
+    report.unknown_names = keep.added_names()
+
+    let rest = mcnbt.Compound.new()
+    rest.put_int("DataVersion", f.data_version)
+    if !f.extra.is_empty() { rest.put_compound("extra", f.extra.clone()) }
+    if !f.maps.is_empty() { rest.put_list("maps", f.maps.clone()) }
+    let lost = tiles.rest()
+    let gone = entities.rest()
+    report.outside = lost.len() + gone.len()
+    report.block_entities += lost.len()
+    if !lost.is_empty() { rest.put_list("block_entities", lost) }
+    if !gone.is_empty() { rest.put_list("entities", gone) }
+    if rest.len() > 1 {
+        let bytes = std.compress.gzip.compress(nbt_bytes(rest, 0, 0)?)
+        std.sys.Fs.write("$work/$SLIME_REST", bytes) catch { std.sys.IoError { .. } => fail io_error("cannot write $work/$SLIME_REST") }
+        report.has_rest = true
+    }
+    report
+}

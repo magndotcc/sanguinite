@@ -1,0 +1,259 @@
+// Paths and what is asked of the mob they are for, vanilla 26.4.1's Path, Node and Mob.
+namespace mcphys
+
+/// Defaults a seeker starts with.
+pub const DEFAULT_MAX_PATH_LENGTH: f32 = 16.0f32
+pub const DEFAULT_MAX_VISITED_NODES: i32 = 256
+pub const DEFAULT_REACH_RANGE: i32 = 1
+
+/// Where a path finder draws numbers from: the mob's own random source.
+pub trait IntSource {
+    /// `RandomSource.nextInt(bound)`.
+    fn next_below(mut s: Self, bound: i32) -> i32
+}
+
+/// Java's `Random` sequence.
+@derive(Copy)
+pub struct SeededInts {
+    priv seed: u64
+}
+
+/// The source `new Random(seed)` is.
+pub fn SeededInts.new(seed: u64) -> SeededInts {
+    return SeededInts { seed: (seed ^ 0x5DEECE66Du64) & 0xFFFF_FFFF_FFFFu64 }
+}
+
+priv fn SeededInts.next31(mut s: SeededInts) -> i32 {
+    s.seed = s.seed.wrapping_mul(0x5DEECE66Du64).wrapping_add(0xBu64) & 0xFFFF_FFFF_FFFFu64
+    return (s.seed >> 17).to_i32()
+}
+
+impl FloatSource for SeededInts {
+    fn next_float(mut s: SeededInts) -> f32 {
+        return (s.next31() >> 7).to_f32() * 5.9604645e-8f32
+    }
+}
+
+impl IntSource for SeededInts {
+    fn next_below(mut s: SeededInts, bound: i32) -> i32 {
+        if bound <= 0 {
+            return 0
+        }
+        if bound & (bound - 1) == 0 {
+            let r = s.next31()
+            return (bound.to_i64() * r.to_i64() >> 31).to_i32()
+        }
+        while true {
+            let r = s.next31()
+            let v = r % bound
+            if r.wrapping_sub(v).wrapping_add(bound - 1) >= 0 {
+                return v
+            }
+        }
+        return 0
+    }
+}
+
+/// What path finding reads of the mob it searches for. `flying`, `swimming` and `amphibious` choose
+/// `FlyNodeEvaluator`, `SwimNodeEvaluator` and `AmphibiousNodeEvaluator`; without them it walks.
+pub struct PathSeeker {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub bounds: Aabb = Aabb.empty()
+    pub width: f32 = 0.6f32
+    pub height: f32 = 1.8f32
+    pub on_ground: bool = false
+    pub fall: f64 = 0.0
+    /// `isDescending`: sneaking.
+    pub descending: bool = false
+    /// `maxUpStep`.
+    pub step: f32 = 0.6f32
+    /// `getMaxFallDistance`.
+    pub max_fall: i32 = 3
+    /// `getPathfindingMalus` of each `PATH_*`.
+    pub maluses: [f32; 27] = DEFAULT_MALUSES
+    pub can_float: bool = false
+    pub can_open_doors: bool = false
+    pub can_pass_doors: bool = true
+    pub can_walk_over_fences: bool = false
+    /// Counts steps without their height, as a warden does.
+    pub across_only: bool = false
+    /// Whether it stands on lava, as a strider does.
+    pub on_lava: bool = false
+    pub walks_on_snow: bool = false
+    pub amphibious: bool = false
+    /// `isInWater`, which `isInFloatableFluid` is too: the tag holds water alone.
+    pub in_water: bool = false
+    pub flying: bool = false
+    pub swimming: bool = false
+    /// Whether a swimmer may leap out of the water, as a dolphin does.
+    pub breaching: bool = false
+    pub prefers_shallow: bool = false
+    /// A frog's own rules on top of `amphibious`; its blocks need `BLOCK_FROG_JUMP`.
+    pub frog: bool = false
+    /// A creaking's heart, from which it does not walk away further than 32 blocks.
+    pub home: Option<(i32, i32, i32)> = .None
+    pub sea_level: i32 = 63
+    /// What `find_path_for` searches with.
+    pub max_path_length: f32 = DEFAULT_MAX_PATH_LENGTH
+    pub reach_range: i32 = DEFAULT_REACH_RANGE
+    pub max_visited_nodes: i32 = DEFAULT_MAX_VISITED_NODES
+    pub max_visited_multiplier: f32 = 1.0f32
+    /// How much further than the longest path the blocks vanilla looks at reach: 8, or 16 on the way
+    /// to an entity (`createPath`'s `radiusOffset`). Beyond the chunks that covers it sees air.
+    pub region_margin: i32 = 8
+    /// Not read: the world border comes from `BlockAccess.border`. Kept for callers that set it.
+    pub border: Option<(f64, f64, f64, f64)> = .None
+    /// Seeds the draws of `find_path` and `find_path_for`; `PathFinder.search` takes a source instead.
+    pub random_seed: u64 = 0
+}
+
+/// Builds a seeker with the given position, bounds and dimensions.
+pub fn PathSeeker.new(x: f64, y: f64, z: f64, bounds: Aabb, width: f32, height: f32) -> PathSeeker {
+    return PathSeeker { x: x, y: y, z: z, bounds: bounds, width: width, height: height }
+}
+
+/// A place the search reached, vanilla's `Node`.
+@derive(Copy)
+pub struct Node {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    /// A `PATH_*`.
+    pub kind: u8 = PATH_BLOCKED
+    pub cost_malus: f32 = 0.0f32
+    pub closed: bool = false
+    pub walked: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub h: f32 = 0.0f32
+    pub f: f32 = 0.0f32
+    priv heap_at: i32 = -1
+    priv came_from: i32 = -1
+}
+
+/// A fresh node at a position.
+pub fn Node.new(x: i32, y: i32, z: i32) -> Node {
+    return Node { x: x, y: y, z: z }
+}
+
+/// `Node.createHash`, by which vanilla tells nodes apart: far enough away two share one.
+@overflow(wrap)
+pub fn node_hash(x: i32, y: i32, z: i32) -> u32 {
+    let h = (y & 0xFF).to_u32() | (x & 32767).to_u32() << 8 | (z & 32767).to_u32() << 24
+    if x < 0 { h |= 0x8000_0000u32 }
+    if z < 0 { h |= 32768 }
+    return h
+}
+
+/// `Node.distanceTo`.
+pub fn node_distance(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f32 {
+    let x = bx.wrapping_sub(ax).to_f32()
+    let y = by.wrapping_sub(ay).to_f32()
+    let z = bz.wrapping_sub(az).to_f32()
+    return sqrt_f32(x * x + y * y + z * z)
+}
+
+/// `Node.distanceManhattan`.
+pub fn node_manhattan(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f32 {
+    return bx.wrapping_sub(ax).to_f32().abs() + by.wrapping_sub(ay).to_f32().abs() + bz.wrapping_sub(az).to_f32().abs()
+}
+
+/// A path found, vanilla's `Path`.
+pub struct Path {
+    pub nodes: Vec<Node>
+    pub target: (i32, i32, i32)
+    pub dist_to_target: f32
+    pub reached: bool
+    pub next_node_index: u64
+}
+
+/// Number of nodes in the path.
+pub fn Path.node_count(p: Path) -> u64 {
+    return p.nodes.len()
+}
+
+/// Whether the search reached its target.
+pub fn Path.can_reach(p: Path) -> bool {
+    return p.reached
+}
+
+/// End node, the last in the path, if any.
+pub fn Path.end_node(p: Path) -> Option<Node> {
+    if p.nodes.len() == 0 {
+        return .None
+    }
+    return .Some(p.nodes[p.nodes.len() - 1])
+}
+
+/// Node at index `i`, borrowing a copy.
+pub fn Path.get_node(p: Path, i: u64) -> Node {
+    return p.nodes[i]
+}
+
+/// Block position of node `i`.
+pub fn Path.node_pos(p: Path, i: u64) -> (i32, i32, i32) {
+    let n = p.nodes[i]
+    return (n.x, n.y, n.z)
+}
+
+/// Node at the next index, if any.
+pub fn Path.next_node(p: Path) -> Option<Node> {
+    if p.next_node_index >= p.nodes.len() {
+        return .None
+    }
+    return .Some(p.nodes[p.next_node_index])
+}
+
+/// Next node's block position, if any.
+pub fn Path.next_node_pos(p: Path) -> Option<(i32, i32, i32)> {
+    if p.next_node_index >= p.nodes.len() {
+        return .None
+    }
+    let n = p.nodes[p.next_node_index]
+    return .Some((n.x, n.y, n.z))
+}
+
+/// Advances the navigation index past the current node.
+pub fn Path.advance(mut p: Path) {
+    p.next_node_index += 1
+}
+
+/// Whether every node has been passed.
+pub fn Path.is_done(p: Path) -> bool {
+    return p.next_node_index >= p.nodes.len()
+}
+
+/// Whether navigation has not started.
+pub fn Path.not_started(p: Path) -> bool {
+    return p.next_node_index == 0
+}
+
+/// Truncates the path after `len` nodes.
+pub fn Path.truncate(mut p: Path, len: u64) {
+    if p.nodes.len() > len {
+        p.nodes.truncate(len)
+    }
+}
+
+/// Position a mob's middle heads for at node `i`, `Path.getEntityPosAtNode`.
+pub fn Path.entity_pos_at_node(p: Path, i: u64, width: f32) -> Vec3 {
+    let n = p.nodes[i]
+    let off = (width + 1.0f32).to_f64().floor() * 0.5
+    return Vec3 { x: n.x.to_f64() + off, y: n.y.to_f64(), z: n.z.to_f64() + off }
+}
+
+/// Finds a path with a finder of its own; a `PathFinder` kept around spares the allocations.
+pub fn find_path<B: BlockAccess>(shapes: ShapeTable, blocks: B, seeker: PathSeeker, targets: [(i32, i32, i32)], max_length: f32, reach: i32, max_visited: i32, multiplier: f32) -> Option<Path> {
+    let f = PathFinder.new()
+    let random = SeededInts.new(seeker.random_seed)
+    if !f.search(shapes, blocks, seeker, targets, max_length, reach, max_visited, multiplier, mut random) {
+        return .None
+    }
+    return .Some(f.take_path())
+}
+
+/// Finds a path with the seeker's own limits.
+pub fn find_path_for<B: BlockAccess>(shapes: ShapeTable, blocks: B, seeker: PathSeeker, targets: [(i32, i32, i32)]) -> Option<Path> {
+    return find_path(shapes, blocks, seeker, targets, seeker.max_path_length, seeker.reach_range, seeker.max_visited_nodes, seeker.max_visited_multiplier)
+}

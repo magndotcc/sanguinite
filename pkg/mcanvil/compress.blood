@@ -1,0 +1,386 @@
+// Ported from Calcite (MIT) storage/region.calx compression and framing.
+namespace mcanvil
+
+/// How a chunk's bytes are compressed inside a region file, vanilla's `RegionFileVersion`.
+@derive(Copy, Eq)
+pub enum Compression {
+    /// Gzip (id 1), which no option writes but every server reads.
+    Gzip
+    /// Zlib (id 2), the default.
+    Deflate
+    /// Uncompressed (id 3).
+    Stored
+    /// LZ4Block stream (id 4).
+    Lz4
+}
+
+/// A chunk's compression id, the byte before its payload.
+pub fn Compression.id(c: Compression) -> u8 {
+    match c {
+        .Gzip => 1,
+        .Deflate => 2,
+        .Stored => 3,
+        .Lz4 => 4,
+    }
+}
+
+/// The compression with this id, if it's one of vanilla's four. 127, vanilla's custom
+/// compression, isn't one, since vanilla reads no chunk that has it.
+pub fn Compression.from_id(id: u8) -> Option<Compression> {
+    match id {
+        1 => .Some(.Gzip),
+        2 => .Some(.Deflate),
+        3 => .Some(.Stored),
+        4 => .Some(.Lz4),
+        _ => .None,
+    }
+}
+
+/// The compression named by `region-file-compression`: `deflate`, `none` or `lz4`.
+pub fn Compression.from_name(name: str) -> Option<Compression> {
+    if name == "deflate" {
+        return .Some(.Deflate)
+    }
+    if name == "none" {
+        return .Some(.Stored)
+    }
+    if name == "lz4" {
+        return .Some(.Lz4)
+    }
+    .None
+}
+
+/// Whether `id` is a compression version vanilla knows, including its custom 127.
+pub fn known_version(id: u8) -> bool {
+    Compression.from_id(id) is .Some(_) || id == 127
+}
+
+/// A chunk's bytes as a region file holds them: 4-byte big-endian length (payload plus the
+/// compression byte), the compression id, then the payload compressed with `compression`.
+pub fn encode_chunk(payload: [u8], compression: Compression) -> Vec<u8> {
+    let out = Vec.with_capacity(payload.len() / 2 + 32)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(compression.id())
+
+    match compression {
+        .Gzip => {
+            let c = std.compress.gzip.compress_level(payload, 6)
+            out.push_bytes(c.view_of())
+        },
+        .Deflate => {
+            let c = std.compress.deflate.deflate_zlib_level(payload, 6)
+            out.push_bytes(c.view_of())
+        },
+        .Stored => out.push_bytes(payload),
+        .Lz4 => {
+            let c = compress_block_stream(payload)
+            out.push_bytes(c.view_of())
+        },
+    }
+    let n = (out.len() - 4).to_u32()
+    out[0] = ((n >> 24) & 0xff).to_u8()
+    out[1] = ((n >> 16) & 0xff).to_u8()
+    out[2] = ((n >> 8) & 0xff).to_u8()
+    out[3] = (n & 0xff).to_u8()
+    out
+}
+
+/// The exception a chunk read throws, by its Java class's simple name, and its message.
+pub struct ReadError {
+    /// The exception class's simple name, such as `EOFException`.
+    pub exception: str,
+    /// The exception message, empty when it has none.
+    pub message: str,
+}
+
+/// A chunk's own file, if its region file says it has one.
+pub enum External {
+    /// It doesn't.
+    NotExternal
+    /// It does, but nothing is at the path.
+    Missing(str)
+    /// The file's bytes.
+    Bytes(Vec<u8>),
+}
+
+/// A chunk as its region file holds it, read but not decompressed.
+pub struct Stored {
+    /// The sectors the header gives the chunk, as far as the file held them.
+    pub sectors: Vec<u8>,
+    /// How many bytes the sectors should be (`count * 4096`).
+    pub length: i64,
+    /// The external `.mcc` file, if the chunk says it has one.
+    pub external: External,
+}
+
+/// The exception mapped from a zlib/deflate error.
+priv fn zip_error(e: std.compress.deflate.Error, gzip: bool) -> ReadError {
+    match e {
+        .Truncated => ReadError { exception: "EOFException", message: "Unexpected end of ZLIB input stream" },
+        .ChecksumMismatch => if gzip {
+            ReadError { exception: "ZipException", message: "Corrupt GZIP trailer" }
+        } else {
+            ReadError { exception: "ZipException", message: "incorrect data check" }
+        },
+        _ => if gzip {
+            ReadError { exception: "ZipException", message: "Not in GZIP format" }
+        } else {
+            ReadError { exception: "ZipException", message: "invalid stored block lengths" }
+        },
+    }
+}
+
+/// The exception mapped from a gzip error.
+priv fn gzip_error(e: std.compress.gzip.Error) -> ReadError {
+    match e {
+        .Truncated => ReadError { exception: "EOFException", message: "Unexpected end of ZLIB input stream" },
+        .ChecksumMismatch => ReadError { exception: "ZipException", message: "Corrupt GZIP trailer" },
+        _ => ReadError { exception: "ZipException", message: "Not in GZIP format" },
+    }
+}
+
+/// Uncompresses the stream with compression `id` in `bytes` from `from` to `to` into `out`, as
+/// vanilla's chunk input streams read it, logging or failing as they do. Returns whether bytes
+/// came from a valid stream.
+priv fn uncompress_into(
+    x: i32,
+    z: i32,
+    id: u8,
+    bytes: [u8],
+    from: u64,
+    to: u64,
+    mut lines: Vec<LogLine>,
+    mut out: Vec<u8>,
+) -> bool fails { ReadError } {
+    out.clear()
+    if id == 127 {
+        // Vanilla reads the compression's name with readUTF and reads no further.
+        if to < from + 2 {
+            fail ReadError { exception: "EOFException", message: "" }
+        }
+        let n = (bytes[from].to_u64() << 8) | bytes[from + 1].to_u64()
+        if from + 2 + n > to {
+            fail ReadError { exception: "EOFException", message: "" }
+        }
+        let name = match decode_mutf8(bytes[from + 2..from + 2 + n]) {
+            .Some(s) => s,
+            .None => fail ReadError { exception: "UTFDataFormatException", message: "malformed input" },
+        }
+        match parse_custom_identifier(name) {
+            .Some(full) => lines.push(LogLine.error("Unrecognized custom compression ${full}")),
+            .None => lines.push(LogLine.error("Invalid custom compression id ${name}")),
+        }
+        return false
+    }
+    let .Some(compression) = Compression.from_id(id) else {
+        lines.push(LogLine.error("Chunk [${x}, ${z}] has invalid chunk stream version ${id}"))
+        return false
+    }
+    // Vanilla has no limit; this is as much as a chunk's NBT may take anyway.
+    let limit = CHUNK_QUOTA
+    let part = bytes[from..to]
+    match compression {
+        .Deflate => {
+            let opts = std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000, size_hint: 0 }
+            let got = try {
+                std.compress.deflate.inflate_zlib_consumed_into(part, opts, mut out)?
+            } catch {
+                std.compress.deflate.Error.UnsupportedDictionary => return true,
+                e => fail zip_error(e, false),
+            }
+            let _ = got.written
+        },
+        .Gzip => {
+            let got = try {
+                std.compress.gzip.decompress(part, limit)?
+            } catch {
+                e => fail gzip_error(e),
+            }
+            out.push_bytes(got.view_of())
+        },
+        .Stored => out.push_bytes(part),
+        .Lz4 => {
+            try {
+                decompress_block_stream(part, limit, mut out)?
+            } catch {
+                Lz4BlockError.Truncated => fail ReadError { exception: "EOFException", message: "Stream ended prematurely" },
+                _ => fail ReadError { exception: "IOException", message: "Stream is corrupted" },
+            }
+        },
+    }
+    true
+}
+
+/// Parses a resource location as `Identifier.parse` does: split at the first `:`, with
+/// `minecraft` for a missing or empty namespace, then validate both parts.
+priv fn parse_custom_identifier(text: str) -> Option<str> {
+    let colon: i64 = -1
+    for i in 0..text.len() {
+        if text.byte(i) == ':' {
+            colon = i.to_i64()
+            break
+        }
+    }
+    let ns: str = if colon < 0 { "minecraft" } else if colon == 0 { "minecraft" } else { text[0..colon.to_u64()] }
+    let path: str = if colon < 0 { text[0..] } else { text[colon.to_u64() + 1..] }
+    if ns == ".." || !valid_namespace(ns) || !valid_path(path) {
+        return .None
+    }
+    .Some("${ns}:${path}")
+}
+
+priv fn valid_namespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_path(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes Java modified UTF-8, or none when the bytes aren't valid modified UTF-8.
+priv fn decode_mutf8(bytes: [u8]) -> Option<str> {
+    let out: str = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b < 0x80 {
+            if b == 0 {
+                return .None
+            }
+            out.push_scalar(b.to_u32())
+            at += 1
+        } else if (b & 0xe0) == 0xc0 {
+            if at + 1 >= bytes.len() {
+                return .None
+            }
+            let b2 = bytes[at + 1]
+            if (b2 & 0xc0) != 0x80 {
+                return .None
+            }
+            let cp = (((b & 0x1f).to_u32()) << 6) | (b2 & 0x3f).to_u32()
+            if cp >= 0xd800 && cp <= 0xdfff {
+                return .None
+            }
+            out.push_scalar(cp)
+            at += 2
+        } else if (b & 0xf0) == 0xe0 {
+            if at + 2 >= bytes.len() {
+                return .None
+            }
+            let b2 = bytes[at + 1]
+            let b3 = bytes[at + 2]
+            if (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+                return .None
+            }
+            let cp = (((b & 0x0f).to_u32()) << 12) | (((b2 & 0x3f).to_u32()) << 6) | (b3 & 0x3f).to_u32()
+            if cp >= 0xd800 && cp <= 0xdfff {
+                return .None
+            }
+            out.push_scalar(cp)
+            at += 3
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Unpacks a stored chunk as `getChunkDataInputStream` reads it. Returns none if its place or
+/// compression is wrong (with what `lines` says), and fails with the stream's exception where
+/// decompression fails.
+pub fn unpack_chunk(
+    x: i32,
+    z: i32,
+    stored: Stored,
+    mut lines: Vec<LogLine>,
+) -> Option<Vec<u8>> fails { ReadError } {
+    if stored.sectors.len() < 5 {
+        lines.push(LogLine.error(
+            "Chunk [${x}, ${z}] header is truncated: expected ${stored.length} but read ${stored.sectors.len()}"
+        ))
+        return .None
+    }
+    let declared = be_i32(stored.sectors.view_of(), 0)
+    let id = stored.sectors[4]
+    if declared == 0 {
+        lines.push(LogLine.warn("Chunk [${x}, ${z}] is allocated, but stream is missing"))
+        return .None
+    }
+    let stream = declared.to_i64() - 1
+    if (id & 128) != 0 {
+        if stream != 0 {
+            lines.push(LogLine.warn("Chunk has both internal and external streams"))
+        }
+        let real_id = id & 127
+        match stored.external {
+            .Bytes(bytes) => {
+                let out = Vec.new()
+                let ok = uncompress_into(x, z, real_id, bytes.view_of(), 0, bytes.len(), mut lines, mut out)?
+                if !ok {
+                    return .None
+                }
+                return .Some(out)
+            },
+            .Missing(path) => {
+                lines.push(LogLine.error("External chunk path ${path} is not file"))
+                return .None
+            },
+            .NotExternal => {
+                lines.push(LogLine.error("External chunk path is not file"))
+                return .None
+            },
+        }
+    }
+    let remaining = stored.sectors.len() - 5
+    if stream > 0 && stream.to_u64() > remaining {
+        lines.push(LogLine.error(
+            "Chunk [${x}, ${z}] stream is truncated: expected ${stream} but read ${remaining}"
+        ))
+        return .None
+    }
+    if stream < 0 {
+        lines.push(LogLine.error("Declared size ${declared} of chunk [${x}, ${z}] is negative"))
+        return .None
+    }
+    let out = Vec.new()
+    let ok = uncompress_into(
+        x,
+        z,
+        id,
+        stored.sectors.view_of(),
+        5,
+        5 + stream.to_u64(),
+        mut lines,
+        mut out,
+    )?
+    if !ok {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Big-endian i32 at `at`, 0 when out of range.
+pub fn be_i32(bytes: [u8], at: u64) -> i32 {
+    if at + 4 > bytes.len() {
+        return 0
+    }
+    ((bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) |
+        bytes[at + 3].to_u32()).to_i32()
+}

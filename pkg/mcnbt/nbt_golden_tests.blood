@@ -1,0 +1,187 @@
+// Vanilla 26.4.1's recorded `nbt` answers, one JSON object a line in $BMC_GOLDENS/nbt.jsonl, and
+// SNBT differences against vanilla's own parser from $BMC_FIXTURES/mcnbt/snbt_fuzz.tsv.
+namespace mcnbt
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x { .Str(s) => s.clone(), _ => "" },
+        .None => "",
+    }
+}
+
+priv fn strings_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        match list {
+            .List(items) => {
+                for i in 0..items.len() {
+                    match items.get(i) { .Str(s) => out.push(s.clone()), _ => {} }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// What `NbtProbe` answers for one case: `output` as text, then the two blobs in hex.
+priv fn probe(input: std.json.Value, blobs: Vec<str>) -> Vec<str> fails { Error, std.Malformed } {
+    let from = text_at(input, "from")
+    let tag: Tag = .End
+    if from == "binary" {
+        let bytes = std.enc.hex_decode_vec(blobs[0])?
+        tag = try { read_network(bytes)? } catch { e => {
+            // Vanilla wraps what its reader throws; three refusals keep their own text.
+            return [match e {
+                .DepthExceeded => "NbtAccounterException|Tried to read NBT tag with too high complexity, depth > 512",
+                .InvalidListType(_) => "NbtFormatException|Missing type on ListTag",
+                .NegativeLength => "NbtFormatException|ListTag length cannot be negative: -1",
+                .Truncated => if bytes.len() == 0 { "EOFException|" } else { "ReportedNbtException|Loading NBT data" },
+                _ => "ReportedNbtException|Loading NBT data",
+            }]
+        } }
+    } else {
+        let text = text_at(input, "snbt")
+        let read: Result<Tag, SnbtError> = if from == "snbt_any" { read_snbt_fully(text) } else {
+            match move read_compound_fully(text) { .Ok(c) => .Ok(.Compound(move c)), .Err(e) => .Err(move e) }
+        }
+        match move read {
+            .Ok(t) => tag = move t,
+            .Err(e) => return ["CommandSyntaxException|${e.message(text)}"],
+        }
+    }
+    let how = WriteOptions { java_order: true }
+    let net = std.bytes.Bytes.new()
+    let status = "ok"
+    try { write_unnamed_with(tag, how, mut net)? } catch { Error.StringTooLong => {
+        net.clear()
+        status = "too long"
+    }, _ => ? }
+    let file = std.bytes.Bytes.new()
+    write_file(tag, how, mut file)?
+    ["${tag.to_snbt()}|${tag.type_id()}|$status", std.enc.hex_str(net.view_of()), std.enc.hex_str(file.view_of())]
+}
+
+priv fn recorded(v: std.json.Value) -> Vec<str> {
+    let .Some(output) = v.get_view("output") else { return [] }
+    let refused = text_at(output, "exception")
+    if refused.len() > 0 { return ["$refused|${text_at(output, "error")}"] }
+    let kind = match output.get_view("type") { .Some(x) => std.json.encode(x), .None => "" }
+    let status = text_at(output, "network")
+    if status == "" { status = "too long" }
+    let out = ["${text_at(output, "snbt")}|$kind|$status"]
+    for blob in strings_at(v, "out") { out.push(blob.clone()) }
+    out
+}
+
+/// Whether we answer one recorded case as vanilla did; prints both answers if not and `show` is set.
+priv fn nbt_row(v: std.json.Value, show: bool) -> bool fails { Error, std.Malformed } {
+    let .Some(input) = v.get_view("input") else { return false }
+    let got = probe(input, strings_at(v, "blobs"))?
+    let want = recorded(v)
+    let same = got.len() == want.len()
+    for i in 0..got.len() { if same && got[i] != want[i] { same = false } }
+    if !same && show {
+        dbg("MISMATCH ${text_at(v, "id")}")
+        for i in 0..got.len() {
+            dbg("  got  ${clip(got[i])}")
+            if i < want.len() { dbg("  want ${clip(want[i])}") }
+        }
+    }
+    same
+}
+
+/// Our own case in the goldens' form, which vanilla would answer with `bytes`.
+priv fn own_row(bytes: str) -> std.json.Value fails { std.json.Bad } {
+    let before = r#"{"input":{"from":"snbt","snbt":"{a:1b}"},"output":{"snbt":"{a:1b}","type":10,"network":"ok"},"out":["#
+    std.json.Value.parse("$before\"$bytes\",\"0a0000010001610100\"]}")?
+}
+
+test "nbt goldens: all recorded cases match" {
+    provide { std.sys.Host } {
+        // The comparison itself, with or without the goldens: a right answer passes, a wrong one does not.
+        assert nbt_row(own_row("0a010001610100")?, true)?
+        assert !nbt_row(own_row("0a010001610200")?, false)?
+        let .Some(path) = golden_path("nbt.jsonl")? else { return }
+        let total: u64 = 0
+        let passed: u64 = 0
+        for line in std.sys.Fs.read_text(path)?.lines() {
+            if line.is_empty() { continue }
+            total += 1
+            if nbt_row(std.json.Value.parse(line)?, true)? { passed += 1 }
+        }
+        dbg("nbt goldens: $passed/$total")
+        assert total == 90
+        assert passed == total
+    }
+}
+
+priv fn clip(s: str) -> str {
+    if s.len() <= 160 { s.clone() } else { s[0..s.floor_char_boundary(160)].clone() }
+}
+
+/// A field of the fuzz file as held text: backslash escapes, and `\\uXXXX` for a lone half.
+priv fn unescape(s: str) -> str {
+    let out = u16_new()
+    let escaped = false
+    let hex: u64 = 0
+    let unit: u32 = 0
+    for cp in s.chars() {
+        if hex > 0 {
+            unit = unit * 16 + (hex_value(cp.to_u8()) ?? 0)
+            hex -= 1
+            if hex == 0 { u16_unit(mut out, unit) }
+        } else if escaped {
+            escaped = false
+            if cp == 'u' { hex = 4; unit = 0; continue }
+            u16_code_point(mut out, if cp == 't' { 9 } else if cp == 'n' { 10 } else if cp == 'r' { 13 } else { cp })
+        } else if cp == '\\' {
+            escaped = true
+        } else {
+            u16_code_point(mut out, cp)
+        }
+    }
+    u16_finish(mut out)
+}
+
+/// Whether one row of the fuzz file holds for our parser; prints both answers if not and `show` is set.
+priv fn snbt_row(line: str, show: bool) -> bool {
+    let c = line.split("\t")
+    let input = unescape(c[0])
+    let got = ""
+    if c[1] == "full" {
+        match read_snbt_fully(input) {
+            .Ok(t) => got = "ok\t${t.to_snbt()}\t\t0\t",
+            .Err(e) => got = "err\t${e.key}\t${e.arg}\t${e.cursor}\t${e.message(input)}",
+        }
+    } else {
+        match read_snbt(input, 0) {
+            .Ok(r) => got = "ok\t${r.tag.to_snbt()}\t\t${utf16_units_before(input, r.end)}\t",
+            .Err(e) => got = "err\t${e.key}\t${e.arg}\t${e.cursor}\t${e.message(input)}",
+        }
+    }
+    let want = "${c[2]}\t${unescape(c[3])}\t${unescape(c[4])}\t${c[5]}\t${unescape(c[6])}"
+    if got != want && show { dbg("MISMATCH ${c[0]}\n  got  $got\n  want $want") }
+    got == want
+}
+
+test "snbt fuzz: values, errors and positions match vanilla's parser" {
+    provide { std.sys.Host } {
+        // The comparison itself, with or without the file: a right answer passes, a wrong one does not.
+        assert snbt_row("{a:1b} \tfull\tok\t{a:1b}\t\t0\t", true)
+        assert snbt_row("[1,2]x\targ\tok\t[1,2]\t\t5\t", true)
+        assert !snbt_row("[1,2]x\targ\tok\t[1,2]\t\t6\t", false)
+        assert !snbt_row("{a:1b}\tfull\terr\t{a:1b}\t\t0\t", false)
+        let .Some(path) = fixture_path("snbt_fuzz.tsv")? else { return }
+        let total: u64 = 0
+        let passed: u64 = 0
+        for line in std.sys.Fs.read_text(path)?.split("\n") {
+            if line.is_empty() { continue }
+            total += 1
+            if snbt_row(line, total - passed <= 20) { passed += 1 }
+        }
+        dbg("snbt fuzz: $passed/$total")
+        assert total > 100000
+        assert passed == total
+    }
+}

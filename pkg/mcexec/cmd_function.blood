@@ -1,0 +1,159 @@
+// `function` and `execute if function`: putting functions into the queue.
+namespace mcexec
+
+/// `FunctionArgument.getFunctionCollection`: the functions an argument means.
+priv fn functions_of(p: Programs, c: Stage, i: u64, mut out: Vec<u32>) fails { Fail } {
+    let id = c.text(i).to_owned()
+    if c.args[i].value is .Id(_, tag) {
+        if tag {
+            let .Some(all) = p.tagged(id) else { fail failed_with("arguments.function.tag.unknown", [arg_str(id)]) }
+            for i in 0..all.len() { out.push(all[i]) }
+            return
+        }
+    }
+    let .Some(f) = p.function(id) else { fail failed_with("arguments.function.unknown", [arg_str(id)]) }
+    out.push(f)
+}
+
+/// The compound a function's variables get their values from.
+priv fn State.function_arguments<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> Option<mcnbt.Tag> fails { Fail } {
+    if c.args.len() < 2 { return .None }
+    if c.args[1].value is .Nbt(t) { return .Some(t.clone()) }
+    let at = st.data_at(mut w, src, c, 1)?
+    if c.args.len() < 3 { return .Some(st.look(w, at, c.text(1), { t => t.clone() })) }
+    let found = st.single_tag(w, at, c, 1, 2)?
+    if !(found is .Compound(_)) { fail failed_with("commands.function.error.argument_not_compound", [arg_str(tag_type_name(found))]) }
+    .Some(found)
+}
+
+/// `TagType.getName`.
+fn tag_type_name(t: mcnbt.Tag) -> str {
+    match t {
+        .End => "END",
+        .Byte(_) => "BYTE",
+        .Short(_) => "SHORT",
+        .Int(_) => "INT",
+        .Long(_) => "LONG",
+        .Float(_) => "FLOAT",
+        .Double(_) => "DOUBLE",
+        .ByteArray(_) => "BYTE[]",
+        .String(_) => "STRING",
+        .List(_) => "LIST",
+        .Compound(_) => "COMPOUND",
+        .IntArray(_) => "INT[]",
+        .LongArray(_) => "LONG[]",
+    }
+}
+
+/// `FunctionCustomExecutor.runGuarded` and `queueFunctions`.
+fn Engine.call_functions<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, frame: CallFrame, chain: u32, src: Source, flags: u8) fails { Fail } {
+    let last = p.chains[chain].stages.len() - 1
+    let found: Vec<u32> = []
+    functions_of(p, p.chains[chain].stages[last], 0, mut found)?
+    if found.is_empty() { fail failed_with("commands.function.scheduled.no_functions", [p.chains[chain].stages[last].shown(0)]) }
+    let given = st.function_arguments(mut w, src, p.chains[chain].stages[last])?
+    if heard(w, src, true) {
+        let message = if found.len() == 1 { tr("commands.function.scheduled.single", [arg_str(p.functions[found[0]].id)]) } else {
+            let names: Vec<mctext.Component> = []
+            for f in found { names.push(mctext.Component.literal(p.functions[f].id)) }
+            tr("commands.function.scheduled.multiple", [arg_text(joined(move names))])
+        }
+        succeed(mut w, st.scores, src, message, true)
+    }
+    let run_as = src.for_function()
+    run_as.callback = 0
+    let returns = flags & RETURNS != 0
+    let result = if returns { g.both(src.callback, frame.result) } else { src.callback }
+    let sum: Option<u32> = .None
+    if !returns && found.len() > 1 && src.callback != 0 {
+        g.totals.push(Total { any: false, sum: 0 })
+        let at = g.totals.len().to_u32() - 1
+        sum = .Some(at)
+        result = g.callback(.Add(at))
+    }
+    for f in found {
+        let to = if src.is_silent() { result } else {
+            let say = g.callback(.Say(f, src))
+            g.both(say, result)
+        }
+        match p.instantiate(w, f, given, World.function_level(w)) {
+            .Ok(made) => g.push(frame, .Call(made, run_as, to, returns)),
+            .Err(why) => fail failed_with("commands.function.instantiationFailure", [arg_str(p.functions[f].id), arg_text(why.clone())]),
+        }
+    }
+    if returns { g.push(frame, .Fall) }
+    if sum is .Some(at) { g.push(frame, .Sum(at, src.callback)) }
+    if p.old_functions.len() > 1024 { g.sweep(mut p) }
+}
+
+/// `scheduleFunctionConditionsAndTest`: asks functions for each source, then goes on with those that passed.
+fn Engine.ask_functions<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, frame: CallFrame, chain: u32, stage: u32, sources: u32, original: Source, flags: u8) {
+    let found: Vec<u32> = []
+    if (try functions_of(p, p.chains[chain].stages[stage], 0, mut found)) is .Err(why) {
+        if flags & FORKED == 0 { tell_failure(mut w, original, why.message.clone()) }
+        g.idle.push(sources)
+        return
+    }
+    // An empty tag ends the command without a word.
+    if found.is_empty() {
+        g.idle.push(sources)
+        return
+    }
+    let made: Vec<u32> = []
+    for f in found {
+        match p.instantiate(w, f, .None, World.function_level(w)) {
+            .Ok(id) => made.push(id),
+            .Err(why) => {
+                // Vanilla tells it and goes on with those before it.
+                if flags & FORKED == 0 {
+                    tell_failure(mut w, original, tr("commands.execute.function.instantiationFailure", [arg_str(p.functions[f].id), arg_text(why.clone())]))
+                }
+                break
+            },
+        }
+    }
+    let wanted = p.chains[chain].stages[stage].op == .RunIf
+    let passed = g.list()
+    g.asked.push(move made)
+    let which = g.asked.len().to_u32() - 1
+    for i in 0..g.lists[sources].len() {
+        let src = g.lists[sources][i]
+        let result = g.callback(.Keep(passed, src, wanted))
+        let run_as = src.for_function()
+        run_as.callback = 0
+        g.push(frame, .Isolated(which, run_as, result))
+    }
+    g.idle.push(sources)
+    let first = g.list()
+    g.lists[first].push(original)
+    g.push(frame, .Go(chain, stage + 1, passed, first, flags))
+}
+
+/// Frees filled macros that nothing in the queue will run.
+fn Engine.sweep(mut g: Engine, mut p: Programs) {
+    let used: Vec<bool> = []
+    for _ in 0..p.functions.len() { used.push(false) }
+    let chains: Vec<bool> = []
+    for _ in 0..p.chains.len() { chains.push(false) }
+    for k in 0..g.queue.len() + g.fresh.len() {
+        let e = if k < g.queue.len() { g.queue[k] } else { g.fresh[k - g.queue.len()] }
+        match e.task {
+            .Call(f, _, _, _) => used[f] = true,
+            .Lines(f, _, _) => used[f] = true,
+            .Start(c, _) => chains[c] = true,
+            .Go(c, _, _, _, _) => chains[c] = true,
+            .Run(c, _, _) => chains[c] = true,
+            .RunMany(c, _, _, _) => chains[c] = true,
+            .Isolated(which, _, _) => for f in g.asked[which] { used[f] = true },
+            _ => {},
+        }
+    }
+    for c in g.callbacks { if c is .Data(chain, _, _, _) { chains[chain] = true } }
+    let shared = p.plain_lines()
+    let old = std.mem.replace(mut p.old_functions, [])
+    for id in old {
+        let busy = used[id]
+        for c in p.functions[id].lines { if chains[c] && !shared.contains(c) { busy = true } }
+        if busy { p.old_functions.push(id) } else { p.drop_filled(id, shared) }
+    }
+}

@@ -1,0 +1,202 @@
+// The cases of vanilla's recorded `world_folder` answers that load or save a player or a world's saved
+// data, with the real fixer, where `mcanvil`'s own test can only use a stand-in: the whole answer, byte for byte.
+namespace mcfix
+
+priv struct BadCase {
+    why: str
+}
+
+priv fn put_lines(mut out: std.bytes.Bytes, lines: [mcanvil.LogLine], here: str) {
+    let named: Vec<mcanvil.LogLine> = []
+    for l in lines { named.push(mcanvil.LogLine { level: l.level, message: l.message.replace(here, "") }) }
+    mcanvil.push_lines(mut out, named)
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+// What `mcanvil` loaded, with its keys as Java's maps give them. Data the fixer went over comes that way; newer data
+// `mcanvil` gives in the file's order.
+priv fn as_read(c: mcnbt.Compound) -> mcnbt.Compound {
+    if mcanvil.needs_nbt_fix(mcanvil.data_version_or(c, -1)) { c.clone() } else { mcanvil.java_order_compound(c) }
+}
+
+// Where the data of the world (`folder` empty) or of a dimension is, and which of it `text` names.
+priv fn saved_place(w: mcanvil.WorldFolder, folder: str, text: str) -> (mcanvil.SavedFiles, mcanvil.SavedId) fails { BadCase } {
+    let id = mcanvil.SavedId.parse(text) ?? { fail BadCase { why: "bad ID $text" } }
+    if folder.is_empty() { return (mcanvil.SavedFiles.world(w), id) }
+    let d = mcanvil.SavedId.parse(folder) ?? { fail BadCase { why: "bad ID $folder" } }
+    match mcanvil.dimension_folder(w, d.ns, d.path) {
+        .Ok(p) => (mcanvil.SavedFiles.at(mcanvil.path_join(p, "data")), id),
+        .Err(e) => fail BadCase { why: e.clone() },
+    }
+}
+
+// Every file and folder of the world, by path, a gzipped file by what it holds. A corrupted file's
+// name has the time in it.
+priv fn put_files(world: str, rel: str, mut all: Vec<(str, bool, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(mcanvil.path_join(world, rel))? {
+        let name = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let shown_ = name.clone()
+        if find_at(name, "_corrupted_") is .Some(at) { shown_ = "${name[..at + 11]}<time>${name[at + 30..]}" }
+        if e.kind is .Dir {
+            all.push((shown_, true, []))
+            put_files(world, name, mut all)?
+        } else {
+            all.push((shown_, false, std.sys.Fs.read(mcanvil.path_join(world, name))?))
+        }
+    }
+}
+
+priv fn answer_player(row: std.json.Value, universe: str) -> Vec<u8> needs { std.sys.Fs } fails { BadCase, std.sys.IoError } {
+    let blobs = mcanvil.row_blobs(row) catch { _ => fail BadCase { why: "bad blobs" } }
+    let world = mcanvil.path_join(universe, "world")
+    let here = "$universe/"
+    let out = std.bytes.Bytes.new()
+    let open: Option<mcanvil.WorldFolder> = .None
+    let input = row.get_view("input") ?? row
+    let ops = input.get_view("ops") ?? input
+    for i in 0..ops.len() {
+        let op = mcanvil.elem(ops, i)
+        let name = mcanvil.elem(op, 0).as_str() ?? ""
+        let text = mcanvil.elem(op, 1).as_str() ?? ""
+        let lines: Vec<mcanvil.LogLine> = []
+        if name == "put" {
+            let path = mcanvil.path_join(world, text)
+            std.sys.Fs.make_dir_all(mcanvil.parent_path(path))?
+            std.sys.Fs.write(path, blobs[(mcanvil.elem(op, 2).as_i64() ?? 0).to_u64()].clone())?
+            put_lines(mut out, lines, here)
+        } else if name == "dir" {
+            std.sys.Fs.make_dir_all(mcanvil.path_join(world, text))?
+            put_lines(mut out, lines, here)
+        } else if name == "open" {
+            let .Ok(w) = mcanvil.WorldFolder.open(universe, "world", mut lines) else { fail BadCase { why: "not opened" } }
+            put_lines(mut out, lines, here)
+            out.push_byte(1)
+            open = .Some(w)
+        } else if name == "player_load" {
+            let .Some(w) = open else { fail BadCase { why: "not open" } }
+            let files = mcanvil.PlayerFiles.open(w)
+            let id = mcanvil.PlayerId.parse(text) ?? { fail BadCase { why: "bad UUID" } }
+            let now = std.time.utc(std.time.Timestamp { ns: 1767225600000000000 })
+            let got = files.load(id, mcanvil.elem(op, 2).as_str() ?? "", now, Fixer.new(), mut lines)
+            put_lines(mut out, lines, here)
+            match got {
+                .Ok(.None) => out.push_byte(0),
+                .Ok(.Some(loaded)) => {
+                    let c = as_read(loaded)
+                    out.push_byte(1)
+                    let nbt = std.bytes.Bytes.new()
+                    mcnbt.write_named(mcnbt.NamedRoot.unnamed(.Compound(c.clone())), mut nbt) catch { _ => fail BadCase { why: "unwritable" } }
+                    put_bytes(mut out, nbt.view_of())
+                },
+                .Err(e) => {
+                    out.push_byte(2)
+                    mcanvil.push_message(mut out, e.replace(here, ""))
+                },
+            }
+        } else if name == "saved_load" {
+            let .Some(w) = open else { fail BadCase { why: "not open" } }
+            let (files, id) = saved_place(w, text, mcanvil.elem(op, 2).as_str() ?? "")?
+            let got = files.load(id, Fixer.saved(id.ns, id.path), mut lines)
+            put_lines(mut out, lines, here)
+            match got {
+                .Ok(.Some(loaded)) => match mcanvil.saved_data_of(as_read(loaded)) {
+                    .Some(tag) => {
+                        out.push_byte(1)
+                        let nbt = std.bytes.Bytes.new()
+                        mcnbt.write_unnamed(tag, mut nbt) catch { _ => fail BadCase { why: "unwritable" } }
+                        put_bytes(mut out, nbt.view_of())
+                    },
+                    .None => out.push_byte(2),
+                },
+                _ => out.push_byte(0),
+            }
+        } else if name == "saved_save" {
+            let .Some(w) = open else { fail BadCase { why: "not open" } }
+            let (files, id) = saved_place(w, text, mcanvil.elem(op, 2).as_str() ?? "")?
+            let tag = mcnbt.read_unnamed(blobs[(mcanvil.elem(op, 3).as_i64() ?? 0).to_u64()].view_of(), mcanvil.SAVED_QUOTA) catch { _ => fail BadCase { why: "bad data" } }
+            let got = files.save(id, mcanvil.java_order_tag(tag), mut lines)
+            put_lines(mut out, lines, here)
+            match got {
+                .Ok(_) => out.push_byte(0),
+                .Err(e) => {
+                    out.push_byte(1)
+                    mcanvil.push_message(mut out, e.replace(here, ""))
+                },
+            }
+        } else if name == "close" {
+            if open.take() is .Some(w) { w.close() }
+            put_lines(mut out, lines, here)
+            let all: Vec<(str, bool, Vec<u8>)> = []
+            put_files(world, "", mut all)?
+            all.sort_by { a, b => a.0.cmp(b.0) }
+            out.push_u32_be(all.len().to_u32())
+            for (path, dir, bytes) in all {
+                mcanvil.push_message(mut out, path)
+                if dir {
+                    out.push_byte(1)
+                } else if mcanvil.gunzip(bytes, FILE_QUOTA) is .Some(held) {
+                    out.push_byte(2)
+                    put_bytes(mut out, held)
+                } else {
+                    out.push_byte(0)
+                    put_bytes(mut out, bytes)
+                }
+            }
+        } else {
+            fail BadCase { why: "no operation $name" }
+        }
+    }
+    out.into_vec()
+}
+
+// The cases there are, those and those that pass.
+priv fn count_players(dir: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let text = (try std.sys.Fs.read_text("$dir/world_folder.jsonl")).ok() ?? ""
+    let tmp = std.r#test.TempDir.with_prefix("mcfix-players")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = tmp.path().clone()
+    let total: u64 = 0
+    let passed: u64 = 0
+    for line in text.lines() {
+        if !line.starts_with(r#"{"id":"player-"#) && !line.starts_with(r#"{"id":"saved-data-"#) { continue }
+        total += 1
+        let .Ok(row) = (try std.json.Value.parse(line)) else { continue }
+        let why = ""
+        let want = (try mcanvil.row_expected(row)).ok() ?? []
+        let got = answer_player(row, mcanvil.path_join(base, "p$total")) catch {
+            BadCase { why: w } => {
+                why = w
+                []
+            },
+            std.sys.IoError { path, .. } => {
+                why = "a file error at $path"
+                []
+            },
+        }
+        let diff = mcanvil.first_diff(got, want)
+        if why.is_empty() && diff.is_none() && !want.is_empty() {
+            passed += 1
+        } else {
+            let at = diff ?? 0
+            dbg("PLAYERS ${mcanvil.get_str(row, "id")}: $why got ${got.len()} want ${want.len()}, at $at: ${mcanvil.shown_near(got, at)} / ${mcanvil.shown_near(want, at)}")
+        }
+    }
+    dbg("mcfix world_folder players and saved data passed $passed of $total")
+    (total, passed)
+}
+
+priv fn run_players() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = mcanvil.golden_dir() else {
+        dbg("mcfix world_folder goldens skipped: BMC_GOLDENS is not set")
+        return
+    }
+    let (total, passed) = count_players(dir)?
+    assert total == 75
+    assert passed == total
+}
+
+test "world_folder players and saved data" { provide { std.sys.Host } { run_players()? } }

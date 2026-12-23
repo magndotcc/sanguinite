@@ -1,0 +1,149 @@
+// Vanilla's recorded biomes: each source's list, climates, searches, single places and whole chunks.
+namespace mcgen
+
+fn put_i64(mut b: std.bytes.Bytes, v: i64) { b.push_u64_be(v.to_u64()) }
+
+/// A biome's place among those named so far.
+fn named_index(mut named: Vec<u16>, biome: u16) -> i32 {
+    for i in 0..named.len() {
+        if named[i] == biome { return i.to_i32() }
+    }
+    named.push(biome)
+    (named.len() - 1).to_i32()
+}
+
+struct BiomeAnswer {
+    blob: std.bytes.Bytes
+    possible: Vec<u16>
+    named: Vec<u16>
+}
+
+fn biome_case(row: std.json.DocNode, pack: PackFiles, blocks: GenBlocks, biomes: Biomes, source: BiomeSource) -> BiomeAnswer fails { Thrown, Unreadable } {
+    let input = field_of(row, "input")?
+    let seed = std.num.parse_i64(read_str(field_of(input, "seed")?)?) catch { _ => fail Unreadable { why: "seed" } }
+    let .Some(text) = pack.find("worldgen/noise_settings", read_id(field_of(input, "settings")?)?) else { fail Unreadable { why: "no settings" } }
+    let doc = std.json.Doc.parse(text) catch { _ => fail Unreadable { why: "settings" } }
+    let graph = DfGraph.new()
+    let s = read_noise_settings(mut graph, pack, blocks, doc.root())?
+    let c = DfCompiler.new(move graph, seed.to_u64(), s.legacy, Heights { min_y: s.min_y, height: s.height, sea_level: s.sea_level })
+    let samplers = ClimateSamplers.of(mut c, s)?
+    let cx = DfContext.new(read_bool(field_of(input, "cached")?)?)
+    let last = ClimateLast.new()
+    let given = blob_hex(row, "blobs")
+    let word: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let named: Vec<u16> = []
+    let ops = field_of(input, "ops")?
+    for i in 0..ops.len() {
+        let op = ops.at(i) ?? continue
+        let kind = (op.at(0) ?? op).as_str() ?? ""
+        let count = if op.len() > 1 { node_i32(op.at(1) ?? op) } else { 0 }
+        if kind == "list" {
+            let .MultiNoise { list } = source else { fail Unreadable { why: "a list of another source" } }
+            put_i32(mut out, list.entries.len().to_i32())
+            for e in list.entries {
+                for d in 0..6 {
+                    put_i64(mut out, e.point.mins[d])
+                    put_i64(mut out, e.point.maxs[d])
+                }
+                put_i64(mut out, e.point.mins[6])
+                put_i32(mut out, named_index(mut named, e.biome))
+            }
+        } else if kind == "climate" {
+            for _ in 0..count {
+                let t = samplers.sample(c.program, mut cx, be_i32(given, word), be_i32(given, word + 1), be_i32(given, word + 2))?
+                word += 3
+                for d in 0..6 { put_i64(mut out, t[d]) }
+            }
+        } else if kind == "points" {
+            for _ in 0..count {
+                let found = source.at(samplers, c.program, mut cx, mut last, be_i32(given, word), be_i32(given, word + 1), be_i32(given, word + 2))?
+                word += 3
+                put_i32(mut out, named_index(mut named, found))
+            }
+        } else if kind == "search" {
+            let .MultiNoise { list } = source else { fail Unreadable { why: "a search of another source" } }
+            for _ in 0..count {
+                let t: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+                for d in 0..6 { t[d] = be_i32(given, word + d).to_i64() }
+                word += 6
+                put_i32(mut out, named_index(mut named, list.search(t, mut last)))
+            }
+        } else if kind == "chunk" {
+            let min_y = node_i32(op.at(3) ?? op)
+            let height = node_i32(op.at(4) ?? op)
+            let made: Vec<u16> = []
+            let fresh = DfContext.new(true)
+            source.fill(samplers, c.program, mut fresh, mut last, count, node_i32(op.at(2) ?? op), min_y, height, mut made)?
+            for section in 0..(height / 16).to_u64() {
+                for x in 0..4 {
+                    for y in 0..4 {
+                        for z in 0..4 { put_i32(mut out, named_index(mut named, made[section * 64 + y * 16 + z * 4 + x])) }
+                    }
+                }
+            }
+        } else {
+            fail Unreadable { why: "unknown op `$kind`" }
+        }
+    }
+    BiomeAnswer { blob: out, possible: source.possible(), named: named }
+}
+
+/// How a list of biomes differs from one of names, or nothing.
+fn names_difference(what: str, got: [u16], want: std.json.DocNode, biomes: Biomes) -> str {
+    if got.len() != want.len() { return "${got.len()} $what, vanilla ${want.len()}" }
+    for i in 0..got.len() {
+        let name = (want.at(i) ?? want).as_str() ?? ""
+        if biomes.names[got[i].to_u64()] != name { return "$what $i is ${biomes.names[got[i].to_u64()]}, vanilla $name" }
+    }
+    ""
+}
+
+fn biome_problem(row: std.json.DocNode, pack: PackFiles, blocks: GenBlocks, biomes: Biomes) -> str {
+    let input = row.get("input") ?? return "no input"
+    let output = row.get("output") ?? return "no output"
+    let invalid = output.get("invalid").is_some()
+    let source = read_biome_source(biomes, pack, input.get("source") ?? return "no source") catch {
+        Unreadable { why } => return if invalid { "" } else { "unreadable: $why" }
+    }
+    if invalid { return "read, vanilla does not read it" }
+    let want = wanted_exception(output)
+    let made = biome_case(row, pack, blocks, biomes, source) catch {
+        Thrown { exception, message } => {
+            let got = "$exception: $message"
+            return if got == want { "" } else { "threw $got, vanilla `$want`" }
+        }
+        Unreadable { why } => return "unreadable: $why"
+    }
+    if want != "" { return "no exception, vanilla $want" }
+    let blob = blob_difference(made.blob.view_of(), blob_hex(row, "out"))
+    if blob != "" { return blob }
+    let possible = names_difference("possible biomes", made.possible, output.get("possible") ?? return "no possible", biomes)
+    if possible != "" { return possible }
+    names_difference("biomes", made.named, output.get("biomes") ?? return "no biomes", biomes)
+}
+
+test "recorded vanilla biomes" {
+    provide { std.sys.Host } {
+        let lines = gold_load("biomes") ?? return
+        let pack = fixture_pack()?
+        let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+        let blocks = GenBlocks.new(d)?
+        let biomes = Biomes.new(d)?
+        let report = Report.new()
+        let passed: u64 = 0
+        let total: u64 = 0
+        for line in lines {
+            if line.is_empty() { continue }
+            total += 1
+            let doc = std.json.Doc.parse(line)?
+            let row = doc.root()
+            let problem = biome_problem(row, pack, blocks, biomes)
+            if problem == "" { passed += 1 } else { report.mismatch((row.get("id") ?? row).as_str() ?? "", problem) }
+        }
+        report.print()
+        dbg("biomes goldens: $passed/$total passed")
+        assert total == recorded_cases("biomes", 0, 1)
+        assert passed == total
+    }
+}

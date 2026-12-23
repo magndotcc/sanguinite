@@ -1,0 +1,196 @@
+// What the world changed this tick, told to the players who have the chunks (`ChunkHolder.
+// broadcastChanges`) or are near (`PlayerList.broadcast`).
+namespace bmc
+
+const EFFECT_RANGE: f64 = 64.0
+const PARTICLE_RANGE: f64 = 32.0
+
+/// `getPlayers(pos, false)`: whether this player has the chunk.
+fn Player.has_chunk(p: Player, chunk: i64) -> bool { p.view.is_sent(chunk) && !p.sender.is_pending(chunk) }
+
+/// `isChunkOnTrackedBorder`: they have it, but not everything around it. Only there clients cannot
+/// work out light by themselves.
+fn Player.at_border(p: Player, chunk: i64) -> bool {
+    if !p.has_chunk(chunk) { return false }
+    let x = mcticket.unpack_chunk_x(chunk)
+    let z = mcticket.unpack_chunk_z(chunk)
+    for dx in -1i32..=1 { for dz in -1i32..=1 { if !p.has_chunk(mcticket.pack_chunk(x + dx, z + dz)) { return true } } }
+    false
+}
+
+fn block_pos(p: mcblock.Pos) -> mcwire.BlockPos { mcwire.BlockPos { x: p.x, y: p.y, z: p.z } }
+
+/// `ClientboundBlockUpdatePacket` with the block as it is now.
+pub fn Game.send_block(mut g: Game, i: u64, p: mcblock.Pos) {
+    let state = mcblock.at(g.level, p).to_i32()
+    g.players[i].out.begin(mcplay.ID_BLOCK_UPDATE)
+    mcplay.encode_block_update(mut g.players[i].out.bytes, block_pos(p), state)
+    g.players[i].out.finish()
+}
+
+/// `ServerChunkCache.broadcastChangedChunks`: changed light, then changed blocks.
+pub fn Game.send_changes(mut g: Game) {
+    let changes: Vec<mcworld.LightChange> = []
+    g.level.w.run_light(mut changes)
+    g.send_light(changes)
+    g.send_blocks()
+}
+
+/// Sends what there was to see and hear since the last call; vanilla sends it the moment it happens.
+pub fn Game.send_effects(mut g: Game) {
+    if g.level.w.effects.is_empty() { return }
+    let effects = std.mem.take(mut g.level.w.effects)
+    for e in effects { g.send_effect(e) }
+}
+
+priv fn Game.send_light(mut g: Game, changes: [mcworld.LightChange]) {
+    let chunks: Set<i64> = Set.new()
+    for c in changes {
+        let chunk = mcticket.pack_chunk(c.x, c.z)
+        if chunks.insert(chunk) && g.level.w.cells.find(chunk) is .Some(i) {
+            g.level.w.cells.all[i].stale_light = true
+            g.level.w.cells.all[i].stale_since_encode = true
+        }
+    }
+    for chunk in chunks.items_view() {
+        let body: Option<std.bytes.Bytes> = .None
+        for i in 0..g.players.len() {
+            if !g.players[i].is_in(g.dim) || !g.players[i].at_border(chunk) { continue }
+            if body is .None {
+                let light = std.bytes.Bytes.new()
+                let (x, z) = (mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk))
+                g.level.w.light.write_changed(x, z, changes, mut light)
+                let b = std.bytes.Bytes.new()
+                mcplay.encode_light_update(mut b, x, z, light)
+                body = .Some(b)
+            }
+            if body is .Some(b) { g.players[i].out.put(mcplay.ID_LIGHT_UPDATE, b) }
+        }
+    }
+}
+
+/// The body of a `light_update` with all the light of a chunk.
+priv fn Game.light_packet(g: Game, chunk: i64) -> std.bytes.Bytes {
+    let light = std.bytes.Bytes.new()
+    g.level.w.light.write_chunk(mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk), mut light)
+    let b = std.bytes.Bytes.new()
+    mcplay.encode_light_update(mut b, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk), light)
+    b
+}
+
+/// One `block_update` for a section with one change, one `section_blocks_update` for more.
+priv fn Game.send_blocks(mut g: Game) {
+    let touched = std.mem.take(mut g.level.w.touched)
+    if touched.is_empty() { return }
+    // Sorted by section, then place, so that repeats are neighbours.
+    let order: Vec<(i64, i32, u32)> = []
+    for p in touched { order.push((mcticket.pack_chunk(p.x >> 4, p.z >> 4), p.y >> 4, ((p.x & 15) << 8 | (p.z & 15) << 4 | (p.y & 15)).to_u32())) }
+    order.sort()
+    let dim = g.dim
+    let from: u64 = 0
+    while from < order.len() {
+        let (chunk, sy, _) = order[from]
+        let to = from
+        let blocks: Vec<i64> = []
+        let last: Option<u32> = .None
+        let x0 = mcticket.unpack_chunk_x(chunk) * 16
+        let z0 = mcticket.unpack_chunk_z(chunk) * 16
+        while to < order.len() && order[to].0 == chunk && order[to].1 == sy {
+            let place = order[to].2
+            to += 1
+            if last is .Some(l) && l == place { continue }
+            last = .Some(place)
+            let at = mcblock.Pos { x: x0 + (place >> 8).to_i32(), y: sy * 16 + (place & 15).to_i32(), z: z0 + (place >> 4 & 15).to_i32() }
+            blocks.push(mcblock.at(g.level, at).to_i64() << 12 | place.to_i64())
+        }
+        from = to
+        let tiles = g.tile_packets(x0, sy * 16, z0, blocks)
+        for p in mut g.players {
+            if !p.is_in(dim) || !p.has_chunk(chunk) { continue }
+            if blocks.len() == 1 {
+                let place = (blocks[0] & 4095).to_i32()
+                p.out.begin(mcplay.ID_BLOCK_UPDATE)
+                mcplay.encode_block_update(mut p.out.bytes, mcwire.BlockPos { x: x0 + (place >> 8), y: sy * 16 + (place & 15), z: z0 + (place >> 4 & 15) }, (blocks[0] >> 12).to_i32())
+            } else {
+                p.out.begin(mcplay.ID_SECTION_BLOCKS_UPDATE)
+                mcplay.encode_section_blocks_update(mut p.out.bytes, section_key(x0 >> 4, sy, z0 >> 4), blocks)
+            }
+            p.out.finish()
+            for t in tiles { p.out.put(mcplay.ID_BLOCK_ENTITY_DATA, t) }
+        }
+    }
+}
+
+/// `SectionPos.asLong`.
+fn section_key(x: i32, y: i32, z: i32) -> i64 { (x.to_i64() & 0x3F_FFFF) << 42 | (z.to_i64() & 0x3F_FFFF) << 20 | (y.to_i64() & 0xF_FFFF) }
+
+/// Blocks that changed after the frame of `chunk` was made, for a player who was just sent it.
+pub fn Game.send_changes_since_frame(mut g: Game, i: u64, chunk: i64) {
+    let .Some(c) = g.level.w.cells.find(chunk) else { return }
+    if g.level.w.cells.all[c].stale_light {
+        let light = g.light_packet(chunk)
+        g.players[i].out.put(mcplay.ID_LIGHT_UPDATE, light)
+    }
+    if g.level.w.cells.all[c].since_frame.is_empty() { return }
+    let places = g.level.w.cells.all[c].since_frame.clone()
+    let bottom = g.level.w.cells.all[c].chunk.min_y()
+    for v in places {
+        let p = mcblock.Pos { x: mcticket.unpack_chunk_x(chunk) * 16 + (v & 15).to_i32(), y: bottom + (v >> 8).to_i32(), z: mcticket.unpack_chunk_z(chunk) * 16 + (v >> 4 & 15).to_i32() }
+        g.send_block(i, p)
+        if g.tile_packet(p, true) is .Some(body) { g.players[i].out.put(mcplay.ID_BLOCK_ENTITY_DATA, body) }
+    }
+}
+
+priv fn Game.send_effect(mut g: Game, e: Effect) {
+    let b = std.bytes.Bytes.new()
+    let (id, at, range, except) = match e {
+        .Event { kind, pos, data, except } => {
+            mcplay.encode_level_event(mut b, kind, block_pos(pos), data, false)
+            (mcplay.ID_LEVEL_EVENT, corner(pos), EFFECT_RANGE, except)
+        },
+        .Action { pos, block, a, b: second } => {
+            mcplay.encode_block_event(mut b, block_pos(pos), (a & 255).to_u8(), (second & 255).to_u8(), block.to_i32())
+            (mcplay.ID_BLOCK_EVENT, corner(pos), EFFECT_RANGE, 0u64)
+        },
+        .Sound { x, y, z, source, name, volume, pitch, except, seed } => {
+            if !write_sound(mut b, mcplay.SoundHolder { name: if name.contains(":") { name.clone() } else { "minecraft:${name}" } }, source, (x, y, z), volume, pitch, seed) { return }
+            (mcplay.ID_SOUND, (x, y, z), sound_range(volume), except)
+        },
+        .Voice { x, y, z, source, sound, volume, pitch, except, seed } => {
+            if !write_sound(mut b, mcplay.SoundHolder { id: sound.to_i32() + 1 }, source, (x, y, z), volume, pitch, seed) { return }
+            (mcplay.ID_SOUND, (x, y, z), sound_range(volume), except)
+        },
+        .Particles { name, x, y, z, count, dx, dy, dz, speed } => {
+            let .Some(kind) = particle_named(g.data, name) else { return }
+            let v = speed.to_f32()
+            mcplay.encode_level_particles(mut b, .Simple(kind), false, false, x, y, z, dx.to_f32(), dy.to_f32(), dz.to_f32(), v, v, v, count, 0)
+            (mcplay.ID_LEVEL_PARTICLES, (x, y, z), PARTICLE_RANGE, 0u64)
+        },
+        .Trail { x, y, z, to_x, to_y, to_z, ticks, colour } => {
+            let what: mcplay.ParticleOption = match colour {
+                .Some(c) => .Trail(to_x, to_y, to_z, c, ticks),
+                .None => .VibrationBlock(mcwire.BlockPos { x: to_x.floor().to_i32(), y: to_y.floor().to_i32(), z: to_z.floor().to_i32() }, ticks),
+            }
+            mcplay.encode_level_particles(mut b, what, false, false, x, y, z, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1, 0)
+            (mcplay.ID_LEVEL_PARTICLES, (x, y, z), PARTICLE_RANGE, 0u64)
+        },
+    }
+    let dim = g.dim
+    for p in mut g.players {
+        if p.dim != dim || (p.conn == except && except != 0) { continue }
+        let dx = at.0 - p.at.x
+        let dy = at.1 - p.at.y
+        let dz = at.2 - p.at.z
+        if dx * dx + dy * dy + dz * dz < range * range { p.out.put(id, b) }
+    }
+}
+
+/// A sound without its own range is heard 16 blocks away, farther when it is loud.
+fn sound_range(volume: f32) -> f64 { if volume > 1.0 { 16.0 * volume.to_f64() } else { 16.0 } }
+
+fn write_sound(mut b: std.bytes.Bytes, holder: mcplay.SoundHolder, source: i32, at: (f64, f64, f64), volume: f32, pitch: f32, seed: i64) -> bool {
+    try { mcplay.encode_sound(mut b, holder, source, eighths(at.0), eighths(at.1), eighths(at.2), volume, pitch, seed)?; true } catch { _ => false }
+}
+
+fn corner(p: mcblock.Pos) -> (f64, f64, f64) { (p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+fn eighths(v: f64) -> i32 { (v * 8.0).to_i32_sat() }

@@ -1,0 +1,234 @@
+// The two doors for administrators' tools: RCON over TCP and the status query over UDP. Both belong
+// to the net thread; commands run in the tick.
+namespace bmc
+
+const TOKEN_RCON: u64 = 5
+const TOKEN_QUERY: u64 = 6
+/// Poll tokens of RCON clients start here, far above any connection id.
+const FIRST_RCON: u64 = 1 << 62
+/// RCON clients at once.
+const MAX_RCON: u64 = 64
+/// What an RCON client may leave unread before it is cut off.
+const MAX_RCON_BACKLOG: u64 = 8_388_608
+/// Datagrams answered in one pass, so that a flood cannot hold up the players.
+const QUERIES_PER_PASS: u64 = 64
+
+struct RconClient {
+    id: u64
+    fd: i32
+    ip: str
+    session: mcconf.RconSession
+    out: std.bytes.Bytes
+    sent: u64
+    writing: bool
+    ended: bool
+}
+
+/// The open doors; a descriptor of -1 is a closed one.
+pub struct Remote {
+    rcon: i32
+    password: str
+    clients: Vec<RconClient>
+    next_id: u64
+    query: i32
+    state: mcconf.QueryState
+}
+
+/// Opens what server.properties asks for. As in vanilla, a door that cannot open is only a warning.
+pub fn Remote.open(p: mcconf.ServerProperties) -> Remote needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
+    let shown: str = if p.server_ip.is_empty() { "0.0.0.0" } else { p.server_ip.clone() }
+    let info = mcconf.QueryInfo {
+        server_name: p.motd.clone(), world_name: p.level_name.clone(), max_players: p.max_players, server_port: p.server_port,
+        host_ip: if p.server_ip.is_empty() { own_address() } else { p.server_ip.clone() }, version: GAME_VERSION, plugins: false,
+    }
+    let state = mcconf.QueryState.new_random(info) catch { _ => fail SetupFailed { message: "the system has no random numbers" } }
+    Remote {
+        rcon: if p.enable_rcon { open_rcon(p, shown) } else { -1 },
+        password: p.rcon_password.clone(),
+        clients: [],
+        next_id: FIRST_RCON,
+        query: if p.enable_query { open_query(p, shown) } else { -1 },
+        state,
+    }
+}
+
+/// The machine's address in its own network.
+priv fn own_address() -> str needs { std.sys.Net } {
+    let all = std.sys.Net.local_addrs() catch { _ => return "0.0.0.0" }
+    for a in all {
+        let text = a.text()
+        if !text.starts_with("127.") { return text }
+    }
+    "127.0.0.1"
+}
+
+priv fn door_address(ip: str, port: i32) -> Option<std.sys.SocketAddr> {
+    if port < 1 || port > 65535 { return .None }
+    (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())).ok()
+}
+
+priv fn open_rcon(p: mcconf.ServerProperties, ip: str) -> i32 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    if p.rcon_port < 1 || p.rcon_port > 65535 {
+        log_at("WARN", "Invalid rcon port ${p.rcon_port} found in server.properties, rcon disabled!")
+        return -1
+    }
+    if !mcconf.rcon_enabled(p.rcon_password) {
+        log_at("WARN", "No rcon password set in server.properties, rcon disabled!")
+        return -1
+    }
+    let opened: Option<i32> = if door_address(ip, p.rcon_port) is .Some(a) { (try open_listener(a)).ok() } else { .None }
+    match opened {
+        .Some(fd) => {
+            log_line("RCON running on ${ip}:${p.rcon_port}")
+            fd
+        },
+        .None => {
+            log_at("WARN", "Unable to initialise RCON on ${ip}:${p.rcon_port}")
+            -1
+        },
+    }
+}
+
+priv fn open_query(p: mcconf.ServerProperties, ip: str) -> i32 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    if p.query_port < 1 || p.query_port > 65535 {
+        log_at("WARN", "Invalid query port ${p.query_port} found in server.properties (queries disabled)")
+        return -1
+    }
+    let opened: Option<i32> = if door_address(ip, p.query_port) is .Some(a) { (try open_datagrams(a)).ok() } else { .None }
+    match opened {
+        .Some(fd) => {
+            log_line("Query running on ${ip}:${p.query_port}")
+            fd
+        },
+        .None => {
+            log_at("WARN", "Unable to initialise query system on ${ip}:${p.query_port}")
+            -1
+        },
+    }
+}
+
+priv fn open_datagrams(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(a)?
+    let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if ready is .Err(e) {
+        sock_close(raw)
+        fail e
+    }
+    raw
+}
+
+/// Asks the poll queue to watch the open doors.
+fn Remote.watch(r: Remote, mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let readable = std.sys.Interest.of(.Readable)
+    if r.rcon >= 0 { std.sys.Poll.register(mut poll, r.rcon, std.sys.Token { raw: TOKEN_RCON }, readable)? }
+    if r.query >= 0 { std.sys.Poll.register(mut poll, r.query, std.sys.Token { raw: TOKEN_QUERY }, readable)? }
+}
+
+/// Lets waiting RCON clients in. When all places are taken, one that never logged in makes room.
+fn Remote.accept(mut r: Remote, w: Wires, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    while sock_accept(r.rcon) is .Client { raw, ip } {
+        if r.clients.len() >= MAX_RCON {
+            match r.clients.find_index({ c => !c.session.is_authenticated() }) {
+                .Some(at) => r.drop(w, mut poll, at),
+                .None => {
+                    sock_close(raw)
+                    continue
+                },
+            }
+        }
+        let id = r.next_id
+        r.next_id += 1
+        let watched: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
+        if watched.is_err() {
+            sock_close(raw)
+            continue
+        }
+        w.log("Thread RCON Client /${ip} started")
+        r.clients.push(RconClient { id, fd: raw, ip, session: mcconf.RconSession.new(r.password), out: std.bytes.Bytes.new(), sent: 0, writing: false, ended: false })
+    }
+}
+
+/// Reads or writes one RCON client; the commands it gave come back.
+fn Remote.on_ready(mut r: Remote, w: Wires, mut poll: std.sys.Poller, id: u64, mut rx: std.bytes.Bytes, e: std.sys.PollEvent) -> Vec<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked: Vec<NetEvent> = []
+    let .Some(i) = r.clients.find_index({ c => c.id == id }) else { return asked }
+    if e.readable {
+        rx.clear()
+        match sock_recv(r.clients[i].fd, mut rx, 65_536) {
+            .Moved(_) => {
+                let got = r.clients[i].session.feed(rx.view_of())
+                r.clients[i].out.push_bytes(got.bytes.view_of())
+                for ev in got.events { if ev is .Command { id: request, command } { asked.push(.Rcon { client: id, request, line: command.clone() }) } }
+                if got.closed { r.clients[i].ended = true }
+            },
+            .Blocked => {},
+            .Ended => r.clients[i].ended = true,
+        }
+    } else if e.hangup || e.error { r.clients[i].ended = true }
+    r.flush(w, mut poll, i)
+    asked
+}
+
+/// The answer to a command.
+fn Remote.reply(mut r: Remote, w: Wires, mut poll: std.sys.Poller, client: u64, request: i32, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = r.clients.find_index({ c => c.id == client }) else { return }
+    r.clients[i].out.push_bytes(mcconf.rcon_reply_packets(request, text).view_of())
+    r.flush(w, mut poll, i)
+}
+
+priv fn Remote.flush(mut r: Remote, w: Wires, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !r.clients[i].ended && r.clients[i].sent < r.clients[i].out.len() {
+        match sock_send(r.clients[i].fd, r.clients[i].out, r.clients[i].sent) {
+            .Moved(n) => r.clients[i].sent += n,
+            .Blocked => break,
+            .Ended => r.clients[i].ended = true,
+        }
+    }
+    let left = r.clients[i].out.len() - r.clients[i].sent
+    if left == 0 {
+        r.clients[i].out.clear()
+        r.clients[i].sent = 0
+    }
+    if left > MAX_RCON_BACKLOG { r.clients[i].ended = true }
+    if !r.clients[i].ended && r.clients[i].writing != (left > 0) {
+        r.clients[i].writing = left > 0
+        let interest = std.sys.Interest.of(.Readable)
+        if left > 0 { interest = interest.with(.Writable) }
+        let done: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut poll, r.clients[i].fd, std.sys.Token { raw: r.clients[i].id }, interest)
+        if done.is_err() { r.clients[i].ended = true }
+    }
+    if r.clients[i].ended { r.drop(w, mut poll, i) }
+}
+
+priv fn Remote.drop(mut r: Remote, w: Wires, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poll, r.clients[i].fd)
+    sock_close(r.clients[i].fd)
+    w.log("Thread RCON Client /${r.clients[i].ip} shutting down")
+    let _ = r.clients.swap_remove(i) catch { std.NotFound => return }
+}
+
+/// Answers the datagrams that wait.
+fn Remote.answer_queries(mut r: Remote, now_ms: u64, names: [str], mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    let fd = std.os.from_raw(r.query)
+    for _ in 0..QUERIES_PER_PASS {
+        rx.clear()
+        let from = std.sys.Net.recv_from(fd, mut rx, 1460) catch { _ => break }
+        if r.state.answer(rx.view_of(), from.addr.text(), now_ms, names).bytes is .Some(answer) {
+            // Lost like any datagram may be.
+            let _: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(fd, from.addr, answer.view_of())
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn Remote.close(mut r: Remote, w: Wires, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !r.clients.is_empty() { r.drop(w, mut poll, 0) }
+    for fd in [r.rcon, r.query] {
+        if fd < 0 { continue }
+        let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poll, fd)
+        sock_close(fd)
+    }
+    r.rcon = -1
+    r.query = -1
+}

@@ -1,0 +1,482 @@
+// The net thread: one poll queue over the listener, every client, the console, the signals and the
+// other threads' wake-up. It is the only thread that touches a socket, and it never waits for
+// anything but that queue.
+namespace bmc
+
+/// Connections the server keeps open at once.
+pub const MAX_CONNECTIONS: u64 = 4096
+/// Connections one address may hold.
+pub const MAX_CONNECTIONS_PER_IP: u64 = 1024
+
+const READ_CHUNK: u64 = 65_536
+const ACCEPTS_PER_PASS: u64 = 64
+/// How often timeouts and keep-alives are looked at.
+const SWEEP_MS: u64 = 200
+/// How soon to look again when the tick's queue was full.
+const RETRY_MS: u64 = 5
+/// How long a disconnected client may take to receive its last packets.
+const DRAIN_MS: u64 = 5_000
+/// How long after that it may take to close its side, so that no reset eats the message.
+const LINGER_MS: u64 = 1_000
+/// How long a shutdown waits for the players' disconnect messages.
+const SHUTDOWN_MS: u64 = 2_000
+
+// Poll tokens below the first connection id.
+pub const TOKEN_WAKER: u64 = 1
+const TOKEN_LISTENER: u64 = 2
+const TOKEN_STDIN: u64 = 3
+const TOKEN_SIGNAL: u64 = 4
+const FIRST_CONNECTION: u64 = 16
+
+const WATCH_READ: u8 = 1
+const WATCH_WRITE: u8 = 2
+
+/// Everything the net thread owns.
+pub struct Net {
+    pub ctx: Ctx
+    pub poll: std.sys.Poller
+    pub listener: i32
+    remote: Remote
+    pub conns: Vec<Conn>
+    /// Connection id to its place in `conns`. The server hands the ids out, in order.
+    index: Map<u64, u64>
+    per_ip: std.SecureMap<str, u64>
+    next_id: u64
+    /// Ids to flush at the end of the pass.
+    dirty: Vec<u64>
+    rx: std.bytes.Bytes
+    /// Events that found the tick's queue full, oldest first.
+    late_events: Vec<NetEvent>
+    /// Frames kept for `Outbox.put_stored`.
+    stored: Map<u64, std.bytes.Bytes>
+    scratch: std.bytes.Bytes
+    console: mcconf.ConsoleLineReader
+    sweep_ms: u64
+    /// When to listen again after the system refused another socket; 0 while listening.
+    relisten_ms: u64
+    any_stalled: bool
+    stopping: bool
+}
+
+pub fn Net.new(move ctx: Ctx, move poll: std.sys.Poller, listener: i32, move remote: Remote) -> Net needs { std.sys.Random } fails { std.sys.IoError } {
+    Net {
+        ctx,
+        poll,
+        listener,
+        remote,
+        conns: [],
+        index: Map.new(),
+        per_ip: std.SecureMap.new()?,
+        next_id: FIRST_CONNECTION,
+        dirty: [],
+        rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
+        late_events: [],
+        stored: Map.new(),
+        scratch: std.bytes.Bytes.new(),
+        console: mcconf.ConsoleLineReader.new(),
+        sweep_ms: 0,
+        relisten_ms: 0,
+        any_stalled: false,
+        stopping: false,
+    }
+}
+
+/// Serves until the command `stop`, SIGINT or SIGTERM, then disconnects everybody.
+pub fn Net.run(mut n: Net, w: Wires, signals: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut n.poll, n.listener, std.sys.Token { raw: TOKEN_LISTENER }, readable)?
+    n.remote.watch(mut n.poll)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut n.poll, fd, std.sys.Token { raw: TOKEN_SIGNAL }, readable)?
+    }
+    let console: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut n.poll, 0, std.sys.Token { raw: TOKEN_STDIN }, readable)
+    // A file or /dev/null can't be polled, and never blocks either.
+    if console.is_err() {
+        while !n.stopping && n.read_console(w) {}
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
+    n.tell_time()
+    while !n.stopping { n.pass(w, signals, mut ready)? }
+    n.shut_down(w, signals, mut ready)?
+}
+
+priv fn Net.tell_time(mut n: Net) needs { std.sys.Clock } {
+    n.ctx.now_ms = std.sys.Clock.now() / 1_000_000
+    n.ctx.wall_ms = std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// One turn: wait, read, take the other threads' messages, then flush what changed.
+priv fn Net.pass(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    std.sys.Poll.wait(mut n.poll, mut ready, n.patience())?
+    n.tell_time()
+    n.count_room(w)
+    for i in 0..ready.len() {
+        let e = ready[i]
+        match e.token.raw {
+            TOKEN_WAKER => {},
+            TOKEN_LISTENER => n.accept_some(),
+            TOKEN_STDIN => if !n.read_console(w) { std.sys.Poll.deregister(mut n.poll, 0)? },
+            TOKEN_SIGNAL => if std.sys.Signals.try_recv(signals)? is .Some(_) { n.stopping = true },
+            TOKEN_RCON => n.remote.accept(w, mut n.poll),
+            TOKEN_QUERY => n.answer_queries(),
+            id => if id >= FIRST_RCON { n.on_rcon(w, id, e) } else { n.on_ready(w, id, e) },
+        }
+    }
+    n.take_commands(w)
+    n.take_answers(w)
+    if n.any_stalled && n.ctx.play_room > 0 { n.resume_stalled(w) }
+    if n.ctx.now_ms >= n.sweep_ms { n.sweep(w) }
+    n.settle_all(w)
+}
+
+/// How long the next wait may last: forever with nobody connected.
+priv fn Net.patience(n: Net) -> Option<u64> {
+    if n.any_stalled || n.late_events.len() > 0 { return .Some(RETRY_MS * 1_000_000) }
+    if n.conns.is_empty() && n.relisten_ms == 0 { return .None }
+    .Some(SWEEP_MS * 1_000_000)
+}
+
+/// Sends late events first, then works out how many play packets the tick can still take.
+priv fn Net.count_room(mut n: Net, w: Wires) {
+    if n.late_events.len() > 0 {
+        let late = std.mem.take(mut n.late_events)
+        for ev in move late { n.tell_tick(w, move ev) }
+    }
+    let used = w.events.len()
+    n.ctx.play_room = if n.late_events.is_empty() && used < EVENT_QUEUE { EVENT_QUEUE - used } else { 0 }
+}
+
+/// Queues an event for the tick, in order, without ever waiting or losing one.
+priv fn Net.tell_tick(mut n: Net, w: Wires, move ev: NetEvent) {
+    if n.late_events.len() > 0 {
+        n.late_events.push(ev)
+        return
+    }
+    match move w.events.try_send(move ev) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => {
+            n.late_events.push(item)
+            n.ctx.play_room = 0
+        },
+        .Err(.Closed { .. }) => {},
+    }
+}
+
+priv fn Net.accept_some(mut n: Net) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0..ACCEPTS_PER_PASS {
+        match sock_accept(n.listener) {
+            .Client { raw, ip } => n.admit(raw, ip),
+            .Nobody => return,
+            .Refused => {
+                // Out of descriptors: the listener would report ready without end.
+                std.sys.Poll.deregister(mut n.poll, n.listener) catch { std.sys.IoError { .. } => {} }
+                n.relisten_ms = n.ctx.now_ms + 1000
+                return
+            },
+        }
+    }
+}
+
+priv fn Net.admit(mut n: Net, raw: i32, ip: str) needs { std.sys.Net } {
+    let held = n.per_ip.get_cloned_str(ip) ?? 0
+    if n.conns.len() >= MAX_CONNECTIONS || held >= MAX_CONNECTIONS_PER_IP {
+        sock_close(raw)
+        return
+    }
+    n.per_ip.insert(ip.clone(), held + 1)
+    let id = n.next_id
+    n.next_id += 1
+    n.index.insert(id, n.conns.len())
+    n.conns.push(Conn.new(id, raw, ip, n.ctx.now_ms))
+    n.touch(n.conns.len() - 1)
+}
+
+/// Lists a connection to be flushed when the pass ends.
+priv fn Net.touch(mut n: Net, i: u64) {
+    if n.conns[i].dirty { return }
+    n.conns[i].dirty = true
+    n.dirty.push(n.conns[i].id)
+}
+
+priv fn Net.find(n: Net, id: u64) -> Option<u64> {
+    n.index.get_cloned(id)
+}
+
+priv fn Net.on_ready(mut n: Net, w: Wires, id: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Random, std.sys.Clock, mccrypt.AesNative } {
+    // Gone since the wait returned.
+    let .Some(i) = n.find(id) else { return }
+    n.touch(i)
+    if !e.readable {
+        if e.hangup || e.error { n.conns[i].lose("disconnect.endOfStream") }
+        return
+    }
+    n.rx.clear()
+    match sock_recv(n.conns[i].fd, mut n.rx, READ_CHUNK) {
+        .Moved(_) => {
+            // A closing connection's input is read only to notice the end of it.
+            n.conns[i].receive(mut n.ctx, mut n.rx)
+            n.take_events(w, i)
+        },
+        .Blocked => {},
+        .Ended => n.conns[i].lose("disconnect.endOfStream"),
+    }
+}
+
+priv fn Net.on_rcon(mut n: Net, w: Wires, id: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked = n.remote.on_ready(w, mut n.poll, id, mut n.rx, e)
+    for ev in move asked { n.tell_tick(w, ev) }
+}
+
+priv fn Net.answer_queries(mut n: Net) needs { std.sys.Net } {
+    let names: Vec<str> = []
+    for p in n.ctx.online { names.push(p.name.clone()) }
+    n.remote.answer_queries(n.ctx.now_ms, names, mut n.rx)
+}
+
+/// Acts on what connection `i` asked for.
+priv fn Net.take_events(mut n: Net, w: Wires, i: u64) needs { mccrypt.AesNative } {
+    if n.ctx.events.is_empty() { return }
+    let events = std.mem.take(mut n.ctx.events)
+    for ev in move events {
+        match move ev {
+            .Packet(p) => n.tell_tick(w, .Packet(p)),
+            .Joined(info) => n.tell_tick(w, .Joined(info)),
+            .Auth(job) => if w.auth.try_send(move job).is_err() {
+                n.conns[i].on_auth(mut n.ctx, .Unavailable)
+            },
+            .KickDuplicate { id } => {
+                while n.ctx.playing(id) is .Some(other) {
+                    if n.find(other) is .Some(j) {
+                        n.conns[j].kick(mut n.ctx.enc, "multiplayer.disconnect.duplicate_login")
+                        n.touch(j)
+                    }
+                    // `Left` is queued before the new player's `Joined`.
+                    n.leave(w, other)
+                }
+                n.conns[i].finish_login(mut n.ctx)
+            },
+        }
+    }
+}
+
+/// Takes a player off the online list and tells the tick, once.
+priv fn Net.leave(mut n: Net, w: Wires, id: u64) {
+    let .Some(at) = n.ctx.online.find_index({ p => p.conn == id }) else { return }
+    let _ = n.ctx.online.swap_remove(at) catch { std.NotFound => return }
+    n.ctx.status_json = ""
+    let reason = if n.find(id) is .Some(i) { n.conns[i].reason.clone() } else { "" }
+    n.tell_tick(w, .Left { conn: id, reason })
+}
+
+priv fn Net.take_commands(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mccrypt.AesNative } {
+    for _ in 0..COMMAND_QUEUE {
+        let .Ok(cmd) = w.commands.try_recv() else { return }
+        match move cmd {
+            .Batch { conn, packets } => if n.find(conn) is .Some(i) {
+                n.send_batch(i, packets)
+                n.touch(i)
+            },
+            .Broadcast { targets, id, body } => {
+                n.frame_shared(id, body)
+                let frame = std.mem.take(mut n.scratch)
+                n.send_shared(targets, frame)
+                n.scratch = frame
+            },
+            .BroadcastFrame { targets, frame } => n.send_shared(targets, frame),
+            .Store { key, frame } => n.stored.insert(key, frame),
+            .Forget { key } => { let _ = n.stored.remove(key) },
+            .SecureChat { enforced } => {
+                n.ctx.host.enforce_secure_profile = enforced
+                n.ctx.status_json.clear()
+            },
+            .Access { lists, whitelist_on } => {
+                n.ctx.host.access = lists
+                n.ctx.host.whitelist_on = whitelist_on
+            },
+            .Stop => n.stopping = true,
+            .RconReply { client, request, text } => n.remote.reply(w, mut n.poll, client, request, text),
+            .Kick { conn, message } => if n.find(conn) is .Some(i) {
+                n.conns[i].disconnect(mut n.ctx.enc, message)
+                n.touch(i)
+            },
+        }
+    }
+}
+
+priv fn Net.send_batch(mut n: Net, i: u64, packets: std.bytes.Bytes) needs { mccrypt.AesNative } {
+    let bytes = packets.view_of()
+    let at: u64 = 0
+    while record_at(bytes, at) is .Some(r) {
+        at = r.to
+        if r.stored_key(bytes) is .Some(key) {
+            if n.stored.get_view(key) is .Some(frame) { n.conns[i].send_frame(frame.view_of()) }
+        } else {
+            n.conns[i].send(mut n.ctx.enc, r.id, bytes[r.from..r.to])
+        }
+    }
+}
+
+/// Frames and compresses one packet into `scratch`; left empty if it can't be framed.
+priv fn Net.frame_shared(mut n: Net, id: i32, body: [u8]) {
+    n.scratch.clear()
+    if n.ctx.host.compression_threshold >= 0 {
+        n.ctx.enc.set_compression(n.ctx.host.compression_threshold.to_u64())
+    } else {
+        n.ctx.enc.clear_compression()
+    }
+    n.ctx.enc.encode(id, body, mut n.scratch) catch { _ => n.scratch.clear() }
+}
+
+priv fn Net.send_shared(mut n: Net, targets: [u64], frame: std.bytes.Bytes) needs { mccrypt.AesNative } {
+    if frame.is_empty() { return }
+    for id in targets {
+        let .Some(i) = n.find(id) else { continue }
+        n.conns[i].send_frame(frame)
+        n.touch(i)
+    }
+}
+
+priv fn Net.take_answers(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sys.Stdio, std.sys.Clock } {
+    while w.answers.try_recv() is .Ok(done) {
+        let .Some(i) = n.find(done.conn) else { continue }
+        n.conns[i].on_auth(mut n.ctx, done.outcome)
+        if n.conns[i].state is .ApplyingEncryption {
+            w.log("UUID of player ${n.conns[i].profile.name} is ${n.conns[i].uuid().text()}")
+        }
+        n.touch(i)
+    }
+}
+
+/// Goes on with the packets of players the tick had no room for.
+priv fn Net.resume_stalled(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
+    n.any_stalled = false
+    for i in 0..n.conns.len() {
+        if !n.conns[i].stalled { continue }
+        n.conns[i].read_ms = n.ctx.now_ms
+        n.conns[i].pump(mut n.ctx)
+        n.take_events(w, i)
+        n.touch(i)
+    }
+}
+
+priv fn Net.sweep(mut n: Net, w: Wires) needs { std.sys.Poll, mccrypt.AesNative } {
+    n.sweep_ms = n.ctx.now_ms + SWEEP_MS
+    if n.relisten_ms > 0 && n.ctx.now_ms >= n.relisten_ms {
+        n.relisten_ms = 0
+        std.sys.Poll.register(mut n.poll, n.listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => n.relisten_ms = n.ctx.now_ms + 1000,
+        }
+    }
+    for i in 0..n.conns.len() {
+        n.conns[i].tick(mut n.ctx)
+        if n.conns[i].closing || n.conns[i].out.len() > 0 { n.touch(i) }
+    }
+}
+
+priv fn Net.settle_all(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    while (try n.dirty.pop()).ok() is .Some(id) {
+        if n.find(id) is .Some(i) { n.settle(w, i, id) }
+    }
+}
+
+/// Sends what is queued, moves a closing connection on, and asks the poll queue for what it needs.
+priv fn Net.settle(mut n: Net, w: Wires, i: u64, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    n.conns[i].dirty = false
+    n.conns[i].flush()
+    if n.conns[i].closing {
+        if n.conns[i].drop_ms == 0 {
+            n.conns[i].drop_ms = n.ctx.now_ms + DRAIN_MS
+            if !(n.conns[i].state is .Handshake | .Status) {
+                w.log("${n.conns[i].profile.name} (${n.conns[i].ip}) lost connection: ${n.conns[i].reason}")
+            }
+            n.leave(w, id)
+        }
+        if n.conns[i].out.is_empty() && !n.conns[i].finished && !n.conns[i].dead {
+            n.conns[i].finished = true
+            n.conns[i].drop_ms = n.ctx.now_ms + LINGER_MS
+            sock_finish(n.conns[i].fd)
+        }
+        if n.conns[i].dead || n.ctx.now_ms >= n.conns[i].drop_ms {
+            n.drop_conn(i, id)
+            return
+        }
+    }
+    if n.conns[i].stalled { n.any_stalled = true }
+    n.watch(i, id)
+}
+
+priv fn Net.watch(mut n: Net, i: u64, id: u64) needs { std.sys.Poll } {
+    let want: u8 = 0
+    if !n.conns[i].stalled { want |= WATCH_READ }
+    if n.conns[i].out.len() > 0 { want |= WATCH_WRITE }
+    let have = n.conns[i].watched
+    if want == have { return }
+    let interest = std.sys.Interest.empty()
+    if (want & WATCH_READ) != 0 { interest = interest.with(.Readable) }
+    if (want & WATCH_WRITE) != 0 { interest = interest.with(.Writable) }
+    let fd = n.conns[i].fd
+    let token = std.sys.Token { raw: id }
+    let done: Result<(), std.sys.IoError> = try {
+        if want == 0 {
+            std.sys.Poll.deregister(mut n.poll, fd)?
+        } else if have == 0 {
+            std.sys.Poll.register(mut n.poll, fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut n.poll, fd, token, interest)?
+        }
+    }
+    n.conns[i].watched = want
+    if done.is_err() {
+        // A socket nobody watches would hang forever; the next sweep drops it.
+        n.conns[i].lose("disconnect.endOfStream")
+    }
+}
+
+priv fn Net.drop_conn(mut n: Net, i: u64, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    if n.conns[i].watched != 0 {
+        std.sys.Poll.deregister(mut n.poll, n.conns[i].fd) catch { std.sys.IoError { .. } => {} }
+    }
+    sock_close(n.conns[i].fd)
+    let held = n.per_ip.get_cloned_str(n.conns[i].ip) ?? 1
+    if held > 1 {
+        n.per_ip.insert(n.conns[i].ip.clone(), held - 1)
+    } else {
+        let _ = n.per_ip.remove(n.conns[i].ip)
+    }
+    let _ = n.index.remove(id)
+    let _ = n.conns.swap_remove(i) catch { std.NotFound => return }
+    if i < n.conns.len() { n.index.insert(n.conns[i].id, i) }
+}
+
+/// Reads console input once; false at its end. Vanilla too keeps running without a console.
+priv fn Net.read_console(mut n: Net, w: Wires) -> bool needs { std.sys.Stdio } {
+    n.rx.clear()
+    let got = std.sys.Stdio.read_in(mut n.rx) ?? 0
+    if got == 0 { return false }
+    let input = n.console.feed(n.rx)
+    for line in input.lines {
+        let text: str = line.trim()
+        if !text.is_empty() { n.tell_tick(w, .Console { line: text }) }
+    }
+    true
+}
+
+/// `MinecraftServer.stopServer`: everybody gets the reason, and a moment to receive it.
+priv fn Net.shut_down(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    w.log("Stopping server")
+    if n.relisten_ms == 0 { std.sys.Poll.deregister(mut n.poll, n.listener)? }
+    n.relisten_ms = 0
+    sock_close(n.listener)
+    n.remote.close(w, mut n.poll)
+    for i in 0..n.conns.len() {
+        n.conns[i].kick(mut n.ctx.enc, "multiplayer.disconnect.server_shutdown")
+        n.touch(i)
+    }
+    n.settle_all(w)
+    let until = n.ctx.now_ms + SHUTDOWN_MS
+    while n.conns.len() > 0 && n.ctx.now_ms < until { n.pass(w, signals, mut ready)? }
+    while n.conns.len() > 0 {
+        n.conns[0].dead = true
+        n.settle(w, 0, n.conns[0].id)
+    }
+}

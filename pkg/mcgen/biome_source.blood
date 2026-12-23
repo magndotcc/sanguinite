@@ -1,0 +1,319 @@
+// `BiomeSource` and its four kinds: which biome each quarter of a block's place has.
+namespace mcgen
+
+/// The tallest world whose columns `fill` searches as columns, in quarts.
+const MOST_LAYERS: u64 = 128
+
+/// The biomes there are, numbered as clients know them.
+pub struct Biomes {
+    pub names: Vec<str>
+    ids: Map<str, u16>
+}
+
+pub fn Biomes.new(d: mcdata.Dataset) -> Biomes fails { Unreadable } {
+    let at = mcdata.synced_registry_find(d, "minecraft:worldgen/biome") ?? fail Unreadable { why: "no biome registry" }
+    let names: Vec<str> = []
+    let ids: Map<str, u16> = Map.new()
+    for i in 0..mcdata.synced_entry_count(d, at) {
+        let name = mcdata.synced_entry_name(d, at, i).to_owned()
+        ids.insert(name.clone(), i.to_u16())
+        names.push(name)
+    }
+    Biomes { names: names, ids: ids }
+}
+
+pub fn Biomes.id(b: Biomes, name: str) -> u16 fails { Unreadable } {
+    b.ids.get_cloned_str(name) ?? fail Unreadable { why: "no biome `$name`" }
+}
+
+/// A biome's ID in JSON, `Biome.CODEC`.
+fn Biomes.read(b: Biomes, node: std.json.DocNode) -> u16 fails { Unreadable } { b.id(read_id(node)?)? }
+
+/// `Biome.LIST_CODEC`: a tag, a biome or a list of biomes.
+pub fn Biomes.read_set(b: Biomes, pack: PackFiles, node: std.json.DocNode) -> Vec<u16> fails { Unreadable } {
+    let out: Vec<u16> = []
+    if node.is_array() {
+        for i in 0..node.len() {
+            if node.at(i) is .Some(one) { out.push(b.read(one)?) }
+        }
+        return out
+    }
+    let text = read_str(node)?
+    if text.starts_with("#") {
+        b.add_tag(pack, parse_id(text[1..].clone())?, mut out)?
+    } else {
+        out.push(b.read(node)?)
+    }
+    out
+}
+
+fn Biomes.add_tag(b: Biomes, pack: PackFiles, id: str, mut out: Vec<u16>) fails { Unreadable } {
+    let colon = id.find(":") ?? fail Unreadable { why: "`$id` is not an identifier" }
+    let .Some(text) = pack.find("tags", "${id[0..colon]}:worldgen/biome/${id[colon + 1..]}") else { fail Unreadable { why: "no tag `$id`" } }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Unreadable { why: "tag `$id` is not JSON" } }
+    let values = field_of(doc.root(), "values")?
+    for i in 0..values.len() {
+        let name = read_str(values.at(i) ?? continue)?
+        if name.starts_with("#") {
+            b.add_tag(pack, parse_id(name[1..].clone())?, mut out)?
+        } else {
+            let one = b.id(parse_id(name)?)?
+            if !out.contains(one) { out.push(one) }
+        }
+    }
+}
+
+pub enum BiomeSource {
+    MultiNoise { list: ClimateList }
+    Checkerboard { biomes: Vec<u16>, shift: i32 }
+    Fixed { biome: u16 }
+    /// `the_end`, highlands, midlands, islands and barrens.
+    TheEnd { biomes: [u16; 5] }
+}
+
+const END_BIOMES: [str; 5] = [
+    "minecraft:the_end", "minecraft:end_highlands", "minecraft:end_midlands", "minecraft:small_end_islands", "minecraft:end_barrens",
+]
+const CLIMATE_FIELDS: [str; 6] = ["temperature", "humidity", "continentalness", "erosion", "depth", "weirdness"]
+
+/// `BiomeSource.CODEC`.
+pub fn read_biome_source(b: Biomes, pack: PackFiles, node: std.json.DocNode) -> BiomeSource fails { Unreadable } {
+    let kind = read_type(node)?
+    if kind == "fixed" { return .Fixed { biome: b.read(field_of(node, "biome")?)? } }
+    if kind == "checkerboard" {
+        let biomes = b.read_set(pack, field_of(node, "biomes")?)?
+        let scale: i32 = 2
+        if node.get("scale") is .Some(s) { scale = read_i32_in(s, 0, 62)? }
+        return .Checkerboard { biomes: biomes, shift: scale + 2 }
+    }
+    if kind == "the_end" {
+        let ids: [u16; 5] = [0, 0, 0, 0, 0]
+        for i in 0..5 { ids[i] = b.id(END_BIOMES[i])? }
+        return .TheEnd { biomes: ids }
+    }
+    if kind != "multi_noise" { fail Unreadable { why: "unknown biome source `$kind`" } }
+    if node.get("biomes") is .Some(listed) {
+        let entries = read_climates(b, listed) catch {
+            Unreadable { why } => {
+                if node.get("preset").is_none() { fail Unreadable { why: why } }
+                []
+            }
+        }
+        if entries.len() > 0 { return .MultiNoise { list: ClimateList.new(move entries) } }
+    }
+    .MultiNoise { list: read_preset(b, pack, field_of(node, "preset")?)? }
+}
+
+/// `MultiNoiseBiomeSourceParameterList.CODEC`: an ID in the registry, or a preset written out.
+fn read_preset(b: Biomes, pack: PackFiles, node: std.json.DocNode) -> ClimateList fails { Unreadable } {
+    if node.is_str() {
+        let id = read_id(node)?
+        let .Some(text) = pack.find("worldgen/multi_noise_biome_source_parameter_list", id) else { fail Unreadable { why: "no parameter list `$id`" } }
+        let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Unreadable { why: "`$id` is not JSON" } }
+        return preset_named(b, read_id(field_of(doc.root(), "preset")?)?)?
+    }
+    preset_named(b, read_id(field_of(node, "preset")?)?)?
+}
+
+fn preset_named(b: Biomes, id: str) -> ClimateList fails { Unreadable } {
+    let rows: Vec<PresetEntry> = []
+    if id == "minecraft:overworld" {
+        rows = preset_overworld()
+    } else if id == "minecraft:nether" {
+        rows = preset_nether()
+    } else {
+        fail Unreadable { why: "no preset `$id`" }
+    }
+    let entries: Vec<ClimateEntry> = []
+    for r in rows { entries.push(ClimateEntry { point: r.point, biome: b.id("minecraft:${BIOME_NAMES[r.biome.to_u64()]}")? }) }
+    ClimateList.new(move entries)
+}
+
+/// `Float.compareTo(a, b) > 0` for numbers.
+fn float_after(a: f32, b: f32) -> bool { a > b || (a == 0.0 && b == 0.0 && a.to_bits() == 0 && b.to_bits() != 0) }
+
+/// `Climate.Parameter.CODEC`: a number, `[min, max]` or `{min, max}`.
+fn read_parameter(node: std.json.DocNode) -> ClimateParameter fails { Unreadable } {
+    if node.is_number() { return param_point(read_f32_in(node, -2.0, 2.0)?) }
+    let min: f32 = 0.0
+    let max: f32 = 0.0
+    if node.is_array() {
+        if node.len() != 2 { fail Unreadable { why: "an interval has two ends" } }
+        min = read_f32_in(node.at(0) ?? node, -2.0, 2.0)?
+        max = read_f32_in(node.at(1) ?? node, -2.0, 2.0)?
+    } else {
+        min = read_f32_in(field_of(node, "min")?, -2.0, 2.0)?
+        max = read_f32_in(field_of(node, "max")?, -2.0, 2.0)?
+    }
+    if float_after(min, max) { fail Unreadable { why: "an interval from $min to $max" } }
+    param_span(min, max)
+}
+
+/// `Climate.ParameterList.codec`: a list that isn't empty, no two of whose biomes share a climate.
+fn read_climates(b: Biomes, node: std.json.DocNode) -> Vec<ClimateEntry> fails { Unreadable } {
+    if !node.is_array() || node.len() == 0 { fail Unreadable { why: "climates are a list" } }
+    let out: Vec<ClimateEntry> = []
+    for i in 0..node.len() {
+        let one = node.at(i) ?? continue
+        let given = field_of(one, "parameters")?
+        let p: [ClimateParameter; 6] = [param_point(0.0); 6]
+        for k in 0..6 { p[k] = read_parameter(field_of(given, CLIMATE_FIELDS[k])?)? }
+        let offset = climate_quantize(read_f32_in(field_of(given, "offset")?, 0.0, 1.0)?)
+        out.push(ClimateEntry { point: climate_point_of(p[0], p[1], p[2], p[3], p[4], p[5], offset), biome: b.read(field_of(one, "biome")?)? })
+    }
+    for i in 0..out.len() {
+        for k in i + 1..out.len() {
+            if out[i].biome != out[k].biome && climates_overlap(out[i].point, out[k].point) {
+                fail Unreadable { why: "Entries $i and $k overlap in all noise parameters" }
+            }
+        }
+    }
+    out
+}
+
+fn climates_overlap(a: ClimatePoint, b: ClimatePoint) -> bool {
+    if a.mins[6] != b.mins[6] { return false }
+    for d in 0..6 {
+        let same = a.mins[d] == b.mins[d] && a.maxs[d] == b.maxs[d]
+        if !same && std.num.max(a.mins[d], b.mins[d]) >= std.num.min(a.maxs[d], b.maxs[d]) { return false }
+    }
+    true
+}
+
+/// `possibleBiomes()`, in the order they come up.
+pub fn BiomeSource.possible(s: BiomeSource) -> Vec<u16> {
+    let out: Vec<u16> = []
+    match s {
+        .MultiNoise { list } => {
+            for e in list.entries {
+                if !out.contains(e.biome) { out.push(e.biome) }
+            }
+        }
+        .Checkerboard { biomes, .. } => {
+            for b in biomes {
+                if !out.contains(b) { out.push(b) }
+            }
+        }
+        .Fixed { biome } => out.push(biome)
+        .TheEnd { biomes } => {
+            for i in 0..5 { out.push(biomes[i]) }
+        }
+    }
+    out
+}
+
+/// `Climate.Sampler`: the samplers of the six climate functions, in `ROUTER_FIELDS`' order.
+@derive(Copy)
+pub struct ClimateSamplers {
+    pub at: [u32; 6]
+}
+
+const CLIMATE_EROSION: u64 = 3
+
+pub fn ClimateSamplers.of(mut c: DfCompiler, s: NoiseSettings) -> ClimateSamplers fails { Thrown } {
+    let at: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..6 { at[i] = c.sampler(s.router[i])? }
+    ClimateSamplers { at: at }
+}
+
+/// `Climate.Sampler.sample`, at a quarter block.
+@overflow(wrap)
+pub fn ClimateSamplers.sample(s: ClimateSamplers, p: DfProgram, mut cx: DfContext, x: i32, y: i32, z: i32) -> [i64; 7] fails { Thrown } {
+    let t: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    for i in 0..6 { t[i] = climate_quantize(p.value(mut cx, s.at[i], x << 2, y << 2, z << 2)?) }
+    t
+}
+
+/// `createResolver(sampler).getNoiseBiome`: the biome at a quarter block.
+@overflow(wrap)
+pub fn BiomeSource.at(b: BiomeSource, s: ClimateSamplers, p: DfProgram, mut cx: DfContext, mut last: ClimateLast, x: i32, y: i32, z: i32) -> u16 fails { Thrown } {
+    match b {
+        .MultiNoise { list } => {
+            let t = s.sample(p, mut cx, x, y, z)?
+            list.search(t, mut last)
+        }
+        .Checkerboard { biomes, shift } => {
+            if biomes.len() == 0 { fail Thrown { exception: "ArithmeticException", message: "/ by zero" } }
+            // Java shifts an `int` by the low 5 bits.
+            biomes[floor_mod((x >> (shift & 31)) + (z >> (shift & 31)), biomes.len().to_i32()).to_u64()]
+        }
+        .Fixed { biome } => biome
+        .TheEnd { biomes } => {
+            let chunk_x = (x << 2) >> 4
+            let chunk_z = (z << 2) >> 4
+            if chunk_x.to_i64() * chunk_x.to_i64() + chunk_z.to_i64() * chunk_z.to_i64() <= 4096 { return biomes[0] }
+            let height = p.value(mut cx, s.at[CLIMATE_EROSION], (chunk_x * 2 + 1) * 8, y << 2, (chunk_z * 2 + 1) * 8)?
+            if height > 0.25 { biomes[1] } else if height >= -0.0625 { biomes[2] } else if height < -0.21875 { biomes[3] } else { biomes[4] }
+        }
+    }
+}
+
+/// `ChunkAccess.fillBiomesFromNoise`: a whole chunk's biomes, y, then z, then x fastest.
+@overflow(wrap)
+pub fn BiomeSource.fill(b: BiomeSource, s: ClimateSamplers, p: DfProgram, mut cx: DfContext, mut last: ClimateLast, chunk_x: i32, chunk_z: i32, min_y: i32, height: i32, mut out: Vec<u16>) fails { Thrown } {
+    let layers = height >> 2
+    out.clear()
+    for _ in 0..layers * 16 { out.push(0) }
+    let quart_x = (chunk_x * 16) >> 2
+    let quart_y = min_y >> 2
+    let quart_z = (chunk_z * 16) >> 2
+    if b is .MultiNoise { list } {
+        let v = volume_of(4, layers, 4, quart_x << 2, quart_y << 2, quart_z << 2, 4, 4, 4)?
+        let n = v.size().to_u64()
+        let values = cx.take_len(n * 6)
+        for i in 0..6 {
+            let one = cx.take_len(n)
+            p.volume(mut cx, s.at[i], mut one, v)?
+            copy_run(mut values, i * n, one)
+            cx.give(move one)
+        }
+        // Each column's nearest climates first: along one only the depth differs.
+        let targets: [[i64; 7]; 16] = [[0; 7]; 16]
+        let columns = ColumnSearch.new()
+        let quick = layers.to_u64() <= MOST_LAYERS
+        let depths: [i64; 128] = [0; 128]
+        let leaves: [u32; 2048] = [0; 2048]
+        let aways: [i64; 2048] = [0; 2048]
+        let tall = layers.to_u64()
+        for x in 0i32..4 {
+            for z in 0i32..4 {
+                if !quick { break }
+                let c = (x * 4 + z).to_u64()
+                let ground = v.index(x, 0, z).to_u64()
+                for k in 0..6 { targets[c][k] = climate_quantize(values[k * n + ground]) }
+                for y in 0..layers {
+                    let i = v.index(x, y, z).to_u64()
+                    depths[y.to_u64()] = climate_quantize(values[4 * n + i])
+                    for k in 0..6 {
+                        if k != 4 && values[k * n + i] != values[k * n + ground] { quick = false }
+                    }
+                }
+                let from = c * tall
+                if quick { quick = list.column(mut columns, targets[c], depths[0..tall], mut leaves[from..from + tall], mut aways[from..from + tall]) }
+            }
+        }
+        // Section by section, x outside, then y, then z: ties go to the leaf found last.
+        for section in 0..layers >> 2 {
+            for x in 0i32..4 {
+                for y in section * 4..section * 4 + 4 {
+                    for z in 0i32..4 {
+                        let i = v.index(x, y, z).to_u64()
+                        let t: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+                        for k in 0..6 { t[k] = climate_quantize(values[k * n + i]) }
+                        let c = (x * 4 + z).to_u64() * tall + y.to_u64()
+                        out[((y << 4) | (z << 2) | x).to_u64()] = if quick { list.settle(t, leaves[c], aways[c], mut last) } else { list.search(t, mut last) }
+                    }
+                }
+            }
+        }
+        cx.give(move values)
+        return
+    }
+    for y in 0..layers {
+        for x in 0i32..4 {
+            for z in 0i32..4 {
+                out[((y << 4) | (z << 2) | x).to_u64()] = b.at(s, p, mut cx, mut last, quart_x + x, quart_y + y, quart_z + z)?
+            }
+        }
+    }
+}

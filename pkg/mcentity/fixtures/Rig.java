@@ -1,0 +1,376 @@
+package mcentityfixtures;
+
+import com.mojang.authlib.GameProfile;
+import java.io.PrintWriter;
+import java.nio.file.*;
+import java.util.*;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ClientInformation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.LegacyRandomSource;
+import net.minecraft.world.phys.Vec3;
+
+/** Runs scenario files against vanilla's own entity code and writes every entity's state after every tick. */
+public final class Rig {
+    static String d(double v) { return Long.toHexString(Double.doubleToRawLongBits(v)); }
+    static String f(float v) { return Integer.toHexString(Float.floatToRawIntBits(v)); }
+    static RigLevel level;
+    static PrintWriter out;
+    static List<Entity> made;
+
+    public static class Net extends ServerGamePacketListenerImpl {
+        private Net() { super(null, null, null, null); }
+        @Override public void send(Packet<?> p) {}
+        @Override public void send(Packet<?> p, io.netty.channel.ChannelFutureListener l) {}
+        @Override public void teleport(double x, double y, double z, float a, float b) {}
+        @Override public void resetPosition() {}
+        @Override public boolean isAcceptingMessages() { return true; }
+    }
+
+    public static void main(String[] a) throws Exception {
+        try { run(a); } catch (Throwable t) { StringBuilder s = new StringBuilder(t.toString()); for (Throwable c = t; c != null; c = c.getCause()) { s.append("\nCaused ").append(c); for (int i = 0; i < Math.min(14, c.getStackTrace().length); i++) s.append("\n  at ").append(c.getStackTrace()[i]); } Files.writeString(Path.of(a[0], "error.txt"), s.toString()); System.err.println(s); }
+        System.exit(0);
+    }
+
+    static void run(String[] a) throws Exception {
+        Files.deleteIfExists(Path.of(a[0], "error.txt"));
+        Support.start();
+        level = RigLevel.create();
+        for (int i = 1; i < a.length; i++) {
+            Path in = Path.of(a[i]);
+            Path to = Path.of(a[0], in.getFileName().toString().replace(".txt", ".trace"));
+            int cases = 0;
+            try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(to))) {
+                out = w;
+                for (String line : Files.readAllLines(in)) {
+                    line = line.strip();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    if (line.startsWith("case ")) cases++;
+                    try { command(line); } catch (Exception e) { throw new IllegalStateException(in.getFileName() + ": " + line, e); }
+                }
+            }
+            System.err.println(cases + " cases -> " + to);
+        }
+    }
+
+    static BlockState state(String s) throws Exception {
+        return net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK, s, false).blockState();
+    }
+    static double num(String s) { return Double.parseDouble(s); }
+    static int n(String s) { return Integer.parseInt(s); }
+    static Entity ent(String s) { return made.get(n(s) - 1); }
+
+    static void command(String line) throws Exception {
+        String[] w = line.split(" +");
+        switch (w[0]) {
+            case "case" -> { level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); }
+            case "fill" -> {
+                BlockState s = state(w[7]);
+                for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) level.put(x, y, z, s);
+                out.println(line.substring(0, line.lastIndexOf(' ')) + " " + Block.getId(s));
+            }
+            case "world" -> {
+                for (int i = 1; i < w.length; i++) {
+                    String[] kv = w[i].split("=");
+                    switch (kv[0]) {
+                        case "time" -> level.gameTime = n(kv[1]);
+                        case "day" -> level.dayTime = n(kv[1]);
+                        case "difficulty" -> level.difficulty = Difficulty.byId(n(kv[1]));
+                        case "burn" -> { level.burn = n(kv[1]) != 0; level.env = null; }
+                        case "rain" -> level.raining = n(kv[1]) != 0;
+                        case "light" -> level.blockLight = n(kv[1]);
+                        case "sync" -> level.sync = n(kv[1]) != 0;
+                        case "village" -> level.village = n(kv[1]);
+                        case "home" -> { String[] p = kv[1].split(","); level.homes.add(new BlockPos(n(p[0]), n(p[1]), n(p[2]))); }
+                        case "hive" -> { String[] p = kv[1].split(","); BlockPos at = new BlockPos(n(p[0]), n(p[1]), n(p[2])); level.hives.put(at, new RigLevel.Hive(level, at, n(p[3]))); }
+                        case "bees" -> { level.bees = n(kv[1]) != 0; level.env = null; }
+                        case "data" -> level.data = n(kv[1]) != 0;
+                        case "dark" -> level.dark = n(kv[1]);
+                        default -> throw new IllegalArgumentException(kv[0]);
+                    }
+                }
+                out.println(line);
+            }
+            case "spawn" -> { spawn(w); out.println(line.replace("minecraft:", "")); }
+            case "player" -> { player(w); out.println(line); }
+            case "do" -> { act(ent(w[1]), w, 2); out.println(line); }
+            case "hurt" -> { hurt(w); out.println(line); }
+            // The patrol spawner's turn comes that many times, or the wandering trader's until one comes.
+            case "patrols" -> {
+                var s = new net.minecraft.world.level.levelgen.PatrolSpawner();
+                for (int i = 0; i < n(w[1]); i++) { RigLevel.put(s.getClass(), "nextTick", s, 0); s.tick(level, true); }
+                out.println(line);
+            }
+            case "traders" -> {
+                var s = new net.minecraft.world.entity.npc.wanderingtrader.WanderingTraderSpawner(null);
+                var data = new net.minecraft.world.level.saveddata.WanderingTraderData(0, 100);
+                RigLevel.put(s.getClass(), "traderData", s, data);
+                for (int i = 0; i < n(w[1]); i++) { data.setSpawnDelay(0); RigLevel.put(s.getClass(), "tickDelay", s, 0); s.tick(level, true); }
+                out.println(line);
+            }
+            // A player's raid omen ends at a place; `omen=` puts another level into the raid than their effect did.
+            case "raid" -> {
+                var raid = level.getRaids().createOrExtendRaid((ServerPlayer) ent(w[1]), new BlockPos(n(w[2]), n(w[3]), n(w[4])));
+                if (w.length > 5) raid.setRaidOmenLevel(n(w[5]));
+                out.println(line);
+            }
+            // A player strikes every raider dead, or those of one type.
+            case "slay" -> {
+                for (Entity e : new ArrayList<>(level.entities)) if (e instanceof net.minecraft.world.entity.raid.Raider && (w.length < 3 || e.getType() == BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(w[2]))))
+                    e.hurtServer(level, new DamageSource(level.registryAccess().lookupOrThrow(Registries.DAMAGE_TYPE).getOrThrow(ResourceKey.create(Registries.DAMAGE_TYPE, Identifier.parse("player_attack"))), ent(w[1]), ent(w[1])), 1000f);
+                out.println(line);
+            }
+            case "tick" -> {
+                out.println(line);
+                for (int i = 0; i < n(w[1]); i++) { level.events.setLength(0); watch(); level.tickAll(); ticks++; dump(); }
+            }
+            case "show" -> { out.println(line); dump(); }
+            default -> throw new IllegalArgumentException(w[0]);
+        }
+    }
+
+    static int ticks;
+    static String now = "";
+    static final java.io.PrintStream TELL = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.err), true);
+    static final String WATCH = System.getenv("RIG_WATCH");
+
+    /** `RIG_WATCH=case,index in the case,first tick,last tick`: tells where that entity draws from its random source. */
+    static void watch() throws Exception {
+        if (WATCH == null) return;
+        String[] p = WATCH.split(",");
+        Watched.on = p[0].equals(now) && ticks >= n(p[2]) && ticks <= n(p[3]);
+        if (!Watched.on) return;
+        TELL.println("== tick " + ticks);
+        for (Entity e : level.entities) {
+            if (e.getId() != n(p[1]) || e.getRandom() instanceof Watched) continue;
+            Watched r = new Watched();
+            ((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", r)).set(((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", e.getRandom())).get());
+            RigLevel.put(Entity.class, "random", e, r);
+        }
+    }
+
+    static final class Watched extends LegacyRandomSource {
+        static boolean on;
+        Watched() { super(0); }
+        @Override public int next(int bits) {
+            int v = super.next(bits);
+            if (on) {
+                StringBuilder b = new StringBuilder("draw " + bits + " " + v);
+                int k = 0;
+                for (StackTraceElement f : new Throwable().getStackTrace()) {
+                    String c = f.getClassName();
+                    if (c.contains("Random") && !c.contains("goal") || c.contains("Rig")) continue;
+                    if (k++ == 4) break;
+                    b.append(" < ").append(c.substring(c.lastIndexOf('.') + 1)).append('.').append(f.getMethodName()).append(':').append(f.getLineNumber());
+                }
+                TELL.println(b);
+            }
+            return v;
+        }
+    }
+
+    static void spawn(String[] w) throws Exception {
+        EntityType<?> t = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(w[1]));
+        Entity e = t.create(level, EntitySpawnReason.NATURAL);
+        e.snapTo(num(w[2]), num(w[3]), num(w[4]), (float) num(w[5]), 0.0f);
+        if (e instanceof LivingEntity l) { l.yHeadRot = l.getYRot(); l.yBodyRot = l.getYRot(); }
+        made.add(e);
+        act(e, w, 6);
+        if (!level.entities.contains(e)) level.addFreshEntity(e);
+    }
+
+    static void player(String[] w) throws Exception {
+        ServerPlayer p = new ServerPlayer(level.getServer(), level, new GameProfile(new UUID(1, made.size()), "p" + made.size()), ClientInformation.createDefault());
+        p.connection = (ServerGamePacketListenerImpl) FakeLevel.allocate2(Net.class);
+        RigLevel.put(ServerGamePacketListenerImpl.class, "player", p.connection, p);
+        Object adv = FakeLevel.allocate2(net.minecraft.server.PlayerAdvancements.class);
+        for (String set : new String[] {"rootsToUpdate", "progressChanged", "visible"}) RigLevel.put(adv.getClass(), set, adv, new java.util.HashSet<>());
+        RigLevel.put(adv.getClass(), "activeTriggers", adv, new java.util.IdentityHashMap<>());
+        RigLevel.put(ServerPlayer.class, "advancements", p, adv);
+        p.snapTo(num(w[1]), num(w[2]), num(w[3]), (float) num(w[4]), 0.0f);
+        p.yHeadRot = p.getYRot();
+        made.add(p);
+        act(p, w, 5);
+        level.addFreshEntity(p);
+    }
+
+    static ItemStack item(String s) {
+        String[] p = s.split("\\*");
+        if (p[0].equals("ominous_banner")) return net.minecraft.world.entity.raid.Raid.getOminousBannerInstance(level.registryAccess().lookupOrThrow(Registries.BANNER_PATTERN));
+        return new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(p[0])), p.length > 1 ? n(p[1]) : 1);
+    }
+
+    static void act(Entity e, String[] w, int from) throws Exception {
+        for (int i = from; i < w.length; i++) {
+            String[] kv = w[i].split("=", 2);
+            String v = kv.length > 1 ? kv[1] : "";
+            LivingEntity l = e instanceof LivingEntity x ? x : null;
+            switch (kv[0]) {
+                case "v" -> { String[] p = v.split(","); e.setDeltaMovement(num(p[0]), num(p[1]), num(p[2])); }
+                case "pos" -> { String[] p = v.split(","); e.setPos(num(p[0]), num(p[1]), num(p[2])); }
+                case "rot" -> { String[] p = v.split(","); e.setYRot((float) num(p[0])); e.setXRot((float) num(p[1])); }
+                case "baby" -> { if (e instanceof Mob m) m.setBaby(true); }
+                case "noai" -> ((Mob) e).setNoAi(true);
+                case "persist" -> ((Mob) e).setPersistenceRequired();
+                case "health" -> l.setHealth((float) num(v));
+                case "fire" -> e.setRemainingFireTicks(n(v));
+                case "frozen" -> e.setTicksFrozen(n(v));
+                case "air" -> e.setAirSupply(n(v));
+                case "fall" -> e.fallDistance = num(v);
+                case "ground" -> e.setOnGround(true);
+                case "nogravity" -> e.setNoGravity(true);
+                case "effect" -> { String[] p = v.split(","); l.addEffect(new MobEffectInstance(BuiltInRegistries.MOB_EFFECT.get(Identifier.parse(p[0])).get(), n(p[1]), n(p[2]))); }
+                case "attr" -> { String[] p = v.split(","); l.getAttribute(BuiltInRegistries.ATTRIBUTE.get(Identifier.parse(p[0])).get()).setBaseValue(num(p[1])); }
+                case "item" -> give(e, item(v));
+                case "potion" -> { String[] p = v.split(","); ItemStack st = item(p[0]); st.set(net.minecraft.core.component.DataComponents.POTION_CONTENTS, new net.minecraft.world.item.alchemy.PotionContents(BuiltInRegistries.POTION.get(Identifier.parse(p[1])).get())); give(e, st); }
+                case "bullet" -> {
+                    String[] p = v.split(",");
+                    RigLevel.put(e.getClass(), "finalTarget", e, net.minecraft.world.entity.EntityReference.of(ent(p[0])));
+                    RigLevel.put(e.getClass(), "currentMoveDirection", e, net.minecraft.core.Direction.UP);
+                    var turn = e.getClass().getDeclaredMethod("selectNextMoveDirection", net.minecraft.core.Direction.Axis.class, Entity.class);
+                    turn.setAccessible(true);
+                    turn.invoke(e, net.minecraft.core.Direction.Axis.valueOf(p[1]), ent(p[0]));
+                }
+                // A method of one switch or number.
+                case "call" -> {
+                    String[] p = v.split(",");
+                    java.lang.reflect.Method m = null;
+                    for (Class<?> c = e.getClass(); c != null && m == null; c = c.getSuperclass())
+                        for (var x : c.getDeclaredMethods()) if (x.getName().equals(p[0]) && x.getParameterCount() == 1 && (x.getParameterTypes()[0] == boolean.class || x.getParameterTypes()[0] == int.class)) m = x;
+                    m.setAccessible(true);
+                    if (m.getParameterTypes()[0] == boolean.class) m.invoke(e, n(p[1]) != 0); else m.invoke(e, n(p[1]));
+                }
+                case "strength" -> { var m = net.minecraft.world.entity.animal.equine.Llama.class.getDeclaredMethod("setStrength", int.class); m.setAccessible(true); m.invoke(e, n(v)); }
+                case "signal" -> { String[] p = v.split(","); ((net.minecraft.world.entity.projectile.EyeOfEnder) e).signalTo(new Vec3(num(p[0]), num(p[1]), num(p[2]))); }
+                case "equip" -> { String[] p = v.split(","); l.setItemSlot(EquipmentSlot.byName(p[0]), item(p[1])); }
+                case "age" -> { if (e instanceof AgeableMob m) m.setAge(n(v)); else RigLevel.put(e.getClass(), "age", e, n(v)); }
+                case "size" -> { if (e instanceof net.minecraft.world.entity.monster.Phantom p) p.setPhantomSize(n(v)); else ((net.minecraft.world.entity.monster.cubemob.AbstractCubeMob) e).setSize(n(v), true); }
+                case "trade" -> ((net.minecraft.world.entity.npc.villager.AbstractVillager) e).setTradingPlayer((net.minecraft.world.entity.player.Player) ent(v));
+                case "home" -> { String[] p = v.split(","); ((Mob) e).setHomeTo(new BlockPos(n(p[0]), n(p[1]), n(p[2])), n(p[3])); }
+                case "dye" -> ((net.minecraft.world.entity.animal.sheep.Sheep) e).setColor(net.minecraft.world.item.DyeColor.byId(n(v)));
+                case "life" -> ((net.minecraft.world.entity.monster.Vex) e).setLimitedLife(n(v));
+                case "place" -> { String[] p = v.split(","); RigLevel.put(p[0].equals("patrolTarget") ? net.minecraft.world.entity.monster.PatrollingMonster.class : e.getClass(), p[0], e, new BlockPos(n(p[1]), n(p[2]), n(p[3]))); }
+                case "target" -> ((Mob) e).setTarget((LivingEntity) ent(v));
+                case "push" -> { String[] p = v.split(","); e.push(num(p[0]), num(p[1]), num(p[2])); }
+                case "creative" -> ((ServerPlayer) e).setGameMode(net.minecraft.world.level.GameType.CREATIVE);
+                case "goals" -> { if (v.equals("none")) ((Mob) e).removeFreeWill(); }
+                case "set" -> { String[] p = v.split(","); field(e, p[0], p[1]); }
+                case "ride" -> e.startRiding(ent(v), true, false);
+                case "finalize" -> ((Mob) e).finalizeSpawn(level, level.getCurrentDifficultyAt(e.blockPosition()), EntitySpawnReason.NATURAL, null);
+                case "kind" -> {
+                    var m = net.minecraft.world.entity.animal.rabbit.Rabbit.class.getDeclaredMethod("setVariant", net.minecraft.world.entity.animal.rabbit.Rabbit.Variant.class);
+                    m.setAccessible(true);
+                    m.invoke(e, net.minecraft.world.entity.animal.rabbit.Rabbit.Variant.byId(n(v)));
+                }
+                case "cure" -> {
+                    var m = net.minecraft.world.entity.monster.zombie.ZombieVillager.class.getDeclaredMethod("startConverting", UUID.class, int.class);
+                    m.setAccessible(true);
+                    m.invoke(e, null, n(v));
+                }
+                case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(null);
+                case "motionfrom" -> { String[] p = v.split(","); ((net.minecraft.world.entity.projectile.Projectile) e).shoot(num(p[0]), num(p[1]), num(p[2]), (float) num(p[3]), (float) num(p[4])); }
+                case "owner" -> {
+                    if (e instanceof net.minecraft.world.entity.TamableAnimal pet) { pet.setTame(true, true); pet.setOwner((LivingEntity) ent(v)); }
+                    else if (e instanceof net.minecraft.world.entity.animal.equine.AbstractHorse horse) { horse.setTamed(true); horse.setOwner((LivingEntity) ent(v)); }
+                    else if (e instanceof net.minecraft.world.entity.monster.Vex vex) vex.setOwner((Mob) ent(v));
+                    else ((net.minecraft.world.entity.projectile.Projectile) e).setOwner(ent(v));
+                }
+                default -> throw new IllegalArgumentException(kv[0]);
+            }
+        }
+    }
+
+    static void give(Entity e, ItemStack s) {
+        if (e instanceof ItemEntity i) i.setItem(s);
+        else if (e instanceof net.minecraft.world.entity.projectile.EyeOfEnder i) i.setItem(s);
+        else if (e instanceof net.minecraft.world.entity.projectile.arrow.AbstractArrow a) RigLevel.put(net.minecraft.world.entity.projectile.arrow.AbstractArrow.class, "pickupItemStack", a, s);
+        else ((net.minecraft.world.entity.projectile.throwableitemprojectile.ThrowableItemProjectile) e).setItem(s);
+    }
+
+    static void field(Entity e, String name, String v) throws Exception {
+        for (Class<?> c = e.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                if (f.getType() == int.class) f.setInt(e, n(v)); else if (f.getType() == boolean.class) f.setBoolean(e, n(v) != 0);
+                else if (f.getType() == float.class) f.setFloat(e, (float) num(v)); else f.setDouble(e, num(v));
+                return;
+            } catch (NoSuchFieldException x) { }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    /** `hurt VICTIM TYPE AMOUNT [CAUSE [DIRECT]]` */
+    static void hurt(String[] w) {
+        var type = level.registryAccess().lookupOrThrow(Registries.DAMAGE_TYPE).getOrThrow(ResourceKey.create(Registries.DAMAGE_TYPE, Identifier.parse(w[2])));
+        Entity cause = w.length > 4 ? ent(w[4]) : null;
+        Entity direct = w.length > 5 ? ent(w[5]) : cause;
+        ent(w[1]).hurtServer(level, new DamageSource(type, direct, cause), (float) num(w[3]));
+    }
+
+    static long seed(Object random) {
+        if (!(random instanceof LegacyRandomSource)) return -1;
+        return ((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", random)).get();
+    }
+
+    static void dump() {
+        out.println("T " + Long.toHexString(seed(level.getRandom())));
+        out.print(level.events);
+        for (Entity e : level.entities) {
+            Vec3 v = e.getDeltaMovement();
+            StringBuilder s = new StringBuilder("E ");
+            s.append(e.getId()).append(' ').append(BuiltInRegistries.ENTITY_TYPE.getId(e.getType()));
+            s.append(' ').append(d(e.getX())).append(' ').append(d(e.getY())).append(' ').append(d(e.getZ()));
+            s.append(' ').append(d(v.x)).append(' ').append(d(v.y)).append(' ').append(d(v.z));
+            s.append(' ').append(f(e.getYRot())).append(' ').append(f(e.getXRot()));
+            LivingEntity l = e instanceof LivingEntity x ? x : null;
+            s.append(' ').append(f(l == null ? 0 : l.yBodyRot)).append(' ').append(f(e.getYHeadRot()));
+            s.append(' ').append(e.onGround() ? 1 : 0).append(' ').append(f(l == null ? 0 : l.getHealth()));
+            s.append(' ').append(d(e.fallDistance)).append(' ').append(e.getAirSupply()).append(' ').append(e.getRemainingFireTicks()).append(' ').append(e.getTicksFrozen());
+            s.append(' ').append(Long.toHexString(seed(RigLevel.get(Entity.class, "random", e))));
+            s.append(' ').append(f(e.getBbWidth())).append(' ').append(f(e.getBbHeight()));
+            out.println(s);
+            if (level.data) {
+                StringBuilder q = new StringBuilder("S ").append(e.getId());
+                Object[] items = (Object[]) RigLevel.get(net.minecraft.network.syncher.SynchedEntityData.class, "itemsById", e.getEntityData());
+                for (int i = 16; i < items.length; i++) {
+                    Object x = ((net.minecraft.network.syncher.SynchedEntityData.DataItem<?>) items[i]).getValue();
+                    if (x instanceof Byte || x instanceof Integer) q.append(' ').append(i).append('=').append(x);
+                    else if (x instanceof Boolean b) q.append(' ').append(i).append('=').append(b ? 1 : 0);
+                    else if (x instanceof Long) q.append(' ').append(i).append('=').append(x);
+                }
+                out.println(q);
+            }
+            if (System.getenv("GOALS") != null && e instanceof Mob m) out.println("G " + e.getId() + running(m, "goalSelector") + " |" + running(m, "targetSelector") + " | target " + (m.getTarget() == null ? 0 : m.getTarget().getId()) + " seed " + Long.toHexString(seed(RigLevel.get(Entity.class, "random", e))) + (m.getBrain() == null ? "" : " " + m.getBrain().getRunningBehaviors()) + way(m));
+        }
+    }
+
+    static String way(Mob m) {
+        var p = m.getNavigation().getPath();
+        if (p == null) return " no way";
+        StringBuilder s = new StringBuilder(" way " + p.getNextNodeIndex() + ":");
+        for (int i = 0; i < p.getNodeCount(); i++) s.append(' ').append(p.getNode(i).x).append(',').append(p.getNode(i).y).append(',').append(p.getNode(i).z);
+        return s.toString();
+    }
+
+    /** What a selector runs now, for finding out where two runs part. */
+    static String running(Mob m, String selector) {
+        StringBuilder s = new StringBuilder();
+        for (var g : ((net.minecraft.world.entity.ai.goal.GoalSelector) RigLevel.get(Mob.class, selector, m)).getAvailableGoals()) if (g.isRunning()) s.append(' ').append(g.getGoal().getClass().getName().replaceAll(".*[.$]", ""));
+        return s.toString();
+    }
+}

@@ -1,0 +1,147 @@
+#!/bin/bash
+# Test one package in a private workspace holding only it and its dependencies,
+# so another package's half-finished edit cannot break it.
+#   tools/pkgtest NAME [check|lint|test|bench ...]   (default: test, check, lint)
+# Runs on the least busy of bench-host and the rented test machines, or here if none can be reached.
+#   BMC_HOST=local     run here; or bench-host, test-1, test-2 (always the same one for timings you compare)
+#   BMC_TIMEOUT=SECS   limit per blood command (default 60)
+# Dependencies come from their last version that passed `check`, not from files somebody is editing.
+#   BMC_LIVE="a b"     take these dependencies as they are now
+# $BMC_FIXTURES and $BMC_GOLDENS are set to ~/.cache/bmc-ref/{fixtures,goldens} unless you set them.
+set -eu
+args_given=("$@"); root=$(cd "$(dirname "$0")/.." && pwd); name=$1; shift
+base=${BMC_WS:-$HOME/.cache/bmc-ws}; ws=$base/$name; mkdir -p "$ws/pkg"
+limit=${BMC_TIMEOUT:-60}
+good=$HOME/.cache/bmc-ws/good; mkdir -p "$good"
+seen=" "; todo=$name
+while [ -n "$todo" ]; do
+  set_next=""
+  for p in $todo; do
+    case "$seen" in *" $p "*) continue;; esac
+    seen="$seen$p "
+    mkdir -p "$ws/pkg/$p"
+    from=$root/pkg/$p
+    if [ "$p" != "$name" ] && [ -d "$good/$p" ]; then
+      case " ${BMC_LIVE:-} " in *" $p "*) ;; *) from=$good/$p;; esac
+    fi
+    flock -s "$good/.lock" rsync -a --delete --exclude .blood "$from/" "$ws/pkg/$p/"
+    set_next="$set_next $(sed -n 's/.*path: "\.\.\/\([a-z0-9]*\)".*/\1/p; ' "$ws/pkg/$p/package.blood") $(grep -o '"\.\./[a-z0-9]*"' "$ws/pkg/$p/package.blood" | tr -d '"./' | tr '\n' ' ')"
+  done
+  todo=$(echo $set_next)
+done
+# Name the members exactly: copies left by an earlier run must not be loaded.
+members=""; for p in $seen; do members="$members\"pkg/$p\", "; done
+printf 'Workspace {\n    members: [%s]\n    toolchain: "0.0.19"\n}\n' "${members%, }" > "$ws/workspace.blood"
+
+# Tests always get the recorded data, or they would skip themselves and still pass. An empty value turns it off.
+all_fixtures=$HOME/.cache/bmc-ref/fixtures
+export BMC_FIXTURES="${BMC_FIXTURES-$all_fixtures}"
+if [ -z "${BMC_GOLDENS+x}" ] && grep -rqs --include='*.blood' BMC_GOLDENS "$ws/pkg/$name"; then
+  export BMC_GOLDENS="$HOME/.cache/bmc-ref/goldens"
+fi
+
+# Blood stops a test after 30 s, which a busy machine can take for a sound one.
+export BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-120000}"
+rm -f "$ws/.checked"
+mark="{ touch .checked; true; }"
+if [ $# -eq 0 ]; then
+  cmd="timeout $limit blood test pkg/$name; t=\$?; timeout $limit blood check pkg/$name && $mark; c=\$?; timeout $limit blood lint pkg/$name; l=\$?; exit \$((t | c | l))"
+else
+  verb=$1; shift; args=""; [ $# -eq 0 ] || args=$(printf '%q ' "$@")
+  cmd="timeout $limit blood $verb ${args}pkg/$name"
+  if [ "$verb" = check ] && [ -z "$args" ]; then cmd="$cmd && $mark"; fi
+fi
+# Keep this version for the packages that depend on it.
+keep() { flock "$good/.lock" rsync -a --delete --exclude .blood "$ws/pkg/$name/" "$good/$name/"; }
+
+# The machines are listed in ~/.cache/bmc-ws/hosts. The least busy one is taken, and the one that
+# ran this workspace last is preferred, because its build cache is warm. The random part
+# spreads runs that start together. A machine with under 4 GB of memory or
+# 1.5 GB of disk free is taken only when nothing else is left.
+hosts=$HOME/.cache/bmc-ws/hosts
+use_host() { # NAME ADDRESS USER ALIAS KIND: sets host, addr, ssh_cmd, kind
+  host=$1; kind=$5; addr=$2
+  if [ "$2" = "@$1" ]; then addr=$(tailscale ip -4 "$1" 2>/dev/null | head -1); [ -n "$addr" ] || return 1; fi
+  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=4 -o HostKeyAlias=$4 -o ControlMaster=no -o ControlPersist=300 -o ControlPath=$HOME/.cache/bmc-ws/.ssh-%C"
+  [ "$kind" != vm ] || ssh_cmd="$ssh_cmd -i $HOME/.config/vm/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/vm/known_hosts"
+  addr="$3@$addr"
+}
+pick_host() {
+  [ -f "$hosts" ] || return 1
+  # features.jsonl is not copied to the VMs, so a test that reads it must not run there.
+  novm=0; ! grep -rqs --include='*.blood' 'features\.jsonl' "$ws/pkg/$name" || novm=1
+  last=$(cat "$ws/.host" 2>/dev/null || true); best=""; best_score=999999
+  while read -r h_name h_addr h_user h_alias h_kind h_only; do
+    case "$h_name" in ''|'#'*) continue;; esac
+    if [ "${BMC_HOST:-auto}" != auto ] && [ "$BMC_HOST" != "$h_name" ]; then continue; fi
+    # Set aside for measurements: used only when BMC_HOST names it.
+    if [ "$h_only" = named ] && [ "${BMC_HOST:-auto}" != "$h_name" ]; then continue; fi
+    if [ "$h_kind" = vm ] && [ $novm = 1 ]; then continue; fi
+    down=$HOME/.cache/bmc-ws/.down-$h_name
+    [ "${BMC_HOST:-auto}" = "$h_name" ] || [ -z "$(find "$down" -mmin -2 2>/dev/null)" ] || continue
+    if ! use_host "$h_name" "$h_addr" "$h_user" "$h_alias" "$h_kind" ||
+       ! timeout 8 ${ssh_cmd/ControlMaster=no/ControlMaster=auto} -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' > "$ws/.busy" 2>/dev/null; then touch "$down"; continue; fi
+    # Only this command opens the shared connection, which stays in the background with whatever output it was
+    # given: a file and /dev/null, never the pipe of whoever runs this script, who would wait for it to close.
+    busy=$(cat "$ws/.busy")
+    score=$(echo "$busy" | awk -v w="$([ "$h_name" = "$last" ] && echo 30 || echo 0)" '{ printf "%d", 100 * $1 / $2 - w + r + ($3 < 4000 ? 1000 : 0) + ($4 < 1500 ? 2000 : 0) }' r="$((RANDOM % 25))")
+    if [ "$score" -lt "$best_score" ]; then best_score=$score; best="$h_name $h_addr $h_user $h_alias $h_kind"; fi
+  done < "$hosts"
+  [ -n "$best" ] || return 1
+  use_host $best
+}
+remote() {
+  [ "${BMC_HOST:-auto}" != local ] || return 1
+  pick_host || return 1
+  skip=""; [ "$kind" != vm ] || skip="-z --exclude features.jsonl"
+  $ssh_cmd -n "$addr" "mkdir -p '$ws' '$HOME/.cache/bmc-ref/fixtures'; touch '$ws/.used'" 2>/dev/null || return 1
+  # The rented machines have small disks: old build caches go when under 4 GB are left.
+  rsync -a --delete --exclude .blood --exclude .host --exclude .busy --exclude .tmp --exclude .used -e "$ssh_cmd" "$ws/" "$addr:$ws/" || return 1
+  # Test data: recorded answers and fixtures live at the same paths on every machine.
+  # Of the fixtures only this package's, its dependencies' and those its source names are sent.
+  fix=""
+  for d in "$HOME"/.cache/bmc-ref/fixtures/*/; do
+    [ -d "$d" ] || continue; f=$(basename "$d")
+    case "$seen" in *" $f "*) fix="$fix ${d%/}";; *) ! grep -rqsw --include='*.blood' "$f" "$ws/pkg/$name" || fix="$fix ${d%/}";; esac
+  done
+  # The way to the rented machines is slow. When much is missing there, send it in the background, one
+  # upload at a time and not at full speed, and test on bench-host meanwhile.
+  if [ "$kind" = vm ]; then
+    miss=0
+    for d in $fix ${BMC_GOLDENS:-}; do
+      [ -d "$d" ] || continue
+      n=$(timeout 20 rsync -an --stats --exclude features.jsonl -e "$ssh_cmd" "$d/" "$addr:$d/" 2>/dev/null | sed -n 's/^Total transferred file size: \([0-9,]*\).*/\1/p' | tr -d ,)
+      miss=$((miss + ${n:-99999999}))
+    done
+    if [ $miss -gt 8000000 ]; then
+      ( flock -n 9 || exit 0
+        for d in $fix ${BMC_GOLDENS:-}; do
+          [ ! -d "$d" ] || { $ssh_cmd -n "$addr" "mkdir -p '$d'"; timeout 1500 rsync -az --partial --bwlimit=1500 --exclude features.jsonl -e "$ssh_cmd" "$d/" "$addr:$d/"; }
+        done ) 9> "$HOME/.cache/bmc-ws/.upload-$host" > /dev/null 2>&1 < /dev/null &
+      return 1
+    fi
+  fi
+  own_fixtures=$BMC_FIXTURES; [ "${own_fixtures%/}" != "$all_fixtures" ] || own_fixtures=""
+  for d in $fix ${BMC_GOLDENS:-} $own_fixtures ${MCCOMMAND_CONFORMANCE_DIR:-}; do
+    [ -d "$d" ] || continue
+    $ssh_cmd -n "$addr" "mkdir -p '$d'" && rsync -a $skip -e "$ssh_cmd" "$d/" "$addr:$d/" || return 1
+  done
+  echo "$host" > "$ws/.host"
+}
+if remote || { [ "${kind:-}" = vm ] && [ "${BMC_HOST:-auto}" = auto ] && BMC_HOST=bench-host remote; }; then
+  vars=""
+  for v in $(env | sed -n 's/^\(\(BMC\|MC[A-Z]*\|BLOOD\)_[A-Z_]*\)=.*/\1/p'); do
+    [ "$v" = BLOOD_JOBS ] || vars="$vars export $v=$(printf %q "${!v}");"
+  done
+  echo "(on $host)" >&2
+  rc=0; $ssh_cmd -n "$addr" "$vars export HOME='$HOME' BLOOD_JOBS=4 TMPDIR='$ws/.tmp'; mkdir -p '$ws/.tmp'; export PATH=\$HOME/.blood/lld:\$HOME/.blood/bin:\$PATH; cd '$ws' && nice -n 10 bash -c $(printf %q "$cmd")" || rc=$?
+  if [ $rc = 255 ] && [ -z "${BMC_RETRY:-}" ]; then # ssh itself failed, not the tests
+    echo "(lost $host, trying again)" >&2; touch "$HOME/.cache/bmc-ws/.down-$host"
+    BMC_RETRY=1 exec "$root/tools/pkgtest" "${args_given[@]}"
+  fi
+  case "$cmd" in *.checked*) ! $ssh_cmd -n "$addr" "test -f '$ws/.checked'" || keep;; esac
+  exit $rc
+fi
+if [ "${BMC_HOST:-auto}" != auto ] && [ "$BMC_HOST" != local ]; then echo "pkgtest: cannot use $BMC_HOST" >&2; exit 3; fi
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS="${BLOOD_JOBS:-2}"
+cd "$ws"; rc=0; bash -c "$cmd" || rc=$?; [ ! -f .checked ] || keep; exit $rc

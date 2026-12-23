@@ -1,0 +1,600 @@
+// Dialogs written in place (`Dialog.DIRECT_CODEC`) with everything in them, read as vanilla reads
+// them and held as vanilla writes them back.
+namespace mctext
+
+/// Reads a dialog from NBT: its own id, or a dialog written in place.
+pub fn read_dialog_nbt<L: Lookup + ?Discard>(tag: Tag, look: L) -> Held fails { Error } {
+    let Read { value, error } = read_dialog(tag, look)
+    if move error is .Some(e) { fail Error.new(unmarked(e)) }
+    move value ?? Held.Data(Tag.End)
+}
+
+// ---------- pieces ----------
+
+/// The alternative that vanilla takes (`Codec.either`).
+priv fn either_of<T>(move first: Read<T>, move second: Read<T>) -> Read<T> {
+    if first.error is .None || is_thrown(first.error) { return first }
+    if second.error is .None || is_thrown(second.error) { return second }
+    if first.value is .Some(_) { return first }
+    if second.value is .Some(_) { return second }
+    refused(either_error(first.error ?? "", second.error ?? ""))
+}
+
+/// Every element of a list, by `each`.
+priv fn read_each<S: Source, T>(from: S, each: (S) -> Read<T>) -> Read<Vec<T>> {
+    let items = match from.items() {
+        .Ok(v) => v,
+        .Err(e) => return refused(e),
+    }
+    let errors: Option<str> = .None
+    let out: Vec<T> = []
+    for item in items {
+        if take(mut errors, each(item)) is .Some(v) { out.push(v) }
+    }
+    Read { value: .Some(out), error: errors }
+}
+
+/// `ExtraCodecs.nonEmptyList`.
+priv fn some_of<T>(move r: Read<Vec<T>>) -> Read<Vec<T>> {
+    let empty = if r.value is .Some(v) { v.is_empty() } else { false }
+    if empty { return refused(behind(r.error, "List must have contents")) }
+    r
+}
+
+/// Written as `ExtraCodecs.compactListCodec` does: one element without its list.
+priv fn compact(move xs: Vec<Held>) -> Held {
+    if xs.len() == 1 { return xs[0].clone() }
+    Held.List(xs)
+}
+
+/// The required field `key`, by `read`.
+priv fn field_of<S: Source, T>(from: S, key: str, mut errors: Option<str>, read: (S) -> Read<T>) -> Option<T> {
+    match from.field(key) {
+        .Some(v) => take(mut errors, read(v)),
+        .None => {
+            beside(mut errors, .Some(missing(from, key)))
+            .None
+        },
+    }
+}
+
+/// The optional field `key`, by `read`.
+priv fn optional_of<S: Source, T>(from: S, key: str, mut errors: Option<str>, read: (S) -> Read<T>) -> Option<T> {
+    match from.field(key) {
+        .Some(v) => take(mut errors, read(v)),
+        .None => .None,
+    }
+}
+
+priv fn int_within<S: Source>(from: S, low: i32, high: i32) -> Read<i32> {
+    match from.int() {
+        .Err(e) => refused(e),
+        .Ok(n) => if n < low || n > high { refused("Value must be within range [$low;$high]: $n") } else { good(n) },
+    }
+}
+
+priv fn positive_int<S: Source>(from: S) -> Read<i32> {
+    match from.int() {
+        .Err(e) => refused(e),
+        .Ok(n) => if n < 1 { refused("Value must be positive: $n") } else { good(n) },
+    }
+}
+
+priv fn positive_float<S: Source>(from: S) -> Read<f32> {
+    match from.float() {
+        .Err(e) => refused(e),
+        .Ok(n) => if n > 0.0f32 && n <= std.f32.MAX { good(n) } else { refused("Value must be positive: ${java_f32_text(n)}") },
+    }
+}
+
+/// An optional int, written only when it is not `usual`.
+priv fn int_field<S: Source>(from: S, key: str, usual: i32, mut errors: Option<str>, mut out: Fields, read: (S) -> Read<i32>) {
+    if optional_of(from, key, mut errors, read) is .Some(n) { if n != usual { out.int(key, n) } }
+}
+
+priv fn width_field<S: Source>(from: S, key: str, usual: i32, high: i32, mut errors: Option<str>, mut out: Fields) {
+    int_field(from, key, usual, mut errors, mut out, { v => int_within(v, 1, high) })
+}
+
+/// An optional boolean, written only when it is not `usual`.
+priv fn flag_field<S: Source>(from: S, key: str, usual: bool, mut errors: Option<str>, mut out: Fields) -> bool {
+    let b = optional_flag(from, key, mut errors) ?? usual
+    if b != usual { out.put(key, Held.Flag(b)) }
+    b
+}
+
+/// An optional text, written only when it is not `usual`.
+priv fn text_or<S: Source>(from: S, key: str, usual: str, mut errors: Option<str>, mut out: Fields) -> str {
+    let t = optional_text(from, key, mut errors) ?? usual.clone()
+    if t != usual { out.text(key, t) }
+    t
+}
+
+/// A required component; false when there is none.
+priv fn component_field<S: Source, L: Lookup + ?Discard>(from: S, look: L, key: str, mut errors: Option<str>, mut out: Fields) -> bool {
+    match field_of(from, key, mut errors, { v => read_component(v, look) }) {
+        .Some(c) => { out.put(key, Held.Text(Box.new(c))); true },
+        .None => false,
+    }
+}
+
+priv fn optional_component_field<S: Source, L: Lookup + ?Discard>(from: S, look: L, key: str, mut errors: Option<str>, mut out: Fields) {
+    if optional_component(from, look, key, mut errors) is .Some(c) { out.put(key, Held.Text(c)) }
+}
+
+/// The map if its required parts are there.
+priv fn mapped(whole: bool, move out: Fields, move errors: Option<str>) -> Read<Held> {
+    let Fields { entries } = move out
+    Read { value: if whole { .Some(Held.Map(entries)) } else { .None }, error: errors }
+}
+
+/// The `type` of a value that has one, out of a built-in registry, without its namespace.
+priv fn type_of<S: Source>(from: S, registry: str, known: (str) -> bool) -> Result<str, str> {
+    if !from.is_map() { return .Err(from.no_map()) }
+    type_within(from, registry, known)
+}
+
+priv fn type_within<S: Source>(from: S, registry: str, known: (str) -> bool) -> Result<str, str> {
+    let id = id_field(from, "type")?
+    if id.starts_with("minecraft:") {
+        let path = id["minecraft:".len()..].clone()
+        if known(path) { return .Ok(path) }
+    }
+    .Err("Unknown registry key in ResourceKey[minecraft:root / minecraft:$registry]: $id")
+}
+
+/// Adds the type behind the other fields, where vanilla's codecs put it.
+priv fn typed(move r: Read<Held>, kind: str) -> Read<Held> {
+    let Read { value, error } = move r
+    let .Some(held) = move value else { return Read { value: .None, error: error } }
+    let .Map(entries) = move held else { return Read { value: .None, error: error } }
+    entries.push(HeldEntry { key: "type", value: Held.Data(Tag.Str("minecraft:$kind")) })
+    Read { value: .Some(Held.Map(entries)), error: error }
+}
+
+// ---------- dialogs ----------
+
+/// A dialog's id, or a dialog written in place (`Dialog.CODEC`).
+priv fn read_dialog<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    if from.text() is .Ok(text) {
+        if parse_identifier_result(text) is .Ok(id) {
+            if look.dialog(id) { return good(Held.Data(Tag.Str(id))) }
+            return refused("Failed to get element $id from registry minecraft:dialog")
+        }
+    }
+    let kind = match type_of(from, "dialog_type", { p => known_dialog_type(p) }) {
+        .Ok(k) => k,
+        .Err(e) => return refused(e),
+    }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = take(mut errors, read_common(from, look, mut out)) is .Some(_)
+    if kind == "notice" {
+        if optional_of(from, "action", mut errors, { v => read_button(v, look) }) is .Some(b) {
+            if !is_usual_button(b) { out.put("action", b) }
+        }
+    } else if kind == "confirmation" {
+        for key in ["yes", "no"] {
+            if field_of(from, key, mut errors, { v => read_button(v, look) }) is .Some(b) { out.put(key, b) } else { whole = false }
+        }
+    } else {
+        if kind == "multi_action" {
+            match field_of(from, "actions", mut errors, { v => some_of(read_each(v, { x => read_button(x, look) })) }) {
+                .Some(bs) => out.put("actions", Held.List(bs)),
+                .None => whole = false,
+            }
+        }
+        if kind == "dialog_list" {
+            match field_of(from, "dialogs", mut errors, { v => read_dialogs(v, look) }) {
+                .Some(ds) => out.put("dialogs", ds),
+                .None => whole = false,
+            }
+        }
+        if optional_of(from, "exit_action", mut errors, { v => read_button(v, look) }) is .Some(b) { out.put("exit_action", b) }
+        int_field(from, "columns", 2, mut errors, mut out, { v => positive_int(v) })
+        if kind != "multi_action" { width_field(from, "button_width", 150, 1024, mut errors, mut out) }
+    }
+    typed(mapped(whole, out, errors), kind)
+}
+
+/// Dialogs by tag, one by one, or a single one.
+priv fn read_dialogs<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let as_tag: Read<Held> = match from.text() {
+        .Err(e) => refused(e),
+        .Ok(t) => if !t.starts_with("#") { refused("Not a tag id") } else {
+            match parse_identifier_result(t[1..]) {
+                .Err(e) => refused(e),
+                .Ok(id) => good(Held.Data(Tag.Str("#$id"))),
+            }
+        },
+    }
+    if as_tag.error is .None {
+        if as_tag.value is .Some(.Data(.Str(t))) {
+            let id = t[1..]
+            if !look.dialog_tag(id) { return refused("Missing tag: '$id' in 'minecraft:dialog'") }
+        }
+        return as_tag
+    }
+    let several = read_each(from, { v => read_dialog(v, look) })
+    let one = read_dialog(from, look)
+    let Read { value, error } = either_of(several, listed(one))
+    let whole: Option<Held> = match move value { .Some(xs) => .Some(compact(xs)), .None => .None }
+    let direct = Read { value: whole, error: error }
+    either_of(as_tag, direct)
+}
+
+/// One value as a list of one.
+priv fn listed(move r: Read<Held>) -> Read<Vec<Held>> {
+    let Read { value, error } = move r
+    let xs: Option<Vec<Held>> = match move value { .Some(x) => .Some([x]), .None => .None }
+    Read { value: xs, error: error }
+}
+
+/// What all dialogs have (`CommonDialogData.MAP_CODEC`).
+priv fn read_common<S: Source, L: Lookup + ?Discard>(from: S, look: L, mut out: Fields) -> Read<()> {
+    let errors: Option<str> = .None
+    let whole = component_field(from, look, "title", mut errors, mut out)
+    optional_component_field(from, look, "external_title", mut errors, mut out)
+    let _ = flag_field(from, "can_close_with_escape", true, mut errors, mut out)
+    let pause = flag_field(from, "pause", true, mut errors, mut out)
+    let after = "close"
+    if from.field("after_action") is .Some(v) {
+        after = take(mut errors, from_result(match S.text(v) {
+            .Err(e) => Result<str, str>.Err(e),
+            .Ok(t) => if t == "close" || t == "none" || t == "wait_for_response" { .Ok(t) } else { .Err("Unknown element name: $t") },
+        })) ?? "close"
+        if after != "close" { out.text("after_action", after) }
+    }
+    if from.field("body") is .Some(v) {
+        let several = read_each<S, Held>(v, { x => read_body(x, look) })
+        let bodies = take(mut errors, either_of(several, listed(read_body<S, L>(v, look)))) ?? []
+        if !bodies.is_empty() { out.put("body", compact(bodies)) }
+    }
+    let inputs = optional_of(from, "inputs", mut errors, { v => read_each(v, { x => read_input(x, look) }) }) ?? []
+    if !inputs.is_empty() { out.put("inputs", Held.List(inputs)) }
+    if !whole { return Read { value: .None, error: errors } }
+    if pause && after == "none" {
+        return refused(behind(errors, "Dialogs that pause the game must use after_action values that unpause it after user action!"))
+    }
+    Read { value: .Some(()), error: errors }
+}
+
+// ---------- buttons ----------
+
+/// `ActionButton.CODEC`.
+priv fn read_button<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    if !from.is_map() { return refused(from.no_map()) }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = component_field(from, look, "label", mut errors, mut out)
+    optional_component_field(from, look, "tooltip", mut errors, mut out)
+    width_field(from, "width", 150, 1024, mut errors, mut out)
+    if optional_of(from, "action", mut errors, { v => read_dialog_action(v, look) }) is .Some(a) { out.put("action", a) }
+    mapped(whole, out, errors)
+}
+
+/// Whether this is the button a notice has when it names none: `gui.ok` and nothing else.
+priv fn is_usual_button(b: Held) -> bool {
+    let .Map(entries) = b else { return false }
+    if entries.len() != 1 || entries[0].key != "label" { return false }
+    let .Text(label) = entries[0].value else { return false }
+    label.view().to_json() == "{\"translate\":\"gui.ok\"}"
+}
+
+priv fn known_dialog_action(path: str) -> bool {
+    path == "open_url" || path == "run_command" || path == "suggest_command" || path == "show_dialog" || path == "change_page" ||
+        path == "copy_to_clipboard" || path == "custom" || path == "dynamic/run_command" || path == "dynamic/custom"
+}
+
+/// What a button does (`Action.CODEC`): what a click on text does, or something made of the inputs.
+priv fn read_dialog_action<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let kind = match type_of(from, "dialog_action_type", { p => known_dialog_action(p) }) {
+        .Ok(k) => k,
+        .Err(e) => return refused(e),
+    }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = true
+    if kind == "dynamic/run_command" {
+        match take(mut errors, from_result(template_field(from))) {
+            .Some(t) => out.text("template", t),
+            .None => whole = false,
+        }
+    } else if kind == "dynamic/custom" {
+        match take(mut errors, from_result(id_field(from, "id"))) {
+            .Some(id) => out.text("id", id),
+            .None => whole = false,
+        }
+        if from.field("additions") is .Some(v) {
+            if S.null_inside(v) { beside(mut errors, .Some(thrown_at_null())) }
+            else if S.is_map(v) { out.put("additions", Held.Data(S.to_tag(v))) } else { beside(mut errors, .Some("Not a compound tag: ${snbt_text(S.to_tag(v))}")) }
+        }
+    } else {
+        let event = if kind == "custom" { read_custom_click(from) } else { read_simple_click(from, look, kind) }
+        match take(mut errors, event) {
+            .Some(e) => click_fields(e, mut out),
+            .None => whole = false,
+        }
+    }
+    typed(mapped(whole, out, errors), kind)
+}
+
+/// The fields of a click event but for its action.
+priv fn click_fields(move e: ClickEvent, mut out: Fields) {
+    match move e {
+        .OpenUrl(url) => out.text("url", url),
+        .RunCommand(command) => out.text("command", command),
+        .SuggestCommand(command) => out.text("command", command),
+        .ShowDialog(dialog) => out.put("dialog", dialog),
+        .ChangePage(page) => out.int("page", page),
+        .CopyToClipboard(value) => out.text("value", value),
+        .Custom(id, payload) => {
+            out.text("id", id)
+            if move payload is .Some(p) { out.put("payload", Held.Data(p)) }
+        },
+    }
+}
+
+priv fn template_field<S: Source>(from: S) -> Result<str, str> {
+    let text = text_field(from, "template")?
+    if check_template(text) is .Some(why) { return .Err("Failed to parse template $text: $why") }
+    .Ok(text)
+}
+
+/// What is wrong with a text with `$(name)` in it, if anything (`StringTemplate.fromString`).
+pub fn check_template(text: str) -> Option<str> {
+    let at: u64 = 0
+    let found = false
+    while at + 1 < text.len() {
+        if text.byte(at) != '$' || text.byte(at + 1) != '(' { at += 1; continue }
+        let end = at + 2
+        while end < text.len() && text.byte(end) != ')' { end += 1 }
+        if end == text.len() { return .Some("Unterminated macro variable") }
+        let name = text[at + 2..end]
+        if !is_variable_name(name) { return .Some("Invalid macro variable name '$name'") }
+        found = true
+        at = end + 1
+    }
+    if found { .None } else { .Some("No variables in macro") }
+}
+
+/// Whether `name` can be the name of a macro variable or of a dialog's input: letters, digits and `_`.
+pub fn is_variable_name(name: str) -> bool {
+    for c in name.chars() {
+        if c != 95 && !java_letter_or_digit(c) { return false }
+    }
+    true
+}
+
+// ---------- bodies ----------
+
+/// `DialogBody.DIALOG_BODY_CODEC`.
+priv fn read_body<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let kind = match type_of(from, "dialog_body_type", { p => known_dialog_body_type(p) }) {
+        .Ok(k) => k,
+        .Err(e) => return refused(e),
+    }
+    if kind == "plain_message" { return typed(read_message(from, look), kind) }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = true
+    match field_of(from, "item", mut errors, { v => read_template(v, look) }) {
+        .Some(i) => out.put("item", i),
+        .None => whole = false,
+    }
+    if optional_of(from, "description", mut errors, { v => read_description(v, look) }) is .Some(d) { out.put("description", d) }
+    let _ = flag_field(from, "show_decorations", true, mut errors, mut out)
+    let _ = flag_field(from, "show_tooltip", true, mut errors, mut out)
+    width_field(from, "width", 16, 256, mut errors, mut out)
+    width_field(from, "height", 16, 256, mut errors, mut out)
+    typed(mapped(whole, out, errors), kind)
+}
+
+/// `PlainMessage.MAP_CODEC`.
+priv fn read_message<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = component_field(from, look, "contents", mut errors, mut out)
+    width_field(from, "width", 200, 1024, mut errors, mut out)
+    mapped(whole, out, errors)
+}
+
+/// A message, or only its text (`PlainMessage.CODEC`).
+priv fn read_description<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let full = if from.is_map() { read_message(from, look) } else { refused(from.no_map()) }
+    if full.error is .None || is_thrown(full.error) { return full }
+    let Read { value, error } = read_component(from, look)
+    let short: Option<Held> = match move value {
+        .Some(c) => .Some(Held.Map([HeldEntry { key: "contents", value: Held.Text(Box.new(c)) }])),
+        .None => .None,
+    }
+    either_of(full, Read { value: short, error: error })
+}
+
+/// An item with count and components, or only its id (`ItemStackTemplate.CODEC`).
+priv fn read_template<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let full = if from.is_map() { read_item(from, look) } else { refused(from.no_map()) }
+    if full.error is .None { return full }
+    let short: Read<Held> = match from.text() {
+        .Err(e) => refused(e),
+        .Ok(t) => match check_item_id_result(t) {
+            .Err(e) => refused(e),
+            .Ok(id) => good(Held.Map([HeldEntry { key: "id", value: Held.Data(Tag.Str(id)) }])),
+        },
+    }
+    either_of(full, short)
+}
+
+/// `ItemStackTemplate.MAP_CODEC`.
+priv fn read_item<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = true
+    match take(mut errors, from_result(match text_field(from, "id") {
+        .Ok(t) => check_item_id_result(t),
+        .Err(e) => .Err(e),
+    })) {
+        .Some(id) => out.text("id", id),
+        .None => whole = false,
+    }
+    int_field(from, "count", 1, mut errors, mut out, { v => int_within(v, 1, 99) })
+    if from.field("components") is .Some(v) {
+        let PatchRead { value, error } = look.item_components(S.given(v))
+        beside(mut errors, error)
+        if move value is .Some(c) {
+            let empty = if c is .Compound(entries) { entries.is_empty() } else { false }
+            if !empty { out.put("components", Held.Components(c)) }
+        }
+    }
+    mapped(whole, out, errors)
+}
+
+// ---------- inputs ----------
+
+/// `Input.CODEC`.
+priv fn read_input<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    if !from.is_map() { return refused(from.no_map()) }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = true
+    match take(mut errors, from_result(match text_field(from, "key") {
+        .Ok(t) => if is_variable_name(t) { Result<str, str>.Ok(t) } else { .Err("$t is not a valid input name") },
+        .Err(e) => .Err(e),
+    })) {
+        .Some(key) => out.text("key", key),
+        .None => whole = false,
+    }
+    match take(mut errors, read_control(from, look)) {
+        .Some(.Map(entries)) => for e in entries { out.put(e.key, e.value.clone()) },
+        _ => whole = false,
+    }
+    mapped(whole, out, errors)
+}
+
+/// `InputControl.MAP_CODEC`.
+priv fn read_control<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let kind = match type_within(from, "input_control_type", { p => known_input_control_type(p) }) {
+        .Ok(k) => k,
+        .Err(e) => return refused(e),
+    }
+    let control = if kind == "boolean" { read_checkbox(from, look) }
+        else if kind == "number_range" { read_slider(from, look) }
+        else if kind == "single_option" { read_options(from, look) }
+        else { read_text_input(from, look) }
+    typed(control, kind)
+}
+
+priv fn read_checkbox<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = component_field(from, look, "label", mut errors, mut out)
+    let _ = flag_field(from, "initial", false, mut errors, mut out)
+    let _ = text_or(from, "on_true", "true", mut errors, mut out)
+    let _ = text_or(from, "on_false", "false", mut errors, mut out)
+    mapped(whole, out, errors)
+}
+
+priv fn read_slider<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    width_field(from, "width", 200, 1024, mut errors, mut out)
+    let whole = component_field(from, look, "label", mut errors, mut out)
+    let _ = text_or(from, "label_format", "options.generic_value", mut errors, mut out)
+    if take(mut errors, read_range(from, mut out)) is .None { whole = false }
+    mapped(whole, out, errors)
+}
+
+/// `NumberRangeInput.RangeInfo.MAP_CODEC`.
+priv fn read_range<S: Source>(from: S, mut out: Fields) -> Read<()> {
+    let errors: Option<str> = .None
+    let start = field_of(from, "start", mut errors, { v => from_result(S.float(v)) })
+    let end = field_of(from, "end", mut errors, { v => from_result(S.float(v)) })
+    let initial = optional_of(from, "initial", mut errors, { v => from_result(S.float(v)) })
+    let step = optional_of(from, "step", mut errors, { v => positive_float(v) })
+    let .Some(a) = start else { return Read { value: .None, error: errors } }
+    let .Some(b) = end else { return Read { value: .None, error: errors } }
+    out.put("start", Held.Data(Tag.Float(a)))
+    out.put("end", Held.Data(Tag.Float(b)))
+    if initial is .Some(i) {
+        // `Math.min` and `max`: -0 is below 0, and NaN is within nothing and outside of nothing.
+        let nan = a != a || b != b
+        let low = if a < b || (a == b && std.f32.to_bits(a) > std.f32.to_bits(b)) { a } else { b }
+        let high = if a < b || (a == b && std.f32.to_bits(a) > std.f32.to_bits(b)) { b } else { a }
+        if !nan && (i < low || i > high) {
+            return refused(behind(errors,
+                "Initial value ${java_f64_text(i.to_f64())} is outside of range [${java_f64_text(low.to_f64())}, ${java_f64_text(high.to_f64())}]"))
+        }
+        out.put("initial", Held.Data(Tag.Float(i)))
+    }
+    if step is .Some(s) { out.put("step", Held.Data(Tag.Float(s))) }
+    Read { value: .Some(()), error: errors }
+}
+
+priv fn read_options<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    width_field(from, "width", 200, 1024, mut errors, mut out)
+    let whole = true
+    let initials: u64 = 0
+    match field_of(from, "options", mut errors, { v => some_of(read_each(v, { x => read_option(x, look) })) }) {
+        .Some(options) => {
+            for o in options { if has_entry(o, "initial") { initials += 1 } }
+            out.put("options", Held.List(options))
+        },
+        .None => whole = false,
+    }
+    if !component_field(from, look, "label", mut errors, mut out) { whole = false }
+    let _ = flag_field(from, "label_visible", true, mut errors, mut out)
+    if whole && initials > 1 { return refused(behind(errors, "Multiple initial values")) }
+    mapped(whole, out, errors)
+}
+
+priv fn has_entry(h: Held, key: str) -> bool {
+    if h is .Map(entries) {
+        for e in entries { if e.key == key { return true } }
+    }
+    false
+}
+
+/// `SingleOptionInput.Entry.CODEC`: an option in full, or only its id.
+priv fn read_option<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    if from.text() is .Ok(id) { return good(Held.Map([HeldEntry { key: "id", value: Held.Data(Tag.Str(id)) }])) }
+    if !from.is_map() { return refused(either_error(from.no_map(), no_text(from))) }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    let whole = true
+    match take(mut errors, from_result(text_field(from, "id"))) {
+        .Some(id) => out.text("id", id),
+        .None => whole = false,
+    }
+    optional_component_field(from, look, "display", mut errors, mut out)
+    let _ = flag_field(from, "initial", false, mut errors, mut out)
+    let full = mapped(whole, out, errors)
+    if full.error is .None { return full }
+    either_of(full, refused(no_text(from)))
+}
+
+priv fn read_text_input<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Held> {
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    width_field(from, "width", 200, 1024, mut errors, mut out)
+    let whole = component_field(from, look, "label", mut errors, mut out)
+    let _ = flag_field(from, "label_visible", true, mut errors, mut out)
+    let initial = text_or(from, "initial", "", mut errors, mut out)
+    let longest = optional_of(from, "max_length", mut errors, { v => positive_int(v) }) ?? 32
+    if longest != 32 { out.int("max_length", longest) }
+    if optional_of(from, "multiline", mut errors, { v => read_multiline(v) }) is .Some(m) { out.put("multiline", m) }
+    let units: u64 = 0
+    for c in initial.chars() { units += held_units(c) }
+    if whole && units > longest.to_u64() { return refused(behind(errors, "Default text length exceeds allowed size")) }
+    mapped(whole, out, errors)
+}
+
+priv fn read_multiline<S: Source>(from: S) -> Read<Held> {
+    if !from.is_map() { return refused(from.no_map()) }
+    let errors: Option<str> = .None
+    let out = Fields.new()
+    if optional_of(from, "max_lines", mut errors, { v => positive_int(v) }) is .Some(n) { out.int("max_lines", n) }
+    if optional_of(from, "height", mut errors, { v => int_within(v, 1, 512) }) is .Some(n) { out.int("height", n) }
+    mapped(true, out, errors)
+}

@@ -1,0 +1,191 @@
+package mcentityfixtures;
+
+import java.lang.reflect.*;
+import java.util.*;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.*;
+import net.minecraft.server.level.*;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.gameevent.GameEvent;
+import net.minecraft.world.phys.Vec3;
+
+/** mcentity's level, which also writes down sounds, game events, statistics, criteria and packets. */
+public class UseLevel extends RigLevel {
+    static UseLevel live;
+    /** Where the nearest stronghold is, or nowhere. */
+    public BlockPos stronghold;
+    /** A block nobody may touch. */
+    public BlockPos shielded;
+
+    protected UseLevel() {}
+
+    public static UseLevel create() throws Exception {
+        RigLevel from = RigLevel.create();
+        UseLevel to = (UseLevel) allocate2(UseLevel.class);
+        copy(RigLevel.class, from, to);
+        live = to;
+        Server.LEVEL = to;
+        put(net.minecraft.server.MinecraftServer.class, "levels", SERVER, new LinkedHashMap<>(Map.of(Level.OVERWORLD, to)));
+        Chunks source = (Chunks) allocate2(Chunks.class);
+        copy(FakeChunkSource.class, get(FakeLevel.class, "source", from), source);
+        source.ourLevel = to;
+        put(ServerChunkCache.class, "level", source, to);
+        put(FakeLevel.class, "source", to, source);
+        // Nobody is an operator.
+        var ops = allocate2(net.minecraft.server.players.ServerOpList.class);
+        put(net.minecraft.server.players.StoredUserList.class, "map", ops, new HashMap<>());
+        put(net.minecraft.server.players.PlayerList.class, "ops", SERVER.getPlayerList(), ops);
+        put(net.minecraft.server.players.PlayerList.class, "server", SERVER.getPlayerList(), SERVER);
+        return to;
+    }
+
+    static void copy(Class<?> of, Object from, Object to) throws Exception {
+        for (Class<?> c = of; c != null; c = c.getSuperclass())
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                f.set(to, f.get(from));
+            }
+    }
+
+    static void log(String s) { if (live != null && live.events != null) live.events.append(s).append('\n'); }
+    static int id(Entity e) { return e == null ? 0 : e.getId(); }
+    static String f(float v) { return Rig.f(v); }
+
+    /** What a player is sent. */
+    static void sent(int to, Packet<?> p) {
+        switch (p) {
+            case ClientboundSetEntityMotionPacket m -> log("P " + to + " motion " + m.id());
+            case ClientboundBlockUpdatePacket b -> log("P " + to + " block " + b.getPos().getX() + " " + b.getPos().getY() + " " + b.getPos().getZ());
+            case ClientboundOpenBookPacket b -> log("P " + to + " book " + b.hand().ordinal());
+            case ClientboundCooldownPacket c -> log("P " + to + " cooldown " + c.cooldownGroup() + " " + c.duration());
+            case ClientboundEntityEventPacket e -> log("P " + to + " event " + e.getEventId());
+            case ClientboundSetHeldSlotPacket s -> log("P " + to + " slot " + s.slot());
+            case ClientboundSystemChatPacket s -> log("P " + to + " chat " + s.overlay());
+            case ClientboundPlayerAbilitiesPacket s -> log("P " + to + " abilities");
+            case ClientboundOpenScreenPacket s -> log("P " + to + " screen");
+            case ClientboundMountScreenOpenPacket s -> log("P " + to + " mount " + s.getEntityId());
+            case ClientboundSwingAnimationPacket s -> log("W " + to + " swing");
+            case ClientboundAnimatePacket s -> log("W " + to + " animate " + s.getId() + " " + s.getAction());
+            default -> {}
+        }
+    }
+
+    public static class Chunks extends FakeChunkSource {
+        private Chunks() { super(); }
+        @Override public void sendToTrackingPlayersAndSelf(Entity e, Packet<? super ClientGamePacketListener> p) { sent(id(e), p); }
+        @Override public void sendToTrackingPlayers(Entity e, Packet<? super ClientGamePacketListener> p) { sent(id(e), p); }
+    }
+
+    /** Statistics by name, in the order they are given. */
+    public static class Counted extends net.minecraft.stats.ServerStatsCounter {
+        private Counted() { super(null, null); }
+        @Override public void setValue(Player player, net.minecraft.stats.Stat<?> stat, int count) {}
+        @Override public int getValue(net.minecraft.stats.Stat<?> stat) { return 0; }
+        @Override public void increment(Player player, net.minecraft.stats.Stat<?> stat, int count) { log("S " + id(player) + " " + stat.getName() + " " + count); }
+    }
+
+    /** Criteria by name; nobody waits for any. */
+    public static class Raised extends net.minecraft.server.PlayerAdvancements {
+        int who;
+        private Raised() { super(null, null, null, null, null); }
+        @Override public <T extends net.minecraft.advancements.CriterionTriggerInstance> Map<net.minecraft.server.PlayerAdvancements.TriggerInstanceKey, T> getTriggerMapForType(net.minecraft.advancements.triggers.CriterionTrigger<T> t) {
+            log("C " + who + " " + BuiltInRegistries.TRIGGER_TYPES.getKey(t).getPath());
+            return null;
+        }
+    }
+
+    /** The voices of mobs that are hurt, die or are just there are mcentity's: it only says that they cry. */
+    static boolean voice(Holder<SoundEvent> sound) {
+        String s = sound.value().location().getPath();
+        return s.startsWith("entity.") && !s.startsWith("entity.player.") && (s.contains(".hurt") || s.contains(".death") || s.contains(".ambient"));
+    }
+
+    // Draws from the random source that only makes seeds for sounds are not written down.
+    @Override public void playSeededSound(Entity except, double x, double y, double z, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {
+        if (voice(sound)) return;
+        log("N " + sound.value().location() + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + source.ordinal() + " " + f(volume) + " " + f(pitch) + " " + id(except));
+    }
+    @Override public void playSeededSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch, long seed) {
+        playSeededSound(except, x, y, z, BuiltInRegistries.SOUND_EVENT.wrapAsHolder(sound), source, volume, pitch, seed);
+    }
+    @Override public void playSeededSound(Entity except, Entity on, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {
+        if (voice(sound)) return;
+        log("O " + sound.value().location() + " " + id(on) + " " + source.ordinal() + " " + f(volume) + " " + f(pitch) + " " + id(except));
+    }
+    @Override public void playSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch) { playSeededSound(except, x, y, z, sound, source, volume, pitch, 0); }
+    @Override public void playSound(Entity except, double x, double y, double z, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch) { playSeededSound(except, x, y, z, sound, source, volume, pitch, 0); }
+    @Override public void gameEvent(Holder<GameEvent> event, Vec3 pos, GameEvent.Context context) {
+        log("Q " + event.unwrapKey().get().identifier().getPath() + " " + Rig.d(pos.x) + " " + Rig.d(pos.y) + " " + Rig.d(pos.z) + " " + id(context.sourceEntity()));
+    }
+    @Override public <T extends ParticleOptions> int sendParticles(T p, double x, double y, double z, int n, double a, double b, double c, double s) {
+        log("Z " + BuiltInRegistries.PARTICLE_TYPE.getKey(p.getType()).getPath() + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + n + " " + Rig.d(a) + " " + Rig.d(b) + " " + Rig.d(c) + " " + Rig.d(s));
+        return 0;
+    }
+    @Override public void destroyBlockProgress(int id, BlockPos p, int progress) { log("K " + id + " " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + progress); }
+    @Override public void globalLevelEvent(int type, BlockPos p, int data) { log("G " + type + " " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + data); }
+    @Override public boolean mayInteract(Entity e, BlockPos p) { return !p.equals(shielded); }
+    @Override public BlockPos findNearestMapStructure(net.minecraft.tags.TagKey<net.minecraft.world.level.levelgen.structure.Structure> tag, BlockPos origin, int radius, boolean skip) { return stronghold; }
+    @Override public Entity getEntity(int id) { for (Entity e : entities) if (e.getId() == id) return e; return null; }
+    @Override public Entity getEntityOrPart(int id) { return getEntity(id); }
+
+    /** Ticks that blocks ask for; nobody waits for them. */
+    static class NoTicks<T> extends net.minecraft.world.ticks.LevelTicks<T> {
+        NoTicks() { super(p -> true); }
+        @Override public void schedule(net.minecraft.world.ticks.ScheduledTick<T> t) {}
+    }
+    static final NoTicks<net.minecraft.world.level.block.Block> BLOCK_TICKS = new NoTicks<>();
+    static final NoTicks<net.minecraft.world.level.material.Fluid> FLUID_TICKS = new NoTicks<>();
+    @Override public net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.block.Block> getBlockTicks() { return BLOCK_TICKS; }
+    @Override public net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid> getFluidTicks() { return FLUID_TICKS; }
+
+    // A new block acts at once, as `LevelChunk.setBlockState` lets it: lava beside water turns to stone.
+    @Override public boolean setBlock(BlockPos p, net.minecraft.world.level.block.state.BlockState state, int flags, int limit) {
+        var old = getBlockState(p);
+        if (!super.setBlock(p, state, flags, limit)) return false;
+        if ((flags & 512) == 0) state.onPlace(this, p.immutable(), old, false);
+        // The rest of `Level.setBlock`: the blocks around take their new shapes.
+        if (getBlockState(p) == state && (flags & 16) == 0 && limit > 0) {
+            int f = flags & -34;
+            old.updateIndirectNeighbourShapes(this, p, f, limit - 1);
+            state.updateNeighbourShapes(this, p, f, limit - 1);
+            state.updateIndirectNeighbourShapes(this, p, f, limit - 1);
+        }
+        return true;
+    }
+
+    @Override public void neighborShapeChanged(net.minecraft.core.Direction d, BlockPos p, BlockPos from, net.minecraft.world.level.block.state.BlockState s, int flags, int limit) {
+        net.minecraft.world.level.redstone.NeighborUpdater.executeShapeUpdate(this, d, p, from, s, flags, limit);
+    }
+
+    // The blocks around take their shapes, but are not told of the change: redstone is mcblock's.
+    @Override public void updateNeighborsAt(BlockPos p, net.minecraft.world.level.block.Block b) {}
+    @Override public void updateNeighborsAt(BlockPos p, net.minecraft.world.level.block.Block b, net.minecraft.world.level.redstone.Orientation o) {}
+    @Override public void updateNeighborsAtExceptFromFacing(BlockPos p, net.minecraft.world.level.block.Block b, net.minecraft.core.Direction d, net.minecraft.world.level.redstone.Orientation o) {}
+
+    @Override public void blockEvent(BlockPos p, net.minecraft.world.level.block.Block b, int x, int y) {}
+
+    // As `Level.destroyBlock`, but nothing drops: loot is another package's.
+    @Override public boolean destroyBlock(BlockPos p, boolean drop, Entity by, int limit) {
+        var s = getBlockState(p);
+        if (s.isAir()) return false;
+        s.getBlock().spawnDestroyParticles(this, p, s);
+        boolean gone = setBlock(p, getFluidState(p).createLegacyBlock(), 3, limit);
+        if (gone) gameEvent(GameEvent.BLOCK_DESTROY, p, GameEvent.Context.of(by, s));
+        return gone;
+    }
+
+    @Override public void clear(long seed) {
+        super.clear(seed);
+        stronghold = null;
+        shielded = null;
+    }
+}

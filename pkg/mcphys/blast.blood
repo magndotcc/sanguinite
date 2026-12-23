@@ -1,0 +1,372 @@
+// Explosions, vanilla 26.4.1's ServerExplosion as a calculation: which blocks, in which order, and where
+// fire starts. blast_hits.blood has what becomes of entities. Breaking blocks and hurting entities is the
+// caller's, in vanilla's order:
+//
+//     blaster.find_blocks(..)
+//     for each entity in reach: blast_hit(..), apply it
+//     if the interaction is not Keep: blaster.shuffle(..), then hit each of blaster.blocks
+//     if it makes fire: for each of blaster.blocks: blast_fire(..), place it
+namespace mcphys
+
+/// What an explosion asks of the world.
+pub trait BlastAccess {
+    /// Block state id at a position; 0 for air. Vanilla loads the chunks an explosion reaches.
+    fn blast_state(s: Self, x: i32, y: i32, z: i32) -> u32
+
+    /// The lowest block y, and the first one too high.
+    fn blast_heights(s: Self) -> (i32, i32)
+}
+
+/// `RandomSource.nextFloat`, for the level's random.
+pub trait FloatSource {
+    fn next_float(mut s: Self) -> f32
+}
+
+/// How an explosion treats blocks: vanilla's damage calculators and the sources that change them.
+@derive(Copy, Eq)
+pub enum BlastBlocks {
+    /// By their resistance: TNT, creepers, beds, end crystals, enchantments that name no blocks.
+    Ordinary
+    /// Lit TNT that went through a portal: portals neither break nor slow it.
+    SparesPortals
+    /// A primed TNT minecart: rails and what carries them stay.
+    SparesRails
+    /// A blue wither skull: all but the wither's immune blocks resist 0.8 at most.
+    Dangerous
+    /// Wind: nothing but `BlastRules.immune` slows it.
+    OnlyImmune
+    /// A respawn anchor beside water, at its own place.
+    WetAnchor { x: i32, y: i32, z: i32 }
+}
+
+/// A damage calculator.
+pub struct BlastRules {
+    pub blocks: BlastBlocks = .Ordinary
+    /// By state id, what stops an `.OnlyImmune` one. Empty: tag `blocks_wind_charge_explosions`.
+    pub immune: Vec<bool>
+    /// `shouldBlockExplode` of a SimpleExplosionDamageCalculator.
+    pub breaks: bool = true
+    /// `shouldDamageEntity`.
+    pub hurts: bool = true
+    /// `getKnockbackMultiplier`.
+    pub knockback: f32 = 1.0f32
+    /// Players who fly as in creative are not pushed: every SimpleExplosionDamageCalculator.
+    pub spares_flying: bool = false
+}
+
+/// The calculator of explosions that name none, with how their source changes it.
+pub fn BlastRules.of(blocks: BlastBlocks) -> BlastRules {
+    return BlastRules { blocks: blocks, immune: [] }
+}
+
+/// A wind charge's: a player's own pushes 1.22 times as far.
+pub fn BlastRules.wind(by_player: bool) -> BlastRules {
+    return BlastRules { blocks: .OnlyImmune, immune: [], hurts: false, knockback: if by_player { 1.22f32 } else { 1.0f32 }, spares_flying: true }
+}
+
+// Reaches up to this many blocks look up what they met before in a grid.
+priv const GRID_REACH: i32 = 24
+
+/// A block position, hashed as vanilla's.
+@derive(Copy, Eq)
+priv struct BlastPos {
+    x: i32
+    y: i32
+    z: i32
+}
+
+impl mccoll.JavaHash for BlastPos {
+    fn java_hash(p: BlastPos) -> i32 { mccoll.vec3i_hash(p.x, p.y, p.z) }
+}
+
+// Java compares keys only when their own class says it is comparable, which BlockPos leaves to Vec3i.
+impl mccoll.JavaOrd for BlastPos {
+    fn java_cmp(a: BlastPos, b: BlastPos) -> std.Ordering { .Equal }
+}
+
+/// Finds the blocks of explosions. Keep one: it allocates only until it has seen the largest.
+pub struct Blaster {
+    /// The blocks, in vanilla's order.
+    pub blocks: Vec<(i32, i32, i32)>
+    priv rays: Vec<(f64, f64, f64)>
+    // By place in the grid: the number of the explosion that looked there, twice, and whether it blows up.
+    priv seen: Vec<u32>
+    priv costs: Vec<f32>
+    priv turn: u32
+    // Blocks as the rays met them, and how many lie in each bucket of the hash table.
+    priv met: Vec<BlastPos>
+    priv counts: Vec<u32>
+    // For explosions without a grid: a table of the numbers in `met`, from 1, by place.
+    priv found: Vec<u32>
+    // The whole Java set, for explosions with a crowded bucket.
+    crowded: mccoll.HashSet<BlastPos>
+}
+
+pub fn Blaster.new() -> Blaster {
+    let b = Blaster { blocks: [], rays: Vec.with_capacity(1352), seen: [], costs: [], turn: 0, met: [], counts: [], found: [], crowded: mccoll.HashSet.new() }
+    for x in 0i32..16 {
+        for y in 0i32..16 {
+            for z in 0i32..16 {
+                if x != 0 && x != 15 && y != 0 && y != 15 && z != 0 && z != 15 { continue }
+                let dx = ray_part(x)
+                let dy = ray_part(y)
+                let dz = ray_part(z)
+                let d = (dx * dx + dy * dy + dz * dz).sqrt()
+                let step = 0.3f32.to_f64()
+                b.rays.push((dx / d * step, dy / d * step, dz / d * step))
+            }
+        }
+    }
+    return b
+}
+
+priv fn ray_part(i: i32) -> f64 {
+    return (i.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+}
+
+// What a ray loses in the block at a position, below 0 for nothing, and whether it can blow up.
+priv fn block_cost<B: BlastAccess>(table: BlastTable, blocks: B, rules: BlastRules, x: i32, y: i32, z: i32) -> (f32, bool) {
+    let st = B.blast_state(blocks, x, y, z)
+    let cost = table.resistance_of(st)
+    let breaks = rules.breaks
+    match rules.blocks {
+        .Ordinary => {},
+        .SparesPortals => {
+            if table.flags_of(st) & BLAST_PORTAL != 0 { return (0.0f32, false) }
+        },
+        .SparesRails => {
+            let (_, top) = B.blast_heights(blocks)
+            if table.flags_of(st) & BLAST_RAIL != 0 || y + 1 < top && table.flags_of(B.blast_state(blocks, x, y + 1, z)) & BLAST_RAIL != 0 {
+                breaks = false
+                if cost >= 0.0f32 { cost = 0.0f32 }
+            }
+        },
+        .Dangerous => {
+            if table.flags_of(st) & BLAST_WITHER_BREAKS != 0 { cost = cost.min(0.8f32) }
+        },
+        .OnlyImmune => {
+            let i = st.to_u64()
+            let stops = if rules.immune.is_empty() { table.flags_of(st) & BLAST_STOPS_WIND != 0 } else { i < rules.immune.len() && rules.immune[i] }
+            cost = if stops { 3600000.0f32 } else { -1.0f32 }
+        },
+        .WetAnchor { x: ax, y: ay, z: az } => {
+            if x == ax && y == ay && z == az { cost = 100.0f32 }
+        },
+    }
+    return (if cost < 0.0f32 { 0.0f32 } else { (cost + 0.3f32) * 0.3f32 }, breaks)
+}
+
+@inline
+priv fn in_world(x: i32, y: i32, z: i32, low: i32, top: i32) -> bool {
+    return y >= low && y < top && x >= -30000000 && x < 30000000 && z >= -30000000 && z < 30000000
+}
+
+/// `calculateExplodedPositions`: fills `blocks`. Draws one float a ray, 1352 in all.
+pub fn Blaster.find_blocks<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, center: Vec3, radius: f32, mut random: R) {
+    b.met.clear()
+    b.blocks.clear()
+    let (low, top) = B.blast_heights(blocks)
+    // The longest ray: 1.3 times the radius, less 0.225 every 0.3 blocks.
+    let far = radius.to_f64() * 1.3 / 0.225 * 0.3 + 2.0
+    if far > GRID_REACH.to_f64() || center.x.abs() > 2.9e7 || center.z.abs() > 2.9e7 || center.y.abs() > 1.0e6 {
+        b.find_far(table, blocks, rules, center, radius, low, top, mut random)
+        b.order()
+        return
+    }
+    let reach = far.to_i32() + 1
+    let side = (2 * reach + 1).to_u64()
+    b.next_turn(side * side * side)
+    let cx = floor(center.x) - reach
+    let cy = floor(center.y) - reach
+    let cz = floor(center.z) - reach
+    let mark = b.turn << 1
+    for i in 0..b.rays.len() {
+        let (dx, dy, dz) = b.rays[i]
+        let power = radius * (0.7f32 + R.next_float(mut random) * 0.6f32)
+        let px = center.x
+        let py = center.y
+        let pz = center.z
+        while power > 0.0f32 {
+            let x = floor(px)
+            let y = floor(py)
+            let z = floor(pz)
+            if y < low || y >= top { break }
+            let at = ((y - cy).to_u64() * side + (z - cz).to_u64()) * side + (x - cx).to_u64()
+            let had = b.seen[at]
+            if had >> 1 != b.turn {
+                let (cost, breaks) = block_cost(table, blocks, rules, x, y, z)
+                b.costs[at] = cost
+                had = mark | (if breaks { 1 } else { 0 })
+                b.seen[at] = had
+            }
+            power -= b.costs[at]
+            if power > 0.0f32 && had & 1 != 0 {
+                // Once is enough.
+                b.seen[at] = mark
+                b.met.push(BlastPos { x: x, y: y, z: z })
+            }
+            px += dx
+            py += dy
+            pz += dz
+            power -= 0.22500001f32
+        }
+    }
+    b.order()
+}
+
+priv fn Blaster.next_turn(mut b: Blaster, size: u64) {
+    if b.turn >= 0x7FFF_FFFE {
+        b.turn = 0
+        for s in mut b.seen { s = 0 }
+    }
+    b.turn += 1
+    while b.seen.len() < size {
+        b.seen.push(0)
+        b.costs.push(0.0f32)
+    }
+}
+
+// Explosions no survival world has, or at the end of the world: block by block.
+priv fn Blaster.find_far<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, center: Vec3, radius: f32, low: i32, top: i32, mut random: R) {
+    let size: u64 = 1024
+    b.index_met(size)
+    for i in 0..b.rays.len() {
+        let (dx, dy, dz) = b.rays[i]
+        let power = radius * (0.7f32 + R.next_float(mut random) * 0.6f32)
+        let px = center.x
+        let py = center.y
+        let pz = center.z
+        while power > 0.0f32 {
+            let p = BlastPos { x: floor(px), y: floor(py), z: floor(pz) }
+            if !in_world(p.x, p.y, p.z, low, top) { break }
+            let (cost, breaks) = block_cost(table, blocks, rules, p.x, p.y, p.z)
+            power -= cost
+            if power > 0.0f32 && breaks {
+                let at = b.place_of(p, size)
+                if b.found[at] == 0 {
+                    b.met.push(p)
+                    b.found[at] = b.met.len().to_u32()
+                    if b.met.len() * 2 > size {
+                        size *= 2
+                        b.index_met(size)
+                    }
+                }
+            }
+            px += dx
+            py += dy
+            pz += dz
+            power -= 0.22500001f32
+        }
+    }
+}
+
+// The place in `found` of a position, or the free one it belongs in.
+priv fn Blaster.place_of(b: Blaster, p: BlastPos, size: u64) -> u64 {
+    let h = p.x.to_u32().to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(p.y.to_u32().to_u64()).wrapping_mul(0xC2B2_AE3D_27D4_EB4F).wrapping_add(p.z.to_u32().to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let at = (h ^ h >> 32) & (size - 1)
+    while b.found[at] != 0 && b.met[(b.found[at] - 1).to_u64()] != p { at = (at + 1) & (size - 1) }
+    return at
+}
+
+// Fills the first `size` places of `found` anew.
+priv fn Blaster.index_met(mut b: Blaster, size: u64) {
+    b.found.clear()
+    for _ in 0..size { b.found.push(0) }
+    for i in 0..b.met.len() {
+        let at = b.place_of(b.met[i], size)
+        b.found[at] = (i + 1).to_u32()
+    }
+}
+
+// The order a `java.util.HashSet` gives the positions in `met`: by bucket, and as they came in each.
+priv fn Blaster.order(mut b: Blaster) {
+    let n = b.met.len()
+    let size: u64 = 16
+    b.count_buckets(0, size)
+    for i in 0..n {
+        let k = bucket_of(b.met[i], size)
+        b.counts[k] += 1
+        // From nine in a bucket Java makes a larger table, or from 64 buckets on a tree, whose order only the
+        // full map knows.
+        if b.counts[k] > 8 {
+            if size >= 64 {
+                b.order_with_trees()
+                return
+            }
+            size *= 2
+            b.count_buckets(i + 1, size)
+        }
+        if (i + 1) * 4 > size * 3 {
+            size *= 2
+            b.count_buckets(i + 1, size)
+        }
+    }
+    let sum: u32 = 0
+    for k in 0..size {
+        let c = b.counts[k]
+        b.counts[k] = sum
+        sum += c
+    }
+    for _ in 0..n { b.blocks.push((0, 0, 0)) }
+    for p in b.met {
+        let k = bucket_of(p, size)
+        b.blocks[b.counts[k].to_u64()] = (p.x, p.y, p.z)
+        b.counts[k] += 1
+    }
+}
+
+@inline
+priv fn bucket_of(p: BlastPos, size: u64) -> u64 {
+    let h = mccoll.vec3i_hash(p.x, p.y, p.z).to_u32()
+    return (h ^ h >> 16).to_u64() & (size - 1)
+}
+
+// Counts the first `n` positions into `size` buckets.
+priv fn Blaster.count_buckets(mut b: Blaster, n: u64, size: u64) {
+    b.counts.clear()
+    for _ in 0..size { b.counts.push(0) }
+    for i in 0..n { b.counts[bucket_of(b.met[i], size)] += 1 }
+}
+
+priv fn Blaster.order_with_trees(mut b: Blaster) {
+    b.crowded.reset()
+    for p in b.met { let _ = b.crowded.insert(p) }
+    let c = b.crowded.map.cursor()
+    while b.crowded.map.advance(mut c) {
+        let p = b.crowded.map.entries[c.at].key
+        b.blocks.push((p.x, p.y, p.z))
+    }
+}
+
+/// `Util.shuffle` of `blocks`: the order they are hit in, for every interaction but `Keep`.
+pub fn Blaster.shuffle<R: IntSource>(mut b: Blaster, mut random: R) {
+    let i = b.blocks.len()
+    while i > 1 {
+        let j = R.next_below(mut random, i.to_i32()).to_u64()
+        let p = b.blocks[i - 1]
+        b.blocks[i - 1] = b.blocks[j]
+        b.blocks[j] = p
+        i -= 1
+    }
+}
+
+/// The fire an explosion may leave on a block.
+@derive(Copy, Eq)
+pub enum BlastFire {
+    None
+    Fire
+    SoulFire
+}
+
+/// `createFire` for one of the blocks: draws from `random` for each, whatever is there. The world is the one
+/// after the blocks were hit and the fires before this one placed.
+pub fn blast_fire<B: BlastAccess, R: IntSource>(table: BlastTable, blocks: B, x: i32, y: i32, z: i32, mut random: R) -> BlastFire {
+    if R.next_below(mut random, 3) != 0 || table.flags_of(B.blast_state(blocks, x, y, z)) & BLAST_AIR == 0 {
+        return .None
+    }
+    let (low, _) = B.blast_heights(blocks)
+    if y <= low { return .None }
+    let below = table.flags_of(B.blast_state(blocks, x, y - 1, z))
+    if below & BLAST_SOLID_RENDER == 0 { return .None }
+    return if below & BLAST_SOUL_BASE != 0 { .SoulFire } else { .Fire }
+}

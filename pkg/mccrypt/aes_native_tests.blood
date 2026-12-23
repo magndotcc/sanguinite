@@ -1,0 +1,192 @@
+namespace mccrypt
+
+/// Deterministic test bytes (SplitMix64).
+@overflow(wrap)
+priv fn random_bytes(seed: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x = seed
+    for _ in 0..n {
+        x += 0x9e3779b97f4a7c15
+        let z = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+        out.push(((z ^ (z >> 31)) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn assert_same_state(a: Cfb8, b: Cfb8) {
+    for i in 0..4 {
+        assert a.reg[i] == b.reg[i]
+    }
+}
+
+test "AES detection agrees with the kernel" {
+    provide { AesNative, std.sys.Host } {
+        if std.sys.Fs.exists("/proc/cpuinfo")? {
+            let info = std.sys.Fs.read_text("/proc/cpuinfo")?
+            // Only x86 kernels print a "flags" line; elsewhere there is no native path.
+            let x86 = info.contains("\nflags")
+            assert cfb8_has_aes() == (x86 && info.contains(" aes ") && info.contains(" avx "))
+        }
+    }
+}
+
+test "native CFB8 matches the openssl vectors" {
+    let key: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let plains: Vec<str> = [
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344",
+        "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc0126",
+    ]
+    let ciphers: Vec<str> = [
+        "2a907a423151b6b921e147d8851cb6f3ce15d29380b7e7e56726ec27b38ae0dc827873d924",
+        "01f40b30605710a5c3b52fa27b147d53dbbc22d79d8a139958b7f26ee8b736592f04c43c5c29742df6065a73d21f3f79e78932edfb5a319a5934194ee9f05f99",
+    ]
+    provide { AesNative } {
+        for i in 0..plains.len() {
+            let buf = std.text.from_hex(plains[i])?
+            let enc = Cfb8.new(key)?
+            enc.encrypt_native(mut buf)
+            assert std.enc.hex_str(buf) == ciphers[i]
+            let dec = Cfb8.new(key)?
+            dec.decrypt_native(mut buf)
+            assert std.enc.hex_str(buf) == plains[i]
+        }
+    }
+}
+
+test "native CFB8 equals software for every length 0..300 at every alignment" {
+    provide { AesNative } {
+        for n in 0..=300 {
+            let at = n % 16
+            let key = random_bytes(n, 16)
+            let iv = random_bytes(n + 1000, 16)
+            let plain = random_bytes(n + 2000, at + n + 5)
+            let soft = plain.clone()
+            let hard = plain.clone()
+            let s = Cfb8.with_key_iv(key, iv)?
+            let h = Cfb8.with_key_iv(key, iv)?
+            s.encrypt(mut soft.slice_mut(at, at + n))
+            h.encrypt_native(mut hard.slice_mut(at, at + n))
+            assert soft == hard
+            assert_same_state(s, h)
+
+            let ds = Cfb8.with_key_iv(key, iv)?
+            let dh = Cfb8.with_key_iv(key, iv)?
+            ds.decrypt(mut soft.slice_mut(at, at + n))
+            dh.decrypt_native(mut hard.slice_mut(at, at + n))
+            assert soft == plain
+            assert hard == plain
+            assert_same_state(ds, dh)
+        }
+    }
+}
+
+test "native CFB8 split at random equals one software call" (seed: u64) {
+    provide { AesNative } {
+        let key = random_bytes(seed, 16)
+        let plain = random_bytes(seed + 50, 2000)
+        let whole = plain.clone()
+        let s = Cfb8.new(key)?
+        s.encrypt(mut whole)
+
+        let cuts = random_bytes(seed + 100, 2000)
+        let buf = plain.clone()
+        let enc = Cfb8.new(key)?
+        let dec = Cfb8.new(key)?
+        let at: u64 = 0
+        let i: u64 = 0
+        while at < buf.len() {
+            let to = std.num.min(at + cuts[i].to_u64() % 70, buf.len())
+            // Every third chunk goes through software: both paths share one state.
+            if i % 3 == 2 {
+                enc.encrypt(mut buf.slice_mut(at, to))
+            } else {
+                enc.encrypt_native(mut buf.slice_mut(at, to))
+            }
+            at = to
+            i += 1
+        }
+        assert buf == whole
+
+        at = 0
+        while at < buf.len() {
+            let to = std.num.min(at + cuts[i % 2000].to_u64() % 70, buf.len())
+            if i % 3 == 2 {
+                dec.decrypt(mut buf.slice_mut(at, to))
+            } else {
+                dec.decrypt_native(mut buf.slice_mut(at, to))
+            }
+            at = to
+            i += 1
+        }
+        assert buf == plain
+    }
+}
+
+test "many CFB8 streams equal one call each" {
+    provide { AesNative } {
+        for count in 0..=20 {
+            let n: u64 = count
+            let many: Vec<Cfb8> = []
+            let single: Vec<Cfb8> = []
+            let jobs: Vec<Cfb8Job> = []
+            let lens = random_bytes(n + 7, 64)
+            let at: u64 = 3
+            for i in 0..n {
+                let key = random_bytes(n * 100 + i, 16)
+                many.push(Cfb8.new(key)?)
+                single.push(Cfb8.new(key)?)
+                // Stream 4 has nothing to send, stream 5 has an empty range.
+                if i != 4 {
+                    let len = if i == 5 { 0 } else { lens[i].to_u64() }
+                    jobs.push(Cfb8Job { stream: i, from: at, to: at + len })
+                    at += len + i % 3
+                }
+            }
+            let a = random_bytes(n + 9, at + 4)
+            let b = a.clone()
+            // Twice, so the second round starts from carried state.
+            for _ in 0..2 {
+                Cfb8.encrypt_many(mut many, mut a, jobs)?
+                for job in jobs {
+                    single[job.stream].encrypt(mut b.slice_mut(job.from, job.to))
+                }
+                assert a == b
+            }
+            for i in 0..n {
+                assert_same_state(many[i], single[i])
+            }
+        }
+    }
+}
+
+priv fn many_outcome(jobs: [Cfb8Job]) -> u64 needs { AesNative } fails { Cfb8Error } {
+    let key = random_bytes(1, 16)
+    let streams: Vec<Cfb8> = [Cfb8.new(key)?, Cfb8.new(key)?]
+    let data = random_bytes(2, 10)
+    let before = data.clone()
+    let got: u64 = try {
+        Cfb8.encrypt_many(mut streams, mut data, jobs)?
+        0
+    } catch {
+        Cfb8JobError.OutOfBounds => 1
+        Cfb8JobError.OutOfOrder => 2
+    }
+    if got != 0 {
+        assert data == before
+    }
+    got
+}
+
+test "many CFB8 streams refuse bad jobs untouched" {
+    provide { AesNative } {
+        let ok = Cfb8Job { stream: 0, from: 0, to: 4 }
+        assert many_outcome([ok, Cfb8Job { stream: 1, from: 4, to: 10 }])? == 0
+        assert many_outcome([ok, Cfb8Job { stream: 2, from: 4, to: 10 }])? == 1
+        assert many_outcome([ok, Cfb8Job { stream: 1, from: 4, to: 11 }])? == 1
+        assert many_outcome([ok, Cfb8Job { stream: 1, from: 6, to: 5 }])? == 1
+        assert many_outcome([ok, Cfb8Job { stream: std.u64.MAX, from: 4, to: std.u64.MAX }])? == 1
+        assert many_outcome([ok, Cfb8Job { stream: 0, from: 4, to: 10 }])? == 2
+        assert many_outcome([ok, Cfb8Job { stream: 1, from: 3, to: 10 }])? == 2
+    }
+}

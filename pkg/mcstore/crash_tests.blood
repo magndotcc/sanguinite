@@ -1,0 +1,113 @@
+// Power loss at every step of writing, on a simulated disk that loses and reorders what was not
+// yet synced.
+namespace mcstore
+
+priv const CRASH_FILE: str = "/r.0.0.mcs"
+priv const CRASH_CHUNKS: u64 = 6
+
+/// The marks of the chunks after each step of `crash_steps`; 0 is no chunk.
+priv const STATES: [[i64; 6]; 6] = [
+    [0, 0, 0, 0, 0, 0],
+    [11, 12, 13, 0, 0, 0],
+    [29, 12, 13, 30, 0, 0],
+    [29, 0, 13, 30, 0, 0],
+    [29, 0, 41, 30, 42, 0],
+    [29, 0, 41, 51, 42, 50],
+]
+
+/// Marked chunks of various sizes, using a block state of their own.
+priv fn crash_chunk(i: u64, mark: i64) -> StoredChunk {
+    let c = marked_chunk(i.to_i32(), 0, mark, mark.to_u64() * 37)
+    put_block(mut c, 3, 77, mark.to_u16() + 200)
+    c
+}
+
+/// Goes from state `from` to the end, compacting twice on the way. Counts the states made
+/// durable in `done`.
+priv fn crash_steps(from: u64, mut done: u64) needs { std.sys.Fs } fails { StoreError } {
+    let names = FakeNames.new()
+    let r = RegionFile.open(CRASH_FILE, 0, 0)?
+    for s in from + 1..6 {
+        if s == 3 {
+            let _ = r.delete_chunk(1, 0, names)?
+        } else {
+            for i in 0..CRASH_CHUNKS {
+                if STATES[s][i] != STATES[s - 1][i] { r.stage_chunk(crash_chunk(i, STATES[s][i]), names)? }
+            }
+            let _ = r.flush(names)?
+        }
+        done = s
+        if s == 3 || s == 5 { let _ = r.compact(names)? }
+    }
+}
+
+/// Which state the file is in, comparing whole chunks. 99: none of them.
+priv fn crash_state() -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let names = FakeNames.new()
+    let r = RegionFile.open(CRASH_FILE, 0, 0)?
+    let marks: [i64; 6] = [0i64; 6]
+    for i in 0..CRASH_CHUNKS {
+        if r.read_chunk(i.to_i32(), 0, names)? is .Some(c) {
+            let what = difference(c, crash_chunk(i, c.last_update))
+            if what != "" {
+                dbg("chunk $i marked ${c.last_update} differs in $what")
+                return 99
+            }
+            marks[i] = c.last_update
+        }
+    }
+    for s in 0..6u64 {
+        if STATES[s] == marks { return s }
+    }
+    dbg("no state has ${std.slice.to_vec(marks)}")
+    99
+}
+
+test "a crash at any step leaves exactly the last flush or the one before" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let tried: u64 = 0
+        let went_on: u64 = 0
+        // From no file at all, and from a file with chunks.
+        for from in [0u64, 1] {
+            let edges: u64 = 0
+            let k: u64 = 0
+            while k <= edges {
+                for side in 0..2u64 {
+                    for seed in 0..(if k == 0 { 1u64 } else { 4 }) {
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                        let done: u64 = 0
+                        if from == 1 {
+                            let r = RegionFile.open(CRASH_FILE, 0, 0)?
+                            for i in 0..3u64 { r.stage_chunk(crash_chunk(i, STATES[1][i]), FakeNames.new())? }
+                            let _ = r.flush(FakeNames.new())?
+                            done = 1
+                        }
+                        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before: side == 0 })?
+                        let failed = try { crash_steps(from, mut done)?; false } catch { StoreError { .. } => true }
+                        if k == 0 {
+                            // Cut 0 never happens: this run counts the steps.
+                            assert !failed && done == 5
+                            edges = match std.sim.Disk.run(std.sim.SimOp.CutState)? { .Cut { edges: n, .. } => n, _ => 0 }
+                            assert edges > 20
+                            continue
+                        }
+                        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: k * 31 + seed * 97 + side })?
+                        let state = crash_state()?
+                        if state < done || state > std.num.min(done + 1, 5) { dbg("from $from, cut $k side $side seed $seed: $done done, state $state") }
+                        assert state >= done && state <= std.num.min(done + 1, 5)
+                        tried += 1
+                        // What is left can be written to.
+                        if seed == 0 {
+                            crash_steps(state, mut done)?
+                            assert crash_state()? == 5
+                            went_on += 1
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+        dbg("$tried crashes, $went_on files used further")
+        assert tried > 300 && went_on > 80
+    }
+}

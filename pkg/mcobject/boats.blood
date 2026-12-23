@@ -1,0 +1,358 @@
+// Boats and rafts: floating, sliding, sinking and taking whom they touch aboard (`AbstractBoat`).
+namespace mcobject
+
+const LEFT_PADDLE: u64 = 11
+const RIGHT_PADDLE: u64 = 12
+const BUBBLE_TIME: u64 = 13
+const TWO_PI_F: f32 = 6.2831855f32
+const QUARTER_PI_F: f32 = 0.7853982f32
+const EIGHTH_PI_F: f32 = 0.3926991f32
+
+/// `isUnderwater`: under a source, under running water, or neither.
+fn under_water<W: mcphys.BlockAccess>(w: W, b: mcphys.Aabb) -> u8 {
+    let top = b.max_y + 0.001
+    let under = false
+    for x in mcphys.floor(b.min_x)..ceil_of(b.max_x) {
+        for y in mcphys.floor(b.max_y)..ceil_of(top) {
+            for z in mcphys.floor(b.min_z)..ceil_of(b.max_z) {
+                let info = w.block(x, y, z)
+                if !(info.fluid is .Water) || !(top < (y.to_f32() + mcphys.fluid_height_at(w, info, x, y, z)).to_f64()) { continue }
+                if !info.fluid_source { return UNDER_FLOWING_WATER }
+                under = true
+            }
+        }
+    }
+    if under { UNDER_WATER } else { NOWHERE }
+}
+
+/// `checkInWater`: whether its floor is in water, and how high that stands.
+fn water_around<W: mcphys.BlockAccess>(w: W, b: mcphys.Aabb) -> (bool, f64) {
+    let wet = false
+    let level = -f64.MAX
+    for x in mcphys.floor(b.min_x)..ceil_of(b.max_x) {
+        for y in mcphys.floor(b.min_y)..ceil_of(b.min_y + 0.001) {
+            for z in mcphys.floor(b.min_z)..ceil_of(b.max_z) {
+                let info = w.block(x, y, z)
+                if !(info.fluid is .Water) { continue }
+                let h = (y.to_f32() + mcphys.fluid_height_at(w, info, x, y, z)).to_f64()
+                level = mcphys.java_max_f64(h, level)
+                if b.min_y < h { wet = true }
+            }
+        }
+    }
+    (wet, level)
+}
+
+/// `getGroundFriction`: the mean of what it stands on, NaN over nothing.
+fn ground_friction<W: mcentity.World + mcphys.BlockAccess + Host>(w: W, env: mcentity.Env, bb: mcphys.Aabb) -> f32 {
+    let b = mcphys.Aabb { min_x: bb.min_x, min_y: bb.min_y - 0.001, min_z: bb.min_z, max_x: bb.max_x, max_y: bb.min_y, max_z: bb.max_z }
+    let (x0, x1) = (mcphys.floor(b.min_x) - 1, ceil_of(b.max_x) + 1)
+    let (y0, y1) = (mcphys.floor(b.min_y) - 1, ceil_of(b.max_y) + 1)
+    let (z0, z1) = (mcphys.floor(b.min_z) - 1, ceil_of(b.max_z) + 1)
+    let sum = 0.0f32
+    let count: i32 = 0
+    let lily = Host.tracks(w).lily_pad
+    for x in x0..x1 {
+        for z in z0..z1 {
+            let edges = (if x != x0 && x != x1 - 1 { 0i32 } else { 1i32 }) + (if z != z0 && z != z1 - 1 { 0i32 } else { 1i32 })
+            if edges == 2 { continue }
+            for y in y0..y1 {
+                if edges > 0 && (y == y0 || y == y1 - 1) { continue }
+                let info = w.block(x, y, z)
+                let shape = mcphys.collision_shape_of(w, info, x, y, z, mcphys.Mover.empty())
+                if !shape_meets(env.table.states.shapes, shape, x.to_f64() + info.offset_x, y.to_f64() + info.offset_y, z.to_f64() + info.offset_z, b) { continue }
+                if env.table.block_of(mcentity.World.state(w, x, y, z)).to_u32() == lily { continue }
+                sum += info.friction
+                count += 1
+            }
+        }
+    }
+    sum / count.to_f32()
+}
+
+/// `Shapes.joinIsNotEmpty(shape, box, AND)`.
+fn shape_meets(shapes: mcphys.ShapeTable, shape: u32, x: f64, y: f64, z: f64, b: mcphys.Aabb) -> bool {
+    for k in shapes.box_start(shape)..shapes.box_end(shape) {
+        let s = shapes.box(k)
+        let wide = std.num.min(s.max_x + x, b.max_x) - std.num.max(s.min_x + x, b.min_x)
+        let tall = std.num.min(s.max_y + y, b.max_y) - std.num.max(s.min_y + y, b.min_y)
+        let deep = std.num.min(s.max_z + z, b.max_z) - std.num.max(s.min_z + z, b.min_z)
+        if wide > 1.0e-7 && tall > 1.0e-7 && deep > 1.0e-7 { return true }
+    }
+    false
+}
+
+/// `getStatus`, with the water level and friction it finds.
+fn look_around<W: mcentity.World + mcphys.BlockAccess + Host>(w: W, env: mcentity.Env, bb: mcphys.Aabb, mut b: Boat) -> u8 {
+    let under = under_water(w, bb)
+    if under != NOWHERE {
+        b.water_level = bb.max_y
+        return under
+    }
+    let (wet, level) = water_around(w, bb)
+    b.water_level = level
+    if wet { return IN_WATER }
+    let friction = ground_friction(w, env, bb)
+    if friction > 0.0f32 {
+        b.land_friction = friction
+        return ON_LAND
+    }
+    IN_AIR
+}
+
+/// `getWaterLevelAbove`.
+fn water_above<W: mcphys.BlockAccess>(w: W, bb: mcphys.Aabb, last_vy: f64) -> f32 {
+    let high = ceil_of(bb.max_y - last_vy)
+    for y in mcphys.floor(bb.max_y)..high {
+        let most = 0.0f32
+        for x in mcphys.floor(bb.min_x)..ceil_of(bb.max_x) {
+            for z in mcphys.floor(bb.min_z)..ceil_of(bb.max_z) {
+                if most >= 1.0f32 { continue }
+                let info = w.block(x, y, z)
+                if info.fluid is .Water { most = mcphys.java_max_f32(most, mcphys.fluid_height_at(w, info, x, y, z)) }
+            }
+        }
+        if most < 1.0f32 { return y.to_f32() + most }
+    }
+    (high + 1).to_f32()
+}
+
+/// `floatBoat`.
+fn float_boat<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, mut env: mcentity.Env, i: u64, mut b: Boat) {
+    let tall = es.hot[i].height
+    if b.old_status == IN_AIR && b.status != IN_AIR && b.status != ON_LAND {
+        b.water_level = es.hot[i].y + tall.to_f64()
+        let to = (water_above(w, es.hot[i].bb, b.last_vy) - tall).to_f64() + 0.101
+        let up = to - es.hot[i].y
+        if mcentity.box_is_free(mut es, w, mut env, i, es.hot[i].bb.moved(0.0, up, 0.0)) {
+            mcentity.move_to(mut es, i, es.hot[i].x, to, es.hot[i].z)
+            es.hot[i].vy *= 0.0
+            b.last_vy = 0.0
+        }
+        b.status = IN_WATER
+        return
+    }
+    let pull = -mcentity.gravity_of(es, i)
+    let lift = 0.0
+    let keep = 0.05f32
+    match b.status {
+        IN_WATER => {
+            lift = (b.water_level - es.hot[i].y) / tall.to_f64()
+            keep = 0.9f32
+        }
+        UNDER_FLOWING_WATER => {
+            pull = -7.0e-4
+            keep = 0.9f32
+        }
+        UNDER_WATER => {
+            lift = CENTI_F
+            keep = 0.45f32
+        }
+        IN_AIR => { keep = 0.9f32 }
+        ON_LAND => { keep = b.land_friction }
+        _ => {}
+    }
+    es.hot[i].vx *= keep.to_f64()
+    es.hot[i].vy += pull
+    es.hot[i].vz *= keep.to_f64()
+    b.turn *= keep
+    if lift > 0.0 { es.hot[i].vy = (es.hot[i].vy + lift * (0.04 / 0.65)) * 0.75 }
+}
+
+/// `AbstractBoat.tick`. It may be gone afterwards.
+pub fn tick_boat<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let me = es.at(i)
+    let b = boat_of(w, es, i)
+    b.old_status = b.status
+    b.status = look_around(w, env, es.hot[i].bb, mut b)
+    if b.status != UNDER_WATER && b.status != UNDER_FLOWING_WATER { b.sunk = 0.0f32 } else { b.sunk += 1.0f32 }
+    es.cold[i].simple.sunken = b.status == UNDER_WATER || b.status == UNDER_FLOWING_WATER
+    set_boat(mut w, es, i, b)
+    if b.sunk >= 60.0f32 { eject(mut es, w, mut env, i) }
+    fade(mut es, i)
+    mcentity.entity_base_tick(mut es, mut w, mut env, i)
+    if !es.is_alive(me) {
+        fell_out(mut es, mut w, mut env, i)
+        return
+    }
+    // The base tick may have met a bubble column.
+    b = boat_of(w, es, i)
+    if driver(es, i).is_none() {
+        let _ = es.cold[i].data.set_bool(LEFT_PADDLE, false)
+        let _ = es.cold[i].data.set_bool(RIGHT_PADDLE, false)
+        float_boat(mut es, w, mut env, i, mut b)
+        es.cold[i].simple.sunken = b.status == UNDER_WATER || b.status == UNDER_FLOWING_WATER
+        set_boat(mut w, es, i, b)
+        mcentity.move_entity(mut es, mut w, mut env, i, es.hot[i].vx, es.hot[i].vy, es.hot[i].vz)
+    } else {
+        // Its driver's client moves it.
+        set_motion(mut es, i, V_ZERO)
+        b.turn = 0.0f32
+        set_boat(mut w, es, i, b)
+    }
+    mcentity.effects_from_blocks(mut es, mut w, mut env, i)
+    if !es.is_alive(me) { return }
+    touch_way(mut es, mut w, mut env, i)
+    if !es.is_alive(me) { return }
+    ride_bubbles(mut es, mut w, mut env, i)
+    row(mut es, mut w, mut env, i)
+    bump(mut es, mut w, mut env, i)
+}
+
+/// `applyEffectsFromBlocks(…, false)`: the whole way of this tick once more, without falling again.
+fn touch_way<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    if !mcentity.feels_blocks(es, i) { return }
+    let fall = es.hot[i].fall
+    let last = boat_of(w, es, i).last_vy
+    let steps: Vec<mcentity.Step> = std.mem.take(mut env.walk.steps)
+    steps.clear()
+    let h = es.hot[i]
+    steps.push(mcentity.Step { fx: h.xo, fy: h.yo, fz: h.zo, tx: h.x, ty: h.y, tz: h.z })
+    let me = es.at(i)
+    mcentity.walk_steps(mut es, mut w, mut env, i, steps)
+    env.walk.steps = move steps
+    if !es.is_alive(me) { return }
+    es.hot[i].fall = fall
+    let b = boat_of(w, es, i)
+    b.last_vy = last
+    set_boat(mut w, es, i, b)
+}
+
+/// Something in the void lost what it carried, too.
+fn fell_out<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    if es.hot[i].removed == mcentity.REMOVED_DISCARDED && slots_of(es.hot[i].type_id) > 0 { spill(mut es, mut w, mut env, i) }
+}
+
+/// `tickBubbleColumn`.
+fn ride_bubbles<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let b = boat_of(w, es, i)
+    if !b.above_bubbles { let _ = es.cold[i].data.set_int(BUBBLE_TIME, 0) }
+    let left = es.cold[i].data.int(BUBBLE_TIME)
+    if left <= 0 { return }
+    left -= 1
+    let _ = es.cold[i].data.set_int(BUBBLE_TIME, left)
+    if left == 0 {
+        let id = es.hot[i].entity_id
+        if b.bubbles_down {
+            eject(mut es, w, mut env, i)
+            mcentity.World.emit(mut w, .EntityEvent { entity: id, event: 71 })
+        } else {
+            mcentity.World.emit(mut w, .EntityEvent { entity: id, event: 72 })
+        }
+        if driver(es, i).is_none() { if b.bubbles_down { es.hot[i].vy += -0.7 } else { es.hot[i].vy = 0.6 } }
+    }
+    b.above_bubbles = false
+    set_boat(mut w, es, i, b)
+}
+
+/// `onAboveBubbleColumn` and `onInsideBubbleColumn` of a boat.
+pub fn meet_bubbles<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, i: u64, down: bool, above: bool) {
+    if !above {
+        if driver(es, i).is_none() { es.hot[i].vy = if down { mcphys.java_max_f64(-0.3, es.hot[i].vy - 0.03) } else { mcphys.java_min_f64(0.7, es.hot[i].vy + 0.06) } }
+        es.hot[i].fall = 0.0
+        return
+    }
+    let b = boat_of(w, es, i)
+    b.above_bubbles = true
+    b.bubbles_down = down
+    set_boat(mut w, es, i, b)
+    if es.cold[i].data.int(BUBBLE_TIME) == 0 { let _ = es.cold[i].data.set_int(BUBBLE_TIME, 60) }
+    if b.status != UNDER_WATER && b.status != UNDER_FLOWING_WATER && es.hot[i].random.below(100) == 0 {
+        for _ in 0..3 { let _ = es.hot[i].random.next_float() }
+    }
+}
+
+/// The paddles' turns, and their splashes.
+fn row<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let b = boat_of(w, es, i)
+    if driver(es, i).is_none() {
+        if b.left_paddle == 0.0f32 && b.right_paddle == 0.0f32 { return }
+        b.left_paddle = 0.0f32
+        b.right_paddle = 0.0f32
+        set_boat(mut w, es, i, b)
+        return
+    }
+    for side in 0..2 {
+        let on = es.cold[i].data.bool(if side == 0 { LEFT_PADDLE } else { RIGHT_PADDLE })
+        let at = if side == 0 { b.left_paddle } else { b.right_paddle }
+        if on && !es.hot[i].silent && at % TWO_PI_F <= QUARTER_PI_F && (at + EIGHTH_PI_F) % TWO_PI_F >= QUARTER_PI_F {
+            let s = look_around(w, env, es.hot[i].bb, mut b)
+            if s != IN_AIR {
+                let v = mcphys.view_vector_sin_cos(env.sin, es.hot[i].x_rot, es.hot[i].y_rot)
+                let dx = if side == 1 { -v.z } else { v.z }
+                let dz = if side == 1 { v.x } else { -v.x }
+                let pitch = 0.8f32 + 0.4f32 * es.hot[i].random.next_float()
+                Host.note(mut w, .Sound { entity: es.hot[i].entity_id, sound: if s == ON_LAND { HEARD_PADDLE_LAND } else { HEARD_PADDLE_WATER }, x: es.hot[i].x + dx, y: es.hot[i].y, z: es.hot[i].z + dz, pitch: pitch })
+            }
+        }
+        let next = if on { at + EIGHTH_PI_F } else { 0.0f32 }
+        if side == 0 { b.left_paddle = next } else { b.right_paddle = next }
+    }
+    set_boat(mut w, es, i, b)
+}
+
+/// The end of the tick: whom it touches gets in or is pushed away.
+fn bump<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let near = std.mem.take(mut env.near)
+    es.in_box(es.hot[i].bb.inflate(0.2f32.to_f64(), -CENTI_F, 0.2f32.to_f64()), mut near)
+    let n: u64 = 0
+    for k in 0..near.len() {
+        if near[k].slot.to_u64() == i || !mcentity.is_pushable(es, near[k].slot.to_u64()) { continue }
+        near[n] = near[k]
+        n += 1
+    }
+    near.truncate(n)
+    let free = driver(es, i).is_none()
+    let me = es.at(i)
+    for k in 0..n {
+        let .Some(j) = es.slot(near[k]) else { continue }
+        if es.hot[i].vehicle == near[k] { continue }
+        let fits = free && es.cold[i].passengers.len() < seats(es.hot[i].type_id) && !mcentity.is_passenger(es, j) && es.hot[j].width < es.hot[i].width
+        if fits && mcentity.is_living(es, j) && !mcentity.type_has_tag(es.hot[j].type_id, mcentity.TAG_CANNOT_BE_PUSHED_ONTO_BOATS) {
+            let _ = mcentity.mount(mut es, w, mut env, j, i, false)
+        } else {
+            push_vehicle(mut es, w, env, i, j)
+        }
+        if !es.is_alive(me) { break }
+    }
+    near.clear()
+    env.near = move near
+}
+
+/// `getMaxPassengers`.
+fn seats(t: u16) -> u64 { if mcentity.has_chest(t) { 1 } else { 2 } }
+
+/// `checkFallDamage`: a boat never falls hard.
+pub fn boat_falls<W: Host>(mut es: mcentity.Entities, mut w: W, i: u64, dy: f64) {
+    if dy < 0.0 { es.hot[i].fall -= dy }
+    es.hot[i].fall *= if es.hot[i].touched_water || es.hot[i].water > 0.0 { 0.0 } else if es.hot[i].lava > 0.0 { 0.5 } else { 1.0 }
+    let b = boat_of(w, es, i)
+    b.last_vy = es.hot[i].vy
+    set_boat(mut w, es, i, b)
+    if !mcentity.is_passenger(es, i) && es.hot[i].on_ground { es.hot[i].fall = 0.0 }
+}
+
+/// `positionRider` after the seat: it turns with the boat and cannot look back over the stern.
+pub fn turn_rider<W: Host>(mut es: mcentity.Entities, w: W, i: u64, j: u64) {
+    let t = es.hot[j].type_id
+    if mcentity.type_has_tag(t, mcentity.TAG_CAN_TURN_IN_BOATS) { return }
+    let turn = boat_of(w, es, i).turn
+    let living = mcentity.is_living(es, j)
+    if t != mcentity.PLAYER_TYPE_ID {
+        es.hot[j].y_rot += turn
+        if living { es.cold[j].living.y_head += turn }
+    }
+    let ahead = es.hot[i].y_rot
+    if mcentity.is_animal(t) && es.cold[i].passengers.len() == seats(es.hot[i].type_id) { ahead += if es.hot[j].entity_id % 2 == 0 { 90.0f32 } else { 270.0f32 } }
+    if living { es.cold[j].living.y_body = ahead }
+    if mcentity.is_mob(t) {
+        es.hot[j].y_rot = ahead
+        let most = if t == mcentity.TYPE_RAVAGER { 45.0f32 } else { mcentity.head_turn(es, j) }
+        let off = mcphys.wrap_degrees(ahead - es.cold[j].living.y_head)
+        es.cold[j].living.y_head = es.cold[j].living.y_head + off - mcphys.clamp_f32(off, -most, most)
+        return
+    }
+    let off = mcphys.wrap_degrees(es.hot[j].y_rot - ahead)
+    let most = mcphys.clamp_f32(off, -105.0f32, 105.0f32)
+    es.hot[j].y_rot += most - off
+}

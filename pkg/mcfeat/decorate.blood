@@ -1,0 +1,279 @@
+// Decorating a chunk: `ChunkGenerator.applyBiomeDecoration`.
+//
+// `Features` is what every worker reads: the pack's features, compiled once. `StepOrder` is the order a
+// dimension's biomes give them. A `Decorator` belongs to one worker.
+namespace mcfeat
+
+/// A data pack's features, ready to place. Nothing in it changes after loading.
+pub struct Features {
+    /// Every placed feature a biome or a caller names.
+    pub placed: Vec<Placed>,
+    /// Places in `placed` by ID.
+    names: Map<str, u32>,
+    /// Each biome's features by step, as places in `placed`.
+    biome_steps: Vec<Vec<Vec<u32>>>,
+    /// By biome: a bit for each feature it has in any step.
+    biome_bits: Vec<Vec<u64>>,
+    /// `Biome.BIOME_INFO_NOISE`.
+    info_noise: mcgen.Lattice,
+    noises: mcgen.BiomeNoises,
+    climate: Vec<mcgen.BiomeInfo>,
+    rains: Vec<bool>,
+    /// By state: a bit for each face the block covers whole.
+    full_faces: Vec<u8>,
+    /// States turned and mirrored.
+    pub turns: Turns,
+}
+
+/// Loads the features of every biome. The reader keeps the pack: use it to read more.
+pub fn Features.load(d: mcdata.Dataset, mut c: Reader) -> Features fails { mcgen.Unreadable } {
+    let info = mcgen.AnyRandom.of(true, 2345)
+    let faces: Vec<u8> = Vec.with_capacity(c.b.states.to_u64())
+    for s in 0u32..c.b.states { faces.push(mcdata.state_face_occlusion_flags(d, s)) }
+    let f = Features {
+        placed: [], names: Map.new(), biome_steps: [], biome_bits: [], info_noise: mcgen.Lattice.new(mut info, 0.0), noises: mcgen.BiomeNoises.new(),
+        climate: [], rains: [], full_faces: faces, turns: Turns.new(c.b),
+    }
+    let count = c.biomes.names.len()
+    for i in 0..count {
+        let text = open_entry(mut c, "worldgen/biome", c.biomes.names[i].clone())?
+        let doc = parse_entry(text)?
+        c.depth -= 1
+        let node = doc.root()
+        f.climate.push(mcgen.read_biome_info(node)?)
+        f.rains.push(mcgen.read_bool(mcgen.field_of(node, "has_precipitation")?)?)
+        let steps: Vec<Vec<u32>> = []
+        let list = list_of(node, "features")?
+        for s in 0..list.len() {
+            let here: Vec<u32> = []
+            let step = list.at(s) ?? continue
+            if step.is_array() {
+                for k in 0..step.len() { here.push(f.add(mut c, step.at(k) ?? continue)?) }
+            } else {
+                for name in read_names(mut c, "worldgen/placed_feature", step)? { here.push(f.add_named(mut c, name)?) }
+            }
+            steps.push(here)
+        }
+        f.biome_steps.push(steps)
+    }
+    for i in 0..count {
+        let bits: Vec<u64> = Vec.filled(f.placed.len() / 64 + 1, 0u64)
+        for step in f.biome_steps[i] {
+            for id in step { bits[(id >> 6).to_u64()] |= 1u64 << (id & 63).to_u64() }
+        }
+        f.biome_bits.push(bits)
+    }
+    f
+}
+
+fn Features.add(mut f: Features, mut c: Reader, node: std.json.DocNode) -> u32 fails { mcgen.Unreadable } {
+    if node.is_str() { return f.add_named(mut c, mcgen.read_id(node)?)? }
+    let q = read_placed(mut c, node)?
+    f.placed.push(q)
+    (f.placed.len() - 1).to_u32()
+}
+
+/// The number of a placed feature by its ID, reading it if it is new.
+pub fn Features.add_named(mut f: Features, mut c: Reader, id: str) -> u32 fails { mcgen.Unreadable } {
+    if f.names.get_cloned_str(id) is .Some(known) { return known }
+    let q = read_placed_named(mut c, id)?
+    let n = f.placed.len().to_u32()
+    f.placed.push(q)
+    f.names.insert(id.clone(), n)
+    n
+}
+
+/// `BiomeGenerationSettings.hasFeature`.
+fn Features.biome_has(f: Features, biome: u16, placed: u32) -> bool {
+    let b = biome.to_u64()
+    let w = (placed >> 6).to_u64()
+    b < f.biome_bits.len() && w < f.biome_bits[b].len() && f.biome_bits[b][w] >> (placed & 63).to_u64() & 1 != 0
+}
+
+/// `FeatureSorter.StepFeatureData`: a dimension's features by step, each step in the order they are placed.
+pub struct StepOrder {
+    /// By step: places in `Features.placed`.
+    pub steps: Vec<Vec<u32>>,
+    /// By biome and step: bits of places in `steps`. Biomes the dimension doesn't have are empty.
+    biomes: Vec<Vec<Vec<u64>>>,
+}
+
+/// The steps `GenerationStep.Decoration` has; structures are placed in each even where no feature is.
+pub const DECORATION_STEPS: u32 = 11
+
+struct Sorter {
+    /// What may come after each feature: step and number, sorted.
+    after: Vec<Vec<u64>>,
+    /// The key of each node and its place, by key.
+    keys: Vec<u64>,
+    /// 0 not seen, 1 being looked at, 2 done.
+    seen: Vec<u8>,
+    done: Vec<u64>,
+}
+
+fn Sorter.find(s: Sorter, key: u64) -> u64 {
+    let low: u64 = 0
+    let high = s.keys.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if s.keys[mid] < key { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// `Graph.depthFirstSearch`: true when it finds a cycle.
+fn Sorter.visit(mut s: Sorter, at: u64) -> bool {
+    if s.seen[at] == 2 { return false }
+    if s.seen[at] == 1 { return true }
+    s.seen[at] = 1
+    for i in 0..s.after[at].len() {
+        let next = s.find(s.after[at][i])
+        if s.visit(next) { return true }
+    }
+    s.seen[at] = 2
+    s.done.push(s.keys[at])
+    false
+}
+
+/// `FeatureSorter.buildFeaturesPerStep` for a biome source's `possibleBiomes`, in their order.
+pub fn Features.order(f: Features, possible: Vec<u16>) -> StepOrder fails { mcgen.Unreadable } {
+    let number: Vec<u32> = Vec.filled(f.placed.len(), NO_FEATURE)
+    let by_number: Vec<u32> = []
+    let count: u64 = 0
+    // Pairs of a feature and the one that follows it; the last of a biome is followed by itself, which says nothing.
+    let pairs: Vec<(u64, u64)> = []
+    for biome in possible {
+        let b = biome.to_u64()
+        if b >= f.biome_steps.len() { continue }
+        if f.biome_steps[b].len() > count { count = f.biome_steps[b].len() }
+        let before: Option<u64> = .None
+        for step in 0..f.biome_steps[b].len() {
+            for id in f.biome_steps[b][step] {
+                if number[id.to_u64()] == NO_FEATURE {
+                    number[id.to_u64()] = by_number.len().to_u32()
+                    by_number.push(id)
+                }
+                let key = (step << 32) | number[id.to_u64()].to_u64()
+                pairs.push((key, u64.MAX))
+                if before is .Some(old) { pairs.push((old, key)) }
+                before = .Some(key)
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)))
+    let s = Sorter { after: [], keys: [], seen: [], done: [] }
+    let last_pair: Option<(u64, u64)> = .None
+    for pair in pairs {
+        if last_pair is .Some(l) {
+            if l.0 == pair.0 && l.1 == pair.1 { continue }
+        }
+        last_pair = .Some(pair)
+        if s.keys.len() == 0 || s.keys[s.keys.len() - 1] != pair.0 {
+            s.keys.push(pair.0)
+            s.after.push([])
+            s.seen.push(0)
+        }
+        if pair.1 != u64.MAX {
+            let at = s.after.len() - 1
+            s.after[at].push(pair.1)
+        }
+    }
+    for i in 0..s.keys.len() {
+        if s.visit(i) { return unread("Feature order cycle found")? }
+    }
+    let out = StepOrder { steps: [], biomes: [] }
+    let place: Vec<u32> = Vec.filled(f.placed.len(), 0u32)
+    for step in 0..count {
+        let here: Vec<u32> = []
+        let i = s.done.len()
+        while i > 0 {
+            i -= 1
+            if s.done[i] >> 32 == step { here.push(by_number[s.done[i] & 0xffff_ffff]) }
+        }
+        out.steps.push(here)
+    }
+    for _ in 0..f.biome_steps.len() { out.biomes.push([]) }
+    for step in 0..count {
+        for i in 0..out.steps[step].len() { place[out.steps[step][i].to_u64()] = i.to_u32() }
+        for biome in possible {
+            let b = biome.to_u64()
+            if b >= f.biome_steps.len() || out.biomes[b].len() != step { continue }
+            let bits: Vec<u64> = Vec.filled(out.steps[step].len() / 64 + 1, 0u64)
+            if step < f.biome_steps[b].len() {
+                for id in f.biome_steps[b][step] {
+                    let at = place[id.to_u64()].to_u64()
+                    bits[at >> 6] |= 1u64 << (at & 63)
+                }
+            }
+            out.biomes[b].push(bits)
+        }
+    }
+    out
+}
+
+/// What places a chunk's structures: called before the features of each step.
+pub trait StepPieces {
+    /// Places the pieces of the structures of a step. `seed` is the chunk's decoration seed:
+    /// vanilla gives `d.r` `set_feature_seed(seed, index, step)` for each structure of the step.
+    fn place(mut p: Self, f: Features, mut d: Decorator, seed: u64, step: u32)
+}
+
+/// No structures.
+@derive(Copy)
+pub struct NoPieces {}
+
+impl StepPieces for NoPieces {
+    fn place(mut p: NoPieces, f: Features, mut d: Decorator, seed: u64, step: u32) {}
+}
+
+/// Decorates the middle chunk of the region (`applyBiomeDecoration`): each step's structures, then its features.
+/// Afterwards `d.fault` says whether vanilla would have thrown, and `d.l.w.poi` holds the points of interest that changed.
+pub fn decorate<P: StepPieces>(f: Features, order: StepOrder, mut d: Decorator, mut pieces: P) {
+    let seed = decorate_start(order, mut d)
+    let steps = if order.steps.len().to_u32() > DECORATION_STEPS { order.steps.len().to_u32() } else { DECORATION_STEPS }
+    for step in 0u32..steps {
+        pieces.place(f, mut d, seed, step)
+        decorate_step(f, order, mut d, seed, step)
+        if d.fault != .None { return }
+    }
+}
+
+/// Gets ready to decorate the region's middle chunk and gives its decoration seed.
+pub fn decorate_start(order: StepOrder, mut d: Decorator) -> u64 {
+    d.fault = .None
+    // A new one for each chunk: seeding it again would keep half of the last chunk's `nextGaussian`.
+    d.r = mcgen.WorldgenRandom.from_seed(0)
+    d.s.biomes.clear()
+    for c in d.l.w.chunks {
+        for b in c.biomes {
+            if b.to_u64() < order.biomes.len() && order.biomes[b.to_u64()].len() > 0 && !d.s.biomes.contains(b) { d.s.biomes.push(b) }
+        }
+    }
+    d.r.set_decoration_seed(d.l.w.seed, d.l.w.cx.wrapping_mul(16), d.l.w.cz.wrapping_mul(16))
+}
+
+/// Places the features of one step, without its structures.
+pub fn decorate_step(f: Features, order: StepOrder, mut d: Decorator, seed: u64, step: u32) {
+    let at = step.to_u64()
+    if at >= order.steps.len() { return }
+    let words = order.steps[at].len() / 64 + 1
+    d.s.wanted.clear()
+    for _ in 0..words { d.s.wanted.push(0) }
+    for b in d.s.biomes {
+        for w in 0..words { d.s.wanted[w] |= order.biomes[b.to_u64()][at][w] }
+    }
+    let origin = mcblock.pos(d.l.w.cx.wrapping_mul(16), d.l.w.min_y, d.l.w.cz.wrapping_mul(16))
+    for i in 0..order.steps[at].len() {
+        if d.s.wanted[i >> 6] >> (i & 63) & 1 == 0 { continue }
+        let id = order.steps[at][i]
+        d.r.set_feature_seed(seed, i.to_u32(), step)
+        let _ = place_from(f, mut d, f.placed[id.to_u64()], origin, id)
+        if d.fault != .None { return }
+    }
+}
+
+/// Places one placed feature by its number, as a structure or a command does: `PlacedFeature.place` with `d.r`.
+pub fn place_feature(f: Features, mut d: Decorator, id: u32, p: mcblock.Pos) -> bool {
+    if id.to_u64() >= f.placed.len() { return false }
+    place_from(f, mut d, f.placed[id.to_u64()], p, NO_FEATURE)
+}

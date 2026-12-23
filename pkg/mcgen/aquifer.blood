@@ -1,0 +1,539 @@
+// `Aquifer`: which fluid fills a hole, and where rock keeps two fluids apart.
+namespace mcgen
+
+pub const WAY_BELOW_MIN_Y: i32 = -32512
+const NO_LOCATION: i64 = i64.MAX
+/// `similarity(square(10), square(12))`.
+const FLOWING_UPDATE: f64 = 1.0 - 44.0 / 25.0
+
+/// `Aquifer.Config`'s samplers.
+@derive(Copy)
+pub struct AquiferSamplers {
+    pub barrier: u32
+    pub floodedness: u32
+    pub spread: u32
+    pub lava: u32
+    pub exclusion: u32
+    pub surface: u32
+}
+
+/// `Aquifer.FluidStatus`.
+@derive(Copy, Eq)
+pub struct FluidStatus {
+    pub level: i32
+    pub kind: u16
+}
+
+@inline
+fn FluidStatus.at(s: FluidStatus, y: i32) -> u16 { if y < s.level { s.kind } else { 0 } }
+
+/// One chunk's aquifers, in a worker: its cells' centres and fluids, filled in when first needed.
+pub struct Aquifers {
+    min_x: i32
+    min_y: i32
+    min_z: i32
+    size_x: i32
+    size_z: i32
+    skip_above: i32
+    locations: Vec<i64>
+    fluids: Vec<FluidStatus>
+    known: Vec<bool>
+    /// By a group's lowest cell, whether its twelve cells have the same fluid: see `Alike`.
+    alike: Vec<u8>
+    /// Whether more than one column is sampled, so that looking at whole groups pays.
+    many: bool
+    /// The surface levels of the chunks around, by a chunk's place.
+    near: Vec<SurfaceTile>
+    /// What was found about the cells of the chunks around, a column of `rows` for each place in the
+    /// window: chunks side by side share most of theirs.
+    columns: Vec<CellColumn>
+    kept: Vec<KeptCell>
+    rows: i32
+    /// Whether the cells here may be kept.
+    keep: bool
+    around: Around
+    /// `shouldScheduleFluidUpdate`, of the last block asked about.
+    pub flows: bool
+}
+
+/// A chunk's surface levels, every 4 blocks, x outermost.
+@derive(Copy)
+struct SurfaceTile {
+    x: i32
+    z: i32
+    levels: [i32; 16]
+}
+
+/// No chunk has this place.
+const NOWHERE: i32 = i32.MIN
+const NO_SURFACE: SurfaceTile = SurfaceTile { x: NOWHERE, z: NOWHERE, levels: [0; 16] }
+/// Chunks a side whose surfaces are kept, and columns of cells: chunks are made in rings about a player.
+const NEAR_WINDOW: i32 = 64
+const CELL_WINDOW: i32 = 64
+
+@derive(Copy)
+struct CellColumn {
+    x: i32
+    z: i32
+    min_y: i32
+}
+
+const NO_COLUMN: CellColumn = CellColumn { x: NOWHERE, z: NOWHERE, min_y: 0 }
+
+/// A cell in eight bytes: its centre from its corner, 10 by 9 by 10 places, or `NOT_KEPT`, and its fluid.
+@derive(Copy)
+struct KeptCell {
+    center: u16
+    known: bool
+    kind: u16
+    level: i16
+}
+
+const NOT_KEPT: u16 = 0xFFFF
+const NO_CELL: KeptCell = KeptCell { center: NOT_KEPT, known: false, kind: 0, level: 0 }
+
+/// What there is to keep of a cell. What doesn't fit is found again.
+@overflow(wrap)
+fn kept_cell(x: i32, y: i32, z: i32, location: i64, known: bool, fluid: FluidStatus) -> KeptCell {
+    if location == NO_LOCATION { return NO_CELL }
+    let dx = unpack_x(location) - (x << 4)
+    let dy = unpack_y(location) - y * 12
+    let dz = unpack_z(location) - (z << 4)
+    if dx < 0 || dx > 9 || dy < 0 || dy > 8 || dz < 0 || dz > 9 { return NO_CELL }
+    let fits = known && fluid.level >= -32768 && fluid.level <= 32767
+    KeptCell { center: ((dx * 9 + dy) * 10 + dz).to_u16(), known: fits, kind: if fits { fluid.kind } else { 0 }, level: if fits { fluid.level.to_i16() } else { 0 } }
+}
+
+/// The centre of a kept cell.
+@overflow(wrap)
+fn KeptCell.location(k: KeptCell, x: i32, y: i32, z: i32) -> i64 {
+    if k.center == NOT_KEPT { return NO_LOCATION }
+    let c = k.center.to_i32()
+    block_key((x << 4) + c / 90, y * 12 + c / 10 % 9, (z << 4) + c % 10)
+}
+
+fn Aquifers.new() -> Aquifers {
+    Aquifers {
+        min_x: 0, min_y: 0, min_z: 0, size_x: 0, size_z: 0, skip_above: 0, locations: [], fluids: [], known: [], alike: [], many: false,
+        near: Vec.filled((NEAR_WINDOW * NEAR_WINDOW).to_u64(), NO_SURFACE), columns: Vec.filled((CELL_WINDOW * CELL_WINDOW).to_u64(), NO_COLUMN), kept: [], rows: 0,
+        keep: false, around: Around.none(), flows: false,
+    }
+}
+
+/// Drops what is known about other chunks.
+fn Aquifers.forget(mut a: Aquifers) {
+    std.slice.fill(mut a.near, NO_SURFACE)
+    std.slice.fill(mut a.columns, NO_COLUMN)
+    a.keep = false
+}
+
+/// The place of a column of cells in the window.
+@inline
+fn column_slot(x: i32, z: i32) -> u64 { ((x & (CELL_WINDOW - 1)) * CELL_WINDOW + (z & (CELL_WINDOW - 1))).to_u64() }
+
+/// Keeps what is known of the cells here for the chunks beside this one.
+@overflow(wrap)
+fn Aquifers.keep_cells(mut a: Aquifers) {
+    if !a.keep { return }
+    a.keep = false
+    for gx in 0..a.size_x {
+        for gz in 0..a.size_z {
+            let slot = column_slot(a.min_x + gx, a.min_z + gz)
+            a.columns[slot] = CellColumn { x: a.min_x + gx, z: a.min_z + gz, min_y: a.min_y }
+            let to = slot * a.rows.to_u64()
+            for gy in 0..a.rows {
+                let i = ((gy * a.size_z + gz) * a.size_x + gx).to_u64()
+                a.kept[to + gy.to_u64()] = kept_cell(a.min_x + gx, a.min_y + gy, a.min_z + gz, a.locations[i], a.known[i], a.fluids[i])
+            }
+        }
+    }
+}
+
+/// Takes over what is known of the cells here.
+@overflow(wrap)
+fn Aquifers.recall_cells(mut a: Aquifers, rows: i32) {
+    a.keep = a.size_x <= CELL_WINDOW && a.size_z <= CELL_WINDOW
+    if a.rows != rows {
+        a.rows = rows
+        a.kept = Vec.filled((CELL_WINDOW * CELL_WINDOW * rows).to_u64(), NO_CELL)
+        std.slice.fill(mut a.columns, NO_COLUMN)
+        return
+    }
+    for gx in 0..a.size_x {
+        for gz in 0..a.size_z {
+            let slot = column_slot(a.min_x + gx, a.min_z + gz)
+            let c = a.columns[slot]
+            if c.x != a.min_x + gx || c.z != a.min_z + gz || c.min_y != a.min_y { continue }
+            let from = slot * rows.to_u64()
+            for gy in 0..rows {
+                let i = ((gy * a.size_z + gz) * a.size_x + gx).to_u64()
+                let one = a.kept[from + gy.to_u64()]
+                a.locations[i] = one.location(a.min_x + gx, a.min_y + gy, a.min_z + gz)
+                a.fluids[i] = FluidStatus { level: one.level.to_i32(), kind: one.kind }
+                a.known[i] = one.known
+            }
+        }
+    }
+}
+
+/// `globalFluidPicker`: lava at the bottom, the sea above it.
+@inline
+fn WorldGen.global_fluid(g: WorldGen, y: i32) -> FluidStatus {
+    if y < g.lava_below { FluidStatus { level: -54, kind: g.blocks.lava.default } } else { FluidStatus { level: g.settings.sea_level, kind: g.settings.fluid } }
+}
+
+@inline
+@overflow(wrap)
+fn similarity(near: i32, far: i32) -> f64 { 1.0 - (far - near).to_f64() / 25.0 }
+
+/// What `Aquifers.alike` says of the twelve cells about a block: nothing yet, that their fluids
+/// differ, or that they're the same.
+const NOT_LOOKED: u8 = 0
+const DIFFER: u8 = 1
+const ALIKE: u8 = 2
+
+fn Aquifers.place(mut a: Aquifers, min_x: i32, min_y: i32, min_z: i32, size_x: i32, size_z: i32, rows: i32) {
+    a.keep_cells()
+    let n = (size_x * rows * size_z).to_u64()
+    a.min_x = min_x
+    a.min_y = min_y
+    a.min_z = min_z
+    a.size_x = size_x
+    a.size_z = size_z
+    a.around.cell_y = i32.MIN
+    if a.locations.len() != n {
+        a.locations = Vec.filled(n, NO_LOCATION)
+        a.fluids = Vec.filled(n, FluidStatus { level: 0, kind: 0 })
+        a.known = Vec.filled(n, false)
+        a.alike = Vec.filled(n, NOT_LOOKED)
+    } else {
+        std.slice.fill(mut a.locations, NO_LOCATION)
+        std.slice.fill(mut a.known, false)
+        std.slice.fill(mut a.alike, NOT_LOOKED)
+    }
+    a.recall_cells(rows)
+}
+
+/// `NoiseBasedAquifer`'s constructor, for the chunk `v`.
+@overflow(wrap)
+fn WorldGen.start_aquifers(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, v: Volume) fails { Thrown } {
+    let min_x = (v.min_x - 5) >> 4
+    let max_x = ((v.block_x(v.size_x - 1) - 5) >> 4) + 1
+    let min_y = floor_div(v.min_y + 1, 12) - 1
+    let max_y = floor_div(v.block_y(v.size_y - 1) + 1, 12) + 1
+    let min_z = (v.min_z - 5) >> 4
+    let max_z = ((v.block_z(v.size_z - 1) - 5) >> 4) + 1
+    let size_x = max_x - min_x + 1
+    let size_z = max_z - min_z + 1
+    let total = size_x * (max_y - min_y + 1) * size_z
+    if total < 0 { fail Thrown { exception: "NegativeArraySizeException", message: "$total" } }
+    w.aquifers.place(min_x, min_y, min_z, size_x, size_z, max_y - min_y + 1)
+    w.aquifers.many = v.size_x > 1
+    // `maxSurfaceLevel`: the last chunk each way counts up to its block 9. Vanilla samples it at once, and
+    // near the ends of the numbers there's no such volume.
+    let quart_x = (min_x << 4) >> 2
+    let quart_z = (min_z << 4) >> 2
+    let _ = volume_of((((max_x << 4) + 9) >> 2) - quart_x + 1, 1, (((max_z << 4) + 9) >> 2) - quart_z + 1, quart_x << 2, 0, quart_z << 2, 4, 1, 4)?
+    let highest = i32.MIN
+    for x in min_x..max_x + 1 {
+        for z in min_z..max_z + 1 {
+            let slot = g.surface_tile(s, mut w, x, z)?
+            let wide: i32 = if x == max_x { 3 } else { 4 }
+            let deep: i32 = if z == max_z { 3 } else { 4 }
+            for qx in 0..wide {
+                for qz in 0..deep {
+                    let level = w.aquifers.near[slot].levels[(qx * 4 + qz).to_u64()]
+                    if level > highest { highest = level }
+                }
+            }
+        }
+    }
+    w.aquifers.skip_above = (floor_div(highest + 8 + 12, 12) + 1) * 12 + 11 - 1
+}
+
+/// The place in `near` of a chunk's surface levels, which are worked out if they aren't there.
+@overflow(wrap)
+fn WorldGen.surface_tile(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, x: i32, z: i32) -> u64 fails { Thrown } {
+    let slot = ((x & (NEAR_WINDOW - 1)) * NEAR_WINDOW + (z & (NEAR_WINDOW - 1))).to_u64()
+    let e: view SurfaceTile = w.aquifers.near[slot]
+    if e.x == x && e.z == z { return slot }
+    let v = volume_of(4, 1, 4, x << 4, 0, z << 4, 4, 1, 4)?
+    let levels = w.cx.take(v)
+    g.program.volume(mut w.cx, s.surface, mut levels, v)?
+    let made = SurfaceTile { x: x, z: z, levels: [0; 16] }
+    for qx in 0i32..4 {
+        for qz in 0i32..4 { made.levels[(qx * 4 + qz).to_u64()] = levels[v.index(qx, 0, qz).to_u64()].floor().to_i32() }
+    }
+    w.cx.give(move levels)
+    w.aquifers.near[slot] = made
+    slot
+}
+
+/// `surfaceLevel(blockX, blockZ)`.
+@overflow(wrap)
+fn WorldGen.surface_level(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, block_x: i32, block_z: i32) -> i32 fails { Thrown } {
+    let slot = g.surface_tile(s, mut w, block_x >> 4, block_z >> 4)?
+    w.aquifers.near[slot].levels[((block_x >> 2 & 3) * 4 + (block_z >> 2 & 3)).to_u64()]
+}
+
+@inline
+fn unpack_x(at: i64) -> i32 { (at >> 38).to_i32() }
+
+@inline
+fn unpack_y(at: i64) -> i32 { ((at << 52) >> 52).to_i32() }
+
+@inline
+fn unpack_z(at: i64) -> i32 { ((at << 26) >> 38).to_i32() }
+
+/// The twelve cells about a block, kept for the blocks of a column that have the same twelve.
+struct Around {
+    x: i32
+    z: i32
+    cell_y: i32
+    /// How far each centre is from the column, squared, its y, and its place.
+    flat: [i32; 12]
+    y: [i32; 12]
+    at: [i32; 12]
+}
+
+fn Around.none() -> Around { Around { x: 0, z: 0, cell_y: i32.MIN, flat: [0; 12], y: [0; 12], at: [0; 12] } }
+
+@overflow(wrap)
+fn Aquifers.look_around(mut a: Aquifers, random: AnyFactory, x: i32, cell_y: i32, z: i32) {
+    let ax = (x - 5) >> 4
+    let az = (z - 5) >> 4
+    a.around.x = x
+    a.around.z = z
+    a.around.cell_y = cell_y
+    let n: u64 = 0
+    for gx in ax..ax + 2 {
+        for gy in cell_y - 1..cell_y + 2 {
+            for gz in az..az + 2 {
+                let index = ((gy - a.min_y) * a.size_z + (gz - a.min_z)) * a.size_x + (gx - a.min_x)
+                let location = a.locations[index.to_u64()]
+                if location == NO_LOCATION {
+                    location = cell_center(random, gx, gy, gz)
+                    a.locations[index.to_u64()] = location
+                }
+                let dx = unpack_x(location) - x
+                let dz = unpack_z(location) - z
+                a.around.flat[n] = dx * dx + dz * dz
+                a.around.y[n] = unpack_y(location)
+                a.around.at[n] = index
+                n += 1
+            }
+        }
+    }
+}
+
+/// The nearest cells of twelve, by distance and then the later first: vanilla puts a cell before
+/// those as far as it. A key is the distance times 16 and how early the cell is.
+@overflow(wrap)
+fn Aquifers.nearest_two(mut a: Aquifers, y: i32) -> (i32, i32) {
+    let first = i32.MAX
+    let second = i32.MAX
+    for i in 0..12 {
+        let dy = a.around.y[i] - y
+        let key = ((a.around.flat[i] + dy * dy) << 4) | (11 - i.to_i32())
+        let lower = if key < first { key } else { first }
+        let higher = if key < first { first } else { key }
+        first = lower
+        second = if higher < second { higher } else { second }
+    }
+    (first, second)
+}
+
+/// The next nearest after the one whose key is `after`.
+@overflow(wrap)
+fn Aquifers.nearest_after(a: Aquifers, y: i32, after: i32) -> i32 {
+    let best = i32.MAX
+    for i in 0..12 {
+        let dy = a.around.y[i] - y
+        let key = ((a.around.flat[i] + dy * dy) << 4) | (11 - i.to_i32())
+        if key > after && key < best { best = key }
+    }
+    best
+}
+
+@inline
+@overflow(wrap)
+fn Aquifers.place_of(a: Aquifers, key: i32) -> i32 { a.around.at[(11 - (key & 15)).to_u64()] }
+
+/// The centre of a cell, a block picked by the cell's own random.
+@overflow(wrap)
+fn cell_center(random: AnyFactory, x: i32, y: i32, z: i32) -> i64 {
+    let r = random.at(x, y, z)
+    let bx = (x << 4) + r.next_bounded_i32(10)
+    let by = y * 12 + r.next_bounded_i32(9)
+    let bz = (z << 4) + r.next_bounded_i32(10)
+    block_key(bx, by, bz)
+}
+
+/// Whether the twelve cells about a block have the same fluid.
+@cold
+@overflow(wrap)
+fn WorldGen.compare_group(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, x: i32, cell_y: i32, z: i32, group: u64) fails { Thrown } {
+    w.aquifers.look_around(g.aquifer_random, x, cell_y, z)
+    let first = g.cell_fluid(s, mut w, group.to_i32())?
+    w.aquifers.alike[group] = ALIKE
+    for i in 0..12 {
+        if g.cell_fluid(s, mut w, w.aquifers.around.at[i])? != first {
+            w.aquifers.alike[group] = DIFFER
+            return
+        }
+    }
+}
+
+/// `computeSubstance`: the block a hole or rock of `density` gets, `NO_BLOCK` for rock. Sets `flows`.
+@overflow(wrap)
+fn WorldGen.substance(g: WorldGen, mut w: GenWorker, x: i32, y: i32, z: i32, density: f64) -> u16 fails { Thrown } {
+    w.aquifers.flows = false
+    if density > 0.0 { return NO_BLOCK }
+    let global = g.global_fluid(y)
+    let .Some(s) = g.aquifers else { return global.at(y) }
+    if y > w.aquifers.skip_above { return global.at(y) }
+    if g.blocks.lava.has(global.at(y)) { return g.blocks.lava.default }
+    let cell_y = floor_div(y + 1, 12)
+    // Between cells of one fluid there's no pressure, and nothing flows but water over the lava.
+    if w.aquifers.many && y > g.lava_below {
+        let a: view Aquifers = w.aquifers
+        let group = (((cell_y - a.min_y) * a.size_z + (((z - 5) >> 4) - a.min_z)) * a.size_x + ((x - 5) >> 4) - a.min_x).to_u64()
+        if a.alike[group] == NOT_LOOKED { g.compare_group(s, mut w, x, cell_y, z, group)? }
+        if w.aquifers.alike[group] == ALIKE { return w.aquifers.fluids[group].at(y) }
+    }
+    if w.aquifers.around.cell_y != cell_y || w.aquifers.around.x != x || w.aquifers.around.z != z {
+        w.aquifers.look_around(g.aquifer_random, x, cell_y, z)
+    }
+    let (key1, key2) = w.aquifers.nearest_two(y)
+    let d0 = key1 >> 4
+    let d1 = key2 >> 4
+    let first = g.cell_fluid(s, mut w, w.aquifers.place_of(key1))?
+    let near12 = similarity(d0, d1)
+    let fluid = first.at(y)
+    if near12 <= 0.0 {
+        if near12 >= FLOWING_UPDATE { w.aquifers.flows = first != g.cell_fluid(s, mut w, w.aquifers.place_of(key2))? }
+        return fluid
+    }
+    if g.blocks.water.has(fluid) && g.blocks.lava.has(g.global_fluid(y - 1).at(y - 1)) {
+        w.aquifers.flows = true
+        return fluid
+    }
+    let barrier = f64.NAN
+    let second = g.cell_fluid(s, mut w, w.aquifers.place_of(key2))?
+    let pressure12 = g.pressure(s, mut w, x, y, z, mut barrier, first, second)?
+    if density + near12 * pressure12 > 0.0 { return NO_BLOCK }
+    let key3 = w.aquifers.nearest_after(y, key2)
+    let d2 = key3 >> 4
+    let third = g.cell_fluid(s, mut w, w.aquifers.place_of(key3))?
+    let near13 = similarity(d0, d2)
+    if near13 > 0.0 {
+        let pressure13 = g.pressure(s, mut w, x, y, z, mut barrier, first, third)?
+        if density + near12 * near13 * pressure13 > 0.0 { return NO_BLOCK }
+    }
+    let near23 = similarity(d1, d2)
+    if near23 > 0.0 {
+        let pressure23 = g.pressure(s, mut w, x, y, z, mut barrier, second, third)?
+        if density + near12 * near23 * pressure23 > 0.0 { return NO_BLOCK }
+    }
+    if first != second || (near23 >= FLOWING_UPDATE && second != third) || (near13 >= FLOWING_UPDATE && first != third) {
+        w.aquifers.flows = true
+    } else if near13 >= FLOWING_UPDATE {
+        let key4 = w.aquifers.nearest_after(y, key3)
+        if similarity(d0, key4 >> 4) >= FLOWING_UPDATE { w.aquifers.flows = first != g.cell_fluid(s, mut w, w.aquifers.place_of(key4))? }
+    }
+    fluid
+}
+
+/// `calculatePressure`.
+fn WorldGen.pressure(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, x: i32, y: i32, z: i32, mut barrier: f64, one: FluidStatus, two: FluidStatus) -> f64 fails { Thrown } {
+    let kind1 = one.at(y)
+    let kind2 = two.at(y)
+    if (g.blocks.lava.has(kind1) && g.blocks.water.has(kind2)) || (g.blocks.water.has(kind1) && g.blocks.lava.has(kind2)) { return 2.0 }
+    let apart = (one.level - two.level).abs()
+    if apart == 0 { return 0.0 }
+    let average = 0.5 * (one.level + two.level).to_f64()
+    let above = y.to_f64() + 0.5 - average
+    let edge = apart.to_f64() / 2.0 - above.abs()
+    let gradient: f64 = 0.0
+    if above > 0.0 {
+        gradient = if edge > 0.0 { edge / 1.5 } else { edge / 2.5 }
+    } else {
+        let center = 3.0 + edge
+        gradient = if center > 0.0 { center / 3.0 } else { center / 10.0 }
+    }
+    let noise: f64 = 0.0
+    if !(gradient < -2.0) && !(gradient > 2.0) {
+        if barrier.is_nan() { barrier = g.program.value(mut w.cx, s.barrier, x, y, z)?.to_f64() }
+        noise = barrier
+    }
+    2.0 * (noise + gradient)
+}
+
+/// `getAquiferStatus`.
+fn WorldGen.cell_fluid(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, index: i32) -> FluidStatus fails { Thrown } {
+    let i = index.to_u64()
+    if w.aquifers.known[i] { return w.aquifers.fluids[i] }
+    let at = w.aquifers.locations[i]
+    let made = g.compute_fluid(s, mut w, unpack_x(at), unpack_y(at), unpack_z(at))?
+    w.aquifers.fluids[i] = made
+    w.aquifers.known[i] = true
+    made
+}
+
+/// `SURFACE_SAMPLING_OFFSETS_IN_CHUNKS`.
+const SURFACE_OFFSETS: [(i32, i32); 13] = [
+    (0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1),
+]
+
+@overflow(wrap)
+fn WorldGen.compute_fluid(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, x: i32, y: i32, z: i32) -> FluidStatus fails { Thrown } {
+    let global = g.global_fluid(y)
+    let lowest = i32.MAX
+    let under_sea = false
+    for i in 0..13 {
+        let sx = x + (SURFACE_OFFSETS[i].0 << 4)
+        let sz = z + (SURFACE_OFFSETS[i].1 << 4)
+        let level = g.surface_level(s, mut w, sx, sz)?
+        let adjusted = level + 8
+        let start = i == 0
+        if start && y - 12 > adjusted { return global }
+        let pokes = y + 12 > adjusted
+        if pokes || start {
+            let at_surface = g.global_fluid(adjusted)
+            if !g.blocks.is(at_surface.at(adjusted), IS_AIR) {
+                if start { under_sea = true }
+                if pokes { return at_surface }
+            }
+        }
+        if level < lowest { lowest = level }
+    }
+    let level = g.fluid_level(s, mut w, x, y, z, global, lowest, under_sea)?
+    let kind = global.kind
+    if level <= -10 && level != WAY_BELOW_MIN_Y && global.kind != g.blocks.lava.default {
+        let lava = g.program.value(mut w.cx, s.lava, floor_div(x, 64), floor_div(y, 40), floor_div(z, 64))?
+        if lava.to_f64().abs() > 0.3 { kind = g.blocks.lava.default }
+    }
+    FluidStatus { level: level, kind: kind }
+}
+
+/// `Mth.map(value, 1.0, 0.0, low, high)`.
+fn from_one_to_zero(value: f64, low: f64, high: f64) -> f64 { low + (value - 1.0) / (0.0 - 1.0) * (high - low) }
+
+/// `computeSurfaceLevel` and `computeRandomizedFluidSurfaceLevel`.
+@overflow(wrap)
+fn WorldGen.fluid_level(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, x: i32, y: i32, z: i32, global: FluidStatus, lowest: i32, under_sea: bool) -> i32 fails { Thrown } {
+    if g.program.value(mut w.cx, s.exclusion, x, y, z)? > 0.0 { return WAY_BELOW_MIN_Y }
+    let factor: f64 = 0.0
+    if under_sea {
+        let part = (lowest + 8 - y).to_f64() / 64.0
+        factor = if part < 0.0 { 1.0 } else if part > 1.0 { 0.0 } else { 1.0 + part * (0.0 - 1.0) }
+    }
+    let raw = g.program.value(mut w.cx, s.floodedness, x, y, z)?.to_f64()
+    let flooded = if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
+    if flooded - from_one_to_zero(factor, -0.3, 0.8) > 0.0 { return global.level }
+    if !(flooded - from_one_to_zero(factor, -0.8, 0.4) > 0.0) { return WAY_BELOW_MIN_Y }
+    let cell_y = floor_div(y, 40)
+    let spread = (g.program.value(mut w.cx, s.spread, floor_div(x, 16), cell_y, floor_div(z, 16))? * 10.0).to_f64()
+    let target = cell_y * 40 + 20 + (spread / 3.0).floor().to_i32() * 3
+    if target < lowest { target } else { lowest }
+}

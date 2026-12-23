@@ -1,0 +1,183 @@
+namespace mcstore
+
+/// Per-file string table mapping stable block-state and biome names to compact ids.
+/// Ids are assigned in append order and stay stable for the life of a region file.
+pub struct StringTable {
+    priv names: Vec<str>,
+    priv lookup: Map<str, u32>,
+    /// Encoded size of the blob, tracked so limits are checked before writing.
+    priv encoded_bytes: u64,
+    /// `chain[i]` identifies the first `i` names, so caches know whether they belong here.
+    priv chain: Vec<u64>,
+}
+
+/// Creates an empty string table.
+pub fn StringTable.new() -> StringTable {
+    let chain: Vec<u64> = Vec.new()
+    chain.push(0)
+    StringTable { names: Vec.new(), lookup: Map.new(), encoded_bytes: 8, chain }
+}
+
+/// Creates a table from names in id order. Fails when a limit is exceeded.
+pub fn StringTable.from_names(names: Vec<str>) -> StringTable fails { StoreError } {
+    let t = StringTable.new()
+    for n in names {
+        let _ = t.intern(n)?
+    }
+    t
+}
+
+/// Number of names in the table.
+pub fn StringTable.len(t: StringTable) -> u64 {
+    t.names.len()
+}
+
+/// Whether the table holds no names.
+pub fn StringTable.is_empty(t: StringTable) -> bool {
+    t.names.is_empty()
+}
+
+/// Borrows the names in id order.
+pub fn StringTable.names_view(t: StringTable) -> [str] {
+    t.names.view_of()
+}
+
+/// Looks up a name id without failing.
+pub fn StringTable.name_opt(t: StringTable, id: u64) -> Option<str> {
+    match t.names.get_view(id) {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Returns the name for `id`, failing with `UnknownString` when out of range.
+pub fn StringTable.name(t: StringTable, id: u64) -> str fails { StoreError } {
+    match t.names.get_view(id) {
+        .Some(s) => s.to_owned(),
+        .None => fail StoreError.new(.UnknownString, "string id $id is outside the table"),
+    }
+}
+
+/// Identifies the first `n` names (all of them when there are fewer).
+fn StringTable.prefix_hash(t: StringTable, n: u64) -> u64 {
+    t.chain[if n < t.chain.len() { n } else { t.chain.len() - 1 }]
+}
+
+/// Finds the id of `name`, or `.None`.
+pub fn StringTable.find(t: StringTable, name: str) -> Option<u32> {
+    match t.lookup.get_view(name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Returns the id of `name`, adding it when absent. Enforces the table limits.
+pub fn StringTable.intern(mut t: StringTable, name: str) -> u32 fails { StoreError } {
+    if t.find(name) is .Some(v) {
+        return v
+    }
+    let nlen = name.len()
+    if nlen == 0 {
+        fail StoreError.new(.BadName, "empty string table name")
+    }
+    if nlen > MAX_NAME_LEN {
+        fail StoreError.new(.BadName, "string table name length $nlen exceeds $MAX_NAME_LEN")
+    }
+    if t.names.len() >= MAX_STRINGS {
+        fail StoreError.new(.TableLimit, "string table would exceed $MAX_STRINGS names")
+    }
+    let add = 2 + nlen
+    if t.encoded_bytes + add > MAX_TABLE_BYTES {
+        fail StoreError.new(.TableLimit, "string table would exceed $MAX_TABLE_BYTES bytes")
+    }
+    let id = t.names.len().to_u32()
+    t.names.push(name.clone())
+    t.chain.push(std.hash.xxh64(name, t.chain[t.names.len() - 1]))
+    t.lookup.insert(name.clone(), id)
+    t.encoded_bytes += add
+    id
+}
+
+/// Number of names the table would roll back to.
+pub fn StringTable.checkpoint(t: StringTable) -> u64 {
+    t.names.len()
+}
+
+/// Drops every name at or after `len`; used to roll back a failed chunk encode.
+pub fn StringTable.rollback(mut t: StringTable, len: u64) {
+    if len >= t.names.len() {
+        return
+    }
+    let fresh = StringTable.new()
+    let keep = len
+    for i in 0..keep {
+        let n = t.names[i]
+        let _ = fresh.intern(n) catch { StoreError { .. } => 0u32 }
+    }
+    t.names = fresh.names
+    t.lookup = fresh.lookup
+    t.encoded_bytes = fresh.encoded_bytes
+    t.chain = fresh.chain
+}
+
+/// Encodes the table as the region string-table blob.
+pub fn StringTable.encode(t: StringTable) -> Vec<u8> fails { StoreError } {
+    if t.names.len() > MAX_STRINGS {
+        fail StoreError.new(.TableLimit, "string table exceeds $MAX_STRINGS names")
+    }
+    let out = std.bytes.Bytes.with_capacity(t.encoded_bytes + 8)
+    out.push_byte('M')
+    out.push_byte('S')
+    out.push_byte('T')
+    out.push_byte('R')
+    out.push_u32_le(t.names.len().to_u32())
+    for n in t.names {
+        if n.len() > MAX_NAME_LEN {
+            fail StoreError.new(.BadName, "string table name exceeds $MAX_NAME_LEN")
+        }
+        out.push_u16_le(n.len().to_u16())
+        out.push_str(n)
+    }
+    if out.len() > MAX_TABLE_BYTES {
+        fail StoreError.new(.TableLimit, "encoded string table exceeds $MAX_TABLE_BYTES bytes")
+    }
+    out.into_vec()
+}
+
+/// Decodes a region string-table blob, validating every length and UTF-8 sequence.
+pub fn StringTable.decode(bytes: [u8]) -> StringTable fails { StoreError } {
+    if bytes.len() > MAX_TABLE_BYTES {
+        fail StoreError.new(.TooLarge, "string table blob exceeds $MAX_TABLE_BYTES bytes")
+    }
+    if bytes.len() < 8 {
+        fail StoreError.new(.Truncated, "string table blob is shorter than its header")
+    }
+    if bytes[0] != 'M' || bytes[1] != 'S' || bytes[2] != 'T' || bytes[3] != 'R' {
+        fail StoreError.new(.InvalidHeader, "bad string table magic")
+    }
+    let r = std.bytes.Reader.new(bytes)
+    rd_skip(mut r, 4, 0, 0)?
+    let count = rd_u32_le(mut r, 0, 0)?
+    if count.to_u64() > MAX_STRINGS {
+        fail StoreError.new(.TableLimit, "string table count $count exceeds $MAX_STRINGS")
+    }
+    let t = StringTable.new()
+    for i in 0..count {
+        let nlen = rd_u16_le(mut r, 0, 0)?.to_u64()
+        if nlen == 0 || nlen > MAX_NAME_LEN {
+            fail StoreError.new(.BadName, "string table name length $nlen is invalid")
+        }
+        let slice = rd_take(mut r, nlen, 0, 0)?
+        let name = try { std.text.from_utf8_slice(slice)? } catch {
+            std.Malformed { .. } => fail StoreError.new(.BadName, "string table name is not valid UTF-8"),
+        }
+        let sid = t.intern(name)?
+        if sid != i {
+            fail StoreError.new(.CorruptPayload, "duplicate string table name at index $i")
+        }
+    }
+    if r.remaining() != 0 {
+        fail StoreError.new(.CorruptPayload, "string table has trailing bytes")
+    }
+    t
+}

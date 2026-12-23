@@ -1,0 +1,465 @@
+// Vanilla's codecs over NBT: reading a tag, with the very words DataFixerUpper joins its errors in. A decoder answers
+// `.None` when it has no value at all; with an error noted and a value given, that value is the partial result.
+namespace mctile
+
+/// What went wrong while decoding. A quiet one only notes that something did.
+struct Errs {
+    bad: bool
+    loud: bool
+    msg: str
+}
+
+fn Errs.new(loud: bool) -> Errs { Errs { bad: false, loud, msg: "" } }
+
+fn Errs.fresh(e: Errs) -> Errs { Errs { bad: false, loud: e.loud, msg: "" } }
+
+/// Notes an error found after the ones before it.
+fn Errs.raise(mut e: Errs, text: () -> str) {
+    if e.loud {
+        let t = text()
+        if e.bad { e.msg.push("; ") }
+        e.msg.push(t)
+    }
+    e.bad = true
+}
+
+/// Adds the errors of a neighbouring field, element or entry: the newest comes first.
+fn Errs.join(mut e: Errs, move s: Errs) {
+    if !s.bad { return }
+    if e.loud {
+        if e.bad {
+            s.msg.push("; ")
+            s.msg.push(e.msg)
+        }
+        e.msg = move s.msg
+    }
+    e.bad = true
+}
+
+/// Takes over the outcome of one of mcslot's codecs.
+fn take_result<T>(mut e: Errs, move r: Result<T, mcslot.CodecError<T>>) -> Option<T> {
+    match move r {
+        .Ok(v) => .Some(move v),
+        .Err(why) => {
+            let mcslot.CodecError { message, partial } = move why
+            e.raise({ => message.clone() })
+            move partial
+        },
+    }
+}
+
+// ---------- maps ----------
+
+fn expect_map(d: view mcnbt.Tag, mut e: Errs) -> bool {
+    if d is .Compound(_) { return true }
+    e.raise({ => "Not a map: ${d.to_snbt()}" })
+    false
+}
+
+fn member(d: view mcnbt.Tag, key: str) -> Option<view mcnbt.Tag> {
+    match d.as_compound() {
+        .Some(c) => c.get(key),
+        .None => .None,
+    }
+}
+
+/// A field that must be there.
+fn field<U>(d: view mcnbt.Tag, key: str, mut e: Errs, dec: (view mcnbt.Tag, mut Errs) -> Option<U>) -> Option<U> {
+    let s = e.fresh()
+    let r: Option<U> = .None
+    if member(d, key) is .Some(v) {
+        r = dec(v, mut s)
+    } else {
+        s.raise({ => "No key $key in MapLike[${d.to_snbt()}]" })
+    }
+    e.join(move s)
+    r
+}
+
+/// A field that may be missing. A bad one is an error, and counts as missing.
+fn field_opt<U>(d: view mcnbt.Tag, key: str, mut e: Errs, dec: (view mcnbt.Tag, mut Errs) -> Option<U>) -> Option<U> {
+    let .Some(v) = member(d, key) else { return .None }
+    let s = e.fresh()
+    let r = dec(v, mut s)
+    e.join(move s)
+    r
+}
+
+/// A field that may be missing; a bad one is as good as missing, and no error.
+fn field_lenient<U>(d: view mcnbt.Tag, key: str, dec: (view mcnbt.Tag, mut Errs) -> Option<U>) -> Option<U> {
+    let .Some(v) = member(d, key) else { return .None }
+    let s = Errs.new(false)
+    let r = dec(v, mut s)
+    if s.bad { return .None }
+    r
+}
+
+// ---------- lists ----------
+
+/// How many entries vanilla sees in a list or an array; `.None` for anything else.
+fn list_len(d: view mcnbt.Tag) -> Option<u64> {
+    match d {
+        .List(xs) => .Some(xs.len()),
+        .ByteArray(xs) => .Some(xs.len()),
+        .IntArray(xs) => .Some(xs.len()),
+        .LongArray(xs) => .Some(xs.len()),
+        _ => .None,
+    }
+}
+
+/// Calls `f` for every entry of a list or an array.
+fn each_entry(d: view mcnbt.Tag, f: (view mcnbt.Tag) -> ()) {
+    match d {
+        .List(xs) => { for i in 0..xs.len() { f(xs[i]) } },
+        .ByteArray(xs) => { for x in xs { let tag = mcnbt.Tag.Byte(x); f(tag) } },
+        .IntArray(xs) => { for x in xs { let tag = mcnbt.Tag.Int(x); f(tag) } },
+        .LongArray(xs) => { for x in xs { let tag = mcnbt.Tag.Long(x); f(tag) } },
+        _ => {},
+    }
+}
+
+/// A list of at most `max` entries. Entries without a value are left out of the partial result.
+fn list_of<U>(d: view mcnbt.Tag, mut e: Errs, max: u64, dec: (view mcnbt.Tag, mut Errs) -> Option<U>) -> Option<Vec<U>> {
+    let .Some(total) = list_len(d) else {
+        e.raise({ => "Not a list: ${d.to_snbt()}" })
+        return .None
+    }
+    let out: Vec<U> = []
+    let all = e.fresh()
+    each_entry(d, { x =>
+        if out.len() < max {
+            let s = all.fresh()
+            if move dec(x, mut s) is .Some(v) { out.push(move v) }
+            all.join(move s)
+        }
+    })
+    if total > max {
+        e.raise({ => "List is too long: $total, expected range [0-$max]" })
+    } else if all.bad {
+        e.raise({ => all.msg.clone() })
+    }
+    .Some(move out)
+}
+
+/// The largest list vanilla reads when a codec names no limit.
+const NO_MAX: u64 = 2147483647
+
+// ---------- numbers ----------
+
+/// `NumericTag.intValue` and its kin, which round down, not towards zero.
+fn floor_long(v: f64) -> i64 { v.floor().to_i64() }
+
+/// Java's cast from `long` to `short`, within its range.
+fn clamp_short(v: i64) -> i16 { if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v.to_i16() } }
+
+fn is_number(t: view mcnbt.Tag) -> bool {
+    match t {
+        .Byte(_) => true,
+        .Short(_) => true,
+        .Int(_) => true,
+        .Long(_) => true,
+        .Float(_) => true,
+        .Double(_) => true,
+        _ => false,
+    }
+}
+
+/// `NumericTag.longValue`.
+fn tag_long(t: view mcnbt.Tag) -> i64 {
+    match t {
+        .Byte(v) => v.to_i64(),
+        .Short(v) => v.to_i64(),
+        .Int(v) => v.to_i64(),
+        .Long(v) => v,
+        .Float(v) => floor_long(v.to_f64()),
+        .Double(v) => floor_long(v),
+        _ => 0,
+    }
+}
+
+/// `NumericTag.intValue`.
+fn tag_int(t: view mcnbt.Tag) -> i32 {
+    match t {
+        .Float(v) => v.to_f64().floor().to_i32(),
+        .Double(v) => v.floor().to_i32(),
+        _ => tag_long(t).to_i32(),
+    }
+}
+
+/// `NumericTag.shortValue`.
+fn tag_short(t: view mcnbt.Tag) -> i16 {
+    match t {
+        .Float(v) => clamp_short(floor_long(v.to_f64())),
+        .Double(v) => clamp_short(floor_long(v)),
+        _ => tag_long(t).to_i16(),
+    }
+}
+
+/// Whether `NumericTag.byteValue` is not 0.
+fn tag_flag(t: view mcnbt.Tag) -> bool {
+    match t {
+        .Float(v) => floor_long(v.to_f64()) != 0,
+        .Double(v) => floor_long(v) != 0,
+        _ => tag_long(t).to_i8() != 0,
+    }
+}
+
+/// `NumericTag.floatValue`.
+fn tag_float(t: view mcnbt.Tag) -> f32 {
+    match t {
+        .Float(v) => v,
+        .Double(v) => v.to_f32(),
+        _ => tag_long(t).to_f32(),
+    }
+}
+
+/// `Codec.INT`: decimals are cut off.
+fn dec_int(d: view mcnbt.Tag, mut e: Errs) -> Option<i32> {
+    if !is_number(d) {
+        e.raise({ => "Not a number" })
+        return .None
+    }
+    .Some(match d {
+        .Float(v) => v.to_i32(),
+        .Double(v) => v.to_i32(),
+        _ => tag_long(d).to_i32(),
+    })
+}
+
+/// `Codec.BYTE`.
+fn dec_byte(d: view mcnbt.Tag, mut e: Errs) -> Option<i8> {
+    let v = dec_int(d, mut e) ?? return .None
+    .Some(v.to_i8())
+}
+
+/// `Codec.LONG`.
+fn dec_long(d: view mcnbt.Tag, mut e: Errs) -> Option<i64> {
+    if !is_number(d) {
+        e.raise({ => "Not a number" })
+        return .None
+    }
+    .Some(match d {
+        .Float(v) => v.to_i64(),
+        .Double(v) => v.to_i64(),
+        _ => tag_long(d),
+    })
+}
+
+/// `Codec.FLOAT`.
+fn dec_f32(d: view mcnbt.Tag, mut e: Errs) -> Option<f32> {
+    if !is_number(d) {
+        e.raise({ => "Not a number" })
+        return .None
+    }
+    .Some(tag_float(d))
+}
+
+/// `Codec.DOUBLE`.
+fn dec_f64(d: view mcnbt.Tag, mut e: Errs) -> Option<f64> {
+    if !is_number(d) {
+        e.raise({ => "Not a number" })
+        return .None
+    }
+    .Some(match d {
+        .Float(v) => v.to_f64(),
+        .Double(v) => v,
+        _ => tag_long(d).to_f64(),
+    })
+}
+
+/// `Codec.BOOL`: any number but 0.
+fn dec_bool(d: view mcnbt.Tag, mut e: Errs) -> Option<bool> {
+    let v = dec_f64(d, mut e) ?? return .None
+    .Some(v != 0.0)
+}
+
+/// `Codec.intRange`.
+fn dec_int_in(d: view mcnbt.Tag, mut e: Errs, low: i32, high: i32) -> Option<i32> {
+    let v = dec_int(d, mut e) ?? return .None
+    if v < low || v > high {
+        e.raise({ => "Value $v outside of range [$low:$high]" })
+        return .None
+    }
+    .Some(v)
+}
+
+/// `ExtraCodecs.NON_NEGATIVE_INT`.
+fn dec_count(d: view mcnbt.Tag, mut e: Errs) -> Option<i32> {
+    let v = dec_int(d, mut e) ?? return .None
+    if v < 0 {
+        e.raise({ => "Value must be non-negative: $v" })
+        return .None
+    }
+    .Some(v)
+}
+
+/// `Codec.floatRange(0.0F, Float.MAX_VALUE)`, with Java's order of floats: -0.0 is under 0.0, NaN over everything.
+fn dec_f32_positive(d: view mcnbt.Tag, mut e: Errs) -> Option<f32> {
+    let v = dec_f32(d, mut e) ?? return .None
+    let bits = v.to_bits()
+    if (bits >> 31) != 0 || bits >= 0x7f80_0000 {
+        e.raise({ => "Value ${java_f32(v)} outside of range [0.0:3.4028235E38]" })
+        return .None
+    }
+    .Some(v)
+}
+
+/// `Codec.INT_STREAM` with `Util.fixedSize`: `n` ints, the first `n` of more as the partial result.
+@overflow(wrap)
+fn dec_ints(d: view mcnbt.Tag, mut e: Errs, n: u64) -> Option<Vec<i32>> {
+    if list_len(d) is .None {
+        e.raise({ => "Not a list" })
+        return .None
+    }
+    let out: Vec<i32> = []
+    let count: u64 = 0
+    let bad = false
+    each_entry(d, { x =>
+        if is_number(x) {
+            count += 1
+            if out.len() < n { if dec_int(x, mut e) is .Some(v) { out.push(v) } }
+        } else {
+            bad = true
+        }
+    })
+    if bad {
+        e.raise({ => "Some elements are not ints: ${d.to_snbt()}" })
+        return .None
+    }
+    if count != n { e.raise({ => "Input is not a list of $n ints" }) }
+    if count < n { return .None }
+    .Some(move out)
+}
+
+/// `BlockPos.CODEC`.
+fn dec_pos(d: view mcnbt.Tag, mut e: Errs) -> Option<Pos> {
+    let v = dec_ints(d, mut e, 3) ?? return .None
+    .Some(Pos { x: v[0], y: v[1], z: v[2] })
+}
+
+/// `UUIDUtil.CODEC`.
+fn dec_uuid(d: view mcnbt.Tag, mut e: Errs) -> Option<Uid> {
+    let v = dec_ints(d, mut e, 4) ?? return .None
+    .Some(Uid { most: pair(v[0], v[1]), least: pair(v[2], v[3]) })
+}
+
+fn pair(a: i32, b: i32) -> i64 { (a.to_i64() << 32) | (b.to_i64() & 0xffff_ffff) }
+
+// ---------- names ----------
+
+/// `Codec.STRING`.
+fn dec_str(d: view mcnbt.Tag, mut e: Errs) -> Option<str> {
+    if d is .String(s) { return .Some(s.clone()) }
+    e.raise({ => "Not a string" })
+    .None
+}
+
+/// One of `names`, by place (`StringRepresentable.fromEnum`).
+fn dec_name(d: view mcnbt.Tag, mut e: Errs, names: [str]) -> Option<u8> {
+    if d is .String(s) {
+        for i in 0..names.len() { if names[i] == s { return .Some(i.to_u8()) } }
+        e.raise({ => "Unknown element name: $s" })
+    } else {
+        e.raise({ => "Not a string" })
+    }
+    .None
+}
+
+/// One of `names`, by place (`ExtraCodecs.legacyEnum`).
+fn dec_legacy(d: view mcnbt.Tag, mut e: Errs, names: [str]) -> Option<u8> {
+    if d is .String(s) {
+        for i in 0..names.len() { if names[i] == s { return .Some(i.to_u8()) } }
+        e.raise({ => "No value with id: $s" })
+    } else {
+        e.raise({ => "Not a string" })
+    }
+    .None
+}
+
+fn id_char(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' }
+
+/// `Identifier.parse`: the whole `namespace:path`, or the message it throws.
+@overflow(wrap)
+fn parse_id(s: view str) -> Result<str, str> {
+    let n = s.len()
+    let colon = n
+    for i in 0..n {
+        if s.byte(i) == ':' {
+            colon = i
+            break
+        }
+    }
+    let space: str = if colon == n || colon == 0 { "minecraft" } else { s[0..colon].clone() }
+    let path: str = if colon == n { s.to_owned() } else { s[colon + 1..n].clone() }
+    let good = space != ".."
+    for i in 0..space.len() { if !id_char(space.byte(i)) { good = false } }
+    if !good { return .Err("Non [a-z0-9_.-] character in namespace of identifier: $space:$path") }
+    for i in 0..path.len() {
+        if !id_char(path.byte(i)) && path.byte(i) != '/' {
+            return .Err("Non [a-z0-9/._-] character in path of location: $space:$path")
+        }
+    }
+    .Ok("$space:$path")
+}
+
+/// `Identifier.CODEC`, and `ResourceKey.codec` of any registry.
+fn dec_id(d: view mcnbt.Tag, mut e: Errs) -> Option<str> {
+    let .String(s) = d else {
+        e.raise({ => "Not a string" })
+        return .None
+    }
+    match move parse_id(s) {
+        .Ok(id) => .Some(move id),
+        .Err(why) => {
+            e.raise({ => "Not a valid resource location: $s $why" })
+            .None
+        },
+    }
+}
+
+/// An entry of a built-in registry by name (`byNameCodec`, `holderByNameCodec`). `reg` counts as mcslot does.
+fn dec_entry(d: view mcnbt.Tag, mut e: Errs, reg: u8) -> Option<i32> {
+    let name = dec_id(d, mut e) ?? return .None
+    let id = mcslot.registry_find(reg, name)
+    if id is .None {
+        e.raise({ => "Unknown registry key in ResourceKey[minecraft:root / minecraft:${mcslot.registry_path(reg)}]: $name" })
+    }
+    id
+}
+
+/// A text component, kept as the network writes it. Of a bad one vanilla keeps what could be read.
+fn dec_text(d: view mcnbt.Tag, mut e: Errs) -> Option<mcslot.RawNbt> {
+    let got = mcslot.Component.from_nbt(CUSTOM_NAME, d)
+    if got is .Err(_) {
+        let _ = take_result(mut e, move got)
+        let kept = kept_text(d) ?? return .None
+        got = mcslot.Component.from_nbt(CUSTOM_NAME, kept)
+    }
+    if move got is .Ok(c) && c is .CustomName(t) { return .Some(t.clone()) }
+    .None
+}
+
+/// What vanilla keeps of a bad text.
+fn kept_text(d: view mcnbt.Tag) -> Option<mcnbt.Tag> {
+    let read = mctext.Component.read_nbt(mctext.Tag.from_mcnbt(d))
+    if read.value is .Some(c) { .Some(mctext.tag_to_mcnbt(c.to_nbt())) } else { .None }
+}
+
+/// `ItemStack.CODEC`.
+fn dec_stack(d: view mcnbt.Tag, mut e: Errs) -> Option<mcslot.ItemStack> { take_result(mut e, mcslot.ItemStack.from_nbt(d)) }
+
+// ---------- Java's numbers in text ----------
+
+/// `Double.toString`.
+@overflow(wrap)
+fn java_f64(v: f64) -> str {
+    let s = mcnbt.Tag.Double(v).to_snbt()
+    s[0..s.len() - 1].clone()
+}
+
+/// `Float.toString`.
+@overflow(wrap)
+fn java_f32(v: f32) -> str {
+    let s = mcnbt.Tag.Float(v).to_snbt()
+    s[0..s.len() - 1].clone()
+}

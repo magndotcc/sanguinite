@@ -1,0 +1,282 @@
+// Ported from Calcite (MIT)
+// What sculk sensors, calibrated sensors and shriekers do with vibrations.
+namespace mctile
+
+/// A game event as a listener learns of it.
+@derive(Copy)
+pub struct Heard {
+    /// The event, its registry id (`event_id`).
+    pub event: u8
+    /// Where it was made.
+    pub at: Vec3
+    /// The entity that made it, and who shot that if it is a projectile.
+    pub source: Option<Uid> = .None
+    pub owner: Option<Uid> = .None
+    /// The state of the block it is about.
+    pub state: Option<u32> = .None
+    /// Whether that entity is a spectator.
+    pub spectator: bool = false
+    /// `isSteppingCarefully`.
+    pub careful: bool = false
+    /// `dampensVibrations`.
+    pub damped: bool = false
+}
+
+/// How far this type of block entity hears; none for one that does not (`getListenerRadius`).
+pub fn Kind.hears(k: Kind) -> Option<i32> {
+    match k {
+        .SculkSensor | .SculkShrieker | .SculkCatalyst => .Some(8),
+        .CalibratedSculkSensor => .Some(16),
+        _ => .None,
+    }
+}
+
+fn Tiles.sensor(t: Tiles, i: u32) -> Sensor { if t.cells[i.to_u64()].e.data is .Sensor(x) { x.get() } else { Sensor {} } }
+
+fn Tiles.set_sensor(mut t: Tiles, i: u32, s: Sensor) { t.cells[i.to_u64()].e.data = .Sensor(Box.new(s)) }
+
+/// The sensor or shrieker at `p` is in reach of a game event (`VibrationSystem.Listener.handleGameEvent`). Whether it
+/// takes the event. Catalysts hear only deaths: see `feed_catalyst`.
+pub fn hear<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, h: Heard) -> bool {
+    Level.swap_tiles(mut l, mut spare)
+    let took = false
+    if spare.find(p) is .Some(i) {
+        if spare.cells[i.to_u64()].e.data is .Sensor(_) { took = take_vibration(mut l, d, mut spare, i, h) }
+    }
+    Level.swap_tiles(mut l, mut spare)
+    took
+}
+
+fn take_vibration<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32, h: Heard) -> bool {
+    let p = t.cells[i.to_u64()].e.pos
+    let state = t.cells[i.to_u64()].e.state
+    let s = t.sensor(i)
+    let shrieks = t.cells[i.to_u64()].e.kind == .SculkShrieker
+    if s.listener.current is .Some(_) || h.event.to_u64() >= t.facts.events.len() { return false }
+    let tags = t.facts.events[h.event.to_u64()]
+    if (tags & (if shrieks { HEARD_BY_SHRIEKERS } else { HEARD })) == 0 { return false }
+    if h.source is .Some(who) {
+        if h.spectator { return false }
+        if h.careful && (tags & QUIET_WHEN_CAREFUL) != 0 {
+            if !shrieks { Level.stepped_past(mut l, who) }
+            return false
+        }
+        if h.damped { return false }
+    }
+    if h.state is .Some(about) { if (t.facts.marks_of(about) & SOFT) != 0 { return false } }
+    let bits = t.facts.bits_of(state)
+    let frequency = event_frequency(h.event)
+    if shrieks {
+        if (bits & ON) != 0 { return false }
+        let source = h.source ?? return false
+        if Level.culprit(mut l, source) is .None { return false }
+    } else {
+        if t.cells[i.to_u64()].e.kind == .CalibratedSculkSensor {
+            let back = opposite((bits & FACING).to_u8())
+            Level.swap_tiles(mut l, mut t)
+            let wanted = Level.signal(l, p.step(back, 1), back)
+            Level.swap_tiles(mut l, mut t)
+            if wanted != 0 && wanted != frequency { return false }
+        }
+        if block_of(h.at) == p {
+            let name = GAME_EVENTS[h.event.to_u64()].0
+            if name == "minecraft:block_destroy" || name == "minecraft:block_place" { return false }
+        }
+        if frequency == 0 || (bits & ON) == 0 { return false }
+    }
+    if is_muffled(l, t, h.at, p) { return false }
+    let far = p.middle().square_to(h.at).sqrt().to_f32()
+    let new = Vibration { event: h.event, distance: far, at: h.at, source: h.source, owner: h.owner }
+    let now = Level.time(l)
+    if s.listener.candidate is .Some(old) {
+        if now != s.listener.heard_at { return true }
+        if new.distance > old.distance || new.distance == old.distance && frequency <= event_frequency(old.event) { return true }
+    }
+    s.listener.candidate = .Some(new)
+    s.listener.heard_at = now
+    t.set_sensor(i, s)
+    t.wake(i)
+    true
+}
+
+/// `isOccluded`: whether blocks that stop vibrations (wool) are in every way there.
+@overflow(wrap)
+fn is_muffled<L: Level>(l: L, t: Tiles, from: Vec3, to: Pos) -> bool {
+    let a = block_of(from).middle()
+    let nudge = 1.0e-5f32.to_f64()
+    for dir in 0u8..6 {
+        let start = a
+        match dir {
+            0 => start.y -= nudge,
+            1 => start.y += nudge,
+            2 => start.z -= nudge,
+            3 => start.z += nudge,
+            4 => start.x -= nudge,
+            _ => start.x += nudge,
+        }
+        if !is_blocked(l, t, start, to.middle()) { return false }
+    }
+    true
+}
+
+fn lerp(part: f64, a: f64, b: f64) -> f64 { a + part * (b - a) }
+
+fn sign_of(v: f64) -> i32 { if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 } }
+
+/// Steps to the next block border along one axis: how far apart they are, and where the first is.
+fn border_steps(from: f64, way: f64) -> (f64, f64) {
+    let sign = sign_of(way)
+    let step = if sign == 0 { 1.7976931348623157e308 } else { sign.to_f64() / way }
+    let part = from - from.floor()
+    (step, step * (if sign > 0 { 1.0 - part } else { part }))
+}
+
+/// `isBlockInLine` for blocks that stop vibrations.
+@overflow(wrap)
+fn is_blocked<L: Level>(l: L, t: Tiles, from: Vec3, to: Vec3) -> bool {
+    let start = Vec3 { x: lerp(-1.0e-7, from.x, to.x), y: lerp(-1.0e-7, from.y, to.y), z: lerp(-1.0e-7, from.z, to.z) }
+    let end = Vec3 { x: lerp(-1.0e-7, to.x, from.x), y: lerp(-1.0e-7, to.y, from.y), z: lerp(-1.0e-7, to.z, from.z) }
+    let p = block_of(start)
+    let way = Vec3 { x: end.x - start.x, y: end.y - start.y, z: end.z - start.z }
+    let (dx, x) = border_steps(start.x, way.x)
+    let (dy, y) = border_steps(start.y, way.y)
+    let (dz, z) = border_steps(start.z, way.z)
+    // No listener hears further than 16 blocks.
+    for _ in 0..200u64 {
+        if (t.facts.marks_of(Level.state(l, p)) & STOPS_VIBRATIONS) != 0 { return true }
+        if x > 1.0 && y > 1.0 && z > 1.0 { return false }
+        if x < y && x < z {
+            p.x += sign_of(way.x)
+            x += dx
+        } else if x >= y && y < z {
+            p.y += sign_of(way.y)
+            y += dy
+        } else {
+            p.z += sign_of(way.z)
+            z += dz
+        }
+    }
+    false
+}
+
+/// `VibrationSystem.Ticker.tick`.
+@overflow(wrap)
+fn tick_sensor<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let p = t.cells[i.to_u64()].e.pos
+    let s = t.sensor(i)
+    if s.listener.current is .None {
+        let .Some(next) = s.listener.candidate else { return true }
+        if s.listener.heard_at >= Level.time(l) { return false }
+        s.listener.current = .Some(next)
+        s.listener.delay = next.distance.floor().to_i32()
+        let _ = Level.trail(mut l, next.at, p.middle(), s.listener.delay, .None)
+        t.set_sensor(i, s)
+        changed_one(mut l, mut t, i)
+        if !t.holds(i, p) { return true }
+        s.listener.candidate = .None
+        s.listener.heard_at = -1
+        t.set_sensor(i, s)
+    }
+    let .Some(v) = s.listener.current else { return true }
+    let changed = s.listener.delay > 0
+    if s.listener.reload {
+        let part = 1.0 - s.listener.delay.to_f64() / v.distance.floor().to_i32().to_f64()
+        let to = p.middle()
+        let at = Vec3 { x: lerp(part, v.at.x, to.x), y: lerp(part, v.at.y, to.y), z: lerp(part, v.at.z, to.z) }
+        if Level.trail(mut l, at, to, s.listener.delay, .None) { s.listener.reload = false }
+    }
+    s.listener.delay = if s.listener.delay > 0 { s.listener.delay - 1 } else { 0 }
+    t.set_sensor(i, s)
+    if s.listener.delay <= 0 {
+        changed = Level.neighbors_tick(l, p)
+        if changed {
+            receive(mut l, d, mut t, i, v)
+            if !t.holds(i, p) { return true }
+            s = t.sensor(i)
+            s.listener.current = .None
+            t.set_sensor(i, s)
+        }
+    }
+    if changed { changed_one(mut l, mut t, i) }
+    false
+}
+
+/// `onReceiveVibration`.
+@overflow(wrap)
+fn receive<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32, v: Vibration) {
+    let p = t.cells[i.to_u64()].e.pos
+    let state = t.cells[i.to_u64()].e.state
+    if t.cells[i.to_u64()].e.kind == .SculkShrieker {
+        let who = v.source ?? return
+        if v.owner is .Some(o) { who = o }
+        let player = Level.culprit(mut l, who) ?? return
+        shriek(mut l, d, mut t, i, player)
+        return
+    }
+    if (t.facts.bits_of(state) & ON) == 0 { return }
+    let frequency = event_frequency(v.event)
+    t.set_sensor(i, Sensor { value: frequency, ..t.sensor(i) })
+    let range = t.cells[i.to_u64()].e.kind.hears() ?? 8
+    let far = block_of(v.at).square_to(p).sqrt().to_f32()
+    let power = 15 - (15.0 / range.to_f64() * far.to_f64()).floor().to_i32()
+    Level.swap_tiles(mut l, mut t)
+    Level.activate_sensor(mut l, p, state, if power < 1 { 1 } else { power }, frequency, v.source)
+    Level.swap_tiles(mut l, mut t)
+}
+
+// ---------- shriekers ----------
+
+/// `canRespond`.
+fn answers<L: Level>(mut l: L, t: Tiles, p: Pos, state: u32) -> bool { (t.facts.bits_of(state) & ALSO) != 0 && !Level.asks(l, p, .Peaceful) && Level.asks(l, p, .WardensSpawn) }
+
+/// `tryShriek`.
+fn shriek<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32, player: Uid) {
+    let p = t.cells[i.to_u64()].e.pos
+    let state = t.cells[i.to_u64()].e.state
+    if (t.facts.bits_of(state) & ON) != 0 { return }
+    let s = t.sensor(i)
+    s.value = 0
+    t.set_sensor(i, s)
+    if answers(mut l, t, p, state) {
+        s.value = Level.warn(mut l, p, player) ?? return
+        t.set_sensor(i, s)
+    }
+    let _ = tell_state(mut l, mut t, p, with_flag(d, state, "shrieking", true), 2)
+    Level.schedule(mut l, p, t.facts.block_of(state), 90)
+    Level.level_event(mut l, 3007, p, 0)
+    Level.swap_tiles(mut l, mut t)
+    if Level.body(mut l, player) is .Some(b) { Level.entity_event(mut l, b.id, p, "shriek", .None) }
+    Level.swap_tiles(mut l, mut t)
+}
+
+/// A player steps on the shrieker here (`stepOn`), or it hears them.
+pub fn step_on_shrieker<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, player: Uid) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.kind == .SculkShrieker { shriek(mut l, d, mut spare, i, player) } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+const WARDEN_SOUNDS: [str; 4] = ["entity.warden.nearby_close", "entity.warden.nearby_closer", "entity.warden.nearby_closest", "entity.warden.listening_angry"]
+
+/// The shrieker here is done shrieking: a warden comes, or warns (`tryRespond`).
+pub fn answer_shriek<L: Level>(mut l: L, mut spare: Tiles, p: Pos) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.kind == .SculkShrieker { respond(mut l, spare, i) } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+@overflow(wrap)
+fn respond<L: Level>(mut l: L, t: Tiles, i: u32) {
+    let p = t.cells[i.to_u64()].e.pos
+    let warning = t.sensor(i).value
+    if warning <= 0 || !answers(mut l, t, p, t.cells[i.to_u64()].e.state) { return }
+    if warning < 4 || !Level.spawn_warden(mut l, p) {
+        if warning < 5 {
+            let x = p.x + next_int(mut l, 21) - 10
+            let y = p.y + next_int(mut l, 21) - 10
+            let z = p.z + next_int(mut l, 21) - 10
+            Level.sound(mut l, Vec3 { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }, WARDEN_SOUNDS[(warning - 1).to_u64()], 5.0f32, 1.0f32)
+        }
+    }
+    Level.darken(mut l, p.middle())
+}

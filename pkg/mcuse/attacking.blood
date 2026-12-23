@@ -1,0 +1,385 @@
+// A player hits something: strength, critical and sweeping hits, knockback, maces and what enchantments add.
+namespace mcuse
+
+const C_MIN_CHARGE: i32 = 7
+const C_DAMAGE_TYPE: i32 = 8
+const C_WEAPON: i32 = 29
+const C_ATTACK_RANGE: i32 = 30
+const C_PIERCING: i32 = 38
+
+/// How a client's attack ended.
+@derive(Copy, Eq)
+pub enum Clicked {
+    Done
+    /// Too far, too early or gone: nothing happens.
+    Nothing
+    /// No client asks for this: the player is to be thrown out (`multiplayer.disconnect.invalid_entity_attacked`).
+    Cheated
+}
+
+/// `handleAttack`: a client says that its player hit the entity in slot `j`, with vanilla's checks of that.
+pub fn attack_click<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64) -> Clicked {
+    if user(w, i).mode == MODE_SPECTATOR { return .Nothing }
+    let s = held(w, i, MAIN_HAND)
+    if !in_attack_range(w, es, i, s, es.hot[j].bb, 3.0) || mcitem.has_component(s, C_PIERCING) { return .Nothing }
+    let t = es.hot[j].type_id
+    if t == mcentity.TYPE_ITEM || t == mcentity.TYPE_EXPERIENCE_ORB || i == j || mcentity.is_arrow(t) { return .Cheated }
+    if !charged_enough(es, w, i, 5) { return .Nothing }
+    attack(mut w, mut es, mut env, i, j)
+    .Done
+}
+
+/// `getAttackRangeWith`.
+fn range_of(es: mcentity.Entities, i: u64, s: mcslot.ItemStack) -> mcslot.AttackRange {
+    if mcitem.component_of(s, C_ATTACK_RANGE) is .Some(mcslot.Component.AttackRange(r)) { return r }
+    let far = mcentity.attr(es, i, mcentity.ATTR_ENTITY_INTERACTION_RANGE).to_f32()
+    mcslot.AttackRange { min_reach: 0.0f32, max_reach: far, min_creative_reach: 0.0f32, max_creative_reach: far, hitbox_margin: 0.0f32, mob_factor: 1.0f32 }
+}
+
+/// `AABB.distanceToSqr`.
+fn box_distance_sqr(b: mcphys.Aabb, p: mcphys.Vec3) -> f64 {
+    let x = std.num.max(std.num.max(b.min_x - p.x, p.x - b.max_x), 0.0)
+    let y = std.num.max(std.num.max(b.min_y - p.y, p.y - b.max_y), 0.0)
+    let z = std.num.max(std.num.max(b.min_z - p.z, p.z - b.max_z), 0.0)
+    x * x + y * y + z * z
+}
+
+/// `isWithinAttackRange`.
+pub fn in_attack_range<W: Host>(w: W, es: mcentity.Entities, i: u64, s: mcslot.ItemStack, box: mcphys.Aabb, more: f64) -> bool {
+    let r = range_of(es, i, s)
+    let own = endless(w, i)
+    let eye = mcphys.Vec3 { x: es.hot[i].x, y: mcentity.eye_y(es, i), z: es.hot[i].z }
+    let far = box_distance_sqr(box, eye).sqrt()
+    let least = (if own { r.min_creative_reach } else { r.min_reach }) - r.hitbox_margin
+    let most = (if own { r.max_creative_reach } else { r.max_reach }) + r.hitbox_margin
+    far >= least.to_f64() - more && far <= most.to_f64() + more
+}
+
+/// `isWithinEntityInteractionRange`.
+pub fn in_entity_range(es: mcentity.Entities, i: u64, box: mcphys.Aabb, more: f64) -> bool {
+    let eye = mcphys.Vec3 { x: es.hot[i].x, y: mcentity.eye_y(es, i), z: es.hot[i].z }
+    let far = mcentity.attr(es, i, mcentity.ATTR_ENTITY_INTERACTION_RANGE) + more
+    box_distance_sqr(box, eye) < far * far
+}
+
+/// `getCurrentItemAttackStrengthDelay`: ticks from one full hit to the next.
+pub fn attack_delay(es: mcentity.Entities, i: u64) -> f32 { (1.0 / mcentity.attr(es, i, mcentity.ATTR_ATTACK_SPEED) * 20.0).to_f32() }
+
+/// `getAttackStrengthScale`.
+pub fn attack_strength<W: Host>(w: W, es: mcentity.Entities, i: u64, part: f32) -> f32 { std.num.clamp((user(w, i).since_attack.to_f32() + part) / attack_delay(es, i), 0.0f32, 1.0f32) }
+
+/// `!cannotAttackWithItem`.
+pub fn charged_enough<W: Host>(es: mcentity.Entities, w: W, i: u64, spare: i32) -> bool {
+    let .Some(mcslot.Component.MinimumAttackCharge(want)) = mcitem.component_of(held(w, i, MAIN_HAND), C_MIN_CHARGE) else { return true }
+    !(want > 0.0f32 && (user(w, i).since_attack + spare).to_f32() / attack_delay(es, i) < want)
+}
+
+fn restart_strength<W: Host>(mut w: W, i: u64) {
+    let us = Users.new()
+    w.swap_users(mut us)
+    let n = us.at(i)
+    us.list[n].since_attack = 0
+    w.swap_users(mut us)
+}
+
+/// `isAutoSpinAttack`: a riptide trident carries them.
+fn spinning(es: mcentity.Entities, i: u64) -> bool { es.cold[i].living.spin_attack > 0 }
+
+/// `getWeaponItem`.
+fn weapon_of<W: Host>(w: W, es: mcentity.Entities, i: u64) -> mcslot.ItemStack {
+    if spinning(es, i) && !user(w, i).spin_item.is_empty() { user(w, i).spin_item.clone() } else { held(w, i, MAIN_HAND).to_owned() }
+}
+
+/// `MaceItem.canSmashAttack`.
+fn can_smash(es: mcentity.Entities, i: u64) -> bool { es.hot[i].fall > 1.5 && es.hot[i].flags & mcentity.FLAG_FALL_FLYING == 0 }
+
+/// `ItemStack.getDamageSource`: the damage type of a hit with this.
+fn damage_kind(k: Lore, es: mcentity.Entities, i: u64, s: mcslot.ItemStack) -> i32 {
+    if mcitem.component_of(s, C_DAMAGE_TYPE) is .Some(mcslot.Component.DamageType(id)) { return id }
+    if !s.is_empty() && kind_of(k, s) is .Mace && can_smash(es, i) { mcentity.DMG_MACE_SMASH } else { mcentity.DMG_PLAYER_ATTACK }
+}
+
+/// A number of a hit by `i` on `j` that enchantments change.
+fn hit_value<W: mcentity.World + Host>(w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64, weapon: mcslot.ItemStack, damage: i32, kind: mcitem.ValueKind, v: f32) -> f32 {
+    if !enchanted(weapon) { return v }
+    let c = Cast { this: .Some(j), attacker: .Some(i), direct: .Some(i) }
+    let scene = scene_of(w, es, c)
+    scene.damage = .Some(mcitem.DamageInfo { kind: damage, direct: true })
+    let a = spell(w, es, env, c)
+    let out = w.lore().b.in_hit(w.lore().d, w.lore().g, mut a, mut scene, weapon, kind, v)
+    a.end().settle(mut es, mut env, c)
+    out
+}
+
+/// `EnchantmentHelper.doPostAttackEffectsWithItemSource`.
+fn after_hit<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64, weapon: mcslot.ItemStack, damage: i32) {
+    let c = Cast { this: .Some(j), attacker: .Some(i), direct: .Some(i) }
+    let scene = scene_of(w, es, c)
+    scene.damage = .Some(mcitem.DamageInfo { kind: damage, direct: true })
+    let a = spell(w, es, env, c)
+    w.lore().b.post_attack(w.lore().d, w.lore().g, mut a, mut scene, .Some(weapon.clone()), false)
+    let out = a.end()
+    out.settle(mut es, mut env, c)
+    carry_out(mut w, mut es, mut env, c, out.deeds)
+}
+
+/// `postPiercingAttack`.
+fn after_thrust<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64) {
+    let weapon = weapon_of(w, es, i)
+    if !enchanted(weapon) { return }
+    let c = Cast { this: .Some(i) }
+    let scene = scene_of(w, es, c)
+    let a = spell(w, es, env, c)
+    w.lore().b.post_piercing(w.lore().d, w.lore().g, mut a, mut scene, weapon)
+    let out = a.end()
+    out.settle(mut es, mut env, c)
+    carry_out(mut w, mut es, mut env, c, out.deeds)
+}
+
+/// `Entity.isAttackable`.
+fn attackable(t: u16) -> bool {
+    if mcentity.is_arrow(t) { return mcentity.type_has_tag(t, mcentity.TAG_REDIRECTABLE_PROJECTILE) }
+    t != mcentity.TYPE_EXPERIENCE_ORB && t != mcentity.TYPE_EYE_OF_ENDER && t != mcentity.TYPE_FIREWORK_ROCKET && t != mcentity.TYPE_ITEM && t != mcentity.TYPE_FALLING_BLOCK
+}
+
+/// `cannotAttack`: what hangs on blocks takes the hit in its own way.
+fn cannot_attack<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64) -> bool {
+    let t = es.hot[j].type_id
+    if !attackable(t) { return true }
+    let me = es.hot[i].entity_id
+    let allowed = w.may_interact(me, mcphys.floor(es.hot[j].x), mcphys.floor(es.hot[j].y), mcphys.floor(es.hot[j].z))
+    match t {
+        mcentity.TYPE_ITEM_FRAME | mcentity.TYPE_GLOW_ITEM_FRAME | mcentity.TYPE_PAINTING | mcentity.TYPE_LEASH_KNOT => !allowed || mcentity.hurt(mut es, mut w, mut env, j, mcentity.Damage.by(mcentity.DMG_PLAYER_ATTACK, 0.0f32, es.at(i)))
+        mcentity.TYPE_ARMOR_STAND => !allowed
+        _ => false
+    }
+}
+
+/// `Player.attack`: the player in entity slot `i` hits `j` with what they hold.
+pub fn attack<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64) {
+    if cannot_attack(mut w, mut es, mut env, i, j) { return }
+    let base = if spinning(es, i) { user(w, i).spin_damage } else { mcentity.attr(es, i, mcentity.ATTR_ATTACK_DAMAGE).to_f32() }
+    let weapon = weapon_of(w, es, i)
+    let kind = damage_kind(w.lore(), es, i, weapon)
+    let strength = attack_strength(w, es, i, 0.5f32)
+    let magic = strength * (hit_value(w, mut es, mut env, i, j, weapon, kind, .Damage, base) - base)
+    base *= 0.2f32 + strength * strength * 0.8f32
+    restart_strength(mut w, i)
+    if !turned_back(mut w, mut es, env, i, j) {
+        if base > 0.0f32 || magic > 0.0f32 { strike(mut w, mut es, mut env, i, j, weapon, kind, strength, base, magic) }
+        after_thrust(mut w, mut es, mut env, i)
+    }
+}
+
+/// The hit itself, once it is known how strong it is.
+fn strike<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64, weapon: mcslot.ItemStack, kind: i32, strength: f32, base0: f32, magic: f32) {
+    let base = base0
+    let him = es.at(j)
+    let full = strength > 0.9f32
+    let running = es.hot[i].flags & mcentity.FLAG_SPRINTING != 0
+    let shoves = running && full
+    if shoves { attack_sound(mut w, es, i, "knockback") }
+    if !weapon.is_empty() && kind_of(w.lore(), weapon) is .Mace { base += smash_bonus(w, mut es, mut env, i, j, weapon, kind) }
+    let critical = full && can_crit(w, es, i, j)
+    if critical { base *= 1.5f32 }
+    let total = base + magic
+    let sweeps = full && !critical && !shoves && can_sweep(w, es, i)
+    let living = mcentity.is_living(es, j)
+    let health = if living { es.cold[j].living.health } else { 0.0f32 }
+    let moved = (es.hot[j].vx, es.hot[j].vy, es.hot[j].vz)
+    if !mcentity.hurt(mut es, mut w, mut env, j, mcentity.Damage.by(kind, total, es.at(i))) {
+        attack_sound(mut w, es, i, "nodamage")
+        return
+    }
+    // The hit may have taken it out of the world at once.
+    let there = es.slot(him) is .Some(_)
+    if there { shove(mut w, mut es, mut env, i, j, weapon, kind, if shoves { 0.5f32 } else { 0.0f32 }, moved) }
+    if sweeps && there { sweep(mut w, mut es, mut env, i, j, weapon, kind, base, strength) }
+    if critical {
+        attack_sound(mut w, es, i, "crit")
+        w.told(.Crit { player: es.hot[i].entity_id, entity: him_id(es, him), magic: false })
+    }
+    if !critical && !sweeps { attack_sound(mut w, es, i, if full { "strong" } else { "weak" }) }
+    if magic > 0.0f32 { w.told(.Crit { player: es.hot[i].entity_id, entity: him_id(es, him), magic: true }) }
+    if !there { return }
+    mcentity.set_last_hurt_mob(mut es, i, j)
+    item_hit(mut w, mut es, mut env, i, 0, j, weapon, kind, true)
+    if living { count_damage(mut w, es, i, j, health) }
+    exhaust(mut es, w, i, 0.1f32)
+}
+
+fn him_id(es: mcentity.Entities, h: mcentity.Handle) -> i32 { mcentity.entity_id_of(es, h) }
+
+/// `playServerSideSound`.
+fn attack_sound<W: Host>(mut w: W, es: mcentity.Entities, i: u64, how: str) { play_here(mut w, es, i, "entity.player.attack.${how}", SOURCE_PLAYERS, 1.0f32, 1.0f32) }
+
+/// `canCriticalAttack`.
+fn can_crit<W: mcentity.World + mcphys.BlockAccess>(w: W, es: mcentity.Entities, i: u64, j: u64) -> bool {
+    es.hot[i].fall > 0.0 && !es.hot[i].on_ground && !mcentity.on_climbable(es, w, i) && es.hot[i].water <= 0.0 && !mcentity.has_effect(es, i, mcentity.EFFECT_BLINDNESS)
+        && !mcentity.is_passenger(es, i) && mcentity.is_living(es, j) && es.hot[i].flags & mcentity.FLAG_SPRINTING == 0
+}
+
+/// The end of `isSweepAttack`: who walks slowly on the ground with a sword.
+fn can_sweep<W: Host>(w: W, es: mcentity.Entities, i: u64) -> bool {
+    if !es.hot[i].on_ground { return false }
+    let fast = mcentity.attr(es, i, mcentity.ATTR_MOVEMENT_SPEED).to_f32().to_f64() * 2.5
+    let (x, z) = (es.hot[i].known_x, es.hot[i].known_z)
+    x * x + z * z < fast * fast && mcdata.item_tag_contains(w.lore().d, "minecraft:swords", held(w, i, MAIN_HAND).item_id.to_u16())
+}
+
+/// `causeExtraKnockback` with `getKnockback`. `moved` is how the target moved before the hit.
+fn shove<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64, weapon: mcslot.ItemStack, kind: i32, more: f32, moved: (f64, f64, f64)) {
+    let power = hit_value(w, mut es, mut env, i, j, weapon, kind, .Knockback, mcentity.attr(es, i, mcentity.ATTR_ATTACK_KNOCKBACK).to_f32()) / 2.0f32 + more
+    push_away(mut w, mut es, env, i, j, power, moved)
+}
+
+/// `causeExtraKnockback`.
+fn push_away<W: Host>(mut w: W, mut es: mcentity.Entities, env: mcentity.Env, i: u64, j: u64, power: f32, moved: (f64, f64, f64)) {
+    if power > 0.0f32 {
+        mcentity.extra_knockback(mut es, env, i, j, power)
+        mcentity.set_sprinting(mut es, i, false)
+    }
+    // A player's client moves by itself: it is told at once, and here the push never was.
+    let who: Option<u64> = if es.hot[j].type_id == mcentity.PLAYER_TYPE_ID { .Some(j) } else { mcentity.controlling_player(es, j) }
+    if who is .Some(p) {
+        if !es.hot[j].hurt_marked { return }
+        w.told(.Motion { player: es.hot[p].entity_id, entity: es.hot[j].entity_id, x: es.hot[j].vx, y: es.hot[j].vy, z: es.hot[j].vz })
+        es.hot[j].hurt_marked = false
+        es.hot[j].vx = moved.0
+        es.hot[j].vy = moved.1
+        es.hot[j].vz = moved.2
+    }
+}
+
+/// `doSweepAttack`: everybody else near the one who was hit.
+fn sweep<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64, weapon: mcslot.ItemStack, kind: i32, base: f32, strength: f32) {
+    attack_sound(mut w, es, i, "sweep")
+    let swept = 1.0f32 + mcentity.attr(es, i, mcentity.ATTR_SWEEPING_DAMAGE_RATIO).to_f32() * base
+    let near: Vec<mcentity.Handle> = []
+    es.in_box(es.hot[j].bb.inflate(1.0, 0.25, 1.0), mut near)
+    let a = (es.hot[i].y_rot * DEG).to_f64()
+    let (sin, cos) = (env.sin.sin(a), env.sin.cos(a))
+    for h in near {
+        let n = es.slot(h) ?? continue
+        if n == i || n == j || !mcentity.is_living(es, n) || mcentity.allied(es, w, i, n) || is_marker(es, n) || mcentity.dist_sqr(es, i, n) >= 9.0 { continue }
+        let dealt = hit_value(w, mut es, mut env, i, n, weapon, kind, .Damage, swept) * strength
+        if !mcentity.hurt(mut es, mut w, mut env, n, mcentity.Damage.by(kind, dealt, es.at(i))) || es.slot(h) is .None { continue }
+        mcentity.knockback(mut es, n, 0.4f32.to_f64(), sin.to_f64(), -cos.to_f64())
+        after_hit(mut w, mut es, mut env, i, n, weapon_of(w, es, i), kind)
+    }
+    w.told(.Particles { particle: "sweep_attack", x: es.hot[i].x - sin.to_f64(), y: middle_y(es, i), z: es.hot[i].z + cos.to_f64(), count: 0, dx: -sin.to_f64(), dy: 0.0, dz: cos.to_f64(), speed: 0.0 })
+}
+
+/// An armour stand that is only a marker.
+fn is_marker(es: mcentity.Entities, i: u64) -> bool { es.hot[i].type_id == mcentity.TYPE_ARMOR_STAND && es.cold[i].data.flag(15, 16) }
+
+/// `getY(0.5)`.
+fn middle_y(es: mcentity.Entities, i: u64) -> f64 { es.hot[i].y + es.hot[i].height.to_f64() * 0.5 }
+
+/// `itemAttackInteraction`: what the item does, then the enchantments, then its wear.
+fn item_hit<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, slot: u64, j: u64, weapon: mcslot.ItemStack, kind: i32, hurt: bool) {
+    let living = mcentity.is_living(es, j)
+    let mace = !weapon.is_empty() && kind_of(w.lore(), weapon) is .Mace
+    let arm: Option<mcslot.Weapon> = match mcitem.component_of(weapon, C_WEAPON) { .Some(mcslot.Component.Weapon(x)) => .Some(x), _ => .None }
+    if living && !weapon.is_empty() {
+        if mace { smash(mut w, mut es, env, i, j) }
+        if arm is .Some(_) { count_use(mut w, es, i, weapon.item_id) }
+    }
+    if hurt { after_hit(mut w, mut es, mut env, i, j, weapon, kind) }
+    if !living || weapon.is_empty() { return }
+    let .Some(x) = arm else { return }
+    if mace && can_smash(es, i) { mcentity.reset_fall(mut es, i) }
+    // A trident thrown with riptide is the one in the hand, unless they have changed it since.
+    if gear_at(w, es, i, slot).item_id == weapon.item_id { wear_as(mut w, mut es, mut env, i, slot, 0, x.item_damage_per_attack) }
+}
+
+/// `damageStatsAndHearts`.
+fn count_damage<W: Host>(mut w: W, es: mcentity.Entities, i: u64, j: u64, health: f32) {
+    let dealt = health - es.cold[j].living.health
+    w.told(.Custom { player: es.hot[i].entity_id, stat: "damage_dealt", count: (dealt * 10.0f32 + 0.5f32).floor().to_i32_sat() })
+    if dealt > 2.0f32 {
+        w.told(.Particles { particle: "damage_indicator", x: es.hot[j].x, y: middle_y(es, j), z: es.hot[j].z, count: (dealt.to_f64() * 0.5).to_i32_sat(), dx: 0.1, dy: 0.0, dz: 0.1, speed: 0.2 })
+    }
+}
+
+/// `deflectProjectile`.
+fn turned_back<W: Host>(mut w: W, mut es: mcentity.Entities, env: mcentity.Env, i: u64, j: u64) -> bool {
+    let t = es.hot[j].type_id
+    if !mcentity.type_has_tag(t, mcentity.TAG_REDIRECTABLE_PROJECTILE) || !mcentity.is_projectile(t) || !mcentity.strike_projectile(mut es, env, j, es.at(i)) { return false }
+    attack_sound(mut w, es, i, "nodamage")
+    true
+}
+
+// ---- maces ----
+
+/// `MaceItem.getAttackDamageBonus`.
+fn smash_bonus<W: mcentity.World + Host>(w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, j: u64, weapon: mcslot.ItemStack, kind: i32) -> f32 {
+    if !can_smash(es, i) { return 0.0f32 }
+    let far = es.hot[i].fall
+    let more = if far <= 3.0 { 4.0 * far } else if far <= 8.0 { 12.0 + 2.0 * (far - 3.0) } else { 22.0 + far - 8.0 }
+    (more + hit_value(w, mut es, mut env, i, j, weapon, kind, .SmashDamage, 0.0f32).to_f64() * far).to_f32()
+}
+
+/// `MaceItem.hurtEnemy`: the fall is broken and everybody near is thrown back.
+fn smash<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, env: mcentity.Env, i: u64, j: u64) {
+    if !can_smash(es, i) { return }
+    es.hot[i].vy = 0.01f32.to_f64()
+    es.cold[i].living.impulse_y = .Some(match es.cold[i].living.impulse_y { .Some(y) => if y <= es.hot[i].y { y } else { es.hot[i].y }, .None => es.hot[i].y })
+    es.cold[i].living.impulse_grace = std.num.max(es.cold[i].living.impulse_grace, 40)
+    let me = es.hot[i].entity_id
+    w.told(.Motion { player: me, entity: me, x: es.hot[i].vx, y: es.hot[i].vy, z: es.hot[i].vz })
+    let heavy = es.hot[i].fall > 5.0
+    let sound = if !es.hot[j].on_ground { "smash_air" } else if heavy { "smash_ground_heavy" } else { "smash_ground" }
+    if !es.hot[i].silent { play_here(mut w, es, i, "item.mace.${sound}", SOURCE_PLAYERS, 1.0f32, 1.0f32) }
+    let on = mcentity.on_pos(es, w, j, 1.0e-5f32)
+    w.emit(.LevelEvent { event: 2013, x: on.0, y: on.1, z: on.2, data: 750 })
+    let near: Vec<mcentity.Handle> = []
+    es.in_box(es.hot[j].bb.inflate(3.5, 3.5, 3.5), mut near)
+    for h in near {
+        let n = es.slot(h) ?? continue
+        if n == i || n == j || !mcentity.is_living(es, n) || is_marker(es, n) || es.cold[n].living.spectator || es.cold[n].living.creative && es.cold[n].living.flying { continue }
+        if mcentity.allied(es, w, i, n) || mcentity.is_tamable(es.hot[n].type_id) && es.cold[n].mob.tame && es.cold[n].mob.owner == es.at(j) || mcentity.dist_sqr(es, j, n) > 12.25 { continue }
+        let to = mcphys.Vec3 { x: es.hot[n].x - es.hot[j].x, y: es.hot[n].y - es.hot[j].y, z: es.hot[n].z - es.hot[j].z }
+        let power = (3.5 - to.length()) * 0.7f32.to_f64() * (if heavy { 2.0 } else { 1.0 }) * (1.0 - mcentity.attr(es, n, mcentity.ATTR_KNOCKBACK_RESISTANCE))
+        if !(power > 0.0) { continue }
+        let v = to.normalize().scale(power)
+        mcentity.push(mut es, n, v.x, 0.7f32.to_f64(), v.z)
+        if es.hot[n].type_id == mcentity.PLAYER_TYPE_ID {
+            let id = es.hot[n].entity_id
+            w.told(.Motion { player: id, entity: id, x: es.hot[n].vx, y: es.hot[n].vy, z: es.hot[n].vz })
+        }
+    }
+}
+
+// ---- armour ----
+
+/// `doHurtEquipment`: what a hit does to armour. Call it for every `HurtArmor` event of a player, when `hurt` is done.
+/// `slots` has bit `1 << n` for each of `mcentity`'s equipment slots.
+pub fn hurt_armour<W: mcentity.World + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, slots: u32, damage: f32, kind: i32) {
+    if damage <= 0.0f32 { return }
+    let wear = std.num.max(damage / 4.0f32, 1.0f32).to_i32_sat()
+    for slot in 2u64..6 {
+        if slots >> slot.to_u32() & 1 == 0 { continue }
+        let s = gear_at(w, es, i, slot)
+        let .Some(mcslot.Component.Equippable(e)) = mcitem.component_of(s, C_EQUIPPABLE) else { continue }
+        if e.damage_on_hurt && can_be_hurt_by(w.lore(), s, kind) { wear_gear(mut w, mut es, mut env, i, slot, wear) }
+    }
+}
+
+/// `ItemStack.canBeHurtBy`.
+fn can_be_hurt_by(k: Lore, s: mcslot.ItemStack, kind: i32) -> bool {
+    let .Some(set) = mcitem.damage_resistant(k.g.items, s) else { return true }
+    for name in set.tags { if in_damage_tag(name, kind) { return false } }
+    !set.ids.contains(kind)
+}
+
+const DAMAGE_TAGS: [(str, u32); 9] = [
+    ("is_fire", mcentity.DMG_IS_FIRE), ("is_explosion", mcentity.DMG_IS_EXPLOSION), ("is_projectile", mcentity.DMG_IS_PROJECTILE), ("is_fall", mcentity.DMG_IS_FALL), ("is_drowning", mcentity.DMG_IS_DROWNING),
+    ("is_freezing", mcentity.DMG_IS_FREEZING), ("is_player_attack", mcentity.DMG_IS_PLAYER_ATTACK), ("bypasses_armor", mcentity.DMG_BYPASSES_ARMOR), ("bypasses_shield", mcentity.DMG_BYPASSES_SHIELD),
+]
+
+/// Whether a damage type is in a tag, given with or without `#` and namespace.
+fn in_damage_tag(name: str, kind: i32) -> bool {
+    for t in DAMAGE_TAGS { if name.ends_with(t.0) && (name == t.0 || name.ends_with(":${t.0}")) { return mcentity.damage_tags(kind) & t.1 != 0 } }
+    false
+}

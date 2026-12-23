@@ -1,0 +1,520 @@
+// The search itself, vanilla 26.4.1's PathFinder, BinaryHeap and Target.
+namespace mcphys
+
+// What the search aims for, `Target`.
+@derive(Copy)
+struct PathTarget {
+    x: i32
+    y: i32
+    z: i32
+    // The block asked for; an amphibious mob's node may lie elsewhere.
+    bx: i32
+    by: i32
+    bz: i32
+    hash: u32
+    best_h: f32 = f32.MAX
+    best: i32 = -1
+}
+
+/// Finds paths, and keeps the room it needs between searches: once it has grown, a search allocates
+/// nothing. One finder serves any number of mobs and worlds, one search at a time.
+pub struct PathFinder {
+    nodes: Vec<Node>
+    // Open addressing from a node's hash to its number; `keys` holds the search's number above the hash.
+    keys: Vec<u64>
+    values: Vec<u32>
+    open: Vec<u32>
+    targets: Vec<PathTarget>
+    reached: Vec<u32>
+    scratch: CollisionScratch
+    // Path types met in this search (path_kinds.blood).
+    kinds: Vec<u64>
+    kinds_on: bool = false
+    turn: u64 = 0
+    // What `kinds` is worth: a new number throws all of it away.
+    epoch: u64 = 0
+    // `getCachedPathType`'s map: open addressing by position, with the search's number and the type.
+    mob_keys: Vec<u64>
+    mob_kinds: Vec<u32>
+    mob_count: u64 = 0
+    // The level's cache while `search_shared` runs.
+    types: PathTypeCache
+    shared: bool = false
+    // The mob's block position, its size in blocks and its maluses while searching.
+    bx: i32 = 0
+    by: i32 = 0
+    bz: i32 = 0
+    wide: i32 = 1
+    tall: i32 = 2
+    min_y: i32 = -64
+    maluses: [f32; 27] = DEFAULT_MALUSES
+    // The nodes next to the one looked at.
+    near: [i32; 32]
+    near_count: i32 = 0
+    /// The path the last search found.
+    pub path: Path
+}
+
+/// A finder with nothing in it yet.
+pub fn PathFinder.new() -> PathFinder {
+    return PathFinder {
+        nodes: [], keys: Vec.filled(1024, 0u64), values: Vec.filled(1024, 0u32), open: [], targets: [], reached: [], scratch: CollisionScratch.new(),
+        kinds: Vec.filled(KIND_SLOTS, 0u64), mob_keys: Vec.filled(1024, 0u64), mob_kinds: Vec.filled(1024, 0u32), types: PathTypeCache.none(), near: [0i32; 32],
+        path: Path { nodes: [], target: (0, 0, 0), dist_to_target: 0.0f32, reached: false, next_node_index: 0 },
+    }
+}
+
+/// A copy of the path the last search found, to keep past the next one.
+pub fn PathFinder.take_path(mut f: PathFinder) -> Path {
+    let nodes = f.path.nodes.clone()
+    return Path { nodes: nodes, target: f.path.target, dist_to_target: f.path.dist_to_target, reached: f.path.reached, next_node_index: 0 }
+}
+
+// `NodeEvaluator.getNode`.
+fn PathFinder.node(mut f: PathFinder, x: i32, y: i32, z: i32) -> i32 {
+    let hash = node_hash(x, y, z)
+    let key = f.turn << 32 | hash.to_u64()
+    let mask = f.keys.len() - 1
+    let i = spread(hash) & mask
+    while f.keys[i] >> 32 == f.turn {
+        if f.keys[i] == key {
+            return f.values[i].to_i32()
+        }
+        i = (i + 1) & mask
+    }
+    let n = f.nodes.len()
+    f.nodes.push(Node { x: x, y: y, z: z })
+    f.keys[i] = key
+    f.values[i] = n.to_u32()
+    if (n + 1) * 2 > f.keys.len() {
+        f.grow()
+    }
+    return n.to_i32()
+}
+
+@overflow(wrap)
+priv fn spread(hash: u32) -> u64 {
+    return (hash.to_u64() * 0x9E37_79B9_7F4A_7C15u64) >> 40
+}
+
+priv fn PathFinder.grow(mut f: PathFinder) {
+    let size = f.keys.len() * 2
+    f.keys = Vec.filled(size, 0u64)
+    f.values = Vec.filled(size, 0u32)
+    for n in 0..f.nodes.len() {
+        let at = f.nodes[n]
+        let hash = node_hash(at.x, at.y, at.z)
+        let i = spread(hash) & (size - 1)
+        while f.keys[i] != 0 {
+            i = (i + 1) & (size - 1)
+        }
+        f.keys[i] = f.turn << 32 | hash.to_u64()
+        f.values[i] = n.to_u32()
+    }
+}
+
+/// `PathFinder.findPath` with the evaluator the seeker asks for: whether there is a path, which is
+/// then in `path`. `targets` are in the order vanilla's set of them gives. `random` is the mob's own
+/// source; only a small flying mob that cannot start where it is draws from it.
+pub fn PathFinder.search<B: BlockAccess, R: IntSource>(mut f: PathFinder, shapes: ShapeTable, blocks: B, s: PathSeeker, targets: [(i32, i32, i32)], max_length: f32, reach: i32, max_visited: i32, multiplier: f32, mut random: R) -> bool {
+    f.prepare(blocks, s, max_length)
+    // A node lies closer than `max_length`; the mob's own width and the look at its neighbours come on
+    // top. Only a mob too wide for the margin can see where the region ends.
+    if f.wide + 2 < s.region_margin {
+        return f.search_in(shapes, blocks, s, targets, max_length, reach, max_visited, multiplier, mut random)
+    }
+    let r = (max_length + s.region_margin.to_f32()).to_i32()
+    let part = PathRegion.around(blocks, f.bx, f.bz, r)
+    return f.search_in(shapes, part, s, targets, max_length, reach, max_visited, multiplier, mut random)
+}
+
+/// The same with the path types the level remembers, as vanilla searches: what an earlier search read
+/// counts until `types` is told of a change, even where that mob's region ended and it took air for a wall.
+pub fn PathFinder.search_shared<B: BlockAccess, R: IntSource>(mut f: PathFinder, shapes: ShapeTable, blocks: B, s: PathSeeker, targets: [(i32, i32, i32)], max_length: f32, reach: i32, max_visited: i32, multiplier: f32, mut random: R, mut types: PathTypeCache) -> bool {
+    std.mem.swap(mut f.types, mut types)
+    f.shared = true
+    let found = f.search(shapes, blocks, s, targets, max_length, reach, max_visited, multiplier, mut random)
+    f.shared = false
+    std.mem.swap(mut f.types, mut types)
+    return found
+}
+
+/// `WalkNodeEvaluator.getPathTypeStatic(mob, pos)`, a `PATH_*` id: goals and controls ask it outside searches,
+/// and what it reads stays in `types` too.
+pub fn PathFinder.type_at<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32, mut types: PathTypeCache) -> u8 {
+    std.mem.swap(mut f.types, mut types)
+    f.shared = true
+    f.next_epoch()
+    // Named in full: a server's world may have another trait with a `min_y`.
+    f.min_y = BlockAccess.min_y(blocks)
+    let k = f.walk_kind(blocks, x, y, z)
+    f.shared = false
+    std.mem.swap(mut f.types, mut types)
+    return k
+}
+
+/// `NodeEvaluator.getPathType(mob, pos)` with the evaluator of `s`, as `MoveControl` asks it.
+pub fn PathFinder.type_for<B: BlockAccess>(mut f: PathFinder, blocks: B, s: PathSeeker, x: i32, y: i32, z: i32, mut types: PathTypeCache) -> u8 {
+    std.mem.swap(mut f.types, mut types)
+    f.shared = true
+    f.prepare(blocks, s, 0.0f32)
+    let k = if s.swimming { f.swim_kind(blocks, x, y, z) } else { f.work_out_ground(blocks, s, x, y, z) }
+    f.shared = false
+    std.mem.swap(mut f.types, mut types)
+    return k
+}
+
+priv fn PathFinder.search_in<B: BlockAccess, R: IntSource>(mut f: PathFinder, shapes: ShapeTable, blocks: B, s: PathSeeker, targets: [(i32, i32, i32)], max_length: f32, reach: i32, max_visited: i32, multiplier: f32, mut random: R) -> bool {
+    let start = f.start_node(shapes, blocks, s, mut random)
+    if targets.len() == 0 {
+        return false
+    }
+    f.aim(targets)
+    f.walk(shapes, blocks, s, start, max_length, reach, (max_visited.to_f32() * multiplier).to_i32())
+    return f.finish()
+}
+
+priv fn PathFinder.prepare<B: BlockAccess>(mut f: PathFinder, blocks: B, s: PathSeeker, max_length: f32) {
+    f.nodes.clear()
+    f.open.clear()
+    f.reached.clear()
+    f.turn += 1
+    if f.turn >= KIND_TURNS {
+        f.turn = 1
+        for k in mut f.keys { k = 0 }
+        for k in mut f.mob_kinds { k = 0 }
+    }
+    f.mob_count = 0
+    f.next_epoch()
+    // The slots tell apart places less than 8192 blocks from each other.
+    f.kinds_on = max_length < 4000.0f32
+    f.bx = floor(s.x)
+    f.by = floor(s.y)
+    f.bz = floor(s.z)
+    f.wide = floor((s.width + 1.0f32).to_f64())
+    f.tall = floor((s.height + 1.0f32).to_f64())
+    f.min_y = BlockAccess.min_y(blocks)
+    f.maluses = s.maluses
+    if s.amphibious {
+        f.maluses[PATH_WATER.to_u64()] = 0.0f32
+        f.maluses[PATH_WALKABLE.to_u64()] = 6.0f32
+        f.maluses[PATH_WATER_BORDER.to_u64()] = 4.0f32
+    }
+}
+
+// Lists the targets in the order the `HashMap` they are collected in goes through them.
+priv fn PathFinder.aim(mut f: PathFinder, targets: [(i32, i32, i32)]) {
+    f.targets.clear()
+    for k in 0..targets.len() {
+        let (x, y, z) = targets[k]
+        // Vanilla asks half a block higher for an amphibious mob, which is the same node.
+        let n = f.node(x, y, z)
+        let at = f.nodes[n.to_u64()]
+        f.targets.push(PathTarget { x: at.x, y: at.y, z: at.z, bx: x, by: y, bz: z, hash: node_hash(at.x, at.y, at.z) })
+    }
+    if f.crowded() {
+        let m: mccoll.HashMap<PathTarget, u32> = mccoll.HashMap.new()
+        for t in f.targets { m.insert(t, 0u32) }
+        f.targets.clear()
+        let c = m.cursor()
+        while m.advance(mut c) { f.targets.push(m.entries[c.at].key) }
+        return
+    }
+    let size: u32 = 16
+    while targets.len() > (size / 4 * 3).to_u64() {
+        size *= 2
+    }
+    for k in 1..f.targets.len() {
+        let t = f.targets[k]
+        let i = k
+        while i > 0 && bucket(f.targets[i - 1].hash, size) > bucket(t.hash, size) {
+            f.targets[i] = f.targets[i - 1]
+            i -= 1
+        }
+        f.targets[i] = t
+    }
+}
+
+// Whether a ninth target could fall in one slot of a table: Java then grows the table early or makes
+// a tree of the slot, and only then does the finder make a real map to ask it for the order.
+priv fn PathFinder.crowded(f: PathFinder) -> bool {
+    if f.targets.len() <= 8 {
+        return false
+    }
+    let counts: [u32; 16] = [0u32; 16]
+    for t in f.targets {
+        let b = bucket(t.hash, 16).to_u64()
+        counts[b] += 1
+        if counts[b] > 8 {
+            return true
+        }
+    }
+    return false
+}
+
+impl std.Eq for PathTarget {
+    fn eq(a: PathTarget, b: PathTarget) -> bool {
+        return a.x == b.x && a.y == b.y && a.z == b.z
+    }
+}
+
+impl mccoll.JavaHash for PathTarget {
+    fn java_hash(t: PathTarget) -> i32 {
+        return t.hash.to_i32()
+    }
+}
+
+// `Node` cannot be compared.
+impl mccoll.JavaOrd for PathTarget {
+    fn java_cmp(a: PathTarget, b: PathTarget) -> std.Ordering {
+        return .Equal
+    }
+}
+
+priv fn bucket(hash: u32, size: u32) -> u32 {
+    return (hash ^ hash >> 16) & (size - 1)
+}
+
+priv fn PathFinder.walk<B: BlockAccess>(mut f: PathFinder, shapes: ShapeTable, blocks: B, s: PathSeeker, start: i32, max_length: f32, reach: i32, most: i32) {
+    let from = f.nodes[start.to_u64()]
+    let h = f.best_h(start)
+    f.nodes[start.to_u64()].g = 0.0f32
+    f.nodes[start.to_u64()].h = h
+    f.nodes[start.to_u64()].f = h
+    f.insert(start)
+    let count: i32 = 0
+    while f.open.len() > 0 {
+        count += 1
+        if count >= most {
+            break
+        }
+        let current = f.pop()
+        f.nodes[current.to_u64()].closed = true
+        let c = f.nodes[current.to_u64()]
+        for i in 0..f.targets.len() {
+            let t = f.targets[i]
+            if node_manhattan(c.x, c.y, c.z, t.x, t.y, t.z) <= reach.to_f32() {
+                f.reached.push(i.to_u32())
+            }
+        }
+        if f.reached.len() > 0 {
+            break
+        }
+        if node_distance(c.x, c.y, c.z, from.x, from.y, from.z) >= max_length {
+            continue
+        }
+        f.near_count = 0
+        f.neighbours(shapes, blocks, s, current)
+        for i in 0..f.near_count.to_u64() {
+            let id = f.near[i]
+            let k = id.to_u64()
+            let n = f.nodes[k]
+            let step = if s.across_only { node_distance(c.x, 0, c.z, n.x, 0, n.z) } else { node_distance(c.x, c.y, c.z, n.x, n.y, n.z) }
+            // The node may be the one looked at itself, so its own numbers are read again.
+            let here = f.nodes[current.to_u64()]
+            let walked = here.walked + step
+            f.nodes[k].walked = walked
+            let g = here.g + step + n.cost_malus
+            if walked < max_length && (n.heap_at < 0 || g < n.g) {
+                let ahead = f.best_h(id) * 1.5f32
+                f.nodes[k].came_from = current
+                f.nodes[k].g = g
+                f.nodes[k].h = ahead
+                if n.heap_at >= 0 {
+                    f.change_cost(id, g + ahead)
+                } else {
+                    f.nodes[k].f = g + ahead
+                    f.insert(id)
+                }
+            }
+        }
+    }
+}
+
+// `getBestH`: how far the nearest target is, telling each about the node.
+priv fn PathFinder.best_h(mut f: PathFinder, n: i32) -> f32 {
+    let at = f.nodes[n.to_u64()]
+    let best = f32.MAX
+    for i in 0..f.targets.len() {
+        let t = f.targets[i]
+        let h = node_distance(at.x, at.y, at.z, t.x, t.y, t.z)
+        if h < t.best_h {
+            f.targets[i].best_h = h
+            f.targets[i].best = n
+        }
+        if h < best {
+            best = h
+        }
+    }
+    return best
+}
+
+// Picks the target whose path to give and writes that path down.
+priv fn PathFinder.finish(mut f: PathFinder) -> bool {
+    let pick: u64 = 0
+    let fewest = i32.MAX
+    let nearest = f32.MAX
+    let reached = f.reached.len() > 0
+    if reached {
+        f.order_reached()
+        for i in 0..f.reached.len() {
+            let k = f.reached[i].to_u64()
+            let n = f.count_back(f.targets[k].best)
+            if n < fewest {
+                fewest = n
+                pick = k
+            }
+        }
+    } else {
+        for k in 0..f.targets.len() {
+            let t = f.targets[k]
+            if t.best < 0 { continue }
+            let at = f.nodes[t.best.to_u64()]
+            let far = node_manhattan(at.x, at.y, at.z, t.bx, t.by, t.bz)
+            let n = f.count_back(t.best)
+            if fewest == i32.MAX || far < nearest || far == nearest && n < fewest {
+                nearest = far
+                fewest = n
+                pick = k
+            }
+        }
+    }
+    let t = f.targets[pick]
+    if t.best < 0 {
+        return false
+    }
+    let at = f.nodes[t.best.to_u64()]
+    f.path.target = (t.bx, t.by, t.bz)
+    f.path.reached = reached
+    f.path.dist_to_target = node_manhattan(at.x, at.y, at.z, t.bx, t.by, t.bz)
+    f.path.next_node_index = 0
+    f.path.nodes.clear()
+    let n = t.best
+    while n >= 0 {
+        f.path.nodes.push(f.nodes[n.to_u64()])
+        n = f.nodes[n.to_u64()].came_from
+    }
+    let i: u64 = 0
+    let j = f.path.nodes.len() - 1
+    while i < j {
+        let a = f.path.nodes[i]
+        f.path.nodes[i] = f.path.nodes[j]
+        f.path.nodes[j] = a
+        i += 1
+        j -= 1
+    }
+    return true
+}
+
+// Puts the targets reached in the order of the `HashSet` they are gathered in, which starts with room
+// for as many as there are targets.
+priv fn PathFinder.order_reached(mut f: PathFinder) {
+    if f.crowded() {
+        let m: mccoll.HashMap<PathTarget, u32> = mccoll.HashMap.with_capacity(f.targets.len())
+        for k in f.reached { m.insert(f.targets[k.to_u64()], k) }
+        f.reached.clear()
+        let c = m.cursor()
+        while m.advance(mut c) { f.reached.push(m.entries[c.at].val) }
+        return
+    }
+    let size: u32 = 1
+    while size.to_u64() < f.targets.len() {
+        size *= 2
+    }
+    for n in 1..f.reached.len() + 1 {
+        if n > size.to_u64() * 3 / 4 {
+            size *= 2
+        }
+    }
+    for k in 1..f.reached.len() {
+        let t = f.reached[k]
+        let i = k
+        while i > 0 && bucket(f.targets[f.reached[i - 1].to_u64()].hash, size) > bucket(f.targets[t.to_u64()].hash, size) {
+            f.reached[i] = f.reached[i - 1]
+            i -= 1
+        }
+        f.reached[i] = t
+    }
+}
+
+priv fn PathFinder.count_back(f: PathFinder, n: i32) -> i32 {
+    let count: i32 = 0
+    let at = n
+    while at >= 0 {
+        count += 1
+        at = f.nodes[at.to_u64()].came_from
+    }
+    return count
+}
+
+// `BinaryHeap`: ties fall as vanilla's do, so its order of moves is kept.
+priv fn PathFinder.insert(mut f: PathFinder, n: i32) {
+    f.open.push(n.to_u32())
+    f.up(f.open.len() - 1)
+}
+
+priv fn PathFinder.pop(mut f: PathFinder) -> i32 {
+    let first = f.open[0]
+    let last = f.open.pop() ?? first
+    if f.open.len() > 0 {
+        f.open[0] = last
+        f.down(0)
+    }
+    f.nodes[first.to_u64()].heap_at = -1
+    return first.to_i32()
+}
+
+priv fn PathFinder.change_cost(mut f: PathFinder, n: i32, cost: f32) {
+    let k = n.to_u64()
+    let old = f.nodes[k].f
+    f.nodes[k].f = cost
+    let at = f.nodes[k].heap_at.to_u64()
+    if cost < old { f.up(at) } else { f.down(at) }
+}
+
+priv fn PathFinder.up(mut f: PathFinder, from: u64) {
+    let i = from
+    let n = f.open[i]
+    let cost = f.nodes[n.to_u64()].f
+    while i > 0 {
+        let p = (i - 1) / 2
+        let parent = f.open[p]
+        if !(cost < f.nodes[parent.to_u64()].f) {
+            break
+        }
+        f.open[i] = parent
+        f.nodes[parent.to_u64()].heap_at = i.to_i32()
+        i = p
+    }
+    f.open[i] = n
+    f.nodes[n.to_u64()].heap_at = i.to_i32()
+}
+
+priv fn PathFinder.down(mut f: PathFinder, from: u64) {
+    let i = from
+    let size = f.open.len()
+    let n = f.open[i]
+    let cost = f.nodes[n.to_u64()].f
+    while i * 2 + 1 < size {
+        let next = i * 2 + 1
+        let least = f.nodes[f.open[next].to_u64()].f
+        if next + 1 < size {
+            let right = f.nodes[f.open[next + 1].to_u64()].f
+            if !(least < right) {
+                least = right
+                next += 1
+            }
+        } else if !(least < f32.INFINITY) {
+            break
+        }
+        if !(least < cost) {
+            break
+        }
+        let child = f.open[next]
+        f.open[i] = child
+        f.nodes[child.to_u64()].heap_at = i.to_i32()
+        i = next
+    }
+    f.open[i] = n
+    f.nodes[n.to_u64()].heap_at = i.to_i32()
+}

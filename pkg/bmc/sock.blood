@@ -1,0 +1,119 @@
+// Raw non-blocking sockets. The net thread keeps descriptors as numbers inside its connections,
+// so each call borrows one as a `std.os.Fd` and gives it back.
+namespace bmc
+
+/// What one socket call did.
+@derive(Copy)
+pub enum IoStep {
+    Moved(u64)
+    Blocked
+    Ended
+}
+
+priv fn step_of(e: std.sys.IoError) -> IoStep {
+    match e.kind {
+        .WouldBlock => .Blocked,
+        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Ended },
+        _ => .Ended,
+    }
+}
+
+/// Sends from `tx[from..]`.
+pub fn sock_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let step = try {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if n == 0 { IoStep.Blocked } else { IoStep.Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move fd)
+    step
+}
+
+/// Appends what the socket has to `into`, up to `max` bytes.
+pub fn sock_recv(raw: i32, mut into: std.bytes.Bytes, max: u64) -> IoStep needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let step = try {
+        let n = std.sys.Net.recv_upto(fd, mut into, max)?
+        if n == 0 { IoStep.Ended } else { IoStep.Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move fd)
+    step
+}
+
+/// Tells the peer nothing more will come.
+pub fn sock_finish(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    // A peer that is gone already needs no telling.
+    let _: Result<(), std.sys.IoError> = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+}
+
+pub fn sock_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+/// What `sock_accept` found.
+pub enum Accepted {
+    Client { raw: i32, ip: str }
+    Nobody
+    /// The system has no socket to give, usually for want of descriptors.
+    Refused
+}
+
+/// The next waiting client, with small packets sent at once (`TCP_NODELAY`), and its address.
+pub fn sock_accept(listener: i32) -> Accepted needs { std.sys.Net, std.os.Libc } {
+    let l = std.os.from_raw(listener)
+    let got = try {
+        let fd = std.sys.Net.accept_nonblocking(l)?
+        let raw = std.os.into_raw(move fd)
+        // Without it the connection is only slower.
+        let _ = std.os.Libc.setsockopt(raw, 6, std.os.TCP_NODELAY, std.os.SockOpt { value: 1 }, 4) ?? 0
+        Accepted.Client { raw, ip: peer_text(raw) }
+    } catch { e => if step_of(e) is .Blocked { Accepted.Nobody } else { Accepted.Refused } }
+    let _ = std.os.into_raw(move l)
+    got
+}
+
+/// Who `raw` is connected to, or "" if they are gone already.
+priv fn peer_text(raw: i32) -> str needs { std.os.Libc } {
+    let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        let _ = std.os.Libc.getpeername(raw, mut addr, mut len)?
+        address_text(std.os.sockaddr_decode(addr, len.len)?.ip())
+    } catch { _ => "" }
+}
+
+/// An address as Java's `getHostAddress` writes it: IPv4 also when a socket for both families
+/// reports it as `::ffff:a.b.c.d`, IPv6 as eight groups without `::`.
+pub fn address_text(ip: std.sys.IpAddr) -> str {
+    let .V6(six) = ip else { return ip.text() }
+    let b = six.octets()
+    let mapped = b[10] == 255 && b[11] == 255
+    for i in 0..10 {
+        if b[i] != 0 { mapped = false }
+    }
+    if mapped { return "${b[12]}.${b[13]}.${b[14]}.${b[15]}" }
+    let out = ""
+    for i in 0..8 {
+        if i > 0 { out.push(":") }
+        let hex = std.enc.hex_str(b[i * 2..i * 2 + 2])
+        let from: u64 = 0
+        while from < 3 && hex.byte(from) == '0' { from += 1 }
+        out.push(hex[from..])
+    }
+    out
+}
+
+test "addresses read as Java writes them" {
+    assert address_text(std.sys.IpAddr.parse("127.0.0.1")?) == "127.0.0.1"
+    assert address_text(std.sys.IpAddr.parse("::ffff:203.0.113.9")?) == "203.0.113.9"
+    assert address_text(std.sys.IpAddr.parse("::1")?) == "0:0:0:0:0:0:0:1"
+    assert address_text(std.sys.IpAddr.parse("2001:db8::a:ff00")?) == "2001:db8:0:0:0:0:a:ff00"
+}
+
+test "a full or interrupted socket is not a lost one" {
+    assert step_of(std.sys.IoError { kind: .WouldBlock, path: "" }) is .Blocked
+    assert step_of(std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "" }) is .Blocked
+    assert step_of(std.sys.IoError { kind: .BrokenPipe, path: "" }) is .Ended
+}

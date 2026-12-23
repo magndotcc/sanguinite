@@ -1,0 +1,426 @@
+// Going from one level to another: `mctravel`, which knows vanilla's rules and the order of the packets, on this
+// server's players. A player's number there is that of their connection, as in commands.
+namespace bmc
+
+/// What travelling remembers of a player.
+@derive(Copy)
+pub struct Trip {
+    /// The portal they stand in.
+    pub contact: Option<mctravel.Contact> = .None,
+    /// `portalCooldown`.
+    pub cooldown: i32 = 0,
+    /// `isChangingDimension`: their client has not confirmed yet that it is there.
+    pub changing: bool = false,
+    /// They look at the credits, and are in no level.
+    pub won: bool = false,
+    pub seen_credits: bool = false,
+    /// Not in the world of their level: between two, or reading the credits.
+    pub away: bool = false,
+    /// `enteredNetherPosition`.
+    pub entered: Option<mcphys.Vec3> = .None,
+    /// Their bed, anchor or `/spawnpoint`.
+    pub own_spawn: Option<mctravel.OwnSpawn> = .None,
+    pub search: Option<mctravel.Search> = .None,
+    /// They asked to respawn and chunks were missing.
+    pub returning: bool = false,
+}
+
+/// Whether they are in the world of this level.
+pub fn Player.is_in(p: Player, dim: u8) -> bool { p.dim == dim && !p.trip.away }
+
+/// Packets that count for who is in no level: all but those that move the player or touch the world.
+fn for_the_absent(p: mcproto.PlayServerbound) -> bool {
+    !(p is .MovePlayerPos(_) | .MovePlayerPosRot(_) | .MovePlayerRot(_) | .MovePlayerStatusOnly(_) | .PlayerAction(_) | .UseItemOn(_) | .UseItem(_) | .Punch(_) | .AcceptTeleportation(_) | .PickItemFromBlock(_))
+}
+
+const PORTAL_RADIUS: i32 = 3
+const PEARL_RADIUS: i32 = 2
+
+/// The portals' part of the tick, after the levels: who has been in one long enough goes, then who stands in one is noted.
+pub fn Game.travel(mut g: Game) {
+    for i in 0..g.players.len() {
+        if g.players[i].dropped { continue }
+        let conn = g.players[i].conn
+        if g.players[i].trip.returning { g.respawn(i) }
+        if g.players[i].trip.away { continue }
+        if g.players[i].trip.contact is .Some(_) || g.players[i].trip.cooldown > 0 { mctravel.tick_portal(mut g, conn) }
+        g.feel_portals(i)
+    }
+    let _ = g.visit(OVERWORLD)
+}
+
+/// `entityInside` of the portal blocks for a player.
+fn Game.feel_portals(mut g: Game, i: u64) {
+    if g.players[i].trip.away { return }
+    let at = g.players[i].at
+    let w = g.world_of(g.players[i].dim)
+    let top = at.y + g.players[i].height()
+    // `Entity.checkInsideBlocks` leaves out what the box only touches.
+    let (x0, x1) = (mcphys.floor(at.x - HALF_WIDTH + 1.0e-5), mcphys.floor(at.x + HALF_WIDTH - 1.0e-5))
+    let (z0, z1) = (mcphys.floor(at.z - HALF_WIDTH + 1.0e-5), mcphys.floor(at.z + HALF_WIDTH - 1.0e-5))
+    let found: Option<(mctravel.Portal, mcblock.Pos)> = .None
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in mcphys.floor(at.y + 1.0e-5)..=mcphys.floor(top - 1.0e-5) {
+                let p = mcblock.pos(x, y, z)
+                let block = g.level.b.block(g.level.b.known(mcblock.World.state(w, p)))
+                let portal: mctravel.Portal = if block == mcblock.B_NETHER_PORTAL { .Nether } else if block == mcblock.B_END_PORTAL { .End } else if block == mcblock.B_END_GATEWAY { .Gateway } else { continue }
+                if found is .None && g.touches_shape(p, mcblock.World.state(w, p), at, top) { found = .Some((portal, p)) }
+            }
+        }
+    }
+    if found is .Some((portal, p)) {
+        let conn = g.players[i].conn
+        mctravel.touch(mut g, conn, portal, p)
+    }
+}
+
+/// Whether a player's box touches the outline of a state here.
+fn Game.touches_shape(g: Game, p: mcblock.Pos, state: u32, at: Place, top: f64) -> bool {
+    let info = g.level.w.states.info(state, p.x, p.y, p.z)
+    let t: view mcphys.ShapeTable = g.level.w.states.shapes
+    let shape = info.outline
+    for k in t.box_start(shape)..t.box_end(shape) {
+        let b = t.box(k).moved(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+        if b.intersects(at.x - HALF_WIDTH, at.y, at.z - HALF_WIDTH, at.x + HALF_WIDTH, top, at.z + HALF_WIDTH) { return true }
+    }
+    false
+}
+
+/// `PERFORM_RESPAWN` of a client: after death, or after the credits.
+pub fn Game.respawn(mut g: Game, i: u64) {
+    let conn = g.players[i].conn
+    let back = mctravel.ask_respawn(mut g, conn, g.players[i].health())
+    g.players[i].trip.returning = back is .Later
+    if back is .FromEnd | .FromDeath { g.players[i].motion.load_timer = LOAD_TICKS }
+}
+
+/// Until players can be hurt.
+fn Player.health(p: Player) -> f32 { 20.0f32 }
+
+/// `ServerPlayer.teleportTo` for commands: anywhere, in any level.
+pub fn Game.travel_to(mut g: Game, i: u64, dim: u8, to: mctravel.Move, relative: u16) -> bool {
+    let conn = g.players[i].conn
+    mctravel.teleport_to(mut g, conn, dim, to, relative, true)
+}
+
+fn Game.is_there(g: Game, dim: u8, chunk: i64) -> bool { g.world_of(dim).cells.find(chunk) is .Some(_) }
+
+impl mctravel.Game for Game {
+    fn blocks(g: Game) -> view mcblock.Blocks { g.level.b }
+    fn shapes(g: Game) -> view mcphys.ShapeTable { g.level.w.states.shapes }
+    fn sines(g: Game) -> view mcphys.SinTable { g.sines }
+
+    // --- Levels ---
+
+    fn dimension(g: Game, dim: u8) -> mctravel.Dimension {
+        let k: view LevelKind = g.world_of(dim).kind
+        let realm: mctravel.Realm = match k.dim { OVERWORLD => .Overworld, NETHER => .Nether, THE_END => .End, _ => .Other }
+        // `FlatLevelSource.getSpawnHeight`: above its four layers.
+        mctravel.Dimension { realm, min_y: k.min_y, max_y: k.max_y(), logical_height: k.logical_height, scale: k.scale, ceiling: k.has_ceiling, spawn_height: if g.world_of(dim).flat { k.min_y + 4 } else { 64 } }
+    }
+    fn realm(g: Game, r: mctravel.Realm) -> Option<u8> {
+        let dim = match r { .Overworld => OVERWORLD, .Nether => NETHER, .End => THE_END, .Other => return .None }
+        if dim < g.level_count() { .Some(dim) } else { .None }
+    }
+    fn border_of(g: Game, dim: u8) -> view mctravel.Border { g.border_in(dim) }
+    fn state_at(g: Game, dim: u8, p: mcblock.Pos) -> u32 { g.level.b.known(mcblock.World.state(g.world_of(dim), p)) }
+    fn info_at(g: Game, dim: u8, x: i32, y: i32, z: i32) -> mcphys.BlockInfo { g.level.w.states.info(mcblock.World.state(g.world_of(dim), mcblock.pos(x, y, z)), x, y, z) }
+    fn height(g: Game, dim: u8, what: mctravel.Surface, x: i32, z: i32) -> i32 {
+        g.world_of(dim).top_of(match what { .MotionBlocking => .MotionBlocking, .WorldSurface => .WorldSurface, .OceanFloor => .OceanFloor, .MotionBlockingNoLeaves => .MotionBlockingNoLeaves }, x, z)
+    }
+    fn top_section(g: Game, dim: u8, cx: i32, cz: i32) -> Option<i32> {
+        let w = g.world_of(dim)
+        let .Some(i) = w.cells.find(mcticket.pack_chunk(cx, cz)) else { return .None }
+        let n = w.cells.all[i].chunk.section_count()
+        for back in 1..=n { if !w.cells.all[i].chunk.section_only_air(n - back) { return .Some(w.kind.min_y + (n - back).to_i32() * 16) } }
+        .None
+    }
+    fn chunk_there(g: Game, dim: u8, x: i32, z: i32) -> bool { g.is_there(dim, mcticket.pack_chunk(x >> 4, z >> 4)) }
+    fn ready(mut g: Game, dim: u8, low: mcblock.Pos, high: mcblock.Pos) -> bool {
+        let missing: Vec<i64> = []
+        for x in low.x >> 4..=high.x >> 4 {
+            for z in low.z >> 4..=high.z >> 4 {
+                let chunk = mcticket.pack_chunk(x, z)
+                if !g.is_there(dim, chunk) { missing.push(chunk) }
+            }
+        }
+        if missing.is_empty() { return true }
+        let old = g.visit(dim)
+        for x in low.x >> 4..=high.x >> 4 {
+            for z in low.z >> 4..=high.z >> 4 { g.chunks.hold(mcticket.pack_chunk(x, z), g.time) }
+        }
+        let _ = g.visit(old)
+        false
+    }
+    fn portals(mut g: Game, dim: u8, around: mcblock.Pos, radius: i32, mut out: Vec<mcblock.Pos>) -> bool {
+        g.world_of(dim).portals.near(around, radius, mut out)
+        true
+    }
+    fn set(mut g: Game, dim: u8, p: mcblock.Pos, state: u32, flags: u32) {
+        let old = g.visit(dim)
+        let _ = mcblock.set_block(mut g.level, p, state, flags)
+        let _ = g.visit(old)
+    }
+    fn destroy(mut g: Game, dim: u8, p: mcblock.Pos) {
+        let old = g.visit(dim)
+        let _ = mcblock.destroy_block(mut g.level, p, true, 512)
+        let _ = g.visit(old)
+    }
+    fn gateway(g: Game, dim: u8, p: mcblock.Pos) -> Option<mctravel.Gateway> {
+        let .Some(e) = g.world_of(dim).tiles.get(tile_pos(p)) else { return .None }
+        let .Gateway(b) = e.data else { return .None }
+        let x = b.get()
+        .Some(mctravel.Gateway { exit: if x.exit is .Some(to) { .Some(block_at(to)) } else { .None }, exact: x.exact, cooling: x.cooldown > 0 })
+    }
+    fn set_exit(mut g: Game, dim: u8, p: mcblock.Pos, exit: mcblock.Pos, exact: bool) {
+        let old = g.visit(dim)
+        let _ = g.level.w.tiles.edit(tile_pos(p), { mut e => if e.data is .Gateway(b) { e.data = .Gateway(Box.new(mctile.Gateway { exit: .Some(tile_pos(exit)), exact, ..b.get() })) } })
+        g.level.w.mark_chunk(p)
+        let _ = g.visit(old)
+    }
+    fn rest_gateway(mut g: Game, dim: u8, p: mcblock.Pos) {
+        let old = g.visit(dim)
+        let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.use_gateway(mut s, mut spare, tile_pos(p)) })
+        let _ = g.visit(old)
+    }
+    fn portal_ticket(mut g: Game, dim: u8, cx: i32, cz: i32) {
+        let old = g.visit(dim)
+        g.chunks.ticket(mcticket.pack_chunk(cx, cz), mcticket.Ticket.with_radius(.Portal, PORTAL_RADIUS), g.time)
+        let _ = g.visit(old)
+    }
+    fn pearl_ticket(mut g: Game, dim: u8, cx: i32, cz: i32) {
+        let old = g.visit(dim)
+        g.chunks.ticket(mcticket.pack_chunk(cx, cz), mcticket.Ticket.with_radius(.EnderPearl, PEARL_RADIUS), g.time)
+        g.level.w.empty_ticks = 0
+        let _ = g.visit(old)
+    }
+    fn wake(mut g: Game, dim: u8) {
+        let old = g.visit(dim)
+        g.level.w.empty_ticks = 0
+        let _ = g.visit(old)
+    }
+    fn rule_of(g: Game, rule: mctravel.Rule) -> i32 {
+        g.level.w.rules.number(match rule {
+            .PortalDelay => GR_PORTAL_DELAY, .PortalCreativeDelay => GR_PORTAL_CREATIVE_DELAY, .EnterNether => GR_ENTER_NETHER, .RespawnRadius => GR_RESPAWN_RADIUS,
+            .KeepInventory => GR_KEEP_INVENTORY, .PearlsVanish => GR_PEARLS_VANISH,
+        })
+    }
+    fn weather(g: Game, dim: u8) -> Option<(f32, f32)> {
+        let l = g.weather_of(dim)
+        if l.is_raining() { .Some((l.rain_level(), l.thunder_level())) } else { .None }
+    }
+    fn spawn(g: Game) -> mctravel.Spawn { mctravel.Spawn { dim: g.spawn_dim, pos: g.spawn, yaw: g.spawn_look.0, pitch: g.spawn_look.1 } }
+    fn default_mode(g: Game) -> u8 { g.rules.game_mode.to_u8() }
+    fn random_i32(mut g: Game, bound: i32) -> i32 { g.places.below(bound) }
+
+    // --- Entities: players only, until the store can hand others from level to level ---
+
+    fn who(g: Game, e: u64) -> mctravel.Who {
+        let .Some(i) = g.find(e) else { return mctravel.Who { kind: mcentity.PLAYER_TYPE_ID, dim: OVERWORLD, at: mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, alive: false, removed: true } }
+        let p: view Player = g.players[i]
+        mctravel.Who {
+            kind: mcentity.PLAYER_TYPE_ID, dim: p.dim, at: mcphys.Vec3 { x: p.at.x, y: p.at.y, z: p.at.z }, yaw: p.at.yaw, pitch: p.at.pitch, height: p.height().to_f32(), on_ground: p.at.on_ground,
+            removed: p.dropped, cooldown: p.trip.cooldown, spectator: p.is_spectator(), creative: p.is_creative(), invulnerable: p.is_creative() || p.is_spectator(),
+            seen_credits: p.trip.seen_credits, won: p.trip.won, changing: p.trip.changing,
+        }
+    }
+    fn vehicle(g: Game, e: u64) -> Option<u64> { .None }
+    fn passengers(g: Game, e: u64, mut out: Vec<u64>) {}
+    fn set_head(mut g: Game, e: u64, yaw: f32) {
+        let .Some(i) = g.find(e) else { return }
+        let old = g.visit(g.players[i].dim)
+        if g.level.w.life.es.slot(g.players[i].body) is .Some(k) { g.level.w.life.es.cold[k].living.y_head = yaw }
+        let _ = g.visit(old)
+    }
+    fn leave_vehicle(mut g: Game, e: u64) {}
+    fn stop_riding(mut g: Game, e: u64) {}
+    fn start_riding(mut g: Game, e: u64, vehicle: u64) {}
+    fn recreate(mut g: Game, e: u64, dim: u8) -> Option<u64> { .None }
+    fn remove(mut g: Game, e: u64) {}
+    fn place(mut g: Game, e: u64, to: mctravel.Move) {
+        let .Some(i) = g.find(e) else { return }
+        g.players[i].at = Place { x: to.at.x, y: to.at.y, z: to.at.z, yaw: wrap_degrees(to.yaw), pitch: to.pitch, on_ground: g.players[i].at.on_ground }
+        if g.players[i].trip.away { return }
+        let old = g.visit(g.players[i].dim)
+        g.follow_chunk(i)
+        let _ = g.visit(old)
+    }
+    fn enter(mut g: Game, e: u64) {
+        let .Some(i) = g.find(e) else { return }
+        let old = g.visit(g.players[i].dim)
+        g.come_into_level(i)
+        let _ = g.visit(old)
+    }
+    fn leave(mut g: Game, player: u64) {
+        let .Some(i) = g.find(player) else { return }
+        if g.players[i].trip.away { return }
+        let old = g.visit(g.players[i].dim)
+        g.go_out_of_level(i)
+        let _ = g.visit(old)
+    }
+    fn change_dimension(mut g: Game, player: u64, dim: u8) { if g.find(player) is .Some(i) { g.players[i].dim = dim } }
+    fn contact(g: Game, e: u64) -> Option<mctravel.Contact> { if g.find(e) is .Some(i) { g.players[i].trip.contact } else { .None } }
+    fn set_contact(mut g: Game, e: u64, contact: Option<mctravel.Contact>) { if g.find(e) is .Some(i) { g.players[i].trip.contact = contact } }
+    fn set_cooldown(mut g: Game, e: u64, ticks: i32) { if g.find(e) is .Some(i) { g.players[i].trip.cooldown = ticks } }
+
+    // --- Players ---
+
+    fn send(mut g: Game, player: u64, p: mctravel.Packet) { if g.find(player) is .Some(i) { g.send_trip(i, p) } }
+    fn reset_checks(mut g: Game, player: u64) {
+        let .Some(i) = g.find(player) else { return }
+        let at = g.players[i].at
+        g.players[i].motion.settle(mcphys.Vec3 { x: at.x, y: at.y, z: at.z })
+    }
+    fn search(g: Game, player: u64) -> Option<mctravel.Search> { if g.find(player) is .Some(i) { g.players[i].trip.search } else { .None } }
+    fn set_search(mut g: Game, player: u64, s: Option<mctravel.Search>) { if g.find(player) is .Some(i) { g.players[i].trip.search = s } }
+    fn own_spawn(g: Game, player: u64) -> Option<mctravel.OwnSpawn> { if g.find(player) is .Some(i) { g.players[i].trip.own_spawn } else { .None } }
+    fn set_own_spawn(mut g: Game, player: u64, spawn: Option<mctravel.OwnSpawn>) { if g.find(player) is .Some(i) { g.players[i].trip.own_spawn = spawn } }
+    fn nether_entry(g: Game, player: u64) -> Option<mcphys.Vec3> { if g.find(player) is .Some(i) { g.players[i].trip.entered } else { .None } }
+    fn set_nether_entry(mut g: Game, player: u64, at: Option<mcphys.Vec3>) { if g.find(player) is .Some(i) { g.players[i].trip.entered = at } }
+    fn set_changing(mut g: Game, player: u64) { if g.find(player) is .Some(i) { g.players[i].trip.changing = true } }
+    fn stop_using(mut g: Game, player: u64) { if g.find(player) is .Some(i) { g.players[i].dig = Dig.new() } }
+    fn set_won(mut g: Game, player: u64) {
+        let .Some(i) = g.find(player) else { return }
+        g.players[i].trip.won = true
+        g.players[i].trip.seen_credits = true
+    }
+    fn renew(mut g: Game, player: u64, dim: u8, all: bool) -> f32 {
+        let .Some(i) = g.find(player) else { return 0.0f32 }
+        let t = g.players[i].trip
+        g.players[i].dim = dim
+        g.players[i].trip = Trip { away: true, seen_credits: t.seen_credits, entered: t.entered, contact: if all { t.contact } else { .None } }
+        g.players[i].dig = Dig.new()
+        g.players[i].motion = Listener { teleport: g.players[i].motion.teleport, ticks: g.players[i].motion.ticks, ..Listener.new() }
+        // Only here a player gets a new network id.
+        g.players[i].entity = g.level.w.life.es.next_entity_id
+        g.level.w.life.es.next_entity_id += 1
+        // The yaw of its head: `nextFloat() * 360`.
+        g.places.next_f32() * 360.0f32
+    }
+}
+
+/// `ServerLevel.addPlayer`: the player's body, and the chunks around it, in the level at hand.
+priv fn Game.come_into_level(mut g: Game, i: u64) {
+    if !g.players[i].trip.away { return }
+    g.players[i].trip.away = false
+    let at = g.players[i].at
+    g.players[i].body = g.level.w.life.join(g.players[i].profile.id, at, .Some(g.players[i].entity))
+    g.players[i].look_again = true
+    g.players[i].chunk = at.chunk()
+    g.chunks.tickets.add_player(g.players[i].chunk, g.players[i].entity)
+    g.players[i].view = mcticket.ChunkTracking.new()
+    g.players[i].sender = mcticket.ChunkSender.new(false)
+    g.players[i].retrack(g.rules.view_distance)
+}
+
+/// `ServerLevel.removePlayerImmediately`: out of the level at hand, with all their client knew of it.
+priv fn Game.go_out_of_level(mut g: Game, i: u64) {
+    g.players[i].trip.away = true
+    g.chunks.tickets.remove_player(g.players[i].chunk, g.players[i].entity)
+    g.take_away(g.players[i].body)
+    // Their client is not told to forget the chunks: it is on its way out of them.
+    g.players[i].view = mcticket.ChunkTracking.new()
+    g.players[i].sender = mcticket.ChunkSender.new(false)
+}
+
+/// `createCommonSpawnInfo` with this player's part.
+fn Game.spawn_info_for(g: Game, i: u64, dim: u8) -> mcplay.SpawnInfo {
+    let s = g.world_of(dim).spawn_info()
+    s.game_type = g.players[i].mode
+    s.portal_cooldown = g.players[i].trip.cooldown
+    s
+}
+
+/// One of the packets of a journey.
+fn Game.send_trip(mut g: Game, i: u64, p: mctravel.Packet) {
+    match p {
+        .Respawn { dim, keep } => {
+            let spawn = g.spawn_info_for(i, dim)
+            g.players[i].out.begin(mcplay.ID_RESPAWN)
+            let ok = try { mcplay.encode_respawn(mut g.players[i].out.bytes, spawn, keep)?; true } catch { _ => false }
+            g.players[i].out.finish_if(ok)
+        },
+        .Difficulty { .. } => {
+            g.players[i].out.begin(mcplay.ID_CHANGE_DIFFICULTY)
+            mcplay.encode_change_difficulty(mut g.players[i].out.bytes, g.rules.difficulty, false)
+            g.players[i].out.finish()
+        },
+        .Permissions => g.send_permission_level(i),
+        .Position { to, relative } => g.players[i].ask_there(to, relative),
+        .Abilities => g.players[i].send_abilities(),
+        .Border { dim } => {
+            let b = g.world_of(dim).border
+            g.players[i].out.begin(mcplay.ID_INITIALIZE_BORDER)
+            mcplay.encode_initialize_border(mut g.players[i].out.bytes, b.center_x, b.center_z, b.size(), b.target(), b.time_left(), b.limit, b.warning_blocks, b.warning_time)
+            g.players[i].out.finish()
+        },
+        .Clocks => g.players[i].out.full_time(g.time, g.sky),
+        .WorldSpawn { spawn } => {
+            let name = g.world_of(spawn.dim).kind.name.clone()
+            g.players[i].out.begin(mcplay.ID_SET_DEFAULT_SPAWN_POSITION)
+            let ok = try { mcplay.encode_set_default_spawn_position(mut g.players[i].out.bytes, name, block_pos(spawn.pos), spawn.yaw, spawn.pitch)?; true } catch { _ => false }
+            g.players[i].out.finish_if(ok)
+        },
+        .GameEvent { event, value } => g.players[i].out.game_event(event, value),
+        .TickRate => {
+            g.players[i].out.begin(mcplay.ID_TICKING_STATE)
+            mcplay.encode_ticking_state(mut g.players[i].out.bytes, 20.0, false)
+            g.players[i].out.finish()
+            g.players[i].out.begin(mcplay.ID_TICKING_STEP)
+            mcplay.encode_ticking_step(mut g.players[i].out.bytes, 0)
+            g.players[i].out.finish()
+        },
+        .Inventory => {
+            g.players[i].menu.open(g.data, g.item_rules, mut g.players[i].items)
+            g.send_menu(i)
+            g.players[i].send_body()
+        },
+        .HeldSlot => {
+            g.players[i].out.begin(mcplay.ID_SET_HELD_SLOT)
+            mcplay.encode_set_held_slot(mut g.players[i].out.bytes, g.players[i].items.selected)
+            g.players[i].out.finish()
+        },
+        .Experience => {
+            g.players[i].out.begin(mcplay.ID_SET_EXPERIENCE)
+            mcplay.encode_set_experience(mut g.players[i].out.bytes, 0.0, 0, 0)
+            g.players[i].out.finish()
+        },
+        .PortalSound => {
+            g.players[i].out.begin(mcplay.ID_LEVEL_EVENT)
+            mcplay.encode_level_event(mut g.players[i].out.bytes, 1032, mcwire.BlockPos { x: 0, y: 0, z: 0 }, 0, false)
+            g.players[i].out.finish()
+        },
+        .Entity { entity, to, relative, on_ground } => {
+            let .Some(j) = g.find(entity) else { return }
+            let id = g.players[j].entity
+            g.players[i].out.begin(mcplay.ID_TELEPORT_ENTITY)
+            mcplay.encode_teleport_entity(mut g.players[i].out.bytes, id, to.at.x, to.at.y, to.at.z, to.speed.x, to.speed.y, to.speed.z, to.yaw, to.pitch, relative.to_i32(), on_ground)
+            g.players[i].out.finish()
+        },
+        .OwnCamera => {
+            let id = g.players[i].entity
+            g.players[i].out.begin(mcplay.ID_SET_CAMERA)
+            mcplay.encode_set_camera(mut g.players[i].out.bytes, id)
+            g.players[i].out.finish()
+        },
+        .AnchorSound { pos } => {
+            let seed = mcblock.next_long(mut g.level.w)
+            g.players[i].out.begin(mcplay.ID_SOUND)
+            let holder = mcplay.SoundHolder { name: "minecraft:block.respawn_anchor.deplete" }
+            let ok = try { mcplay.encode_sound(mut g.players[i].out.bytes, holder, 4, pos.x * 8, pos.y * 8, pos.z * 8, 1.0f32, 1.0f32, seed)?; true } catch { _ => false }
+            g.players[i].out.finish_if(ok)
+        },
+        // Players have no effects yet.
+        .Effects { .. } | .PostEffects => {},
+    }
+}
+
+/// `connection.teleport` once `at` is the new place: what the client says of its place is ignored until it confirms this.
+fn Player.ask_there(mut p: Player, to: mctravel.Move, relative: u16) {
+    p.wake_mover()
+    p.motion.teleport_to(mut p.mover, mcphys.Vec3 { x: p.at.x, y: p.at.y, z: p.at.z }, p.at.yaw, p.at.pitch)
+    p.out.begin(mcplay.ID_PLAYER_POSITION)
+    mcplay.encode_player_position(mut p.out.bytes, p.motion.teleport, to.at.x, to.at.y, to.at.z, to.speed.x, to.speed.y, to.speed.z, to.yaw, to.pitch, relative.to_i32())
+    p.out.finish()
+}

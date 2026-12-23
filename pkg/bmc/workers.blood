@@ -1,0 +1,156 @@
+// The threads' shared wiring and the workers: jobs in, values out, no state of their own.
+namespace bmc
+
+/// Session-server checks that may run at once; each blocks on Mojang's answer.
+pub const AUTH_WORKERS: u64 = 4
+/// Session-server checks that may wait. A login past that is told the servers are down.
+pub const AUTH_QUEUE: u64 = 256
+/// Threads that load, build and compress chunks.
+pub const CHUNK_WORKERS: u64 = 2
+const JOB_QUEUE: u64 = 1024
+
+/// A login the session server has to confirm.
+pub struct AuthJob {
+    pub conn: u64
+    pub name: str
+    pub digest: str
+    /// The client's address, sent only with `prevent-proxy-connections`.
+    pub ip: Option<str>
+}
+
+/// The session server's answer for one login.
+pub struct AuthDone {
+    pub conn: u64
+    pub outcome: LookupOutcome
+}
+
+/// Work the tick hands to a worker.
+pub enum Job {
+    /// Frame and compress a packet and keep it on the net thread under `key`.
+    Frame { key: u64, id: i32, body: std.bytes.Bytes }
+}
+
+/// What a worker tells the tick.
+@derive(Copy)
+pub enum JobDone {
+    /// The frame under `key` can be sent.
+    Framed { key: u64 }
+}
+
+/// Every channel between the threads.
+pub struct Wires {
+    pub events: std.sync.Channel<NetEvent>
+    pub commands: std.sync.Channel<NetCommand>
+    pub auth: std.sync.Channel<AuthJob>
+    pub answers: std.sync.Channel<AuthDone>
+    pub jobs: std.sync.Channel<Job>
+    pub done: std.sync.Channel<JobDone>
+    pub files: std.sync.Channel<FileJob>
+    /// Mojang's keys on their way to the tick, once.
+    pub keys: std.sync.Channel<Vec<mccrypt.RsaPublicKey>>
+    /// The way to and from the threads that make chunks.
+    pub making: mcchunk.Ports
+    /// Wakes the net thread's poll after something was put in `commands` or `answers`.
+    pub waker: std.sys.Waker
+    /// Log lines on their way to the console, and how many found no room.
+    pub lines: std.sync.Channel<str>
+    pub lost_lines: std.sync.Atomic<u64>
+    stopping: std.sync.Atomic<bool>
+}
+
+pub fn Wires.new(move waker: std.sys.Waker, makers: u64) -> Wires {
+    Wires {
+        events: std.sync.Channel.new(EVENT_QUEUE),
+        commands: std.sync.Channel.new(COMMAND_QUEUE),
+        auth: std.sync.Channel.new(AUTH_QUEUE),
+        answers: std.sync.Channel.new(AUTH_QUEUE),
+        jobs: std.sync.Channel.new(JOB_QUEUE),
+        // Room for every job that can exist, so a worker never waits for the tick.
+        done: std.sync.Channel.new(JOB_QUEUE * 2),
+        files: std.sync.Channel.new(FILE_QUEUE),
+        keys: std.sync.Channel.new(1),
+        making: mcchunk.Ports.new(makers),
+        waker,
+        lines: std.sync.Channel.new(LOG_QUEUE),
+        lost_lines: std.sync.Atomic.new(0),
+        stopping: std.sync.Atomic.new(false),
+    }
+}
+
+/// Whether the server is shutting down.
+pub fn Wires.stopping(w: Wires) -> bool {
+    w.stopping.load(std.sync.Ordering.Acquire)
+}
+
+/// Asks the tick to stop.
+pub fn Wires.stop(w: Wires) {
+    w.stopping.store(true, std.sync.Ordering.Release)
+}
+
+/// Gives the net thread a command; false once the server stops. With the queue full it wakes that thread
+/// first: it may be asleep until somebody connects, and then nobody would make room.
+pub fn Wires.tell_net(w: Wires, move command: NetCommand) -> bool {
+    match move w.commands.try_send(move command) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => {
+            w.waker.wake()
+            w.commands.send(item).is_ok()
+        },
+        .Err(.Closed { .. }) => false,
+    }
+}
+
+/// Closes every channel, which ends each worker and releases a tick that waits for room.
+pub fn Wires.close(w: Wires) {
+    w.events.close()
+    w.commands.close()
+    w.auth.close()
+    w.answers.close()
+    w.jobs.close()
+    w.done.close()
+    w.keys.close()
+    w.files.close()
+    w.lines.close()
+    w.making.close()
+}
+
+pub fn Wires.release(move w: Wires) {
+    let Wires { events, commands, auth, answers, jobs, done, files, keys, making, waker, lines, lost_lines: _, stopping: _ } = move w
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move auth)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move keys)
+    std.sync.Channel.release(move lines)
+    mcchunk.Ports.release(move making)
+    waker.release()
+}
+
+/// Answers login checks until the queue closes.
+pub fn auth_worker(w: Wires, base: str, timeout_ms: u64) needs { std.sys.Process } {
+    while (try w.auth.recv()).ok() is .Some(job) {
+        let outcome = lookup_session(base, job.name, job.digest, job.ip, timeout_ms)
+        if w.answers.send(AuthDone { conn: job.conn, outcome }).is_err() { return }
+        w.waker.wake()
+    }
+}
+
+/// Does chunk work until the queue closes. `threshold` is the server's compression threshold.
+pub fn chunk_worker(w: Wires, threshold: i32) {
+    let enc = mcwire.Encoder.new()
+    if threshold >= 0 { enc.set_compression(threshold.to_u64()) }
+    while (try w.jobs.recv()).ok() is .Some(job) {
+        match move job {
+            .Frame { key, id, body } => {
+                let frame = std.bytes.Bytes.new()
+                enc.encode(id, body, mut frame) catch { _ => frame.clear() }
+                // The frame is on its way before the tick hears of it, so no send can overtake it.
+                if !w.tell_net(.Store { key, frame }) { return }
+                if w.done.send(.Framed { key }).is_err() { return }
+            },
+        }
+    }
+}

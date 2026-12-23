@@ -1,0 +1,155 @@
+package mcexecfixtures;
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.permissions.*;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.phys.*;
+
+/**
+ * Runs scenes of commands through vanilla and writes what each did: `CommandOps OUT SCENES...`.
+ * A scene file holds a line for each step; see `step`.
+ */
+public final class CommandOps {
+    static CommandRig rig;
+    static PrintWriter out;
+
+    public static void main(String[] a) throws Exception {
+        PrintStream err = new PrintStream(new FileOutputStream(FileDescriptor.err), true);
+        try {
+            rig = new CommandRig(Path.of("files"));
+            names(Path.of(a[0], "names.tsv"));
+            for (int i = 1; i < a.length; i++) {
+                Path in = Path.of(a[i]);
+                Path to = Path.of(a[0], in.getFileName().toString().replace(".txt", ".log"));
+                int commands = 0, n = 0;
+                try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(to, StandardCharsets.UTF_8))) {
+                    Watch.out = out = w;
+                    for (String line : Files.readAllLines(in)) {
+                        n++;
+                        if (line.isBlank() || line.startsWith("#")) continue;
+                        try { if (step(line)) commands++; } catch (Throwable t) { throw new IllegalStateException(in.getFileName() + ":" + n + ": " + line, t); }
+                    }
+                }
+                err.println(commands + " commands -> " + to);
+            }
+        } catch (Throwable t) {
+            for (Throwable c = t; c != null; c = c.getCause()) { err.println(c); for (int i = 0; i < Math.min(16, c.getStackTrace().length); i++) err.println("  at " + c.getStackTrace()[i]); }
+            System.exit(1);
+        }
+        System.exit(0);
+    }
+
+    /** Every registry's names in the order of their numbers, and tags with their members. */
+    static void names(Path to) throws IOException {
+        try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(to, StandardCharsets.UTF_8))) {
+            rig.access.registries().sorted(Comparator.comparing(r -> r.key().identifier().toString())).forEach(r -> {
+                var reg = (net.minecraft.core.Registry<Object>) r.value();
+                w.print("names\t" + r.key().identifier());
+                for (int i = 0; i < reg.size(); i++) w.print("\t" + reg.getKey(reg.byId(i)));
+                w.println();
+                reg.getTags().sorted(Comparator.comparing(t -> t.key().location().toString())).forEach(t -> {
+                    w.print("tag\t" + r.key().identifier() + "\t" + t.key().location());
+                    t.stream().forEach(h -> w.print("\t" + reg.getId(h.value())));
+                    w.println();
+                });
+            });
+            GameRules rules = new GameRules(net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
+            rules.set(GameRules.MOB_DROPS, false, null);
+            rules.availableRules().sorted(Comparator.comparing(r -> r.getIdentifier().toString())).forEach(r -> w.println("rule\t" + r.getIdentifier() + "\t" + rules.get(r)));
+            for (var t : rig.access.lookupOrThrow(Registries.TIMELINE).listElements().toList())
+                w.println("timeline\t" + rig.access.lookupOrThrow(Registries.TIMELINE).getId(t.value()) + "\t" + rig.clock(t.value().clock()) + "\t" + t.value().periodTicks().orElse(0));
+        }
+    }
+
+    static Entity find(String n) { return rig.all.get(Integer.parseInt(n)); }
+
+    /** True for a step that runs a command. */
+    static boolean step(String line) throws Exception {
+        String[] w = line.split(" ");
+        switch (w[0]) {
+            // scene NAME SEED
+            case "scene" -> { rig.reset(Long.parseLong(w[2])); out.println(line); tell(); }
+            // player NAME DIM X Y Z YAW PITCH MODE LEVEL
+            case "player" -> {
+                ServerPlayer p = rig.player(w[1], Integer.parseInt(w[2]), n(w[3]), n(w[4]), n(w[5]), (float) n(w[6]), (float) n(w[7]), GameType.byId(Integer.parseInt(w[8])));
+                int level = Integer.parseInt(w[9]);
+                if (level > 0) rig.players.op(p.nameAndId(), Optional.of(LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level))), Optional.empty());
+                tell();
+            }
+            // entity TYPE DIM X Y Z NBT
+            case "entity" -> { rig.entity(w[1], Integer.parseInt(w[2]), n(w[3]), n(w[4]), n(w[5]), line.split(" ", 7)[6]); tell(); }
+            // block DIM X Y Z STATE
+            case "block" -> {
+                var s = net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK, w[5], false).blockState();
+                rig.levels.get(Integer.parseInt(w[1])).write(new BlockPos(Integer.parseInt(w[2]), Integer.parseInt(w[3]), Integer.parseInt(w[4])), s);
+                tell();
+            }
+            // floor DIM X0 Z0 X1 Z1 Y STATE
+            case "floor" -> {
+                var s = net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK, w[7], false).blockState();
+                for (int x = Integer.parseInt(w[2]); x <= Integer.parseInt(w[4]); x++) for (int z = Integer.parseInt(w[3]); z <= Integer.parseInt(w[5]); z++)
+                    rig.levels.get(Integer.parseInt(w[1])).write(new BlockPos(x, Integer.parseInt(w[6]), z), s);
+                tell();
+            }
+            // set WHAT VALUE
+            case "set" -> {
+                boolean on = w[2].equals("true");
+                switch (w[1]) {
+                    case "published" -> rig.server.published = on;
+                    case "saves" -> rig.server.saves = on;
+                    case "tellops" -> rig.server.tellOps = on;
+                    case "rconops" -> rig.server.rconOps = on;
+                    case "forced" -> rig.server.forced = GameType.byId(Integer.parseInt(w[2]));
+                    default -> throw new IllegalArgumentException(line);
+                }
+                out.println(line);
+            }
+            // function ID LINE|LINE
+            case "function" -> {
+                String[] p = line.split(" ", 3);
+                String why = rig.function(p[1], List.of(p[2].split("\\|", -1)));
+                out.println("function\t" + p[1] + "\t" + Watch.esc(p[2]) + "\t" + (why == null ? "-" : Watch.esc(why)));
+            }
+            case "functiontag" -> { rig.functionTag(w[1], List.of(w).subList(2, w.length)); out.println(line); }
+            // time TICKS MILLIS: goes on, then runs what was scheduled
+            case "time" -> {
+                rig.gameTime += Long.parseLong(w[1]);
+                rig.now += Long.parseLong(w[2]);
+                out.println("time\t" + rig.gameTime + "\t" + rig.now);
+                Watch.start();
+                rig.server.getScheduledEvents().tick(rig.server, rig.gameTime);
+                Watch.stop();
+                out.println("end\t-");
+            }
+            // as WHO LEVEL COMMAND: WHO is `server`, `rcon` or a player's number; LEVEL `-` for its own
+            case "as" -> {
+                String text = line.split(" ", 4)[3];
+                CommandSourceStack s = switch (w[1]) { case "server" -> rig.server.createCommandSourceStack(rig.server.overworld()); case "rcon" -> rig.rcon.createCommandSourceStack(); default -> ((ServerPlayer) find(w[1])).createCommandSourceStack(); };
+                int level = w[2].equals("-") ? (s.permissions() instanceof LevelBasedPermissionSet p ? p.level().id() : 0) : Integer.parseInt(w[2]);
+                if (!w[2].equals("-")) s = s.withPermission(LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level)));
+                String[] got = {"-"};
+                s = s.withCallback((ok, v) -> got[0] = (ok ? "" : "!") + v);
+                out.println("run\t" + w[1] + "\t" + level + "\t" + Watch.esc(text));
+                Watch.start();
+                rig.commands.performPrefixedCommand(s, text);
+                Watch.stop();
+                out.println("end\t" + got[0]);
+                return true;
+            }
+            default -> throw new IllegalArgumentException(line);
+        }
+        return false;
+    }
+    static double n(String s) { return Double.parseDouble(s); }
+    static void tell() { Watch.changes(':'); }
+}

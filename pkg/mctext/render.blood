@@ -1,0 +1,412 @@
+namespace mctext
+
+/// A caller-supplied translation table mapping keys to their format strings.
+/// Entries set one by one come first, then a sorted table read from a file, if there is one.
+pub struct Language {
+    entries: Map<str, str>
+    // Key, NUL, text, NUL for each text, in the byte order of the keys, and where each key starts.
+    packed: str
+    starts: Vec<u32>
+}
+
+/// An empty language table: every key renders as itself.
+pub fn Language.empty() -> Language {
+    Language { entries: Map.new(), packed: "", starts: [] }
+}
+
+/// A language over a sorted table: `packed` is key, NUL, text, NUL for each text, in the byte order of
+/// the keys, and `starts` says where each key starts, as `mcdata.load_texts_file` gives them.
+pub fn Language.from_packed(move packed: str, move starts: Vec<u32>) -> Language {
+    Language { entries: Map.new(), packed, starts }
+}
+
+priv fn until_nul(s: str, from: u64) -> view str {
+    let end = from
+    while end < s.len() && s.byte(end) != 0 { end += 1 }
+    s[from..end]
+}
+
+/// An empty language table, alias of `Language.empty`.
+pub fn Language.new() -> Language {
+    Language.empty()
+}
+
+/// Adds or replaces one translation entry.
+pub fn Language.set(mut l: Language, key: str, text: str) {
+    l.entries.insert(key.clone(), text.clone())
+}
+
+/// Adds or replaces one translation entry and returns the table for chaining.
+pub fn Language.with(move l: Language, key: str, text: str) -> Language {
+    l.entries.insert(key.clone(), text.clone())
+    l
+}
+
+/// The format text for `key`, if the table has it.
+pub fn Language.get(l: Language, key: str) -> Option<str> {
+    if l.entries.len() > 0 {
+        if l.entries.lookup_str(key) is .Some(text) { return .Some(text) }
+    }
+    let lo: u64 = 0
+    let hi = l.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let from = l.starts[mid].to_u64()
+        match std.text.cmp(until_nul(l.packed, from), key) {
+            .Equal => return .Some(until_nul(l.packed, from + key.len() + 1).to_owned()),
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+        }
+    }
+    .None
+}
+
+/// The number of translations in the table; one both set and packed counts twice.
+pub fn Language.len(l: Language) -> u64 {
+    l.entries.len() + l.starts.len()
+}
+
+// --- plain text -----------------------------------------------------------------------------------
+
+priv const MAX_SHOWN_UNITS: u64 = 1_048_576
+priv const MAX_SHOWN_PIECES: u64 = 65_536
+priv const MAX_SHOWN_VISITS: u64 = 262_144
+
+priv struct Shown {
+    text: str
+    units: u64
+    pieces: u64
+    visits: u64
+}
+
+priv fn shown_new() -> Shown {
+    Shown { text: "", units: 0, pieces: 0, visits: 0 }
+}
+
+priv fn shown_put(mut s: Shown, piece: str) -> bool {
+    s.pieces += 1
+    if s.pieces > MAX_SHOWN_PIECES || s.units >= MAX_SHOWN_UNITS {
+        return false
+    }
+    // Count UTF-16 units: supplementary scalars take two.
+    let unit_len: u64 = 0
+    for c in piece.chars() {
+        unit_len += held_units(c)
+    }
+    let left = MAX_SHOWN_UNITS - s.units
+    if unit_len <= left {
+        s.text.push(piece)
+        s.units += unit_len
+        return true
+    }
+    // Truncate at the limit, never splitting a surrogate pair.
+    let used: u64 = 0
+    for c in piece.chars() {
+        let add: u64 = held_units(c)
+        if used + add > left { break }
+        s.text.push_scalar(c)
+        used += add
+    }
+    s.units = MAX_SHOWN_UNITS
+    true
+}
+
+priv enum Piece {
+    Text(str)
+    Arg(u64)
+}
+
+priv fn translation_pieces(format: str, arg_count: u64) -> Option<Vec<Piece>> {
+    let n = format.len()
+    let out: Vec<Piece> = []
+    let next: u64 = 0
+    let i: u64 = 0
+    loop {
+        // Find the next `%` at or after i.
+        let at: i64 = -1
+        let p = i
+        while p < n {
+            if format.byte(p) == '%' {
+                at = p.to_i64()
+                break
+            }
+            p += 1
+        }
+        if at < 0 {
+            if i < n {
+                out.push(Piece.Text(format[i..].clone()))
+            }
+            return .Some(out)
+        }
+        let pos = at.to_u64()
+        if pos > i {
+            out.push(Piece.Text(format[i..pos].clone()))
+        }
+        let digits = pos + 1
+        let position: i64 = 0
+        let d: u64 = digits
+        while d < n && format.byte(d) >= '0' && format.byte(d) <= '9' {
+            position = position * 10 + (format.byte(d) - '0').to_i64()
+            if position > 2147483647 { return .None }
+            d += 1
+        }
+        let kind: u64 = pos + 1
+        let positional = false
+        if d > digits && d < n && format.byte(d) == '$' {
+            kind = d + 1
+            positional = true
+        }
+        if kind == n {
+            return .None
+        }
+        let letter = format.byte(kind)
+        if letter == '%' && kind == pos + 1 {
+            out.push(Piece.Text("%"))
+            i = kind + 1
+            continue
+        }
+        if letter != 's' {
+            return .None
+        }
+        let index: u64 = next
+        if positional {
+            if position == 0 { return .None }
+            index = (position - 1).to_u64()
+        } else {
+            next += 1
+        }
+        if index >= arg_count {
+            return .None
+        }
+        out.push(Piece.Arg(index))
+        i = kind + 1
+    }
+    .Some(out)
+}
+
+/// Renders a component to plain text, resolving translations through `lang` and limit-truncating
+/// as vanilla's `getString` does (1,048,576 UTF-16 units, 65,536 pieces). The result is held text
+/// (surrogate.blood): pass it through `to_utf8` before it leaves the server.
+pub fn Component.get_string(c: Component, lang: Language) -> str {
+    let out = shown_new()
+    let _ = append_component_string(c, lang, mut out)
+    join_halves(out.text)
+}
+
+/// Alias of `Component.get_string` for callers that prefer the `plain_text` name.
+pub fn Component.plain_text(c: Component, lang: Language) -> str {
+    c.get_string(lang)
+}
+
+priv fn append_component_string(c: Component, lang: Language, mut out: Shown) -> bool {
+    out.visits += 1
+    if out.visits > MAX_SHOWN_VISITS || !append_contents_string(c.contents, lang, mut out) {
+        return false
+    }
+    for e in c.extra {
+        if !append_component_string(e, lang, mut out) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn append_contents_string(contents: Contents, lang: Language, mut out: Shown) -> bool {
+    match contents {
+        Contents.Text(t) => {
+            if t.is_empty() { return true }
+            shown_put(mut out, t)
+        },
+        Contents.Translatable(t) => append_translation_string(t, lang, mut out),
+        Contents.Keybind(name) => shown_put(mut out, name),
+        Contents.Score(_) => true,
+        Contents.Selector(s) => shown_put(mut out, s.pattern),
+        Contents.Nbt(_) => true,
+        Contents.Object(o) => {
+            if o.fallback is .Some(f) {
+                return append_component_string(f.view(), lang, mut out)
+            }
+            shown_put(mut out, object_default_fallback(o.info))
+        },
+    }
+}
+
+priv fn append_translation_string(t: Translation, lang: Language, mut out: Shown) -> bool {
+    let format = if lang.get(t.key) is .Some(found) { found } else if t.fallback is .Some(f) { f.clone() } else { t.key.clone() }
+    let .Some(list) = translation_pieces(format, t.args.len()) else {
+        return shown_put(mut out, format)
+    }
+    for p in list {
+        let more = match p {
+            Piece.Text(text) => shown_put(mut out, text),
+            Piece.Arg(i) => append_argument_string(t.args[i], lang, mut out),
+        }
+        if !more { return false }
+    }
+    true
+}
+
+priv fn append_argument_string(a: Argument, lang: Language, mut out: Shown) -> bool {
+    match a {
+        Argument.Text(c) => append_component_string(c, lang, mut out),
+        Argument.Number(t) => shown_put(mut out, number_argument_text(t)),
+        Argument.Bool(b) => shown_put(mut out, if b { "true" } else { "false" }),
+    }
+}
+
+/// The Java `toString` of a number argument kept as an NBT tag.
+pub fn number_argument_text(t: Tag) -> str {
+    match t {
+        Tag.Byte(v) => "$v",
+        Tag.Short(v) => "$v",
+        Tag.Int(v) => "$v",
+        Tag.Long(v) => "$v",
+        Tag.Float(v) => java_f32_text(v),
+        Tag.Double(v) => java_f64_text(v),
+        _ => "0",
+    }
+}
+
+priv fn short_name(id: str) -> str {
+    if id.starts_with("minecraft:") {
+        return id[10..].clone()
+    }
+    id.clone()
+}
+
+priv fn object_default_fallback(info: ObjectInfo) -> str {
+    match info {
+        ObjectInfo.Atlas(atlas, sprite) => {
+            if atlas == "minecraft:blocks" {
+                "[${short_name(sprite)}]"
+            } else {
+                "[${short_name(sprite)}@${short_name(atlas)}]"
+            }
+        },
+        ObjectInfo.Player(profile, _) => {
+            let name: Option<str> = .None
+            if profile is Tag.Compound(entries) {
+                for e in entries {
+                    if e.key == "name" {
+                        if e.value is Tag.Str(s) { name = .Some(s.clone()) }
+                    }
+                }
+            }
+            if name is .Some(n) {
+                "[$n head]"
+            } else {
+                "[unknown player head]"
+            }
+        },
+    }
+}
+
+// --- ANSI rendering -------------------------------------------------------------------------------
+
+/// Renders a component for a console with ANSI SGR codes: named colors use standard 16-color
+/// codes, hex colors use 24-bit color, and bold/italic/underline/strikethrough/obfuscated map to
+/// SGR 1/3/4/9/5.
+pub fn Component.to_ansi(c: Component, lang: Language) -> str {
+    let out = ""
+    render_ansi(c, Style {}, lang, mut out)
+    out
+}
+
+priv fn ansi_visible(s: Style) -> bool {
+    s.color is .Some(_) || s.bold is .Some(true) || s.italic is .Some(true) ||
+        s.underlined is .Some(true) || s.strikethrough is .Some(true) || s.obfuscated is .Some(true)
+}
+
+priv fn ansi_push_text(mut out: str, text: str, style: Style) {
+    if text.is_empty() { return }
+    if !ansi_visible(style) {
+        out.push(text)
+        return
+    }
+    out.push("\x1b[0")
+    if style.color is .Some(c) {
+        ans_push_color(mut out, c)
+    }
+    if style.bold is .Some(true) { out.push(";1") }
+    if style.italic is .Some(true) { out.push(";3") }
+    if style.underlined is .Some(true) { out.push(";4") }
+    if style.strikethrough is .Some(true) { out.push(";9") }
+    if style.obfuscated is .Some(true) { out.push(";5") }
+    out.push_scalar(109)
+    out.push(text)
+    out.push("\x1b[0m")
+}
+
+priv fn ans_push_color(mut out: str, c: TextColor) {
+    if c.name is .Some(name) {
+        let code: str = if name == "black" { ";30" }
+            else if name == "dark_blue" { ";34" }
+            else if name == "dark_green" { ";32" }
+            else if name == "dark_aqua" { ";36" }
+            else if name == "dark_red" { ";31" }
+            else if name == "dark_purple" { ";35" }
+            else if name == "gold" { ";33" }
+            else if name == "gray" { ";37" }
+            else if name == "dark_gray" { ";90" }
+            else if name == "blue" { ";94" }
+            else if name == "green" { ";92" }
+            else if name == "aqua" { ";96" }
+            else if name == "red" { ";91" }
+            else if name == "light_purple" { ";95" }
+            else if name == "yellow" { ";93" }
+            else { ";97" }
+        out.push(code)
+        return
+    }
+    let r = (c.rgb >> 16) & 255
+    let g = (c.rgb >> 8) & 255
+    let b = c.rgb & 255
+    out.push(";38;2;$r;$g;$b")
+}
+
+priv fn render_ansi(c: Component, under: Style, lang: Language, mut out: str) {
+    let eff = c.style.apply_to(under)
+    match c.contents {
+        Contents.Text(t) => ansi_push_text(mut out, t, eff),
+        Contents.Translatable(t) => render_translation_ansi(t, eff, lang, mut out),
+        Contents.Keybind(name) => ansi_push_text(mut out, name, eff),
+        Contents.Score(_) => {},
+        Contents.Selector(s) => ansi_push_text(mut out, s.pattern, eff),
+        Contents.Nbt(_) => {},
+        Contents.Object(o) => {
+            if o.fallback is .Some(f) {
+                render_ansi(f.view(), eff, lang, mut out)
+            } else {
+                ansi_push_text(mut out, object_default_fallback(o.info), eff)
+            }
+        },
+    }
+    for e in c.extra {
+        render_ansi(e, eff, lang, mut out)
+    }
+}
+
+priv fn render_translation_ansi(t: Translation, eff: Style, lang: Language, mut out: str) {
+    let format = if lang.get(t.key) is .Some(found) { found } else if t.fallback is .Some(f) { f.clone() } else { t.key.clone() }
+    let pieces = translation_pieces(format, t.args.len())
+    if pieces is .Some(list) {
+        for p in list {
+            match p {
+                Piece.Text(text) => ansi_push_text(mut out, text, eff),
+                Piece.Arg(i) => match t.args[i] {
+                    Argument.Text(c) => render_ansi(c.clone(), eff, lang, mut out),
+                    Argument.Number(n) => ansi_push_text(mut out, number_argument_text(n.clone()), eff),
+                    Argument.Bool(b) => ansi_push_text(mut out, if b { "true" } else { "false" }, eff),
+                },
+            }
+        }
+    } else {
+        ansi_push_text(mut out, format, eff)
+    }
+}
+
+/// Strips style and returns only literal text with translations left as keys: a convenience for
+/// callers without a language table.
+pub fn Component.to_plain_bare(c: Component) -> str {
+    c.get_string(Language.empty())
+}

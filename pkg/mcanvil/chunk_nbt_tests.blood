@@ -1,0 +1,142 @@
+// Vanilla's recorded answers for chunks: read, written again, and what it logged or threw.
+namespace mcanvil
+
+priv struct ChunkAnswer {
+    lines: Vec<LogLine>,
+    result: Result<Option<Vec<u8>>, ChunkError>,
+}
+
+priv fn chunk_answer_bytes(a: ChunkAnswer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_lines(mut out, a.lines.view_of())
+    match a.result {
+        .Ok(written) => match written {
+            .None => out.push_byte(0),
+            .Some(nbt) => {
+                out.push_byte(1)
+                out.push_u32_be(nbt.len().to_u32())
+                out.push_bytes(nbt.view_of())
+            },
+        },
+        .Err(e) => {
+            out.push_byte(2)
+            push_message(mut out, e.exception)
+            push_message(mut out, e.message)
+        },
+    }
+    out.view_of().to_vec()
+}
+
+/// The dataset pkgtest puts beside the tests.
+priv fn test_names() -> ChunkNames<BlockNames, RegistryNames, RegistryNames, RegistryNames> needs { std.sys.Fs } fails { std.Malformed } {
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat") catch { _ => fail std.Malformed { at: 0 } }
+    vanilla_names(d) ?? fail std.Malformed { at: 0 }
+}
+
+/// Reads and writes the chunk as vanilla's probe does.
+priv fn slow_answer(names: ChunkNames<BlockNames, RegistryNames, RegistryNames, RegistryNames>, mut w: ChunkWriter, min_section: i32, sections: i32, root: mcnbt.Compound) -> ChunkAnswer {
+    let lines: Vec<LogLine> = Vec.new()
+    let result: Result<Option<Vec<u8>>, ChunkError> = try {
+        let parsed = parse_chunk_any_version(names.blocks, names.biomes, names.statuses, names.fluids, min_section, sections, root, mut lines)?
+        written_as_vanilla(names, mut w, parsed)?
+    }
+    ChunkAnswer { lines, result }
+}
+
+/// The same through `ChunkReader`, from bytes.
+priv fn fast_answer(names: ChunkNames<BlockNames, RegistryNames, RegistryNames, RegistryNames>, mut w: ChunkWriter, mut r: ChunkReader, min_section: i32, sections: i32, bytes: [u8]) -> ChunkAnswer {
+    let lines: Vec<LogLine> = Vec.new()
+    let result: Result<Option<Vec<u8>>, ChunkError> = try {
+        let parsed = r.read(names, min_section, sections, bytes, mut lines)?
+        written_as_vanilla(names, mut w, parsed)?
+    }
+    ChunkAnswer { lines, result }
+}
+
+priv fn written_as_vanilla(names: ChunkNames<BlockNames, RegistryNames, RegistryNames, RegistryNames>, mut w: ChunkWriter, move parsed: Option<ChunkNbt>) -> Option<Vec<u8>> fails { ChunkError } {
+    match move parsed {
+        .Some(data) => {
+            // Vanilla drops keys it doesn't know, and bmc keeps them.
+            data.forget_unknown()?
+            let out = std.bytes.Bytes.new()
+            w.write_nbt(names, data, mut out)?
+            .Some(out.view_of().to_vec())
+        },
+        .None => .None,
+    }
+}
+
+/// Runs one file of recorded chunks and gives how many there were. Every one must pass.
+priv fn run_chunk_goldens(name: str) -> u64 needs { std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, std.json.Bad, mcnbt.Error } {
+    let names = test_names()?
+    let w = ChunkWriter.new()
+    let r = ChunkReader.new()
+    let text = std.sys.Fs.read_text(std.path.join(golden_folder()?, "${name}.jsonl"))?
+    let total: u64 = 0
+    let passed: u64 = 0
+    let fast_passed: u64 = 0
+    let written: u64 = 0
+    let shown: u64 = 0
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.Value.parse(line)?
+        let id = get_str(row, "id")
+        let input = row.get("input") ?? fail std.Malformed { at: total }
+        let min_section = (input.get("min_y") ?? row).as_i64() ?? fail std.Malformed { at: total }
+        let sections = (input.get("sections") ?? row).as_i64() ?? fail std.Malformed { at: total }
+        let expected = row_expected(row)?
+        let root = mcnbt.parse_compound(get_str(input, "snbt"))?
+        total += 1
+        let got = chunk_answer_bytes(slow_answer(names, mut w, (min_section >> 4).to_i32(), sections.to_i32(), root))
+        match first_diff(got.view_of(), expected.view_of()) {
+            .None => passed += 1,
+            .Some(at) => {
+                shown += 1
+                if shown < 12 { dbg("${name} ${id}: at ${at} of ${expected.len()}: got ${shown_near(got.view_of(), at)} want ${shown_near(expected.view_of(), at)}") }
+            },
+        }
+        // From bytes only chunks of this version are read, so say it's one.
+        root.put_int("DataVersion", DATA_VERSION)
+        let bytes = std.bytes.Bytes.new()
+        mcnbt.write_file(.Compound(root), mcnbt.WriteOptions { java_order: true }, mut bytes)?
+        let fast = fast_answer(names, mut w, mut r, (min_section >> 4).to_i32(), sections.to_i32(), bytes.view_of())
+        if fast.result is .Ok(.Some(_)) { written += 1 }
+        let fast_bytes = chunk_answer_bytes(fast)
+        match first_diff(fast_bytes.view_of(), expected.view_of()) {
+            .None => fast_passed += 1,
+            .Some(at) => {
+                shown += 1
+                if shown < 12 { dbg("${name} ${id} from bytes: at ${at}: got ${shown_near(fast_bytes.view_of(), at)} want ${shown_near(expected.view_of(), at)}") }
+            },
+        }
+    }
+    dbg("mcanvil ${name}: ${passed} of ${total} passed, ${fast_passed} from bytes (${written} written back, ${r.slow_reads} read the slow way)")
+    assert passed == total
+    assert fast_passed == total
+    total
+}
+
+priv fn golden_folder() -> str needs { std.sys.Env } fails { std.Malformed } {
+    golden_dir() ?? fail std.Malformed { at: 0 }
+}
+
+test "chunk_nbt golden cases" {
+    provide { std.sys.Host } {
+        if golden_dir().is_none() {
+            dbg("mcanvil chunk_nbt golden tests skipped: set BMC_GOLDENS to the goldens directory")
+            return
+        }
+        assert run_chunk_goldens("chunk_nbt")? == 265
+    }
+}
+
+test "chunk_nbt golden cases in the current format" {
+    provide { std.sys.Host } {
+        let dir = golden_dir() ?? return
+        if !fs_is_file(std.path.join(dir, "chunk_nbt_current.jsonl")) {
+            dbg("mcanvil chunk_nbt_current golden tests skipped: record them with pkg/mcanvil/tools/chunk_goldens.mjs")
+            return
+        }
+        assert run_chunk_goldens("chunk_nbt_current")? == 488
+    }
+}

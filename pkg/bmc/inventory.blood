@@ -1,0 +1,241 @@
+// The player's own inventory: what the client does to it, and what it and the others are told.
+namespace bmc
+
+/// The slots others see, by their place in `EquipmentSlot`, and their inventory cells; the main hand's cell varies.
+const WORN_CELLS: [(i32, u64); 8] = [(0, 0), (1, 40), (2, 36), (3, 37), (4, 38), (5, 39), (6, 41), (7, 42)]
+
+/// `handleSetCreativeModeSlot`.
+pub fn Game.take_creative_slot(mut g: Game, w: Wires, i: u64, s: mcproto.ServerboundSetCreativeModeSlot) {
+    let r = mcwire.Reader.new(s.stack)
+    let ctx = mcslot.Ctx.new()
+    let stack = mcslot.ItemStack.decode_untrusted(mut r, mut ctx) catch {
+        _ => {
+            g.drop_player(w, i, "disconnect.packetError")
+            return
+        },
+    }
+    if r.remaining() != 0 {
+        g.drop_player(w, i, "disconnect.packetError")
+        return
+    }
+    g.players[i].menu.set_creative(g.data, g.item_rules, mut g.players[i].items, s.slot.to_i32(), stack)
+    g.send_menu(i)
+}
+
+/// `handleContainerClick`. Only the player's own inventory is ever open yet.
+pub fn Game.take_container_click(mut g: Game, i: u64, c: mcproto.ServerboundContainerClick) {
+    if c.container_id != g.players[i].menu.id { return }
+    if g.players[i].is_spectator() {
+        g.players[i].menu.resend(mut g.players[i].items)
+        g.send_menu(i)
+        return
+    }
+    let changed: Vec<mcitem.ChangedSlot> = []
+    for s in c.changed_slots { changed.push(mcitem.ChangedSlot { slot: s.slot.to_i32(), hash: hashed(s.stack) }) }
+    g.players[i].items.limited_crafting = g.level.w.rules.on(GR_LIMITED_CRAFTING)
+    g.players[i].menu.click(g.data, g.item_rules, mut g.players[i].items, c.state_id, c.slot.to_i32(), c.button.to_i32(), mcitem.ClickMode.from_id(c.input), changed, hashed(c.carried))
+    g.send_menu(i)
+}
+
+/// `handleContainerClose`: the crafting grid and the cursor go back to the inventory.
+pub fn Game.take_container_close(mut g: Game, i: u64) {
+    g.players[i].menu.close(g.item_rules, mut g.players[i].items, false)
+    g.send_menu(i)
+}
+
+/// `handleSetCarriedItem`.
+pub fn Game.take_carried_slot(mut g: Game, w: Wires, i: u64, slot: i16) needs { std.sys.Clock } {
+    if slot < 0 || slot > 8 {
+        w.log_as("WARN", "${g.players[i].profile.name} tried to set an invalid carried item")
+        return
+    }
+    g.players[i].items.selected = slot.to_i32()
+}
+
+/// `drop`: thrown items need entities, so they are gone until those are here; the inventory is right.
+fn Game.throw_held(mut g: Game, i: u64, all: bool) {
+    if g.players[i].is_spectator() { return }
+    let held = g.players[i].cell_of(0)
+    if g.players[i].items.cells[held].is_empty() { return }
+    let count = g.players[i].items.cells[held].count
+    shrink(mut g.players[i].items.cells[held], if all { count } else { 1 })
+}
+
+/// `handlePickItemFromBlock`.
+pub fn Game.take_pick_block(mut g: Game, i: u64, a: mcproto.ServerboundPickItemFromBlock) {
+    let p = to_pos(a.pos)
+    if !g.players[i].reaches(a.pos) || !mcblock.World.loaded(g.level.w, p) { return }
+    let item = item_of_block(g.data, g.level.b.block(mcblock.at(g.level, p)))
+    if item <= 0 { return }
+    let stack = mcslot.ItemStack.new(item, 1)
+    let found: Option<u64> = .None
+    for c in 0u64..36 {
+        if found is .None && !g.players[i].items.cells[c].is_empty() && mcitem.same_item_components(stack, g.players[i].items.cells[c]) { found = .Some(c) }
+    }
+    if found is .Some(c) {
+        if c < 9 {
+            g.players[i].items.selected = c.to_i32()
+        } else {
+            let to = hotbar_room(g.players[i].items)
+            g.players[i].items.selected = to.to_i32()
+            let old = mcitem.take_stack(mut g.players[i].items.cells[to])
+            g.players[i].items.cells[to] = mcitem.take_stack(mut g.players[i].items.cells[c])
+            g.players[i].items.cells[c] = old
+        }
+    } else if g.players[i].is_creative() {
+        let to = hotbar_room(g.players[i].items)
+        g.players[i].items.selected = to.to_i32()
+        if !g.players[i].items.cells[to].is_empty() {
+            let free = g.players[i].items.free_cell()
+            if free >= 0 { g.players[i].items.cells[free.to_u64()] = mcitem.take_stack(mut g.players[i].items.cells[to]) }
+        }
+        g.players[i].items.cells[to] = stack
+    }
+    g.players[i].out.begin(mcplay.ID_SET_HELD_SLOT)
+    mcplay.encode_set_held_slot(mut g.players[i].out.bytes, g.players[i].items.selected)
+    g.players[i].out.finish()
+    g.sync_menu(i)
+}
+
+/// `Inventory.getSuitableHotbarSlot`.
+fn hotbar_room(p: mcitem.PlayerItems) -> u64 {
+    for k in 0i32..9 {
+        let c = ((p.selected + k) % 9).to_u64()
+        if p.cells[c].is_empty() { return c }
+    }
+    for k in 0i32..9 {
+        let c = ((p.selected + k) % 9).to_u64()
+        if mcitem.enchants_in(p.cells[c], mcitem.C_ENCHANTMENTS).is_empty() { return c }
+    }
+    p.selected.to_u64()
+}
+
+/// `Block.getCloneItemStack`: the block's item, and for blocks that have none the one they stand for; 0 for none.
+fn item_of_block(d: mcdata.Dataset, block: u32) -> i32 {
+    let own = mcdata.block_item_id(d, block).to_i32()
+    if own != 0 { return own }
+    let name = mcdata.block_name(d, block)
+    let other = match name {
+        "minecraft:attached_melon_stem" => "minecraft:melon_seeds",
+        "minecraft:attached_pumpkin_stem" => "minecraft:pumpkin_seeds",
+        "minecraft:bamboo_sapling" => "minecraft:bamboo",
+        "minecraft:big_dripleaf_stem" => "minecraft:big_dripleaf",
+        "minecraft:cave_vines_plant" => "minecraft:glow_berries",
+        "minecraft:kelp_plant" => "minecraft:kelp",
+        "minecraft:tall_seagrass" => "minecraft:seagrass",
+        "minecraft:twisting_vines_plant" => "minecraft:twisting_vines",
+        "minecraft:weeping_vines_plant" => "minecraft:weeping_vines",
+        "minecraft:potted_azalea_bush" => "minecraft:azalea",
+        "minecraft:potted_flowering_azalea_bush" => "minecraft:flowering_azalea",
+        _ => if name.starts_with("minecraft:potted_") { "minecraft:${name["minecraft:potted_".len()..]}" } else if name.ends_with("candle_cake") { "minecraft:cake" } else { return 0 },
+    }
+    let .Some(item) = mcdata.item_find(d, other) else { return 0 }
+    item.to_i32()
+}
+
+/// `broadcastChanges` of the open menu.
+pub fn Game.sync_menu(mut g: Game, i: u64) {
+    g.players[i].menu.sync(g.data, g.item_rules, mut g.players[i].items)
+    g.send_menu(i)
+}
+
+/// Sends what the menu has to say.
+fn Game.send_menu(mut g: Game, i: u64) {
+    if g.players[i].menu.out.is_empty() { return }
+    let out = std.mem.take(mut g.players[i].menu.out)
+    let id = g.players[i].menu.id
+    for o in out {
+        if o is .RecipeUsed { recipe } { let _ = g.unlock_recipes(i, [recipe]) }
+        g.players[i].send_menu_part(id, o)
+    }
+}
+
+priv fn Player.send_menu_part(mut p: Player, menu: i32, o: mcitem.MenuOut) {
+    match o {
+        .Slot { state_id, slot, stack } => {
+            p.out.begin(mcplay.ID_CONTAINER_SET_SLOT)
+            mcplay.encode_container_set_slot(mut p.out.bytes, menu, state_id, slot.to_i16(), stack_bytes(stack))
+            p.out.finish()
+        },
+        .Content { state_id, items, carried } => {
+            let all = std.bytes.Bytes.new()
+            for s in items { all.push_bytes(stack_bytes(s)) }
+            p.out.begin(mcplay.ID_CONTAINER_SET_CONTENT)
+            mcplay.encode_container_set_content(mut p.out.bytes, menu, state_id, items.len().to_i32(), all.view_of(), stack_bytes(carried))
+            p.out.finish()
+        },
+        .Cursor { stack } => {
+            p.out.begin(mcplay.ID_SET_CURSOR_ITEM)
+            mcplay.encode_set_cursor_item(mut p.out.bytes, stack_bytes(stack))
+            p.out.finish()
+        },
+        .Data { id, value } => {
+            p.out.begin(mcplay.ID_CONTAINER_SET_DATA)
+            mcplay.encode_container_set_data(mut p.out.bytes, menu, id.to_i16(), (((value & 0xFFFF) ^ 0x8000) - 0x8000).to_i16())
+            p.out.finish()
+        },
+        .PlayerSlot { cell, stack } => {
+            p.out.begin(mcplay.ID_SET_PLAYER_INVENTORY)
+            mcplay.encode_set_player_inventory(mut p.out.bytes, cell, stack_bytes(stack))
+            p.out.finish()
+        },
+        // Dropped items, statistics, advancements and sounds come with their packages.
+        _ => {},
+    }
+}
+
+/// A stack as packets carry it; one that cannot be written goes as an empty slot.
+fn stack_bytes(s: mcslot.ItemStack) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let ctx = mcslot.Ctx.new()
+    let ok = try { s.encode(mut b, mut ctx)?; true } catch { _ => false }
+    if ok { b.view_of().to_vec() } else { [0] }
+}
+
+fn hashed(s: mcproto.HashedStack) -> mcslot.HashedStack {
+    let .Some(item_id) = s.item else { return .Empty }
+    let added: Vec<(i32, i32)> = []
+    for k in 0..std.num.min(s.types.len(), s.hashes.len()) { added.push((s.types[k], s.hashes[k])) }
+    .Present(mcslot.HashedItem { item_id, count: s.count, patch: mcslot.HashedPatch { added, removed: s.removed.clone() } })
+}
+
+/// What the others see a player hold and wear (`LivingEntity.detectEquipmentUpdates`).
+pub fn Game.show_equipment(mut g: Game, i: u64) {
+    let main = g.players[i].cell_of(0)
+    let off = g.players[i].cell_of(1)
+    let main_new = !mcitem.stacks_match(g.players[i].worn[0], g.players[i].items.cells[main])
+    let off_new = !mcitem.stacks_match(g.players[i].worn[1], g.players[i].items.cells[off])
+    if main_new && off_new && mcitem.stacks_match(g.players[i].worn[1], g.players[i].items.cells[main]) && mcitem.stacks_match(g.players[i].worn[0], g.players[i].items.cells[off]) {
+        // `handleHandSwap`: the clients swap the two themselves.
+        g.players[i].worn[0] = g.players[i].items.cells[main].clone()
+        g.players[i].worn[1] = g.players[i].items.cells[off].clone()
+        let body = std.bytes.Bytes.new()
+        mcplay.encode_entity_event(mut body, g.players[i].entity, 55)
+        g.tell_watchers(i, mcplay.ID_ENTITY_EVENT, body)
+    }
+    let changed: Vec<(i32, Vec<u8>)> = []
+    for k in 0..WORN_CELLS.len() {
+        let (slot, fixed) = WORN_CELLS[k]
+        let cell = if slot == 0 { g.players[i].cell_of(0) } else { fixed }
+        if mcitem.stacks_match(g.players[i].worn[k], g.players[i].items.cells[cell]) { continue }
+        g.players[i].worn[k] = g.players[i].items.cells[cell].clone()
+        changed.push((slot, stack_bytes(g.players[i].worn[k])))
+    }
+    if changed.is_empty() { return }
+    g.tell_watchers(i, mcplay.ID_SET_EQUIPMENT, equipment_body(g.players[i].entity, changed))
+}
+
+/// `ServerEntity.sendPairingData`: what somebody who starts to see the player needs of it.
+fn Player.equipment(p: Player) -> Option<std.bytes.Bytes> {
+    let all: Vec<(i32, Vec<u8>)> = []
+    for k in 0..WORN_CELLS.len() { if !p.worn[k].is_empty() { all.push((WORN_CELLS[k].0, stack_bytes(p.worn[k]))) } }
+    if all.is_empty() { .None } else { .Some(equipment_body(p.entity, all)) }
+}
+
+fn equipment_body(entity: i32, slots: [(i32, Vec<u8>)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let list: Vec<mcplay.WornSlot> = []
+    for s in slots { list.push(mcplay.WornSlot { slot: s.0, stack: s.1 }) }
+    mcplay.encode_set_equipment(mut b, entity, list)
+    b
+}

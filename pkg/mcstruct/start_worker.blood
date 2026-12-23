@@ -1,0 +1,168 @@
+// What starting a structure asks of the terrain that isn't there yet: vanilla's
+// `Structure.GenerationContext`.
+namespace mcstruct
+
+/// A worker's own buffers. Keep one for each thread and dimension: it keeps heights it has worked out.
+pub struct StartWorker {
+    pub gen: mcgen.GenWorker
+    pub last: mcgen.ClimateLast
+    /// Heights of columns worked out before, by a hash of their place.
+    heights: Vec<KnownHeights>
+    /// The biomes' temperatures, which only cold ruined portals ask for.
+    noises: Option<mcgen.BiomeNoises>
+    jigsaw: JigsawScratch
+}
+
+@derive(Copy)
+priv struct KnownHeights {
+    x: i32
+    z: i32
+    known: bool
+    surface: i32
+    floor: i32
+}
+
+const HEIGHTS_KEPT: u64 = 1024
+
+pub fn StartWorker.new() -> StartWorker {
+    StartWorker {
+        gen: mcgen.GenWorker.new(), last: mcgen.ClimateLast.new(),
+        heights: Vec.filled(HEIGHTS_KEPT, KnownHeights { x: 0, z: 0, known: false, surface: 0, floor: 0 }), noises: .None,
+        jigsaw: JigsawScratch.new(),
+    }
+}
+
+/// `getFirstOccupiedHeight`: the y of a column's highest block, or of its ocean's floor.
+pub fn StartWorker.top(mut w: StartWorker, g: mcgen.WorldGen, s: Sites, x: i32, z: i32, floor: bool) -> i32 fails { mcgen.Thrown } {
+    let slot = (((x.to_u32().to_u64() * 0x9E37_79B1) ^ (z.to_u32().to_u64() * 0x85EB_CA6B)) >> 13) % HEIGHTS_KEPT
+    let k = w.heights[slot]
+    if !k.known || k.x != x || k.z != z {
+        let c = g.base_column(mut w.gen, x, z, s.min_y, s.height)?
+        k = KnownHeights { x: x, z: z, known: true, surface: free_height(c, s, false), floor: free_height(c, s, true) }
+        w.heights[slot] = k
+    }
+    (if floor { k.floor } else { k.surface }) - 1
+}
+
+/// `getBaseHeight`: the level's bottom where there's nothing.
+fn free_height(c: mcgen.BaseColumn, s: Sites, floor: bool) -> i32 {
+    let i = c.blocks.len()
+    while i > 0 {
+        i -= 1
+        if c.blocks[i] == mcgen.NO_BLOCK || (!floor && c.blocks[i] != 0) { return c.min_y + i.to_i32() + 1 }
+    }
+    s.min_y
+}
+
+/// `NoiseColumn.getBlock`: 0 for air, `mcgen.NO_BLOCK` for rock.
+pub fn column_block(c: mcgen.BaseColumn, y: i32) -> u16 {
+    let i = y - c.min_y
+    if i < 0 || i >= c.blocks.len().to_i32() { 0 } else { c.blocks[i.to_u64()] }
+}
+
+/// The biome at a quarter block.
+pub fn StartWorker.biome(mut w: StartWorker, g: mcgen.WorldGen, qx: i32, qy: i32, qz: i32) -> u16 fails { mcgen.Thrown } {
+    g.source.at(g.climate, g.program, mut w.gen.cx, mut w.last, qx, qy, qz)?
+}
+
+/// `isValidBiome`: whether a structure may start at a block.
+pub fn StartWorker.allows(mut w: StartWorker, g: mcgen.WorldGen, st: Structure, x: i32, y: i32, z: i32) -> bool fails { mcgen.Thrown } {
+    st.biomes.has(w.biome(g, x >> 2, y >> 2, z >> 2)?)
+}
+
+/// `couldStructureExistInColumn`: whether some biome between two heights allows it. The climate is
+/// sampled as one volume, as vanilla does, whose last bits differ from single samples'.
+pub fn StartWorker.may_allow(mut w: StartWorker, g: mcgen.WorldGen, st: Structure, x: i32, z: i32, low: i32, high: i32) -> bool fails { mcgen.Thrown } {
+    let q0 = low >> 2
+    let q1 = high >> 2
+    if g.source is .Fixed { biome } { return st.biomes.has(biome) }
+    if g.source is .MultiNoise { list } {
+        let v = mcgen.volume_of(1, q1 - q0 + 1, 1, (x >> 2) << 2, q0 << 2, (z >> 2) << 2, 4, 4, 4)?
+        let n = v.size().to_u64()
+        let values = w.gen.cx.take_len(n * 6)
+        for i in 0..6 {
+            let one = w.gen.cx.take_len(n)
+            g.program.volume(mut w.gen.cx, g.climate.at[i], mut one, v)?
+            for k in 0..n { values[i * n + k] = one[k] }
+            w.gen.cx.give(move one)
+        }
+        let found = false
+        for y in 0..q1 - q0 + 1 {
+            let at = v.index(0, y, 0).to_u64()
+            let t: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+            for i in 0..6 { t[i] = mcgen.climate_quantize(values[i * n + at]) }
+            if st.biomes.has(list.search(t, mut w.last)) {
+                found = true
+                break
+            }
+        }
+        w.gen.cx.give(move values)
+        return found
+    }
+    for y in q0..=q1 {
+        if st.biomes.has(w.biome(g, x >> 2, y, z >> 2)?) { return true }
+    }
+    false
+}
+
+/// `couldValidBiomeExistInTerrainColumn`.
+pub fn StartWorker.may_allow_column(mut w: StartWorker, g: mcgen.WorldGen, s: Sites, st: Structure, x: i32, z: i32) -> bool fails { mcgen.Thrown } {
+    w.may_allow(g, st, x, z, s.min_y - 1, s.min_y + s.height - 1)?
+}
+
+/// `onTopOfChunkCenter`: whether a structure can start on the surface, or the ocean's floor, in the
+/// middle of the chunk.
+pub fn StartWorker.center_start(mut w: StartWorker, g: mcgen.WorldGen, s: Sites, st: Structure, cx: i32, cz: i32, floor: bool) -> bool fails { mcgen.Thrown } {
+    let x = cx * 16 + 8
+    let z = cz * 16 + 8
+    if !w.may_allow_column(g, s, st, x, z)? { return false }
+    let y = w.top(g, s, x, z, floor)?
+    w.allows(g, st, x, y, z)?
+}
+
+/// `getCornerHeights`: in vanilla's order.
+fn StartWorker.corners(mut w: StartWorker, g: mcgen.WorldGen, s: Sites, x: i32, size_x: i32, z: i32, size_z: i32) -> [i32; 4] fails { mcgen.Thrown } {
+    let a = w.top(g, s, x, z, false)?
+    let b = w.top(g, s, x, z + size_z, false)?
+    let c = w.top(g, s, x + size_x, z, false)?
+    [a, b, c, w.top(g, s, x + size_x, z + size_z, false)?]
+}
+
+/// `getMeanFirstOccupiedHeight`.
+pub fn StartWorker.mean_top(mut w: StartWorker, g: mcgen.WorldGen, s: Sites, x: i32, size_x: i32, z: i32, size_z: i32) -> i32 fails { mcgen.Thrown } {
+    let h = w.corners(g, s, x, size_x, z, size_z)?
+    (h[0] + h[1] + h[2] + h[3]) / 4
+}
+
+/// `getLowestY`.
+pub fn StartWorker.lowest_top(mut w: StartWorker, g: mcgen.WorldGen, s: Sites, x: i32, z: i32, size_x: i32, size_z: i32) -> i32 fails { mcgen.Thrown } {
+    let h = w.corners(g, s, x, size_x, z, size_z)?
+    std.num.min(std.num.min(h[0], h[1]), std.num.min(h[2], h[3]))
+}
+
+/// `VerticalAnchor.resolveY`: within the terrain and the level both.
+pub fn resolve(a: Anchor, g: mcgen.WorldGen, s: Sites) -> i32 {
+    let low = std.num.max(g.settings.min_y, s.min_y)
+    match a {
+        .Absolute(v) => v,
+        .AboveBottom(v) => low + v,
+        .BelowTop(v) => std.num.min(g.settings.height, s.height) - 1 + low - v,
+    }
+}
+
+/// `HeightProvider.sample`, constant or uniform.
+pub fn sample_height(r: AnchorRange, g: mcgen.WorldGen, s: Sites, mut random: mcgen.LegacyRand) -> i32 {
+    let lo = resolve(r.min, g, s)
+    let hi = resolve(r.max, g, s)
+    // A constant draws nothing, and an empty range is its lower end, as `UniformHeight` has it.
+    if same_anchor(r.min, r.max) || lo > hi { return lo }
+    random.next_between_i32(lo, hi)
+}
+
+fn same_anchor(a: Anchor, b: Anchor) -> bool {
+    match a {
+        .Absolute(v) => b is .Absolute(u) && u == v,
+        .AboveBottom(v) => b is .AboveBottom(u) && u == v,
+        .BelowTop(v) => b is .BelowTop(u) && u == v,
+    }
+}

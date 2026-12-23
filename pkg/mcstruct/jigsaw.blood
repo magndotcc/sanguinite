@@ -1,0 +1,389 @@
+// Ported from Calcite (MIT)
+// Jigsaw structures: vanilla's `JigsawPlacement`, which grows a structure from a start element,
+// joining jigsaws where the next piece fits in the space left.
+namespace mcstruct
+
+/// Buffers a worker reuses from structure to structure.
+priv struct JigsawScratch {
+    source: Vec<u32>,
+    target: Vec<u32>,
+    choices: Vec<u32>,
+    aliases: Vec<(u32, u32)>,
+}
+
+fn JigsawScratch.new() -> JigsawScratch { JigsawScratch { source: [], target: [], choices: [], aliases: [] } }
+
+/// The space left for pieces: a box less the boxes taken from it, all ends included.
+priv struct Free {
+    within: Bounds,
+    taken: Vec<Bounds>,
+}
+
+/// Whether a box is all in the space: vanilla's join of the shapes, the box drawn in by a quarter.
+priv fn Free.fits(f: Free, b: Bounds) -> bool {
+    let w = f.within
+    if b.x0 < w.x0 || b.x1 > w.x1 || b.y0 < w.y0 || b.y1 > w.y1 || b.z0 < w.z0 || b.z1 > w.z1 { return false }
+    // The newest first: what's in the way is most often what was just placed.
+    let i = f.taken.len()
+    while i > 0 {
+        i -= 1
+        if f.taken[i].meets(b) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Waiting {
+    piece: u64,
+    free: u64,
+    depth: i32,
+    priority: i32,
+}
+
+/// The jigsaw a placed feature is joined by: facing down, and of no name, which any target accepts.
+const FEATURE_JIGSAW: Jigsaw = Jigsaw {
+    x: 0, y: 0, z: 0, front: 0, top: 3, rollable: true, name: NONE, target: NONE, pool: NONE, placement: 0, selection: 0, becomes: NONE,
+}
+
+/// The element whose jigsaws an element has: a list's are its first's.
+priv fn jigsaw_owner(l: Library, element: u32) -> u32 {
+    let at = element
+    while l.elements[at.to_u64()].kind == .List { at = l.elements[at.to_u64()].parts[0] }
+    at
+}
+
+priv fn element_jigsaw(l: Library, owner: u32, i: u32) -> Jigsaw {
+    let e: view Element = l.elements[owner.to_u64()]
+    if e.kind == .Feature { FEATURE_JIGSAW } else { l.templates[e.template.to_u64()].jigsaws[i.to_u64()] }
+}
+
+/// `getShuffledJigsawBlocks`: the places of the element's jigsaws in a random order, the highest
+/// selection priority first.
+priv fn shuffle_jigsaws(l: Library, owner: u32, mut random: mcgen.LegacyRand, mut order: Vec<u32>) {
+    order.clear()
+    let e: view Element = l.elements[owner.to_u64()]
+    if e.kind == .Empty { return }
+    if e.kind == .Feature {
+        order.push(0)
+        return
+    }
+    let list: view Vec<Jigsaw> = l.templates[e.template.to_u64()].jigsaws
+    let n = list.len()
+    for i in 0..n { order.push(i.to_u32()) }
+    shuffle_from(mut order, 0, mut random)
+    for a in 1..n {
+        let b = a
+        while b > 0 && list[order[b - 1].to_u64()].selection < list[order[b].to_u64()].selection {
+            let t = order[b]
+            order[b] = order[b - 1]
+            order[b - 1] = t
+            b -= 1
+        }
+    }
+}
+
+/// `Util.shuffle` of what a list holds from a place on.
+priv fn shuffle_from(mut list: Vec<u32>, from: u64, mut random: mcgen.LegacyRand) {
+    let i = list.len() - from
+    while i > 1 {
+        let j = random.next_bounded_i32(i.to_i32()).to_u64()
+        let t = list[from + i - 1]
+        list[from + i - 1] = list[from + j]
+        list[from + j] = t
+        i -= 1
+    }
+}
+
+/// `StructurePoolElement.getBoundingBox`.
+pub fn element_box(l: Library, element: u32, x: i32, y: i32, z: i32, turn: i32) -> Bounds {
+    let e: view Element = l.elements[element.to_u64()]
+    match e.kind {
+        .Single | .LegacySingle => template_box(l.templates[e.template.to_u64()].size, x, y, z, MIRROR_NONE, turn, 0, 0),
+        .List => {
+            let b: Option<Bounds> = .None
+            for p in e.parts {
+                if l.elements[p.to_u64()].kind == .Empty { continue }
+                let one = element_box(l, p, x, y, z, turn)
+                b = .Some(if b is .Some(had) { had.around(one) } else { one })
+            }
+            b ?? bounds(x, y, z, x, y, z)
+        },
+        _ => bounds(x, y, z, x, y, z),
+    }
+}
+
+/// `PoolAliasLookup.create`: which pool names stand for others in this one structure.
+priv fn bind_aliases(aliases: [Alias], seed: u64, x: i32, y: i32, z: i32, mut out: Vec<(u32, u32)>) {
+    out.clear()
+    if aliases.len() == 0 { return }
+    let base = mcgen.LegacyRand.from_seed(seed)
+    let random = base.fork_positional().at(x, y, z)
+    for a in aliases {
+        match a {
+            .Direct(from, to) => out.push((from, to)),
+            .Random(from, targets) => {
+                let total: i32 = 0
+                for t in targets { total += t.1 }
+                let pick = random.next_bounded_i32(total)
+                for t in targets {
+                    pick -= t.1
+                    if pick < 0 {
+                        out.push((from, t.0))
+                        break
+                    }
+                }
+            },
+            .Group(groups) => {
+                let total: i32 = 0
+                for g in groups { total += g.weight }
+                let pick = random.next_bounded_i32(total)
+                for g in groups {
+                    pick -= g.weight
+                    if pick < 0 {
+                        for p in g.pairs { out.push(p) }
+                        break
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// The pool a jigsaw's pool name means here, or `NONE`.
+priv fn pool_of(l: Library, aliases: [(u32, u32)], name: u32) -> u32 {
+    if name == NONE { return NONE }
+    for a in aliases {
+        if a.0 == name { return l.pool_named[a.1.to_u64()] }
+    }
+    l.pool_named[name.to_u64()]
+}
+
+/// The tallest thing a pool or its fallback can place.
+priv fn pool_height(l: Library, pool: u32) -> i32 {
+    if pool == NONE { return 0 }
+    let p: view Pool = l.pools[pool.to_u64()]
+    std.num.max(p.max_height, l.pools[p.fallback.to_u64()].max_height)
+}
+
+/// `JigsawBlock.canAttach`, the target turned.
+@inline
+priv fn can_attach(source: Jigsaw, front: i32, top: i32, target: Jigsaw, turn: i32) -> bool {
+    if target.name != NONE && target.name != source.target { return false }
+    front == opposite(turn_direction(target.front.to_i32(), turn)) && (source.rollable || top == turn_direction(target.top.to_i32(), turn))
+}
+
+/// `JigsawStructure.findGenerationPoint` and its pieces: none if it doesn't start here. With
+/// `probe` it stops once it knows that it starts, having made only the first piece.
+pub fn jigsaw_pieces(l: Library, g: mcgen.WorldGen, s: Sites, mut w: StartWorker, st: Structure, c: JigsawConfig, cx: i32, cz: i32, mut random: mcgen.LegacyRand, probe: bool) -> Vec<Piece> fails { mcgen.Thrown } {
+    let px = cx * 16
+    let pz = cz * 16
+    let py = sample_height(c.height, g, s, mut random)
+    bind_aliases(c.aliases, s.seed, px, py, pz, mut w.jigsaw.aliases)
+    let turn = random.next_bounded_i32(4)
+    let pool = pool_of(l, w.jigsaw.aliases, l.pools[c.pool.to_u64()].name)
+    if pool == NONE { pool = c.pool }
+    let choices: view Vec<u32> = l.pools[pool.to_u64()].elements
+    if choices.len() == 0 { return [] }
+    let element = choices[random.next_bounded_i32(choices.len().to_i32()).to_u64()]
+    if l.elements[element.to_u64()].kind == .Empty { return [] }
+    // Where the start jigsaw is, from the element's corner.
+    let anchor: [i32; 3] = [0, 0, 0]
+    if c.start_name != NONE {
+        let owner = jigsaw_owner(l, element)
+        shuffle_jigsaws(l, owner, mut random, mut w.jigsaw.source)
+        let found = false
+        for i in w.jigsaw.source {
+            let j = element_jigsaw(l, owner, i)
+            if j.name == c.start_name {
+                anchor = turned(j.x, j.y, j.z, MIRROR_NONE, turn, 0, 0)
+                found = true
+                break
+            }
+        }
+        if !found { return [] }
+    }
+    let x = px - anchor[0]
+    let y = py - anchor[1]
+    let z = pz - anchor[2]
+    let bb = element_box(l, element, x, y, z, turn)
+    let mid_x = (bb.x1 + bb.x0) / 2
+    let mid_z = (bb.z1 + bb.z0) / 2
+    let bottom = y
+    if c.to_surface is .Some(floor) {
+        if !w.may_allow(g, st, mid_x, mid_z, s.min_y, s.min_y + s.height - 1)? { return [] }
+        bottom = py + w.top(g, s, mid_x, mid_z, floor)? + 1
+    }
+    let dy = bottom - (bb.y0 + 1)
+    bb = bb.moved(0, dy, 0)
+    let level_max = s.min_y + s.height - 1
+    if (c.pad_bottom != 0 || c.pad_top != 0) && (bb.y0 < s.min_y + c.pad_bottom || bb.y1 > level_max - c.pad_top) { return [] }
+    let mid_y = bottom + anchor[1]
+    if !w.allows(g, st, mid_x, mid_y, mid_z)? || c.depth <= 0 { return [] }
+    let within = bounds(
+        mid_x - c.reach, std.num.max(mid_y - c.reach_y, s.min_y + c.pad_bottom), mid_z - c.reach,
+        mid_x + c.reach, std.num.min(mid_y + c.reach_y + 1, level_max + 1 - c.pad_top) - 1, mid_z + c.reach,
+    )
+    let pieces: Vec<Piece> = [pool_piece(c, element, x, y + dy, z, 1, turn, bb)]
+    if probe { return pieces }
+    let frees: Vec<Free> = [Free { within: within, taken: [bb] }]
+    let waiting: Vec<Waiting> = []
+    grow(l, g, s, mut w, c, mut pieces, mut frees, mut waiting, Waiting { piece: 0, free: 0, depth: 0, priority: 0 }, mut random)?
+    while waiting.len() > 0 {
+        // `SequencedPriorityIterator`: the highest priority first, in the order they came.
+        let best: u64 = 0
+        for i in 1..waiting.len() {
+            if waiting[i].priority > waiting[best].priority { best = i }
+        }
+        let next = waiting[best]
+        let _ = try waiting.remove(best)
+        grow(l, g, s, mut w, c, mut pieces, mut frees, mut waiting, next, mut random)?
+    }
+    pieces
+}
+
+priv fn pool_piece(c: JigsawConfig, element: u32, x: i32, y: i32, z: i32, ground: i32, turn: i32, bb: Bounds) -> Piece {
+    let at = Placed { source: element, x: x, y: y, z: z, turn: turn }
+    Piece { kind: .Jigsaw, bb: bb, dir: NO_DIRECTION, depth: 0, flags: if c.waterlog { 0 } else { DRY }, value: ground, at: at }
+}
+
+/// `Placer.tryPlacingChildren`: joins a piece to each of a piece's jigsaws, where one fits.
+priv fn grow(l: Library, g: mcgen.WorldGen, s: Sites, mut w: StartWorker, c: JigsawConfig, mut pieces: Vec<Piece>, mut frees: Vec<Free>, mut waiting: Vec<Waiting>, from: Waiting, mut random: mcgen.LegacyRand) fails { mcgen.Thrown } {
+    let src = pieces[from.piece].at
+    let src_bb = pieces[from.piece].bb
+    let src_rigid = l.elements[src.source.to_u64()].rigid
+    let owner = jigsaw_owner(l, src.source)
+    let inside = NO_SPACE
+    shuffle_jigsaws(l, owner, mut random, mut w.jigsaw.source)
+    for si in 0..w.jigsaw.source.len() {
+        let sj = element_jigsaw(l, owner, w.jigsaw.source[si])
+        let off = turned(sj.x, sj.y, sj.z, MIRROR_NONE, src.turn, 0, 0)
+        let sx = src.x + off[0]
+        let sy = src.y + off[1]
+        let sz = src.z + off[2]
+        let front = turn_direction(sj.front.to_i32(), src.turn)
+        let top = turn_direction(sj.top.to_i32(), src.turn)
+        let tx = sx + step_x(front)
+        let ty = sy + step_y(front)
+        let tz = sz + step_z(front)
+        let pool = pool_of(l, w.jigsaw.aliases, sj.pool)
+        if pool == NONE || (l.pools[pool.to_u64()].elements.len() == 0 && !is_empty_pool(l, pool)) { continue }
+        let fallback = l.pools[pool.to_u64()].fallback
+        if l.pools[fallback.to_u64()].elements.len() == 0 && !is_empty_pool(l, fallback) { continue }
+        let free = from.free
+        if src_bb.has(tx, ty, tz) {
+            if inside == NO_SPACE {
+                inside = frees.len()
+                frees.push(Free { within: src_bb, taken: [] })
+            }
+            free = inside
+        }
+        w.jigsaw.choices.clear()
+        if from.depth != c.depth {
+            w.jigsaw.choices.append_copy(l.pools[pool.to_u64()].elements)
+            shuffle_from(mut w.jigsaw.choices, 0, mut random)
+        }
+        let first = w.jigsaw.choices.len()
+        w.jigsaw.choices.append_copy(l.pools[fallback.to_u64()].elements)
+        shuffle_from(mut w.jigsaw.choices, first, mut random)
+        let j = Join { x: sx, y: sy, z: sz, front: front, top: top, tx: tx, ty: ty, tz: tz, local_y: sy - src_bb.y0, box_y: src_bb.y0, rigid: src_rigid, ground: pieces[from.piece].value }
+        let made = join(l, g, s, mut w, c, sj, j, mut frees[free], mut random)?
+        if made is .Some(m) {
+            pieces[from.piece].junctions.push(m.junction)
+            pieces.push(m.piece)
+            if from.depth + 1 <= c.depth {
+                waiting.push(Waiting { piece: pieces.len() - 1, free: free, depth: from.depth + 1, priority: sj.placement })
+            }
+        }
+    }
+}
+
+const NO_SPACE: u64 = 0xFFFF_FFFF
+
+/// Whether a pool is `minecraft:empty`, which may be empty without a warning: the one that falls
+/// back to itself.
+priv fn is_empty_pool(l: Library, pool: u32) -> bool { l.pools[pool.to_u64()].fallback == pool }
+
+/// The jigsaw a piece is to be joined to: where it is and faces, the block it faces, and its piece.
+@derive(Copy)
+priv struct Join {
+    x: i32,
+    y: i32,
+    z: i32,
+    front: i32,
+    top: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    local_y: i32,
+    box_y: i32,
+    rigid: bool,
+    ground: i32,
+}
+
+priv struct Joined {
+    piece: Piece,
+    /// The junction for the piece it's joined to.
+    junction: Junction,
+}
+
+/// Tries every choice in every turn by every jigsaw until one fits.
+priv fn join(l: Library, g: mcgen.WorldGen, s: Sites, mut w: StartWorker, c: JigsawConfig, sj: Jigsaw, j: Join, mut free: Free, mut random: mcgen.LegacyRand) -> Option<Joined> fails { mcgen.Thrown } {
+    let height: Option<i32> = .None
+    for ci in 0..w.jigsaw.choices.len() {
+        let element = w.jigsaw.choices[ci]
+        if l.elements[element.to_u64()].kind == .Empty { break }
+        let rigid = l.elements[element.to_u64()].rigid
+        let owner = jigsaw_owner(l, element)
+        let turns: [i32; 4] = [0, 1, 2, 3]
+        for k in 0u64..3 {
+            let n = 4 - k
+            let at = random.next_bounded_i32(n.to_i32()).to_u64()
+            let t = turns[n - 1]
+            turns[n - 1] = turns[at]
+            turns[at] = t
+        }
+        // How far the piece's own children could reach up: the same in every turn.
+        let expand: i32 = -1
+        for turn in turns {
+            shuffle_jigsaws(l, owner, mut random, mut w.jigsaw.target)
+            if c.expansion_hack && expand < 0 { expand = expansion(l, w.jigsaw, element, owner) }
+            for ti in w.jigsaw.target {
+                let tj = element_jigsaw(l, owner, ti)
+                if !can_attach(sj, j.front, j.top, tj, turn) { continue }
+                let local = turned(tj.x, tj.y, tj.z, MIRROR_NONE, turn, 0, 0)
+                let rx = j.tx - local[0]
+                let ry = j.ty - local[1]
+                let rz = j.tz - local[2]
+                let raw = element_box(l, element, rx, ry, rz, turn)
+                let delta = j.local_y - local[1] + step_y(j.front)
+                let both = j.rigid && rigid
+                if (!both || (!j.rigid && !rigid)) && height is .None { height = .Some(w.top(g, s, j.x, j.z, false)? + 1) }
+                let box_y = if both { j.box_y + delta } else { (height ?? 0) - local[1] }
+                let up = box_y - raw.y0
+                let bb = raw.moved(0, up, 0)
+                if expand > 0 { bb.y1 = std.num.max(bb.y1, bb.y0 + std.num.max(expand + 1, bb.y1 - bb.y0)) }
+                if !free.fits(bb) { continue }
+                free.taken.push(bb)
+                let ground = if rigid { j.ground - delta } else { 1 }
+                let meet = if j.rigid { j.box_y + j.local_y } else if rigid { box_y + local[1] } else { (height ?? 0) + delta / 2 }
+                let piece = pool_piece(c, element, rx, ry + up, rz, ground, turn, bb)
+                piece.junctions.push(Junction { x: j.x, ground_y: meet - local[1] + ground, z: j.z, delta_y: -delta, rigid: j.rigid })
+                return .Some(Joined { piece: piece, junction: Junction { x: j.tx, ground_y: meet - j.local_y + j.ground, z: j.tz, delta_y: delta, rigid: rigid } })
+            }
+        }
+    }
+    .None
+}
+
+/// The expansion hack: the tallest piece that could join a jigsaw that faces into its own box.
+priv fn expansion(l: Library, sc: JigsawScratch, element: u32, owner: u32) -> i32 {
+    let b = element_box(l, element, 0, 0, 0, TURN_NONE)
+    if b.span_y() > 16 { return 0 }
+    let most: i32 = 0
+    for i in sc.target {
+        let t = element_jigsaw(l, owner, i)
+        let d = t.front.to_i32()
+        if b.has(t.x + step_x(d), t.y + step_y(d), t.z + step_z(d)) { most = std.num.max(most, pool_height(l, pool_of(l, sc.aliases, t.pool))) }
+    }
+    most
+}

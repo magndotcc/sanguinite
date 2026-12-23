@@ -1,0 +1,366 @@
+// Whether the loot conditions of an enchantment's effects use only what is there where they are
+// tried, as vanilla's `ValidationContext` checks it. Ported from Calcite (MIT)
+// registry/validation.calx.
+namespace mcpack
+
+// Conditions that name others may go round for ever or double at every step, which vanilla doesn't
+// guard against: it stops here after so many steps, and so deep.
+const CHECK_STEPS: u64 = 1_000_000
+const CHECK_DEPTH: u64 = 1_000
+
+/// The predicates and number providers that conditions can name, once all are loaded.
+pub struct References {
+    priv entries: mccoll.HashMap<Id, mcnbt.Tag>
+    priv tags: mccoll.HashMap<Id, Vec<Id>>
+}
+
+// A registry's entry as one key.
+fn reference_key(registry: str, id: Id) -> Id { Id { space: registry.clone(), path: id.text() } }
+
+/// Nothing to name yet.
+pub fn References.new() -> References { References { entries: mccoll.HashMap.new(), tags: mccoll.HashMap.new() } }
+
+/// Adds the entry `id` of `registry` (`minecraft:predicate`, `minecraft:context_int_provider` or
+/// `minecraft:context_float_provider`), as its codec writes it.
+pub fn References.put(mut r: References, registry: str, id: Id, move entry: mcnbt.Tag) { let _ = r.entries.insert(reference_key(registry, id), entry) }
+
+/// Adds the tag `id` of `registry`, with its entries in order.
+pub fn References.put_tag(mut r: References, registry: str, id: Id, move entries: Vec<Id>) { let _ = r.tags.insert(reference_key(registry, id), entries) }
+
+/// The entry `id` of `registry`. Vanilla checks some lists of conditions by their values alone, so
+/// that a name leaves no trace in the path: look it up here and check what it stands for.
+pub fn References.get(r: References, registry: str, id: Id) -> Option<view mcnbt.Tag> { r.entries.get_view(reference_key(registry, id)) }
+
+/// Collects what is wrong with the conditions of one thing, such as an advancement, as vanilla's
+/// `ProblemReporter.Collector` and `ValidationContext` do.
+pub struct Checker {
+    // The parameters of the set, each between spaces, and as the set prints itself.
+    priv allowed: str
+    priv shown: str
+    // Where each problem is, what it is, and whether it is only a warning.
+    priv problems: Vec<(str, str, bool)>
+    // The names on the way to where it is.
+    priv visited: Vec<str>
+    priv steps: u64
+    priv depth: u64
+    priv stopped: bool
+}
+
+/// A checker that found nothing yet.
+pub fn Checker.new() -> Checker { Checker { allowed: "", shown: "", problems: [], visited: [], steps: CHECK_STEPS, depth: 0, stopped: false } }
+
+/// Checks the condition `t`, or the name of one, which is tried with the parameters of `set`, such
+/// as `advancement_entity`. `names` is what conditions can name, and `path` is where it is, such as `.criteria[a].player`.
+pub fn Checker.check(mut k: Checker, names: References, t: mcnbt.Tag, set: str, path: str) {
+    k.allow(set)
+    k.condition(names, t, path)
+}
+
+fn Checker.allow(mut k: Checker, set: str) {
+    let all = parameters_of(set)
+    k.allowed = " ${all.replace("!", "")} "
+    let shown: Vec<str> = []
+    for p in all.split(" ") { if !p.is_empty() { shown.push(if p.starts_with("!") { "!minecraft:${p[1..]}" } else { "minecraft:$p" }) } }
+    k.shown = "[${std.text.join(shown, ", ")}]"
+}
+
+/// Whether anything was found.
+pub fn Checker.is_empty(k: Checker) -> bool { k.problems.is_empty() }
+
+fn effect_complaint(t: mcnbt.Tag, set: str) -> Option<str> {
+    let none = References.new()
+    let k = Checker.new()
+    k.allow(set)
+    if t is .List(items) {
+        for i in 0..items.len() {
+            if field(items[i], "requirements") is .Some(r) { k.condition(none, r, "[$i].requirements") }
+        }
+    }
+    // Only errors count here.
+    k.problems.retain({ p => !p.2 })
+    if k.problems.is_empty() { .None } else { .Some("Validation error: ${k.report()}") }
+}
+
+fn Checker.has(k: Checker, parameter: str) -> bool { k.allowed.contains(" $parameter ") }
+
+fn Checker.uses(mut k: Checker, parameter: str, path: str) {
+    if k.has(parameter) { return }
+    k.problems.push((path.clone(), "[Error] Parameters [<parameter minecraft:$parameter>] are not provided in this context", false))
+}
+
+/// `getReport`: the problems by their places, in the order of vanilla's hash map, errors first.
+pub fn Checker.report(k: Checker) -> str {
+    let places = mccoll.HashMap<str, Vec<str>>.with_capacity(16)
+    let found: Vec<(str, str, bool)> = []
+    for p in k.problems { found.push((p.0.replace("\u{1}", ""), p.1.clone(), p.2)) }
+    for p in found { if !places.contains(p.0) { let _ = places.insert(p.0.clone(), []) } }
+    for warnings in [false, true] {
+        for p in found {
+            if p.2 != warnings { continue }
+            let all: Vec<str> = places.get_cloned(p.0) ?? []
+            // Each of vanilla's complaints about a condition is an object of its own.
+            if !all.contains(p.1) || p.1.starts_with("[Warning] Condition is") { all.push(p.1.clone()) }
+            let _ = places.insert(p.0.clone(), all)
+        }
+    }
+    let out = ""
+    let c = places.cursor()
+    while places.advance(mut c) {
+        if !out.is_empty() { out.push("\n") }
+        out.push(" at ${places.entries[c.at].key}: ${std.text.join(places.entries[c.at].val, "; ")}")
+    }
+    out
+}
+
+// The path of `part` in what is at `path`. A mark before each part keeps them apart for the tree.
+fn down(path: str, part: str) -> str {
+    let out = path.clone()
+    out.push_scalar(1)
+    out.push(part)
+    out
+}
+
+// Goes into what `name` stands for, if it isn't inside of it already: gives the path from there.
+fn Checker.enter(mut k: Checker, registry: str, name: str, path: str) -> Option<str> {
+    let key = "$registry $name"
+    if k.visited.contains(key) {
+        k.problems.push((path.clone(), "[Error] $name of type $registry is recursively called", false))
+        return .None
+    }
+    k.visited.push(key)
+    .Some(down(path, "->{$name@$registry}"))
+}
+
+// Whether there are steps left to look at one more thing.
+fn Checker.step(mut k: Checker) -> bool {
+    if k.steps == 0 || k.depth >= CHECK_DEPTH {
+        if !k.stopped { k.problems.push(("", "[Error] Conditions name each other too often or too deep to check", false)) }
+        k.stopped = true
+        return false
+    }
+    k.steps -= 1
+    true
+}
+
+fn name_key(registry: str, name: str) -> Id { Id { space: registry.clone(), path: name.clone() } }
+
+fn entity_parameter(target: str) -> str {
+    if target == "attacker" { return "attacking_entity" }
+    if target == "direct_attacker" { return "direct_attacking_entity" }
+    if target == "attacking_player" { return "last_damage_player" }
+    if target == "target_entity" || target == "interacting_entity" { return target.clone() }
+    "this_entity"
+}
+
+// Whether an attribute can be set for a place, so that reading it needs one.
+fn positional(name: str) -> bool { attribute_row(name).is_some() && !attribute_flag(name, "n") }
+
+fn has_entries(t: mcnbt.Tag, key: str) -> bool {
+    match field(t, key) { .Some(x) => match x { .Compound(m) => !m.is_empty(), _ => true }, .None => false }
+}
+
+// The parameters a condition needs to ever hold.
+fn condition_needs(t: mcnbt.Tag, kind: str) -> Vec<str> {
+    if kind == "match_tool" { return ["tool"] }
+    if kind == "killed_by_player" { return ["last_damage_player"] }
+    if kind == "entity_properties" || kind == "entity_scores" { return [entity_parameter(word(t, "entity"))] }
+    if kind == "damage_source_properties" { return ["origin", "damage_source"] }
+    if kind == "enchantment_active_check" { return ["enchantment_active"] }
+    if kind == "location_check" { return ["origin"] }
+    if kind == "environment_attribute_check" && positional(word(t, "attribute")) { return ["origin"] }
+    if kind == "match_block" {
+        return if field(t, "nbt").is_some() || has_entries(t, "components") || has_entries(t, "predicates") { ["block_state", "block_entity"] } else { ["block_state"] }
+    }
+    []
+}
+
+fn short_kind(t: mcnbt.Tag) -> str {
+    let kind = kind_of(t)
+    if kind.starts_with("minecraft:") { kind[10..].clone() } else { kind }
+}
+
+// What a condition always comes to here, if anything. `inside` holds the names it is reached by.
+fn Checker.constant(mut k: Checker, names: References, t: mcnbt.Tag, mut inside: Vec<str>) -> Option<bool> {
+    if !k.step() { return .None }
+    if t is .String(name) {
+        if inside.contains(name) { return .None }
+        let key = name_key("minecraft:predicate", name)
+        let entry = names.entries.get_view(key)?
+        inside.push(name.clone())
+        k.depth += 1
+        let v = k.constant(names, entry, mut inside)
+        k.depth -= 1
+        let _ = inside.pop() ?? ""
+        return v
+    }
+    let kind = short_kind(t)
+    if kind == "survives_explosion" { return if k.has("explosion_radius") { .None } else { .Some(true) } }
+    if kind == "inverted" { return .Some(!k.constant(names, field(t, "term")?, mut inside)?) }
+    if kind == "any_of" || kind == "all_of" {
+        let decides = kind == "any_of"
+        let out: Option<bool> = .Some(!decides)
+        match field(t, "terms")? {
+            .List(items) => for x in items { if !k.term(names, x, mut inside, decides, mut out) { return .None } },
+            .String(s) => if s.starts_with("#") {
+                for id in names.tags.get_cloned(name_key(CONDITIONS, s[1..].clone())) ?? [] {
+                    if !k.term(names, .String(id.text()), mut inside, decides, mut out) { return .None }
+                }
+            } else if !k.term(names, .String(s.clone()), mut inside, decides, mut out) { return .None },
+            x => if !k.term(names, x, mut inside, decides, mut out) { return .None },
+        }
+        return out
+    }
+    for p in condition_needs(t, kind) { if !k.has(p) { return .Some(false) } }
+    .None
+}
+
+// Adds a term to what `any_of` (`decides` is true) or `all_of` comes to. False when it is a
+// condition that this one is inside of: vanilla gives up on the whole then.
+fn Checker.term(mut k: Checker, names: References, x: mcnbt.Tag, mut inside: Vec<str>, decides: bool, mut out: Option<bool>) -> bool {
+    if x is .String(name) { if inside.contains(name) { return false } }
+    let v = k.constant(names, x, mut inside)
+    if v == .Some(decides) { out = v } else if v is .None && out != .Some(decides) { out = .None }
+    true
+}
+
+fn Checker.condition(mut k: Checker, names: References, t: mcnbt.Tag, path: str) {
+    if !k.step() { return }
+    if t is .String(name) {
+        let .Some(within) = k.enter("minecraft:predicate", name, path) else { return }
+        k.depth += 1
+        let key = name_key("minecraft:predicate", name)
+        if names.entries.get_view(key) is .Some(x) { k.condition(names, x, within) }
+        k.depth -= 1
+        let _ = k.visited.pop() ?? ""
+        return
+    }
+    let kind = short_kind(t)
+    if kind == "inverted" {
+        if field(t, "term") is .Some(x) { k.condition(names, x, down(path, ".term")) }
+    } else if kind == "any_of" || kind == "all_of" {
+        if field(t, "terms") is .Some(x) { k.each(names, CONDITIONS, x, down(path, ".terms")) }
+    } else if kind == "entity_scores" {
+        if field(t, "scores") is .Some(x) { if x is .Compound(m) { for e in m.entries() { k.range(names, e.value, INTS, down(path, ".scores[${e.key}]")) } } }
+    } else if kind == "time_check" {
+        if field(t, "value") is .Some(x) { k.range(names, x, INTS, down(path, ".value")) }
+    } else if kind == "int_value_check" || kind == "float_value_check" {
+        let of = if kind == "int_value_check" { INTS } else { FLOATS }
+        if field(t, "value") is .Some(x) { k.number(names, x, of, down(path, ".value")) }
+        if field(t, "test") is .Some(x) { k.range(names, x, of, down(path, ".range")) }
+    }
+}
+
+const INTS: str = "minecraft:context_int_provider"
+const FLOATS: str = "minecraft:context_float_provider"
+const CONDITIONS: str = "minecraft:predicate"
+
+// A holder set of the registry `of`: a tag, a list, or its only element, which counts as the first.
+fn Checker.each(mut k: Checker, names: References, of: str, t: mcnbt.Tag, path: str) {
+    match t {
+        .List(items) => for i in 0..items.len() { k.one(names, of, items[i], down(path, "[$i]")) },
+        .String(s) => if s.starts_with("#") {
+            let key = "$of $s"
+            if k.visited.contains(key) {
+                k.problems.push((path.clone(), "[Error] $s of type ResourceKey[minecraft:root / $of] is recursively called", false))
+                return
+            }
+            k.visited.push(key)
+            let ids = names.tags.get_cloned(name_key(of, s[1..].clone())) ?? []
+            for i in 0..ids.len() { k.one(names, of, .String(ids[i].text()), down(down(path, "->{$s@ResourceKey[minecraft:root / $of]}"), "[$i]")) }
+            let _ = k.visited.pop() ?? ""
+        } else { k.one(names, of, t, down(path, "[0]")) },
+        _ => k.one(names, of, t, down(path, "[0]")),
+    }
+}
+
+fn Checker.one(mut k: Checker, names: References, of: str, t: mcnbt.Tag, path: str) {
+    if of == CONDITIONS { k.condition(names, t, path) } else if of == INTS || of == FLOATS { k.number(names, t, of, path) } else { k.loot(names, of, t, path) }
+}
+
+// A number to be, or the least and most of one.
+fn Checker.range(mut k: Checker, names: References, t: mcnbt.Tag, of: str, path: str) {
+    if !(t is .Compound(_)) || field(t, "type").is_some() {
+        k.number(names, t, of, path)
+        return
+    }
+    k.parts(names, t, of, path, ["min", "max"])
+}
+
+fn Checker.parts(mut k: Checker, names: References, t: mcnbt.Tag, of: str, path: str, keys: Vec<str>) {
+    for n in keys { if field(t, n) is .Some(x) { k.number(names, x, of, down(path, ".$n")) } }
+}
+
+// A number provider of the registry `of`.
+fn Checker.number(mut k: Checker, names: References, t: mcnbt.Tag, of: str, path: str) {
+    if !k.step() { return }
+    if t is .String(name) {
+        let .Some(within) = k.enter(of, name, path) else { return }
+        k.depth += 1
+        if names.entries.get_view(name_key(of, name)) is .Some(x) { k.number(names, x, of, within) }
+        k.depth -= 1
+        let _ = k.visited.pop() ?? ""
+        return
+    }
+    let kind = short_kind(t)
+    if kind == "enchantment_level" {
+        k.uses("enchantment_level", path)
+    } else if kind == "environment_attribute" {
+        if positional(word(t, "attribute")) { k.uses("origin", path) }
+    } else if kind == "score" {
+        if field(t, "target") is .Some(x) { if x is .String(_) { let p: str = entity_parameter(text_of(x)); k.uses(p, down(path, ".target")) } }
+        k.parts(names, t, of, path, ["fallback"])
+    } else if kind == "conditional" {
+        let always = k.guard(names, t, path)
+        if always != .Some(false) { k.parts(names, t, of, path, ["on_true"]) }
+        if always != .Some(true) { k.parts(names, t, of, path, ["on_false"]) }
+    } else if kind == "number_dispatcher" {
+        if field(t, "cases") is .Some(all) {
+            if all is .List(items) {
+                for i in 0..items.len() {
+                    if k.guard(names, items[i], down(path, ".cases[$i]")) != .Some(false) { k.parts(names, items[i], of, down(path, ".cases[$i]"), ["value"]) }
+                }
+            }
+        }
+        k.parts(names, t, of, path, ["default"])
+    } else if kind == "weighted_list" {
+        // These are looked into without a word about their names.
+        if field(t, "distribution") is .Some(all) {
+            if all is .List(items) {
+                for i in 0..items.len() {
+                    if field(items[i], "data") is .Some(x) {
+                        if x is .String(name) {
+                            k.depth += 1
+                            let key = name_key(of, name.clone())
+                            if names.entries.get_view(key) is .Some(n) { k.number(names, n, of, down(path, ".distribution[$i]")) }
+                            k.depth -= 1
+                        } else {
+                            k.number(names, x, of, down(path, ".distribution[$i]"))
+                        }
+                    }
+                }
+            }
+        }
+    } else if field(t, "inputs") is .Some(x) {
+        k.each(names, of, x, down(path, ".inputs"))
+        if x is .List(items) { if items.is_empty() { k.problems.push((down(path, ".inputs"), "[Warning] List must contain at least 1 element(s)", true)) } }
+    } else if kind == "from_int" {
+        k.parts(names, t, INTS, path, ["input"])
+    } else if kind == "from_float" {
+        k.parts(names, t, FLOATS, path, ["input"])
+    } else if kind == "binomial" {
+        k.parts(names, t, INTS, path, ["n"])
+        k.parts(names, t, FLOATS, path, ["p"])
+    } else {
+        k.parts(names, t, of, path, ["input", "left", "right", "base", "exponent", "min", "max", "fallback"])
+    }
+}
+
+// Checks the condition something hangs on, and says what it always comes to.
+fn Checker.guard(mut k: Checker, names: References, t: mcnbt.Tag, path: str) -> Option<bool> {
+    let guard = field(t, "condition")?
+    k.condition(names, guard, down(path, ".condition"))
+    let inside: Vec<str> = []
+    let always = k.constant(names, guard, mut inside)
+    if always is .Some(b) { k.problems.push((path.clone(), "[Warning] Condition is always $b in context ${k.shown}", true)) }
+    always
+}

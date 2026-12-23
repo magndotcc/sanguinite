@@ -1,0 +1,63 @@
+# Which package answers which recorded set
+
+Every case of every set must pass. "Open" means that no test compares it yet.
+Update the row when a set starts to be tested. The counts are lines in `~/.cache/bmc-ref/goldens/<set>.jsonl`;
+all of them match the checksums that Calcite publishes, except 3 `registries` cases, which match in another order.
+Another exception on purpose: 17 `rng`, 30 `math` and 2 `mth` cases. Calcite records with `-XX:-UseLibmIntrinsic`, where Java's
+`Math.log`, `pow`, `sin` and `cos` answer like `StrictMath`; a normal server runs without it, and so do our recordings
+since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `StrictMath.*` is `mcphys.java_*`.
+
+| Set | Cases | Package | State |
+|---|---|---|---|
+| nbt | 90 | mcnbt | All pass |
+| text | 363 | mctext | All pass |
+| kept_parts: what is kept of a text with mistakes, and the error (our own recording, in fixtures/mctext) | 42,384 | mctext | All pass |
+| throws: where vanilla throws a Java exception while reading a text (our own recording, in fixtures/mctext) | 17,500 | mctext | All pass |
+| command_parse | 74,813 | mccommand | All pass |
+| items | 1,155 | mcslot | All pass |
+| items_extra (our own recording) | 1,905 | mcslot | All pass |
+| items_pack: items with data-pack registries (our own recording) | 1,264 | mcslot | All pass |
+| items_pack_names: items and items_extra again with every data-pack id moved | 648 + 347 | mcslot | All pass |
+| items_text: text inside items, kept parts and errors (our own recording) | 9,827 | mcslot | All pass |
+| registries | 167 | mcdata | All pass |
+| block_state | 104 | mcdata (101), mccommand (3) | All pass |
+| math, strictmath, mth | 73, 73, 16 | mcphys | All pass |
+| rng, noise | 182, 1,001 | mcgen | All pass |
+| density, terrain | 842, 83 | mcgen | All pass |
+| biomes, surface, carvers | 210, 246, 227 | mcgen | All pass |
+| features | 640 | mcfeat (448), mcstruct (192 with structures) | All pass |
+| structures | 89 | mcstruct | All pass |
+| structures alone, with mobs, saved starts, /locate, mob spawns (our own recordings, in fixtures/mcstruct) | 80, 294, 9,274, 287, 4,080 | mcstruct | All pass |
+| palette, chunk, light | 129, 13, 35 | mcworld | All pass |
+| chunk packets: new, loaded and changed chunks and light updates, 10 worlds (our own recording, in fixtures/mcworld) | 720 | mcworld | All pass; in 81 new terrain chunks the palette order is ours, contents compared |
+| region, chunk_nbt, level_data, entities_poi | 6, 265, 128, 147 | mcanvil | All pass, but see below for chunk_nbt |
+| chunk_nbt_current (our own recording) | 488 | mcanvil | All pass |
+| world_folder | 258 | mcanvil (229), mcfix (29 `player-upgrade-*`) | 257; `player-upgrade-named-chicken-5022` waits for one line in mcanvil |
+| saved_data: all 17 saved data types, and their defaults (our own recording) | 16,268 + 16 | mcanvil | All pass |
+| levels, distance, tickets, ticks | 270, 102, 274, 193 | mcticket | All pass |
+| spawn | 21 | mcentity | In progress |
+| block_entity | 348 | mctile | All pass |
+| block entities: saving and components, machines, other types, done by hand (our own recordings, in fixtures/mctile) | 5,017 cases; 224, 239 and 202 worlds | mctile | All pass |
+| loot tables, menus (1,240 sessions), recipes and grids, enchanting, anvil, trades, fuel, brewing, item facts (our own recordings, in fixtures/mcitem) | 24,672; 95,496 steps; 58,000 and more | mcitem | All pass |
+| what clients are told of recipes: vanilla's 2,107 recipes and 3,000 made-up ones with their 5,013 book entries, 257 ghost recipes, 2 `update_recipes`, and 60 recipe books over 900 steps with 424 packets and 211 saves (our own recording, in fixtures/mcitem) | 11,014 | mcitem | All pass |
+| predicates, conditions and number providers (our own recordings, in fixtures/mcitem) | 125,094 | mcitem | All pass, the 58 where vanilla throws included |
+| loot tables made up to throw in the middle of a roll, 324 of which do (our own recording, in fixtures/mcitem) | 1,600 | mcitem | All pass |
+| environment | 92 | mcenv | All pass |
+| ease: easings, béziers and the sine table (our own recording, in fixtures/mcenv) | 993,761 | mcenv | All pass |
+| stats | 31 | mcstats | All pass |
+| advancement files: 14,523 files of all 58 triggers changed at random, their tree, vanilla's errors and 2,126 validation reports (our own recording, in fixtures/mcadv) | 14,523 | mcadv | All pass |
+| advancement triggers: conditions on happenings for 57 triggers, all but `impossible` (our own, in fixtures/mcadv) | 205,200 | mcadv | All pass |
+| advancement players: awards, revokes, files, packets and commands step by step, 400 random sets and the game's own (our own, in fixtures/mcadv) | 24,766 | mcadv | All pass |
+| advancement trees: positions of 48,499 nodes, 9,000 visibility answers, and 20,000 dates of progress files (our own, in fixtures/mcadv) | 77,499 | mcadv | All pass |
+| maps in use: 300 maps step by step, with every packet, mark, scan of the land and save (our own, in fixtures/mcmap) | 42,726 | mcmap | All pass |
+| map colours of all 37,840 block states, 40 kinds of marks, 20,000 new maps and 400 explorers' maps (our own, in fixtures/mcmap) | 58,280 | mcmap | All pass |
+| collections | 420 | mccoll | All pass |
+| datafix, filefix | 1,701, 175 | mcfix | All pass |
+| upgrades and damaged gzip files (our own recordings, in fixtures/mcfix) | 417, 540 | mcfix | All pass |
+| packs, allow_list | 225, 379 | mcpack | All pass |
+| generated registry entries against vanilla's codecs (our own recording) | 17,611 | mcpack | All pass |
+| block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
+| changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
+
+`chunk_nbt` proves little: all 265 inputs carry the old key `Status`, so vanilla's answer is "no chunk" for each.
+`chunk_nbt_current` is the real test. `pkg/mcanvil/tools/chunk_goldens.mjs` records it with the vanilla oracle.

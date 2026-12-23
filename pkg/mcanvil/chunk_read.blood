@@ -1,0 +1,412 @@
+// Chunks from NBT bytes. Sections, which are nearly all of a chunk, are read straight from the
+// bytes with no tag tree in between. Anything about a section that isn't as vanilla writes it
+// sends the whole chunk through `parse_chunk_any_version`, which knows vanilla's log lines and
+// exceptions, so this file never has to.
+namespace mcanvil
+
+/// Reads chunks from NBT. It remembers which bytes named which state or biome, so each worker
+/// thread should keep one for as long as the registries stay the same.
+pub struct ChunkReader {
+    priv states: IdCache,
+    priv biomes: IdCache,
+    /// Chunks that had to be read the slow way.
+    pub slow_reads: u64,
+}
+
+/// A reader with nothing cached yet.
+pub fn ChunkReader.new() -> ChunkReader {
+    ChunkReader { states: IdCache.new(), biomes: IdCache.new(), slow_reads: 0 }
+}
+
+/// Reads a chunk of this version from its uncompressed bytes in a region file, or none if they
+/// don't hold a chunk's `status`. `lines` gets what vanilla logs.
+pub fn ChunkReader.read<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut r: ChunkReader,
+    names: ChunkNames<B, Bio, St, Fl>,
+    min_section: i32,
+    sections: i32,
+    bytes: [u8],
+    mut lines: Vec<LogLine>,
+) -> Option<ChunkNbt> fails { ChunkError } {
+    match move r.read_fast(names, min_section, sections, bytes, mut lines)? {
+        .Some(nbt) => return nbt,
+        .None => {},
+    }
+    r.slow_reads += 1
+    let named = mcnbt.read_named(bytes, CHUNK_QUOTA) catch { e => fail bad_nbt(e) }
+    let root = match move named.tag {
+        .Compound(c) => c,
+        _ => fail ChunkError { exception: "IOException", message: "Root tag must be a named compound tag" },
+    }
+    if !has_status(root) { return .None }
+    check_chunk_version(root)?
+    parse_chunk_any_version(names.blocks, names.biomes, names.statuses, names.fluids, min_section, sections, root, mut lines)?
+}
+
+/// The chunk if its sections are all well formed, `.Some(.None)` if it has no status, and `.None`
+/// if it has to be read the slow way.
+priv fn ChunkReader.read_fast<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut r: ChunkReader,
+    names: ChunkNames<B, Bio, St, Fl>,
+    min_section: i32,
+    sections: i32,
+    bytes: [u8],
+    mut lines: Vec<LogLine>,
+) -> Option<Option<ChunkNbt>> fails { ChunkError } {
+    let scan = Scan { bytes, at: 0 }
+    if scan.u8()? != COMPOUND { return .None }
+    let _ = scan.name()?
+    let root = mcnbt.Compound.with_capacity(24)
+    let extras = mcnbt.Compound.new()
+    let list: Option<Vec<ChunkSectionData>> = .None
+    loop {
+        let start = scan.at
+        let kind = scan.u8()?
+        if kind == END { break }
+        let name = scan.name()?
+        if std.bytes.eq(name, b"sections") {
+            if kind != LIST || list.is_some() { return .None }
+            list = .Some(r.read_sections(names, min_section, sections, mut scan, mut extras)?)
+            continue
+        }
+        scan.skip(kind, 0)?
+        let entry = (try mcnbt.read_named(bytes[start..scan.at], CHUNK_QUOTA)).ok() ?? return .None
+        root.put_owned(entry.name, entry.tag)
+    }
+    if !has_status(root) { return .Some(.None) }
+    check_chunk_version(root)?
+    let nbt = parse_chunk_fields(names.blocks, names.statuses, names.fluids, min_section, sections, root, mut lines)? ?? return .None
+    match move list {
+        .Some(found) => nbt.sections = found,
+        .None => {},
+    }
+    fill_noise_biomes(names.biomes, min_section, sections, mut nbt.sections)
+    add_opaque(mut nbt.opaque, SECTION_EXTRAS, move extras)?
+    .Some(.Some(nbt))
+}
+
+priv fn ChunkReader.read_sections<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut r: ChunkReader,
+    names: ChunkNames<B, Bio, St, Fl>,
+    min_section: i32,
+    sections: i32,
+    mut scan: Scan,
+    mut extras: mcnbt.Compound,
+) -> Option<Vec<ChunkSectionData>> {
+    let kind = scan.u8()?
+    let count = scan.length()?
+    // A Y is a byte, so more sections than this aren't worth being quick about.
+    if (kind != COMPOUND && count > 0) || count > 256 { return .None }
+    let out: Vec<ChunkSectionData> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let s = r.read_section(names, min_section, sections, mut scan, mut extras)?
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn ChunkReader.read_section<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut r: ChunkReader,
+    names: ChunkNames<B, Bio, St, Fl>,
+    min_section: i32,
+    sections: i32,
+    mut scan: Scan,
+    mut extras: mcnbt.Compound,
+) -> Option<ChunkSectionData> {
+    let out = ChunkSectionData {
+        y: 0, blocks: .None, biomes: .None, noise_biomes: .None, block_light: .None, sky_light: .None,
+        broken_biomes: .None, broken_noise: .None,
+    }
+    let own = mcnbt.Compound.new()
+    let have_y = false
+    loop {
+        let start = scan.at
+        let kind = scan.u8()?
+        if kind == END { break }
+        let name = scan.name()?
+        if std.bytes.eq(name, b"block_states") {
+            if kind != COMPOUND { return .None }
+            let c = scan.container(mut r.states, { t => names.blocks.decode_state(t) }, 4)?
+            let states = small_ids(c.entries)
+            out.blocks = .Some(match move c.data {
+                .Some(words) => {
+                    if states.len() > 256 { return .None }
+                    mcworld.BlockPalette.from_packed(states, words, c.bits, mcworld.BLOCK_STATE_COUNT.to_u32())?
+                },
+                .None => mcworld.BlockPalette.new(states[0]),
+            })
+        } else if std.bytes.eq(name, b"biomes") {
+            if kind != COMPOUND { return .None }
+            let c = scan.container(mut r.biomes, { t => names.biomes.decode_biome(t) }, 1)?
+            let ids = small_ids(c.entries)
+            out.biomes = .Some(match move c.data {
+                .Some(words) => {
+                    if ids.len() > 256 { return .None }
+                    mcworld.BiomePalette.from_packed(ids, words, c.bits, names.biomes.count())?
+                },
+                .None => mcworld.BiomePalette.new_with_registry(ids[0], names.biomes.count()),
+            })
+        } else if std.bytes.eq(name, b"noise_biomes") {
+            if kind != COMPOUND { return .None }
+            let c = scan.container(mut r.biomes, { t => names.biomes.decode_biome(t) }, 1)?
+            out.noise_biomes = .Some(match mcworld.PalettedContainer.unpack(.NoiseBiomes, names.biomes.count(), c.entries, c.data) {
+                .Ok(p) => p,
+                .Err(_) => return .None,
+            })
+        } else if std.bytes.eq(name, b"BlockLight") {
+            if kind != BYTE_ARRAY { return .None }
+            out.block_light = .Some(scan.light()?)
+        } else if std.bytes.eq(name, b"SkyLight") {
+            if kind != BYTE_ARRAY { return .None }
+            out.sky_light = .Some(scan.light()?)
+        } else if std.bytes.eq(name, b"Y") {
+            if kind != BYTE { return .None }
+            out.y = scan.u8()?.to_i8().to_i32()
+            have_y = true
+        } else {
+            scan.skip(kind, 0)?
+            let entry = (try mcnbt.read_named(scan.bytes[start..scan.at], CHUNK_QUOTA)).ok()?
+            own.put_owned(entry.name, entry.tag)
+        }
+    }
+    if !have_y { return .None }
+    if out.y >= min_section && out.y < min_section + sections {
+        if out.blocks.is_none() { out.blocks = .Some(mcworld.BlockPalette.new(names.blocks.air_state().to_u16())) }
+        if out.biomes.is_none() {
+            out.biomes = .Some(mcworld.BiomePalette.new_with_registry(names.biomes.plains().to_u16(), names.biomes.count()))
+        }
+    } else {
+        // Vanilla doesn't look at these outside the world.
+        out.blocks = .None
+        out.biomes = .None
+        out.noise_biomes = .None
+    }
+    if !own.is_empty() { extras.put_compound("${out.y}", own) }
+    .Some(out)
+}
+
+// ----- bytes -----
+
+/// A container's palette and words as saved, with as many bits to a value as its palette needs.
+priv struct FastContainer {
+    entries: Vec<u32>,
+    data: Option<Vec<u64>>,
+    bits: u8,
+}
+
+/// A place in the NBT. Every read gives none past the end.
+priv struct Scan {
+    bytes: [u8],
+    at: u64,
+}
+
+priv fn Scan.left(s: Scan) -> u64 { s.bytes.len() - s.at }
+
+priv fn Scan.u8(mut s: Scan) -> Option<u8> {
+    if s.left() < 1 { return .None }
+    let v = s.bytes[s.at]
+    s.at += 1
+    .Some(v)
+}
+
+/// A string's bytes, which for every name here are ASCII.
+priv fn Scan.name(mut s: Scan) -> Option<[u8]> {
+    if s.left() < 2 { return .None }
+    let n = std.bytes.load_u16_be(s.bytes, s.at).to_u64()
+    if s.left() - 2 < n { return .None }
+    let from = s.at + 2
+    s.at = from + n
+    .Some(s.bytes[from..from + n])
+}
+
+/// A list's or array's length: none if it's negative.
+priv fn Scan.length(mut s: Scan) -> Option<u64> {
+    if s.left() < 4 { return .None }
+    let n = std.bytes.load_u32_be(s.bytes, s.at)
+    if n > 0x7fff_ffff { return .None }
+    s.at += 4
+    .Some(n.to_u64())
+}
+
+/// Goes past `n` things of `size` bytes each.
+priv fn Scan.pass(mut s: Scan, n: u64, size: u64) -> Option<()> {
+    if n > s.left() / size { return .None }
+    s.at += n * size
+    .Some(())
+}
+
+/// Goes past one payload, or gives none if it isn't well formed or nests too deep.
+priv fn Scan.skip(mut s: Scan, kind: u8, depth: u64) -> Option<()> {
+    match kind {
+        1 => s.pass(1, 1),
+        2 => s.pass(2, 1),
+        3 | 5 => s.pass(4, 1),
+        4 | 6 => s.pass(8, 1),
+        7 => {
+            let n = s.length()?
+            s.pass(n, 1)
+        },
+        8 => {
+            let _ = s.name()?
+            .Some(())
+        },
+        9 => {
+            if depth >= 500 { return .None }
+            let element = s.u8()?
+            let n = s.length()?
+            if element == END { return if n == 0 { .Some(()) } else { .None } }
+            // Every element takes at least a byte.
+            if n > s.left() { return .None }
+            for _ in 0..n { s.skip(element, depth + 1)? }
+            .Some(())
+        },
+        10 => {
+            if depth >= 500 { return .None }
+            loop {
+                let inner = s.u8()?
+                if inner == END { return .Some(()) }
+                let _ = s.name()?
+                s.skip(inner, depth + 1)?
+            }
+        },
+        11 => {
+            let n = s.length()?
+            s.pass(n, 4)
+        },
+        12 => {
+            let n = s.length()?
+            s.pass(n, 8)
+        },
+        _ => .None,
+    }
+}
+
+priv fn Scan.light(mut s: Scan) -> Option<mcworld.LightSection> {
+    let n = s.length()?
+    if n != mcworld.LIGHT_SECTION_BYTES || s.left() < n { return .None }
+    let from = s.at
+    s.at += n
+    mcworld.LightSection.from_bytes(s.bytes[from..from + n].to_vec())
+}
+
+/// A container with every palette entry known to `decode`, or none.
+priv fn Scan.container(mut s: Scan, mut cache: IdCache, decode: mcnbt.Tag -> Result<u32, str>, min_bits: u64) -> Option<FastContainer> {
+    let entries: Vec<u32> = Vec.new()
+    let data: Option<Vec<u64>> = .None
+    loop {
+        let kind = s.u8()?
+        if kind == END { break }
+        let name = s.name()?
+        if kind == LONG_ARRAY && std.bytes.eq(name, b"data") {
+            let n = s.length()?
+            // 4096 values of 16 bits: more than any container has.
+            if n > 1024 || n > s.left() / 8 { return .None }
+            let words: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { words.push(std.bytes.load_u64_be(s.bytes, s.at + i * 8)) }
+            s.at += n * 8
+            data = .Some(words)
+        } else if kind == LIST && std.bytes.eq(name, b"palette") {
+            let element = s.u8()?
+            let n = s.length()?
+            if (element != STRING && element != COMPOUND) || n == 0 || n > 4096 { return .None }
+            entries.clear()
+            for _ in 0..n {
+                let from = s.at
+                s.skip(element, 0)?
+                let id = cache.find(element, s.bytes[from..s.at], decode)?
+                entries.push(id)
+            }
+        } else {
+            return .None
+        }
+    }
+    if entries.is_empty() { return .None }
+    if entries.len() == 1 { return .Some(FastContainer { entries, data: .None, bits: 0 }) }
+    if data.is_none() { return .None }
+    let bits = min_bits
+    while (1u64 << bits) < entries.len() { bits += 1 }
+    .Some(FastContainer { entries, data, bits: bits.to_u8() })
+}
+
+// ----- names already met -----
+
+/// How much one cache may hold, so a hostile world can't fill memory through it.
+priv const CACHE_ENTRIES: u64 = 49152
+priv const CACHE_BYTES: u64 = 8388608
+
+priv struct CachedId {
+    hash: u64,
+    start: u32,
+    end: u32,
+    id: u32,
+}
+
+/// Palette entries by their NBT payload: a hash table with linear probing, over one byte buffer.
+priv struct IdCache {
+    /// Index + 1 in `entries`, 0 for a free slot.
+    slots: Vec<u32>,
+    entries: Vec<CachedId>,
+    bytes: std.bytes.Bytes,
+}
+
+priv fn IdCache.new() -> IdCache {
+    IdCache { slots: Vec.filled(1024, 0u32), entries: Vec.new(), bytes: std.bytes.Bytes.new() }
+}
+
+/// The ID of a palette entry of tag type `kind`: from the cache, or decoded and kept there.
+priv fn IdCache.find(mut c: IdCache, kind: u8, payload: [u8], decode: mcnbt.Tag -> Result<u32, str>) -> Option<u32> {
+    let hash = payload_hash(kind, payload)
+    let mask = c.slots.len() - 1
+    let slot = hash & mask
+    while c.slots[slot] != 0 {
+        let e = c.entries.get_view((c.slots[slot] - 1).to_u64())?
+        if e.hash == hash && std.bytes.eq(c.bytes.view_range(e.start.to_u64(), e.end.to_u64()), payload) { return .Some(e.id) }
+        slot = (slot + 1) & mask
+    }
+    let raw = std.bytes.Bytes.with_capacity(payload.len() + 1)
+    raw.push_byte(kind)
+    raw.push_bytes(payload)
+    let tag = (try mcnbt.read_unnamed(raw.view_of(), CHUNK_QUOTA)).ok()?
+    // Lists of both names and compounds hold the names in compounds of their own.
+    if tag is .Compound(m) && m.len() == 1 && m.get("") is .Some(inner) { tag = inner.to_owned() }
+    let id = match decode(tag) {
+        .Ok(id) => id,
+        .Err(_) => return .None,
+    }
+    if c.entries.len() < CACHE_ENTRIES && c.bytes.len() + payload.len() < CACHE_BYTES {
+        let start = c.bytes.len().to_u32()
+        c.bytes.push_bytes(payload)
+        c.entries.push(CachedId { hash, start, end: c.bytes.len().to_u32(), id })
+        c.slots[slot] = c.entries.len().to_u32()
+        if c.entries.len() * 2 > c.slots.len() { c.grow() }
+    }
+    .Some(id)
+}
+
+priv fn IdCache.grow(mut c: IdCache) {
+    let n = c.slots.len() * 2
+    c.slots = Vec.filled(n, 0u32)
+    for i in 0..c.entries.len() {
+        let slot = c.entries[i].hash & (n - 1)
+        while c.slots[slot] != 0 { slot = (slot + 1) & (n - 1) }
+        c.slots[slot] = (i + 1).to_u32()
+    }
+}
+
+/// The tag type is part of the hash and so of the match: a name and a compound never have the
+/// same bytes, as a compound's first byte is a type and a name's length starts with a small one.
+@overflow(wrap)
+priv fn payload_hash(kind: u8, payload: [u8]) -> u64 {
+    let h = 0xcbf29ce484222325u64 ^ kind.to_u64()
+    let at: u64 = 0
+    while payload.len() - at >= 8 {
+        h = (h ^ std.bytes.load_u64_le(payload, at)) * 0x9E3779B97F4A7C15u64
+        h = h ^ (h >> 32)
+        at += 8
+    }
+    while at < payload.len() {
+        h = (h ^ payload[at].to_u64()) * 0x100000001b3u64
+        at += 1
+    }
+    h ^ (h >> 29)
+}

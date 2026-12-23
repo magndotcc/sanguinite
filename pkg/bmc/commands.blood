@@ -1,0 +1,181 @@
+// The ways commands come in: typed by players, signed or not, and at the console, and what clients
+// need to complete them. What commands do is `mcexec`'s.
+namespace bmc
+
+/// Suggestions a client is sent at most.
+const MOST_SUGGESTIONS: u64 = 1000
+
+/// The `commands` packet for each permission level, once somebody needed it.
+pub struct Commands {
+    packets: Vec<std.bytes.Bytes>
+}
+
+pub fn Commands.new() -> Commands {
+    let packets: Vec<std.bytes.Bytes> = []
+    for _ in 0..5 { packets.push(std.bytes.Bytes.new()) }
+    Commands { packets }
+}
+
+/// `getProfilePermissions`: 0 for those who are no operators.
+pub fn Game.permission_level(g: Game, i: u64) -> u8 {
+    let id = g.players[i].profile.id
+    std.num.clamp(g.access.ops.level(std.Uuid { hi: id.high, lo: id.low }), 0, 4).to_u8()
+}
+
+/// `PlayerList.sendPlayerPermissionLevel`: the level as an entity event, then the commands it has.
+pub fn Game.send_permission_level(mut g: Game, i: u64) {
+    let level = g.permission_level(i)
+    let entity = g.players[i].entity
+    g.players[i].out.begin(mcplay.ID_ENTITY_EVENT)
+    mcplay.encode_entity_event(mut g.players[i].out.bytes, entity, 24 + level.to_i8())
+    g.players[i].out.finish()
+    let at = level.to_u64()
+    if g.commands.packets[at].is_empty() && g.engine is .Some(c) { g.commands.packets[at] = mccommand.encode_commands_for(c.programs.tree, level) }
+    g.players[i].out.put(mcplay.ID_COMMANDS, g.commands.packets[at])
+}
+
+/// `handleChatCommand`.
+pub fn Game.take_command(mut g: Game, w: Wires, i: u64, line: str) needs { std.sys.Clock } {
+    if !g.is_typed_text(w, i, line) { return }
+    if g.enforces_secure_chat() && !g.texts_to_sign(line, g.permission_level(i)).is_empty() {
+        w.log_as("ERROR", "Received unsigned command packet from ${g.players[i].profile.name}, but the command requires signable arguments: ${line}")
+        g.players[i].say(mctext.Component.translatable("chat.disabled.invalid_command_signature", []).color_named("red"))
+    } else {
+        g.run_command(w, .Player(g.players[i].conn), line, [])
+    }
+    g.count_command(w, i)
+}
+
+/// `handleSignedChatCommand`: every message in the command has a signature of its own.
+pub fn Game.take_signed_command(mut g: Game, w: Wires, i: u64, p: mcproto.ServerboundChatCommandSigned) needs { std.sys.Clock } {
+    let seen = g.players[i].chat.seen.apply(p.last_seen) catch {
+        BadAcknowledgement { .. } => {
+            g.drop_player(w, i, "multiplayer.disconnect.chat_validation_failed")
+            return
+        },
+    }
+    if !g.is_typed_text(w, i, p.command) { return }
+    let signed = try g.collect_signed(w, i, p, g.texts_to_sign(p.command, g.permission_level(i)), seen)
+    match signed {
+        .Ok(messages) => g.run_command(w, .Player(g.players[i].conn), p.command, messages),
+        .Err(refused) => {
+            w.log_as("WARN", "Failed to update secure chat state for ${g.players[i].profile.name}: '${refused.key}'")
+            g.players[i].say(mctext.Component.translatable(refused.key, []).color_named("red"))
+        },
+    }
+    g.count_command(w, i)
+}
+
+/// `tryHandleChat` for a command: whether the text is one the game's own keyboard could have made.
+priv fn Game.is_typed_text(mut g: Game, w: Wires, i: u64, line: str) -> bool {
+    if is_chat_text(line) { return true }
+    g.drop_player(w, i, "multiplayer.disconnect.illegal_characters")
+    false
+}
+
+/// `detectCommandRateSpam`.
+priv fn Game.count_command(mut g: Game, w: Wires, i: u64) {
+    if g.players[i].chat.commands.is_spam() && !g.is_op(i) { g.drop_player(w, i, "disconnect.spam") }
+}
+
+/// A message inside a command.
+struct SignedText {
+    argument: str
+    text: str
+}
+
+priv fn Game.texts_to_sign(g: Game, line: str, level: u8) -> Vec<SignedText> {
+    let .Some(c) = g.engine else { return [] }
+    signed_texts(c.programs.tree, c.programs.tree.parse_for_with_lookup(mcnbt.from_utf8(line), level, g), line)
+}
+
+/// `SignableCommand.of`: the messages in a command, by the names of their arguments.
+fn signed_texts(t: mccommand.Tree, parsed: mccommand.ParseResult, line: str) -> Vec<SignedText> {
+    let out: Vec<SignedText> = []
+    for s in parsed.steps {
+        if !s.has_arg || !(t.nodes[s.node].parser.kind is .Message) { continue }
+        out.push(SignedText { argument: t.nodes[s.node].name.clone(), text: line[mccommand.byte_offset_utf16(line, s.start)..mccommand.byte_offset_utf16(line, s.end)].clone() })
+    }
+    out
+}
+
+/// `collectSignedArguments`.
+priv fn Game.collect_signed(mut g: Game, w: Wires, i: u64, p: mcproto.ServerboundChatCommandSigned, wanted: [SignedText], seen: [Vec<u8>]) -> Vec<SignedArgument> needs { std.sys.Clock } fails { ChatRefused } {
+    let sender = g.players[i].profile.id
+    let out: Vec<SignedArgument> = []
+    if p.argument_signatures.is_empty() {
+        for m in wanted { out.push(SignedArgument { name: m.argument.clone(), message: g.unpack_message(w, i, ChatMessage { sender, index: 0, signature: [], content: m.text.clone(), time_ms: g.wall_ms, salt: 0, seen: [] })? }) }
+        return out
+    }
+    let left: Vec<str> = []
+    for m in wanted { left.push(m.argument.clone()) }
+    for given in p.argument_signatures {
+        let text: Option<str> = .None
+        for m in wanted { if m.argument == given.name { text = .Some(m.text.clone()) } }
+        let .Some(content) = text else {
+            if g.players[i].chat.chain is .Some(held) {
+                let chain = held.clone()
+                chain.break_off()
+                g.players[i].chat.chain = .Some(chain)
+            }
+            fail ChatRefused { key: "chat.disabled.invalid_command_signature" }
+        }
+        out.push(SignedArgument { name: given.name.clone(), message: g.unpack_message(w, i, ChatMessage { sender, index: 0, signature: given.signature.clone(), content, time_ms: p.time_stamp, salt: p.salt, seen: seen.to_vec() })? })
+        left.retain({ name => name != given.name })
+    }
+    if !left.is_empty() { fail ChatRefused { key: "chat.disabled.invalid_command_signature" } }
+    out
+}
+
+/// `Commands.performCommand`. `signed` are the messages in it that came with a signature or, without
+/// signatures, as the player's own.
+fn Game.run_command(mut g: Game, w: Wires, by: mcexec.Sender, line: str, move signed: Vec<SignedArgument>) needs { std.sys.Clock } {
+    let src = g.source(by)
+    if by is .Player(conn) {
+        let .Some(i) = g.find(conn) else { return }
+        src = mcexec.Source.player(g, conn, g.permission_level(i))
+    }
+    g.signed = signed
+    let text = mcnbt.from_utf8(line)
+    g.with_engine(w, { mut c, mut g => c.run(mut g, src, text) })
+    g.signed.clear()
+}
+
+/// `DedicatedServer.runCommand`: everything the command said, in one text.
+pub fn Game.rcon_command(mut g: Game, w: Wires, client: u64, request: i32, typed: str) needs { std.sys.Clock } {
+    g.rcon_text.clear()
+    g.run_command(w, .Rcon, typed, [])
+    let _ = w.tell_net(.RconReply { client, request, text: std.mem.take(mut g.rcon_text) })
+}
+
+/// A line typed at the console, `MinecraftServer.handleConsoleInput`.
+pub fn Game.console_command(mut g: Game, w: Wires, typed: str) needs { std.sys.Clock } { g.run_command(w, .Server, typed, []) }
+
+/// `handleCustomCommandSuggestions`: only the last request before a tick is answered.
+pub fn Game.take_suggestion_request(mut g: Game, i: u64, move s: mcproto.ServerboundCommandSuggestion) { g.players[i].asked = .Some(s) }
+
+/// `ServerCommandSuggestionsProvider.tick`.
+pub fn Game.answer_suggestions(mut g: Game, i: u64) {
+    let .Some(asked) = std.mem.replace(mut g.players[i].asked, .None) else { return }
+    let slash: u64 = if asked.command.starts_with("/") { 1 } else { 0 }
+    let line = mcnbt.from_utf8(asked.command[slash..].clone())
+    let .Some(c) = g.engine else { return }
+    let found = c.programs.tree.suggest_for(line, mccommand.utf16_offset(line, line.len()), g.permission_level(i))
+    // `Suggestions.EMPTY` stands at the very beginning, wherever the cursor was.
+    let (from, length) = if found.items.is_empty() { (0u64, 0u64) } else { (found.start + slash, found.end - found.start) }
+    let count = std.num.min(found.items.len(), MOST_SUGGESTIONS)
+    g.players[i].out.begin(mcplay.ID_COMMAND_SUGGESTIONS)
+    // Written here and not by `mcplay`: Blood 0.0.19 cannot keep `mcplay.SuggestionEntry`, which holds a view, in a list.
+    let ok = try {
+        mcwire.write_var_int(mut g.players[i].out.bytes, asked.request)
+        mcwire.write_var_int(mut g.players[i].out.bytes, from.to_i32())
+        mcwire.write_var_int(mut g.players[i].out.bytes, length.to_i32())
+        mcwire.write_var_int(mut g.players[i].out.bytes, count.to_i32())
+        for k in 0..count {
+            mcwire.write_string(mut g.players[i].out.bytes, mcnbt.to_utf8(found.items[k].text), 32767)?
+            mcwire.write_bool(mut g.players[i].out.bytes, false)
+        }
+        true
+    } catch { _ => false }
+    g.players[i].out.finish_if(ok)
+}

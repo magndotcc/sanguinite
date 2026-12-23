@@ -1,0 +1,179 @@
+// The `spawn` probe: vanilla's PlayerSpawnFinder over chunks a case builds, checked against the
+// recorded answers in $BMC_GOLDENS/spawn.jsonl (Calcite rig/PROTOCOL.md, SpawnProbe.java).
+namespace mcentity
+
+const COLUMN: u64 = 384
+
+/// One chunk of the probe's world: its states and four live heightmaps (first free y above).
+priv struct ProbeChunk {
+    states: Vec<u16>
+    heights: Vec<i32>
+}
+
+priv struct ProbeWorld {
+    table: BlockTable
+    index: Map<i64, u64>
+    chunks: Vec<ProbeChunk>
+}
+
+const PROBE_KINDS: [u8; 4] = [HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_OCEAN_FLOOR, HEIGHTMAP_MOTION_BLOCKING, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES]
+
+priv fn probe_key(x: i32, z: i32) -> i64 { return ((x >> 4).to_i64() << 32) | ((z >> 4).to_i64() & 0xffff_ffff) }
+
+priv fn probe_cell(x: i32, y: i32, z: i32) -> u64 { return ((x & 15) * 16 + (z & 15)).to_u64() * COLUMN + (y + 64).to_u64() }
+
+impl World for ProbeWorld {
+    fn state(s: ProbeWorld, x: i32, y: i32, z: i32) -> u32 {
+        if y < -64 || y > 319 { return 0 }
+        let .Some(c) = s.index.lookup(probe_key(x, z)) else { return 0 }
+        return s.chunks[c].states[probe_cell(x, y, z)].to_u32()
+    }
+
+    fn heightmap(s: ProbeWorld, kind: u8, x: i32, z: i32) -> i32 {
+        let .Some(c) = s.index.lookup(probe_key(x, z)) else { return -65 }
+        for k in 0u64..4 {
+            if PROBE_KINDS[k] == kind { return s.chunks[c].heights[k * 256 + ((x & 15) * 16 + (z & 15)).to_u64()] - 1 }
+        }
+        return -65
+    }
+}
+
+impl mcphys.BlockAccess for ProbeWorld {
+    fn block(s: ProbeWorld, x: i32, y: i32, z: i32) -> mcphys.BlockInfo { return s.table.info(s.state(x, y, z), x, z) }
+}
+
+priv fn probe_opaque(t: BlockTable, kind: u8, st: u32) -> bool {
+    if kind == HEIGHTMAP_WORLD_SURFACE { return !t.has(st, STATE_AIR) }
+    if kind == HEIGHTMAP_OCEAN_FLOOR { return t.has(st, STATE_HEIGHTMAP) }
+    if kind == HEIGHTMAP_MOTION_BLOCKING { return t.has(st, STATE_HEIGHTMAP | STATE_HAS_FLUID) }
+    return t.has(st, STATE_HEIGHTMAP | STATE_HAS_FLUID) && !t.has(st, STATE_LEAVES)
+}
+
+// `LevelChunk.setBlockState`'s part the probe keeps: the section and `Heightmap.update`.
+priv fn probe_put(mut w: ProbeWorld, x: i32, y: i32, z: i32, st: u32) {
+    let .Some(c) = w.index.lookup(probe_key(x, z)) else { return }
+    if w.state(x, y, z) == st { return }
+    w.chunks[c].states[probe_cell(x, y, z)] = st.to_u16()
+    let col = ((x & 15) * 16 + (z & 15)).to_u64()
+    for k in 0u64..4 {
+        let first = w.chunks[c].heights[k * 256 + col]
+        if y <= first - 2 { continue }
+        if probe_opaque(w.table, PROBE_KINDS[k], st) {
+            if y >= first { w.chunks[c].heights[k * 256 + col] = y + 1 }
+        } else if first - 1 == y {
+            let at = y - 1
+            while at >= -64 && !probe_opaque(w.table, PROBE_KINDS[k], w.state(x, at, z)) { at -= 1 }
+            w.chunks[c].heights[k * 256 + col] = at + 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn probe_draw(mut seed: i64) -> i32 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    return (seed.to_u64() >> 33).to_i32()
+}
+
+// Element `i` of a JSON array.
+priv fn el(v: view std.json.Value, i: u64) -> view std.json.Value fails { std.NotFound } {
+    match v.at_view(i) {
+        .Some(x) => x,
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn probe_run(mut w: ProbeWorld, ops: std.json.Value, mut ends: Vec<u64>) -> std.bytes.Bytes fails { std.NotFound } {
+    let out = std.bytes.Bytes.new()
+    let a: Vec<i32> = Vec.new()
+    for i in 0..ops.len() {
+        let op = el(ops, i)?
+        let name = el(op, 0)?.as_str() ?? ""
+        a.clear()
+        for k in 1..op.len() { a.push((el(op, k)?.as_i64() ?? 0).to_i32()) }
+        if name == "chunk" {
+            w.index.insert(probe_key(a[0] * 16, a[1] * 16), w.chunks.len())
+            w.chunks.push(ProbeChunk { states: Vec.filled(COLUMN * 256, 0u16), heights: Vec.filled(1024, -64i32) })
+        } else if name == "fill" {
+            for y in a[1]..=a[4] { for x in a[0]..=a[3] { for z in a[2]..=a[5] { probe_put(mut w, x, y, z, a[6].to_u32()) } } }
+        } else if name == "random" {
+            let seed = std.num.parse_i64(el(op, 1)?.as_str() ?? "0") ?? 0
+            let states: Vec<u32> = Vec.new()
+            let list = el(op, 3)?
+            for k in 0..list.len() { states.push((el(list, k)?.as_i64() ?? 0).to_u32()) }
+            for _ in 0..a[1] {
+                let dx = probe_draw(mut seed) % (a[6] - a[3] + 1)
+                let dy = probe_draw(mut seed) % (a[7] - a[4] + 1)
+                let dz = probe_draw(mut seed) % (a[8] - a[5] + 1)
+                let pick = probe_draw(mut seed) % states.len().to_i32()
+                probe_put(mut w, a[3] + dx, a[4] + dy, a[5] + dz, states[pick.to_u64()])
+            }
+        } else if name == "respawn" {
+            if respawn_pos(w.table, w, a[0], a[1]) is .Some(p) {
+                out.push_byte(1)
+                out.push_u32_be(p.0.to_u32())
+                out.push_u32_be(p.1.to_u32())
+                out.push_u32_be(p.2.to_u32())
+            } else { out.push_byte(0) }
+        } else if name == "fits" {
+            out.push_byte(if fits(w.table, w, a[0], a[1], a[2]) { 1 } else { 0 })
+        } else if name == "fixup" {
+            probe_place(mut out, place_at_block(a[0], fixup_height(w.table, w, a[0], a[1], a[2], -64, 319), a[2]))
+        } else if name == "search" {
+            let tickets: Vec<(i32, i32)> = Vec.new()
+            let table = w.table.clone()
+            let p = search_with_offset(table, mut w, a[0], a[1], a[2], a[3], a[4], mut tickets)
+            out.push_u32_be(tickets.len().to_u32())
+            for t in tickets {
+                out.push_u32_be(t.0.to_u32())
+                out.push_u32_be(t.1.to_u32())
+            }
+            probe_place(mut out, p)
+        }
+        ends.push(out.len())
+    }
+    return out
+}
+
+// Which operation wrote byte `at`.
+priv fn op_at(ends: Vec<u64>, at: u64) -> u64 {
+    for i in 0..ends.len() { if ends[i] > at { return i } }
+    return ends.len()
+}
+
+priv fn probe_place(mut out: std.bytes.Bytes, p: (f64, f64, f64)) {
+    out.push_u64_be(p.0.to_bits())
+    out.push_u64_be(p.1.to_bits())
+    out.push_u64_be(p.2.to_bits())
+}
+
+test "spawn probe goldens" {
+    provide { std.sys.Host } {
+        let dir = shared_dir("BMC_GOLDENS", "goldens")
+        let w = ProbeWorld { table: BlockTable.new(mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?), index: Map.new(), chunks: Vec.new() }
+        let total: u64 = 0
+        let passed: u64 = 0
+        let text = std.sys.Fs.read_text(std.path.join(dir, "spawn.jsonl"))?
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            total += 1
+            let row = std.json.Value.parse(line)?
+            w.index = Map.new()
+            w.chunks.clear()
+            let .Some(input) = row.get_view("input") else { continue }
+            let .Some(ops) = input.get_view("ops") else { continue }
+            let ends: Vec<u64> = Vec.new()
+            let got = probe_run(mut w, ops, mut ends)?
+            let .Some(outs) = row.get_view("out") else { continue }
+            let .Some(first) = outs.at_view(0) else { continue }
+            let want = std.enc.hex_decode_vec(first.as_str() ?? "")?
+            let at: u64 = 0
+            while at < got.len() && at < want.len() && got.view_of()[at] == want[at] { at += 1 }
+            if at == got.len() && at == want.len() { passed += 1 } else {
+                dbg("spawn case $total: ${got.len()} bytes, want ${want.len()}, first difference in operation ${op_at(ends, at)}")
+            }
+        }
+        dbg("mcentity spawn goldens: $passed/$total")
+        assert total == 21
+        assert passed == total
+    }
+}

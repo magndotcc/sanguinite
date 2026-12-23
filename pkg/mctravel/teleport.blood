@@ -1,0 +1,268 @@
+// Teleporting: the one way anything gets from one place to another at once, with its riders, in its dimension or to
+// another. Portals, `/tp`, `/spreadplayers`, ender pearls and spectators all go through `teleport`.
+namespace mctravel
+
+/// Which chunk gets a portal ticket when the entity is there.
+@derive(Copy, Eq)
+pub enum Ticket {
+    No
+    /// The one it comes to.
+    Here
+    /// That of a portal block.
+    At(mcblock.Pos)
+}
+
+/// `TeleportTransition`.
+@derive(Copy)
+pub struct Transition {
+    pub dim: u8,
+    pub to: Move,
+    /// `REL_*` bits: what of `to` counts from where the entity is.
+    pub relative: u16 = 0,
+    /// Tells the player that their bed or anchor is gone.
+    pub missing_block: bool = false,
+    /// It goes with what it rides.
+    pub riding: bool = false,
+    /// `PLAY_PORTAL_SOUND`.
+    pub sound: bool = false,
+    pub ticket: Ticket = .No,
+}
+
+fn is_trader(k: u16) -> bool { k == mcentity.TYPE_VILLAGER || k == mcentity.TYPE_WANDERING_TRADER }
+
+/// `Entity.teleport`: takes `e` and all who ride it there. Gives the entity it is then, which in another dimension is a
+/// new one unless it is a player; none when it was gone already or can't be there.
+pub fn teleport<G: Game>(mut g: G, e: u64, t: Transition) -> Option<u64> {
+    let w = Game.who(g, e)
+    if w.player() { return if teleport_player(mut g, e, t) { .Some(e) } else { .None } }
+    if is_trader(w.kind) { Game.stop_trading(mut g, e) }
+    let new = if w.removed { .None } else { move_there(mut g, e, w, t) }
+    if w.kind == mcentity.TYPE_FALLING_BLOCK { Game.duplicate(mut g, e, new is .Some(_) && w.dim != t.dim && (Game.dimension(g, w.dim).realm == .End || Game.dimension(g, t.dim).realm == .End)) }
+    if new is .Some(n) {
+        if w.kind == mcentity.TYPE_ITEM || w.kind == mcentity.TYPE_TNT { Game.arrived(mut g, n) }
+        if w.kind == mcentity.TYPE_ENDER_PEARL { ticket_here(mut g, n) }
+    }
+    new
+}
+
+priv fn move_there<G: Game>(mut g: G, e: u64, w: Who, t: Transition) -> Option<u64> {
+    if !t.riding { Game.stop_riding(mut g, e) }
+    let riders: Vec<u64> = []
+    Game.passengers(g, e, mut riders)
+    // Getting off may have moved it.
+    let now = Game.who(g, e)
+    if t.dim == w.dim {
+        for r in riders {
+            let own = rider_transition(t, now, Game.who(g, r))
+            let _ = teleport(mut g, r, own)
+        }
+        put_there(mut g, e, w.kind, Game.who(g, e).move_of(), t)
+        if !t.riding { tell_players(mut g, e, t) }
+        after(mut g, e, t)
+        return .Some(e)
+    }
+    for k in 0..riders.len() { Game.stop_riding(mut g, riders[riders.len() - 1 - k]) }
+    let came: Vec<u64> = []
+    for r in riders {
+        let own = rider_transition(t, now, Game.who(g, r))
+        if teleport(mut g, r, own) is .Some(n) { came.push(n) }
+    }
+    let .Some(new) = Game.recreate(mut g, e, t.dim) else { return .None }
+    let from = Game.who(g, e).move_of()
+    let seen_by: Vec<u64> = []
+    Game.watchers(g, e, mut seen_by)
+    Game.remove(mut g, e)
+    put_there(mut g, new, w.kind, from, t)
+    Game.enter(mut g, new)
+    for r in came { Game.start_riding(mut g, r, new) }
+    Game.wake(mut g, t.dim)
+    after(mut g, new, t)
+    bring_watchers(mut g, seen_by, t)
+    .Some(new)
+}
+
+/// `teleportSetPosition`. A shulker never has a speed.
+priv fn put_there<G: Game>(mut g: G, e: u64, kind: u16, from: Move, t: Transition) {
+    let to = absolute(Game.sines(g), from, t.to, t.relative)
+    if kind == mcentity.TYPE_SHULKER { to.speed = mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    Game.place(mut g, e, to)
+}
+
+/// `calculatePassengerTransition`: a rider keeps its distance and its rotation to what it rides.
+priv fn rider_transition(t: Transition, vehicle: Who, r: Who) -> Transition {
+    let out = t
+    out.riding = true
+    out.to.yaw = t.to.yaw + (if (t.relative & REL_YAW) != 0 { 0.0f32 } else { r.yaw - vehicle.yaw })
+    out.to.pitch = t.to.pitch + (if (t.relative & REL_PITCH) != 0 { 0.0f32 } else { r.pitch - vehicle.pitch })
+    let off = r.at.sub(vehicle.at)
+    out.to.at = t.to.at.add(mcphys.Vec3 {
+        x: if (t.relative & REL_X) != 0 { 0.0 } else { off.x },
+        y: if (t.relative & REL_Y) != 0 { 0.0 } else { off.y },
+        z: if (t.relative & REL_Z) != 0 { 0.0 } else { off.z },
+    })
+    out
+}
+
+/// All who ride on it, and on those, each before its own riders (`getIndirectPassengersStream`).
+priv fn all_riders<G: Game>(g: G, e: u64, mut out: Vec<u64>, depth: i32) {
+    let own: Vec<u64> = []
+    Game.passengers(g, e, mut own)
+    for r in own {
+        out.push(r)
+        if depth < 64 { all_riders(g, r, mut out, depth + 1) }
+    }
+}
+
+/// Whether clients move it by themselves (`MoveSimulationType.SERVER_AND_CLIENT`, or a type without an update interval),
+/// so that they must be told at once.
+fn moves_on_clients(w: Who) -> bool {
+    let k = w.kind
+    k == mcentity.TYPE_EXPERIENCE_ORB || k == mcentity.TYPE_ITEM || k == mcentity.TYPE_TNT || k == mcentity.TYPE_FALLING_BLOCK || is_still(k) || mcentity.is_projectile(k)
+        || k == mcentity.TYPE_ENDER_DRAGON && !w.alive
+}
+
+/// Types without an update interval (`hasUpdateInterval`): clients hear of them only when something happens.
+priv fn is_still(k: u16) -> bool {
+    k == mcentity.TYPE_AREA_EFFECT_CLOUD || k == mcentity.TYPE_CUSHION || k == mcentity.TYPE_END_CRYSTAL || k == mcentity.TYPE_ITEM_FRAME || k == mcentity.TYPE_GLOW_ITEM_FRAME
+        || k == mcentity.TYPE_LEASH_KNOT || k == mcentity.TYPE_LIGHTNING_BOLT || k == mcentity.TYPE_PAINTING
+}
+
+/// `sendTeleportTransitionToPlayers`.
+priv fn tell_players<G: Game>(mut g: G, e: u64, t: Transition) {
+    let w = Game.who(g, e)
+    let riders: Vec<u64> = []
+    all_riders(g, e, mut riders, 0)
+    let steers = Game.controller(g, e)
+    for r in riders {
+        if !Game.who(g, r).player() { continue }
+        let own = steers is .Some(s) && s == r
+        Game.send(mut g, r, .Entity { entity: e, to: if own { t.to } else { w.move_of() }, relative: if own { t.relative } else { 0 }, on_ground: w.on_ground })
+    }
+    if moves_on_clients(w) { Game.send_near(mut g, e, .Entity { entity: e, to: w.move_of(), relative: 0, on_ground: w.on_ground }) }
+}
+
+/// The `PostTeleportTransition`.
+priv fn after<G: Game>(mut g: G, e: u64, t: Transition) {
+    if t.sound && Game.who(g, e).player() { Game.send(mut g, e, .PortalSound) }
+    match t.ticket {
+        .No => {},
+        .Here => ticket_here(mut g, e),
+        .At(p) => Game.portal_ticket(mut g, t.dim, p.x >> 4, p.z >> 4),
+    }
+}
+
+/// `placePortalTicket` where the entity is.
+fn ticket_here<G: Game>(mut g: G, e: u64) {
+    let w = Game.who(g, e)
+    let p = block_at(w.at)
+    Game.portal_ticket(mut g, w.dim, p.x >> 4, p.z >> 4)
+}
+
+/// `teleportSpectators`: who looked through its eyes comes along, and has their own again.
+priv fn bring_watchers<G: Game>(mut g: G, seen_by: Vec<u64>, t: Transition) {
+    for p in seen_by {
+        let _ = teleport_player(mut g, p, t)
+        own_camera(mut g, p)
+    }
+}
+
+/// `setCamera(this)`.
+fn own_camera<G: Game>(mut g: G, p: u64) {
+    if !Game.reset_camera(mut g, p) { return }
+    let w = Game.who(g, p)
+    let _ = teleport_player(mut g, p, Transition { dim: w.dim, to: Move { at: w.at, yaw: w.yaw, pitch: w.pitch } })
+    Game.set_head(mut g, p, w.yaw)
+    Game.reset_checks(mut g, p)
+    Game.send(mut g, p, .OwnCamera)
+    Game.reset_checks(mut g, p)
+}
+
+/// `connection.teleport`: puts a player there and tells their client.
+fn move_player<G: Game>(mut g: G, p: u64, to: Move, relative: u16) {
+    Game.place(mut g, p, absolute(Game.sines(g), Game.who(g, p).move_of(), to, relative))
+    Game.send(mut g, p, .Position { to, relative })
+}
+
+/// `ServerPlayer.teleport`; false for one who is gone.
+priv fn teleport_player<G: Game>(mut g: G, p: u64, t: Transition) -> bool {
+    let w = Game.who(g, p)
+    if w.removed { return false }
+    if t.missing_block { Game.send(mut g, p, .GameEvent { event: EVENT_NO_RESPAWN_BLOCK, value: 0.0f32 }) }
+    if !t.riding { Game.leave_vehicle(mut g, p) }
+    if t.dim == w.dim {
+        move_player(mut g, p, t.to, t.relative)
+        Game.reset_checks(mut g, p)
+        after(mut g, p, t)
+        return true
+    }
+    let (from, to) = (Game.dimension(g, w.dim).realm, Game.dimension(g, t.dim).realm)
+    Game.set_changing(mut g, p)
+    Game.send(mut g, p, .Respawn { dim: t.dim, keep: 3 })
+    Game.send(mut g, p, .Difficulty { dim: t.dim })
+    Game.send(mut g, p, .Permissions)
+    let seen_by: Vec<u64> = []
+    Game.watchers(g, p, mut seen_by)
+    Game.leave(mut g, p)
+    if from == .Overworld && to == .Nether { Game.set_nether_entry(mut g, p, .Some(Game.who(g, p).at)) }
+    Game.change_dimension(mut g, p, t.dim)
+    move_player(mut g, p, t.to, t.relative)
+    Game.reset_checks(mut g, p)
+    Game.enter(mut g, p)
+    Game.told(mut g, .ChangedDimension { player: p, from: w.dim, to: t.dim })
+    if from == .Nether && to == .Overworld { if Game.nether_entry(g, p) is .Some(at) { Game.told(mut g, .NetherTravel { player: p, entered: at }) } }
+    if to != .Nether { Game.set_nether_entry(mut g, p, .None) }
+    Game.stop_using(mut g, p)
+    Game.send(mut g, p, .Abilities)
+    level_info(mut g, p, t.dim)
+    Game.send(mut g, p, .Inventory)
+    Game.send(mut g, p, .HeldSlot)
+    Game.send(mut g, p, .Effects { fresh: false })
+    Game.send(mut g, p, .PostEffects)
+    after(mut g, p, t)
+    bring_watchers(mut g, seen_by, t)
+    true
+}
+
+/// `PlayerList.sendLevelInfo`: what a client must know of the dimension it comes to. Joining players get it too.
+pub fn level_info<G: Game>(mut g: G, p: u64, dim: u8) {
+    Game.send(mut g, p, .Border { dim })
+    Game.send(mut g, p, .Clocks)
+    Game.send(mut g, p, .WorldSpawn { spawn: world_spawn(g) })
+    if Game.weather(g, dim) is .Some(w) {
+        Game.send(mut g, p, .GameEvent { event: EVENT_START_RAINING, value: 0.0f32 })
+        Game.send(mut g, p, .GameEvent { event: EVENT_RAIN_LEVEL, value: w.0 })
+        Game.send(mut g, p, .GameEvent { event: EVENT_THUNDER_LEVEL, value: w.1 })
+    }
+    Game.send(mut g, p, .GameEvent { event: EVENT_CHUNKS_LOAD_START, value: 0.0f32 })
+    Game.send(mut g, p, .TickRate)
+}
+
+/// `Entity.teleportTo(level, x, y, z, relatives, yaw, pitch, resetCamera)`, for `/tp` and `/spreadplayers`: false when it
+/// did not go. `own_eyes` gives a spectator their own camera back.
+pub fn teleport_to<G: Game>(mut g: G, e: u64, dim: u8, to: Move, relative: u16, own_eyes: bool) -> bool {
+    let w = Game.who(g, e)
+    if w.player() {
+        if w.sleeping { Game.wake_up(mut g, e) }
+        if own_eyes { own_camera(mut g, e) }
+    }
+    let done = teleport(mut g, e, Transition { dim, to: Move { at: to.at, yaw: to.yaw, pitch: to.pitch }, relative }) is .Some(_)
+    if done && w.player() {
+        // With a relative yaw vanilla turns the head by it twice.
+        Game.set_head(mut g, e, if (relative & REL_YAW) != 0 { Game.who(g, e).yaw + to.yaw } else { to.yaw })
+        Game.reset_checks(mut g, e)
+    }
+    done
+}
+
+/// `Entity.teleportTo(x, y, z)`: a hop within the dimension, as endermen, shulkers, pets and chorus fruit do it. Rotation
+/// and speed stay.
+pub fn hop<G: Game>(mut g: G, e: u64, at: mcphys.Vec3) {
+    if Game.who(g, e).player() {
+        move_player(mut g, e, Move { at }, REL_SPEED | REL_ROTATION)
+        return
+    }
+    Game.snap(mut g, e, at)
+    let riders: Vec<u64> = []
+    all_riders(g, e, mut riders, 0)
+    for r in riders { if Game.who(g, r).player() { Game.reset_checks(mut g, r) } }
+}

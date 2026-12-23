@@ -1,0 +1,289 @@
+namespace mcwire
+
+priv fn frame_unwrap(move opt: Option<Packet>) -> Packet fails { Error } {
+    let .Some(pkt) = opt else { fail Error.Truncated }
+    pkt
+}
+
+priv fn frame_take(mut d: Decoder) -> Packet fails { Error } {
+    let opt = d.next()?
+    let .Some(pkt) = opt else { fail Error.Truncated }
+    pkt
+}
+
+priv fn frame_body(body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_var_int(mut out, body.len().to_i32())
+    out.push_bytes(body)
+    out
+}
+
+priv fn frame_declared(frame: [u8]) -> i32 fails { Error } {
+    let r = Reader.new(frame)
+    let _ = r.var_int()?
+    r.var_int()?
+}
+
+priv fn frame_error_is(data: [u8], threshold: Option<u64>, want: Error) -> bool {
+    let dec = Decoder.new()
+    if threshold is .Some(t) { dec.set_compression(t) }
+    dec.push(data)
+    try {
+        let _ = dec.next()?
+        false
+    } catch {
+        Error.Truncated => want == Error.Truncated,
+        Error.InvalidUtf8 => want == Error.InvalidUtf8,
+        Error.StringTooLong => want == Error.StringTooLong,
+        Error.VarIntTooLong => want == Error.VarIntTooLong,
+        Error.VarLongTooLong => want == Error.VarLongTooLong,
+        Error.LengthTooLarge => want == Error.LengthTooLarge,
+        Error.FrameTooLarge => want == Error.FrameTooLarge,
+        Error.CompressionFailed => want == Error.CompressionFailed,
+        Error.CompressionTooSmall => want == Error.CompressionTooSmall,
+        Error.CompressionTooLarge => want == Error.CompressionTooLarge,
+        Error.CompressionMismatch => want == Error.CompressionMismatch,
+        Error.NotCompressed => want == Error.NotCompressed,
+    }
+}
+
+test "framing encodes exact bytes and decodes one packet" {
+    let out = std.bytes.Bytes.new()
+    let enc = Encoder.new()
+    enc.encode(0, b"abc", mut out)?
+    assert std.bytes.eq(out.view_of(), b"\x04\x00abc")
+    let dec = Decoder.new()
+    dec.push(out.view_of())
+    let pkt = frame_take(mut dec)?
+    assert pkt.id == 0
+    assert std.bytes.eq(pkt.payload.view_of(), b"abc")
+    let none = dec.next()?
+    assert none.is_none() && dec.buffered() == 0
+
+    let out2 = std.bytes.Bytes.new()
+    enc.encode(300, b"", mut out2)?
+    assert std.bytes.eq(out2.view_of(), b"\x02\xac\x02")
+    let dec2 = Decoder.new()
+    dec2.push(out2.view_of())
+    let pkt2 = frame_take(mut dec2)?
+    assert pkt2.id == 300 && pkt2.payload.is_empty()
+}
+
+test "one byte at a time framing yields each packet only when complete" {
+    let stream = std.bytes.Bytes.new()
+    let enc = Encoder.new()
+    enc.encode(0, b"one", mut stream)?
+    let end1 = stream.len()
+    enc.encode(300, b"two-plus", mut stream)?
+    let end2 = stream.len()
+    enc.encode(5, b"", mut stream)?
+    let total = stream.len()
+    let dec = Decoder.new()
+    let count: u64 = 0
+    for i in 0..total {
+        dec.push(stream.view_range(i, i + 1))
+        loop {
+            let opt = dec.next()?
+            if opt is .None { break }
+            let pkt = frame_unwrap(move opt)?
+            if count == 0 {
+                assert i + 1 == end1 && pkt.id == 0
+                assert pkt.payload.to_str()? == "one"
+            } else if count == 1 {
+                assert i + 1 == end2 && pkt.id == 300
+                assert pkt.payload.to_str()? == "two-plus"
+            } else if count == 2 {
+                assert i + 1 == total && pkt.id == 5
+                assert pkt.payload.is_empty()
+            }
+            count += 1
+        }
+    }
+    assert count == 3 && dec.buffered() == 0
+    let none = dec.next()?
+    assert none.is_none()
+}
+
+test "several packets in one chunk decode in order" {
+    let stream = std.bytes.Bytes.new()
+    let enc = Encoder.new()
+    enc.encode(1, b"a", mut stream)?
+    enc.encode(2, b"bb", mut stream)?
+    enc.encode(3, b"ccc", mut stream)?
+    let dec = Decoder.new()
+    dec.push(stream.view_of())
+    let a = frame_take(mut dec)?
+    assert a.id == 1 && a.payload.to_str()? == "a"
+    let b = frame_take(mut dec)?
+    assert b.id == 2 && b.payload.to_str()? == "bb"
+    let c = frame_take(mut dec)?
+    assert c.id == 3 && c.payload.to_str()? == "ccc"
+    let none = dec.next()?
+    assert none.is_none() && dec.buffered() == 0
+}
+
+test "set-compression leaves small packets raw with zero data length" {
+    let out = std.bytes.Bytes.new()
+    let enc = Encoder.with_compression(16)
+    enc.encode(0, b"hi", mut out)?
+    assert std.bytes.eq(out.view_of(), b"\x04\x00\x00hi")
+    assert frame_declared(out.view_of())? == 0
+    let dec = Decoder.with_compression(16)
+    dec.push(out.view_of())
+    let pkt = frame_take(mut dec)?
+    assert pkt.id == 0 && pkt.payload.to_str()? == "hi"
+}
+
+test "set-compression compresses at and above threshold" {
+    let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let out = std.bytes.Bytes.new()
+    let enc = Encoder.with_compression(16)
+    enc.encode(7, text, mut out)?
+    assert frame_declared(out.view_of())? == 65
+    assert out.len() < 32
+    let dec = Decoder.with_compression(16)
+    dec.push(out.view_of())
+    let pkt = frame_take(mut dec)?
+    assert pkt.id == 7 && pkt.payload.to_str()? == text
+
+    let exact = std.bytes.Bytes.new()
+    let enc4 = Encoder.with_compression(4)
+    enc4.encode(0, b"abc", mut exact)?
+    assert frame_declared(exact.view_of())? == 4
+    let dec4 = Decoder.with_compression(4)
+    dec4.push(exact.view_of())
+    let pe = frame_take(mut dec4)?
+    assert pe.id == 0 && pe.payload.to_str()? == "abc"
+
+    let below = std.bytes.Bytes.new()
+    let enc5 = Encoder.with_compression(5)
+    enc5.encode(0, b"abc", mut below)?
+    assert frame_declared(below.view_of())? == 0
+    let dec5 = Decoder.with_compression(5)
+    dec5.push(below.view_of())
+    let pb = frame_take(mut dec5)?
+    assert pb.id == 0 && pb.payload.to_str()? == "abc"
+
+    let zero = std.bytes.Bytes.new()
+    let enc0 = Encoder.with_compression(0)
+    enc0.encode(0, b"", mut zero)?
+    assert frame_declared(zero.view_of())? == 1
+    let dec0 = Decoder.with_compression(0)
+    dec0.push(zero.view_of())
+    let pz = frame_take(mut dec0)?
+    assert pz.id == 0 && pz.payload.is_empty()
+}
+
+test "decoder reuses compression scratch across packets" {
+    let p1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let p2 = "cccccccccccccccccccccccccccccccccccccccc"
+    let out = std.bytes.Bytes.new()
+    let enc = Encoder.with_compression(8)
+    enc.encode(11, p1, mut out)?
+    enc.encode(12, p2, mut out)?
+    let dec = Decoder.with_compression(8)
+    dec.push(out.view_of())
+    let a = frame_take(mut dec)?
+    assert a.id == 11 && a.payload.to_str()? == p1
+    let b = frame_take(mut dec)?
+    assert b.id == 12 && b.payload.to_str()? == p2
+    let none = dec.next()?
+    assert none.is_none()
+}
+
+test "compressed frames reject bad declared lengths and raw oversize" {
+    // declared nonzero below threshold
+    let small_body = std.bytes.Bytes.new()
+    write_var_int(mut small_body, 5)
+    small_body.push_byte(0x78)
+    let small_frame = frame_body(small_body)
+    assert frame_error_is(small_frame, .Some(10), Error.CompressionTooSmall)
+
+    // declared above 8,388,608
+    let huge_body = std.bytes.Bytes.new()
+    write_var_int(mut huge_body, 8_388_609)
+    huge_body.push_byte(0)
+    let huge_frame = frame_body(huge_body)
+    assert frame_error_is(huge_frame, .Some(0), Error.CompressionTooLarge)
+
+    // negative declared length
+    let neg_body = std.bytes.Bytes.new()
+    write_var_int(mut neg_body, -1)
+    neg_body.push_byte(0)
+    let neg_frame = frame_body(neg_body)
+    assert frame_error_is(neg_frame, .Some(0), Error.CompressionTooLarge)
+
+    // raw body larger than threshold
+    let raw_body = std.bytes.Bytes.new()
+    write_var_int(mut raw_body, 0)
+    write_var_int(mut raw_body, 0)
+    raw_body.push_bytes(b"abcd")
+    let raw_frame = frame_body(raw_body)
+    assert frame_error_is(raw_frame, .Some(4), Error.NotCompressed)
+}
+
+test "compressed frames reject invalid zlib and inflated size mismatch" {
+    let plain: Vec<u8> = b"\x01ABCD"
+    let compressed = std.compress.deflate.deflate_zlib(plain)
+
+    // valid reference frame
+    let ok_body = std.bytes.Bytes.new()
+    write_var_int(mut ok_body, 5)
+    ok_body.push_bytes(compressed)
+    let ok_frame = frame_body(ok_body)
+    let dec = Decoder.with_compression(1)
+    dec.push(ok_frame.view_of())
+    let pkt = frame_take(mut dec)?
+    assert pkt.id == 1 && pkt.payload.to_str()? == "ABCD"
+
+    // declared larger than actual output
+    let big_body = std.bytes.Bytes.new()
+    write_var_int(mut big_body, 10)
+    big_body.push_bytes(compressed)
+    let big_frame = frame_body(big_body)
+    assert frame_error_is(big_frame, .Some(1), Error.CompressionMismatch)
+
+    // declared smaller than actual output
+    let tiny_body = std.bytes.Bytes.new()
+    write_var_int(mut tiny_body, 3)
+    tiny_body.push_bytes(compressed)
+    let tiny_frame = frame_body(tiny_body)
+    assert frame_error_is(tiny_frame, .Some(1), Error.CompressionMismatch)
+
+    // garbage zlib stream
+    let bad_body = std.bytes.Bytes.new()
+    write_var_int(mut bad_body, 10)
+    bad_body.push_bytes(b"\xff\xff\xff")
+    let bad_frame = frame_body(bad_body)
+    assert frame_error_is(bad_frame, .Some(5), Error.CompressionFailed)
+
+    // trailing bytes after a valid zlib stream
+    let trail_body = std.bytes.Bytes.new()
+    write_var_int(mut trail_body, 5)
+    trail_body.push_bytes(compressed)
+    trail_body.push_byte(0)
+    let trail_frame = frame_body(trail_body)
+    assert frame_error_is(trail_frame, .Some(1), Error.CompressionFailed)
+}
+
+test "hostile frame lengths and truncation" {
+    // four-byte length VarInt
+    assert frame_error_is(b"\x80\x80\x80\x00", .None, Error.FrameTooLarge)
+    // 3-byte length 2,097,151 is valid but needs a body
+    let dec = Decoder.new()
+    dec.push(b"\xff\xff\x7f")
+    let none = dec.next()?
+    assert none.is_none() && dec.buffered() == 3
+    // only a header fragment still needs more bytes
+    let dec2 = Decoder.new()
+    dec2.push(b"\x80")
+    let none2 = dec2.next()?
+    assert none2.is_none()
+    // claimed 5 bytes, only 2 arrived
+    let dec3 = Decoder.new()
+    dec3.push(b"\x05\x00\x01")
+    let none3 = dec3.next()?
+    assert none3.is_none()
+    // empty frame body has no packet id
+    assert frame_error_is(b"\x00", .None, Error.Truncated)
+}

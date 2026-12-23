@@ -1,0 +1,718 @@
+namespace mcslot
+
+// The persistent codec of every component type: what world saves, commands and data packs hold.
+
+fn dec_record1<U>(d: Dyn, key: str, mut e: Errs, dec: (Dyn, mut Errs) -> Option<U>) -> Option<U> {
+    if !d.expect_map(mut e) { return .None }
+    field(d, key, mut e, dec)
+}
+
+fn dec_resolvable_int(d: Dyn, mut e: Errs) -> Option<ResolvableInt> {
+    either(d, mut e,
+        { v, s => .Some(ResolvableInt.Literal(dec_int(v, mut s)?)) },
+        { v, s => .Some(ResolvableInt.Provider(dec_ident(v, mut s)?)) })
+}
+
+fn dec_resolvable_float(d: Dyn, mut e: Errs) -> Option<ResolvableFloat> {
+    either(d, mut e,
+        { v, s => .Some(ResolvableFloat.Literal(dec_f32(v, mut s)?)) },
+        { v, s => .Some(ResolvableFloat.Provider(dec_ident(v, mut s)?)) })
+}
+
+fn enc_resolvable_int<O: Ops>(v: ResolvableInt) -> O {
+    match v { .Literal(n) => O.of_i32(n), .Provider(s) => enc_ident(s) }
+}
+
+fn enc_resolvable_float<O: Ops>(v: ResolvableFloat) -> O {
+    match v { .Literal(n) => O.of_f32(n), .Provider(s) => enc_ident(s) }
+}
+
+fn dec_enchantments(d: Dyn, mut e: Errs) -> Option<Vec<EnchantEntry>> {
+    let m = map_of_id(d, mut e, false,
+        { v, s => dec_holder(v, mut s, 31) },
+        { _, v, s => dec_int_between(v, mut s, 1, 255) },
+        KeyNames.Entry(31))
+    let out: Vec<EnchantEntry> = []
+    for x in m? { out.push(EnchantEntry { id: x.0, level: x.1 }) }
+    .Some(out)
+}
+
+/// `ItemStackTemplate.CODEC`: an item with a count and components, or an item's name.
+fn dec_template(d: Dyn, mut e: Errs) -> Option<ItemStack> {
+    let a = e.fresh()
+    let ra = dec_template_map(d, mut a)
+    e.keep_notes(a)
+    if !a.bad { return ra }
+    let b = e.fresh()
+    let rb: Option<ItemStack> = .None
+    if dec_item(d, mut b) is .Some(id) { rb = .Some(ItemStack.new(id, 1)) }
+    if !b.bad { return rb }
+    settle(mut e, ra, a, rb, b)
+}
+
+fn dec_template_map(d: Dyn, mut e: Errs) -> Option<ItemStack> {
+    if !d.expect_map(mut e) { return .None }
+    let id = field(d, "id", mut e, dec_item)
+    let count = field_opt(d, "count", mut e, { v, s => dec_int_within(v, mut s, 1, 99) }) ?? 1
+    let patch: Option<ComponentPatch> = nested_opt(d, "components", mut e)
+    let stack = ItemStack.new(id?, count)
+    if move patch is .Some(p) { stack.set_patch(p) }
+    .Some(stack)
+}
+
+impl Decode for ItemStack {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ItemStack> { dec_template(d, mut e) }
+}
+
+/// A patch key: a component type, taken away when it starts with `!`.
+const TAKEN_AWAY: i32 = 1000
+
+fn patch_key(d: Dyn, mut e: Errs) -> Option<i32> {
+    let .Some(text) = d.text() else {
+        d.not_a_string(mut e)
+        return .None
+    }
+    let away = text.len() > 0 && text.byte(0) == '!'
+    let id = parse_ident(if away { text[1..text.len()] } else { text[0..text.len()] })
+    if id is .Ok(name) {
+        if registry_find(10, name) is .Some(kind) {
+            if is_transient(kind) {
+                e.raise({ => "'$name' is not a persistent component" })
+                return .None
+            }
+            return .Some(if away { kind + TAKEN_AWAY } else { kind })
+        }
+        e.raise({ => "No component with type: '$name'" })
+    } else {
+        e.raise({ => "No component with type: 'null'" })
+    }
+    .None
+}
+
+/// The value beside a patch key; `.None` inside for a component that is taken away.
+struct PatchValue {
+    value: Option<Component>
+}
+
+impl DecodeByKey for PatchValue {
+    fn names() -> KeyNames { KeyNames.Patch }
+    fn key(d: Dyn, mut e: Errs) -> Option<i32> { patch_key(d, mut e) }
+    fn value(key: i32, d: Dyn, mut e: Errs) -> Option<PatchValue> {
+        if key < TAKEN_AWAY { return .Some(PatchValue { value: .Some(dec_component(key, d, mut e)?) }) }
+        if d.expect_map(mut e) { .Some(PatchValue { value: .None }) } else { .None }
+    }
+}
+
+/// `DataComponentPatch.CODEC`.
+fn dec_patch(d: Dyn, mut e: Errs) -> Option<ComponentPatch> {
+    let m: Option<Vec<(i32, PatchValue)>> = nested_map(d, mut e)
+    let entries = m?
+    let patch = ComponentPatch.new()
+    for x in move entries {
+        let away = x.0 >= TAKEN_AWAY
+        let id = if away { x.0 - TAKEN_AWAY } else { x.0 }
+        let failed: Option<Error> = try {
+            match x.1.value {
+                .Some(c) => patch.put(id, c)?,
+                .None => patch.remove(id)?,
+            }
+            .None
+        } catch { why => .Some(why) }
+        if failed is .Some(why) { e.raise_beside({ => "$why" }) }
+    }
+    .Some(patch)
+}
+
+impl Decode for ComponentPatch {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ComponentPatch> { dec_patch(d, mut e) }
+}
+
+// ---------- components kept as raw NBT ----------
+
+fn norm_map_decorations<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    let m = map_of_str(d, mut e, { v, s =>
+        if !v.expect_map(mut s) { return .None }
+        let r: Rec<O> = Rec.new()
+        r.need(v, "type", mut s, { x, q => .Some(enc_name(33, dec_reg(x, mut q, 33)?)) })
+        r.need(v, "x", mut s, norm_f64)
+        r.need(v, "z", mut s, norm_f64)
+        r.need(v, "rotation", mut s, norm_f32)
+        r.done()
+    })
+    .Some(O.of_map(m?))
+}
+
+fn norm_debug_stick<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    let m = map_of_id(d, mut e, true, { v, s => dec_reg(v, mut s, 3) }, { block, v, s =>
+        let name = dec_str(v, mut s)?
+        if !block_has_property(block, name) {
+            s.raise({ => "No property on ${holder_name(3, block)} with name: $name" })
+            return .None
+        }
+        .Some(O.of_str(name))
+    }, KeyNames.Entry(3))
+    let out: Vec<(str, O)> = []
+    let entries = m?
+    for x in move entries { out.push((holder_name(3, x.0), x.1)) }
+    .Some(O.of_map(out))
+}
+
+fn norm_container_loot<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.need(d, "loot_table", mut e, norm_ident)
+    let seed = field_opt(d, "seed", mut e, dec_long) ?? 0
+    if seed != 0 { r.out.push(("seed", O.of_i64(seed))) }
+    r.done()
+}
+
+/// Reads one of the components that are kept as raw NBT, and writes it again in vanilla's form.
+fn norm_raw<O: Ops>(id: i32, d: Dyn, mut e: Errs) -> Option<O> {
+    match id {
+        22 => if d.expect_map(mut e) { .Some(O.of_map([])) } else { .None },
+        45 => norm_dispense_behavior(d, mut e),
+        50 => norm_map_decorations(d, mut e),
+        60 => norm_debug_stick(d, mut e),
+        69 => norm_list(d, mut e, norm_ident),
+        82 => norm_item_predicate(d, mut e),
+        _ => norm_container_loot(d, mut e),
+    }
+}
+
+fn dec_raw(id: i32, d: Dyn, mut e: Errs) -> Option<RawNbt> {
+    let s = e.fresh()
+    let t: Option<mcnbt.Tag> = norm_raw(id, d.keep(), mut s)
+    let twice = s.twice
+    e.join(move s)
+    raw_kept(t?, twice)
+}
+
+fn enc_kept<O: Ops>(names: Names, id: i32, n: RawNbt, mut e: Errs) -> O {
+    let tag = n.tag()
+    let s = e.fresh()
+    let v: Option<O> = norm_raw(id, Dyn.from_nbt(tag, names.checked()), mut s)
+    e.join(move s)
+    v ?? O.of_map([])
+}
+
+// ---------- decoding ----------
+
+/// Decodes the value of component type `id`; `.None` is no value at all.
+fn dec_component(id: i32, d: Dyn, mut e: Errs) -> Option<Component> {
+    if id <= 42 { return dec_component_low(id, d, mut e) }
+    if id <= 82 { return dec_component_mid(id, d, mut e) }
+    dec_component_high(id, d, mut e)
+}
+
+fn dec_component_low(id: i32, d: Dyn, mut e: Errs) -> Option<Component> {
+    match id {
+        0 => .Some(Component.CustomData(dec_custom_data(d, mut e)?)),
+        1 => .Some(Component.MaxStackSize(dec_int_within(d, mut e, 1, 99)?)),
+        2 => .Some(Component.MaxDamage(dec_positive(d, mut e)?)),
+        3 => .Some(Component.Damage(dec_non_negative(d, mut e)?)),
+        4 => { let _ = dec_unit(d, mut e)?; .Some(Component.Unbreakable) },
+        5 => {
+            if !d.expect_map(mut e) { return .None }
+            let can_sprint = field_opt(d, "can_sprint", mut e, dec_bool) ?? false
+            let interact_vibrations = field_opt(d, "interact_vibrations", mut e, dec_bool) ?? true
+            let speed_multiplier = field_opt(d, "speed_multiplier", mut e, { v, s => dec_f32_between(v, mut s, 0.0, 1.0) }) ?? 0.2f32
+            .Some(Component.UseEffects(UseEffects { can_sprint, interact_vibrations, speed_multiplier }))
+        },
+        6 => .Some(Component.CustomName(dec_text(d, mut e)?)),
+        7 => .Some(Component.MinimumAttackCharge(dec_f32_within(d, mut e, 0.0, 1.0)?)),
+        8 => .Some(Component.DamageType(dec_holder(d, mut e, 11)?)),
+        9 => .Some(Component.ItemName(dec_text(d, mut e)?)),
+        10 => .Some(Component.ItemModel(dec_ident(d, mut e)?)),
+        11 => .Some(Component.Lore(list_of(d, mut e, 0, 256, dec_text)?)),
+        12 => .Some(Component.Rarity(dec_enum(d, mut e, [Rarity.Common, .Uncommon, .Rare, .Epic], Rarity.name)?)),
+        13 => .Some(Component.Enchantments(dec_enchantments(d, mut e)?)),
+        14 => .Some(Component.CanPlaceOn(dec_adventure(d, mut e)?)),
+        15 => .Some(Component.CanBreak(dec_adventure(d, mut e)?)),
+        16 => .Some(Component.AttributeModifiers(list_any(d, mut e, dec_attribute_modifier)?)),
+        17 => {
+            if !d.expect_map(mut e) { return .None }
+            let floats = field_opt(d, "floats", mut e, { v, s => list_any(v, mut s, dec_f32) }) ?? []
+            let flags = field_opt(d, "flags", mut e, { v, s => list_any(v, mut s, dec_bool) }) ?? []
+            let strings = field_opt(d, "strings", mut e, { v, s => list_any(v, mut s, dec_str) }) ?? []
+            let colors = field_opt(d, "colors", mut e, { v, s => list_any(v, mut s, dec_rgb) }) ?? []
+            .Some(Component.CustomModelData(CustomModelData { floats, flags, strings, colors }))
+        },
+        18 => {
+            if !d.expect_map(mut e) { return .None }
+            let split_lines = field_opt(d, "split_lines", mut e, dec_bool) ?? true
+            let hide_tooltip = field_opt(d, "hide_tooltip", mut e, dec_bool) ?? false
+            let listed = field_opt(d, "hidden_components", mut e, { v, s =>
+                list_any(v, mut s, { x, q => dec_reg(x, mut q, 10) })
+            }) ?? []
+            // A set: a type listed twice counts once, at its first place.
+            let hidden_components: Vec<i32> = []
+            for c in listed { if !hidden_components.contains(c) { hidden_components.push(c) } }
+            .Some(Component.TooltipDisplay(TooltipDisplay { split_lines, hide_tooltip, hidden_components }))
+        },
+        19 => .Some(Component.RepairCost(dec_non_negative(d, mut e)?)),
+        21 => .Some(Component.EnchantmentGlintOverride(dec_bool(d, mut e)?)),
+        22 => .Some(Component.IntangibleProjectile(dec_raw(22, d, mut e)?)),
+        23 => {
+            if !d.expect_map(mut e) { return .None }
+            let nutrition = field(d, "nutrition", mut e, dec_non_negative)
+            let saturation = field(d, "saturation", mut e, dec_f32)
+            let can_always_eat = field_opt(d, "can_always_eat", mut e, dec_bool) ?? false
+            .Some(Component.Food(Food { nutrition: nutrition?, saturation: saturation?, can_always_eat }))
+        },
+        24 => .Some(Component.Consumable(dec_consumable(d, mut e)?)),
+        25 => .Some(Component.UseRemainder(dec_template(d, mut e)?)),
+        26 => {
+            if !d.expect_map(mut e) { return .None }
+            let seconds = field(d, "seconds", mut e, dec_positive_f)
+            let cooldown_group = field_opt(d, "cooldown_group", mut e, dec_ident)
+            .Some(Component.UseCooldown(UseCooldown { seconds: seconds?, cooldown_group }))
+        },
+        27 => .Some(Component.DamageResistant(dec_record1(d, "types", mut e, { v, s => dec_holder_set(v, mut s, 11) })?)),
+        28 => .Some(Component.Tool(dec_tool(d, mut e)?)),
+        29 => .Some(Component.Weapon(dec_weapon(d, mut e)?)),
+        30 => .Some(Component.AttackRange(dec_attack_range(d, mut e)?)),
+        31 => .Some(Component.Enchantable(dec_record1(d, "value", mut e, dec_positive)?)),
+        32 => .Some(Component.Equippable(dec_equippable(d, mut e)?)),
+        33 => .Some(Component.Repairable(dec_record1(d, "items", mut e, { v, s => dec_holder_set(v, mut s, 5) })?)),
+        34 => { let _ = dec_unit(d, mut e)?; .Some(Component.Glider) },
+        35 => .Some(Component.TooltipStyle(dec_ident(d, mut e)?)),
+        36 => {
+            if !d.expect_map(mut e) { return .None }
+            .Some(Component.DeathProtection(field_opt(d, "death_effects", mut e, dec_consume_effects) ?? []))
+        },
+        37 => .Some(Component.BlocksAttacks(dec_blocks_attacks(d, mut e)?)),
+        38 => .Some(Component.PiercingWeapon(dec_piercing(d, mut e)?)),
+        39 => .Some(Component.KineticWeapon(dec_kinetic(d, mut e)?)),
+        40 => .Some(Component.AttackAnimation(dec_swing(d, mut e)?)),
+        41 => .Some(Component.InteractAnimation(dec_swing(d, mut e)?)),
+        _ => not_persistent(id, mut e),
+    }
+}
+
+fn not_persistent(id: i32, mut e: Errs) -> Option<Component> {
+    e.raise({ => "'${holder_name(10, id)}' is not a persistent component" })
+    .None
+}
+
+fn dec_component_mid(id: i32, d: Dyn, mut e: Errs) -> Option<Component> {
+    match id {
+        43 => .Some(Component.BlockTransformer(dec_holder(d, mut e, 12)?)),
+        44 => .Some(Component.VillagerFood(dec_record1(d, "nutrition", mut e, dec_positive)?)),
+        45 => .Some(Component.DispenseBehavior(dec_raw(45, d, mut e)?)),
+        46 => .Some(Component.StoredEnchantments(dec_enchantments(d, mut e)?)),
+        47 => .Some(Component.Dye(dec_dye(d, mut e)?)),
+        48 => .Some(Component.DyedColor(dec_rgb(d, mut e)?)),
+        49 => .Some(Component.MapId(dec_int(d, mut e)?)),
+        50 => .Some(Component.MapDecorations(dec_raw(50, d, mut e)?)),
+        52 => .Some(Component.ChargedProjectiles(nested_list<ItemStack>(d, mut e, 1024)?)),
+        53 => .Some(Component.BundleContents(nested_list<ItemStack>(d, mut e, NO_MAX)?)),
+        54 => .Some(Component.PotionContents(dec_potion_contents(d, mut e)?)),
+        55 => .Some(Component.PotionDurationScale(dec_non_negative_f(d, mut e)?)),
+        56 => .Some(Component.SuspiciousStewEffects(list_any(d, mut e, dec_stew_effect)?)),
+        57 => .Some(Component.WritableBookContent(dec_writable_book(d, mut e)?)),
+        58 => .Some(Component.WrittenBookContent(dec_written_book(d, mut e)?)),
+        59 => .Some(Component.Trim(dec_trim(d, mut e)?)),
+        60 => .Some(Component.DebugStickState(dec_raw(60, d, mut e)?)),
+        61 => .Some(Component.EntityData(dec_typed_data(d, mut e, 4)?)),
+        62 => .Some(Component.BucketEntityData(dec_custom_data(d, mut e)?)),
+        63 => .Some(Component.BlockEntityData(dec_typed_data(d, mut e, 6)?)),
+        64 => .Some(Component.Instrument(dec_instrument(d, mut e)?)),
+        65 => .Some(Component.ProvidesTrimMaterial(dec_trim_material(d, mut e)?)),
+        66 => .Some(Component.OminousBottleAmplifier(dec_int_within(d, mut e, 0, 4)?)),
+        67 => .Some(Component.JukeboxPlayable(JukeboxSongHolder.Id(dec_holder(d, mut e, 29)?))),
+        68 => .Some(Component.ProvidesBannerPatterns(dec_holder_set(d, mut e, 30)?)),
+        69 => .Some(Component.Recipes(dec_raw(69, d, mut e)?)),
+        70 => {
+            if !d.expect_map(mut e) { return .None }
+            let target = field_opt(d, "target", mut e, { v, s =>
+                if !v.expect_map(mut s) { return .None }
+                let dimension = field(v, "dimension", mut s, dec_ident)
+                let pos = field(v, "pos", mut s, { x, q => dec_ints(x, mut q, 3) })
+                let p = pos?
+                .Some(LodestoneTarget { dimension: dimension?, x: p[0], y: p[1], z: p[2] })
+            })
+            let tracked = field_opt(d, "tracked", mut e, dec_bool) ?? true
+            .Some(Component.LodestoneTracker(LodestoneTracker { target, tracked }))
+        },
+        71 => .Some(Component.FireworkExplosion(dec_firework_explosion(d, mut e)?)),
+        72 => .Some(Component.Fireworks(dec_fireworks(d, mut e)?)),
+        73 => .Some(Component.Profile(dec_profile(d, mut e)?)),
+        74 => .Some(Component.NoteBlockSound(dec_ident(d, mut e)?)),
+        75 => .Some(Component.BannerPatterns(list_any(d, mut e, dec_banner_layer)?)),
+        76 => .Some(Component.BaseColor(dec_dye(d, mut e)?)),
+        77 => {
+            if !d.expect_map(mut e) { return .None }
+            let back: Option<ItemStack> = nested_opt(d, "back", mut e)
+            let left: Option<ItemStack> = nested_opt(d, "left", mut e)
+            let right: Option<ItemStack> = nested_opt(d, "right", mut e)
+            let front: Option<ItemStack> = nested_opt(d, "front", mut e)
+            .Some(Component.PotDecorations(PotDecorations { back, left, right, front }))
+        },
+        78 => .Some(Component.Container(dec_container(d, mut e)?)),
+        79 => {
+            let m = map_of_str(d, mut e, dec_str)
+            let out: Vec<BlockStateEntry> = []
+            let entries = m?
+            for x in move entries { out.push(BlockStateEntry { name: x.0, value: x.1 }) }
+            .Some(Component.BlockState(out))
+        },
+        80 => .Some(Component.Bees(list_any(d, mut e, { v, s =>
+            if !v.expect_map(mut s) { return .None }
+            let entity_data = field(v, "entity_data", mut s, { x, q => dec_typed_data(x, mut q, 4) })
+            let ticks_in_hive = field(v, "ticks_in_hive", mut s, dec_int)
+            let min_ticks_in_hive = field(v, "min_ticks_in_hive", mut s, dec_int)
+            .Some(BeeOccupant { entity_data: entity_data?, ticks_in_hive: ticks_in_hive?, min_ticks_in_hive: min_ticks_in_hive? })
+        })?)),
+        81 => .Some(Component.SulfurCubeContent(dec_template(d, mut e)?)),
+        82 => .Some(Component.Lock(dec_raw(82, d, mut e)?)),
+        _ => not_persistent(id, mut e),
+    }
+}
+
+impl Decode for ContainerSlot {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ContainerSlot> {
+        if !d.expect_map(mut e) { return .None }
+        let slot = field(d, "slot", mut e, { v, s => dec_int_between(v, mut s, 0, 255) })
+        let item: Option<ItemStack> = nested(d, "item", mut e)
+        .Some(ContainerSlot { slot: slot?, item: item? })
+    }
+}
+
+/// `ItemContainerContents.CODEC`: items by slot, where the last item given for a slot stays.
+fn dec_container(d: Dyn, mut e: Errs) -> Option<Vec<ContainerSlot>> {
+    let slots: Option<Vec<ContainerSlot>> = nested_list(d, mut e, 256)
+    let out = slots?
+    let sorted = true
+    for i in 1..out.len() { if out[i].slot <= out[i - 1].slot { sorted = false } }
+    if sorted { return .Some(out) }
+    let kept: Vec<ContainerSlot> = Vec.with_capacity(out.len())
+    let last: Vec<i64> = std.Vec.filled(256, -1i64)
+    for i in 0..out.len() { last[out[i].slot.to_u64()] = i.to_i64() }
+    for at in last { if at >= 0 { kept.push(out[at.to_u64()].clone()) } }
+    .Some(kept)
+}
+
+fn dec_component_high(id: i32, d: Dyn, mut e: Errs) -> Option<Component> {
+    match id {
+        83 => .Some(Component.ContainerLoot(dec_raw(83, d, mut e)?)),
+        84 => .Some(Component.BreakSound(dec_sound(d, mut e)?)),
+        85 => .Some(Component.Compostable(dec_record1(d, "layers", mut e, dec_resolvable_int)?)),
+        86 => {
+            if !d.expect_map(mut e) { return .None }
+            let burn_time = field(d, "burn_time", mut e, dec_resolvable_int)
+            let speed_multiplier = field(d, "speed_multiplier", mut e, dec_resolvable_float)
+            .Some(Component.CookingFuel(CookingFuel { burn_time: burn_time?, speed_multiplier: speed_multiplier? }))
+        },
+        87 => {
+            if !d.expect_map(mut e) { return .None }
+            let uses = field(d, "uses", mut e, dec_resolvable_int)
+            let speed_multiplier = field(d, "speed_multiplier", mut e, dec_resolvable_float)
+            .Some(Component.BrewingFuel(BrewingFuel { uses: uses?, speed_multiplier: speed_multiplier? }))
+        },
+        88 => {
+            if !d.expect_map(mut e) { return .None }
+            let kinds = field(d, "targeting_entity_types", mut e, { v, s => dec_holder_set(v, mut s, 4) })
+            let visibility = field(d, "visibility", mut e, { v, s => dec_f32_within(v, mut s, 0.0, 10.0) })
+            .Some(Component.MobVisibility(MobVisibility { targeting_entity_types: kinds?, visibility: visibility? }))
+        },
+        89 => .Some(Component.VillagerVariant(dec_holder(d, mut e, 8)?)),
+        90 => .Some(Component.WolfVariant(dec_holder(d, mut e, 13)?)),
+        91 => .Some(Component.WolfSoundVariant(dec_holder(d, mut e, 14)?)),
+        92 => .Some(Component.WolfCollar(dec_dye(d, mut e)?)),
+        93 => .Some(Component.FoxVariant(dec_enum(d, mut e, [FoxVariant.Red, .Snow], fox_variant_name)?)),
+        94 => .Some(Component.SalmonSize(dec_enum(d, mut e, [SalmonSize.Small, .Medium, .Large], salmon_size_name)?)),
+        95 => .Some(Component.ParrotVariant(dec_enum(d, mut e, [
+            ParrotVariant.RedBlue, .Blue, .Green, .YellowBlue, .Gray,
+        ], parrot_variant_name)?)),
+        96 => .Some(Component.TropicalFishPattern(dec_enum(d, mut e, [
+            TropicalFishPattern.Kob, .Sunstreak, .Snooper, .Dasher, .Brinely, .Spotty, .Flopper, .Stripey,
+            .Glitter, .Blockfish, .Betty, .Clayfish,
+        ], tropical_pattern_name)?)),
+        97 => .Some(Component.TropicalFishBaseColor(dec_dye(d, mut e)?)),
+        98 => .Some(Component.TropicalFishPatternColor(dec_dye(d, mut e)?)),
+        99 => .Some(Component.MooshroomVariant(dec_enum(d, mut e, [MooshroomVariant.Red, .Brown], mooshroom_name)?)),
+        100 => .Some(Component.RabbitVariant(dec_enum(d, mut e, [
+            RabbitVariant.Brown, .White, .Black, .WhiteSplotched, .Gold, .Salt, .Evil,
+        ], rabbit_name)?)),
+        101 => .Some(Component.PigVariant(dec_holder(d, mut e, 15)?)),
+        102 => .Some(Component.PigSoundVariant(dec_holder(d, mut e, 16)?)),
+        103 => .Some(Component.CowVariant(dec_holder(d, mut e, 17)?)),
+        104 => .Some(Component.CowSoundVariant(dec_holder(d, mut e, 18)?)),
+        105 => .Some(Component.ChickenVariant(dec_holder(d, mut e, 19)?)),
+        106 => .Some(Component.ChickenSoundVariant(dec_holder(d, mut e, 20)?)),
+        107 => .Some(Component.ZombieNautilusVariant(dec_holder(d, mut e, 21)?)),
+        108 => .Some(Component.FrogVariant(dec_holder(d, mut e, 22)?)),
+        109 => .Some(Component.HorseVariant(dec_enum(d, mut e, [
+            HorseVariant.White, .Creamy, .Chestnut, .Brown, .Black, .Gray, .DarkBrown,
+        ], horse_name)?)),
+        110 => .Some(Component.PaintingVariant(PaintingHolder.Id(dec_holder(d, mut e, 25)?))),
+        111 => .Some(Component.LlamaVariant(dec_enum(d, mut e, [LlamaVariant.Creamy, .White, .Brown, .Gray], llama_name)?)),
+        112 => .Some(Component.AxolotlVariant(dec_enum(d, mut e, [
+            AxolotlVariant.Lucy, .Wild, .Gold, .Cyan, .Blue,
+        ], axolotl_name)?)),
+        113 => .Some(Component.CatVariant(dec_holder(d, mut e, 23)?)),
+        114 => .Some(Component.CatSoundVariant(dec_holder(d, mut e, 24)?)),
+        115 => .Some(Component.CatCollar(dec_dye(d, mut e)?)),
+        116 => .Some(Component.SheepColor(dec_dye(d, mut e)?)),
+        117 => .Some(Component.ShulkerColor(dec_dye(d, mut e)?)),
+        118 => .Some(Component.ProvidesPotteryPattern(dec_holder(d, mut e, 32)?)),
+        119 => .Some(Component.SignTextFront(dec_sign_text(d, mut e)?)),
+        120 => .Some(Component.SignTextBack(dec_sign_text(d, mut e)?)),
+        121 => { let _ = dec_unit(d, mut e)?; .Some(Component.Waxed) },
+        122 => .Some(Component.CushionColor(dec_dye(d, mut e)?)),
+        _ => not_persistent(id, mut e),
+    }
+}
+
+// ---------- encoding ----------
+
+/// Encodes a component's value. Errors are noted in `e`; the answer then is no use.
+fn enc_component<O: Ops>(names: Names, c: Component, mut e: Errs) -> O {
+    enc_value_of(names, c.id(), c, mut e)
+}
+
+/// `enc_component` for a caller that knows the component's id.
+fn enc_value_of<O: Ops>(names: Names, id: i32, c: Component, mut e: Errs) -> O {
+    if id <= 42 { return enc_component_low(names, c, mut e) }
+    if id <= 82 { return enc_component_mid(names, c, mut e) }
+    enc_component_high(names, c, mut e)
+}
+
+fn enc_component_low<O: Ops>(names: Names, c: Component, mut e: Errs) -> O {
+    match c {
+        .CustomData(n) => O.of_raw(n),
+        .MaxStackSize(v) => { let _ = check_within(v, 1, 99, mut e); O.of_i32(v) },
+        .MaxDamage(v) => { let _ = check_positive(v, mut e); O.of_i32(v) },
+        .Damage(v) => { let _ = check_non_negative(v, mut e); O.of_i32(v) },
+        .UseEffects(u) => {
+            let m: Vec<(str, O)> = []
+            if u.can_sprint { m.push(("can_sprint", O.of_bool(true))) }
+            if !u.interact_vibrations { m.push(("interact_vibrations", O.of_bool(false))) }
+            if !same_f(u.speed_multiplier, 0.2) {
+                let _ = check_between_f(u.speed_multiplier, 0.0, 1.0, mut e)
+                m.push(("speed_multiplier", O.of_f32(u.speed_multiplier)))
+            }
+            O.of_map(m)
+        },
+        .CustomName(n) => O.of_text(n, names),
+        .MinimumAttackCharge(v) => { let _ = check_within_f(v, 0.0, 1.0, mut e); O.of_f32(v) },
+        .DamageType(id) => enc_entry(names, 11, id, mut e),
+        .ItemName(n) => O.of_text(n, names),
+        .ItemModel(s) => enc_ident(s),
+        .Lore(v) => {
+            check_len(v.len(), 0, 256, mut e)
+            enc_list(v, { n => O.of_text(n, names) })
+        },
+        .Rarity(r) => O.of_str(r.name()),
+        .Enchantments(v) => enc_enchantments(names, v, mut e),
+        .CanPlaceOn(p) => enc_adventure(names, p, mut e),
+        .CanBreak(p) => enc_adventure(names, p, mut e),
+        .AttributeModifiers(v) => enc_list(v, { a => enc_attribute_modifier(names, a) }),
+        .CustomModelData(d) => {
+            let m: Vec<(str, O)> = []
+            if d.floats.len() > 0 { m.push(("floats", enc_list(d.floats, { x => O.of_f32(x) }))) }
+            if d.flags.len() > 0 { m.push(("flags", enc_list(d.flags, { x => O.of_bool(x) }))) }
+            if d.strings.len() > 0 { m.push(("strings", enc_list(d.strings, { x => O.of_str(x) }))) }
+            if d.colors.len() > 0 { m.push(("colors", enc_list(d.colors, { x => O.of_i32(x) }))) }
+            O.of_map(m)
+        },
+        .TooltipDisplay(t) => {
+            let m: Vec<(str, O)> = []
+            if !t.split_lines { m.push(("split_lines", O.of_bool(false))) }
+            if t.hide_tooltip { m.push(("hide_tooltip", O.of_bool(true))) }
+            if t.hidden_components.len() > 0 {
+                m.push(("hidden_components", enc_list(t.hidden_components, { id => enc_name(10, id) })))
+            }
+            O.of_map(m)
+        },
+        .RepairCost(v) => { let _ = check_non_negative(v, mut e); O.of_i32(v) },
+        .EnchantmentGlintOverride(b) => O.of_bool(b),
+        .Food(f) => {
+            let m: Vec<(str, O)> = []
+            let _ = check_non_negative(f.nutrition, mut e)
+            m.push(("nutrition", O.of_i32(f.nutrition)))
+            m.push(("saturation", O.of_f32(f.saturation)))
+            if f.can_always_eat { m.push(("can_always_eat", O.of_bool(true))) }
+            O.of_map(m)
+        },
+        .Consumable(x) => enc_consumable(x, mut e),
+        .UseRemainder(s) => enc_template(names, s, mut e),
+        .UseCooldown(u) => {
+            let m: Vec<(str, O)> = []
+            let _ = check_positive_f(u.seconds, mut e)
+            m.push(("seconds", O.of_f32(u.seconds)))
+            if u.cooldown_group is .Some(g) { m.push(("cooldown_group", enc_ident(g))) }
+            O.of_map(m)
+        },
+        .DamageResistant(h) => O.of_map([("types", enc_holder_set(names, h, 11, mut e))]),
+        .Tool(t) => enc_tool(t, mut e),
+        .Weapon(w) => enc_weapon(w, mut e),
+        .AttackRange(a) => enc_attack_range(a, mut e),
+        .Enchantable(v) => { let _ = check_positive(v, mut e); O.of_map([("value", O.of_i32(v))]) },
+        .Equippable(q) => enc_equippable(q, mut e),
+        .Repairable(h) => O.of_map([("items", enc_holder_set(Names.vanilla(), h, 5, mut e))]),
+        .TooltipStyle(s) => enc_ident(s),
+        .DeathProtection(v) => {
+            let m: Vec<(str, O)> = []
+            if v.len() > 0 { m.push(("death_effects", enc_consume_effects(v, mut e))) }
+            O.of_map(m)
+        },
+        .BlocksAttacks(b) => enc_blocks_attacks(names, b, mut e),
+        .PiercingWeapon(p) => enc_piercing(p),
+        .KineticWeapon(k) => enc_kinetic(k, mut e),
+        .AttackAnimation(a) => enc_swing(a, mut e),
+        .InteractAnimation(a) => enc_swing(a, mut e),
+        .CreativeSlotLock => { not_encodable("creative_slot_lock", mut e); O.of_map([]) },
+        .AdditionalTradeCost(_) => { not_encodable("additional_trade_cost", mut e); O.of_map([]) },
+        // The types without a value: unbreakable, glider, intangible_projectile.
+        _ => O.of_map([]),
+    }
+}
+
+fn not_encodable(name: str, mut e: Errs) {
+    e.raise_beside({ => "Component of type minecraft:$name is not encodable" })
+}
+
+fn enc_component_mid<O: Ops>(names: Names, c: Component, mut e: Errs) -> O {
+    match c {
+        .BlockTransformer(id) => enc_entry(names, 12, id, mut e),
+        .VillagerFood(v) => { let _ = check_positive(v, mut e); O.of_map([("nutrition", O.of_i32(v))]) },
+        .DispenseBehavior(n) => enc_kept(names, 45, n, mut e),
+        .StoredEnchantments(v) => enc_enchantments(names, v, mut e),
+        .Dye(d) => O.of_str(d.name()),
+        .DyedColor(rgb) => O.of_i32(rgb),
+        .MapId(v) => O.of_i32(v),
+        .MapDecorations(n) => enc_kept(names, 50, n, mut e),
+        .MapPostProcessing(_) => { not_encodable("map_post_processing", mut e); O.of_map([]) },
+        .ChargedProjectiles(v) => enc_templates(names, v, 1024, mut e),
+        .BundleContents(v) => enc_templates(names, v, NO_MAX, mut e),
+        .PotionContents(p) => enc_potion_contents(p),
+        .PotionDurationScale(v) => { let _ = check_non_negative_f(v, mut e); O.of_f32(v) },
+        .SuspiciousStewEffects(v) => enc_list(v, { x =>
+            let m: Vec<(str, O)> = []
+            m.push(("id", enc_name(1, x.id)))
+            if x.duration != 160 { m.push(("duration", O.of_i32(x.duration))) }
+            O.of_map(m)
+        }),
+        .WritableBookContent(b) => {
+            let m: Vec<(str, O)> = []
+            if b.pages.len() > 0 {
+                check_len(b.pages.len(), 0, 100, mut e)
+                m.push(("pages", enc_list(b.pages, { p => enc_filterable_str(p, 1024, mut e) })))
+            }
+            O.of_map(m)
+        },
+        .WrittenBookContent(b) => enc_written_book(names, b, mut e),
+        .Trim(t) => O.of_map([("material", enc_trim_material(names, t.material, mut e)), ("pattern", enc_trim_pattern(names, t.pattern, mut e))]),
+        .DebugStickState(n) => enc_kept(names, 60, n, mut e),
+        .EntityData(t) => O.of_typed(t.data, holder_name(4, t.kind)),
+        .BucketEntityData(n) => O.of_raw(n),
+        .BlockEntityData(t) => O.of_typed(t.data, holder_name(6, t.kind)),
+        .Instrument(h) => enc_instrument(names, h, mut e),
+        .ProvidesTrimMaterial(h) => enc_trim_material(names, h, mut e),
+        .OminousBottleAmplifier(v) => { let _ = check_within(v, 0, 4, mut e); O.of_i32(v) },
+        .JukeboxPlayable(h) => enc_jukebox_song(names, h, mut e),
+        .ProvidesBannerPatterns(h) => enc_holder_set(names, h, 30, mut e),
+        .Recipes(n) => enc_kept(names, 69, n, mut e),
+        .LodestoneTracker(l) => {
+            let m: Vec<(str, O)> = []
+            if l.target is .Some(t) {
+                let pos: Vec<i32> = [t.x, t.y, t.z]
+                m.push(("target", O.of_map([("dimension", enc_ident(t.dimension)), ("pos", O.of_ints(pos))])))
+            }
+            if !l.tracked { m.push(("tracked", O.of_bool(false))) }
+            O.of_map(m)
+        },
+        .FireworkExplosion(x) => enc_firework_explosion(x),
+        .Fireworks(f) => enc_fireworks(f, mut e),
+        .Profile(p) => enc_profile(p, mut e),
+        .NoteBlockSound(s) => enc_ident(s),
+        .BannerPatterns(v) => enc_list(v, { l => enc_banner_layer(names, l, mut e) }),
+        .BaseColor(d) => O.of_str(d.name()),
+        .PotDecorations(p) => {
+            let m: Vec<(str, O)> = []
+            if p.back is .Some(s) { m.push(("back", enc_template(names, s, mut e))) }
+            if p.left is .Some(s) { m.push(("left", enc_template(names, s, mut e))) }
+            if p.right is .Some(s) { m.push(("right", enc_template(names, s, mut e))) }
+            if p.front is .Some(s) { m.push(("front", enc_template(names, s, mut e))) }
+            O.of_map(m)
+        },
+        .Container(v) => {
+            check_len(v.len(), 0, 256, mut e)
+            let out: Vec<O> = Vec.with_capacity(v.len())
+            for s in v {
+                let _ = check_between(s.slot, 0, 255, mut e)
+                out.push(O.of_map([("slot", O.of_i32(s.slot)), ("item", enc_template(names, s.item, mut e))]))
+            }
+            O.of_list(out)
+        },
+        .BlockState(v) => {
+            let m: Vec<(str, O)> = Vec.with_capacity(v.len())
+            for x in v { m.push((x.name.clone(), O.of_str(x.value))) }
+            O.of_map(m)
+        },
+        .Bees(v) => enc_list(v, { b => O.of_map([
+            ("entity_data", O.of_typed(b.entity_data.data, holder_name(4, b.entity_data.kind))),
+            ("ticks_in_hive", O.of_i32(b.ticks_in_hive)),
+            ("min_ticks_in_hive", O.of_i32(b.min_ticks_in_hive)),
+        ]) }),
+        .SulfurCubeContent(s) => enc_template(names, s, mut e),
+        .Lock(n) => enc_kept(names, 82, n, mut e),
+        _ => O.of_map([]),
+    }
+}
+
+fn enc_component_high<O: Ops>(names: Names, c: Component, mut e: Errs) -> O {
+    match c {
+        .ContainerLoot(n) => enc_kept(names, 83, n, mut e),
+        .BreakSound(s) => enc_sound(s),
+        .Compostable(v) => O.of_map([("layers", enc_resolvable_int(v))]),
+        .CookingFuel(f) => O.of_map([
+            ("burn_time", enc_resolvable_int(f.burn_time)), ("speed_multiplier", enc_resolvable_float(f.speed_multiplier)),
+        ]),
+        .BrewingFuel(f) => O.of_map([
+            ("uses", enc_resolvable_int(f.uses)), ("speed_multiplier", enc_resolvable_float(f.speed_multiplier)),
+        ]),
+        .MobVisibility(m) => {
+            let _ = check_within_f(m.visibility, 0.0, 10.0, mut e)
+            O.of_map([
+                ("targeting_entity_types", enc_holder_set(Names.vanilla(), m.targeting_entity_types, 4, mut e)),
+                ("visibility", O.of_f32(m.visibility)),
+            ])
+        },
+        .VillagerVariant(id) => enc_name(8, id),
+        .WolfVariant(id) => enc_entry(names, 13, id, mut e),
+        .WolfSoundVariant(id) => enc_entry(names, 14, id, mut e),
+        .WolfCollar(d) => O.of_str(d.name()),
+        .FoxVariant(v) => O.of_str(fox_variant_name(v)),
+        .SalmonSize(v) => O.of_str(salmon_size_name(v)),
+        .ParrotVariant(v) => O.of_str(parrot_variant_name(v)),
+        .TropicalFishPattern(v) => O.of_str(tropical_pattern_name(v)),
+        .TropicalFishBaseColor(d) => O.of_str(d.name()),
+        .TropicalFishPatternColor(d) => O.of_str(d.name()),
+        .MooshroomVariant(v) => O.of_str(mooshroom_name(v)),
+        .RabbitVariant(v) => O.of_str(rabbit_name(v)),
+        .PigVariant(id) => enc_entry(names, 15, id, mut e),
+        .PigSoundVariant(id) => enc_entry(names, 16, id, mut e),
+        .CowVariant(id) => enc_entry(names, 17, id, mut e),
+        .CowSoundVariant(id) => enc_entry(names, 18, id, mut e),
+        .ChickenVariant(id) => enc_entry(names, 19, id, mut e),
+        .ChickenSoundVariant(id) => enc_entry(names, 20, id, mut e),
+        .ZombieNautilusVariant(id) => enc_entry(names, 21, id, mut e),
+        .FrogVariant(id) => enc_entry(names, 22, id, mut e),
+        .HorseVariant(v) => O.of_str(horse_name(v)),
+        .PaintingVariant(h) => enc_painting(names, h, mut e),
+        .LlamaVariant(v) => O.of_str(llama_name(v)),
+        .AxolotlVariant(v) => O.of_str(axolotl_name(v)),
+        .CatVariant(id) => enc_entry(names, 23, id, mut e),
+        .CatSoundVariant(id) => enc_entry(names, 24, id, mut e),
+        .CatCollar(d) => O.of_str(d.name()),
+        .SheepColor(d) => O.of_str(d.name()),
+        .ShulkerColor(d) => O.of_str(d.name()),
+        .ProvidesPotteryPattern(id) => enc_entry(names, 32, id, mut e),
+        .SignTextFront(t) => enc_sign_text(names, t, mut e),
+        .SignTextBack(t) => enc_sign_text(names, t, mut e),
+        .CushionColor(d) => O.of_str(d.name()),
+        _ => O.of_map([]),
+    }
+}

@@ -1,0 +1,525 @@
+namespace mcslot
+
+// Predicates over blocks and items, as `can_break`, `can_place_on` and `lock` hold them. The parts
+// this package keeps as raw NBT are read and written again in one go, over any output (`Ops`), so
+// that they are checked and stand in vanilla's form.
+
+/// Collects the fields of a record that is rewritten while it is read.
+struct Rec<O> {
+    out: Vec<(str, O)>
+    whole: bool
+}
+
+fn Rec.new<O>() -> Rec<O> { Rec { out: [], whole: true } }
+
+/// Copies a field that must be there.
+fn Rec.need<O>(mut r: Rec<O>, d: Dyn, key: str, mut e: Errs, dec: (Dyn, mut Errs) -> Option<O>) {
+    if move field(d, key, mut e, dec) is .Some(v) { r.out.push((key.clone(), v)) } else { r.whole = false }
+}
+
+/// Copies a field that may be missing.
+fn Rec.opt<O>(mut r: Rec<O>, d: Dyn, key: str, mut e: Errs, dec: (Dyn, mut Errs) -> Option<O>) {
+    if move field_opt(d, key, mut e, dec) is .Some(v) { r.out.push((key.clone(), v)) }
+}
+
+fn Rec.done<O: Ops>(move r: Rec<O>) -> Option<O> {
+    if r.whole { .Some(O.of_map(r.out)) } else { .None }
+}
+
+fn norm_bool<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> { .Some(O.of_bool(dec_bool(d, mut e)?)) }
+fn norm_str<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> { .Some(O.of_str(dec_str(d, mut e)?)) }
+fn norm_ident<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> { .Some(O.of_str(dec_ident(d, mut e)?)) }
+fn norm_f32<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> { .Some(O.of_f32(dec_f32(d, mut e)?)) }
+fn norm_f64<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> { .Some(O.of_f64(dec_f64(d, mut e)?)) }
+
+fn norm_holders<O: Ops>(d: Dyn, mut e: Errs, reg: u8) -> Option<O> {
+    let set = dec_holder_set(d, mut e, reg)
+    .Some(enc_holder_set(d.names, set?, reg, mut e))
+}
+
+fn norm_list<O: Ops>(d: Dyn, mut e: Errs, dec: (Dyn, mut Errs) -> Option<O>) -> Option<O> {
+    .Some(O.of_list(list_any(d, mut e, dec)?))
+}
+
+// ---------- number ranges ----------
+
+/// Bounds of a range of whole numbers or of doubles, both held as doubles.
+@derive(Copy)
+struct Range {
+    min: Option<f64>
+    max: Option<f64>
+}
+
+fn dec_bound(d: Dyn, mut e: Errs, whole: bool) -> Option<f64> {
+    if whole { .Some(dec_int(d, mut e)?.to_f64()) } else { dec_f64(d, mut e) }
+}
+
+fn dec_range(d: Dyn, mut e: Errs, whole: bool) -> Option<Range> {
+    either(d, mut e, { v, s =>
+        if !v.expect_map(mut s) { return .None }
+        let min = field_opt(v, "min", mut s, { x, q => dec_bound(x, mut q, whole) })
+        let max = field_opt(v, "max", mut s, { x, q => dec_bound(x, mut q, whole) })
+        .Some(Range { min, max })
+    }, { v, s =>
+        let one = dec_bound(v, mut s, whole)?
+        .Some(Range { min: .Some(one), max: .Some(one) })
+    })
+}
+
+fn bound_text(v: f64, whole: bool) -> str { if whole { "${v.to_i64()}" } else { mctext.java_f64_text(v) } }
+
+fn enc_bound<O: Ops>(v: f64, whole: bool) -> O { if whole { O.of_i32(v.to_i32()) } else { O.of_f64(v) } }
+
+/// `MinMaxBounds.Ints.CODEC`, or `Doubles` when not `whole`. A range without bounds is `{}`.
+fn norm_range<O: Ops>(d: Dyn, mut e: Errs, whole: bool) -> Option<O> {
+    let b = dec_range(d, mut e, whole)
+    let r = check_range(b?, mut e, whole)
+    .Some(enc_range(r?, whole))
+}
+
+fn check_range(move b: Range, mut e: Errs, whole: bool) -> Option<Range> {
+    if b.min is .Some(lo) {
+        if b.max is .Some(hi) {
+            if lo > hi {
+                e.raise({ => "Swapped bounds in range: Optional[${bound_text(lo, whole)}] is higher than Optional[${bound_text(hi, whole)}]" })
+                return .None
+            }
+        }
+    }
+    .Some(b)
+}
+
+fn enc_range<O: Ops>(b: Range, whole: bool) -> O {
+    let out: Vec<(str, O)> = []
+    if b.min is .Some(lo) {
+        if b.max is .Some(hi) { if lo == hi { return enc_bound(lo, whole) } }
+        out.push(("min", enc_bound(lo, whole)))
+    }
+    if b.max is .Some(hi) { out.push(("max", enc_bound(hi, whole))) }
+    O.of_map(out)
+}
+
+/// Copies a range field, leaving out one without bounds.
+fn Rec.range<O: Ops>(mut r: Rec<O>, d: Dyn, key: str, mut e: Errs, whole: bool) {
+    let b = field_opt(d, key, mut e, { v, s => check_range(dec_range(v, mut s, whole)?, mut s, whole) })
+    if b is .Some(x) {
+        if x.min is .None && x.max is .None { return }
+        r.out.push((key.clone(), enc_range(x, whole)))
+    }
+}
+
+fn norm_ints<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> { norm_range(d, mut e, true) }
+
+// ---------- collections ----------
+
+/// `CollectionPredicate.codec` over the given element predicate.
+fn norm_collection<O: Ops>(d: Dyn, mut e: Errs, dec: (Dyn, mut Errs) -> Option<O>) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.opt(d, "contains", mut e, { v, s => norm_list(v, mut s, dec) })
+    r.opt(d, "count", mut e, { v, s => norm_list(v, mut s, { x, q =>
+        if !x.expect_map(mut q) { return .None }
+        let entry: Rec<O> = Rec.new()
+        entry.need(x, "test", mut q, dec)
+        entry.need(x, "count", mut q, norm_ints)
+        entry.done()
+    }) })
+    r.opt(d, "size", mut e, norm_ints)
+    r.done()
+}
+
+/// A record with one optional collection.
+fn norm_one_collection<O: Ops>(d: Dyn, mut e: Errs, key: str, dec: (Dyn, mut Errs) -> Option<O>) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.opt(d, key, mut e, { v, s => norm_collection(v, mut s, dec) })
+    r.done()
+}
+
+/// An item predicate inside another one, written again.
+@derive(Copy)
+struct ItemTest<O> {
+    out: O
+}
+
+impl<O: Ops> Decode for ItemTest<O> {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ItemTest<O>> { .Some(ItemTest { out: norm_item_predicate<O>(d, mut e)? }) }
+}
+
+/// An item predicate and how many items must meet it.
+@derive(Copy)
+struct ItemCount<O> {
+    out: O
+}
+
+impl<O: Ops> Decode for ItemCount<O> {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ItemCount<O>> {
+        if !d.expect_map(mut e) { return .None }
+        let item: Option<ItemTest<O>> = nested(d, "test", mut e)
+        let count: Option<O> = field(d, "count", mut e, norm_ints)
+        .Some(ItemCount { out: O.of_map([("test", item?.out), ("count", count?)]) })
+    }
+}
+
+/// `CollectionPredicate.codec` over item predicates, which can nest.
+@derive(Copy)
+struct ItemCollection<O> {
+    out: O
+}
+
+/// A list of `T`, as a field's value.
+struct ListOf<T> {
+    list: Vec<T>
+}
+
+impl<T: Decode> Decode for ListOf<T> {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ListOf<T>> { .Some(ListOf { list: nested_list<T>(d, mut e, NO_MAX)? }) }
+}
+
+impl<O: Ops> Decode for ItemCollection<O> {
+    fn decode(d: Dyn, mut e: Errs) -> Option<ItemCollection<O>> {
+        if !d.expect_map(mut e) { return .None }
+        let r: Rec<O> = Rec.new()
+        let contains: Option<ListOf<ItemTest<O>>> = nested_opt(d, "contains", mut e)
+        if move contains is .Some(c) {
+            let xs: Vec<O> = []
+            for x in move c.list { xs.push(x.out) }
+            r.out.push(("contains", O.of_list(xs)))
+        }
+        let count: Option<ListOf<ItemCount<O>>> = nested_opt(d, "count", mut e)
+        if move count is .Some(c) {
+            let xs: Vec<O> = []
+            for x in move c.list { xs.push(x.out) }
+            r.out.push(("count", O.of_list(xs)))
+        }
+        r.opt(d, "size", mut e, norm_ints)
+        .Some(ItemCollection { out: r.done()? })
+    }
+}
+
+/// `ContainerPredicate` and `BundlePredicate`.
+fn norm_items_test<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    let items: Option<ItemCollection<O>> = nested_opt(d, "items", mut e)
+    if move items is .Some(x) { r.out.push(("items", x.out)) }
+    r.done()
+}
+
+// ---------- the predicate types ----------
+
+fn norm_enchantment_test<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.opt(d, "enchantments", mut e, { v, s => norm_holders(v, mut s, 31) })
+    r.range(d, "levels", mut e, true)
+    r.done()
+}
+
+fn norm_effects_test<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    let m = map_of_id(d, mut e, false, { v, s => dec_reg(v, mut s, 1) }, { _, v, s =>
+        if !v.expect_map(mut s) { return .None }
+        let r: Rec<O> = Rec.new()
+        r.range(v, "amplifier", mut s, true)
+        r.range(v, "duration", mut s, true)
+        r.opt(v, "ambient", mut s, norm_bool)
+        r.opt(v, "visible", mut s, norm_bool)
+        r.done()
+    }, KeyNames.Entry(1))
+    let out: Vec<(str, O)> = []
+    let entries = m?
+    for x in move entries { out.push((holder_name(1, x.0), x.1)) }
+    .Some(O.of_map(out))
+}
+
+fn norm_explosion_test<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.opt(d, "shape", mut e, { v, s => .Some(O.of_str(firework_shape_name(dec_firework_shape(v, mut s)?))) })
+    r.opt(d, "has_twinkle", mut e, norm_bool)
+    r.opt(d, "has_trail", mut e, norm_bool)
+    r.done()
+}
+
+fn norm_modifier_test<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.opt(d, "attribute", mut e, { v, s => norm_holders(v, mut s, 7) })
+    r.opt(d, "id", mut e, norm_ident)
+    r.range(d, "amount", mut e, false)
+    r.opt(d, "operation", mut e, { v, s => .Some(O.of_str(op_name(dec_operation(v, mut s)?))) })
+    r.opt(d, "slot", mut e, { v, s => .Some(O.of_str(slot_group_name(dec_slot_group(v, mut s)?))) })
+    r.done()
+}
+
+/// The value of the predicate type `id`, as `predicate_type_name` counts them.
+fn norm_predicate<O: Ops>(id: i32, d: Dyn, mut e: Errs) -> Option<O> {
+    match id {
+        1 => { return norm_list(d, mut e, norm_enchantment_test) },
+        2 => { return norm_list(d, mut e, norm_enchantment_test) },
+        4 => {
+            let c = dec_compound_lenient(d, mut e)
+            // `NbtPredicate.CODEC` reads both forms and writes the text.
+            return .Some(O.of_str(c?.to_snbt()))
+        },
+        5 => { return norm_items_test(d, mut e) },
+        6 => { return norm_items_test(d, mut e) },
+        7 => { return norm_explosion_test(d, mut e) },
+        9 => { return norm_one_collection(d, mut e, "pages", norm_str) },
+        11 => { return norm_one_collection(d, mut e, "modifiers", norm_modifier_test) },
+        14 => { return norm_holders(d, mut e, 8) },
+        _ => {},
+    }
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    match id {
+        0 => {
+            r.range(d, "durability", mut e, true)
+            r.range(d, "damage", mut e, true)
+        },
+        3 => {
+            r.opt(d, "potions", mut e, { v, s => norm_holders(v, mut s, 2) })
+            r.opt(d, "effects", mut e, { v, s => norm_collection(v, mut s, norm_effects_test) })
+        },
+        8 => {
+            r.opt(d, "explosions", mut e, { v, s => norm_collection(v, mut s, norm_explosion_test) })
+            r.range(d, "flight_duration", mut e, true)
+        },
+        10 => {
+            r.opt(d, "pages", mut e, { v, s => norm_collection(v, mut s, { x, q => .Some(O.of_text(dec_text(x, mut q)?, d.names)) }) })
+            r.opt(d, "author", mut e, norm_str)
+            r.opt(d, "title", mut e, norm_str)
+            r.range(d, "generation", mut e, true)
+            r.opt(d, "resolved", mut e, norm_bool)
+        },
+        12 => {
+            r.opt(d, "material", mut e, { v, s => norm_holders(v, mut s, 26) })
+            r.opt(d, "pattern", mut e, { v, s => norm_holders(v, mut s, 27) })
+        },
+        _ => r.opt(d, "song", mut e, { v, s => norm_holders(v, mut s, 29) }),
+    }
+    r.done()
+}
+
+// ---------- matching components ----------
+
+fn component_key(d: Dyn, mut e: Errs) -> Option<i32> {
+    let id = dec_reg(d, mut e, 10)?
+    if is_transient(id) {
+        e.raise({ => "Encountered transient component ${holder_name(10, id)}" })
+        return .None
+    }
+    .Some(id)
+}
+
+/// Whether a component type is never saved.
+pub fn is_transient(id: i32) -> bool { id == 20 || id == 42 || id == 51 }
+
+/// `DataComponentExactPredicate.CODEC`: component values by type.
+struct Exact {
+    entries: Vec<ComponentEntry>
+}
+
+impl DecodeByKey for Component {
+    fn names() -> KeyNames { KeyNames.ComponentType }
+    fn key(d: Dyn, mut e: Errs) -> Option<i32> { component_key(d, mut e) }
+    fn value(key: i32, d: Dyn, mut e: Errs) -> Option<Component> { dec_component(key, d, mut e) }
+}
+
+impl Decode for Exact {
+    fn decode(d: Dyn, mut e: Errs) -> Option<Exact> {
+        let m: Option<Vec<(i32, Component)>> = nested_map(d, mut e)
+        let list = m?
+        let entries: Vec<ComponentEntry> = []
+        for x in move list { entries.push(ComponentEntry { id: x.0, value: x.1 }) }
+        .Some(Exact { entries })
+    }
+}
+
+fn dec_exact_field(d: Dyn, mut e: Errs) -> Vec<ComponentEntry> {
+    let x: Option<Exact> = nested_opt(d, "components", mut e)
+    match x { .Some(v) => v.entries, .None => [] }
+}
+
+/// Predicate types and, past them, the component types that only ask for presence.
+const ANY_VALUE: i32 = 1000
+
+fn predicate_key(d: Dyn, mut e: Errs) -> Option<i32> {
+    if d.names.any_tag {
+        if d.text() is .Some(s) {
+            if d.names.any_tag && s.starts_with(TWICE) {
+                let again = mcnbt.Tag.String(s[TWICE.len()..s.len()].clone())
+                return predicate_key(d.nbt(again), mut e)
+            }
+        }
+    }
+    either(d, mut e, { v, s =>
+        let name = dec_ident(v, mut s)?
+        for id in 0..15 {
+            if predicate_type_name(id.to_i32()) == name { return .Some(id.to_i32()) }
+        }
+        s.raise({ => "Unknown registry key in ResourceKey[minecraft:root / minecraft:data_component_predicate_type]: $name" })
+        .None
+    }, { v, s => .Some(dec_reg(v, mut s, 10)? + ANY_VALUE) })
+}
+
+fn predicate_name(key: i32) -> str {
+    if key >= ANY_VALUE { holder_name(10, key - ANY_VALUE) } else { predicate_type_name(key) }
+}
+
+/// `DataComponentPredicate.CODEC`: tests by predicate or component type, written again.
+struct Tests<O> {
+    list: Vec<(i32, TestOut<O>)>
+}
+
+@derive(Copy)
+struct TestOut<O> {
+    out: O
+}
+
+impl<O: Ops> DecodeByKey for TestOut<O> {
+    fn names() -> KeyNames { KeyNames.Predicate }
+    fn key(d: Dyn, mut e: Errs) -> Option<i32> { predicate_key(d, mut e) }
+    fn value(key: i32, d: Dyn, mut e: Errs) -> Option<TestOut<O>> { .Some(TestOut { out: norm_test<O>(key, d, mut e)? }) }
+}
+
+impl<O: Ops> Decode for Tests<O> {
+    fn decode(d: Dyn, mut e: Errs) -> Option<Tests<O>> { .Some(Tests { list: nested_map<TestOut<O>>(d, mut e)? }) }
+}
+
+fn norm_test<O: Ops>(key: i32, d: Dyn, mut e: Errs) -> Option<O> {
+    if key < ANY_VALUE { return norm_predicate(key, d, mut e) }
+    if d.expect_map(mut e) { .Some(O.of_map([])) } else { .None }
+}
+
+/// What a key starts with that stands for a test beside another of the same type. Java keeps both
+/// and hashes both, though a map it writes to a file or sends has room for one.
+const TWICE: str = "\0="
+
+/// Adds a test to those written so far. Only the ones that ask for a component, whose value is
+/// always `{}`, can come more than once.
+fn put_test<O>(mut out: Vec<(str, O)>, name: str, move value: O, keeping: bool, mut e: Errs) {
+    let key = name.clone()
+    if keeping {
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i].0 == key {
+                key = "$TWICE$key"
+                e.twice = true
+                i = 0
+            } else {
+                i += 1
+            }
+        }
+    }
+    out.push((key, value))
+}
+
+/// Copies the two fields of `DataComponentMatchers`, leaving out empty ones.
+fn Rec.matchers<O: Ops>(mut r: Rec<O>, d: Dyn, mut e: Errs) {
+    let exact = dec_exact_field(d, mut e)
+    let tests: Option<Tests<O>> = nested_opt(d, "predicates", mut e)
+    if exact.len() > 0 {
+        let s = e.fresh()
+        r.out.push(("components", enc_exact(d.names, exact, mut s)))
+        e.join(move s)
+    }
+    if move tests is .Some(t) {
+        let out: Vec<(str, O)> = []
+        for x in move t.list { put_test(mut out, predicate_name(x.0), x.1.out, d.names.keeping, mut e) }
+        if out.len() > 0 { r.out.push(("predicates", O.of_tests(out))) }
+    }
+}
+
+/// `ItemPredicate.CODEC`, which `lock` holds.
+fn norm_item_predicate<O: Ops>(d: Dyn, mut e: Errs) -> Option<O> {
+    if !d.expect_map(mut e) { return .None }
+    let r: Rec<O> = Rec.new()
+    r.opt(d, "items", mut e, { v, s => norm_holders(v, mut s, 5) })
+    r.range(d, "count", mut e, true)
+    r.matchers(d, mut e)
+    r.done()
+}
+
+// ---------- block predicates ----------
+
+fn dec_state_matcher(d: Dyn, mut e: Errs) -> Option<BlockStateMatcher> {
+    either(d, mut e, { v, s =>
+        let exact = dec_str(v, mut s)
+        .Some(BlockStateMatcher { exact: .Some(exact?), min: .None, max: .None })
+    }, { v, s =>
+        if !v.expect_map(mut s) { return .None }
+        let min = field_opt(v, "min", mut s, dec_str)
+        let max = field_opt(v, "max", mut s, dec_str)
+        .Some(BlockStateMatcher { exact: .None, min, max })
+    })
+}
+
+/// One component predicate, its value kept as NBT.
+fn dec_predicate_test(key: i32, d: Dyn, mut e: Errs) -> Option<PredicateTest> {
+    let s = e.fresh()
+    let value: Option<mcnbt.Tag> = norm_test(key, d.keep(), mut s)
+    let twice = s.twice
+    e.join(move s)
+    kept_test(key, value?, twice)
+}
+
+fn kept_test(key: i32, value: mcnbt.Tag, twice: bool) -> Option<PredicateTest> {
+    let data = raw_kept(value, twice)?
+    let is_predicate = key < ANY_VALUE
+    .Some(PredicateTest { is_predicate, id: if is_predicate { key } else { key - ANY_VALUE }, data })
+}
+
+fn dec_block_predicate(d: Dyn, mut e: Errs) -> Option<BlockPredicate> {
+    if !d.expect_map(mut e) { return .None }
+    let blocks = field_opt(d, "blocks", mut e, { v, s => dec_holder_set(v, mut s, 3) })
+    let state = field_opt(d, "state", mut e, { v, s =>
+        let m = map_of_str(v, mut s, dec_state_matcher)
+        let out: Vec<BlockStateProperty> = []
+        let entries = m?
+        for x in move entries { out.push(BlockStateProperty { name: x.0, matcher: x.1 }) }
+        .Some(out)
+    })
+    let nbt = field_opt(d, "nbt", mut e, { v, s =>
+        let c = dec_compound_lenient(v, mut s)
+        raw_compound(c?, mut s)
+    })
+    let components = dec_exact_field(d, mut e)
+    let notes = e.fresh()
+    let tests: Option<Tests<mcnbt.Tag>> = nested_opt(d.keep(), "predicates", mut notes)
+    let twice = notes.twice
+    e.join(move notes)
+    let predicates: Vec<PredicateTest> = []
+    if move tests is .Some(t) {
+        for x in move t.list {
+            let one = kept_test(x.0, x.1.out, twice)
+            if move one is .Some(p) { predicates.push(p) }
+        }
+    }
+    .Some(BlockPredicate { blocks, state, nbt, components, predicates })
+}
+
+impl Decode for BlockPredicate {
+    fn decode(d: Dyn, mut e: Errs) -> Option<BlockPredicate> { dec_block_predicate(d, mut e) }
+}
+
+/// `AdventureModePredicate.CODEC`: one block predicate, or a list that is not empty.
+fn dec_adventure(d: Dyn, mut e: Errs) -> Option<AdventurePredicate> {
+    let a = e.fresh()
+    let ra: Option<Vec<BlockPredicate>> = nested_list(d, mut a, NO_MAX)
+    e.keep_notes(a)
+    if ra is .Some(xs) {
+        if xs.len() == 0 {
+            a.raise({ => "List must have contents" })
+            ra = .None
+        }
+    }
+    if a.bad {
+        let b = e.fresh()
+        let rb: Option<Vec<BlockPredicate>> = .None
+        if move dec_block_predicate(d, mut b) is .Some(p) { rb = .Some([p]) }
+        e.keep_notes(b)
+        ra = if b.bad { settle(mut e, ra, a, rb, b) } else { rb }
+    }
+    .Some(AdventurePredicate { predicates: ra? })
+}

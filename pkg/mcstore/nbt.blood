@@ -1,0 +1,776 @@
+// Vanilla's chunk NBT to a `StoredChunk` and back, without losing anything. FORMAT.md, "NBT".
+//
+// What the fields of `StoredChunk` can express is kept there. Root keys bmc has no field for go to
+// `extra` as they are. An import then exports the result once and compares: every root key that
+// does not come back the same is put in `exact`, so a round trip gives the same NBT whatever the
+// input holds, broken values included.
+namespace mcstore
+
+/// The world a chunk belongs to, which its NBT does not say.
+@derive(Copy)
+pub struct WorldShape {
+    pub dimension: mcworld.Dimension
+    /// Lowest section, `yPos` in the NBT.
+    pub min_section: i32
+    /// Sections from bottom to top.
+    pub sections: u64
+}
+
+/// Root keys `StoredChunk` has fields for. All others are extra.
+const MODELLED: [str; 14] = [
+    "DataVersion", "xPos", "yPos", "zPos", "LastUpdate", "InhabitedTime", "status", "sections",
+    "isLightOn", "block_entities", "block_ticks", "fluid_ticks", "PostProcessing", "Heightmaps",
+]
+/// Key in `extra` for the section keys without a field, such as `noise_biomes`: a compound by
+/// section number.
+const SECTION_EXTRA: str = "mcstore:sections"
+const HEIGHT_KEYS: [str; 6] = [
+    "WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING",
+    "MOTION_BLOCKING_NO_LEAVES",
+]
+
+/// Imports the NBT of the chunk at `at`. Names the game does not know are learnt by `names` and
+/// kept. What the fields cannot hold (sections outside the world, wrong types) becomes air or a
+/// default there and stays in `exact`; if the game could not read it either, the chunk is
+/// `partial`. Fails only for a world shape no chunk can have.
+pub fn from_nbt<N: NameLookup>(root: mcnbt.Compound, mut names: KeepNames<N>, shape: WorldShape, at: (i32, i32)) -> StoredChunk fails { StoreError } {
+    let (x, z) = at
+    let n = shape.sections
+    if n == 0 || n > MAX_SECTIONS || shape.min_section < -4096 || shape.min_section > 4096 {
+        fail StoreError.at(.InvalidChunk, x, z, "a world of $n sections from section ${shape.min_section}")
+    }
+    let c = StoredChunk.new(mcworld.Chunk.new_sized(x, z, shape.min_section * 16, (n * 16).to_i32(), shape.dimension))
+    c.data_version = root.get_int("DataVersion") ?? 0
+    c.last_update = root.get_long("LastUpdate") ?? 0
+    c.inhabited_time = root.get_long("InhabitedTime") ?? 0
+    c.light_correct = (root.get_byte("isLightOn") ?? 0) != 0
+    c.status = "minecraft:empty"
+    if root.get_string("status") is .Some(s) && s.len() <= MAX_STATUS_LEN && resolve(mut names, .Status, s) is .Some(id) {
+        c.status = NameLookup.name_of(names, .Status, id) ?? c.status
+    }
+    let extra = mcnbt.Compound.new()
+    for e in root.entries() {
+        if !is_modelled(e.key) && e.key != SECTION_EXTRA {
+            extra.put(e.key, e.value.clone())
+        }
+    }
+    let dropped = false
+    let in_sections = import_sections(mut c, root, mut names, shape.min_section, mut dropped)
+    if !in_sections.is_empty() {
+        extra.put(SECTION_EXTRA, .Compound(move in_sections))
+    }
+    import_heightmaps(mut c, root)
+    let block_ticks = import_ticks(root, "block_ticks", mut names, .Block, x, z)
+    c.chunk.block_ticks = block_ticks
+    let fluid_ticks = import_ticks(root, "fluid_ticks", mut names, .Fluid, x, z)
+    c.chunk.fluid_ticks = fluid_ticks
+    import_block_entities(mut c, root, mut names)
+    if root.get_list("PostProcessing") is .Some(lists) {
+        for l in lists {
+            let out: Vec<u16> = Vec.new()
+            if l.as_list() is .Some(offsets) {
+                for o in offsets {
+                    if o.as_short() is .Some(v) {
+                        out.push(v.to_u16())
+                    }
+                }
+            }
+            c.post_processing.push(out)
+        }
+    }
+    let named = extra_names(extra)
+    for n in named { let _ = resolve(mut names, n.kind, n.name) }
+    if !extra.is_empty() {
+        c.extra = pack_nbt(.Compound(move extra), x, z)?
+    }
+
+    let back = to_nbt(c, names)?
+    let put = mcnbt.Compound.new()
+    let drop: Vec<mcnbt.Tag> = Vec.new()
+    for e in root.entries() {
+        let same = if back.get(e.key) is .Some(t) { same_tag(t, e.value) && same_order(t, e.value) } else { false }
+        if !same {
+            put.put(e.key, e.value.clone())
+        }
+    }
+    for e in back.entries() {
+        if !root.contains(e.key) {
+            drop.push(.String(e.key.clone()))
+        }
+    }
+    if !put.is_empty() || drop.len() != 0 {
+        let exact = mcnbt.Compound.new()
+        exact.put("put", .Compound(move put))
+        exact.put("drop", .List(move drop))
+        c.exact = pack_nbt(.Compound(move exact), x, z)?
+    }
+    if c.exact.len() != 0 || !named.is_empty() {
+        c.partial = dropped || !game_reads(root, names, shape)
+    }
+    c
+}
+
+/// Exports a chunk as vanilla writes it. Keys come in vanilla's order of writing; use
+/// `mcnbt.WriteOptions.java_order` for vanilla's bytes. A chunk without stored light gives NBT
+/// without light, which vanilla computes on loading.
+pub fn to_nbt<N: NameLookup>(c: StoredChunk, names: N) -> mcnbt.Compound fails { StoreError } {
+    let x = c.chunk.x
+    let z = c.chunk.z
+    let extra = unpack_nbt(c.extra, x, z)?
+    let t = mcnbt.Compound.new()
+    t.put_int("DataVersion", c.data_version)
+    t.put_int("xPos", x)
+    t.put_int("yPos", (c.chunk.world_min_y >> 4))
+    t.put_int("zPos", z)
+    t.put_long("LastUpdate", c.last_update)
+    t.put_long("InhabitedTime", c.inhabited_time)
+    t.put_string("status", c.status)
+    for key in ["blending_data", "retrogen", "UpgradeData"] {
+        copy_key(extra, key, mut t)
+    }
+    let sections = export_sections(c, names, extra.get_compound(SECTION_EXTRA))?
+    t.put_list("sections", move sections)
+    if c.light_correct && c.save_light {
+        t.put_byte("isLightOn", 1)
+    }
+    let block_entities = export_block_entities(c, names)?
+    t.put_list("block_entities", move block_entities)
+    copy_key(extra, "entities", mut t)
+    let block_ticks = export_ticks(c.chunk.block_ticks, names, .Block, x, z)?
+    t.put_list("block_ticks", move block_ticks)
+    let fluid_ticks = export_ticks(c.chunk.fluid_ticks, names, .Fluid, x, z)?
+    t.put_list("fluid_ticks", move fluid_ticks)
+    let post: Vec<mcnbt.Tag> = Vec.new()
+    for l in c.post_processing {
+        let out: Vec<mcnbt.Tag> = Vec.with_capacity(l.len())
+        for v in l {
+            out.push(.Short(v.to_i16()))
+        }
+        post.push(.List(out))
+    }
+    t.put_list("PostProcessing", move post)
+    let maps = mcnbt.Compound.new()
+    for k in 0..HEIGHT_KINDS {
+        if (c.heightmaps >> k.to_u8()) & 1 != 0 {
+            let m = c.chunk.heightmaps.by_id(k.to_i32())
+            let words: Vec<i64> = Vec.with_capacity(m.long_count())
+            for i in 0..m.long_count() {
+                words.push(m.raw_word(i).to_i64())
+            }
+            maps.put_long_array(HEIGHT_KEYS[k], move words)
+        }
+    }
+    t.put_compound("Heightmaps", move maps)
+    for e in extra.entries() {
+        if e.key != SECTION_EXTRA {
+            t.put(e.key, e.value.clone())
+        }
+    }
+    if c.exact.len() != 0 {
+        let exact = unpack_nbt(c.exact, x, z)?
+        if exact.get_list("drop") is .Some(drop) {
+            for d in drop {
+                if d.as_string() is .Some(key) {
+                    let _ = t.remove(key)
+                }
+            }
+        }
+        if exact.get_compound("put") is .Some(put) {
+            for e in put.entries() {
+                t.put(e.key, e.value.clone())
+            }
+        }
+    }
+    t
+}
+
+priv fn copy_key(from: mcnbt.Compound, key: str, mut to: mcnbt.Compound) {
+    if from.get(key) is .Some(v) {
+        to.put(key, v.to_owned())
+    }
+}
+
+/// Whether two tags hold the same: the order of a compound's keys does not count, and floats
+/// compare by their bits.
+pub fn same_tag(a: mcnbt.Tag, b: mcnbt.Tag) -> bool {
+    match (a, b) {
+        (.End, .End) => true,
+        (.Byte(p), .Byte(q)) => p == q,
+        (.Short(p), .Short(q)) => p == q,
+        (.Int(p), .Int(q)) => p == q,
+        (.Long(p), .Long(q)) => p == q,
+        (.Float(p), .Float(q)) => p.to_bits() == q.to_bits(),
+        (.Double(p), .Double(q)) => p.to_bits() == q.to_bits(),
+        (.String(p), .String(q)) => p == q,
+        (.ByteArray(p), .ByteArray(q)) => p == q,
+        (.IntArray(p), .IntArray(q)) => p == q,
+        (.LongArray(p), .LongArray(q)) => p == q,
+        (.List(p), .List(q)) => {
+            if p.len() != q.len() { return false }
+            for i in 0..p.len() {
+                if !same_tag(p[i], q[i]) { return false }
+            }
+            true
+        },
+        (.Compound(p), .Compound(q)) => {
+            if p.len() != q.len() { return false }
+            for e in p.entries() {
+                let same = if q.get(e.key) is .Some(t) { same_tag(e.value, t) } else { false }
+                if !same { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether vanilla would write two equal tags with their keys in the same order. Java's hash map
+/// keeps the order of insertion only between keys that share a bucket.
+priv fn same_order(a: mcnbt.Tag, b: mcnbt.Tag) -> bool {
+    if a.as_list() is .Some(p) && b.as_list() is .Some(q) {
+        for i in 0..p.len() {
+            if !same_order(p[i], q[i]) { return false }
+        }
+    }
+    if a.as_compound() is .Some(p) && b.as_compound() is .Some(q) {
+        let left = p.java_order()
+        let right = q.java_order()
+        for i in 0..left.len() {
+            let e: view mcnbt.CompoundEntry = p.entries()[left[i]]
+            let f: view mcnbt.CompoundEntry = q.entries()[right[i]]
+            if e.key != f.key || !same_order(e.value, f.value) { return false }
+        }
+    }
+    true
+}
+
+/// Whether vanilla's reader takes all of `root`: no exception, no `status` missing, and nothing
+/// it logs as an error and leaves out. Names count as known: whether the game knows them is
+/// asked each time a chunk is loaded.
+priv fn game_reads<N: NameLookup>(root: mcnbt.Compound, names: KeepNames<N>, shape: WorldShape) -> bool {
+    let lines: Vec<mcanvil.LogLine> = Vec.new()
+    let read = try {
+        match mcanvil.parse_chunk_any_version(
+            names, names, names, names, shape.min_section, shape.sections.to_i32(), root, mut lines,
+        )? {
+            .Some(c) => {
+                // This also finds the biomes that vanilla reads and cannot save.
+                let _ = mcanvil.SavedChunk.from_nbt(c, shape.dimension, 0, 0)?
+                true
+            },
+            .None => false,
+        }
+    } catch {
+        mcanvil.ChunkError { .. } => false,
+    }
+    read && lines.is_empty()
+}
+
+priv fn is_modelled(key: str) -> bool {
+    for m in MODELLED {
+        if m == key { return true }
+    }
+    false
+}
+
+priv fn pack_nbt(tag: mcnbt.Tag, x: i32, z: i32) -> Vec<u8> fails { StoreError } {
+    let out = std.bytes.Bytes.new()
+    try { mcnbt.write_unnamed(tag, mut out)? } catch {
+        _ => fail StoreError.at(.TooLarge, x, z, "NBT nests too deep or holds too long a string"),
+    }
+    out.into_vec()
+}
+
+/// Reads an unnamed compound; no bytes give an empty one.
+fn unpack_nbt(data: [u8], x: i32, z: i32) -> mcnbt.Compound fails { StoreError } {
+    if data.len() == 0 {
+        return mcnbt.Compound.new()
+    }
+    let tag = try { mcnbt.read_unnamed(data, NBT_BUDGET)? } catch {
+        _ => fail StoreError.at(.CorruptPayload, x, z, "stored NBT cannot be read"),
+    }
+    match move tag {
+        .Compound(c) => c,
+        _ => fail StoreError.at(.CorruptPayload, x, z, "stored NBT is not a compound"),
+    }
+}
+
+/// Vanilla's accounting charges a multiple of the bytes read; `MAX_OPAQUE_BYTES` is the real bound.
+const NBT_BUDGET: u64 = 1 << 40
+
+/// The id of a name in NBT, where `minecraft:` may be left out.
+fn resolve<N: NameLookup>(mut names: KeepNames<N>, kind: NameKind, name: str) -> Option<u32> {
+    if NameLookup.id_of(names, kind, name) is .Some(id) { return .Some(id) }
+    if !name.contains(":") && NameLookup.id_of(names, kind, "minecraft:$name") is .Some(id) { return .Some(id) }
+    names.learn(kind, name)
+}
+
+/// Whether `text` can stand in a state's name, `id[key=value,key=value]`, without changing how it
+/// is read.
+priv fn plain_word(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '[' || c == ']' || c == ',' || c == '=' { return false }
+    }
+    text.len() != 0
+}
+
+/// The state of a palette entry: a block's name for its default state, or `{id, properties}`,
+/// where properties left out are the default's. A block, property or value the game does not know
+/// makes a state of its own. `.None` for anything that is no state.
+fn read_state<N: NameLookup>(tag: mcnbt.Tag, mut names: KeepNames<N>) -> Option<u32> {
+    if tag.as_string() is .Some(s) {
+        // `x[a=b]` is no name in vanilla.
+        return if plain_word(s) { resolve(mut names, .BlockState, s) } else { .None }
+    }
+    let .Some(c) = tag.as_compound() else { return .None }
+    let .Some(id) = c.get_string("id") else { return .None }
+    if !plain_word(id) { return .None }
+    let given = mcnbt.Compound.new()
+    if c.get("properties") is .Some(t) {
+        let .Some(p) = t.as_compound() else { return .None }
+        given = p.to_owned()
+    }
+    if given.is_empty() { return resolve(mut names, .BlockState, id) }
+    let keys: Vec<str> = Vec.with_capacity(given.len())
+    for e in given.entries() {
+        let .Some(v) = e.value.as_string() else { return .None }
+        if !plain_word(e.key) || !plain_word(v) { return .None }
+        keys.push(e.key.clone())
+    }
+    let full = if id.contains(":") { id.to_owned() } else { "minecraft:$id" }
+    if NameLookup.id_of(names, .BlockState, full) is .Some(plain) {
+        let name = NameLookup.name_of(names, .BlockState, plain) ?? ""
+        let defaults = state_properties(name)
+        let parts: Vec<str> = Vec.with_capacity(defaults.len())
+        let used: u64 = 0
+        for (key, value) in defaults {
+            if given.get_string(key) is .Some(v) {
+                used += 1
+                parts.push("$key=$v")
+            } else {
+                parts.push("$key=$value")
+            }
+        }
+        if used == given.len() && NameLookup.id_of(names, .BlockState, "$full[${std.text.join(parts, ",")}]") is .Some(state) {
+            return .Some(state)
+        }
+    }
+    keys.sort()
+    let parts: Vec<str> = Vec.with_capacity(keys.len())
+    for key in keys { parts.push("$key=${given.get_string(key) ?? ""}") }
+    names.learn(.BlockState, "$id[${std.text.join(parts, ",")}]")
+}
+
+fn read_name<N: NameLookup>(tag: mcnbt.Tag, mut names: KeepNames<N>, kind: NameKind) -> Option<u32> {
+    let .Some(s) = tag.as_string() else { return .None }
+    resolve(mut names, kind, s)
+}
+
+/// The properties in a state's name, in its order.
+fn state_properties(name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let open = name.find("[") ?? name.len()
+    if open == name.len() { return out }
+    let list = name[open + 1..name.len() - 1].clone()
+    for part in list.split(",") {
+        let eq = part.find("=") ?? part.len()
+        if eq < part.len() { out.push((part[0..eq].clone(), part[eq + 1..].clone())) }
+    }
+    out
+}
+
+/// The palette entry vanilla writes for a state that is not its block's default.
+fn state_tag(name: str) -> mcnbt.Tag {
+    let open = name.find("[") ?? name.len()
+    if open == name.len() { return .String(name.clone()) }
+    let props = mcnbt.Compound.new()
+    let list = state_properties(name)
+    // Vanilla's codec writes the properties last to first.
+    for i in 0..list.len() {
+        let p: view (str, str) = list[list.len() - 1 - i]
+        props.put_string(p.0, p.1)
+    }
+    let c = mcnbt.Compound.new()
+    c.put_string("id", name[0..open])
+    c.put_compound("properties", move props)
+    .Compound(move c)
+}
+
+/// A container's palette as registry ids and its words, or `.None` when any of it is unusable.
+priv fn read_container<N: NameLookup>(tag: Option<view mcnbt.Tag>, mut names: KeepNames<N>, kind: NameKind) -> Option<(Vec<u16>, Vec<u64>)> {
+    let .Some(t) = tag else { return .None }
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(entries) = c.get_list("palette") else { return .None }
+    let ids: Vec<u16> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let known = if kind is .BlockState { read_state(e, mut names) } else { read_name(e, mut names, kind) }
+        let .Some(id) = known else { return .None }
+        if id > 65535 { return .None }
+        ids.push(id.to_u16())
+    }
+    if ids.len() == 0 || ids.len() > CELLS { return .None }
+    let words: Vec<u64> = Vec.new()
+    if ids.len() > 1 {
+        let .Some(data) = c.get_long_array("data") else { return .None }
+        for w in data {
+            words.push(w.to_u64())
+        }
+    }
+    .Some((ids, words))
+}
+
+/// The registry id of every cell, for palettes over 8 bits.
+@overflow(wrap)
+priv fn wide_values(ids: Vec<u16>, words: Vec<u64>) -> Option<Vec<u16>> {
+    let bits = bits_for_count(ids.len())
+    let per = 64 / bits
+    if words.len() != (CELLS + per - 1) / per { return .None }
+    let out: Vec<u16> = Vec.with_capacity(CELLS)
+    for i in 0..CELLS {
+        let v = (words[i / per] >> (i % per * bits)) & ((1u64 << bits) - 1)
+        if v >= ids.len() { return .None }
+        out.push(ids[v])
+    }
+    .Some(out)
+}
+
+priv fn read_blocks<N: NameLookup>(tag: Option<view mcnbt.Tag>, mut names: KeepNames<N>) -> Option<mcworld.BlockPalette> {
+    let .Some((ids, words)) = read_container(tag, mut names, .BlockState) else { return .None }
+    let registry = NameLookup.name_count(names, .BlockState)
+    if ids.len() == 1 {
+        return .Some(mcworld.BlockPalette.new_with_registry(ids[0], registry))
+    }
+    if ids.len() <= 256 {
+        let bits = std.num.max(bits_for_count(ids.len()), 4)
+        return mcworld.BlockPalette.from_packed(move ids, move words, bits.to_u8(), registry)
+    }
+    let .Some(values) = wide_values(ids, words) else { return .None }
+    .Some(mcworld.BlockPalette.from_values_with_registry(values, registry))
+}
+
+priv fn read_biomes<N: NameLookup>(tag: Option<view mcnbt.Tag>, mut names: KeepNames<N>) -> Option<mcworld.BiomePalette> {
+    let .Some((ids, words)) = read_container(tag, mut names, .Biome) else { return .None }
+    let registry = NameLookup.name_count(names, .Biome)
+    if ids.len() == 1 {
+        return .Some(mcworld.BiomePalette.new_with_registry(ids[0], registry))
+    }
+    if ids.len() <= 256 {
+        let bits = bits_for_count(ids.len())
+        return mcworld.BiomePalette.from_packed(move ids, move words, bits.to_u8(), registry)
+    }
+    let .Some(values) = wide_values(ids, words) else { return .None }
+    .Some(mcworld.BiomePalette.from_values_with_registry(values, registry))
+}
+
+priv fn read_light_tag(section: mcnbt.Compound, key: str) -> Option<mcworld.LightSection> {
+    let .Some(bytes) = section.get_byte_array(key) else { return .None }
+    if bytes.len() != LIGHT_BYTES { return .None }
+    let out: Vec<u8> = Vec.with_capacity(LIGHT_BYTES)
+    for b in bytes {
+        out.push(b.to_u8())
+    }
+    mcworld.LightSection.from_bytes(move out)
+}
+
+/// Fills blocks, biomes, counts and light; returns the section keys without a field. `dropped`
+/// becomes true when a section of the world has blocks or biomes that cannot be used.
+priv fn import_sections<N: NameLookup>(mut c: StoredChunk, root: mcnbt.Compound, mut names: KeepNames<N>, min_section: i32, mut dropped: bool) -> mcnbt.Compound {
+    let n = c.chunk.sections.len()
+    let leftover = mcnbt.Compound.new()
+    c.light_absent = Vec.filled(n, 3u8)
+    let list = root.get_list("sections") ?? []
+    let counts = Vec.filled(65536, 0u16)
+    // Where a section has no biomes, vanilla takes plains.
+    let plains = NameLookup.id_of(names, .Biome, "minecraft:plains") ?? 0
+    for i in 0..n {
+        c.chunk.sections[i].biomes = mcworld.BiomePalette.new_with_registry(plains.to_u16(), NameLookup.name_count(names, .Biome))
+    }
+    for i in 0..n {
+        c.chunk.block_light[i] = mcworld.LightSection.zero().as_implied()
+        c.chunk.sky_light[i] = mcworld.LightSection.zero().as_implied()
+    }
+    for tag in list {
+        let .Some(s) = tag.as_compound() else { continue }
+        let y = (s.get_byte("Y") ?? 0).to_i32()
+        let block_light = read_light_tag(s, "BlockLight")
+        let sky_light = read_light_tag(s, "SkyLight")
+        let others = mcnbt.Compound.new()
+        for e in s.entries() {
+            let known = e.key == "Y" || e.key == "block_states" || e.key == "biomes" || e.key == "BlockLight" || e.key == "SkyLight"
+            if !known {
+                others.put(e.key, e.value.clone())
+            }
+        }
+        if !others.is_empty() {
+            leftover.put("$y", .Compound(move others))
+        }
+        let at = y - min_section
+        if at == -1 {
+            c.light_below = (block_light, sky_light)
+        } else if at == n.to_i32() {
+            c.light_above = (block_light, sky_light)
+        } else if at >= 0 && at < n.to_i32() {
+            let i = at.to_u64()
+            if read_blocks(s.get("block_states"), mut names) is .Some(p) {
+                c.chunk.sections[i].blocks = p
+                count_section(mut c.chunk.sections[i], names, mut counts)
+            } else if s.contains("block_states") {
+                dropped = true
+            }
+            if read_biomes(s.get("biomes"), mut names) is .Some(p) {
+                c.chunk.sections[i].biomes = p
+            } else if s.contains("biomes") {
+                dropped = true
+            }
+            if block_light is .Some(l) {
+                c.chunk.block_light[i] = l
+                c.light_absent[i] = c.light_absent[i] & 2
+            }
+            if sky_light is .Some(l) {
+                c.chunk.sky_light[i] = l
+                c.light_absent[i] = c.light_absent[i] & 1
+            }
+        }
+    }
+    let (below, above) = (c.light_below.clone(), c.light_above.clone())
+    set_border(mut c.chunk, below, above)
+    leftover
+}
+
+/// Sets a section's four counts from its blocks. `seen` is all zero before and after.
+@overflow(wrap)
+priv fn count_section<N: NameLookup>(mut s: mcworld.Section, names: N, mut seen: Vec<u16>) {
+    let sum = Counts { not_air: 0, fluid: 0, ticks: 0, fluid_ticks: 0 }
+    if s.blocks.is_single() {
+        sum.add(NameLookup.state_flags(names, s.blocks.palette_entry(0).to_u32()), CELLS)
+    } else {
+        let values: Vec<u16> = Vec.new()
+        s.blocks.decode_into(mut values)
+        for v in values {
+            seen[v.to_u64()] = seen[v.to_u64()] + 1
+        }
+        for v in values {
+            let n = seen[v.to_u64()]
+            if n != 0 {
+                sum.add(NameLookup.state_flags(names, v.to_u32()), n.to_u64())
+                seen[v.to_u64()] = 0
+            }
+        }
+    }
+    s.non_air_count = sum.not_air.to_u16()
+    s.fluid_count = sum.fluid.to_u16()
+    s.ticking_count = sum.ticks.to_u16()
+    s.ticking_fluid_count = sum.fluid_ticks.to_u16()
+}
+
+priv fn import_heightmaps(mut c: StoredChunk, root: mcnbt.Compound) {
+    c.heightmaps = 0
+    let .Some(maps) = root.get_compound("Heightmaps") else { return }
+    let bits = mcworld.heightmap_bits_for(c.chunk.world_height)
+    for k in 0..HEIGHT_KINDS {
+        let .Some(words) = maps.get_long_array(HEIGHT_KEYS[k]) else { continue }
+        let m = mcworld.Heightmap.new_with_bits(bits)
+        if words.len() != m.long_count() { continue }
+        for i in 0..words.len() {
+            m.set_raw_word(i, words[i].to_u64())
+        }
+        c.chunk.heightmaps.put_by_id(k.to_i32(), m)
+        c.heightmaps |= 1u8 << k.to_u8()
+    }
+}
+
+/// Ticks of this chunk; vanilla ignores those of others.
+@overflow(wrap)
+priv fn import_ticks<N: NameLookup>(root: mcnbt.Compound, key: str, mut names: KeepNames<N>, kind: NameKind, cx: i32, cz: i32) -> Vec<mcworld.ScheduledTick> {
+    let out: Vec<mcworld.ScheduledTick> = Vec.new()
+    for tag in root.get_list(key) ?? [] {
+        let .Some(t) = tag.as_compound() else { continue }
+        let .Some(name) = t.get_string("i") else { continue }
+        let .Some(type_id) = resolve(mut names, kind, name) else { continue }
+        let .Some(x) = t.get_int("x") else { continue }
+        let .Some(y) = t.get_int("y") else { continue }
+        let .Some(z) = t.get_int("z") else { continue }
+        let .Some(delay) = t.get_int("t") else { continue }
+        let .Some(priority) = t.get_int("p") else { continue }
+        if x >> 4 == cx && z >> 4 == cz && out.len() < MAX_TICKS {
+            out.push(mcworld.ScheduledTick { x: x & 15, y, z: z & 15, delay, priority, type_id })
+        }
+    }
+    out
+}
+
+priv fn import_block_entities<N: NameLookup>(mut c: StoredChunk, root: mcnbt.Compound, mut names: KeepNames<N>) {
+    for tag in root.get_list("block_entities") ?? [] {
+        let .Some(t) = tag.as_compound() else { continue }
+        let .Some(name) = t.get_string("id") else { continue }
+        // World generation's placeholder, which becomes a real one when the chunk is first used.
+        if name == "DUMMY" { continue }
+        let .Some(type_id) = resolve(mut names, .BlockEntity, name) else { continue }
+        let rest = mcnbt.Compound.new()
+        for e in t.entries() {
+            if e.key != "id" && e.key != "x" && e.key != "y" && e.key != "z" {
+                rest.put(e.key, e.value.clone())
+            }
+        }
+        let data = pack_nbt(.Compound(move rest), 0, 0) catch { StoreError { .. } => continue }
+        if c.chunk.block_entities.len() < MAX_BLOCK_ENTITIES && data.len() <= MAX_BLOCK_ENTITY_BYTES {
+            // Vanilla also moves a block entity with a wrong x or z into the chunk.
+            let x = (t.get_int("x") ?? 0) & 15
+            let z = (t.get_int("z") ?? 0) & 15
+            c.chunk.block_entities.push(mcworld.BlockEntity { x, y: t.get_int("y") ?? 0, z, type_id, data })
+        }
+    }
+}
+
+/// Palettes and words in vanilla's order: entries by first use, cell by cell.
+struct Repacker {
+    /// Registry id to its place plus one; all zero between sections.
+    place: Vec<u16>,
+    order: Vec<u16>,
+    values: Vec<u16>,
+}
+
+@overflow(wrap)
+priv fn Repacker.container<N: NameLookup>(mut r: Repacker, names: N, kind: NameKind, least_bits: u64) -> mcnbt.Tag fails { StoreError } {
+    r.order.clear()
+    for v in r.values {
+        if r.place[v.to_u64()] == 0 {
+            r.order.push(v)
+            r.place[v.to_u64()] = r.order.len().to_u16()
+        }
+    }
+    let palette: Vec<mcnbt.Tag> = Vec.with_capacity(r.order.len())
+    for id in r.order {
+        let .Some(name) = NameLookup.name_of(names, kind, id.to_u32()) else {
+            fail StoreError.new(if kind is .BlockState { .UnknownBlock } else { .UnknownBiome }, "no name for ${kind.word()} $id")
+        }
+        let default = kind is .BlockState && NameLookup.state_flags(names, id.to_u32()) & STATE_DEFAULT != 0
+        if kind is .BlockState && !default {
+            palette.push(state_tag(name))
+        } else {
+            let end = if default { name.find("[") ?? name.len() } else { name.len() }
+            palette.push(.String(name[0..end].clone()))
+        }
+    }
+    let c = mcnbt.Compound.new()
+    c.put_list("palette", move palette)
+    if r.order.len() > 1 {
+        let bits = std.num.max(bits_for_count(r.order.len()), least_bits)
+        let per = 64 / bits
+        let words: Vec<i64> = Vec.with_capacity((CELLS + per - 1) / per)
+        let w: u64 = 0
+        let shift: u64 = 0
+        for v in r.values {
+            w |= (r.place[v.to_u64()] - 1).to_u64() << shift
+            shift += bits
+            if shift + bits > 64 {
+                words.push(w.to_i64())
+                w = 0
+                shift = 0
+            }
+        }
+        if shift != 0 {
+            words.push(w.to_i64())
+        }
+        c.put_long_array("data", move words)
+    }
+    for id in r.order {
+        r.place[id.to_u64()] = 0
+    }
+    .Compound(move c)
+}
+
+priv fn put_light_tag(mut s: mcnbt.Compound, key: str, l: mcworld.LightSection) {
+    let out: Vec<i8> = Vec.with_capacity(LIGHT_BYTES)
+    if l.bytes_view() is .Some(bytes) {
+        for b in bytes {
+            out.push(b.to_i8())
+        }
+    } else {
+        let level = l.uniform_level() ?? 0
+        out = Vec.filled(LIGHT_BYTES, (level | (level << 4)).to_i8())
+    }
+    s.put_byte_array(key, move out)
+}
+
+priv fn export_sections<N: NameLookup>(c: StoredChunk, names: N, extra: Option<view mcnbt.Compound>) -> Vec<mcnbt.Tag> fails { StoreError } {
+    let out: Vec<mcnbt.Tag> = Vec.new()
+    let r = Repacker { place: Vec.filled(65536, 0u16), order: Vec.new(), values: Vec.new() }
+    let n = c.chunk.sections.len()
+    let min_section = (c.chunk.world_min_y >> 4)
+    for i in 0..n + 2 {
+        let s = mcnbt.Compound.new()
+        if i == 0 || i == n + 1 {
+            if c.save_light && c.outer_light(i != 0, 1) is .Some(l) {
+                put_light_tag(mut s, "BlockLight", l)
+            }
+            if c.save_light && c.outer_light(i != 0, 2) is .Some(l) {
+                put_light_tag(mut s, "SkyLight", l)
+            }
+        } else {
+            let section: view mcworld.Section = c.chunk.sections[i - 1]
+            r.values.clear()
+            section.blocks.decode_into(mut r.values)
+            let blocks = r.container(names, .BlockState, 4)?
+            s.put("block_states", move blocks)
+            r.values.clear()
+            section.biomes.decode_into(mut r.values)
+            let biomes = r.container(names, .Biome, 1)?
+            s.put("biomes", move biomes)
+            if c.save_light && !c.lacks_light(i - 1, 1) {
+                put_light_tag(mut s, "BlockLight", c.chunk.block_light[i - 1])
+            }
+            if c.save_light && !c.lacks_light(i - 1, 2) {
+                put_light_tag(mut s, "SkyLight", c.chunk.sky_light[i - 1])
+            }
+        }
+        let y = min_section + i.to_i32() - 1
+        if extra is .Some(all) && all.get_compound("$y") is .Some(own) {
+            for e in own.entries() {
+                s.put(e.key, e.value.clone())
+            }
+        }
+        if !s.is_empty() {
+            s.put_byte("Y", y.to_i8())
+            out.push(.Compound(move s))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn export_ticks<N: NameLookup>(ticks: Vec<mcworld.ScheduledTick>, names: N, kind: NameKind, cx: i32, cz: i32) -> Vec<mcnbt.Tag> fails { StoreError } {
+    let out: Vec<mcnbt.Tag> = Vec.with_capacity(ticks.len())
+    for t in ticks {
+        let .Some(name) = NameLookup.name_of(names, kind, t.type_id) else {
+            fail StoreError.at(.UnknownName, cx, cz, "no name for ${kind.word()} ${t.type_id}")
+        }
+        let c = mcnbt.Compound.new()
+        c.put_string("i", name)
+        c.put_int("x", cx * 16 + t.x)
+        c.put_int("y", t.y)
+        c.put_int("z", cz * 16 + t.z)
+        c.put_int("t", t.delay)
+        c.put_int("p", t.priority)
+        out.push(.Compound(move c))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn export_block_entities<N: NameLookup>(c: StoredChunk, names: N) -> Vec<mcnbt.Tag> fails { StoreError } {
+    let out: Vec<mcnbt.Tag> = Vec.with_capacity(c.chunk.block_entities.len())
+    for b in c.chunk.block_entities {
+        let .Some(name) = NameLookup.name_of(names, .BlockEntity, b.type_id) else {
+            fail StoreError.at(.UnknownName, c.chunk.x, c.chunk.z, "no name for block entity type ${b.type_id}")
+        }
+        let t = unpack_nbt(b.data, c.chunk.x, c.chunk.z)?
+        t.put_string("id", name)
+        t.put_int("x", c.chunk.x * 16 + b.x)
+        t.put_int("y", b.y)
+        t.put_int("z", c.chunk.z * 16 + b.z)
+        out.push(.Compound(move t))
+    }
+    out
+}

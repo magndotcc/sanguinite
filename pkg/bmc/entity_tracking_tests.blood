@@ -1,0 +1,254 @@
+// What players are told of entities, put together again as a client would.
+namespace bmc
+
+/// Reads a packet's body from the front.
+struct Bits {
+    b: Vec<u8>
+    at: u64
+}
+fn Bits.byte(mut r: Bits) -> u8 {
+    r.at += 1
+    r.b[r.at - 1]
+}
+fn Bits.big(mut r: Bits, n: u64) -> u64 {
+    let v = 0u64
+    for _ in 0..n { v = v << 8 | r.byte().to_u64() }
+    v
+}
+fn Bits.var(mut r: Bits) -> i32 {
+    let v = 0u32
+    for k in 0u32..5 {
+        let c = r.byte().to_u32()
+        v |= (c & 127) << (7 * k)
+        if c < 128 { break }
+    }
+    v.cast_signed()
+}
+fn Bits.double(mut r: Bits) -> f64 { f64.from_bits(r.big(8)) }
+fn Bits.short(mut r: Bits) -> i64 {
+    let v = r.big(2).to_i64()
+    if v > 32767 { v - 65536 } else { v }
+}
+
+/// An entity as a client has it.
+struct Shown {
+    there: bool
+    kind: i32
+    x: i64
+    y: i64
+    z: i64
+    /// How often it came, and how many packets moved it.
+    came: i32
+    moves: i32
+}
+
+/// Everything `conn` heard of the entity `id`, one packet after the other, in 4096ths of a block.
+fn Stage.seen(s: Stage, conn: u64, id: i32) -> Shown {
+    let e = Shown { there: false, kind: -1, x: 0, y: 0, z: 0, came: 0, moves: 0 }
+    for h in s.heard {
+        if h.conn != conn { continue }
+        let r = Bits { b: h.body.clone(), at: 0 }
+        if h.id == mcplay.ID_REMOVE_ENTITIES {
+            for _ in 0..r.var() { if r.var() == id { e.there = false } }
+            continue
+        }
+        let move_only = h.id == mcplay.ID_MOVE_ENTITY_POS || h.id == mcplay.ID_MOVE_ENTITY_POS_ROT
+        if h.id != mcplay.ID_ADD_ENTITY && h.id != mcplay.ID_ENTITY_POSITION_SYNC && !move_only { continue }
+        if r.var() != id { continue }
+        if h.id == mcplay.ID_ADD_ENTITY {
+            r.at += 16
+            e.kind = r.var()
+            e.there = true
+            e.came += 1
+            e.x = steps_of(r.double())
+            e.y = steps_of(r.double())
+            e.z = steps_of(r.double())
+            continue
+        }
+        // What a client does not have it cannot move.
+        assert e.there
+        e.moves += 1
+        if move_only {
+            // The ground, then how many steps; none is a plain move.
+            let steps = r.var() >> 1
+            let stepped = steps > 0
+            if stepped { let _ = r.byte() }
+            for _ in 0..std.num.max(steps, 1) {
+                if stepped { let _ = r.var() }
+                e.x += r.short()
+                e.y += r.short()
+                e.z += r.short()
+            }
+        } else {
+            let steps: i32 = 1
+            let stepped = r.var() == 1
+            if stepped { steps = r.var() }
+            for _ in 0..steps {
+                e.x = steps_of(r.double())
+                e.y = steps_of(r.double())
+                e.z = steps_of(r.double())
+                if stepped { let _ = r.var() }
+            }
+        }
+    }
+    e
+}
+
+fn Stage.sees_where(s: Stage, conn: u64, h: mcentity.Handle) -> bool {
+    let e = s.seen(conn, s.g.level.w.life.number(h))
+    let p = s.where_is(h)
+    e.there && e.x == steps_of(p.0) && e.y == steps_of(p.1) && e.z == steps_of(p.2)
+}
+
+test "clients follow what falls, walks and is thrown, to the 4096th of a block" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            let cow = s.spawn("minecraft:cow", 4.5, -52.0, 4.5)
+            let stone = s.g.level.w.life.drop(-6.5, -50.0, -6.5, mcslot.ItemStack.new(1, 5))
+            let ball = s.spawn("minecraft:snowball", 0.5, -45.0, 8.5)
+            assert s.g.level.w.life.es.set_motion(ball, 0.3, 0.4, 0.1)
+            s.steps(w, 9)
+            let e = s.seen(1, s.g.level.w.life.number(cow))
+            assert e.there && e.kind == mcentity.TYPE_COW.to_i32() && e.came == 1 && e.moves >= 2 && e.moves <= 5
+            s.steps(w, 80)
+            // At rest: the last update told the last place.
+            assert s.sees_where(1, stone)
+            s.steps(w, 3)
+            let p = s.where_is(cow)
+            let q = s.seen(1, s.g.level.w.life.number(cow))
+            assert p.1 == -60.0 && q.y == steps_of(-60.0) && (q.x - steps_of(p.0)).abs() < 4096 && (q.z - steps_of(p.2)).abs() < 4096
+            // The ball broke on the ground.
+            let gone = false
+            for h in s.heard { if h.id == mcplay.ID_REMOVE_ENTITIES { gone = true } }
+            assert gone && !s.g.level.w.life.es.is_alive(ball)
+        })?
+    }
+}
+
+test "what comes into sight comes whole, in one bundle" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.heard.clear()
+            let zombie = s.spawn("minecraft:zombie", 4.5, -60.0, 4.5)
+            let pig = s.spawn("minecraft:pig", 4.5, -60.0, 4.5)
+            let .Some(i) = s.g.level.w.life.es.slot(zombie) else { assert false; return }
+            let .Some(j) = s.g.level.w.life.es.slot(pig) else { assert false; return }
+            s.g.level.w.life.es.cold[i].living.equipment[mcentity.SLOT_HEAD] = mcentity.Stack { item: 5, count: 1 }
+            mcentity.set_attr_base(mut s.g.level.w.life.es, i, mcentity.ATTR_MAX_HEALTH, 30.0)
+            assert mcentity.ride(mut s.g.level.w.life.es, i, j)
+            s.step(w)
+            let all = [mcplay.ID_BUNDLE_DELIMITER, mcplay.ID_ADD_ENTITY, mcplay.ID_SET_ENTITY_DATA, mcplay.ID_UPDATE_ATTRIBUTES, mcplay.ID_SET_EQUIPMENT, mcplay.ID_SET_PASSENGERS]
+            let got = s.order(1, all)
+            assert got[0] == mcplay.ID_BUNDLE_DELIMITER && got[1] == mcplay.ID_ADD_ENTITY
+            let ends = 0u64
+            let shown = 0u64
+            for id in got {
+                if id == mcplay.ID_BUNDLE_DELIMITER { ends += 1 } else if id == mcplay.ID_ADD_ENTITY {
+                    shown += 1
+                    // Always inside a bundle.
+                    assert ends % 2 == 1
+                }
+            }
+            assert shown == 2 && ends == 4
+            assert s.count(1, mcplay.ID_SET_EQUIPMENT) == 1 && s.count(1, mcplay.ID_UPDATE_ATTRIBUTES) >= 1
+            // The vehicle says who rides it, and so does the rider.
+            assert s.count(1, mcplay.ID_SET_PASSENGERS) >= 2
+        })?
+    }
+}
+
+test "entities are seen as far as their kind and the view allow, wherever one goes" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            for _ in 0..8 {
+                s.say(w, 1, .ChunkBatchReceived(mcproto.ServerboundChunkBatchReceived { desired_chunks_per_tick: 64.0f32 }))
+                s.step(w)
+            }
+            // The view is 3 chunks: 48 blocks. Armor stands stay where they are.
+            let near = s.spawn("minecraft:armor_stand", 47.5, -60.0, 0.5)
+            let far = s.spawn("minecraft:armor_stand", 49.5, -60.0, 0.5)
+            // Never shown to anybody.
+            let marker = s.spawn("minecraft:marker", 2.5, -60.0, 0.5)
+            s.steps(w, 2)
+            let (a, b, c) = (s.g.level.w.life.number(near), s.g.level.w.life.number(far), s.g.level.w.life.number(marker))
+            assert s.seen(1, a).there && !s.seen(1, b).there && !s.seen(1, c).there
+            let i = s.at(1)
+            s.g.teleport_player(i, Place { x: 20.5, y: -60.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true })
+            s.g.players[i].motion.awaiting = .None
+            for _ in 0..6 {
+                s.say(w, 1, .ChunkBatchReceived(mcproto.ServerboundChunkBatchReceived { desired_chunks_per_tick: 64.0f32 }))
+                s.step(w)
+            }
+            assert s.seen(1, a).came == 1
+            assert s.seen(1, a).there
+            assert s.seen(1, b).there
+            s.g.teleport_player(i, Place { x: -20.5, y: -60.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true })
+            s.g.players[i].motion.awaiting = .None
+            s.steps(w, 2)
+            assert !s.seen(1, a).there && !s.seen(1, b).there
+        })?
+    }
+}
+
+test "changes of a player's body reach those who see it and the player" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.enter(w, 2)
+            s.steps(w, 5)
+            s.heard.clear()
+            let .Some(k) = s.g.level.w.life.es.slot(s.g.players[s.at(1)].body) else { assert false; return }
+            mcentity.set_health(mut s.g.level.w.life.es, k, 7.0f32)
+            s.g.level.w.life.es.hot[k].hurt_marked = true
+            s.step(w)
+            for conn in [1u64, 2] { assert s.count(conn, mcplay.ID_SET_ENTITY_DATA) == 1 && s.count(conn, mcplay.ID_SET_ENTITY_MOTION) == 1 }
+            for h in s.heard {
+                if h.id != mcplay.ID_SET_ENTITY_DATA { continue }
+                // Field 9, a float, 7.0, the end.
+                let body = h.body[1..].to_vec()
+                assert body.eq([9, 3, 0x40, 0xE0, 0, 0, 255])
+            }
+            s.heard.clear()
+            s.steps(w, 5)
+            assert s.count(1, mcplay.ID_SET_ENTITY_DATA) == 0 && s.count(2, mcplay.ID_SET_ENTITY_DATA) == 0
+        })?
+    }
+}
+
+test "only spectators see spectators" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.enter(w, 2)
+            assert s.sees(1, 2) && s.sees(2, 1)
+            let i = s.at(2)
+            s.g.players[i].mode = 3
+            s.step(w)
+            assert !s.sees(1, 2) && s.sees(2, 1)
+            let j = s.at(1)
+            s.g.players[j].mode = 3
+            s.step(w)
+            assert s.sees(1, 2) && s.sees(2, 1)
+        })?
+    }
+}
+
+test "effects show as particles in their colours" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            let cow = s.spawn("minecraft:cow", 4.5, -60.0, 4.5)
+            let .Some(i) = s.g.level.w.life.es.slot(cow) else { assert false; return }
+            assert mcentity.add_effect(mut s.g.level.w.life.es, i, mcentity.Effect { id: mcentity.EFFECT_SPEED, duration: 100 })
+            assert mcentity.add_effect(mut s.g.level.w.life.es, i, mcentity.Effect { id: mcentity.EFFECT_INVISIBILITY, duration: 100, visible: false })
+            refresh_effects(mut s.g.level.w.life.es, i)
+            let b = std.bytes.Bytes.new()
+            s.g.level.w.life.write_data(mut b, i, [10u32, 0])
+            // Its id; field 10, a list of particles, one: entity_effect 0xFF33EBFF; field 0, a byte: invisible.
+            let id = s.g.level.w.life.number(cow).to_u8()
+            assert b.view_of().to_vec().eq([id, 10, 17, 1, mcplay.PARTICLE_ENTITY_EFFECT.to_u8(), 0xFF, 0x33, 0xEB, 0xFF, 0, 0, 32, 255])
+        })?
+    }
+}

@@ -1,0 +1,340 @@
+// The handshake, status and login state machine without a socket.
+namespace bmc
+
+priv const ILLEGAL: str = "{\"translate\":\"disconnect.genericReason\",\"with\":[\"Internal Exception: java.lang.IllegalStateException: "
+
+test "status answers once, then the ping ends it" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(test_host())
+        t.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(47, 1)?)?
+        t.send(mcdata.PACKET_STATUS_SERVERBOUND_STATUS_REQUEST, b"")?
+        let sent = t.read()?
+        assert sent.len() == 1 && sent[0].id == 0
+        assert std.text.from_utf8_lossy(sent[0].payload).contains("\"protocol\":779")
+        t.send(mcdata.PACKET_STATUS_SERVERBOUND_PING_REQUEST, b"\x01\x02\x03\x04\x05\x06\x07\x08")?
+        let pong = t.read()?
+        assert pong.len() == 1 && pong[0].id == 1 && pong[0].payload.view_of().eq(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+        assert t.ended() == "multiplayer.status.request_handled"
+
+        let twice = TestClient.new(test_host())
+        twice.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 1)?)?
+        twice.send(mcdata.PACKET_STATUS_SERVERBOUND_STATUS_REQUEST, b"")?
+        twice.send(mcdata.PACKET_STATUS_SERVERBOUND_STATUS_REQUEST, b"")?
+        assert twice.ids()? == "0"
+        assert twice.ended() == "multiplayer.status.request_handled"
+
+        let off = test_host()
+        off.enable_status = false
+        let shut = TestClient.new(off)
+        shut.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 1)?)?
+        assert shut.ids()? == "" && shut.ended() == "disconnect.ignoring_status_request"
+    }
+}
+
+test "wrong versions and transfers are refused with vanilla's messages" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let old = TestClient.new(test_host())
+        old.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(753, 2)?)?
+        assert old.ended() == "{\"translate\":\"multiplayer.disconnect.outdated_client\",\"with\":[\"26.4.1\"]}"
+        assert old.ids()? == "0"
+        let near = TestClient.new(test_host())
+        near.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(778, 2)?)?
+        assert near.ended() == "{\"translate\":\"multiplayer.disconnect.incompatible\",\"with\":[\"26.4.1\"]}"
+        let moved = TestClient.new(test_host())
+        moved.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 3)?)?
+        assert moved.ended() == "{\"translate\":\"multiplayer.disconnect.transfers_disabled\"}"
+        let h = test_host()
+        h.accepts_transfers = true
+        let taken = TestClient.new(h)
+        taken.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 3)?)?
+        assert taken.ended() == "" && taken.c.state is .Hello && taken.c.transferred
+        let bad = TestClient.new(test_host())
+        bad.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 4)?)?
+        assert bad.ended() == "bad handshake" && bad.ids()? == ""
+    }
+}
+
+test "an offline login switches compression at the acknowledgement" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(small_host(64)?)
+        t.hello("Tester")?
+        assert t.c.state is .ProtocolSwitching && t.c.threshold == -1
+        let sent = t.read()?
+        assert sent.len() == 2
+        assert sent[0].id == 3 && sent[0].payload.view_of().eq(b"\x40")
+        let .LoginFinished(done) = mcproto.decode_login_clientbound(sent[1].id, sent[1].payload)? else { fail std.NotFound {} }
+        assert done.profile.name == "Tester" && done.options == 2 && done.session_id == mcwire.Uuid { high: 1, low: 2 }
+        let id = mccrypt.offline_uuid("Tester")
+        assert done.profile.id == mcwire.Uuid { high: id.hi, low: id.lo }
+        t.acknowledge()?
+        assert t.c.state is .Configuration && t.c.threshold == 64
+        assert t.ids()? == "1 15"
+    }
+}
+
+test "without compression no setup packet is sent and no option is set" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(small_host(-1)?)
+        t.hello("Tester")?
+        let sent = t.read()?
+        assert sent.len() == 1
+        let .LoginFinished(done) = mcproto.decode_login_clientbound(sent[0].id, sent[0].payload)? else { fail std.NotFound {} }
+        assert done.options == 0
+        t.acknowledge()?
+        assert t.c.threshold == -1 && t.ids()? == "1 15"
+    }
+}
+
+/// Drives an online login up to the point where the server wants options_applied.
+priv fn online(threshold: i32) -> (TestClient, mccrypt.StreamCiphers) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { SetupFailed, mcwire.Error, mcproto.Error, mccrypt.SessionKeyError, mccrypt.Cfb8Error, std.NotFound } {
+    let h = small_host(threshold)?
+    h.online_mode = true
+    h.prevent_proxy_connections = true
+    let t = TestClient.new(h)
+    t.hello("Tester")?
+    if !(t.c.state is .Key) { fail std.NotFound {} }
+    let ciphers = t.answer_key("Tester", false)?
+    (t, ciphers)
+}
+
+priv fn joined_as(name: str) -> LookupOutcome {
+    .Joined { profile: mcproto.GameProfile { id: mcwire.Uuid { high: 3, low: 4 }, name: name.clone(), properties: [] } }
+}
+
+test "an online login encrypts from options_applied, with everything buffered behind it" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        // cut 0 sends all at once; the others split the bytes at that place.
+        for cut in 0..90 {
+            let (t, ciphers) = online(16)?
+            assert t.x.events.len() == 1
+            let .Auth(job) = t.x.events[0] else { fail std.NotFound {} }
+            assert job.name == "Tester" && job.ip == Option.Some("127.0.0.1") && job.conn == 1
+            assert t.c.state is .Authenticating && t.ids()? == ""
+            t.c.on_auth(mut t.x, joined_as("RealName"))
+            let options = t.read()?
+            assert options.len() == 1 && options[0].id == 6 && options[0].payload.view_of().eq(b"\x01")
+            assert t.c.ciphers.len() == 0
+
+            // options_applied is plain, login_acknowledged encrypted, and client_information after
+            // it encrypted and compressed: all of it may reach the server in one read.
+            let bytes = t.frame(mcdata.PACKET_LOGIN_SERVERBOUND_OPTIONS_APPLIED, b"")?
+            t.ciphers = [ciphers]
+            bytes.push_bytes(t.frame(mcdata.PACKET_LOGIN_SERVERBOUND_LOGIN_ACKNOWLEDGED, b"")?)
+            t.enc.set_compression(16)
+            bytes.push_bytes(t.frame(mcdata.PACKET_CONFIGURATION_SERVERBOUND_CLIENT_INFORMATION, b"\x05de_de\x0a\x00\x01\x7f\x01\x00\x01\x00")?)
+            let brand = text_body("minecraft:brand")?
+            brand.push_bytes(b"\x0avanillaaaa")
+            bytes.push_bytes(t.frame(mcdata.PACKET_CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD, brand)?)
+            let at = std.num.min(cut, bytes.len())
+            t.feed(bytes.view_of()[..at])
+            t.feed(bytes.view_of()[at..])
+
+            assert t.ended() == "" && t.c.state is .Configuration
+            assert t.c.info.language == "de_de" && t.c.info.view_distance == 10 && t.c.info.allows_listing
+            // What came back: setup_compression and login_finished encrypted, the rest compressed too.
+            let n = t.c.out.len()
+            t.ciphers[0].inbound.decrypt_native(mut t.c.out.slice_mut(0, n))
+            t.dec.push(t.c.out)
+            let .Some(setup) = t.dec.next()? else { fail std.NotFound {} }
+            assert setup.id == 3 && setup.payload.view_of().eq(b"\x10")
+            let .Some(finished) = t.dec.next()? else { fail std.NotFound {} }
+            let .LoginFinished(done) = mcproto.decode_login_clientbound(finished.id, finished.payload)? else { fail std.NotFound {} }
+            assert done.profile.name == "RealName" && done.profile.id == mcwire.Uuid { high: 3, low: 4 }
+            t.dec.set_compression(16)
+            let .Some(first) = t.dec.next()? else { fail std.NotFound {} }
+            assert first.id == 1 && first.payload.view_of().eq(b"brand")
+        }
+    }
+}
+
+test "a wrong signature and refused sessions end the login" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let h = small_host(-1)?
+        h.online_mode = true
+        let t = TestClient.new(h)
+        t.hello("Tester")?
+        let _ = t.answer_key("Tester", true)?
+        assert t.ended() == "${ILLEGAL}Protocol error\"]}"
+        assert t.ids()? == "0" && t.x.events.len() == 0
+
+        let (unknown, _) = online(-1)?
+        unknown.c.on_auth(mut unknown.x, .NotJoined)
+        assert unknown.ended() == "{\"translate\":\"multiplayer.disconnect.unverified_username\"}"
+        assert unknown.ids()? == "0"
+        let (down, _) = online(-1)?
+        down.c.on_auth(mut down.x, .Unavailable)
+        assert down.ended() == "{\"translate\":\"multiplayer.disconnect.authservers_down\"}"
+        // An answer for a connection that is already past asking changes nothing.
+        let late = TestClient.new(test_host())
+        late.c.on_auth(mut late.x, joined_as("Late"))
+        assert late.c.state is .Handshake && late.c.out.len() == 0
+    }
+}
+
+/// A connection put straight into `state`.
+priv fn in_state(state: ConnState) -> TestClient fails { SetupFailed } {
+    let t = TestClient.new(small_host(-1)?)
+    t.c.state = state
+    t
+}
+
+test "every login packet in every wrong state is refused with vanilla's message" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let states: Vec<ConnState> = [.Hello, .Key, .Authenticating, .ApplyingEncryption, .WaitingForDupe, .ProtocolSwitching]
+        let key = std.bytes.Bytes.new()
+        mcwire.write_byte_array(mut key, mccrypt.x25519_public_der([3; 32]), 64)?
+        key.push_bytes([0u8; 32])
+        let checked: u64 = 0
+        for state in states {
+            if !(state is .Hello) {
+                let t = in_state(state)?
+                t.send(mcdata.PACKET_LOGIN_SERVERBOUND_HELLO, hello_body("A")?)?
+                assert t.ended() == "${ILLEGAL}Unexpected hello packet\"]}" && t.ids()? == "0"
+                checked += 1
+            }
+            if !(state is .Key) {
+                let t = in_state(state)?
+                t.send(mcdata.PACKET_LOGIN_SERVERBOUND_KEY, key)?
+                assert t.ended() == "${ILLEGAL}Unexpected key packet\"]}" && t.ids()? == "0"
+                checked += 1
+            }
+            if !(state is .ApplyingEncryption) {
+                let t = in_state(state)?
+                t.send(mcdata.PACKET_LOGIN_SERVERBOUND_OPTIONS_APPLIED, b"")?
+                assert t.ended() == "${ILLEGAL}Unexpected acknowledgement packet\"]}" && t.ids()? == "0"
+                checked += 1
+            }
+            if !(state is .ProtocolSwitching) {
+                let t = in_state(state)?
+                t.send(mcdata.PACKET_LOGIN_SERVERBOUND_LOGIN_ACKNOWLEDGED, b"")?
+                assert t.ended() == "${ILLEGAL}Unexpected login acknowledgement packet\"]}" && t.ids()? == "0"
+                checked += 1
+            }
+            for id in [mcdata.PACKET_LOGIN_SERVERBOUND_CUSTOM_QUERY_ANSWER, mcdata.PACKET_LOGIN_SERVERBOUND_COOKIE_RESPONSE] {
+                let t = in_state(state)?
+                let body: Vec<u8> = if id == mcdata.PACKET_LOGIN_SERVERBOUND_COOKIE_RESPONSE { b"\x03a:b\x00".to_vec() } else { [1, 0] }
+                t.send(id, body)?
+                assert t.ended() == "{\"translate\":\"multiplayer.disconnect.unexpected_query_response\"}" && t.ids()? == "0"
+                checked += 1
+            }
+            let t = in_state(state)?
+            t.send(99, b"")?
+            assert t.ended() == "{\"translate\":\"disconnect.genericReason\",\"with\":[\"Internal Exception: io.netty.handler.codec.DecoderException: Received unknown packet id 99\"]}"
+            checked += 1
+        }
+        assert checked == 5 * 4 + 6 * 3
+    }
+}
+
+test "names are checked as StringUtil does" {
+    assert valid_player_name("") && valid_player_name("Steve") && valid_player_name("a-very!odd~name")
+    assert !valid_player_name("two words") && !valid_player_name("tab\t") && !valid_player_name("é") && !valid_player_name("\x7f")
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(test_host())
+        t.hello("two words")?
+        assert t.ended() == "${ILLEGAL}Invalid characters in username\"]}"
+    }
+}
+
+test "frames split anywhere or joined give the same login" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let whole = TestClient.new(small_host(64)?)
+        let bytes = whole.frame(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 2)?)?
+        bytes.push_bytes(whole.frame(mcdata.PACKET_LOGIN_SERVERBOUND_HELLO, hello_body("Tester")?)?)
+        bytes.push_bytes(whole.frame(mcdata.PACKET_LOGIN_SERVERBOUND_LOGIN_ACKNOWLEDGED, b"")?)
+        whole.enc.set_compression(64)
+        bytes.push_bytes(whole.frame(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?)
+        whole.feed(bytes)
+        assert whole.c.state is .Configuration && whole.c.task is .JoinWorld
+        let want = whole.c.out.clone()
+        for step in 1..bytes.len() {
+            let t = TestClient.new(small_host(64)?)
+            let at: u64 = 0
+            while at < bytes.len() {
+                let end = std.num.min(at + step, bytes.len())
+                t.feed(bytes.view_of()[at..end])
+                at = end
+            }
+            assert t.ended() == "" && t.c.out.view_of().eq(want.view_of())
+        }
+    }
+}
+
+test "bans, the whitelist and a full server refuse, operators pass" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let id = mccrypt.offline_uuid("Tester")
+        let h = small_host(-1)?
+        h.access.bans.add(mcconf.PlayerBan { id, name: "Tester", created_ms: 0, source: "x", expires_ms: .None, reason: .Some("no") })
+        let banned = TestClient.new(h)
+        banned.hello("Tester")?
+        assert banned.ended() == "{\"translate\":\"multiplayer.disconnect.banned.reason\",\"with\":[\"no\"]}" && banned.ids()? == "0"
+
+        let w = small_host(-1)?
+        w.whitelist_on = true
+        let outside = TestClient.new(w)
+        outside.hello("Tester")?
+        assert outside.ended() == "{\"translate\":\"multiplayer.disconnect.not_whitelisted\"}"
+        let l = small_host(-1)?
+        l.whitelist_on = true
+        l.access.whitelist.add(mcconf.Named { id, name: "Tester" })
+        let listed = TestClient.new(l)
+        listed.hello("Tester")?
+        assert listed.ended() == "" && listed.c.state is .ProtocolSwitching
+
+        let i = small_host(-1)?
+        i.access.ip_bans.add(mcconf.IpBan { ip: "127.0.0.1", created_ms: 0, source: "x", expires_ms: .None, reason: .None })
+        let address = TestClient.new(i)
+        address.hello("Tester")?
+        assert address.ended().contains("multiplayer.disconnect.banned_ip.reason")
+
+        let f = small_host(-1)?
+        f.max_players = 0
+        let full = TestClient.new(f)
+        full.hello("Tester")?
+        assert full.ended() == "{\"translate\":\"multiplayer.disconnect.server_full\"}"
+        let o = small_host(-1)?
+        o.max_players = 0
+        o.access.ops.add(mcconf.OpEntry { id, name: "Tester", level: 4, bypass_player_limit: true })
+        let op = TestClient.new(o)
+        op.hello("Tester")?
+        assert op.ended() == ""
+    }
+}
+
+test "a second login waits until the first player is gone" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(small_host(-1)?)
+        let id = mccrypt.offline_uuid("Tester")
+        t.x.online.push(OnlinePlayer { conn: 77, id, name: "Tester", listing: true })
+        t.hello("Tester")?
+        assert t.c.state is .WaitingForDupe && t.ids()? == ""
+        let .KickDuplicate { id: asked } = t.x.events[0] else { fail std.NotFound {} }
+        assert asked == id
+        t.x.online.clear()
+        t.c.finish_login(mut t.x)
+        assert t.ids()? == "2" && t.c.state is .ProtocolSwitching
+    }
+}
+
+test "login timeouts" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(small_host(-1)?)
+        t.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 2)?)?
+        // Traffic does not extend the login limit, which runs from the handshake.
+        t.x.now_ms = 30_000
+        t.send(mcdata.PACKET_LOGIN_SERVERBOUND_HELLO, hello_body("Tester")?)?
+        t.c.tick(mut t.x)
+        assert t.ended() == ""
+        t.x.now_ms = 31_000
+        t.c.tick(mut t.x)
+        assert t.ended() == "{\"translate\":\"multiplayer.disconnect.slow_login\"}"
+        assert t.ids()? == "2 0"
+        let quiet = TestClient.new(test_host())
+        quiet.x.now_ms = 30_999
+        quiet.c.tick(mut quiet.x)
+        assert quiet.ended() == ""
+        quiet.x.now_ms = 31_000
+        quiet.c.tick(mut quiet.x)
+        assert quiet.ended() == "disconnect.timeout" && quiet.c.out.len() == 0
+    }
+}

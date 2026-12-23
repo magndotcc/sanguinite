@@ -1,0 +1,483 @@
+// `tree` and `fallen_tree`: roots, trunk, leaves and decorations, then the distances of the leaves.
+namespace mcfeat
+
+/// `FeatureSize`: how much room a tree needs at each height.
+@derive(Copy)
+pub struct TreeSize {
+    limit: i32,
+    /// 0 for two layers, where nothing is below the top.
+    upper_limit: i32,
+    lower: i32,
+    middle: i32,
+    upper: i32,
+    /// The least height it may be cut to, -1 for none.
+    clipped: i32,
+}
+
+/// `TreeFeature`.
+pub struct Tree {
+    logs: Provider,
+    leaves: Provider,
+    below: Provider,
+    trunk: Trunk,
+    foliage: Foliage,
+    /// None or one.
+    roots: Vec<Roots>,
+    size: TreeSize,
+    decorators: Vec<TreeDecorator>,
+    ignores_vines: bool,
+}
+
+/// `MangroveRootPlacer`.
+pub struct Roots {
+    offset: mcgen.IntProvider,
+    state: Provider,
+    /// What stands on roots and its chance; none or one.
+    above: Vec<Provider>,
+    above_chance: f32,
+    through: BlockSet,
+    muddy_in: BlockSet,
+    muddy: Provider,
+    width: i32,
+    length: i32,
+    skew: f32,
+}
+
+/// `FallenTreeFeature`.
+pub struct FallenTree {
+    logs: Provider,
+    length: mcgen.IntProvider,
+    stump: Vec<TreeDecorator>,
+    lying: Vec<TreeDecorator>,
+}
+
+fn size_part(node: std.json.DocNode, key: str, other: i32, high: i32) -> i32 fails { mcgen.Unreadable } {
+    if has(node, key) { read_bounded(node, key, 0, high)? } else { other }
+}
+
+fn read_tree_size(node: std.json.DocNode) -> TreeSize fails { mcgen.Unreadable } {
+    let clipped = if has(node, "min_clipped_height") { read_bounded(node, "min_clipped_height", 0, 80)? } else { -1 }
+    match mcgen.read_type(node)? {
+        "two_layers_feature_size" => {
+            let upper = size_part(node, "upper_size", 1, 16)?
+            return TreeSize { limit: size_part(node, "limit", 1, 81)?, upper_limit: 0, lower: size_part(node, "lower_size", 0, 16)?, middle: upper, upper, clipped }
+        }
+        "three_layers_feature_size" => return TreeSize {
+            limit: size_part(node, "limit", 1, 80)?, upper_limit: size_part(node, "upper_limit", 1, 80)?, lower: size_part(node, "lower_size", 0, 16)?,
+            middle: size_part(node, "middle_size", 1, 16)?, upper: size_part(node, "upper_size", 1, 16)?, clipped,
+        }
+        _ => {}
+    }
+    unread("unknown feature size")?
+}
+
+fn TreeSize.at(s: TreeSize, tall: i32, y: i32) -> i32 { if y < s.limit { s.lower } else if y >= tall - s.upper_limit { s.upper } else { s.middle } }
+
+fn read_roots(mut c: Reader, node: std.json.DocNode) -> Roots fails { mcgen.Unreadable } {
+    if mcgen.read_type(node)? != "mangrove_root_placer" { return unread("unknown root placer")? }
+    let offset = mcgen.read_int_provider(mcgen.field_of(node, "trunk_offset_y")?)?
+    let state = read_provider(mut c, mcgen.field_of(node, "root_provider")?)?
+    let above: Vec<Provider> = []
+    let above_chance: f32 = 0.0
+    if node.get("above_root_placement") is .Some(v) {
+        above.push(read_provider(mut c, mcgen.field_of(v, "above_root_provider")?)?)
+        above_chance = read_chance(v, "above_root_placement_chance")?
+    }
+    let m = mcgen.field_of(node, "mangrove_root_placement")?
+    let through = read_block_set(mut c, mcgen.field_of(m, "can_grow_through")?)?
+    let muddy_in = read_block_set(mut c, mcgen.field_of(m, "muddy_roots_in")?)?
+    Roots {
+        offset, state, above, above_chance, through, muddy_in, muddy: read_provider(mut c, mcgen.field_of(m, "muddy_roots_provider")?)?,
+        width: read_bounded(m, "max_root_width", 1, 12)?, length: read_bounded(m, "max_root_length", 1, 64)?, skew: read_chance(m, "random_skew_chance")?,
+    }
+}
+
+fn read_tree(mut c: Reader, node: std.json.DocNode) -> Tree fails { mcgen.Unreadable } {
+    let logs = read_provider(mut c, mcgen.field_of(node, "trunk_provider")?)?
+    let trunk = read_trunk(mut c, mcgen.field_of(node, "trunk_placer")?)?
+    let leaves = read_provider(mut c, mcgen.field_of(node, "foliage_provider")?)?
+    let foliage = read_foliage(mcgen.field_of(node, "foliage_placer")?)?
+    let roots: Vec<Roots> = []
+    if node.get("root_placer") is .Some(v) { roots.push(read_roots(mut c, v)?) }
+    let size = read_tree_size(mcgen.field_of(node, "minimum_size")?)?
+    let decorators = read_tree_decorators(mut c, node, "decorators")?
+    let below = read_provider(mut c, mcgen.field_of(node, "below_trunk_provider")?)?
+    Tree { logs, leaves, below, trunk, foliage, roots, size, decorators, ignores_vines: bool_or(node, "ignore_vines", false)? }
+}
+
+fn read_fallen_tree(mut c: Reader, node: std.json.DocNode) -> FallenTree fails { mcgen.Unreadable } {
+    let logs = read_provider(mut c, mcgen.field_of(node, "trunk_provider")?)?
+    let stump = read_tree_decorators(mut c, node, "stump_decorators")?
+    FallenTree { logs, length: read_ints(node, "log_length", 0, 16)?, stump, lying: read_tree_decorators(mut c, node, "log_decorators")? }
+}
+
+/// What a tree has placed so far.
+struct TreeWork {
+    roots_set: PosSet,
+    logs_set: PosSet,
+    leaves_set: PosSet,
+    /// Every decoration, some more than once.
+    decorations: Vec<mcblock.Pos>,
+    bunches: Vec<Bunch>,
+    limbs: Vec<(mcblock.Pos, i32)>,
+    low: mcblock.Pos,
+    high: mcblock.Pos,
+    /// Roots, logs and leaves by height, for decorators.
+    roots: Vec<mcblock.Pos>,
+    logs: Vec<mcblock.Pos>,
+    leaves: Vec<mcblock.Pos>,
+    spare: Vec<mcblock.Pos>,
+    spots: Vec<mcblock.Pos>,
+    /// The box around the tree: whether a block's shape is up to date.
+    full: Vec<bool>,
+    queue: Vec<mcblock.Pos>,
+    next: Vec<mcblock.Pos>,
+}
+
+fn TreeWork.new() -> TreeWork {
+    TreeWork {
+        roots_set: PosSet.new(), logs_set: PosSet.new(), leaves_set: PosSet.new(), decorations: [], bunches: [], limbs: [],
+        low: mcblock.pos(0, 0, 0), high: mcblock.pos(0, 0, 0), roots: [], logs: [], leaves: [], spare: [], spots: [], full: [], queue: [], next: [],
+    }
+}
+
+fn TreeWork.start(mut w: TreeWork) {
+    // Java starts with new sets, whose order depends on how large they have grown.
+    w.roots_set = PosSet.new()
+    w.logs_set = PosSet.new()
+    w.leaves_set = PosSet.new()
+    w.decorations.clear()
+    w.bunches.clear()
+    w.low = mcblock.pos(i32.MAX, i32.MAX, i32.MAX)
+    w.high = mcblock.pos(i32.MIN, i32.MIN, i32.MIN)
+}
+
+fn TreeWork.reach(mut w: TreeWork, p: mcblock.Pos) {
+    w.low = mcblock.pos(min_i32(w.low.x, p.x), min_i32(w.low.y, p.y), min_i32(w.low.z, p.z))
+    w.high = mcblock.pos(max_i32(w.high.x, p.x), max_i32(w.high.y, p.y), max_i32(w.high.z, p.z))
+}
+
+fn put_tree(mut d: Decorator, p: mcblock.Pos, state: u32) { let _ = d.set(p, state, TREE_FLAGS) }
+
+const TREE_FLAGS: u32 = 19
+
+fn TreeWork.root(mut w: TreeWork, mut d: Decorator, p: mcblock.Pos, state: u32) {
+    let _ = w.roots_set.add(p)
+    w.reach(p)
+    put_tree(mut d, p, state)
+}
+
+fn TreeWork.trunk(mut w: TreeWork, mut d: Decorator, p: mcblock.Pos, state: u32) {
+    let _ = w.logs_set.add(p)
+    w.reach(p)
+    put_tree(mut d, p, state)
+}
+
+fn TreeWork.leaf(mut w: TreeWork, mut d: Decorator, p: mcblock.Pos, state: u32) {
+    let _ = w.leaves_set.add(p)
+    w.reach(p)
+    put_tree(mut d, p, state)
+}
+
+fn TreeWork.decorate(mut w: TreeWork, mut d: Decorator, p: mcblock.Pos, state: u32) {
+    w.decorations.push(p)
+    w.reach(p)
+    put_tree(mut d, p, state)
+}
+
+/// Lists what is placed by height, as a decorator's context does.
+fn TreeWork.sort(mut w: TreeWork) {
+    w.roots_set.by_height(mut w.roots, mut w.spare)
+    w.logs_set.by_height(mut w.logs, mut w.spare)
+    w.leaves_set.by_height(mut w.leaves, mut w.spare)
+}
+
+fn place_tree(f: Features, mut d: Decorator, q: Tree, p: mcblock.Pos) -> bool {
+    // A decorator may place another feature, so the buffers are taken out while this tree grows.
+    let w = std.mem.replace(mut d.s.tree, TreeWork.new())
+    w.start()
+    let done = grow_tree(f, mut d, mut w, q, p)
+    d.s.tree = move w
+    done
+}
+
+fn grow_tree(f: Features, mut d: Decorator, mut w: TreeWork, q: Tree, p: mcblock.Pos) -> bool {
+    let tall = q.trunk.base + d.int(q.trunk.rand_a + 1)
+    tall += d.int(q.trunk.rand_b + 1)
+    let height = q.foliage.height(mut d.r, tall)
+    let radius = q.foliage.width(mut d.r, tall - height)
+    let trunk = p
+    if q.roots.len() > 0 { trunk = p.off(0, draw_int(q.roots[0].offset, mut d.r), 0) }
+    let floor = d.l.w.min_y
+    if min_i32(p.y, trunk.y) < floor + 1 || max_i32(p.y, trunk.y) + tall + 1 > floor + d.l.w.height { return false }
+    let free = tree_room(d, q, tall, trunk)
+    if free < tall && (q.size.clipped < 0 || free < q.size.clipped) { return false }
+    if q.roots.len() > 0 && !place_roots(mut d, mut w, q.roots[0], p, trunk) { return false }
+    place_trunk(mut d, mut w, q, free, trunk)
+    for i in 0..w.bunches.len() {
+        let a = w.bunches[i]
+        place_foliage(mut d, mut w, q, a, height, radius)
+    }
+    if w.logs_set.len() == 0 && w.leaves_set.len() == 0 { return false }
+    if q.decorators.len() > 0 {
+        w.sort()
+        for one in q.decorators { decorate_tree(f, mut d, mut w, one) }
+    }
+    settle_tree(mut d, mut w)
+    true
+}
+
+/// `getMaxFreeTreeHeight`.
+fn tree_room(d: Decorator, q: Tree, tall: i32, p: mcblock.Pos) -> i32 {
+    for y in 0..tall + 2 {
+        let r = q.size.at(tall, y)
+        for x in 0 - r..r + 1 {
+            for z in 0 - r..r + 1 {
+                let state = d.at(p.off(x, y, z))
+                if !q.trunk.free(d.l.b, state) || !q.ignores_vines && d.l.b.of(state, mcblock.B_VINE) { return y - 2 }
+            }
+        }
+    }
+    tall
+}
+
+/// The box around everything a tree placed.
+@derive(Copy)
+struct TreeBox {
+    low: mcblock.Pos,
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+fn TreeBox.index(b: TreeBox, p: mcblock.Pos) -> Option<u64> {
+    let x = p.x - b.low.x
+    let y = p.y - b.low.y
+    let z = p.z - b.low.z
+    if x < 0 || y < 0 || z < 0 || x >= b.x || y >= b.y || z >= b.z { return .None }
+    .Some(((x * b.y + y) * b.z + z).to_u64())
+}
+
+fn TreeWork.fill(mut w: TreeWork, b: TreeBox, p: mcblock.Pos) {
+    if b.index(p) is .Some(i) { w.full[i] = true }
+}
+
+/// `updateLeaves` and `updateShapeAtEdge`: gives leaves their distance to a log, then lets blocks at the edge fit together.
+fn settle_tree(mut d: Decorator, mut w: TreeWork) {
+    let b = TreeBox { low: w.low, x: w.high.x - w.low.x + 1, y: w.high.y - w.low.y + 1, z: w.high.z - w.low.z + 1 }
+    w.full.clear()
+    for _ in 0..b.x * b.y * b.z { w.full.push(false) }
+    for i in 0..w.decorations.len() {
+        let p = w.decorations[i]
+        w.fill(b, p)
+    }
+    w.queue.clear()
+    w.roots_set.list_to(mut w.queue)
+    for i in 0..w.queue.len() {
+        let p = w.queue[i]
+        w.fill(b, p)
+    }
+    w.queue.clear()
+    w.logs_set.list_to(mut w.queue)
+    for i in 0..w.queue.len() {
+        let p = w.queue[i]
+        w.fill(b, p)
+    }
+    // The order within a distance doesn't matter: a leaf gets the least distance either way.
+    let distance: u32 = 1
+    while w.queue.len() > 0 {
+        w.next.clear()
+        for i in 0..w.queue.len() {
+            let p = w.queue[i]
+            for dir in 0u8..6 {
+                let near = p.at(dir)
+                let at = b.index(near) ?? continue
+                if w.full[at] { continue }
+                let state = d.at(near)
+                if d.l.b.tag(state, mcblock.T_PREVENTS_NEARBY_LEAF_DECAY) || !d.l.b.has(state, mcblock.P_DISTANCE) { continue }
+                if d.l.b.num(state, mcblock.P_DISTANCE) < distance { continue }
+                put_tree(mut d, near, d.l.b.with_num(state, mcblock.P_DISTANCE, distance))
+                w.full[at] = true
+                if distance + 1 < 7 { w.next.push(near) }
+            }
+        }
+        std.mem.swap(mut w.queue, mut w.next)
+        distance += 1
+    }
+    w.queue.clear()
+    w.leaves_set.list_to(mut w.queue)
+    for i in 0..w.queue.len() {
+        let p = w.queue[i]
+        w.fill(b, p)
+    }
+    update_edges(mut d, w.full, b, mcblock.UPDATE_ALL)
+}
+
+fn box_full(full: [bool], b: TreeBox, x: i32, y: i32, z: i32) -> bool { full[((x * b.y + y) * b.z + z).to_u64()] }
+
+/// `StructureTemplate.updateShapeAtEdge`: every face between a filled block and one that isn't, by axis Z, Y, X.
+fn update_edges(mut d: Decorator, full: [bool], b: TreeBox, flags: u32) {
+    for x in 0..b.x {
+        for y in 0..b.y {
+            let last = false
+            for z in 0..b.z + 1 {
+                let now = z != b.z && box_full(full, b, x, y, z)
+                if now && !last { update_edge(mut d, b.low.off(x, y, z), mcblock.NORTH, flags) }
+                if last && !now { update_edge(mut d, b.low.off(x, y, z - 1), mcblock.SOUTH, flags) }
+                last = now
+            }
+        }
+    }
+    for z in 0..b.z {
+        for x in 0..b.x {
+            let last = false
+            for y in 0..b.y + 1 {
+                let now = y != b.y && box_full(full, b, x, y, z)
+                if now && !last { update_edge(mut d, b.low.off(x, y, z), mcblock.DOWN, flags) }
+                if last && !now { update_edge(mut d, b.low.off(x, y - 1, z), mcblock.UP, flags) }
+                last = now
+            }
+        }
+    }
+    for y in 0..b.y {
+        for z in 0..b.z {
+            let last = false
+            for x in 0..b.x + 1 {
+                let now = x != b.x && box_full(full, b, x, y, z)
+                if now && !last { update_edge(mut d, b.low.off(x, y, z), mcblock.WEST, flags) }
+                if last && !now { update_edge(mut d, b.low.off(x - 1, y, z), mcblock.EAST, flags) }
+                last = now
+            }
+        }
+    }
+}
+
+fn update_edge(mut d: Decorator, p: mcblock.Pos, dir: u8, flags: u32) {
+    let near = p.at(dir)
+    let state = d.at(p)
+    let other = d.at(near)
+    let new = mcblock.update_shape(mut d.l, state, p, dir, near, other)
+    if new != state { let _ = d.set(p, new, flags & ~mcblock.UPDATE_NEIGHBORS) }
+    let new_other = mcblock.update_shape(mut d.l, other, near, mcblock.opposite(dir), p, new)
+    if new_other != other { let _ = d.set(near, new_other, flags & ~mcblock.UPDATE_NEIGHBORS) }
+}
+
+fn root_fits(d: Decorator, q: Roots, p: mcblock.Pos) -> bool {
+    let state = d.at(p)
+    tree_fits(d.l.b, state) || q.through.has(d.l.b.block(state))
+}
+
+/// `placeRoots`.
+fn place_roots(mut d: Decorator, mut w: TreeWork, q: Roots, p: mcblock.Pos, trunk: mcblock.Pos) -> bool {
+    for y in p.y..trunk.y {
+        if !root_fits(d, q, mcblock.pos(p.x, y, p.z)) { return false }
+    }
+    w.spots.clear()
+    w.spots.push(trunk.below())
+    for dir in mcblock.HORIZONTAL {
+        let start = w.spots.len()
+        if !find_roots(mut d, mut w.spots, q, trunk.at(dir), dir, trunk, start, 0) { return false }
+        w.spots.push(trunk.at(dir))
+    }
+    for i in 0..w.spots.len() {
+        let at = w.spots[i]
+        put_root(mut d, mut w, q, at)
+    }
+    true
+}
+
+/// `simulateRoots`.
+fn find_roots(mut d: Decorator, mut out: Vec<mcblock.Pos>, q: Roots, p: mcblock.Pos, dir: u8, trunk: mcblock.Pos, start: u64, layer: i32) -> bool {
+    if layer == q.length || (out.len() - start).to_i32() > q.length { return false }
+    let below = p.below()
+    let beside = p.at(dir)
+    let far = manhattan(p, trunk)
+    let one = below
+    let two = below
+    if far > q.width - 3 && far <= q.width {
+        if d.float() < q.skew { two = beside.below() }
+    } else if far <= q.width && !(d.float() < q.skew) {
+        if d.r.next_bool() { one = beside }
+    }
+    if root_fits(d, q, one) {
+        out.push(one)
+        if !find_roots(mut d, mut out, q, one, dir, trunk, start, layer + 1) { return false }
+    }
+    if two != below && root_fits(d, q, two) {
+        out.push(two)
+        if !find_roots(mut d, mut out, q, two, dir, trunk, start, layer + 1) { return false }
+    }
+    true
+}
+
+fn put_root(mut d: Decorator, mut w: TreeWork, q: Roots, p: mcblock.Pos) {
+    if q.muddy_in.has(d.l.b.block(d.at(p))) {
+        let state = pick(q.muddy, mut d, p)
+        w.root(mut d, p, d.wet_as(p, state))
+        return
+    }
+    if !root_fits(d, q, p) { return }
+    let state = pick(q.state, mut d, p)
+    w.root(mut d, p, d.wet_as(p, state))
+    if q.above.len() == 0 { return }
+    let above = p.above()
+    if d.float() < q.above_chance && d.empty(above) {
+        let top = pick(q.above[0], mut d, above)
+        w.root(mut d, above, d.wet_as(above, top))
+    }
+}
+
+fn over_ground(d: Decorator, p: mcblock.Pos) -> bool { d.sturdy(p.below(), mcblock.UP) }
+
+fn put_fallen_log(mut d: Decorator, q: FallenTree, p: mcblock.Pos, axis: u8) {
+    let state = pick(q.logs, mut d, p)
+    d.put(p, if axis == NO_AXIS { state } else { with_axis(d.l.b, state, axis) })
+    mark_above(mut d, p)
+}
+
+/// Decorates the logs in `w.logs_set`.
+fn decorate_logs(f: Features, mut d: Decorator, mut w: TreeWork, list: Vec<TreeDecorator>) {
+    if list.len() == 0 { return }
+    w.sort()
+    for one in list { decorate_tree(f, mut d, mut w, one) }
+}
+
+fn place_fallen_tree(f: Features, mut d: Decorator, q: FallenTree, p: mcblock.Pos) -> bool {
+    let w = std.mem.replace(mut d.s.tree, TreeWork.new())
+    w.start()
+    put_fallen_log(mut d, q, p, NO_AXIS)
+    let _ = w.logs_set.add(p)
+    decorate_logs(f, mut d, mut w, q.stump)
+    w.start()
+    let dir = draw_horizontal(mut d.r)
+    let length = draw_int(q.length, mut d.r) - 2
+    let at = p.far(dir, 2 + d.int(2)).above()
+    for _ in 0..6 {
+        if tree_fits(d.l.b, d.at(at)) && over_ground(d, at) { break }
+        at = at.below()
+    }
+    if fallen_fits(d, at, dir, length) {
+        for i in 0..length {
+            let log = at.far(dir, i)
+            put_fallen_log(mut d, q, log, mcblock.axis_of(dir))
+            let _ = w.logs_set.add(log)
+        }
+        decorate_logs(f, mut d, mut w, q.lying)
+    }
+    d.s.tree = move w
+    true
+}
+
+/// `canPlaceEntireFallenLog`.
+fn fallen_fits(d: Decorator, start: mcblock.Pos, dir: u8, length: i32) -> bool {
+    let gap: i32 = 0
+    for i in 0..length {
+        let at = start.far(dir, i)
+        if !tree_fits(d.l.b, d.at(at)) { return false }
+        if over_ground(d, at) { gap = 0 } else {
+            gap += 1
+            if gap > 2 { return false }
+        }
+    }
+    true
+}

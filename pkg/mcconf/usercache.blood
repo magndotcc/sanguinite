@@ -1,0 +1,221 @@
+namespace mcconf
+
+// usercache.json and eula.txt. Ported from Calcite (MIT).
+
+/// One player known in usercache.json.
+pub struct UserCacheEntry {
+    pub id: std.Uuid
+    pub name: str
+    pub expires_ms: i64
+}
+
+/// The player name cache from usercache.json, most recently used first.
+pub struct UserCache {
+    entries: Vec<UserCacheEntry>
+}
+
+/// The most entries usercache.json writes back, vanilla's GAMEPROFILES_MRU_LIMIT.
+pub const USER_CACHE_KEPT: u64 = 1000
+
+pub fn UserCache.new() -> UserCache {
+    UserCache { entries: Vec.new<UserCacheEntry>() }
+}
+
+/// Loads usercache.json strictly. A missing file is empty; malformed JSON, missing fields or an
+/// unparseable date is a clear error and the file is never overwritten.
+pub fn UserCache.load(path: str) -> UserCache needs { std.sys.Fs } fails { ConfError } {
+    let cache = UserCache.new()
+    let doc = read_json_doc(path)?
+    let doc = doc ?? return cache
+    let root = json_array_root(path, doc)?
+    let it = root.elems()
+    while it.next(root) is .Some(elem) {
+        if !elem.is_object() {
+            fail ConfError { kind: .Malformed, path: path.clone(), message: "${path}: usercache entry is not an object" }
+        }
+        let uuid_text = json_obj_str(path, elem, "uuid", "usercache")? ?? fail ConfError { kind: .Invalid, path: path.clone(), message: "${path}: usercache entry has no uuid" }
+        let name = json_obj_str(path, elem, "name", "usercache")? ?? fail ConfError { kind: .Invalid, path: path.clone(), message: "${path}: usercache entry has no name" }
+        let expires_text = json_obj_str(path, elem, "expiresOn", "usercache")? ?? fail ConfError { kind: .Invalid, path: path.clone(), message: "${path}: usercache entry has no expiresOn" }
+        let id = parse_uuid_required(path, uuid_text, "usercache")?
+        let expires = parse_list_date(expires_text) ?? fail ConfError { kind: .Invalid, path: path.clone(), message: "${path}: invalid usercache expiresOn \"${expires_text}\"" }
+        cache.entries.push(UserCacheEntry { id: id, name: name, expires_ms: expires })
+    }
+    cache
+}
+
+pub fn UserCache.len(c: UserCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn UserCache.entries(c: UserCache) -> Vec<UserCacheEntry> {
+    let out = Vec.with_capacity<UserCacheEntry>(c.entries.len())
+    for e in c.entries {
+        out.push(copy_cache_entry(e))
+    }
+    out
+}
+
+/// Whether a usercache entry is expired at `now_ms`: vanilla forgets an entry at its expiry.
+pub fn cache_entry_expired(e: UserCacheEntry, now_ms: i64) -> bool {
+    now_ms >= e.expires_ms
+}
+
+/// Looks up a player by name, ignoring ASCII case, skipping expired entries.
+pub fn UserCache.by_name(c: UserCache, name: str, now_ms: i64) -> Option<UserCacheEntry> {
+    for e in c.entries {
+        if same_name_ci(e.name, name) && !cache_entry_expired(e, now_ms) {
+            return .Some(copy_cache_entry(e))
+        }
+    }
+    .None
+}
+
+/// Looks up a player by UUID, skipping expired entries.
+pub fn UserCache.by_uuid(c: UserCache, id: std.Uuid, now_ms: i64) -> Option<UserCacheEntry> {
+    for e in c.entries {
+        if e.id == id && !cache_entry_expired(e, now_ms) {
+            return .Some(copy_cache_entry(e))
+        }
+    }
+    .None
+}
+
+/// Adds a player with an explicit expiry, moving any entry with the same name (any case) out of
+/// the way and putting this one first as most recently used.
+pub fn UserCache.add(mut c: UserCache, id: std.Uuid, name: str, expires_ms: i64) {
+    let kept = Vec.new<UserCacheEntry>()
+    for e in c.entries {
+        if !same_name_ci(e.name, name) {
+            kept.push(copy_cache_entry(e))
+        }
+    }
+    c.entries = kept
+    c.entries.reverse()
+    c.entries.push(UserCacheEntry { id: id, name: name.clone(), expires_ms: expires_ms })
+    c.entries.reverse()
+}
+
+/// Adds a player with an expiry one calendar month from `now_ms`, in the fixed offset
+/// `offset_seconds` east of UTC.
+pub fn UserCache.add_now(mut c: UserCache, id: std.Uuid, name: str, now_ms: i64, offset_seconds: i64) {
+    c.add(id, name, month_later_at(now_ms, offset_seconds))
+}
+
+/// Removes every entry with `id`, answering whether any was removed.
+pub fn UserCache.remove_uuid(mut c: UserCache, id: std.Uuid) -> bool {
+    let kept = Vec.new<UserCacheEntry>()
+    let removed = false
+    for e in c.entries {
+        if e.id == id {
+            removed = true
+        } else {
+            kept.push(copy_cache_entry(e))
+        }
+    }
+    c.entries = kept
+    removed
+}
+
+/// Removes every entry with `name` (ignoring ASCII case).
+pub fn UserCache.remove_name(mut c: UserCache, name: str) -> bool {
+    let kept = Vec.new<UserCacheEntry>()
+    let removed = false
+    for e in c.entries {
+        if same_name_ci(e.name, name) {
+            removed = true
+        } else {
+            kept.push(copy_cache_entry(e))
+        }
+    }
+    c.entries = kept
+    removed
+}
+
+/// Removes entries expired at `now_ms`, answering how many were removed.
+pub fn UserCache.prune_expired(mut c: UserCache, now_ms: i64) -> u64 {
+    let kept = Vec.with_capacity<UserCacheEntry>(c.entries.len())
+    let removed: u64 = 0
+    for e in c.entries {
+        if cache_entry_expired(e, now_ms) {
+            removed += 1
+        } else {
+            kept.push(copy_cache_entry(e))
+        }
+    }
+    c.entries = kept
+    removed
+}
+
+/// Saves usercache.json atomically: compact JSON, up to 1000 most recent entries, dates in
+/// vanilla's format at `offset_seconds` east of UTC.
+pub fn UserCache.save(c: UserCache, path: str, offset_seconds: i64) needs { std.sys.Fs } fails { ConfError } {
+    let out = "["
+    let n = if c.entries.len() > USER_CACHE_KEPT { USER_CACHE_KEPT } else { c.entries.len() }
+    for i in 0..n {
+        if i > 0 {
+            out.push(",")
+        }
+        let e = c.entries[i]
+        out.push("{\"uuid\":")
+        out.push(json_quote(e.id.text()))
+        out.push(",\"name\":")
+        out.push(json_quote(e.name))
+        out.push(",\"expiresOn\":")
+        out.push(json_quote(format_list_date(e.expires_ms, offset_seconds)))
+        out.push("}")
+    }
+    out.push("]")
+    write_atomic_text(path, out)?
+}
+
+priv fn copy_cache_entry(e: UserCacheEntry) -> UserCacheEntry {
+    UserCacheEntry { id: e.id, name: e.name.clone(), expires_ms: e.expires_ms }
+}
+
+// ---- eula.txt ----
+
+/// Mojang's EULA, vanilla's CommonLinks.EULA.
+pub const EULA_LINK: str = "https://aka.ms/MinecraftEULA"
+
+/// What eula.txt said.
+@derive(Copy)
+pub struct Eula {
+    /// Whether it says `eula=true` in any case.
+    pub agreed: bool
+    /// Whether the file existed.
+    pub existed: bool
+}
+
+/// Reads eula.txt. Missing gives agreed=false; malformed properties fail clearly and the file is
+/// never overwritten.
+pub fn load_eula(path: str) -> Eula needs { std.sys.Fs } fails { ConfError } {
+    let existed = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ConfError { kind: .Io, path: path.clone(), message: "failed to check ${path}" },
+    }
+    if !existed {
+        return Eula { agreed: false, existed: false }
+    }
+    let p = load_properties_file(path)?
+    Eula { agreed: prop_bool(p, "eula", false), existed: true }
+}
+
+/// eula.txt as vanilla's saveDefaults writes a first start, with eula=false. Nothing in this
+/// package ever writes eula=true.
+pub fn default_eula_text(date: str) -> str {
+    let p = Properties.new()
+    p.set("eula", "false")
+    p.store(.Some("By changing the setting below to TRUE you are indicating your agreement to our EULA (${EULA_LINK})."), date)
+}
+
+/// Writes the default eula=false file only when none exists, answering whether it wrote one.
+/// Never writes eula=true and never overwrites an existing file.
+pub fn write_eula_default(path: str, date: str) -> bool needs { std.sys.Fs } fails { ConfError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ConfError { kind: .Io, path: path.clone(), message: "failed to check ${path}" },
+    }
+    if exists {
+        return false
+    }
+    write_atomic_text(path, default_eula_text(date))?
+    true
+}

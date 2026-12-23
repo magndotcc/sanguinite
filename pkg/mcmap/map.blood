@@ -1,0 +1,311 @@
+// A map as the server keeps it while it runs (`MapItemSavedData`): its picture, its marks and who carries it.
+namespace mcmap
+
+/// A map's width and height.
+pub const SIZE: u64 = 128
+/// How many counted marks a map has when it takes no more banners.
+pub const MOST_MARKS: i32 = 256
+
+/// A place in the world.
+@derive(Copy, Eq)
+pub struct Pos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// A banner as the world has it.
+pub struct BannerSeen {
+    /// The dye.
+    pub color: u8
+    pub name: Option<mctext.Component>
+}
+
+struct Banner {
+    pos: Pos
+    color: u8
+    name: Option<mctext.Component>
+    // The name as it is sent, by which names are compared.
+    sent: Option<Vec<u8>>
+}
+
+@derive(Copy, Eq)
+struct Frame {
+    pos: Pos
+    rotation: i32
+    entity: i32
+}
+
+/// Someone who carries the map or sees it in a frame, with what they haven't been told yet.
+struct Holder {
+    player: i32
+    name: str
+    // Whether something of the picture changed, and between which spots.
+    painted: bool
+    from_x: i32
+    from_y: i32
+    to_x: i32
+    to_y: i32
+    marked: bool
+    tick: i32
+    step: i32
+}
+
+/// A map. Players are known by any numbers the server likes, such as their entities'.
+pub struct Map {
+    pub dimension: str
+    pub center_x: i32
+    pub center_z: i32
+    /// How often it was zoomed out, 0 to 4.
+    pub scale: i8
+    pub locked: bool
+    /// Whether it shows who carries it, and whether however far away.
+    pub tracks: bool
+    pub unlimited: bool
+    /// Whether it must be saved. The saver clears it, and `Maps.add` sets it.
+    pub dirty: bool
+    // The picture, row by row.
+    colors: Vec<u8>
+    marks: mccoll.LinkedMap<str, Mark>
+    banners: mccoll.HashMap<str, Banner>
+    frames: mccoll.HashMap<str, Frame>
+    counted: i32
+    holders: Vec<Holder>
+    in_nether: bool
+}
+
+/// What a map asks about players.
+pub trait MapPeople {
+    /// Where a player is and looks, none once they are gone (`isRemoved`).
+    fn seen(w: Self, player: i32) -> Option<Person>
+    /// Whether the player is in the dimension of this name.
+    fn is_in(w: Self, player: i32, dimension: str) -> bool
+    /// Whether the player's inventory, hands and all, has a filled map with this number.
+    fn carries(w: Self, player: i32, map: i32) -> bool
+    /// Whether they wear something of the item tag `map_invisibility_equipment`, hands not counted.
+    fn hides(w: Self, player: i32) -> bool
+}
+
+/// Where a player is and looks.
+@derive(Copy)
+pub struct Person {
+    pub x: f64
+    pub z: f64
+    pub yaw: f32
+}
+
+/// The frame a map is shown in.
+@derive(Copy)
+pub struct FrameSeen {
+    pub pos: Pos
+    /// `get2DDataValue` of where the frame looks: 0 south, 1 west, 2 north, 3 east, -1 up or down.
+    pub facing: i32
+    pub entity: i32
+}
+
+/// A mark that a map's item carries itself, such as a structure (`minecraft:map_decorations`).
+pub struct ItemMark {
+    pub key: str
+    pub kind: u8
+    pub x: f64
+    pub z: f64
+    pub rotation: f32
+}
+
+fn Map.bare(dimension: str, center_x: i32, center_z: i32, scale: i8, tracks: bool, unlimited: bool, locked: bool) -> Map {
+    Map {
+        dimension: dimension.clone(), center_x, center_z, scale, locked, tracks, unlimited, dirty: false, colors: Vec.filled(SIZE * SIZE, 0u8)
+        marks: mccoll.LinkedMap.new(), banners: mccoll.HashMap.new(), frames: mccoll.HashMap.new(), counted: 0, holders: []
+        in_nether: dimension == "minecraft:the_nether"
+    }
+}
+
+/// A new map around a place (`createFresh`): maps of one scale lie side by side. `dimension` is a full name.
+@overflow(wrap)
+pub fn Map.fresh(dimension: str, x: f64, z: f64, scale: i8, tracks: bool, unlimited: bool) -> Map {
+    let size = 128 * (1i32 << scale.to_i32())
+    let ax = floor_int((x + 64.0) / size.to_f64())
+    let az = floor_int((z + 64.0) / size.to_f64())
+    Map.bare(dimension, ax * size + size / 2 - 64, az * size + size / 2 - 64, scale, tracks, unlimited, false)
+}
+
+/// A copy that no longer changes, made with a glass pane.
+pub fn Map.lock(m: Map) -> Map {
+    let c = Map.bare(m.dimension, m.center_x, m.center_z, m.scale, m.tracks, m.unlimited, true)
+    c.banners.reserve(m.banners.len())
+    let b = m.banners.cursor()
+    while m.banners.advance(mut b) { let _ = c.banners.insert(m.banners.entries[b.at].key.clone(), m.banners.entries[b.at].val.clone()) }
+    let k = m.marks.cursor()
+    while m.marks.advance(mut k) { let _ = c.marks.insert(m.marks.map.entries[k.at].key.clone(), m.marks.map.entries[k.at].val.clone()) }
+    c.counted = m.counted
+    c.colors = m.colors.clone()
+    c
+}
+
+/// An empty map of the next scale around the same place, made with paper.
+pub fn Map.zoom_out(m: Map) -> Map {
+    Map.fresh(m.dimension, m.center_x.to_f64(), m.center_z.to_f64(), std.num.clamp(m.scale + 1, 0, 4), m.tracks, m.unlimited)
+}
+
+/// The colour at a spot, 0 to 127 each way.
+pub fn Map.color(m: Map, x: u64, y: u64) -> u8 { m.colors[x + y * SIZE] }
+
+/// The marks, in the order clients get them.
+pub fn Map.marks(m: Map) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let k = m.marks.cursor()
+    while m.marks.advance(mut k) { out.push(m.marks.map.entries[k.at].val.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------- the picture
+
+/// Paints a spot, 0 to 127 each way, even with the colour it has.
+pub fn Map.paint(mut m: Map, x: i32, y: i32, color: u8) {
+    m.colors[(x + y * 128).to_u64()] = color
+    m.dirty = true
+    for h in mut m.holders { h.see_paint(x, y) }
+}
+
+fn Map.repaint(mut m: Map, x: i32, y: i32, color: u8) -> bool {
+    if m.colors[(x + y * 128).to_u64()] == color { return false }
+    m.paint(x, y, color)
+    true
+}
+
+priv fn Holder.see_paint(mut h: Holder, x: i32, y: i32) {
+    if h.painted {
+        if x < h.from_x { h.from_x = x }
+        if y < h.from_y { h.from_y = y }
+        if x > h.to_x { h.to_x = x }
+        if y > h.to_y { h.to_y = y }
+        return
+    }
+    h.painted = true
+    h.from_x = x
+    h.from_y = y
+    h.to_x = x
+    h.to_y = y
+}
+
+// ---------------------------------------------------------------- the marks
+
+fn Map.see_marks(mut m: Map) { for h in mut m.holders { h.marked = true } }
+
+fn Map.unmark(mut m: Map, key: str) {
+    if m.marks.remove(key) is .Some(old) { if mark_counts(old.kind) { m.counted -= 1 } }
+    m.see_marks()
+}
+
+// `addDecoration`; `time` is that of the world, none while the map is read from its file.
+fn Map.mark(mut m: Map, kind: u8, time: Option<i64>, key: str, x: f64, z: f64, degrees: f64, name: Option<Vec<u8>>) {
+    let scale = (1i32 << m.scale.to_i32()).to_f32()
+    let dx = (x - m.center_x.to_f64()).to_f32() / scale
+    let dy = (z - m.center_z.to_f64()).to_f32() / scale
+    let shown = kind
+    if !inside(dx, dy) {
+        if kind == PLAYER {
+            if dx.abs() < 320.0f32 && dy.abs() < 320.0f32 { shown = PLAYER_OFF_MAP }
+            else if m.unlimited { shown = PLAYER_OFF_LIMITS }
+            else { m.unmark(key); return }
+        } else if !m.unlimited { m.unmark(key); return }
+    }
+    let now = Mark { kind: shown, x: on_map(dx), y: on_map(dy), rot: turned(degrees, if m.in_nether { time } else { .None }), name: name.clone() }
+    if m.marks.find(key) is .Some(at) {
+        let old: view Mark = m.marks.map.entries[at].val
+        if old.same(now) { return }
+        if mark_counts(old.kind) { m.counted -= 1 }
+    }
+    if mark_counts(shown) { m.counted += 1 }
+    let _ = m.marks.insert(key.clone(), now)
+    m.see_marks()
+}
+
+fn frame_mark(entity: i32) -> str { "frame-$entity" }
+fn key_of(what: str, p: Pos) -> str { "$what-${p.x},${p.y},${p.z}" }
+
+fn Map.holder(mut m: Map, player: i32, name: str) -> u64 {
+    for i in 0..m.holders.len() { if m.holders[i].player == player { return i } }
+    m.holders.push(Holder {
+        player, name: name.clone(), painted: true, from_x: 0, from_y: 0, to_x: 127, to_y: 127, marked: true, tick: 0, step: 0
+    })
+    m.holders.len() - 1
+}
+
+/// What a map does each tick for each player who has it somewhere in the inventory, and every ten ticks for each
+/// player who sees it in a frame (`tickCarriedBy`). `id` is the map's number, `name` the player's plain name,
+/// `on_item` what the map's item marks itself, and `time` the world's game time.
+pub fn Map.tick<P: MapPeople>(
+    mut m: Map, w: P, id: i32, player: i32, name: str, frame: Option<FrameSeen>, on_item: [ItemMark], time: i64
+) {
+    let _ = m.holder(player, name)
+    if !MapPeople.carries(w, player, id) { m.unmark(name) }
+    let i: u64 = 0
+    while i < m.holders.len() {
+        let other = m.holders[i].player
+        let shown = m.holders[i].name.clone()
+        let there = MapPeople.seen(w, other)
+        if there is .Some(at) && (frame.is_some() || MapPeople.carries(w, other, id)) {
+            if frame.is_none() && m.tracks && MapPeople.is_in(w, other, m.dimension) { m.mark(PLAYER, .Some(time), shown, at.x, at.z, at.yaw.to_f64(), .None) }
+        } else {
+            // The next one is skipped this time, as in vanilla.
+            let _ = m.holders.try_remove(i)
+            m.unmark(shown)
+        }
+        if other != player && MapPeople.hides(w, other) { m.unmark(shown) }
+        i += 1
+    }
+    if frame is .Some(f) && m.tracks {
+        let key = key_of("frame", f.pos)
+        if m.frames.get_cloned(key) is .Some(old) { if old.entity != f.entity { m.unmark(frame_mark(old.entity)) } }
+        let now = Frame { pos: f.pos, rotation: f.facing * 90, entity: f.entity }
+        m.mark(FRAME, .Some(time), frame_mark(f.entity), f.pos.x.to_f64(), f.pos.z.to_f64(), now.rotation.to_f64(), .None)
+        if m.frames.insert(key, now) != .Some(now) { m.dirty = true }
+    }
+    for x in on_item { if !m.marks.contains(x.key) { m.mark(x.kind, .Some(time), x.key, x.x, x.z, x.rotation.to_f64(), .None) } }
+}
+
+/// The map was taken out of a frame, or the frame is gone.
+pub fn Map.leave_frame(mut m: Map, pos: Pos, entity: i32) {
+    m.unmark(frame_mark(entity))
+    let _ = m.frames.remove(key_of("frame", pos))
+    m.dirty = true
+}
+
+// ---------------------------------------------------------------- banners
+
+fn sent_name(name: Option<mctext.Component>) -> Option<Vec<u8>> {
+    let n = name?
+    match try { n.to_nbt_bytes()? } { .Ok(b) => .Some(b), .Err(_) => .None }
+}
+
+/// Marks the banner at `pos`, or takes its mark away, when someone uses the map on it. `seen` is the banner there.
+/// False when nothing happens, because it is off the map or the map is full.
+pub fn Map.toggle_banner(mut m: Map, pos: Pos, seen: Option<BannerSeen>, time: i64) -> bool {
+    let x = pos.x.to_f64() + 0.5
+    let z = pos.z.to_f64() + 0.5
+    let scale = (1i32 << m.scale.to_i32()).to_f64()
+    let dx = (x - m.center_x.to_f64()) / scale
+    let dy = (z - m.center_z.to_f64()) / scale
+    if !(dx >= -63.0 && dy >= -63.0 && dx <= 63.0 && dy <= 63.0) { return false }
+    let b = match seen { .Some(b) => b, .None => return false }
+    let key = key_of("banner", pos)
+    let sent = sent_name(b.name)
+    if m.banners.get_view(key) is .Some(old) {
+        if old.color == b.color && old.sent == sent {
+            let _ = m.banners.remove(key)
+            m.unmark(key)
+            m.dirty = true
+            return true
+        }
+    }
+    if m.counted > MOST_MARKS { return false }
+    m.mark(BANNERS + b.color, .Some(time), key, x, z, 180.0, sent)
+    let _ = m.banners.insert(key, Banner { pos, color: b.color, name: b.name.clone(), sent })
+    m.dirty = true
+    true
+}
+
+impl std.Default for Pos { fn default() -> Pos { Pos { x: 0, y: 0, z: 0 } } }
+impl std.Default for Banner { fn default() -> Banner { Banner { pos: Pos.default(), color: 0, name: .None, sent: .None } } }
+impl std.Default for Frame { fn default() -> Frame { Frame { pos: Pos.default(), rotation: 0, entity: 0 } } }

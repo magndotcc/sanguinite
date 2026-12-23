@@ -1,0 +1,388 @@
+// Material rules run over a whole column at once. Vanilla asks its rules about one block at a time;
+// here a rule gets a set of heights and a condition says which of them it holds for. Each block gets
+// what `apply_rule` gives it.
+namespace mcgen
+
+/// Rock of one column with nothing else in it, by places from the volume's bottom, both ends in it.
+@derive(Copy)
+struct Rock {
+    top: i32
+    bottom: i32
+    /// A block's depth below the surface plus its place, the same all along the rock.
+    lead: i32
+    /// The place of the rock's lowest block, or `WAY_BELOW_MIN_Y` if it goes on to the bottom.
+    ceiling: i32
+    water: i32
+}
+
+/// The heights of a column that have one biome.
+@derive(Copy)
+struct BiomeRows {
+    biome: u16
+    rows: Rows
+}
+
+/// A worker's own for the rules' columns.
+struct ColumnWork {
+    /// The column's rock from the top down.
+    rock: Vec<Rock>
+    /// By place: the block the rules gave, `NO_BLOCK` for none.
+    given: Vec<u16>
+    biomes: Vec<BiomeRows>
+    /// The first place of the part being done.
+    base: i32
+    /// By condition: where it holds in the column part `held_part`.
+    held: Vec<Rows>
+    held_part: Vec<u32>
+    part: u32
+    /// By density function: the places its values above 0 are between, both in it.
+    reach: Vec<(i32, i32)>
+}
+
+fn ColumnWork.new() -> ColumnWork { ColumnWork { rock: [], given: [], biomes: [], base: 0, held: [], held_part: [], part: 0, reach: [] } }
+
+/// Forgets the last chunk.
+fn WorldGen.start_columns(g: WorldGen, mut w: GenWorker, height: u64) {
+    let n = g.rules.tests.len()
+    if w.work.held.len() != n {
+        w.work.held = Vec.filled(n, NO_ROWS)
+        w.work.held_part = Vec.filled(n, 0u32)
+    }
+    std.slice.fill(mut w.work.held_part, 0u32)
+    w.work.part = 0
+    if w.work.given.len() < height { w.work.given = Vec.filled(height, NO_BLOCK) }
+    w.work.reach.clear()
+    for i in 0..g.rules.densities.len() {
+        let d = g.rules.densities[i]
+        let reach = (0i32, i32.MAX)
+        if d.first && !d.flat {
+            reach = (0, -1)
+            if w.rule.parts[i] is .Some(part) {
+                let up = part.min_y - w.rule.volume.min_y
+                let r = reach_of(w.rule.sampled[i], part.size_y.to_u64())
+                reach = (r.0 + up, r.1 + up)
+            }
+        }
+        w.work.reach.push(reach)
+    }
+}
+
+/// The places between which some column has a value that isn't at most 0.
+fn reach_of(values: [f32], height: u64) -> (i32, i32) {
+    let low = height
+    let high: u64 = 0
+    let at: u64 = 0
+    while at < values.len() {
+        let column = values[at..at + height]
+        let i: u64 = 0
+        while i < low && column[i] <= 0.0 { i += 1 }
+        low = i
+        let k = height
+        while k > high && column[k - 1] <= 0.0 { k -= 1 }
+        high = k
+        at += height
+    }
+    (low.to_i32(), high.to_i32() - 1)
+}
+
+/// Finds a column's rock in its noise, from the place `top` down.
+fn ColumnWork.find_rock(mut s: ColumnWork, noise: [u16], top: i32, min_y: i32) {
+    s.rock.clear()
+    let above: i32 = 0
+    let water = i32.MIN
+    let y = top
+    while y >= 0 {
+        let base = y & -ROWS
+        let (rock, air) = sorted_rows(noise[base.to_u64()..y.to_u64() + 1], NO_BLOCK)
+        while y >= base {
+            let next = base + rock.last(y - base)
+            // What's between is air and fluid: only what's below the last air counts.
+            if next < y {
+                let gap = air.next(next + 1 - base) + base
+                if gap <= y {
+                    above = 0
+                    water = if gap > next + 1 { min_y + gap } else { i32.MIN }
+                } else if water == i32.MIN {
+                    water = min_y + y + 1
+                }
+            }
+            y = next
+            if y < base { break }
+            let last = y
+            while last >= base && rock.has(last - base) {
+                let k = last - base
+                let hole = (~rock.words[(k >> 6).to_u64() & 7] & (u64.MAX >> (63 - (k & 63)).to_u64()))
+                last = if hole == 0 { base + (k & -64) - 1 } else { base + (k & -64) + 63 - hole.leading_zeros().to_i32() }
+            }
+            let bottom = last + 1
+            // Rock that goes on in the part below is one with it.
+            let more = last < base && last >= 0
+            while more && last >= 0 && noise[last.to_u64()] == NO_BLOCK { last -= 1 }
+            bottom = last + 1
+            s.rock.push(Rock { top: y, bottom: bottom, lead: above + 1 + y, ceiling: if last < 0 { WAY_BELOW_MIN_Y } else { bottom }, water: water })
+            above += y - last
+            y = last
+        }
+    }
+}
+
+/// Sorts a column part's heights, `n` of them, by biome.
+fn ColumnWork.sort_biomes(mut s: ColumnWork, c: GenChunk, x: i32, z: i32, min_y: i32, n: i32) {
+    s.biomes.clear()
+    let column = (z << 4 | x).to_u64()
+    let i: i32 = 0
+    while i < n {
+        let at = min_y + i - c.min_y
+        // As many as are left of the section.
+        let k = least(16 - (at & 15), n - i)
+        if at < 0 || at >= c.height {
+            s.add_biome(c.biome_at(x, min_y + i, z), i, i)
+            i += 1
+            continue
+        }
+        let section: view SectionBiomes = c.biomes[(at >> 4).to_u64()]
+        if section.all != NO_BIOME {
+            s.add_biome(section.all, i, i + k - 1)
+        } else {
+            let from: i32 = 0
+            let b = section.blocks[(at & 15).to_u64() << 8 | column]
+            for j in 1..k {
+                let other = section.blocks[((at & 15) + j).to_u64() << 8 | column]
+                if other == b { continue }
+                s.add_biome(b, i + from, i + j - 1)
+                from = j
+                b = other
+            }
+            s.add_biome(b, i + from, i + k - 1)
+        }
+        i += k
+    }
+}
+
+fn ColumnWork.add_biome(mut s: ColumnWork, biome: u16, from: i32, to: i32) {
+    let rows = rows_between(from, to)
+    for i in 0..s.biomes.len() {
+        if s.biomes[i].biome == biome {
+            s.biomes[i].rows = s.biomes[i].rows.or(rows)
+            return
+        }
+    }
+    s.biomes.push(BiomeRows { biome: biome, rows: rows })
+}
+
+/// Runs the rules over all of a column's rock, up to the place `top`: what they give is in `work.given`.
+fn WorldGen.give_column(g: WorldGen, mut w: GenWorker, c: GenChunk, v: Volume, from: u64, top: i32) fails { Thrown } {
+    w.work.find_rock(w.noise[from..from + (top + 1).to_u64()], top, v.min_y)
+    if w.work.rock.len() == 0 { return }
+    let base: i32 = 0
+    while base <= top {
+        let n = least(ROWS, top + 1 - base)
+        w.work.base = base
+        w.work.part += 1
+        let rock = NO_ROWS
+        for r in w.work.rock { rock = rock.or(rows_between(r.bottom - base, r.top - base)) }
+        w.work.sort_biomes(c, w.rule.x & 15, w.rule.z & 15, v.min_y + base, n)
+        for i in 0..w.work.biomes.len() {
+            let b = w.work.biomes[i]
+            let left = b.rows.and(rock)
+            if left.is_empty() { continue }
+            let root = g.rules.by_biome[b.biome.to_u64()]
+            if root != NO_RULE { g.run_rule(mut w, c, root, mut left)? }
+            w.work.put(left, NO_BLOCK)
+        }
+        base += ROWS
+    }
+}
+
+/// Gives the blocks at some heights.
+fn ColumnWork.put(mut s: ColumnWork, rows: Rows, state: u16) {
+    let y = rows.next(0)
+    while y < ROWS {
+        let end = rows.next_gap(y)
+        std.slice.fill(mut s.given[(s.base + y).to_u64()..(s.base + end).to_u64()], state)
+        y = rows.next(end)
+    }
+}
+
+/// Runs a rule over the heights `left`, and leaves in it those it gives no block.
+fn WorldGen.run_rule(g: WorldGen, mut w: GenWorker, c: GenChunk, at: u32, mut left: Rows) fails { Thrown } {
+    let rule = g.rules.rules[at.to_u64()]
+    match rule.op {
+        .Block => {
+            w.work.put(left, rule.state)
+            left = NO_ROWS
+        }
+        .Bands => {
+            let y = left.next(0)
+            while y < ROWS {
+                w.work.given[(w.work.base + y).to_u64()] = g.band(w.rule.x, w.rule.volume.min_y + w.work.base + y, w.rule.z)?
+                y = left.next(y + 1)
+            }
+            left = NO_ROWS
+        }
+        .Sequence => {
+            for i in rule.first..rule.first + rule.count {
+                g.run_rule(mut w, c, g.rules.lists[i.to_u64()], mut left)?
+                if left.is_empty() { return }
+            }
+        }
+        .Condition => {
+            let holds = g.rows_where(mut w, c, rule.cond, left)?
+            if holds.is_empty() { return }
+            left = left.without(holds)
+            g.run_rule(mut w, c, rule.first, mut holds)?
+            left = left.or(holds)
+        }
+        .Ore => g.run_ore(mut w, g.rules.ores[rule.cond.to_u64()], mut left)?
+    }
+}
+
+@inline
+fn all_rows(holds: bool) -> Rows { if holds { Rows { words: [u64.MAX; 8] } } else { NO_ROWS } }
+
+/// Which of the heights `among` a condition holds for.
+@overflow(wrap)
+fn WorldGen.rows_where(g: WorldGen, mut w: GenWorker, c: GenChunk, cond: u32, among: Rows) -> Rows fails { Thrown } {
+    let at = cond
+    let turned = false
+    while g.rules.tests[at.to_u64()].op == .Not {
+        at = g.rules.tests[at.to_u64()].at
+        turned = !turned
+    }
+    let t = g.rules.tests[at.to_u64()]
+    let first = w.rule.volume.min_y + w.work.base
+    let rows = NO_ROWS
+    match t.op {
+        .Steep => rows = all_rows(w.rule.gradient_x <= -4 || w.rule.gradient_z >= 4)
+        .Hole => rows = all_rows(w.rule.surface_depth <= 0)
+        .AboveSurface => rows = rows_from(g.min_surface_level(mut w)?.to_i64() - first.to_i64())
+        .YAbove | .Water | .StoneDepth => {
+            if w.work.held_part[at.to_u64()] != w.work.part {
+                w.work.held[at.to_u64()] = g.rows_by_rock(mut w, t, first)
+                w.work.held_part[at.to_u64()] = w.work.part
+            }
+            rows = w.work.held[at.to_u64()]
+        }
+        .Noise => {
+            if t.flag {
+                rows = g.rows_asked(mut w, c, at, among)?
+            } else {
+                let value = g.flat_noise(mut w, t.at)
+                rows = all_rows(value >= t.f && value <= t.g)
+            }
+        }
+        .Gradient => {
+            // All of them hold up to `a`, and none from `b` on if that's higher.
+            let sure = rows_between(0, clamp_row(t.a.to_i64() - first.to_i64()))
+            let maybe = among.without(sure)
+            if t.b > t.a { maybe = maybe.and(rows_between(0, clamp_row(t.b.to_i64() - 1 - first.to_i64()))) } else { maybe = NO_ROWS }
+            rows = if maybe.is_empty() { sure } else { sure.or(g.rows_asked(mut w, c, at, maybe)?) }
+        }
+        .Temperature | .Biome | .Not => rows = g.rows_asked(mut w, c, at, among)?
+    }
+    if turned { among.without(rows) } else { among.and(rows) }
+}
+
+@inline
+fn clamp_row(y: i64) -> i32 { if y < -1 { -1 } else if y > ROWS.to_i64() { ROWS } else { y.to_i32() } }
+
+/// The heights from a place up.
+@inline
+fn rows_from(y: i64) -> Rows { rows_between(clamp_row(y), ROWS - 1) }
+
+/// A condition on where a block is in its rock, solved for the height in each rock of the column.
+@overflow(wrap)
+fn WorldGen.rows_by_rock(g: WorldGen, mut w: GenWorker, t: TestNode, first: i32) -> Rows {
+    let base = w.work.base
+    let min_y = first - base
+    let rows = NO_ROWS
+    if t.op == .StoneDepth {
+        let depth = g.stone_depth(mut w, t).to_i64()
+        for r in w.work.rock {
+            let low = r.bottom.to_i64()
+            let high = r.top.to_i64()
+            // Down from the surface a block's depth is `lead - place`; up from the ceiling, `place - ceiling + 1`.
+            if t.at == 0 { high = least_i64(high, depth + r.ceiling.to_i64() - 1) } else { low = most_i64(low, r.lead.to_i64() - depth) }
+            rows = rows.or(rows_between(clamp_row(low - base.to_i64()), clamp_row(high - base.to_i64())))
+        }
+        return rows
+    }
+    let limit = t.a + w.rule.surface_depth * t.b
+    if t.op == .YAbove && !t.flag { return rows_from(limit.to_i64() - first.to_i64()) }
+    for r in w.work.rock {
+        let low = r.bottom.to_i64()
+        let past = limit
+        if t.op == .Water {
+            if r.water == i32.MIN { past = i32.MIN } else { past = r.water + limit }
+        }
+        if past != i32.MIN || t.op != .Water {
+            if t.flag {
+                if min_y + r.lead < past { continue }
+            } else {
+                low = most_i64(low, past.to_i64() - min_y.to_i64())
+            }
+        }
+        rows = rows.or(rows_between(clamp_row(low - base.to_i64()), r.top - base))
+    }
+    rows
+}
+
+@inline
+fn least_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@inline
+fn most_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Asks a condition that doesn't look at the rock around a block of each height, from the top down.
+fn WorldGen.rows_asked(g: WorldGen, mut w: GenWorker, c: GenChunk, at: u32, among: Rows) -> Rows fails { Thrown } {
+    let rows = NO_ROWS
+    let first = w.rule.volume.min_y + w.work.base
+    for i in 0..w.work.biomes.len() {
+        let some = among.and(w.work.biomes[i].rows)
+        let y = some.last(ROWS - 1)
+        while y >= 0 {
+            w.rule.at_block(0, 0, 0, first + y)
+            w.rule.biome = w.work.biomes[i].biome
+            if g.test_rule(mut w, c, at)? { rows.add(y) }
+            y = some.last(y - 1)
+        }
+    }
+    rows
+}
+
+/// `OreVeinRule` over some heights.
+fn WorldGen.run_ore(g: WorldGen, mut w: GenWorker, ore: OreVein, mut left: Rows) fails { Thrown } {
+    let i = ore.density.to_u64()
+    let v = w.rule.volume
+    let reach = w.work.reach[i]
+    let base = w.work.base
+    let some = left
+    if reach.1 != i32.MAX {
+        // Above the volume is a badlands pillar, whose blocks are asked for one at a time.
+        some = some.and(rows_between(reach.0 - base, reach.1 - base).or(rows_between(v.size_y - base, ROWS - 1)))
+        if some.is_empty() { return }
+    }
+    let near = some
+    if reach.1 != i32.MAX && w.rule.parts[i] is .Some(part) {
+        // The part's own heights, 512 at most at a time.
+        let up = part.min_y - v.min_y
+        let from = if up > base { up - base } else { 0 }
+        let tall = least(ROWS - from, up + part.size_y - base - from)
+        let row = part.index_of_block(w.rule.x, part.min_y, w.rule.z)
+        if tall > 0 && row != -1 {
+            let at = (row + base + from - up).to_u64()
+            near = rows_above_zero(w.rule.sampled[i][at..at + tall.to_u64()]).shifted(from).or(rows_between(v.size_y - base, ROWS - 1))
+        }
+    }
+    some = some.and(near)
+    let y = some.last(ROWS - 1)
+    while y >= 0 {
+        w.rule.at_block(0, 0, 0, v.min_y + base + y)
+        let block = g.ore_block(mut w, ore)?
+        if block != NO_BLOCK {
+            w.work.given[(base + y).to_u64()] = block
+            left.drop(y)
+        }
+        y = some.last(y - 1)
+    }
+}

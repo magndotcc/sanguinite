@@ -1,0 +1,341 @@
+// Block entities at work, tick by tick against vanilla's own: containers.txt of $BMC_FIXTURES/mctile, written by
+// tools/GenTicks.java. One line each:
+//
+//   cook, burn, brewfuel, brew, reagent, brewable, rest, book, bottom, compost, solid, loot    what the game's data says
+//   world SEED TIME NAME       an empty level
+//   put X Y Z STATE            a block, with a new block entity
+//   load X Y Z SNBT            its block entity reads this
+//   item X Y Z SLOT STACK      `Container.setItem`
+//   drop X Y Z ID STACK        an item entity in this block
+//   cart X Y Z ID STACKS       an entity with a container
+//   tick                       one tick; the lines after it, with >, are what vanilla did:
+//     b s u t v l g o p i      in this order: blocks set and sent, neighbours updated, ticks scheduled, block events, level
+//                              events, game events, sounds, particles, items thrown
+//     c X,Y,Z ...              block entities that noted a change, if they differ from before the tick
+//     n X Y Z SNBT             block entities with new content (more than a counter), and now and then all of them
+//     k ID STACKS              entities with new content
+namespace mctile
+
+const WORLDS: u64 = 224
+/// How many ticks are in the worlds of each part.
+const TICKS: [u64; 4] = [9706, 9626, 9702, 9864]
+
+const COUNTERS: [str; 7] = ["TransferCooldown", "cooking_time_spent", "lit_time_remaining", "BrewTime", "CookingTimes", "ticks_since_song_started", "crafting_ticks_remaining"]
+
+struct Kept {
+    pos: Pos
+    full: str
+    /// Without the counters of furnaces and crafters. They never note a change for one, but an item that a hopper takes out
+    /// and puts back would look like it.
+    quiet: str
+    steady: str
+}
+
+struct Replay {
+    l: TestLevel
+    spare: Tiles
+    d: mcdata.Dataset
+    /// The block entities as they were before the tick, by y, z and x.
+    kept: Vec<Kept>
+    name: str
+    ticks: u64
+    wrong: u64
+}
+
+fn num(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+
+fn int(text: str) -> i32 { num(text).to_i32() }
+
+fn dec(text: str) -> f32 { (std.num.parse_f64(text) ?? 0.0).to_f32() }
+
+fn pos_of(f: Vec<str>, at: u64) -> Pos { Pos { x: int(f[at]), y: int(f[at + 1]), z: int(f[at + 2]) } }
+
+fn stacks_from(text: str) -> Vec<mcslot.ItemStack> {
+    let out: Vec<mcslot.ItemStack> = []
+    let list = mcnbt.parse_compound("{a:$text}") ?? return out
+    if list.get("a") is .Some(tag) && tag is .List(items) {
+        for x in items { out.push(stack_from(x.to_snbt())) }
+    }
+    out
+}
+
+fn stacks_text(list: Vec<mcslot.ItemStack>) -> str {
+    let out = "["
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push(stack_text(list[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// A line of what the game's data says.
+fn Book.learn(mut b: Book, kind: str, line: str) {
+    let f = std.text.splitn(line, " ", if kind == "cook" { 6 } else if kind == "loot" { 5 } else if kind == "brew" { 3 } else if kind == "rest" { 3 } else if kind == "brewable" { 2 } else { 9 })
+    match kind {
+        "cook" => {
+            let station = Kind.find(f[1]) ?? return
+            let _ = b.cooks.insert((station.id(), int(f[2])), Cooked { recipe: f[3].clone(), time: int(f[4]), result: stack_from(f[5]) })
+        },
+        "burn" => {
+            let station = Kind.find(f[1]) ?? return
+            let _ = b.burns.insert((station.id(), int(f[2])), (int(f[3]), dec(f[4])))
+        },
+        "brewfuel" => { let _ = b.fuels.insert(int(f[1]), (int(f[2]), dec(f[3]))) },
+        "brew" => {
+            let halves = std.text.split(f[2], "|")
+            let _ = b.brews.insert("${f[1]} ${halves[0]}", stack_from(halves[1]))
+        },
+        "reagent" => { let _ = b.reagents.insert(int(f[1]), true) },
+        "brewable" => { let _ = b.brewable.insert(f[1].clone(), true) },
+        "rest" => { let _ = b.rests.insert(int(f[1]), stack_from(f[2])) },
+        "book" => { let _ = b.books.insert(int(f[1]), true) },
+        "bottom" => { let _ = b.bottoms.insert(int(f[1]), true) },
+        "compost" => { let _ = b.composts.insert(int(f[1]), int(f[2])) },
+        "solid" => { let _ = b.solid.insert(int(f[1]).to_u32(), true) },
+        "loot" => { let _ = b.loot.insert("${f[1]} ${f[2]} ${f[3]}", stacks_from(f[4])) },
+        _ => {},
+    }
+}
+
+fn level_new(d: mcdata.Dataset, move own: mcdata.Dataset, tells: bool) -> TestLevel {
+    TestLevel {
+        states: std.Map.new(), tiles: Tiles.new(d, test_key()), seed: 0, now: 0, events: [], changes: [], entities: [], crowd: Crowd {}, book: Book.new(), tells, d: move own,
+    }
+}
+
+fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes(b"0123456789abcdef") }
+
+fn steady_text(c: mcnbt.Compound) -> str {
+    let rest = c.clone()
+    for name in COUNTERS { let _ = rest.remove(name) }
+    rest.to_snbt()
+}
+
+fn quiet_text(c: mcnbt.Compound) -> str {
+    let rest = c.clone()
+    for name in ["cooking_time_spent", "lit_time_remaining", "crafting_ticks_remaining"] { let _ = rest.remove(name) }
+    rest.to_snbt()
+}
+
+/// Everything there is, in vanilla's order of positions.
+fn Replay.look(r: Replay) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for c in r.l.tiles.cells {
+        if !c.live { continue }
+        let saved = c.e.save_custom(r.d)
+        out.push(Kept { pos: c.e.pos, full: saved.to_snbt(), quiet: quiet_text(saved), steady: steady_text(saved) })
+    }
+    out.sort_by_key(|k| (k.pos.y, k.pos.z, k.pos.x))
+    out
+}
+
+/// An operation; false for a line it does not know.
+fn Replay.operate(mut r: Replay, kind: str, line: str) -> bool {
+    match kind {
+        "world" => {
+            let f = std.text.splitn(line, " ", 4)
+            r.name = f[3].clone()
+            r.l.states.clear()
+            r.l.tiles = Tiles.empty(r.l.tiles.facts.clone(), test_key())
+            r.l.entities = []
+            r.l.seed = num(f[1]) ^ 0x5DEECE66D
+            r.l.now = num(f[2])
+        },
+        "put" => {
+            let f = std.text.split(line, " ")
+            r.l.place(pos_of(f, 1), int(f[4]).to_u32())
+        },
+        "load" => {
+            let f = std.text.splitn(line, " ", 5)
+            let c = mcnbt.parse_compound(f[4]) ?? return false
+            let problems = Problems.new()
+            let _ = load_tile(mut r.l, r.d, mut r.spare, pos_of(f, 1), c, false, mut problems)
+        },
+        "item" => {
+            let f = std.text.splitn(line, " ", 6)
+            return set_slot(mut r.l, r.d, mut r.spare, pos_of(f, 1), num(f[4]).to_u64(), stack_from(f[5]))
+        },
+        "drop" => {
+            let f = std.text.splitn(line, " ", 6)
+            let p = pos_of(f, 1)
+            r.l.entities.push(TestEntity { id: num(f[4]).to_u64(), pos: p, item: true, items: [stack_from(f[5])], text: f[5].clone(), gone: false })
+            r.l.tiles.disturb(p)
+        },
+        "cart" => {
+            let f = std.text.splitn(line, " ", 6)
+            let p = pos_of(f, 1)
+            r.l.entities.push(TestEntity { id: num(f[4]).to_u64(), pos: p, item: false, items: stacks_from(f[5]), text: f[5].clone(), gone: false })
+            r.l.tiles.disturb(p)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The block entities in only one of two lists of marks.
+fn Replay.odd_marks(r: Replay, got: str, want: str) -> str {
+    let out = ""
+    let a = std.text.split(got, " ")
+    let b = std.text.split(want, " ")
+    for c in r.l.tiles.cells {
+        let name = "${c.e.pos.x},${c.e.pos.y},${c.e.pos.z}"
+        if c.live && a.contains(name) != b.contains(name) { out.push("\n    $name is ${c.e.kind.name()} ${c.e.save_custom(r.d).to_snbt()}") }
+    }
+    out
+}
+
+/// The blocks beside a place, for a failure's message.
+fn Replay.around(r: Replay, p: Pos) -> str {
+    let out = ""
+    for dir in 0u8..7 {
+        let q = if dir == 6 { p } else { p.step(dir, 1) }
+        let state = r.l.state(q)
+        let inside = if r.l.tiles.get(q) is .Some(e) { e.save_custom(r.d).to_snbt() } else { "" }
+        out.push("\n    $dir ${mcdata.block_name(r.d, mcdata.state_block_id(r.d, state))} $state $inside")
+    }
+    for e in r.l.entities { out.push("\n    entity at ${at_text(e.pos)} ${stacks_text(e.items)}") }
+    out
+}
+
+/// Runs a tick and compares; empty when all is as in `want`.
+fn Replay.tick(mut r: Replay, want: Vec<str>) -> str {
+    r.l.events.clear()
+    r.l.changes.clear()
+    r.l.now += 1
+    tick_tiles(mut r.l, r.d, mut r.spare)
+    let events: Vec<str> = []
+    let marks = ""
+    let texts: std.Map<Pos, str> = std.Map.new()
+    let carts: std.Map<i32, str> = std.Map.new()
+    for line in want {
+        match line.byte(0) {
+            'c' => marks = line.clone(),
+            'n' => {
+                let f = std.text.splitn(line, " ", 5)
+                let _ = texts.insert(pos_of(f, 1), f[4].clone())
+            },
+            'k' => {
+                let f = std.text.splitn(line, " ", 3)
+                let _ = carts.insert(int(f[1]), f[2].clone())
+            },
+            _ => events.push(line.clone()),
+        }
+    }
+    let why = ""
+    if events != r.l.events { why = "events ${r.l.events}\n    want   $events" }
+    let now = r.look()
+    let got_marks = "c"
+    let seen: u64 = 0
+    let k: u64 = 0
+    for b in now {
+        while k < r.kept.len() && (r.kept[k].pos.y, r.kept[k].pos.z, r.kept[k].pos.x) < (b.pos.y, b.pos.z, b.pos.x) { k += 1 }
+        let known = k < r.kept.len() && r.kept[k].pos == b.pos
+        if r.l.changes.contains(b.pos) && !(known && r.kept[k].quiet == b.quiet) { got_marks.push(" ${b.pos.x},${b.pos.y},${b.pos.z}") }
+        if texts.get_view(b.pos) is .Some(text) {
+            seen += 1
+            if text != b.full && why.is_empty() { why = "at ${at_text(b.pos)} ${b.full}\n    want ${text}${r.around(b.pos)}" }
+        } else if !(known && r.kept[k].steady == b.steady) && why.is_empty() {
+            why = "at ${at_text(b.pos)} ${b.full}\n    want no change${r.around(b.pos)}"
+        }
+    }
+    if marks.is_empty() { marks = "c" }
+    if why.is_empty() && marks != got_marks { why = "changed\n    got  $got_marks\n    want $marks${r.odd_marks(got_marks, marks)}" }
+    if why.is_empty() && seen != texts.len() { why = "$seen of ${texts.len()} block entities" }
+    r.kept = move now
+    let cars: u64 = 0
+    for i in 0..r.l.entities.len() {
+        let text = if r.l.entities[i].item { stack_text(r.l.entities[i].items[0]) } else { stacks_text(r.l.entities[i].items) }
+        let should = carts.get_cloned(r.l.entities[i].id.to_i32()) ?? r.l.entities[i].text.clone()
+        if carts.contains(r.l.entities[i].id.to_i32()) { cars += 1 }
+        if text != should && why.is_empty() { why = "entity ${r.l.entities[i].id} $text\n    want $should" }
+        r.l.entities[i].text = move text
+    }
+    if why.is_empty() && cars != carts.len() { why = "$cars of ${carts.len()} entities" }
+    let left: Vec<TestEntity> = []
+    let all = std.mem.take(mut r.l.entities)
+    for e in move all { if !e.gone { left.push(move e) } }
+    r.l.entities = move left
+    why
+}
+
+/// Replays every world whose number leaves `part` when divided by `parts`. Worlds and ticks right, and all of them.
+fn replay(name: str, part: u64, parts: u64, tells: bool) -> (u64, u64, u64, u64) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = move fixture(name) else { return (0, 0, 0, 0) }
+    let d = mcdata.load_file(DATA) ?? return (0, 0, 0, 1)
+    let own = mcdata.load_file(DATA) ?? return (0, 0, 0, 1)
+    let r = Replay { l: level_new(d, move own, tells), spare: Tiles.empty(Facts.new(d), test_key()), d: move d, kept: [], name: "", ticks: 0, wrong: 0 }
+    let (worlds, good_worlds, ticks, good) = (0u64, 0u64, 0u64, 0u64)
+    let ours = true
+    let failed = false
+    let want: Vec<str> = []
+    let waiting = false
+    let operated = false
+    let shown: u64 = 0
+    let lines = text.lines()
+    let i: u64 = 0
+    while i <= lines.len() {
+        let line = if i < lines.len() { lines[i] } else { "end" }
+        i += 1
+        if line.starts_with("> ") {
+            if ours { want.push(line[2..].clone()) }
+            continue
+        }
+        if waiting {
+            waiting = false
+            ticks += 1
+            // After a mistake a world is no longer the same.
+            if !failed {
+                let why = r.tick(want)
+                if why.is_empty() {
+                    good += 1
+                } else {
+                    failed = true
+                    shown += 1
+                    if shown <= 12 { dbg("differs: ${r.name} at ${r.l.now}: $why") }
+                }
+            }
+            want.clear()
+        }
+        let kind = std.text.splitn(line, " ", 2)[0].clone()
+        if kind == "world" || kind == "end" {
+            if ours && worlds > 0 && !failed { good_worlds += 1 }
+            if kind == "end" { break }
+            let number = r.wrong
+            r.wrong += 1
+            ours = number % parts == part
+            if ours {
+                worlds += 1
+                failed = false
+                r.kept = []
+                let _ = r.operate(kind, line)
+            }
+        } else if r.wrong == 0 || kind == "loot" {
+            r.l.book.learn(kind, line)
+        } else if !ours {
+            continue
+        } else if kind == "tick" {
+            if operated { r.kept = r.look() }
+            operated = false
+            waiting = true
+        } else if !failed {
+            operated = true
+            if !r.operate(kind, line) {
+                dbg("cannot do: $line")
+                failed = true
+            }
+        }
+    }
+    (good_worlds, worlds, good, ticks)
+}
+
+fn part_of_containers(part: u64, tells: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let (good_worlds, worlds, good, ticks) = replay("containers.txt", part, 4, tells)
+    dbg("containers, part $part: worlds $good_worlds / $worlds, ticks $good / $ticks")
+    worlds == WORLDS / 4 && good_worlds == worlds && ticks == TICKS[part] && good == ticks
+}
+
+test "containers and machines tick as vanilla's, part 0" { provide { std.sys.Host } { assert part_of_containers(0, true) } }
+test "containers and machines tick as vanilla's, part 1" { provide { std.sys.Host } { assert part_of_containers(1, false) } }
+test "containers and machines tick as vanilla's, part 2" { provide { std.sys.Host } { assert part_of_containers(2, true) } }
+test "containers and machines tick as vanilla's, part 3" { provide { std.sys.Host } { assert part_of_containers(3, false) } }

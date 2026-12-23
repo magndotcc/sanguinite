@@ -1,0 +1,483 @@
+// Ported from Calcite (MIT) world/levels.calx and vanilla ChunkTracker.
+namespace mcticket
+
+/// The chunk every chunk's own source is read from, vanilla's `INVALID_CHUNK_POS`.
+pub const SOURCE_CHUNK: i64 = 8053347149716602
+priv const SETTLED: i32 = 255
+
+/// How the grid keeps a stored level of 255, since 255 there means no level. Vanilla stores one when
+/// it takes a chunk from a line it was left in, and counts it. Real levels stop at 253.
+const STORED_255: u8 = 254
+
+const GRID_HALF: i32 = 128
+const GRID_SIDE: u64 = 256
+const GRID_SLOTS: u64 = GRID_SIDE * GRID_SIDE
+
+fn tracker_grid_index(chunk: i64) -> Option<u64> {
+    let x = unpack_chunk_x(chunk)
+    let z = unpack_chunk_z(chunk)
+    if x >= -GRID_HALF && x < GRID_HALF && z >= -GRID_HALF && z < GRID_HALF {
+        return .Some((z + GRID_HALF).to_u64() * GRID_SIDE + (x + GRID_HALF).to_u64())
+    }
+    .None
+}
+
+/// A tracker's levels: where it keeps them, and what it does as one changes.
+pub trait ChunkLevels {
+    fn level(s: Self, chunk: i64) -> i32
+    fn set_level(mut s: Self, chunk: i64, level: i32)
+}
+
+/// Where a tracker's levels come from.
+pub trait LevelSources<S> {
+    fn source_level(s: Self, sources: S, chunk: i64) -> i32
+}
+
+priv const QNIL: u64 = 0xffff_ffff_ffff_ffff
+
+/// Vanilla's `LeveledPriorityQueue`: one first-in, first-out line per level. A chunk can stand in
+/// several lines at once: when its level is changed from outside while it waits, vanilla looks for
+/// it in the wrong line, leaves it where it was, and adds it to another.
+priv struct LeveledQueue {
+    keys: Vec<i64>,
+    prev: Vec<u64>,
+    next: Vec<u64>,
+    lv: Vec<i32>,
+    /// The same chunk's place in another line, or `QNIL`.
+    same: Vec<u64>,
+    /// Places given back, used again before the lists grow.
+    free: Vec<u64>,
+    head: Vec<u64>,
+    tail: Vec<u64>,
+    slot: LongMap<u64>,
+    slot_grid: Vec<u32>,
+    count: i32,
+    first: i32,
+}
+
+priv fn LeveledQueue.new(level_count: i32) -> LeveledQueue {
+    let head = Vec.with_capacity(level_count.to_u64())
+    let tail = Vec.with_capacity(level_count.to_u64())
+    for _ in 0..level_count.to_u64() {
+        head.push(QNIL)
+        tail.push(QNIL)
+    }
+    LeveledQueue {
+        keys: Vec.new(),
+        prev: Vec.new(),
+        next: Vec.new(),
+        lv: Vec.new(),
+        same: Vec.new(),
+        free: Vec.new(),
+        head: head,
+        tail: tail,
+        slot: LongMap.new(16),
+        slot_grid: Vec.new(),
+        count: level_count,
+        first: level_count,
+    }
+}
+
+fn LeveledQueue.ensure_grid(mut q: LeveledQueue) {
+    if q.slot_grid.is_empty() {
+        q.slot_grid = Vec.filled(GRID_SLOTS, 0u32)
+    }
+}
+
+fn LeveledQueue.slot_get(q: LeveledQueue, node: i64) -> Option<u64> {
+    if tracker_grid_index(node) is .Some(gi) {
+        if q.slot_grid.is_empty() {
+            return .None
+        }
+        let v = q.slot_grid[gi]
+        if v == 0u32 {
+            return .None
+        }
+        return .Some((v - 1u32).to_u64())
+    }
+    q.slot.get_cloned(node)
+}
+
+fn LeveledQueue.slot_set(mut q: LeveledQueue, node: i64, s: u64) {
+    if tracker_grid_index(node) is .Some(gi) {
+        q.ensure_grid()
+        q.slot_grid[gi] = (s + 1u64).to_u32()
+        return
+    }
+    q.slot.insert(node, s)
+}
+
+fn LeveledQueue.slot_unset(mut q: LeveledQueue, node: i64) {
+    if tracker_grid_index(node) is .Some(gi) {
+        if !q.slot_grid.is_empty() {
+            q.slot_grid[gi] = 0u32
+        }
+        return
+    }
+    let _ = q.slot.remove(node)
+}
+
+priv fn LeveledQueue.is_empty(q: LeveledQueue) -> bool {
+    q.first >= q.count
+}
+
+/// A chunk's place in one level's line.
+fn LeveledQueue.place(q: LeveledQueue, node: i64, level: i32) -> u64 {
+    let s = q.slot_get(node) ?? QNIL
+    while s != QNIL && q.lv[s] != level {
+        s = q.same[s]
+    }
+    s
+}
+
+priv fn LeveledQueue.unlink(mut q: LeveledQueue, s: u64) {
+    let p = q.prev[s]
+    let n = q.next[s]
+    let li = q.lv[s].to_u64()
+    if p == QNIL {
+        q.head[li] = n
+    } else {
+        q.next[p] = n
+    }
+    if n == QNIL {
+        q.tail[li] = p
+    } else {
+        q.prev[n] = p
+    }
+    let node = q.keys[s]
+    let after = q.same[s]
+    let at = q.slot_get(node) ?? QNIL
+    if at == s {
+        if after == QNIL {
+            q.slot_unset(node)
+        } else {
+            q.slot_set(node, after)
+        }
+    } else {
+        while at != QNIL && q.same[at] != s {
+            at = q.same[at]
+        }
+        if at != QNIL {
+            q.same[at] = after
+        }
+    }
+    q.free.push(s)
+}
+
+priv fn LeveledQueue.pop(mut q: LeveledQueue) -> i64 {
+    let at = q.first.to_u64()
+    let h = q.head[at]
+    let key = q.keys[h]
+    q.unlink(h)
+    if q.head[at] == QNIL {
+        let count = q.count
+        q.find_first(count)
+    }
+    key
+}
+
+/// Takes a chunk out of one level's line. In another line it stays, as in vanilla.
+priv fn LeveledQueue.remove(mut q: LeveledQueue, node: i64, level: i32, upper: i32) {
+    let s = q.place(node, level)
+    if s != QNIL {
+        q.unlink(s)
+    }
+    if q.head[level.to_u64()] == QNIL && q.first == level {
+        q.find_first(upper)
+    }
+}
+
+priv fn LeveledQueue.add(mut q: LeveledQueue, node: i64, level: i32) {
+    if q.place(node, level) == QNIL {
+        let li = level.to_u64()
+        let tail = q.tail[li]
+        let same = q.slot_get(node) ?? QNIL
+        let s = q.keys.len()
+        let reused = q.free.pop() ?? QNIL
+        if reused != QNIL {
+            s = reused
+            q.keys[s] = node
+            q.prev[s] = tail
+            q.next[s] = QNIL
+            q.lv[s] = level
+            q.same[s] = same
+        } else {
+            q.keys.push(node)
+            q.prev.push(tail)
+            q.next.push(QNIL)
+            q.lv.push(level)
+            q.same.push(same)
+        }
+        q.slot_set(node, s)
+        if tail == QNIL {
+            q.head[li] = s
+        } else {
+            q.next[tail] = s
+        }
+        q.tail[li] = s
+    }
+    if q.first > level {
+        q.first = level
+    }
+}
+
+priv fn LeveledQueue.find_first(mut q: LeveledQueue, upper: i32) {
+    let old = q.first
+    q.first = upper
+    let i = old + 1
+    while i < upper {
+        if q.head[i.to_u64()] != QNIL {
+            q.first = i
+            return
+        }
+        i += 1
+    }
+}
+
+/// A graph of chunk levels, vanilla's `ChunkTracker`.
+pub struct ChunkTracker {
+    pub level_count: i32,
+    queue: LeveledQueue,
+    computed: LongMap<u8>,
+    comp_grid: Vec<u8>,
+    computed_count: u64,
+}
+
+pub fn ChunkTracker.new(level_count: i32) -> ChunkTracker {
+    ChunkTracker {
+        level_count: level_count,
+        queue: LeveledQueue.new(level_count),
+        computed: LongMap.new(16),
+        comp_grid: Vec.filled(GRID_SLOTS, 255u8),
+        computed_count: 0,
+    }
+}
+
+pub fn ChunkTracker.has_work(g: ChunkTracker) -> bool {
+    !g.queue.is_empty()
+}
+
+pub fn ChunkTracker.queue_size(g: ChunkTracker) -> u64 {
+    g.computed_count
+}
+
+fn ChunkTracker.comp_get(g: ChunkTracker, chunk: i64) -> Option<u8> {
+    if tracker_grid_index(chunk) is .Some(gi) {
+        let v = g.comp_grid[gi]
+        if v == 255u8 {
+            return .None
+        }
+        return .Some(if v == STORED_255 { 255u8 } else { v })
+    }
+    g.computed.get_cloned(chunk)
+}
+
+fn ChunkTracker.comp_set(mut g: ChunkTracker, chunk: i64, v: u8) {
+    if tracker_grid_index(chunk) is .Some(gi) {
+        if g.comp_grid[gi] == 255u8 {
+            g.computed_count += 1
+        }
+        g.comp_grid[gi] = if v == 255u8 { STORED_255 } else { v }
+        return
+    }
+    if !g.computed.contains(chunk) {
+        g.computed_count += 1
+    }
+    g.computed.insert(chunk, v)
+}
+
+fn ChunkTracker.comp_remove(mut g: ChunkTracker, chunk: i64) -> Option<u8> {
+    if tracker_grid_index(chunk) is .Some(gi) {
+        let v = g.comp_grid[gi]
+        if v == 255u8 {
+            return .None
+        }
+        g.comp_grid[gi] = 255u8
+        g.computed_count -= 1
+        return .Some(if v == STORED_255 { 255u8 } else { v })
+    }
+    if g.computed.get_cloned(chunk) is .Some(v) {
+        let _ = g.computed.remove(chunk)
+        g.computed_count -= 1
+        return .Some(v)
+    }
+    .None
+}
+
+/// Whether a chunk is in the working-out table.
+pub fn ChunkTracker.computed_has(g: ChunkTracker, chunk: i64) -> bool {
+    g.comp_get(chunk).is_some()
+}
+
+/// The level a chunk is working out to, if it's in the table.
+pub fn ChunkTracker.computed_level(g: ChunkTracker, chunk: i64) -> Option<i32> {
+    if g.comp_get(chunk) is .Some(v) {
+        return .Some(v.to_i32())
+    }
+    .None
+}
+
+pub fn ChunkTracker.is_settled(g: ChunkTracker) -> bool {
+    g.queue.is_empty()
+}
+
+priv fn ChunkTracker.clamp(g: ChunkTracker, level: i32) -> i32 {
+    if level < 0 {
+        return 0
+    }
+    if level > g.level_count - 1 {
+        g.level_count - 1
+    } else {
+        level
+    }
+}
+
+priv fn ChunkTracker.stored(g: ChunkTracker, chunk: i64) -> i32 {
+    if g.comp_get(chunk) is .Some(c) {
+        return c.to_i32()
+    }
+    SETTLED
+}
+
+priv fn ChunkTracker.priority(g: ChunkTracker, level: i32, computed: i32) -> i32 {
+    let a = if level < computed { level } else { computed }
+    if a < g.level_count - 1 { a } else { g.level_count - 1 }
+}
+
+pub fn ChunkTracker.update<L: ChunkLevels>(mut g: ChunkTracker, chunk: i64, level: i32, only_decreased: bool, levels: L) {
+    if chunk == SOURCE_CHUNK {
+        return
+    }
+    let level_to = levels.level(chunk)
+    let stored = g.stored(chunk)
+    if only_decreased && stored == SETTLED && g.clamp(level) >= g.clamp(level_to) {
+        return
+    }
+    let found = if only_decreased {
+        0
+    } else {
+        g.clamp(from_neighbours(chunk, SOURCE_CHUNK, g.clamp(level), levels))
+    }
+    tracker_check_edge(mut g, chunk, level, level_to, stored, only_decreased, found)
+}
+
+pub fn ChunkTracker.run_updates<S, L: ChunkLevels + LevelSources<S>>(mut g: ChunkTracker, count: i32, mut levels: L, sources: S) -> i32 {
+    let left = count
+    while !g.queue.is_empty() && left > 0 {
+        left -= 1
+        let node = g.queue.pop()
+        let level = g.clamp(levels.level(node))
+        let comp_opt = g.comp_remove(node)
+        let computed = match comp_opt {
+            .Some(c) => c.to_i32(),
+            .None => SETTLED,
+        }
+        if computed < level {
+            levels.set_level(node, computed)
+            tracker_check_neighbours(mut g, node, computed, true, mut levels, sources)
+        } else if computed > level {
+            let top = g.level_count - 1
+            levels.set_level(node, top)
+            if computed != top {
+                g.queue.add(node, g.priority(top, computed))
+                g.comp_set(node, computed.to_u8())
+            }
+            tracker_check_neighbours(mut g, node, level, false, mut levels, sources)
+        }
+    }
+    left
+}
+
+priv fn tracker_check_edge(mut g: ChunkTracker, to: i64, from_level: i32, level_to: i32, stored: i32, only_decreased: bool, found: i32) {
+    let from = g.clamp(from_level)
+    let at = g.clamp(level_to)
+    let settled = stored == SETTLED
+    let old = if settled { at } else { stored }
+    let new = if only_decreased {
+        if old < from { old } else { from }
+    } else {
+        found
+    }
+    let old_priority = g.priority(at, old)
+    if at != new {
+        let new_priority = g.priority(at, new)
+        if old_priority != new_priority && !settled {
+            g.queue.remove(to, old_priority, new_priority)
+        }
+        g.queue.add(to, new_priority)
+        g.comp_set(to, new.to_u8())
+    } else if !settled {
+        let count = g.level_count
+        g.queue.remove(to, old_priority, count)
+        let _ = g.comp_remove(to)
+    }
+}
+
+priv fn tracker_check_neighbours<S, L: ChunkLevels + LevelSources<S>>(mut g: ChunkTracker, node: i64, level: i32, only_decreased: bool, mut levels: L, sources: S) {
+    if only_decreased && level >= g.level_count - 2 {
+        return
+    }
+    let x = unpack_chunk_x(node)
+    let z = unpack_chunk_z(node)
+    for dxu in 0..3u64 {
+        let dx = dxu.to_i32() - 1
+        for dzu in 0..3u64 {
+            let dz = dzu.to_i32() - 1
+            let neighbour = pack_chunk(x.wrapping_add(dx), z.wrapping_add(dz))
+            if neighbour != node {
+                tracker_check_neighbour(mut g, node, neighbour, level, only_decreased, mut levels, sources)
+            }
+        }
+    }
+}
+
+priv fn tracker_check_neighbour<S, L: ChunkLevels + LevelSources<S>>(mut g: ChunkTracker, from: i64, to: i64, level: i32, only_decreased: bool, mut levels: L, sources: S) {
+    let stored = g.stored(to)
+    let from_level = g.clamp(level + 1)
+    if only_decreased {
+        if to != SOURCE_CHUNK {
+            let lt = levels.level(to)
+            tracker_check_edge(mut g, to, from_level, lt, stored, true, 0)
+        }
+        return
+    }
+    let settled = stored == SETTLED
+    let old = if settled { g.clamp(levels.level(to)) } else { stored }
+    if from_level != old || to == SOURCE_CHUNK {
+        return
+    }
+    let level_to = if settled { old } else { levels.level(to) }
+    let top = g.level_count - 1
+    let raw = from_neighbours(to, from, top, levels)
+    let found = if raw > 0 {
+        let src = levels.source_level(sources, to)
+        if raw < src { raw } else { src }
+    } else {
+        raw
+    }
+    let clamped = g.clamp(found)
+    tracker_check_edge(mut g, to, top, level_to, stored, false, clamped)
+}
+
+priv fn from_neighbours<L: ChunkLevels>(node: i64, parent: i64, known: i32, levels: L) -> i32 {
+    let lowest = known
+    let x = unpack_chunk_x(node)
+    let z = unpack_chunk_z(node)
+    for dxu in 0..3u64 {
+        let dx = dxu.to_i32() - 1
+        for dzu in 0..3u64 {
+            let dz = dzu.to_i32() - 1
+            let neighbour = pack_chunk(x.wrapping_add(dx), z.wrapping_add(dz))
+            if neighbour != node && neighbour != SOURCE_CHUNK && neighbour != parent {
+                let l = levels.level(neighbour) + 1
+                if l < lowest {
+                    lowest = l
+                }
+                if lowest <= 0 {
+                    return lowest
+                }
+            }
+        }
+    }
+    lowest
+}

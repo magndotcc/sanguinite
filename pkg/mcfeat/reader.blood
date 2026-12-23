@@ -1,0 +1,221 @@
+// Reads a data pack's features as vanilla's codecs do: what a codec doesn't read fails here too.
+namespace mcfeat
+
+const MAX_DEPTH: u32 = 64
+const BLOCK_WORDS: u64 = 21
+
+/// What reading features needs: the pack's files, blocks, biomes and structure templates.
+pub struct Reader {
+    pub pack: mcgen.PackFiles,
+    pub blocks: mcgen.GenBlocks,
+    pub b: mcblock.Blocks,
+    pub biomes: mcgen.Biomes,
+    /// Templates by ID, as read from `structure/*.nbt`.
+    pub templates: Map<str, Template>,
+    /// How deep references go now, so that a file naming itself ends.
+    depth: u32,
+}
+
+/// A reader over a pack; add templates to `templates` before reading features that place them.
+pub fn Reader.new(move pack: mcgen.PackFiles, move blocks: mcgen.GenBlocks, move b: mcblock.Blocks, move biomes: mcgen.Biomes) -> Reader {
+    Reader { pack: move pack, blocks: move blocks, b: move b, biomes: move biomes, templates: Map.new(), depth: 0 }
+}
+
+/// The text of a registry's entry, to give to `parse_entry`. Take 1 from `depth` once it is read.
+fn open_entry(mut c: Reader, registry: str, id: str) -> str fails { mcgen.Unreadable } {
+    c.depth += 1
+    if c.depth > MAX_DEPTH { return unread("`$id` leads back to itself")? }
+    c.pack.find(registry, id) ?? unread("no $registry `$id`")?
+}
+
+fn parse_entry(text: str) -> std.json.Doc from { text } fails { mcgen.Unreadable } {
+    std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail mcgen.Unreadable { why: "a file that is not JSON" } }
+}
+
+/// An optional field.
+fn has(node: std.json.DocNode, key: str) -> bool { node.is_object() && node.get(key).is_some() }
+
+fn int_or(node: std.json.DocNode, key: str, other: i32) -> i32 fails { mcgen.Unreadable } {
+    if node.get(key) is .Some(v) { mcgen.read_i32(v)? } else { other }
+}
+
+fn bool_or(node: std.json.DocNode, key: str, other: bool) -> bool fails { mcgen.Unreadable } {
+    if node.get(key) is .Some(v) { mcgen.read_bool(v)? } else { other }
+}
+
+fn list_of(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { mcgen.Unreadable } {
+    let list = mcgen.field_of(node, key)?
+    if !list.is_array() { fail mcgen.Unreadable { why: "`$key` is not a list" } }
+    list
+}
+
+fn unread<T>(why: str) -> T fails { mcgen.Unreadable } { fail mcgen.Unreadable { why: why.clone() } }
+
+/// A set of blocks: a bit for each, and the list in order for drawing one.
+pub struct BlockSet {
+    bits: Vec<u64>,
+    pub list: Vec<u16>,
+}
+
+/// A set without blocks.
+pub fn BlockSet.new() -> BlockSet { BlockSet { bits: Vec.filled(BLOCK_WORDS, 0u64), list: [] } }
+
+fn BlockSet.add(mut s: BlockSet, block: u16) {
+    let w = (block >> 6).to_u64()
+    if w >= BLOCK_WORDS || s.bits[w] >> (block & 63) & 1 != 0 { return }
+    s.bits[w] |= 1u64 << (block & 63)
+    s.list.push(block)
+}
+
+/// Whether the set has a block, by registry id.
+@inline
+pub fn BlockSet.has(s: BlockSet, block: u32) -> bool {
+    let w = (block >> 6).to_u64()
+    w < BLOCK_WORDS && (s.bits[w] >> (block & 63).to_u64()) & 1 != 0
+}
+
+fn block_named(c: Reader, id: str) -> u16 fails { mcgen.Unreadable } { c.b.block(c.blocks.named(id)?.default.to_u32()).to_u16() }
+
+/// Calls `add` with each entry of a tag, in the tag's order.
+fn read_tag(mut c: Reader, registry: str, id: str, mut out: Vec<str>) fails { mcgen.Unreadable } {
+    let colon = id.find(":") ?? return unread("`$id` is not an identifier")?
+    let text = open_entry(mut c, "tags", "${id[0..colon]}:$registry/${id[colon + 1..]}")?
+    let doc = parse_entry(text)?
+    let values = list_of(doc.root(), "values")?
+    for i in 0..values.len() {
+        let entry = values.at(i) ?? continue
+        let required = true
+        let name = if entry.is_object() {
+            required = bool_or(entry, "required", true)?
+            mcgen.read_str(mcgen.field_of(entry, "id")?)?
+        } else {
+            mcgen.read_str(entry)?
+        }
+        if name.starts_with("#") {
+            read_tag(mut c, registry, mcgen.parse_id(name[1..].clone())?, mut out)?
+        } else {
+            let full = mcgen.parse_id(name)?
+            if required || registry != "block" || mcgen_has_block(c, full) { out.push(full) }
+        }
+    }
+    c.depth -= 1
+}
+
+fn mcgen_has_block(c: Reader, id: str) -> bool {
+    let _ = c.blocks.named(id) catch { mcgen.Unreadable { .. } => return false }
+    true
+}
+
+/// The names a `HolderSet` lists: a tag, one name or a list.
+fn read_names(mut c: Reader, registry: str, node: std.json.DocNode) -> Vec<str> fails { mcgen.Unreadable } {
+    let out: Vec<str> = []
+    if node.is_array() {
+        for i in 0..node.len() { out.push(mcgen.read_id(node.at(i) ?? continue)?) }
+        return out
+    }
+    let text = mcgen.read_str(node)?
+    if text.starts_with("#") {
+        read_tag(mut c, registry, mcgen.parse_id(text[1..].clone())?, mut out)?
+    } else {
+        out.push(mcgen.parse_id(text)?)
+    }
+    out
+}
+
+/// A `HolderSet` of blocks.
+pub fn read_block_set(mut c: Reader, node: std.json.DocNode) -> BlockSet fails { mcgen.Unreadable } {
+    let set = BlockSet.new()
+    for name in read_names(mut c, "block", node)? { set.add(block_named(c, name)?) }
+    set
+}
+
+/// A block tag given by its ID, without `#`.
+pub fn read_block_tag(mut c: Reader, node: std.json.DocNode) -> BlockSet fails { mcgen.Unreadable } {
+    let names: Vec<str> = []
+    // A predicate may name a tag nobody defined: it is empty.
+    let id = mcgen.read_id(node)?
+    let colon = id.find(":") ?? return unread("`$id` is not an identifier")?
+    if c.pack.find("tags", "${id[0..colon]}:block/${id[colon + 1..]}").is_some() { read_tag(mut c, "block", id, mut names)? }
+    let set = BlockSet.new()
+    for name in names { set.add(block_named(c, name)?) }
+    set
+}
+
+const FLUID_NAMES: [str; 3] = ["minecraft:empty", "minecraft:water", "minecraft:lava"]
+
+/// A `HolderSet` of fluids: a bit for each registry id.
+fn read_fluid_set(mut c: Reader, node: std.json.DocNode) -> u8 fails { mcgen.Unreadable } {
+    let bits: u8 = 0
+    for name in read_names(mut c, "fluid", node)? {
+        let found = false
+        for i in 0..FLUID_NAMES.len() {
+            if FLUID_NAMES[i] == name {
+                bits |= 1u8 << i.to_u8()
+                found = true
+            }
+        }
+        if !found { return unread("no fluid `$name`")? }
+    }
+    bits
+}
+
+/// A block state, `BlockState.CODEC`.
+pub fn read_state(c: Reader, node: std.json.DocNode) -> u32 fails { mcgen.Unreadable } { c.blocks.read_state(node)?.to_u32() }
+
+fn read_states(c: Reader, node: std.json.DocNode, key: str) -> Vec<u32> fails { mcgen.Unreadable } {
+    let list = list_of(node, key)?
+    if list.len() == 0 { return unread("`$key` is empty")? }
+    let out: Vec<u32> = []
+    for i in 0..list.len() { out.push(read_state(c, list.at(i) ?? continue)?) }
+    out
+}
+
+const DIR_NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+/// `Direction.CODEC`.
+fn read_dir(node: std.json.DocNode) -> u8 fails { mcgen.Unreadable } { mcgen.read_name(node, DIR_NAMES)? }
+
+/// `Direction.VERTICAL_CODEC`.
+fn read_vertical(node: std.json.DocNode) -> u8 fails { mcgen.Unreadable } {
+    let d = read_dir(node)?
+    if d > 1 { return unread("a direction that isn't vertical")? }
+    d
+}
+
+const MAP_NAMES: [str; 6] = ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"]
+
+fn read_heightmap(node: std.json.DocNode) -> u8 fails { mcgen.Unreadable } { mcgen.read_name(mcgen.field_of(node, "heightmap")?, MAP_NAMES)? }
+
+/// `Vec3i.CODEC`: three numbers, here each at most `most` away from 0.
+fn read_offset_of(node: std.json.DocNode, most: i32) -> mcblock.Pos fails { mcgen.Unreadable } {
+    if !node.is_array() || node.len() != 3 { return unread("a position is three numbers")? }
+    let v: [i32; 3] = [0, 0, 0]
+    for i in 0u64..3 { v[i] = mcgen.read_i32_in(node.at(i) ?? continue, 0 - most, most)? }
+    mcblock.pos(v[0], v[1], v[2])
+}
+
+/// The optional `offset` of a predicate.
+fn read_offset(node: std.json.DocNode) -> mcblock.Pos fails { mcgen.Unreadable } {
+    if node.get("offset") is .Some(v) { read_offset_of(v, 16)? } else { mcblock.pos(0, 0, 0) }
+}
+
+/// The weights of a `WeightedList.nonEmptyCodec` and their sum.
+fn read_weights(list: std.json.DocNode) -> (Vec<i32>, i32) fails { mcgen.Unreadable } {
+    let (weights, total) = read_loose_weights(list)?
+    if total == 0 { return unread("weights that add up to 0")? }
+    (weights, total)
+}
+
+/// The weights of a `WeightedList.codec`, which may have nothing to draw.
+fn read_loose_weights(list: std.json.DocNode) -> (Vec<i32>, i32) fails { mcgen.Unreadable } {
+    if !list.is_array() { return unread("a weighted list is a list")? }
+    let weights: Vec<i32> = []
+    let total: i64 = 0
+    for i in 0..list.len() {
+        let w = mcgen.read_i32_in(mcgen.field_of(list.at(i) ?? continue, "weight")?, 0, i32.MAX)?
+        weights.push(w)
+        total += w.to_i64()
+    }
+    if total > i32.MAX.to_i64() { return unread("weights that add up to $total")? }
+    (weights, total.to_i32())
+}

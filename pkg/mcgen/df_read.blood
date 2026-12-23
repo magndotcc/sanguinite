@@ -1,0 +1,273 @@
+// Reads density functions as `DensityFunction.CODEC` does.
+namespace mcgen
+
+const NOISE_VALUE_MAX: f32 = 1000000.0
+const AXIS_NAMES: [str; 3] = ["x", "y", "z"]
+const TILING_NAMES: [str; 3] = ["clamp_to_edge", "repeat", "mirrored_repeat"]
+const METRIC_NAMES: [str; 4] = ["euclidean", "euclidean_squared", "manhattan", "chebyshev"]
+const UPSCALE_NAMES: [str; 5] = ["nearest_neighbor", "interpolate_linear", "interpolate_cosine", "interpolate_cubic", "b_spline_cubic"]
+
+const ONE_INPUT: [(str, DfOp); 13] = [
+    ("abs", .Abs), ("square", .Square), ("cube", .Cube), ("sqrt", .Sqrt), ("half_negative", .HalfNegative),
+    ("quarter_negative", .QuarterNegative), ("reciprocal", .Reciprocal), ("negate", .Negate), ("squeeze", .Squeeze),
+    ("log", .Log), ("sign", .Sign), ("cache", .Cache), ("blend_density", .BlendDensity),
+]
+const TWO_INPUTS: [(str, DfOp); 6] = [("add", .Add), ("sub", .Sub), ("mul", .Mul), ("div", .Div), ("min", .Min), ("max", .Max)]
+const ROUNDS: [(str, DfOp); 4] = [("floor", .Floor), ("round", .Round), ("ceil", .Ceil), ("truncate", .Truncate)]
+const NO_INPUT: [(str, DfOp); 4] = [
+    ("end_outer_islands", .EndIslands), ("blend_alpha", .BlendAlpha), ("blend_offset", .BlendOffset), ("beardifier", .Beardifier),
+]
+const SHIFTS: [(str, DfOp); 3] = [("shift_a", .ShiftA), ("shift_b", .ShiftB), ("shift", .Shift)]
+
+fn op_named(kind: str, among: [(str, DfOp)]) -> Option<DfOp> {
+    for i in 0..among.len() {
+        if among[i].0 == kind { return .Some(among[i].1) }
+    }
+    .None
+}
+
+/// The function an ID names, `HolderHolder`: read from the pack the first time it's named.
+pub fn DfGraph.reference(mut g: DfGraph, pack: PackFiles, id: str) -> u32 fails { Unreadable } {
+    if g.references.get_cloned_str(id) is .Some(at) { return at }
+    let .Some(text) = pack.find("worldgen/density_function", id) else { fail Unreadable { why: "no density function `$id`" } }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Unreadable { why: "`$id` is not JSON" } }
+    let target = g.read_direct(pack, doc.root())?
+    let slot = g.references.len().to_i32()
+    let at = g.node(DfNode { op: .Reference, kids: [target, NO_NODE, NO_NODE, NO_NODE], ints: [slot, 0, 0, 0, 0, 0] })
+    g.references.insert(id.clone(), at)
+    at
+}
+
+/// `DensityFunction.CODEC`: an ID, a number or a function written out.
+pub fn DfGraph.read(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode) -> u32 fails { Unreadable } {
+    if node.is_str() { return g.reference(pack, read_id(node)?)? }
+    g.read_direct(pack, node)?
+}
+
+fn read_value(node: std.json.DocNode) -> f32 fails { Unreadable } { read_f32_in(node, -NOISE_VALUE_MAX, NOISE_VALUE_MAX)? }
+
+/// The noise a field names or writes out, `NormalNoise.CODEC`.
+pub fn DfGraph.read_noise(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode) -> u32 fails { Unreadable } {
+    let at = g.noises.len().to_u32()
+    if !node.is_str() {
+        let .Some(params) = noise_parameters_from_doc(node) else { fail Unreadable { why: "not a noise" } }
+        g.noises.push(DfNoise { id: "", inline: true, noise: NormalNoise.new(move params) })
+        return at
+    }
+    g.noise_named(pack, read_id(node)?)?
+}
+
+/// The noise an ID names.
+pub fn DfGraph.noise_named(mut g: DfGraph, pack: PackFiles, id: str) -> u32 fails { Unreadable } {
+    if g.noise_index.get_cloned_str(id) is .Some(known) { return known }
+    let .Some(text) = pack.find("worldgen/noise", id) else { fail Unreadable { why: "no noise `$id`" } }
+    let .Some(params) = parse_noise_parameters(text) else { fail Unreadable { why: "`$id` is not a noise" } }
+    let at = g.noises.len().to_u32()
+    g.noises.push(DfNoise { id: id.clone(), inline: false, noise: NormalNoise.new(move params) })
+    g.noise_index.insert(id.clone(), at)
+    at
+}
+
+fn DfGraph.read_field(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode, key: str) -> u32 fails { Unreadable } {
+    g.read(pack, field_of(node, key)?)?
+}
+
+fn DfGraph.read_or(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode, key: str, fallback: f32) -> u32 fails { Unreadable } {
+    if node.get(key) is .Some(v) { return g.read(pack, v)? }
+    g.constant(fallback)
+}
+
+/// A gradient's end: its anchor's kind (0 for a plain coordinate, else 1 and up) and its offset.
+fn read_coordinate(node: std.json.DocNode) -> (i32, i32) fails { Unreadable } {
+    if node.is_number() { return (0, read_i32(node)?) }
+    let a = read_anchor(node)?
+    let kind: i32 = match a.kind { .Absolute => 1, .AboveBottom => 2, .BelowTop => 3, .SeaLevel => 4 }
+    (kind, a.offset)
+}
+
+/// The y or other coordinate a gradient's end is at.
+pub fn resolve_coordinate(kind: i32, offset: i32, heights: Heights) -> i32 {
+    let anchor: AnchorKind = if kind == 2 { .AboveBottom } else if kind == 3 { .BelowTop } else if kind == 4 { .SeaLevel } else { .Absolute }
+    VerticalAnchor { kind: anchor, offset: offset }.resolve(heights)
+}
+
+/// A function written out: a number, or an object of one of the registry's types.
+fn DfGraph.read_direct(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode) -> u32 fails { Unreadable } {
+    if node.is_number() { return g.constant(read_value(node)?) }
+    let kind = read_type(node)?
+    let none = NO_NODE
+    if op_named(kind, NO_INPUT) is .Some(op) { return g.node(DfNode { op: op }) }
+    if op_named(kind, ONE_INPUT) is .Some(op) {
+        let input = g.read_field(pack, node, "input")?
+        return g.node(DfNode { op: op, kids: [input, none, none, none] })
+    }
+    if op_named(kind, TWO_INPUTS) is .Some(op) {
+        let left = g.read_field(pack, node, "left")?
+        let right = g.read_field(pack, node, "right")?
+        return g.node(DfNode { op: op, kids: [left, right, none, none] })
+    }
+    if op_named(kind, ROUNDS) is .Some(op) {
+        let input = g.read_field(pack, node, "input")?
+        let multiple = g.read_or(pack, node, "multiple", 1.0)?
+        return g.node(DfNode { op: op, kids: [input, multiple, none, none] })
+    }
+    if op_named(kind, SHIFTS) is .Some(op) {
+        let noise = g.read_noise(pack, field_of(node, "noise")?)?
+        return g.node(DfNode { op: op, ints: [noise.to_i32(), 0, 0, 0, 0, 0] })
+    }
+    let made = match kind {
+        "constant" => DfNode { op: .Constant, floats: [read_value(field_of(node, "value")?)?.to_bits(), 0] }
+        "noise" => {
+            let noise = g.read_noise(pack, field_of(node, "noise")?)?
+            let xz = read_f64(field_of(node, "xz_scale")?)?
+            let y = read_f64(field_of(node, "y_scale")?)?
+            let sx = g.read_or(pack, node, "shift_x", 0.0)?
+            let sy = g.read_or(pack, node, "shift_y", 0.0)?
+            let sz = g.read_or(pack, node, "shift_z", 0.0)?
+            DfNode { op: .Noise, kids: [sx, sy, sz, none], ints: [noise.to_i32(), 0, 0, 0, 0, 0], doubles: [xz.to_bits(), y.to_bits(), 0, 0, 0] }
+        }
+        "distance_to_point" => {
+            let point = field_of(node, "point")?
+            if !point.is_array() || point.len() != 3 { fail Unreadable { why: "a point has three coordinates" } }
+            let p: [i32; 3] = [0, 0, 0]
+            for i in 0..3 {
+                if point.at(i) is .Some(v) { p[i] = read_i32(v)? }
+            }
+            let metric = read_name(field_of(node, "metric")?, METRIC_NAMES)?
+            DfNode { op: .DistanceToPoint, ints: [p[0], p[1], p[2], metric.to_i32(), 0, 0] }
+        }
+        "gradient" => read_gradient(node)?
+        "pow" => {
+            let base = g.read_field(pack, node, "base")?
+            let exponent = g.read_field(pack, node, "exponent")?
+            DfNode { op: .Pow, kids: [base, exponent, none, none] }
+        }
+        "lerp" => {
+            let alpha = g.read_field(pack, node, "alpha")?
+            let first = g.read_field(pack, node, "first")?
+            let second = g.read_field(pack, node, "second")?
+            DfNode { op: .Lerp, kids: [alpha, first, second, none] }
+        }
+        "clamp" => {
+            let input = g.read_field(pack, node, "input")?
+            let min = read_value(field_of(node, "min")?)?
+            let max = read_value(field_of(node, "max")?)?
+            if max < min { fail Unreadable { why: "min must be less than or equal to max" } }
+            DfNode { op: .Clamp, kids: [input, none, none, none], floats: [min.to_bits(), max.to_bits()] }
+        }
+        "range_choice" => {
+            let input = g.read_field(pack, node, "input")?
+            let min = read_value(field_of(node, "min_inclusive")?)?
+            let max = read_value(field_of(node, "max_exclusive")?)?
+            let inside = g.read_field(pack, node, "when_in_range")?
+            let outside = g.read_field(pack, node, "when_out_of_range")?
+            DfNode { op: .RangeChoice, kids: [input, inside, outside, none], floats: [min.to_bits(), max.to_bits()] }
+        }
+        "interval_select" => g.read_interval_select(pack, node)?
+        "spline" => {
+            let at = g.read_spline(pack, field_of(node, "spline")?)?
+            if g.nodes[at.to_u64()].op == .Spline { return at }
+            DfNode { op: .Spline, kids: [at, none, none, none] }
+        }
+        "upscale" => {
+            let input = g.read_field(pack, node, "input")?
+            let ints: [i32; 6] = [0, 0, 0, 0, 0, 0]
+            for i in 0..3 {
+                let axis = field_of(node, AXIS_NAMES[i])?
+                ints[i * 2] = read_name(field_of(axis, "mode")?, UPSCALE_NAMES)?.to_i32()
+                ints[i * 2 + 1] = read_i32_in(field_of(axis, "cell_size")?, 1, 64)?
+            }
+            DfNode { op: .Upscale, kids: [input, none, none, none], ints: ints }
+        }
+        "slice" => {
+            let axis = read_name(field_of(node, "axis")?, AXIS_NAMES)?.to_i32()
+            let coordinate = read_i32(field_of(node, "coordinate")?)?
+            let input = g.read_field(pack, node, "input")?
+            DfNode { op: .Slice, kids: [input, none, none, none], ints: [axis, coordinate, 0, 0, 0, 0] }
+        }
+        "find_top_surface" => {
+            let density = g.read_field(pack, node, "density")?
+            let upper = g.read_field(pack, node, "upper_bound")?
+            let lower = read_i32_in(field_of(node, "lower_bound")?, MIN_Y * 2, MAX_Y * 2)?
+            let cell = read_i32_in(field_of(node, "cell_height")?, 1, i32.MAX)?
+            DfNode { op: .FindTopSurface, kids: [density, upper, none, none], ints: [lower, cell, 0, 0, 0, 0] }
+        }
+        "domain_warp" => {
+            let input = g.read_field(pack, node, "input")?
+            let x = g.read_or(pack, node, "offset_x", 0.0)?
+            let y = g.read_or(pack, node, "offset_y", 0.0)?
+            let z = g.read_or(pack, node, "offset_z", 0.0)?
+            let zero = g.zero()
+            if x == zero && y == zero && z == zero { fail Unreadable { why: "a domain warp needs an offset" } }
+            DfNode { op: .DomainWarp, kids: [input, x, y, z] }
+        }
+        "old_blended_noise" => {
+            let d: [u64; 5] = [0, 0, 0, 0, 0]
+            let keys: [str; 4] = ["xz_scale", "y_scale", "xz_factor", "y_factor"]
+            for i in 0..4 { d[i] = read_f64_in(field_of(node, keys[i])?, 0.001, 1000.0)?.to_bits() }
+            d[4] = read_f64_in(field_of(node, "smear_scale_multiplier")?, 1.0, 8.0)?.to_bits()
+            DfNode { op: .BlendedNoise, doubles: d }
+        }
+        _ => fail Unreadable { why: "no density function type `$kind`" }
+    }
+    g.node(made)
+}
+
+fn read_gradient(node: std.json.DocNode) -> DfNode fails { Unreadable } {
+    let axis = read_name(field_of(node, "axis")?, AXIS_NAMES)?.to_i32()
+    let tiling: i32 = 0
+    if node.get("tiling") is .Some(v) { tiling = read_name(v, TILING_NAMES)?.to_i32() }
+    let from = read_coordinate(field_of(node, "from_coordinate")?)?
+    let to = read_coordinate(field_of(node, "to_coordinate")?)?
+    let from_value = read_value(field_of(node, "from_value")?)?
+    let to_value = read_value(field_of(node, "to_value")?)?
+    if from.0 == to.0 && from.1 == to.1 { fail Unreadable { why: "from_coordinate cannot be equal to to_coordinate" } }
+    if axis != 1 && (from.0 != 0 || to.0 != 0) { fail Unreadable { why: "a vertical anchor needs the y axis" } }
+    DfNode { op: .Gradient, ints: [axis, tiling, from.0, from.1, to.0, to.1], floats: [from_value.to_bits(), to_value.to_bits()] }
+}
+
+fn DfGraph.read_interval_select(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode) -> DfNode fails { Unreadable } {
+    let input = g.read_field(pack, node, "input")?
+    let thresholds = field_of(node, "thresholds")?
+    let functions = field_of(node, "functions")?
+    if !thresholds.is_array() || !functions.is_array() || functions.len() < 2 || thresholds.len() + 1 != functions.len() {
+        fail Unreadable { why: "an interval select has one more function than thresholds, and two or more" }
+    }
+    let list: Vec<u32> = []
+    let last: f32 = -f32.INFINITY
+    for i in 0..thresholds.len() {
+        if thresholds.at(i) is .Some(v) {
+            let t = read_value(v)?
+            if t < last || (t == 0.0 && last == 0.0 && t.to_bits() > last.to_bits()) { fail Unreadable { why: "thresholds must be in order" } }
+            last = t
+            list.push(t.to_bits())
+        }
+    }
+    for i in 0..functions.len() {
+        if functions.at(i) is .Some(v) { list.push(g.read(pack, v)?) }
+    }
+    let at = g.list(move list)
+    DfNode { op: .IntervalSelect, kids: [input, NO_NODE, NO_NODE, NO_NODE], ints: [functions.len().to_i32(), 0, 0, 0, 0, 0], list: at }
+}
+
+/// A curve, or the constant a number is.
+fn DfGraph.read_spline(mut g: DfGraph, pack: PackFiles, node: std.json.DocNode) -> u32 fails { Unreadable } {
+    if node.is_number() { return g.constant(read_f32(node)?) }
+    let coordinate = g.read_field(pack, node, "coordinate")?
+    let points = field_of(node, "points")?
+    if !points.is_array() || points.len() == 0 { fail Unreadable { why: "a spline has points" } }
+    let count = points.len()
+    let locations: Vec<u32> = []
+    let derivatives: Vec<u32> = []
+    let values: Vec<u32> = []
+    for i in 0..count {
+        let .Some(p) = points.at(i) else { fail Unreadable { why: "a spline has points" } }
+        locations.push(read_f32(field_of(p, "location")?)?.to_bits())
+        derivatives.push(read_f32(field_of(p, "derivative")?)?.to_bits())
+        values.push(g.read_spline(pack, field_of(p, "value")?)?)
+    }
+    locations.append_copy(derivatives)
+    locations.append_copy(values)
+    let at = g.list(move locations)
+    g.node(DfNode { op: .Spline, kids: [coordinate, NO_NODE, NO_NODE, NO_NODE], ints: [count.to_i32(), 0, 0, 0, 0, 0], list: at })
+}

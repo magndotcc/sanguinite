@@ -1,0 +1,286 @@
+// Ported from Calcite (MIT): the queues of world/light.calx, vanilla's `LightEngine` spreading.
+// The order entries are queued in is vanilla's, so results and counts match it exactly.
+namespace mcworld
+
+// A queue entry is `(cell << 12) | flags`. A cell is `(work section << 12) | block index` and holds
+// `(light class << 4) | level`. Flags: level in bits 0..3, directions to go in bits 4..9.
+priv const LIGHT_ALL_WAYS: u64 = 1008
+/// The entry's block counts as air when it shines out.
+priv const LIGHT_FROM_AIR: u64 = 1024
+/// The entry sets its own level first: a block that glows.
+priv const LIGHT_FROM_GLOW: u64 = 2048
+/// Neighbour not looked up yet.
+priv const LIGHT_UNKNOWN: u32 = 0xffff_ffff
+/// Neighbour without light storage.
+priv const LIGHT_NONE: u32 = 0xffff_fffe
+/// Entries one step can add to a queue.
+priv const LIGHT_STEP_ROOM: u64 = 8
+
+/// Index step inside a section in direction `d`: down, up, north, south, west, east. Wrapping.
+priv const LIGHT_STEP: [u64; 6] = [
+    0xffff_ffff_ffff_ff00, 256, 0xffff_ffff_ffff_fff0, 16, 0xffff_ffff_ffff_ffff, 1,
+]
+/// Index step into the next section. Wrapping.
+priv const LIGHT_CROSS: [u64; 6] = [
+    3840, 0xffff_ffff_ffff_f100, 240, 0xffff_ffff_ffff_ff10, 15, 0xffff_ffff_ffff_fff1,
+]
+
+/// A ring of queue entries; its length is a power of two.
+priv struct LightQueue {
+    ring: Vec<u64>
+    head: u64
+    tail: u64
+}
+
+priv fn light_queue_new() -> LightQueue { LightQueue { ring: [], head: 0, tail: 0 } }
+
+priv fn light_queue_room(mut q: LightQueue, more: u64) {
+    let used = q.tail - q.head
+    if used + more <= q.ring.len() { return }
+    let size: u64 = 4096
+    while size < used + more { size *= 2 }
+    let ring: Vec<u64> = Vec.filled(size, 0u64)
+    for i in 0..used { ring[i] = q.ring[(q.head + i) & (q.ring.len() - 1)] }
+    q.ring = ring
+    q.head = 0
+    q.tail = used
+}
+
+priv fn light_queue_push(mut q: LightQueue, cell: u64, flags: u64) {
+    light_queue_room(mut q, 1)
+    let at = q.tail & (q.ring.len() - 1)
+    q.ring[at] = (cell << 12) | flags
+    q.tail += 1
+}
+
+/// Read-only tables the spreading loops use.
+@derive(Copy)
+priv struct LightView {
+    /// Six per work section: the neighbouring work section, or `LIGHT_UNKNOWN` / `LIGHT_NONE`.
+    next: [u32]
+    /// Non-zero when open sky storage is missing right below the work section; empty for block light.
+    gap: [u8]
+    /// 15 when the work section's column has its light on, 0 when its blocks do not glow.
+    lit: [u8]
+    cost: [u8]
+    emit: [u8]
+    faces: [u8]
+    pair: [u8]
+    /// Directions that leave the section, per block index.
+    edge: [u8]
+    /// Neighbouring sections a changed block touches, per block index.
+    around: [u32]
+}
+
+/// Whether the entry can be handled by the loops: all sections it reaches are known, and none
+/// of them needs vanilla's walk through missing sections below.
+@inline
+@overflow(wrap)
+priv fn light_ready(v: LightView, work: u64, idx: u64, cross: u64) -> bool {
+    if idx < 256 && (cross & 60) != 0 && v.gap.len() != 0 && v.gap[work] != 0 { return false }
+    let w = cross
+    while w != 0 {
+        if v.next[work * 6 + w.trailing_zeros()] == LIGHT_UNKNOWN { return false }
+        w = w & (w - 1)
+    }
+    true
+}
+
+/// 1 when the block at `at` would get brighter from a neighbour with `level`, shapes aside.
+@inline(always)
+@overflow(wrap)
+priv fn light_takes(cells: [u16], cost: [u8], at: u64, level: u64) -> u64 {
+    let there = cells[at].to_u64()
+    // Below zero, so with the top bit set, when the new level beats the old one.
+    ((there & 15) + cost[there >> 4].to_u64() - level) >> 63
+}
+
+/// Spreads light out until the queue is empty or its first entry needs help. Returns how many
+/// entries it handled.
+@overflow(wrap)
+priv fn light_spread_increase(
+    mut cells: [u16],
+    mut marks: [u32],
+    mut ring: [u64],
+    v: LightView,
+    mut head_io: u64,
+    mut tail_io: u64,
+) -> u64 {
+    let mask = ring.len() - 1
+    let head = head_io
+    let tail = tail_io
+    let start = head
+    while head != tail && tail - head + LIGHT_STEP_ROOM <= ring.len() {
+        let e = ring[head & mask]
+        let at = e >> 12
+        let work = at >> 12
+        let idx = at & 4095
+        let cell = cells[at]
+        let have = (cell & 15).to_u64()
+        let level = e & 15
+        if have != level {
+            if (e & LIGHT_FROM_GLOW) == 0 || have > level {
+                head += 1
+                continue
+            }
+            cells[at] = (cell & 0xfff0) | level.to_u16()
+            marks[work] |= v.around[idx]
+        }
+        let ways = (e >> 4) & 63
+        let edge = v.edge[idx].to_u64()
+        let cross = ways & edge
+        if cross != 0 && !light_ready(v, work, idx, cross) { break }
+        // Which neighbours take light is close to random: find out without branches, then visit
+        // only those. Blocks at a section's edge, about a third, go the plain way.
+        if edge == 0 {
+            ways &= light_takes(cells, v.cost, at - 256, level)
+                | (light_takes(cells, v.cost, at + 256, level) << 1)
+                | (light_takes(cells, v.cost, at - 16, level) << 2)
+                | (light_takes(cells, v.cost, at + 16, level) << 3)
+                | (light_takes(cells, v.cost, at - 1, level) << 4)
+                | (light_takes(cells, v.cost, at + 1, level) << 5)
+        }
+        let from: u64 = if (e & LIGHT_FROM_AIR) != 0 { 0 } else { v.faces[(cell >> 4).to_u64()].to_u64() << 6 }
+        while ways != 0 {
+            let d = ways.trailing_zeros()
+            let bit = ways & (0 - ways)
+            ways = ways ^ bit
+            let to_work = work
+            let to = at + LIGHT_STEP[d]
+            if (cross & bit) != 0 {
+                let n = v.next[work * 6 + d]
+                if n == LIGHT_NONE { continue }
+                to_work = n.to_u64()
+                to = (to_work << 12) + idx + LIGHT_CROSS[d]
+            }
+            let there = cells[to]
+            let old = (there & 15).to_u64()
+            let class = (there >> 4).to_u64()
+            let cost = v.cost[class].to_u64()
+            if old + cost >= level { continue }
+            let blocked = from | v.faces[class].to_u64()
+            if blocked != 0 && ((v.pair[blocked].to_u64() >> d) & 1) != 0 { continue }
+            let new = level - cost
+            cells[to] = (there & 0xfff0) | new.to_u16()
+            marks[to_work] |= v.around[to & 4095]
+            if new > 1 {
+                ring[tail & mask] = (to << 12) | (LIGHT_ALL_WAYS & ~(16u64 << (d ^ 1))) | new
+                tail += 1
+            }
+        }
+        head += 1
+    }
+    head_io = head
+    tail_io = tail
+    head - start
+}
+
+/// Takes light away until the queue is empty or its first entry needs help; light found from
+/// elsewhere goes to the increase queue. Returns how many entries it handled.
+@overflow(wrap)
+priv fn light_spread_decrease(
+    mut cells: [u16],
+    mut marks: [u32],
+    mut ring: [u64],
+    mut out: [u64],
+    v: LightView,
+    mut head_io: u64,
+    mut tail_io: u64,
+    out_head: u64,
+    mut out_tail_io: u64,
+) -> u64 {
+    let mask = ring.len() - 1
+    let out_mask = out.len() - 1
+    let head = head_io
+    let tail = tail_io
+    let out_tail = out_tail_io
+    let start = head
+    while head != tail && tail - head + LIGHT_STEP_ROOM <= ring.len() && out_tail - out_head + LIGHT_STEP_ROOM <= out.len() {
+        let e = ring[head & mask]
+        let at = e >> 12
+        let work = at >> 12
+        let idx = at & 4095
+        let level = e & 15
+        let ways = (e >> 4) & 63
+        let cross = ways & v.edge[idx].to_u64()
+        if cross != 0 && !light_ready(v, work, idx, cross) { break }
+        while ways != 0 {
+            let d = ways.trailing_zeros()
+            let bit = ways & (0 - ways)
+            ways = ways ^ bit
+            let to_work = work
+            let to = at + LIGHT_STEP[d]
+            if (cross & bit) != 0 {
+                let n = v.next[work * 6 + d]
+                if n == LIGHT_NONE { continue }
+                to_work = n.to_u64()
+                to = (to_work << 12) + idx + LIGHT_CROSS[d]
+            }
+            let there = cells[to]
+            let old = (there & 15).to_u64()
+            if old == 0 { continue }
+            if old >= level {
+                out[out_tail & out_mask] = (to << 12) | (16u64 << (d ^ 1)) | old
+                out_tail += 1
+                continue
+            }
+            let glow = (v.emit[(there >> 4).to_u64()] & v.lit[to_work]).to_u64()
+            cells[to] = there & 0xfff0
+            marks[to_work] |= v.around[to & 4095]
+            if glow < old {
+                ring[tail & mask] = (to << 12) | (LIGHT_ALL_WAYS & ~(16u64 << (d ^ 1))) | old
+                tail += 1
+            }
+            if glow > 0 {
+                out[out_tail & out_mask] = (to << 12) | LIGHT_ALL_WAYS | LIGHT_FROM_GLOW | glow
+                out_tail += 1
+            }
+        }
+        head += 1
+    }
+    head_io = head
+    tail_io = tail
+    out_tail_io = out_tail
+    head - start
+}
+
+/// Directions that leave a section, for each of its blocks.
+priv fn light_edge_table() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0..4096u64 {
+        let y = i >> 8
+        let z = (i >> 4) & 15
+        let x = i & 15
+        let m: u8 = 0
+        if y == 0 { m |= 1 }
+        if y == 15 { m |= 2 }
+        if z == 0 { m |= 4 }
+        if z == 15 { m |= 8 }
+        if x == 0 { m |= 16 }
+        if x == 15 { m |= 32 }
+        out.push(m)
+    }
+    out
+}
+
+/// Sections within one block of each block of a section: bit `(dy + 1) * 9 + (dz + 1) * 3 + dx + 1`.
+priv fn light_around_table() -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(4096)
+    for i in 0..4096u64 {
+        let y = i >> 8
+        let z = (i >> 4) & 15
+        let x = i & 15
+        let m: u32 = 0
+        for k in 0..27u64 {
+            let dy = k / 9
+            let dz = (k / 3) % 3
+            let dx = k % 3
+            if (dy == 0 && y != 0) || (dy == 2 && y != 15) { continue }
+            if (dz == 0 && z != 0) || (dz == 2 && z != 15) { continue }
+            if (dx == 0 && x != 0) || (dx == 2 && x != 15) { continue }
+            m |= 1u32 << k.to_u32()
+        }
+        out.push(m)
+    }
+    out
+}

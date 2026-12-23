@@ -1,0 +1,493 @@
+// The codecs a schema can't describe, which it names with `@`: those of text, items, block states
+// and NBT, which other packages read, and the checks a whole file has to pass. Ported from Calcite
+// (MIT) registry/codecs.calx.
+namespace mcpack
+
+fn is_reader(name: str) -> bool {
+    " tag_ref text style ints state full_state template template_text chat url nbt compound snbt input_name slot_range object positional biome dimension timeline item_test matchers exact partial one_field patch page element fluid_state flat ".contains(" $name ")
+}
+
+fn Codecs.by_hand(c: Codecs, mut refs: Refs, reader: str, with: str, v: mctext.Json) -> Got {
+    if reader == "text" { return read_text(v, refs.nbt) }
+    if reader == "element" { return c.read_element(mut refs, with) }
+    if reader == "flat" { return c.read_flat(mut refs, v) }
+    if reader == "fluid_state" { return c.read_fluid(v, refs.nbt) }
+    if reader == "one_field" { return c.read_one_field(mut refs, with, v) }
+    if (reader == "nbt" || reader == "compound") && holds_null(v) { return null_member() }
+    if reader == "ints" { return read_ints(v, whole(with).to_u64(), refs.nbt) }
+    if reader == "state" { return c.read_state(v, refs.nbt) }
+    if reader == "full_state" { return c.read_full_state(v, refs.nbt) }
+    if reader == "template" { return c.read_template(mut refs, v) }
+    if reader == "nbt" { return Got.ok(tag_in(v, refs.nbt)) }
+    if reader == "compound" {
+        let t = tag_in(v, refs.nbt)
+        return if t is .Compound(_) { Got.ok(t) } else { Got.bad("Not a compound tag: ${t.to_snbt()}") }
+    }
+    if reader == "item_test" { return c.read_item_test(mut refs, v) }
+    if reader == "matchers" || reader == "exact" || reader == "partial" { return c.read_matchers(mut refs, reader, v) }
+    if reader == "page" { return read_page(v, refs.nbt) }
+    if reader == "patch" { return c.read_patch(mut refs, v) }
+    if reader == "object" { return if v is .Object(_) { Got.ok(.End) } else { Got.bad(not_map(v, refs.nbt)) } }
+    if reader == "positional" { return c.read_positional(mut refs, v) }
+    if reader == "style" { return read_style(v, refs.nbt) }
+    if reader == "biome" { return c.read_named(mut refs, "biome_file", v) }
+    if reader == "dimension" { return c.read_dimension(mut refs, v) }
+    if reader == "timeline" { return c.read_timeline(mut refs, v) }
+    let .Str(s) = v else { return Got.bad(not_string(v, refs.nbt)) }
+    if reader == "tag_ref" {
+        let tag = s.starts_with("#")
+        return match Id.parse(if tag { s[1..].clone() } else { s.clone() }) {
+            .Ok(id) => Got.ok(.String(if tag { "#${id.text()}" } else { id.text() })),
+            .Err(e) => Got.bad(e),
+        }
+    }
+    if reader == "chat" { return read_click("run_command", "command", s) }
+    if reader == "url" { return read_click("open_url", "url", s) }
+    if reader == "template_text" {
+        return if macro_error(s) is .Some(e) { Got.bad("Failed to parse template $s: $e") } else { Got.ok(.String(s.clone())) }
+    }
+    if reader == "input_name" {
+        return if is_variable(s) { Got.ok(.String(s.clone())) } else { Got.bad("$s is not a valid input name") }
+    }
+    if reader == "slot_range" {
+        return if is_slot_range(s) { Got.ok(.String(s.clone())) } else { Got.bad("Unknown element name: $s") }
+    }
+    // An SNBT compound in a string.
+    match mcnbt.read_snbt_fully(s) {
+        .Ok(t) => if t is .Compound(_) { Got.ok(t) } else { Got.bad("Expected compound tag, got ${t.to_snbt()}") },
+        .Err(e) => Got.bad(e.message(s)),
+    }
+}
+
+// `RegistryOps.retrieveElement`: an entry the codec takes by itself. `with` is `registry id`.
+fn Codecs.read_element(c: Codecs, mut refs: Refs, with: str) -> Got {
+    let at = with.find(" ") ?? 0
+    let name = "minecraft:${with[..at]}"
+    let id = with[at + 1..].clone()
+    for i in 0..c.schema.registries.len() {
+        if c.schema.registries[i] != name { continue }
+        if c.classes[i] is .Loading {
+            refs.values.push((i.to_u32(), id))
+            return Got.ok(.Compound(mcnbt.Compound.new()))
+        }
+        if c.classes[i] is .Frozen && c.names[i].contains(Id.from_full(id)) { return Got.ok(.Compound(mcnbt.Compound.new())) }
+    }
+    Got.bad("Can't find value: ResourceKey[$name / $id]")
+}
+
+// `FlatLevelGeneratorSettings`: a biome that is missing or doesn't read is plains.
+fn Codecs.read_flat(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let g = c.read_named(mut refs, "flat_file", v)
+    let .Some(t) = g.value.take() else { return g }
+    let .Compound(m) = move t else { return g }
+    if !m.contains("biome") {
+        m.put("biome", .String("minecraft:plains"))
+        refs.logged.push("Unknown biome, defaulting to plains")
+    }
+    g.value = .Some(.Compound(m))
+    g
+}
+
+// `FluidState.CODEC`. A property that doesn't read keeps its default.
+fn Codecs.read_fluid(c: Codecs, v: mctext.Json, nbt: bool) -> Got {
+    if !(v is .Object(_)) { return Got.bad(not_map(v, nbt)) }
+    let .Some(given) = member(v, "id") else { return Got.bad("No key id in MapLike[${shown_value(v, nbt)}]") }
+    let .Str(s) = given else { return Got.bad(not_string(given, nbt)) }
+    let id = match Id.parse(s) { .Ok(id) => id.text(), .Err(e) => return Got.bad(e) }
+    let there = match mcdata.registry_find(c.data, "minecraft:fluid") { .Some(r) => mcdata.registry_find_entry(c.data, r, id).is_some(), .None => false }
+    if !there { return unknown_entry(.Name, "minecraft:fluid", id) }
+    let out = mcnbt.Compound.new()
+    out.put("id", .String(id.clone()))
+    if id == "minecraft:empty" { return Got.ok(.Compound(out)) }
+    let source = "true"
+    let level: i64 = 8
+    if member(v, "properties") is .Some(p) {
+        if member(p, "source") is .Some(x) { if x is .Str(t) { if t == "false" { source = "false" } } }
+        if member(p, "level") is .Some(x) { if x is .Str(t) { let n = whole(t)
+            if n >= 1 && n <= 8 { level = n } } }
+    }
+    let properties = mcnbt.Compound.new()
+    properties.put("source", .String(source))
+    properties.put("level", .String("$level"))
+    out.put("properties", .Compound(properties))
+    Got.ok(.Compound(out))
+}
+
+fn Codecs.read_named(c: Codecs, mut refs: Refs, name: str, v: mctext.Json) -> Got {
+    match c.schema.find(name) { .Some(at) => c.read(mut refs, at, v), .None => Got.bad("nothing describes $name") }
+}
+
+/// NBT as `mctext` holds it, in this package's form.
+fn tag_of_text(t: mctext.Tag) -> mcnbt.Tag {
+    match t {
+        .End => .End,
+        .Byte(v) => .Byte(v),
+        .Short(v) => .Short(v),
+        .Int(v) => .Int(v),
+        .Long(v) => .Long(v),
+        .Float(v) => .Float(v),
+        .Double(v) => .Double(v),
+        .ByteArray(v) => .ByteArray(v.clone()),
+        .Str(s) => .String(s.clone()),
+        .IntArray(v) => .IntArray(v.clone()),
+        .LongArray(v) => .LongArray(v.clone()),
+        .List(items) => {
+            let out: Vec<mcnbt.Tag> = Vec.with_capacity(items.len())
+            for i in items { out.push(tag_of_text(i)) }
+            .List(out)
+        },
+        .Compound(entries) => {
+            let out = mcnbt.Compound.with_capacity(entries.len())
+            for e in entries { out.put(e.key, tag_of_text(e.value)) }
+            .Compound(out)
+        },
+    }
+}
+
+// `ExtraCodecs.singleKeyDispatch`: an object with exactly one of the fields of the record `name`.
+fn Codecs.read_one_field(c: Codecs, mut refs: Refs, name: str, v: mctext.Json) -> Got {
+    let .Object(members) = v else { return Got.bad(not_map(v, refs.nbt)) }
+    if members.len() != 1 { return Got.bad("Expected one field, got ${members.len()} in ${shown_value(v, refs.nbt)}") }
+    let key: view str = members[0].key
+    let .Record(fields) = c.schema.shapes[c.schema.resolve(c.schema.find(name) ?? 0).to_u64()] else { return Got.bad("$name is no record") }
+    for f in fields {
+        if f.name != key { continue }
+        let g = c.read(mut refs, f.of, members[0].value)
+        if g.value.take() is .Some(t) { g.value = .Some(one_field(key, t)) }
+        return g
+    }
+    Got.bad("Unknown element name: $key")
+}
+
+// Whether a list or an object has a null in it, however deep.
+fn holds_null(v: mctext.Json) -> bool {
+    match v {
+        .Array(items) => for x in items { if x is .Null || holds_null(x) { return true } },
+        .Object(members) => for m in members { if m.value is .Null || holds_null(m.value) { return true } },
+        _ => {},
+    }
+    false
+}
+
+// What `JsonOps.convertTo` throws at a null inside of what it turns into another form.
+fn null_member() -> Got {
+    Got { value: .None, error: .Some("java.lang.NullPointerException: Cannot invoke \"com.google.gson.JsonElement.getAsJsonPrimitive()\" because \"input\" is null"), thrown: true }
+}
+
+fn read_text(v: mctext.Json, nbt: bool) -> Got {
+    let read = if nbt { mctext.Component.read_nbt(mctext.Tag.from_mcnbt(nbt_of(v))) } else { mctext.Component.read_json(v) }
+    let value: Option<mcnbt.Tag> = match read.value { .Some(t) => .Some(tag_of_text(t.to_nbt())), .None => .None }
+    Got { value, error: read.error.take(), thrown: read.thrown }
+}
+
+// `ComponentSerialization.flatRestrictedCodec`: a page of a book has at most 32767 characters of JSON.
+fn read_page(v: mctext.Json, nbt: bool) -> Got {
+    let read = if nbt { mctext.Component.read_nbt(mctext.Tag.from_mcnbt(nbt_of(v))) } else { mctext.Component.read_json(v) }
+    if read.thrown { return Got { value: .None, error: read.error.take(), thrown: true } }
+    let value: Option<mcnbt.Tag> = .None
+    if read.value is .Some(t) {
+        if mccoll.string_length(t.to_json()) > 32767 {
+            read.error = joined(read.error.take(), .Some("Component was too large: greater than max size 32767"))
+        } else {
+            value = .Some(tag_of_text(t.to_nbt()))
+        }
+    }
+    Got { value, error: read.error.take() }
+}
+
+const STYLE: str = " color shadow_color bold italic underlined strikethrough obfuscated click_event hover_event insertion font "
+
+// `Style.Serializer.CODEC`, read as the style of an empty text.
+fn read_style(v: mctext.Json, nbt: bool) -> Got {
+    let .Object(members) = v else { return Got.bad(not_map(v, nbt)) }
+    let all: Vec<mctext.JsonMember> = [mctext.JsonMember { key: "text", value: .Str("") }]
+    for m in members { if STYLE.contains(" ${m.key} ") { all.push(m.clone()) } }
+    let g = read_text(.Object(all), nbt)
+    if g.value.take() is .Some(t) {
+        let out = mcnbt.Compound.new()
+        if t is .Compound(m) { for e in m.entries() { if e.key != "text" { out.put(e.key, e.value.clone()) } } }
+        g.value = .Some(.Compound(out))
+    }
+    g
+}
+
+// A link or a command, checked as a text's click event checks it.
+fn read_click(action: str, key: str, s: str) -> Got {
+    let event: mctext.Json = .Object([
+        mctext.JsonMember { key: "action", value: .Str(action.clone()) }, mctext.JsonMember { key: key.clone(), value: .Str(s.clone()) },
+    ])
+    let g = read_text(.Object([mctext.JsonMember { key: "text", value: .Str("") }, mctext.JsonMember { key: "click_event", value: event }]), false)
+    if g.is_ok() { return Got.ok(.String(s.clone())) }
+    g.value = .None
+    g
+}
+
+// `n` ints as `Codec.INT_STREAM` and `Util.fixedSize` read them.
+fn read_ints(v: mctext.Json, n: u64, nbt: bool) -> Got {
+    let .Array(items) = v else { return Got.bad(not_list(v, nbt)) }
+    let out: Vec<i32> = []
+    for item in items {
+        let i: Option<i32> = match item { .Number(t) => if nbt { nbt_int(t) } else { mcanvil.int_value(t) }, _ => .None }
+        let .Some(x) = i else { return Got.bad("Some elements are not ints: ${shown_value(v, nbt)}") }
+        if out.len() < n { out.push(x) }
+    }
+    if items.len() < n { return Got.bad("Input is not a list of $n ints") }
+    Got { value: .Some(.IntArray(out)), error: if items.len() > n { .Some("Input is not a list of $n ints") } else { .None } }
+}
+
+// ---------- block states ----------
+
+fn Codecs.block_named(c: Codecs, s: str) -> Result<u32, str> {
+    let id = Id.parse(s)?.text()
+    match mcdata.block_find(c.data, id) {
+        .Some(b) => .Ok(b),
+        .None => .Err("Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: $id"),
+    }
+}
+
+// `{id, properties}` with every property. A property that doesn't read keeps its default.
+fn Codecs.state_given(c: Codecs, v: mctext.Json, nbt: bool) -> Result<u32, str> {
+    if !(v is .Object(_)) { return .Err(not_map(v, nbt)) }
+    let .Some(id) = member(v, "id") else { return .Err("No key id in MapLike[${shown_value(v, nbt)}]") }
+    let .Str(s) = id else { return .Err(not_string(id, nbt)) }
+    let b = c.block_named(s)?
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    if member(v, "properties") is .Some(p) {
+        if p is .Object(members) {
+            for m in members { if m.value is .Str(t) { names.push(m.key.clone()); values.push(t.clone()) } }
+        }
+    }
+    .Ok(mcdata.state_from_names(c.data, .Some(mcdata.registry_entry_name(c.data, c.blocks(), b.to_u16()).to_owned()), names.view_of(), values.view_of()))
+}
+
+fn Codecs.blocks(c: Codecs) -> u16 { mcdata.registry_find(c.data, "minecraft:block") ?? 0 }
+
+fn Codecs.state_tag(c: Codecs, state: u32, full: bool) -> mcnbt.Tag {
+    let b = mcdata.state_block_id(c.data, state)
+    let name = mcdata.registry_entry_name(c.data, c.blocks(), b.to_u16()).to_owned()
+    if !full && state == mcdata.block_default_state(c.data, b) { return .String(name) }
+    let out = mcnbt.Compound.new()
+    out.put("id", .String(name))
+    let n = mcdata.block_property_count(c.data, b).to_u16()
+    if n > 0 {
+        let properties = mcnbt.Compound.new()
+        let i = n
+        // Vanilla's codec writes the last property first.
+        while i > 0 {
+            i -= 1
+            let value = mcdata.state_property_value(c.data, state, i)
+            if value is .Some(t) { properties.put(mcdata.block_property_name(c.data, b, i), .String(t.to_owned())) }
+        }
+        out.put("properties", .Compound(properties))
+    }
+    .Compound(out)
+}
+
+fn Codecs.read_state(c: Codecs, v: mctext.Json, nbt: bool) -> Got {
+    let first = match v {
+        .Str(s) => match c.block_named(s) {
+            .Ok(b) => return Got.ok(c.state_tag(mcdata.block_default_state(c.data, b), false)),
+            .Err(e) => e,
+        },
+        _ => not_string(v, nbt),
+    }
+    match c.state_given(v, nbt) {
+        .Ok(state) => Got.ok(c.state_tag(state, false)),
+        .Err(second) => Got.bad("Failed to parse either. First: $first; Second: $second"),
+    }
+}
+
+fn Codecs.read_full_state(c: Codecs, v: mctext.Json, nbt: bool) -> Got {
+    match c.state_given(v, nbt) { .Ok(state) => Got.ok(c.state_tag(state, true)), .Err(e) => Got.bad(e) }
+}
+
+// ---------- items ----------
+
+fn Codecs.read_template(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let read = if refs.nbt { mcslot.template_from_nbt_in(nbt_of(v), refs.items) } else if refs.whole { mcslot.template_from_json_in(v, refs.items) } else { mcslot.template_from_json_loading(v, mut refs.items) }
+    match read {
+        .Ok(s) => written(mcslot.template_to_nbt_in(s, refs.items), .None),
+        .Err(e) => match e.partial {
+            .Some(s) => written(mcslot.template_to_nbt_in(s, refs.items), .Some(e.message)),
+            .None => Got.bad(e.message),
+        },
+    }
+}
+
+fn Codecs.read_patch(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let read = if refs.nbt { mcslot.ComponentPatch.from_nbt_in(nbt_of(v), refs.items) } else if refs.whole { mcslot.ComponentPatch.from_json_in(v, refs.items) } else { mcslot.ComponentPatch.from_json_loading(v, mut refs.items) }
+    match read {
+        .Ok(p) => written(p.to_nbt_in(refs.items), .None),
+        .Err(e) => match e.partial {
+            .Some(p) => written(p.to_nbt_in(refs.items), .Some(e.message)),
+            .None => Got.bad(e.message),
+        },
+    }
+}
+
+fn written(move r: Result<mcnbt.Tag, str>, move error: Option<str>) -> Got {
+    match move r { .Ok(t) => Got { value: .Some(t), error }, .Err(e) => Got.bad(e) }
+}
+
+fn Codecs.read_item_test(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let read = if refs.nbt { mcslot.item_predicate_from_nbt_in(nbt_of(v), refs.items) } else if refs.whole { mcslot.item_predicate_from_json_in(v, refs.items) } else { mcslot.item_predicate_from_json_loading(v, mut refs.items) }
+    match read {
+        .Ok(t) => Got.ok(t),
+        .Err(e) => Got { value: e.partial, error: .Some(e.message) },
+    }
+}
+
+// The parts of an item predicate that other predicates have too, read as an item predicate's.
+fn Codecs.read_matchers(c: Codecs, mut refs: Refs, what: str, v: mctext.Json) -> Got {
+    let members: Vec<mctext.JsonMember> = []
+    if what == "matchers" {
+        if member(v, "components") is .Some(m) { members.push(mctext.JsonMember { key: "components", value: m.to_owned() }) }
+        if member(v, "predicates") is .Some(m) { members.push(mctext.JsonMember { key: "predicates", value: m.to_owned() }) }
+        return c.read_item_test(mut refs, .Object(members))
+    }
+    if v is .Null { return Got.bad(not_map(v, refs.nbt)) }
+    let key = if what == "exact" { "components" } else { "predicates" }
+    members.push(mctext.JsonMember { key: key.clone(), value: v.clone() })
+    let g = c.read_item_test(mut refs, .Object(members))
+    if g.value.take() is .Some(t) {
+        let inner: mcnbt.Tag = match field(t, key) { .Some(x) => x.to_owned(), .None => .Compound(mcnbt.Compound.new()) }
+        g.value = .Some(inner)
+    }
+    g
+}
+
+/// A compound's member.
+fn field(t: mcnbt.Tag, key: str) -> Option<view mcnbt.Tag> {
+    let .Some(m) = t.as_compound() else { return .None }
+    m.get(key)
+}
+
+// ---------- text with variables ----------
+
+// `StringTemplate.fromString`'s complaint.
+fn macro_error(s: str) -> Option<str> {
+    let n = s.len()
+    let i: u64 = 0
+    let found = false
+    while i + 1 < n {
+        if s.byte(i) != 0x24 || s.byte(i + 1) != '(' { i += 1; continue }
+        let end = i + 2
+        while end < n && s.byte(end) != ')' { end += 1 }
+        if end == n { return .Some("Unterminated macro variable") }
+        let name = s[i + 2..end].clone()
+        if !is_variable(name) { return .Some("Invalid macro variable name '$name'") }
+        found = true
+        i = end + 1
+    }
+    if found { .None } else { .Some("No variables in macro") }
+}
+
+// Letters, digits and `_`, each a single UTF-16 unit.
+fn is_variable(s: str) -> bool {
+    for c in s.chars() { if c > 0xFFFF || (c != '_' && !mctext.java_letter_or_digit(c)) { return false } }
+    true
+}
+
+// `SlotRanges`: every name of a slot or of some.
+fn is_slot_range(s: str) -> bool {
+    if " contents weapon weapon.mainhand weapon.offhand weapon.* armor.head armor.chest armor.legs armor.feet armor.body armor.* saddle horse.chest player.cursor ".contains(" $s ") { return !s.contains(" ") }
+    let sizes: Vec<(str, i64)> = [("container.", 54), ("hotbar.", 9), ("inventory.", 27), ("enderchest.", 27), ("mob.inventory.", 8), ("horse.", 15), ("player.crafting.", 4)]
+    for p in sizes {
+        if !s.starts_with(p.0) { continue }
+        let rest: view str = s[p.0.len()..]
+        if rest == "*" { return true }
+        if rest.is_empty() || rest.len() > 2 || (rest.len() == 2 && rest.byte(0) == '0') { return false }
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+        return whole(rest) < p.1
+    }
+    false
+}
+
+// ---------- whole files ----------
+
+// The keys of the map under `key` in the order the file has them, as identifiers.
+fn keys_in_order(v: mctext.Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object(members) {
+        let seen = mccoll.HashSet<str>.new()
+        for m in members { if Id.parse(m.key) is .Ok(id) { if seen.insert(id.text()) { out.push(id.text()) } } }
+    }
+    out
+}
+
+fn Codecs.read_positional(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let g = c.read_named(mut refs, "attribute_map", v)
+    if g.thrown { return g }
+    let .Some(t) = g.value.take() else { return g }
+    let wrong: Vec<str> = []
+    for name in keys_in_order(v) { if field(t, name).is_some() && attribute_flag(name, "n") { wrong.push(name.clone()) } }
+    if wrong.is_empty() { return Got { value: .Some(t), error: g.error.take() } }
+    Got { value: .None, error: joined(g.error.take(), .Some("The following attributes cannot be positional: [${std.text.join(wrong, ", ")}]")) }
+}
+
+fn int_of(t: Option<view mcnbt.Tag>) -> i32 { match t { .Some(x) => match x { .Int(v) => v, _ => 0 }, .None => 0 } }
+
+fn Codecs.read_dimension(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let g = c.read_named(mut refs, "dimension_file", v)
+    if g.thrown { return g }
+    let .Some(t) = g.value.take() else { return g }
+    let low = int_of(field(t, "min_y"))
+    let height = int_of(field(t, "height"))
+    // Vanilla's constructor throws these, which its codec turns into an error.
+    let why = if low + height > 2032 {
+        "min_y + height cannot be higher than: 2032"
+    } else if int_of(field(t, "logical_height")) > height {
+        "logical_height cannot be higher than height"
+    } else if height % 16 != 0 {
+        "height has to be multiple of 16"
+    } else if low % 16 != 0 {
+        "min_y has to be a multiple of 16"
+    } else {
+        ""
+    }
+    if !why.is_empty() { return Got.bad("Caught exception decoding ${shown_value(v, refs.nbt)}: $why") }
+    Got { value: .Some(t), error: g.error.take() }
+}
+
+fn Codecs.read_timeline(c: Codecs, mut refs: Refs, v: mctext.Json) -> Got {
+    let g = c.read_named(mut refs, "timeline_file", v)
+    if g.thrown { return g }
+    let .Some(t) = g.value.take() else { return g }
+    if field(t, "period_ticks").is_none() { return Got { value: .Some(t), error: g.error.take() } }
+    let period = int_of(field(t, "period_ticks"))
+    if member(v, "time_markers") is .Some(given) {
+        for name in keys_in_order(given) {
+            let ticks: i32 = 0
+            if field(t, "time_markers") is .Some(all) {
+                if field(all, name) is .Some(m) { ticks = match m { .Int(x) => x, _ => int_of(field(m, "ticks")) } }
+            }
+            if ticks >= period {
+                let why = "Time Marker ResourceKey[minecraft:clock_time_marker / $name] must be in range [0; $period)"
+                return Got { value: .None, error: joined(g.error.take(), .Some(why)) }
+            }
+        }
+    }
+    let wrong: Option<str> = .None
+    if member(v, "tracks") is .Some(given) {
+        for name in keys_in_order(given) {
+            let .Some(all) = field(t, "tracks") else { break }
+            let .Some(track) = field(all, name) else { continue }
+            let .Some(frames) = field(track, "keyframes") else { continue }
+            if frames is .List(items) {
+                for f in items {
+                    let at = int_of(field(f, "ticks"))
+                    if at < 0 || at > period {
+                        wrong = joined(.Some("Keyframe at tick $at must be in range [0; $period]"), wrong.take())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if wrong.is_some() { return Got { value: .None, error: joined(g.error.take(), wrong.take()) } }
+    Got { value: .Some(t), error: g.error.take() }
+}

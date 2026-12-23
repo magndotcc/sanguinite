@@ -1,0 +1,148 @@
+namespace bmc
+
+/// Everything loaded once at start: server.properties, data path, session server and favicon.
+pub struct ServerSettings {
+    pub props: mcconf.ServerProperties
+    pub data_path: str
+    pub session_base: str
+    pub session_timeout_ms: u64
+    /// Where the address of Mojang's keys is found; empty with a session server that isn't Mojang's.
+    pub discovery_url: str
+    pub favicon: Option<str>
+    /// server-icon.png as it is, empty without one.
+    pub icon: Vec<u8>
+}
+
+priv fn conf_message(e: mcconf.ConfError) -> str {
+    if e.path.is_empty() {
+        e.message.clone()
+    } else {
+        "${e.path}: ${e.message}"
+    }
+}
+
+/// The session server and its timeout: `--session-server URL` and `--session-timeout-ms N`, or
+/// `$BMC_SESSION_SERVER` and `$BMC_SESSION_TIMEOUT_MS`, or Mojang's and 5 seconds.
+/// Third comes the address of the discovery document, `--discovery-url URL`; another session server
+/// alone never leads to Mojang.
+priv fn session_settings(args: [str], env_base: Option<str>, env_timeout: Option<str>) -> (str, u64, str) fails { SetupFailed } {
+    let base: str = if env_base is .Some(v) { v.clone() } else { "" }
+    let timeout: str = if env_timeout is .Some(v) { v.clone() } else { "" }
+    let discovery: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let known = args[i] == "--session-server" || args[i] == "--session-timeout-ms" || args[i] == "--discovery-url"
+        if !known || i + 1 == args.len() { fail SetupFailed { message: "unknown or incomplete option ${args[i]}" } }
+        if args[i] == "--session-server" { base = args[i + 1].clone() } else if args[i] == "--discovery-url" { discovery = args[i + 1].clone() } else { timeout = args[i + 1].clone() }
+        i += 2
+    }
+    if base.is_empty() {
+        base = "https://sessionserver.mojang.com/session/minecraft"
+        if discovery.is_empty() { discovery = "https://discovery.minecraftservices.com/minecraft/client" }
+    }
+    if timeout.is_empty() { timeout = "5000" }
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        fail SetupFailed { message: "the session server must be an http:// or https:// URL, not ${base}" }
+    }
+    let ms = std.num.parse_u64(timeout) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if ms < 100 || ms > 25_000 { fail SetupFailed { message: "the session timeout must be 100 to 25000 ms, not ${timeout}" } }
+    (base, ms, discovery)
+}
+
+/// Loads server.properties (writing vanilla's defaults on first start), the data path, favicon
+/// and session-server settings. Any fatal setup problem fails with a clear message.
+pub fn load_server_settings() -> ServerSettings needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { SetupFailed } {
+    let path = "server.properties"
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail SetupFailed { message: "cannot check ${path}" },
+    }
+    let secret = mcconf.new_secret() catch {
+        _ => fail SetupFailed { message: "cannot generate management-server-secret" },
+    }
+    let props = if exists {
+        let parsed = mcconf.load_properties_file(path) catch {
+            e => fail SetupFailed { message: conf_message(e) },
+        }
+        mcconf.ServerProperties.from(parsed, secret)
+    } else {
+        let date = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+        let raw = mcconf.Properties.new()
+        let settled = mcconf.save_server_properties(path, raw, secret, date) catch {
+            e => fail SetupFailed { message: conf_message(e) },
+        }
+        mcconf.ServerProperties.from(settled, secret)
+    }
+
+    let data_path = find_data_path()
+    let (session_base, session_timeout_ms, discovery_url) = session_settings(std.os.args(), std.sys.Env.var("BMC_SESSION_SERVER"), std.sys.Env.var("BMC_SESSION_TIMEOUT_MS"))?
+
+    let favicon: Option<str> = .None
+    let icon: Vec<u8> = []
+    let icon_path = "server-icon.png"
+    let has_icon = std.sys.Fs.exists(icon_path) catch { std.sys.IoError { .. } => false }
+    if has_icon {
+        let bytes = try { std.sys.Fs.read(icon_path)? } catch { std.sys.IoError { .. } => Vec.new() }
+        if bytes.len() > 0 && bytes.len() <= 1_048_576 {
+            if favicon_uri(bytes) is .Some(uri) {
+                favicon = .Some(uri)
+                icon = bytes
+            }
+        }
+    }
+    ServerSettings { props, data_path, session_base, session_timeout_ms, discovery_url, favicon, icon }
+}
+
+/// Locates bmc.dat: `$BMC_DATA`, then beside the executable, then the working directory.
+pub fn find_data_path() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BMC_DATA") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    if !exe.is_empty() {
+        let dir = std.path.parent(exe) ?? ""
+        if !dir.is_empty() {
+            let beside = std.path.join(dir, "bmc.dat")
+            let there = std.sys.Fs.exists(beside) catch { std.sys.IoError { .. } => false }
+            if there { return beside }
+        }
+    }
+    "bmc.dat"
+}
+
+/// Loads and checks build/bmc.dat, failing clearly on a missing, corrupt or wrong-version file.
+pub fn load_dataset_at(path: str) -> mcdata.Dataset needs { std.sys.Fs } fails { SetupFailed } {
+    let exists = std.sys.Fs.exists(path) catch {
+        _ => fail SetupFailed { message: "cannot check data file ${path}" },
+    }
+    if !exists {
+        fail SetupFailed { message: "data file not found: ${path} (set BMC_DATA or place bmc.dat beside the executable)" }
+    }
+    let d = mcdata.load_file(path) catch {
+        _ => fail SetupFailed { message: "data file ${path} is unreadable or corrupt" },
+    }
+    if mcdata.format_version(d) != mcdata.FORMAT_VERSION {
+        fail SetupFailed { message: "data file ${path} has format version ${mcdata.format_version(d)}, expected ${mcdata.FORMAT_VERSION}" }
+    }
+    if mcdata.data_version(d) != mcdata.DATA_VERSION || mcdata.protocol_version(d) != mcdata.PROTOCOL_VERSION {
+        fail SetupFailed { message: "data file ${path} is for data version ${mcdata.data_version(d)} / protocol ${mcdata.protocol_version(d)}, expected ${mcdata.DATA_VERSION} / ${mcdata.PROTOCOL_VERSION}" }
+    }
+    if mcdata.game_version(d) != "26.4.1" {
+        fail SetupFailed { message: "data file ${path} is for Minecraft ${mcdata.game_version(d)}, expected 26.4.1" }
+    }
+    d
+}
+
+test "options win over the environment, and bad ones are refused" {
+    let (base, ms, discovery) = session_settings([], .None, .None)?
+    assert discovery.starts_with("https://discovery.")
+    assert base == "https://sessionserver.mojang.com/session/minecraft" && ms == 5000
+    let (base, ms, discovery) = session_settings(["--session-server", "http://127.0.0.1:1"], .Some("http://other"), .Some("700"))?
+    assert base == "http://127.0.0.1:1" && ms == 700
+    assert discovery.is_empty()
+    let (_, _, own) = session_settings(["--discovery-url", "http://127.0.0.1:2"], .None, .None)?
+    assert own == "http://127.0.0.1:2"
+    assert (try session_settings(["--session-server"], .None, .None)).is_err()
+    assert (try session_settings(["--nope", "x"], .None, .None)).is_err()
+    assert (try session_settings([], .Some("ftp://x"), .None)).is_err()
+    assert (try session_settings([], .None, .Some("26000"))).is_err()
+}

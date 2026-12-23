@@ -1,0 +1,558 @@
+// Chunks to NBT bytes, straight from the packed sections with no tag tree in between. The bytes
+// are vanilla's own: every compound's entries come in the order Java's `HashMap` walks them.
+namespace mcanvil
+
+/// The NBT payloads of a registry's names, each encoded the first time it's needed.
+priv struct NameBytes {
+    /// Tag type of each ID's name, 0 for one not encoded yet.
+    kinds: Vec<u8>,
+    starts: Vec<u32>,
+    ends: Vec<u32>,
+    bytes: std.bytes.Bytes,
+}
+
+priv fn NameBytes.new() -> NameBytes {
+    NameBytes { kinds: Vec.new(), starts: Vec.new(), ends: Vec.new(), bytes: std.bytes.Bytes.new() }
+}
+
+priv fn NameBytes.has(n: NameBytes, id: u16) -> bool {
+    id.to_u64() < n.kinds.len() && n.kinds[id.to_u64()] != 0
+}
+
+priv fn NameBytes.add(mut n: NameBytes, id: u16, tag: mcnbt.Tag) fails { ChunkError } {
+    while n.kinds.len() <= id.to_u64() {
+        n.kinds.push(0)
+        n.starts.push(0)
+        n.ends.push(0)
+    }
+    let at = n.bytes.len()
+    // The type byte goes in too: it's skipped when the payload is used.
+    mcnbt.write_unnamed_with(tag, WRITE_AS_VANILLA, mut n.bytes) catch { e => fail bad_nbt(e) }
+    n.kinds[id.to_u64()] = tag.type_id()
+    n.starts[id.to_u64()] = (at + 1).to_u32()
+    n.ends[id.to_u64()] = n.bytes.len().to_u32()
+}
+
+priv const WRITE_AS_VANILLA: mcnbt.WriteOptions = mcnbt.WriteOptions { empty_long_strings: true, java_order: true }
+
+/// Writes chunks as NBT. It keeps the names it has encoded and its working memory, so each worker
+/// thread should keep one for as long as the registries stay the same.
+pub struct ChunkWriter {
+    priv states: NameBytes,
+    priv biomes: NameBytes,
+    priv scratch: std.bytes.Bytes,
+    /// For each ID, the pack it was last seen in and its place in that pack's palette.
+    priv seen_in: Vec<u32>,
+    priv place: Vec<u16>,
+    priv pack: u32,
+    priv palette: Vec<u16>,
+    priv indices: Vec<u16>,
+    priv words: Vec<u64>,
+}
+
+/// A writer with nothing cached yet.
+pub fn ChunkWriter.new() -> ChunkWriter {
+    ChunkWriter {
+        states: NameBytes.new(),
+        biomes: NameBytes.new(),
+        scratch: std.bytes.Bytes.new(),
+        seen_in: Vec.new(),
+        place: Vec.new(),
+        pack: 0,
+        palette: Vec.new(),
+        indices: Vec.new(),
+        words: Vec.new(),
+    }
+}
+
+/// Appends `data`, whose sections hold all of it, as a region file holds it uncompressed.
+pub fn ChunkWriter.write_nbt<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut w: ChunkWriter,
+    names: ChunkNames<B, Bio, St, Fl>,
+    data: ChunkNbt,
+    mut out: std.bytes.Bytes,
+) fails { ChunkError } {
+    let kept = opaque_compound(data.opaque.view_of())?
+    w.put_head(data, kept, mut out)?
+    put_heightmaps_head(mut out)
+    for kind in HEIGHTMAP_ORDER {
+        if data.heightmaps[kind.to_u64()] is .Some(longs) {
+            put_entry(mut out, LONG_ARRAY, HEIGHTMAP_NAMES[kind.to_u64()])
+            out.push_u32_be(longs.len().to_u32())
+            for v in longs { out.push_u64_be(v.cast_unsigned()) }
+        }
+    }
+    out.push_byte(END)
+    let count_at = put_sections_head(mut out)
+    let count: u32 = 0
+    for s in data.sections {
+        if s.broken_biomes is .Some(e) { fail e.clone() }
+        if s.broken_noise is .Some(e) { fail e.clone() }
+        let start = out.len()
+        if s.noise_biomes is .Some(p) { w.put_noise(names.biomes, p, mut out)? }
+        if s.blocks is .Some(p) { w.put_blocks(names.blocks, p, mut out)? }
+        if s.sky_light is .Some(l) { put_light("SkyLight", l, mut out) }
+        if s.biomes is .Some(p) { w.put_biomes(names.biomes, p, mut out)? }
+        if s.block_light is .Some(l) { put_light("BlockLight", l, mut out) }
+        if w.finish_section(kept, s.y, start, mut out)? { count += 1 }
+    }
+    finish_sections(mut out, count_at, count)
+    w.put_tail(names, data, kept, data.block_ticks.view_of(), data.fluid_ticks.view_of(), mut out)?
+}
+
+/// Appends the chunk in memory with `rest` beside it, as a region file holds it uncompressed.
+/// `rest` is what [`SavedChunk.from_nbt`] or [`ChunkNbt.beside`] gave; its own position, sections
+/// inside the world, ticks and heightmap numbers aren't used.
+pub fn ChunkWriter.write_chunk<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut w: ChunkWriter,
+    names: ChunkNames<B, Bio, St, Fl>,
+    chunk: mcworld.Chunk,
+    rest: ChunkNbt,
+    mut out: std.bytes.Bytes,
+) fails { ChunkError } {
+    let kept = opaque_compound(rest.opaque.view_of())?
+    w.put_head(rest, kept, mut out)?
+    put_heightmaps_head(mut out)
+    for kind in HEIGHTMAP_ORDER {
+        if rest.heightmaps[kind.to_u64()].is_none() { continue }
+        put_entry(mut out, LONG_ARRAY, HEIGHTMAP_NAMES[kind.to_u64()])
+        let map = chunk.heightmaps.by_id(kind)
+        let n = map.long_count()
+        out.push_u32_be(n.to_u32())
+        for i in 0..n { out.push_u64_be(map.raw_word(i)) }
+    }
+    out.push_byte(END)
+    let count_at = put_sections_head(mut out)
+    let count: u32 = 0
+    let full = names.statuses.parse_name("minecraft:full") == .Ok(rest.status)
+    let bottom = chunk.min_y() >> 4
+    let sections = chunk.section_count()
+    let border: view mcworld.BorderLight = chunk.border_light
+    if w.put_outside(border.sky_below, border.block_below, kept, bottom - 1, mut out)? { count += 1 }
+    for i in 0..sections {
+        let y = bottom + i.to_i32()
+        let start = out.len()
+        if !full {
+            for s in rest.sections {
+                if s.y == y && s.noise_biomes is .Some(p) {
+                    w.put_noise(names.biomes, p, mut out)?
+                    break
+                }
+            }
+        }
+        w.put_blocks(names.blocks, chunk.sections[i].blocks, mut out)?
+        if light_saved(chunk.sky_light[i]) { put_light("SkyLight", chunk.sky_light[i], mut out) }
+        w.put_biomes(names.biomes, chunk.sections[i].biomes, mut out)?
+        if light_saved(chunk.block_light[i]) { put_light("BlockLight", chunk.block_light[i], mut out) }
+        if w.finish_section(kept, y, start, mut out)? { count += 1 }
+    }
+    if w.put_outside(border.sky_above, border.block_above, kept, bottom + sections.to_i32(), mut out)? { count += 1 }
+    finish_sections(mut out, count_at, count)
+    let block_ticks: Vec<ChunkTick> = Vec.with_capacity(chunk.block_ticks.len())
+    for t in chunk.block_ticks { block_ticks.push(world_tick(t, rest.x, rest.z)) }
+    let fluid_ticks: Vec<ChunkTick> = Vec.with_capacity(chunk.fluid_ticks.len())
+    for t in chunk.fluid_ticks { fluid_ticks.push(world_tick(t, rest.x, rest.z)) }
+    w.put_tail(names, rest, kept, block_ticks.view_of(), fluid_ticks.view_of(), mut out)?
+}
+
+/// Writes a chunk as a tag, for code that wants to look inside. Saving uses [`ChunkWriter`].
+pub fn write_chunk_nbt<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    move blocks: B,
+    move biomes: Bio,
+    move statuses: St,
+    move fluids: Fl,
+    data: ChunkNbt,
+) -> mcnbt.Tag fails { ChunkError } {
+    let w = ChunkWriter.new()
+    let out = std.bytes.Bytes.new()
+    w.write_nbt(ChunkNames { blocks, biomes, statuses, fluids }, data, mut out)?
+    let root = mcnbt.read_named(out.view_of(), CHUNK_QUOTA) catch { e => fail bad_nbt(e) }
+    root.tag
+}
+
+// ----- the root's own entries -----
+
+priv const END: u8 = 0
+priv const BYTE: u8 = 1
+priv const INT: u8 = 3
+priv const LONG: u8 = 4
+priv const BYTE_ARRAY: u8 = 7
+priv const STRING: u8 = 8
+priv const LIST: u8 = 9
+priv const COMPOUND: u8 = 10
+priv const LONG_ARRAY: u8 = 12
+
+priv const HEIGHTMAP_NAMES: [str; 6] = ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"]
+priv const HEIGHTMAP_ORDER: [i32; 6] = [3, 5, 4, 1, 2, 0]
+
+/// An entry's type and name. All names here are short ASCII.
+priv fn put_entry(mut out: std.bytes.Bytes, kind: u8, name: str) {
+    out.push_byte(kind)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+}
+
+priv fn put_int(mut out: std.bytes.Bytes, name: str, v: i32) {
+    put_entry(mut out, INT, name)
+    out.push_u32_be(v.cast_unsigned())
+}
+
+priv fn put_long(mut out: std.bytes.Bytes, name: str, v: i64) {
+    put_entry(mut out, LONG, name)
+    out.push_u64_be(v.cast_unsigned())
+}
+
+/// A tag's payload, without its type.
+priv fn ChunkWriter.put_payload(mut w: ChunkWriter, tag: mcnbt.Tag, mut out: std.bytes.Bytes) fails { ChunkError } {
+    w.scratch.clear()
+    mcnbt.write_unnamed_with(tag, WRITE_AS_VANILLA, mut w.scratch) catch { e => fail bad_nbt(e) }
+    out.push_bytes(w.scratch.view_of()[1..])
+}
+
+priv fn ChunkWriter.put_tag(mut w: ChunkWriter, name: str, tag: mcnbt.Tag, mut out: std.bytes.Bytes) fails { ChunkError } {
+    put_entry(mut out, tag.type_id(), name)
+    w.put_payload(tag, mut out)?
+}
+
+/// A list of compounds. One that holds only an empty key is wrapped in another, as in every NBT
+/// list, or it would be read back unwrapped.
+priv fn ChunkWriter.put_compounds(mut w: ChunkWriter, name: str, tags: [mcnbt.Tag], mut out: std.bytes.Bytes) fails { ChunkError } {
+    put_entry(mut out, LIST, name)
+    out.push_byte(if tags.len() == 0 { END } else { COMPOUND })
+    out.push_u32_be(tags.len().to_u32())
+    for t in tags {
+        let wrap = match t {
+            .Compound(c) => c.len() == 1 && c.contains(""),
+            _ => true,
+        }
+        if wrap {
+            w.put_tag("", t, mut out)?
+            out.push_byte(END)
+        } else {
+            w.put_payload(t, mut out)?
+        }
+    }
+}
+
+priv fn ChunkWriter.put_kept(mut w: ChunkWriter, kept: mcnbt.Compound, name: str, mut out: std.bytes.Bytes) fails { ChunkError } {
+    if kept.get(name) is .Some(t) { w.put_tag(name, t, mut out)? }
+}
+
+/// The root's entries up to its heightmaps.
+priv fn ChunkWriter.put_head(mut w: ChunkWriter, data: ChunkNbt, kept: mcnbt.Compound, mut out: std.bytes.Bytes) fails { ChunkError } {
+    out.push_bytes([COMPOUND, 0, 0])
+    put_int(mut out, "zPos", data.z)
+    w.put_compounds("block_entities", data.block_entities.view_of(), mut out)?
+    put_int(mut out, "yPos", data.min_y >> 4)
+    put_long(mut out, "LastUpdate", data.last_update)
+    w.put_tag("structures", .Compound(data.structures.clone()), mut out)?
+    put_long(mut out, "InhabitedTime", data.inhabited_time)
+    put_int(mut out, "xPos", data.x)
+    w.put_kept(kept, "blending_data", mut out)?
+}
+
+priv fn put_heightmaps_head(mut out: std.bytes.Bytes) {
+    put_entry(mut out, COMPOUND, "Heightmaps")
+}
+
+/// The section list's head, with room for its type and length: gives where those are.
+priv fn put_sections_head(mut out: std.bytes.Bytes) -> u64 {
+    put_entry(mut out, LIST, "sections")
+    let at = out.len()
+    out.push_byte(END)
+    out.push_u32_be(0)
+    at
+}
+
+priv fn finish_sections(mut out: std.bytes.Bytes, at: u64, count: u32) {
+    if count > 0 {
+        out.set(at, COMPOUND)
+        out.put_u32_be(at + 1, count)
+    }
+}
+
+/// The root's entries after its sections, and its end.
+priv fn ChunkWriter.put_tail<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    mut w: ChunkWriter,
+    names: ChunkNames<B, Bio, St, Fl>,
+    data: ChunkNbt,
+    kept: mcnbt.Compound,
+    block_ticks: [ChunkTick],
+    fluid_ticks: [ChunkTick],
+    mut out: std.bytes.Bytes,
+) fails { ChunkError } {
+    if data.light_correct {
+        put_entry(mut out, BYTE, "isLightOn")
+        out.push_byte(1)
+    }
+    w.put_kept(kept, "retrogen", mut out)?
+    if names.statuses.parse_name("minecraft:full") != .Ok(data.status) {
+        w.put_compounds("entities", data.entities.view_of(), mut out)?
+    }
+    w.put_kept(kept, "UpgradeData", mut out)?
+    w.put_ticks("block_ticks", block_ticks, { id => names.blocks.encode_block_name(id) }, mut out)?
+    put_entry(mut out, LIST, "PostProcessing")
+    out.push_byte(if data.post_processing.is_empty() { END } else { LIST })
+    out.push_u32_be(data.post_processing.len().to_u32())
+    for section in data.post_processing {
+        match section {
+            .Some(offsets) => {
+                out.push_byte(if offsets.is_empty() { END } else { 2 })
+                out.push_u32_be(offsets.len().to_u32())
+                for o in offsets { out.push_u16_be(o.to_u16()) }
+            },
+            .None => {
+                out.push_byte(END)
+                out.push_u32_be(0)
+            },
+        }
+    }
+    put_int(mut out, "DataVersion", DATA_VERSION)
+    w.put_ticks("fluid_ticks", fluid_ticks, { id => names.fluids.encode_name(id) }, mut out)?
+    w.put_tag("status", names.statuses.encode_name(data.status), mut out)?
+    for e in kept.entries() {
+        if !is_known_root_key(e.key) && e.key != SECTION_EXTRAS { w.put_unknown(e, mut out)? }
+    }
+    out.push_byte(END)
+}
+
+/// An entry whose name may be anything, so it's written by the NBT package.
+priv fn ChunkWriter.put_unknown(mut w: ChunkWriter, e: mcnbt.CompoundEntry, mut out: std.bytes.Bytes) fails { ChunkError } {
+    let one = mcnbt.Compound.new()
+    one.put(e.key, e.value.clone())
+    w.scratch.clear()
+    mcnbt.write_unnamed_with(.Compound(one), WRITE_AS_VANILLA, mut w.scratch) catch { e => fail bad_nbt(e) }
+    let bytes = w.scratch.view_of()
+    out.push_bytes(bytes[1..bytes.len() - 1])
+}
+
+priv fn ChunkWriter.put_ticks(mut w: ChunkWriter, name: str, ticks: [ChunkTick], encode: u32 -> mcnbt.Tag, mut out: std.bytes.Bytes) fails { ChunkError } {
+    put_entry(mut out, LIST, name)
+    out.push_byte(if ticks.len() == 0 { END } else { COMPOUND })
+    out.push_u32_be(ticks.len().to_u32())
+    for t in ticks {
+        put_int(mut out, "p", t.priority)
+        put_int(mut out, "t", t.delay)
+        put_int(mut out, "x", t.x)
+        w.put_tag("i", encode(t.kind), mut out)?
+        put_int(mut out, "y", t.y)
+        put_int(mut out, "z", t.z)
+        out.push_byte(END)
+    }
+}
+
+// ----- sections -----
+
+priv fn put_light(name: str, light: mcworld.LightSection, mut out: std.bytes.Bytes) {
+    put_entry(mut out, BYTE_ARRAY, name)
+    out.push_u32_be(mcworld.LIGHT_SECTION_BYTES.to_u32())
+    light.push_bytes(mut out)
+}
+
+/// Ends the section that began at `start`: its unknown keys, Y and end. A section with nothing in
+/// it isn't saved; gives whether it was.
+priv fn ChunkWriter.finish_section(mut w: ChunkWriter, kept: mcnbt.Compound, y: i32, start: u64, mut out: std.bytes.Bytes) -> bool fails { ChunkError } {
+    if kept.get_compound(SECTION_EXTRAS) is .Some(extras) {
+        if extras.get_compound("${y}") is .Some(own) {
+            for e in own.entries() { w.put_unknown(e, mut out)? }
+        }
+    }
+    if out.len() == start { return false }
+    put_entry(mut out, BYTE, "Y")
+    out.push_byte(y.to_i8().to_u8())
+    out.push_byte(END)
+    true
+}
+
+/// The section just below or above the world, which has only light.
+priv fn ChunkWriter.put_outside(mut w: ChunkWriter, sky: mcworld.LightSection, block: mcworld.LightSection, kept: mcnbt.Compound, y: i32, mut out: std.bytes.Bytes) -> bool fails { ChunkError } {
+    let start = out.len()
+    if light_saved(sky) { put_light("SkyLight", sky, mut out) }
+    if light_saved(block) { put_light("BlockLight", block, mut out) }
+    w.finish_section(kept, y, start, mut out)?
+}
+
+priv fn ChunkWriter.put_blocks<B: BlockStateLookup>(mut w: ChunkWriter, blocks: B, p: mcworld.BlockPalette, mut out: std.bytes.Bytes) fails { ChunkError } {
+    put_entry(mut out, COMPOUND, "block_states")
+    if p.is_single() {
+        w.one_value(p.get(0))
+    } else {
+        w.pack_values(p.palette_view(), p.words_view(), p.word_bits(), p.is_direct(), 4096, 4)
+    }
+    for id in w.palette {
+        if !w.states.has(id) { w.states.add(id, blocks.encode_state(id.to_u32()))? }
+    }
+    put_packed(w.words.view_of(), w.palette.view_of(), w.states, mut out)
+}
+
+priv fn ChunkWriter.put_biomes<Bio: BiomeLookup>(mut w: ChunkWriter, biomes: Bio, p: mcworld.BiomePalette, mut out: std.bytes.Bytes) fails { ChunkError } {
+    put_entry(mut out, COMPOUND, "biomes")
+    if p.is_single() {
+        w.one_value(p.get(0))
+    } else {
+        w.pack_values(p.palette_view(), p.words_view(), p.word_bits(), p.is_direct(), 4096, 1)
+    }
+    w.finish_biomes(biomes, mut out)?
+}
+
+priv fn ChunkWriter.put_noise<Bio: BiomeLookup>(mut w: ChunkWriter, biomes: Bio, p: mcworld.PalettedContainer, mut out: std.bytes.Bytes) fails { ChunkError } {
+    put_entry(mut out, COMPOUND, "noise_biomes")
+    let packed = p.pack()
+    w.palette.clear()
+    for id in packed.palette { w.palette.push(id.to_u16()) }
+    w.words = packed.data
+    w.finish_biomes(biomes, mut out)?
+}
+
+priv fn ChunkWriter.finish_biomes<Bio: BiomeLookup>(mut w: ChunkWriter, biomes: Bio, mut out: std.bytes.Bytes) fails { ChunkError } {
+    for id in w.palette {
+        if !w.biomes.has(id) { w.biomes.add(id, biomes.encode_biome(id.to_u32()))? }
+    }
+    put_packed(w.words.view_of(), w.palette.view_of(), w.biomes, mut out)
+}
+
+/// The inside of a container's compound: its data if it has any, its palette and its end.
+priv fn put_packed(words: [u64], palette: [u16], names: NameBytes, mut out: std.bytes.Bytes) {
+    if palette.len() > 1 {
+        put_entry(mut out, LONG_ARRAY, "data")
+        out.push_u32_be(words.len().to_u32())
+        for word in words { out.push_u64_be(word) }
+    }
+    put_entry(mut out, LIST, "palette")
+    let kind = names.kinds[palette[0].to_u64()]
+    let mixed = false
+    for id in palette {
+        if names.kinds[id.to_u64()] != kind { mixed = true }
+    }
+    // A list of names and compounds holds compounds, with each name wrapped in one.
+    out.push_byte(if mixed { COMPOUND } else { kind })
+    out.push_u32_be(palette.len().to_u32())
+    for id in palette {
+        let i = id.to_u64()
+        let payload = names.bytes.view_of()[names.starts[i].to_u64()..names.ends[i].to_u64()]
+        if mixed && names.kinds[i] != COMPOUND {
+            out.push_bytes([names.kinds[i], 0, 0])
+            out.push_bytes(payload)
+            out.push_byte(END)
+        } else {
+            out.push_bytes(payload)
+        }
+    }
+    out.push_byte(END)
+}
+
+priv fn ChunkWriter.one_value(mut w: ChunkWriter, id: u16) {
+    w.palette.clear()
+    w.palette.push(id)
+    w.words.clear()
+}
+
+/// Packs a container as vanilla does: its palette in the order the values first occur, only
+/// those that do, in as few bits as they need but at least `min_bits`.
+priv fn ChunkWriter.pack_values(mut w: ChunkWriter, palette: [u16], words: [u64], bits: u8, direct: bool, size: u64, min_bits: u8) {
+    w.start_pack()
+    w.words.clear()
+    if !direct && w.takes_as_is(palette, words, bits, size, min_bits) {
+        w.palette.clear()
+        for id in palette { w.palette.push(id) }
+        for word in words { w.words.push(word) }
+        return
+    }
+    w.start_pack()
+    w.palette.clear()
+    w.indices.clear()
+    let shift = bits.to_u64()
+    let mask = (1u64 << shift) - 1
+    let per = 64 / shift
+    let left = size
+    let last: u64 = std.u64.MAX
+    let place: u16 = 0
+    for word in words {
+        let v = word
+        let n = if left < per { left } else { per }
+        for _ in 0..n {
+            let raw = v & mask
+            if raw != last {
+                last = raw
+                let id = if direct { raw.to_u16() } else { palette[raw] }
+                if w.note(id, w.palette.len().to_u16()) { w.palette.push(id) }
+                place = w.place[id.to_u64()]
+            }
+            w.indices.push(place)
+            v = v >> shift
+        }
+        left -= n
+    }
+    if w.palette.len() == 1 { return }
+    let need = min_bits.to_u64()
+    while (1u64 << need) < w.palette.len() { need += 1 }
+    let word: u64 = 0
+    let at: u64 = 0
+    for index in w.indices {
+        word |= index.to_u64() << at
+        at += need
+        if at + need > 64 {
+            w.words.push(word)
+            word = 0
+            at = 0
+        }
+    }
+    if at > 0 { w.words.push(word) }
+}
+
+/// Forgets which IDs were seen.
+priv fn ChunkWriter.start_pack(mut w: ChunkWriter) {
+    if w.pack == std.u32.MAX {
+        w.seen_in.clear()
+        w.place.clear()
+        w.pack = 0
+    }
+    w.pack += 1
+}
+
+/// Notes `id` at `place`; false if it was already seen in this pack.
+priv fn ChunkWriter.note(mut w: ChunkWriter, id: u16, place: u16) -> bool {
+    let i = id.to_u64()
+    while w.seen_in.len() <= i {
+        w.seen_in.push(0)
+        w.place.push(0)
+    }
+    if w.seen_in[i] == w.pack { return false }
+    w.seen_in[i] = w.pack
+    w.place[i] = place
+    true
+}
+
+/// Whether a container is already packed as vanilla would pack it, which most are.
+priv fn ChunkWriter.takes_as_is(mut w: ChunkWriter, palette: [u16], words: [u64], bits: u8, size: u64, min_bits: u8) -> bool {
+    let need = min_bits.to_u64()
+    while (1u64 << need) < palette.len() { need += 1 }
+    let shift = bits.to_u64()
+    if palette.len() < 2 || shift != need { return false }
+    for id in palette {
+        if !w.note(id, 0) { return false }
+    }
+    let per = 64 / shift
+    // Bits no value uses must be 0.
+    let left = size
+    for word in words {
+        let n = if left < per { left } else { per }
+        if n * shift < 64 && (word >> (n * shift)) != 0 { return false }
+        left -= n
+    }
+    let mask = (1u64 << shift) - 1
+    let next: u64 = 0
+    for word in words {
+        let v = word
+        for _ in 0..per {
+            let raw = v & mask
+            if raw > next { return false }
+            if raw == next {
+                next += 1
+                if next == palette.len() { return true }
+            }
+            v = v >> shift
+        }
+    }
+    false
+}

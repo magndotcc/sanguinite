@@ -1,0 +1,212 @@
+// What waits to be written: the last state of each thing, until it is safely in its file.
+namespace mcsave
+
+/// What a save is of.
+@derive(Copy, Eq)
+pub enum Kind { Chunk, Entities, Poi, Player, Stats, Advancements, Data, Level }
+
+/// One thing that is saved: a chunk by its dimension and place, a player by the halves of the
+/// UUID, saved data by its dimension and the number of its name.
+@derive(Copy, Eq)
+struct Key { kind: Kind, dim: u8, a: i64, b: i64 }
+
+impl std.SipHash for Key {
+    fn sip_hash(x: Key, key: std.crypto.SipKey) -> u64 {
+        let kind: u64 = match x.kind {
+            .Chunk => 0, .Entities => 1, .Poi => 2, .Player => 3, .Stats => 4, .Advancements => 5, .Data => 6, .Level => 7,
+        }
+        let h = key.hash13_le((kind << 8) | x.dim.to_u64(), 8)
+        let h = key.hash13_le(h ^ x.a.cast_unsigned(), 8)
+        key.hash13_le(h ^ x.b.cast_unsigned(), 8)
+    }
+}
+
+/// A state to be written.
+enum Payload {
+    Chunk(ChunkSave)
+    Tag { tag: mcnbt.Tag, name: str }
+    Json { members: Vec<mcanvil.JsonMember>, name: str }
+    /// The thing is gone from the world.
+    Gone
+}
+
+struct Slot {
+    key: Key
+    /// Its state isn't on its way to the disk yet.
+    fresh: bool
+    /// A worker is writing it, or an older state of it.
+    writing: bool
+    /// Which entry of `order` or `late` is this slot's; others are leftovers.
+    turn: u64
+}
+
+@derive(Copy)
+struct Turn { slot: u32, turn: u64 }
+
+@derive(Copy)
+struct Late { at: Turn, due: u64 }
+
+/// How long a save that failed waits before it is tried again, in nanoseconds.
+const AGAIN_NS: u64 = 5_000_000_000
+
+/// A save a worker has taken.
+linear struct Taken { at: u32, key: Key, held: std.sync.Shared<Payload> }
+
+fn Taken.forget(move t: Taken) {
+    let Taken { at: _, key: _, held } = move t
+    std.sync.Shared.release(move held)
+}
+
+linear struct Queue {
+    index: std.SecureMap<Key, u32>
+    slots: Vec<Slot>
+    /// The states, by slot. One is shared with the worker that writes it, so that a load can read
+    /// it meanwhile.
+    held: Vec<Option<std.sync.Shared<Payload>>>
+    free: Vec<u32>
+    order: std.VecDeque<Turn>
+    late: std.VecDeque<Late>
+    turns: u64
+    /// Names of saved data, by the number in their keys.
+    data: Vec<str>
+}
+
+fn Queue.new(key: std.crypto.SipKey) -> Queue {
+    Queue {
+        index: std.SecureMap.with_key(key), slots: [], held: Vec.new_linear(), free: [], order: std.VecDeque.new(), late: std.VecDeque.new(),
+        turns: 0, data: [],
+    }
+}
+
+/// How many things aren't on the disk in their last state.
+fn Queue.len(q: Queue) -> u64 { q.index.len() }
+
+fn Queue.line_up(mut q: Queue, slot: u32) {
+    q.turns += 1
+    q.slots[slot.to_u64()].turn = q.turns
+    q.order.push_back(Turn { slot, turn: q.turns })
+}
+
+/// Makes `held` the last state of `key`, and gives back the state it replaces.
+fn Queue.put(mut q: Queue, key: Key, move held: std.sync.Shared<Payload>) -> Option<std.sync.Shared<Payload>> {
+    if q.index.get_cloned(key) is .Some(slot) {
+        let i = slot.to_u64()
+        let old = std.mem.replace(mut q.held[i], .Some(move held))
+        // If it waited already it keeps its place; if it's being written, `done` lines it up.
+        q.slots[i].fresh = true
+        return move old
+    }
+    let s = Slot { key, fresh: true, writing: false, turn: 0 }
+    let slot = match q.free.try_pop() {
+        .Some(slot) => {
+            q.slots[slot.to_u64()] = s
+            let none = std.mem.replace(mut q.held[slot.to_u64()], .Some(move held))
+            drop_held(move none)
+            slot
+        },
+        .None => {
+            q.slots.push(s)
+            q.held.push_linear(.Some(move held))
+            (q.slots.len() - 1).to_u32()
+        },
+    }
+    q.index.insert(key, slot)
+    q.line_up(slot)
+    .None
+}
+
+fn drop_held(move held: Option<std.sync.Shared<Payload>>) {
+    match move held {
+        .Some(h) => std.sync.Shared.release(move h),
+        .None => {},
+    }
+}
+
+/// The last state of `key`, if it isn't on the disk yet.
+fn Queue.peek(q: Queue, key: Key) -> Option<std.sync.Shared<Payload>> {
+    let .Some(slot) = q.index.get_cloned(key) else { return .None }
+    match q.held[slot.to_u64()] {
+        .Some(h) => .Some(h.share()),
+        .None => .None,
+    }
+}
+
+fn Queue.is_turn(q: Queue, t: Turn) -> bool { q.slots[t.slot.to_u64()].turn == t.turn }
+
+/// Takes the save that has waited longest. `now` is in nanoseconds; with `failed_too` a save that
+/// failed a moment ago is taken as well.
+fn Queue.take(mut q: Queue, now: u64, failed_too: bool) -> Option<Taken> {
+    while q.late.front() is .Some(l) {
+        if l.due > now && !failed_too { break }
+        let at = l.at
+        let _ = q.late.pop_front()
+        if q.is_turn(at) { q.line_up(at.slot) }
+    }
+    while q.order.pop_front() is .Some(t) {
+        if q.is_turn(t) { return q.take_slot(t.slot) }
+    }
+    .None
+}
+
+fn Queue.take_slot(mut q: Queue, slot: u32) -> Option<Taken> {
+    let i = slot.to_u64()
+    q.slots[i].turn = 0
+    q.slots[i].fresh = false
+    q.slots[i].writing = true
+    match q.held[i] {
+        .Some(h) => .Some(Taken { at: slot, key: q.slots[i].key, held: h.share() }),
+        .None => .None,
+    }
+}
+
+/// Takes another waiting chunk of the same region as `key`, looking no further than the first
+/// few hundred.
+fn Queue.take_near(mut q: Queue, key: Key) -> Option<Taken> {
+    let n = std.num.min(q.order.len(), 256)
+    for i in 0..n {
+        let .Some(t) = q.order.get(i) else { break }
+        if !q.is_turn(t) { continue }
+        let k = q.slots[t.slot.to_u64()].key
+        if k.kind == .Chunk && k.dim == key.dim && k.a >> 5 == key.a >> 5 && k.b >> 5 == key.b >> 5 { return q.take_slot(t.slot) }
+    }
+    .None
+}
+
+/// A worker is through with a save. One that failed, or that has a newer state, waits again.
+fn Queue.done(mut q: Queue, slot: u32, written: bool, now: u64) -> Option<std.sync.Shared<Payload>> {
+    let i = slot.to_u64()
+    q.slots[i].writing = false
+    if !written {
+        q.turns += 1
+        q.slots[i].turn = q.turns
+        q.slots[i].fresh = true
+        q.late.push_back(Late { at: Turn { slot, turn: q.turns }, due: now + AGAIN_NS })
+        return .None
+    }
+    if q.slots[i].fresh {
+        q.line_up(slot)
+        return .None
+    }
+    let _ = q.index.remove(q.slots[i].key)
+    q.slots[i].turn = 0
+    q.free.push(slot)
+    std.mem.replace(mut q.held[i], .None)
+}
+
+/// Whether anything can be written now.
+fn Queue.has_ready(q: Queue, now: u64) -> bool {
+    for i in 0..q.order.len() { if q.order.get(i) is .Some(t) { if q.is_turn(t) { return true } } }
+    if q.late.front() is .Some(l) { l.due <= now } else { false }
+}
+
+/// The number of the saved data called `name`.
+fn Queue.data_number(mut q: Queue, name: str) -> i64 {
+    for i in 0..q.data.len() { if q.data[i] == name { return i.to_i64() } }
+    q.data.push(name.clone())
+    (q.data.len() - 1).to_i64()
+}
+
+fn Queue.release(move q: Queue) {
+    let Queue { index: _, slots: _, held, free: _, order: _, late: _, turns: _, data: _ } = move q
+    held.drain_with({ move h => drop_held(move h) })
+}

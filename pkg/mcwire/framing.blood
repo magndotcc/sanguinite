@@ -1,0 +1,226 @@
+namespace mcwire
+
+/// One decoded Minecraft packet: its VarInt packet id and the bytes after the id.
+pub struct Packet {
+    /// Packet id (protocol 767).
+    pub id: i32
+    /// Packet body after the id VarInt.
+    pub payload: std.bytes.Bytes
+}
+
+/// Reads a compressed frame's leading VarInt length from `frame`, then splits
+/// out the packet id and copies the remaining body into `Packet`.
+priv fn packet_from_data(data: [u8]) -> Packet fails { Error } {
+    let r = Reader.new(data)
+    let id = r.var_int()?
+    let start = r.pos()
+    let payload = std.bytes.Bytes.with_capacity(data.len() - start)
+    payload.push_bytes(data[start..])
+    Packet { id, payload }
+}
+
+/// Parses a framed length VarInt of at most 3 bytes from the start of `bytes`.
+/// Returns `.None` when more bytes are needed.
+priv fn parse_frame_len(bytes: [u8]) -> Option<(u64, u64)> fails { Error } {
+    let val: u64 = 0
+    for i in 0..3 {
+        if i >= bytes.len() { return .None }
+        let b = bytes[i]
+        val |= (b & 0x7F).to_u64() << (i * 7)
+        if (b & 0x80) == 0 {
+            if val > MAX_FRAME_LEN { fail Error.FrameTooLarge }
+            return .Some((val, i + 1))
+        }
+    }
+    fail Error.FrameTooLarge
+}
+
+/// Decodes one complete frame body, decompressing it when compression is set.
+priv fn decode_frame(
+    frame: [u8],
+    compression: Option<u64>,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut inflated: Vec<u8>,
+) -> Packet fails { Error } {
+    if compression is .None {
+        return packet_from_data(frame)?
+    }
+    let .Some(threshold) = compression else { return packet_from_data(frame)? }
+    let r = Reader.new(frame)
+    let declared_i = r.var_int()?
+    let after_len = r.pos()
+    if declared_i < 0 { fail Error.CompressionTooLarge }
+    let declared = declared_i.to_u64()
+    if declared > MAX_INFLATED_LEN { fail Error.CompressionTooLarge }
+    if declared == 0 {
+        let raw_len = frame.len() - after_len
+        if raw_len > threshold { fail Error.NotCompressed }
+        return packet_from_data(frame[after_len..])?
+    }
+    if declared < threshold { fail Error.CompressionTooSmall }
+    inflated.clear()
+    let opts = std.compress.deflate.Options { max_out: declared }
+    let input = frame[after_len..]
+    let got = try {
+        std.compress.deflate.inflate_zlib_consumed_with_scratch_into(input, opts, mut scratch, mut inflated)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail Error.CompressionMismatch,
+        _ => fail Error.CompressionFailed,
+    }
+    if got.written != declared { fail Error.CompressionMismatch }
+    if got.consumed != input.len() { fail Error.CompressionFailed }
+    packet_from_data(inflated.view_of())?
+}
+
+/// Incremental packet decoder. Bytes are pushed as they arrive; each `next`
+/// yields one complete packet or `.None` while more input is needed.
+pub struct Decoder {
+    buf: std.bytes.Bytes
+    compression: Option<u64>
+    scratch: std.compress.deflate.InflateScratch
+    inflated: Vec<u8>
+}
+
+/// A decoder with compression disabled.
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        buf: std.bytes.Bytes.new(),
+        compression: .None,
+        scratch: std.compress.deflate.InflateScratch.new(),
+        inflated: Vec.new(),
+    }
+}
+
+/// A decoder with set-compression active at `threshold`.
+pub fn Decoder.with_compression(threshold: u64) -> Decoder {
+    let d = Decoder.new()
+    d.set_compression(threshold)
+    d
+}
+
+/// Enables set-compression with `threshold` (uncompressed bodies >= threshold
+/// are compressed; compressed frames must declare at least this length).
+pub fn Decoder.set_compression(mut d: Decoder, threshold: u64) {
+    d.compression = .Some(threshold)
+}
+
+/// Disables set-compression.
+pub fn Decoder.clear_compression(mut d: Decoder) {
+    d.compression = .None
+}
+
+/// Appends bytes received from the network.
+pub fn Decoder.push(mut d: Decoder, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    d.buf.push_bytes(bytes)
+}
+
+/// Bytes buffered and not yet consumed as complete frames.
+pub fn Decoder.buffered(d: Decoder) -> u64 {
+    d.buf.len()
+}
+
+/// Yields the next complete packet, or `.None` when the buffered bytes do not
+/// yet form a whole frame. Uses scratch state for decompression.
+pub fn Decoder.next(mut d: Decoder) -> Option<Packet> fails { Error } {
+    let parsed: Option<(u64, u64)> = {
+        let view = d.buf.view_of()
+        parse_frame_len(view)?
+    }
+    let .Some(span) = parsed else { return .None }
+    let len = span.0
+    let header = span.1
+    let end = header + len
+    if end > d.buf.len() { return .None }
+    let packet = {
+        let frame = d.buf.view_range(header, end)
+        decode_frame(frame, d.compression, mut d.scratch, mut d.inflated)?
+    }
+    d.buf.consume(end)
+    .Some(packet)
+}
+
+/// Packet encoder with reusable compression and payload scratch buffers.
+pub struct Encoder {
+    compression: Option<u64>
+    level: u8
+    scratch: std.compress.deflate.CompressScratch
+    plain: std.bytes.Bytes
+    compressed: Vec<u8>
+}
+
+/// An encoder with compression disabled and zlib level 6.
+pub fn Encoder.new() -> Encoder {
+    Encoder {
+        compression: .None,
+        level: 6,
+        scratch: std.compress.deflate.CompressScratch.new(),
+        plain: std.bytes.Bytes.new(),
+        compressed: Vec.new(),
+    }
+}
+
+/// An encoder with set-compression active at `threshold`.
+pub fn Encoder.with_compression(threshold: u64) -> Encoder {
+    let e = Encoder.new()
+    e.set_compression(threshold)
+    e
+}
+
+/// Enables set-compression with `threshold`.
+pub fn Encoder.set_compression(mut e: Encoder, threshold: u64) {
+    e.compression = .Some(threshold)
+}
+
+/// Disables set-compression.
+pub fn Encoder.clear_compression(mut e: Encoder) {
+    e.compression = .None
+}
+
+/// Sets the zlib compression level (0..9; higher values clamp to 9).
+pub fn Encoder.set_level(mut e: Encoder, level: u8) {
+    e.level = level
+}
+
+/// Frames one packet (VarInt id followed by `payload`) and appends the complete
+/// wire frame to `out`, compressing it when set-compression is active and the
+/// packet body reaches the threshold.
+pub fn Encoder.encode(
+    mut e: Encoder,
+    id: i32,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let id_len = var_int_size(id)
+    let data_len = id_len + payload.len()
+    if e.compression is .None {
+        if data_len > MAX_FRAME_LEN { fail Error.FrameTooLarge }
+        write_var_int(mut out, data_len.to_i32())
+        write_var_int(mut out, id)
+        out.push_bytes(payload)
+        return
+    }
+    let .Some(threshold) = e.compression else { return }
+    if data_len >= threshold {
+        if data_len > MAX_INFLATED_LEN { fail Error.CompressionTooLarge }
+        e.plain.clear()
+        write_var_int(mut e.plain, id)
+        e.plain.push_bytes(payload)
+        e.compressed.clear()
+        let written = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+            e.plain.view_of(), e.level, mut e.scratch, mut e.compressed,
+        )
+        let body_len = var_int_size(data_len.to_i32()) + written
+        if body_len > MAX_FRAME_LEN { fail Error.FrameTooLarge }
+        write_var_int(mut out, body_len.to_i32())
+        write_var_int(mut out, data_len.to_i32())
+        out.push_bytes(e.compressed.view_of()[..written])
+    } else {
+        let body_len = 1 + data_len
+        if body_len > MAX_FRAME_LEN { fail Error.FrameTooLarge }
+        write_var_int(mut out, body_len.to_i32())
+        write_var_int(mut out, 0)
+        write_var_int(mut out, id)
+        out.push_bytes(payload)
+    }
+}

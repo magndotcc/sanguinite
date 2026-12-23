@@ -1,0 +1,504 @@
+// Who sees which entity and what they are told of it: vanilla's `ChunkMap.TrackedEntity` and `ServerEntity`.
+// Every packet is made once, whoever gets it. An entity nobody sees costs a look at its place.
+namespace bmc
+
+/// What tracking has to know of each type of entity.
+pub struct TrackKinds {
+    /// How far away it is shown, in blocks; 0 never.
+    range: Vec<f64>
+    /// Ticks between two updates, `i32.MAX` for none.
+    interval: Vec<i32>
+    /// The attributes clients are told of, one bit each.
+    synced: u64
+}
+
+pub fn TrackKinds.load(d: mcdata.Dataset) -> TrackKinds {
+    let k = TrackKinds { range: [], interval: [], synced: 0 }
+    for e in 0..d.entity_count {
+        let id = mcdata.entity_type_id(d, e).to_u64()
+        while k.range.len() <= id {
+            k.range.push(0.0)
+            k.interval.push(i32.MAX)
+        }
+        k.range[id] = mcdata.entity_tracking_range(d, e).to_f64() * 16.0
+        k.interval[id] = mcdata.entity_update_interval(d, e)
+    }
+    for a in 0u8..std.num.min(mcdata.attribute_types_count(d), 64).to_u8() {
+        if mcdata.attribute_type(d, a) is .Some(t) { if t.synced { k.synced |= 1u64 << a.to_u64() } }
+    }
+    k
+}
+
+/// `EntityType.trackDeltas`: how these move is not told.
+fn tells_motion(kind: u16) -> bool {
+    match kind {
+        mcentity.TYPE_BAT | mcentity.TYPE_CUSHION | mcentity.TYPE_END_CRYSTAL | mcentity.TYPE_EVOKER_FANGS | mcentity.TYPE_GLOW_ITEM_FRAME | mcentity.TYPE_ITEM_FRAME
+        | mcentity.TYPE_LEASH_KNOT | mcentity.TYPE_LLAMA_SPIT | mcentity.TYPE_PAINTING | mcentity.TYPE_WITHER | mcentity.TYPE_PLAYER => false,
+        _ => true,
+    }
+}
+
+/// `AbstractHurtingProjectile`.
+fn flies_by_power(kind: u16) -> bool {
+    match kind {
+        mcentity.TYPE_FIREBALL | mcentity.TYPE_SMALL_FIREBALL | mcentity.TYPE_DRAGON_FIREBALL | mcentity.TYPE_WITHER_SKULL | mcentity.TYPE_WIND_CHARGE | mcentity.TYPE_BREEZE_WIND_CHARGE => true,
+        _ => false,
+    }
+}
+
+/// What the clients that see an entity know of it.
+@derive(Copy)
+struct Told {
+    /// The position that deltas start from.
+    base: (f64, f64, f64)
+    yaw: i8
+    pitch: i8
+    head: i8
+    motion: (f64, f64, f64)
+    ticks: i32
+    /// Since the last position in full.
+    since_sync: i32
+    /// Ticks since the last step of a living entity's path; -1 before the first tick.
+    since_step: i32
+    was_riding: bool
+    on_ground: bool
+}
+
+/// `TrackedEntity` for the entity in one slot of the store.
+pub struct Track {
+    who: mcentity.Handle
+    /// Its network id, which outlives it here.
+    id: i32
+    section: u64
+    /// Connections that see it.
+    pub viewers: Vec<u64>
+    told: Told
+    riders: Vec<mcentity.Handle>
+}
+
+fn Track.empty() -> Track {
+    Track { who: mcentity.NO_HANDLE, id: NOBODY, section: 0, viewers: [], riders: [], told: Told { base: (0.0, 0.0, 0.0), yaw: 0, pitch: 0, head: 0, motion: (0.0, 0.0, 0.0), ticks: 0, since_sync: 0, since_step: -1, was_riding: false, on_ground: false } }
+}
+
+fn head_of(es: mcentity.Entities, i: u64) -> f32 { if mcentity.is_living(es, i) { es.cold[i].living.y_head } else { 0.0f32 } }
+
+/// Starts anew with an entity as it is now, `new ServerEntity`.
+fn Track.begin(mut t: Track, es: mcentity.Entities, i: u64) {
+    let h: view mcentity.Hot = es.hot[i]
+    t.who = es.at(i)
+    t.id = h.entity_id
+    t.section = h.section
+    t.riders = es.cold[i].passengers.clone()
+    t.told = Told {
+        base: (h.x, h.y, h.z), yaw: pack_degrees(h.y_rot), pitch: pack_degrees(h.x_rot), head: pack_degrees(head_of(es, i)), motion: (h.vx, h.vy, h.vz),
+        ticks: 0, since_sync: 0, since_step: -1, was_riding: false, on_ground: h.on_ground,
+    }
+}
+
+/// A player as somebody who looks.
+@derive(Copy)
+struct Looker {
+    player: u64
+    conn: u64
+    x: f64
+    z: f64
+    range: f64
+    /// Something changed about them, so that everything has to be looked at again.
+    moved: bool
+    spectator: bool
+}
+
+/// `ChunkMap.tick`, `move` and `sendEntityChanges` for the level at hand: shows and hides its entities, then tells
+/// what changed about them.
+pub fn Game.track_entities(mut g: Game) {
+    g.place_bodies()
+    let lookers: Vec<Looker> = []
+    for p in 0..g.players.len() {
+        if !g.players[p].is_in(g.dim) { continue }
+        let at = g.players[p].at
+        let now = (at.x, at.z, g.players[p].mode)
+        let moved = g.players[p].look_again || g.players[p].looked_from != now
+        g.players[p].looked_from = now
+        g.players[p].look_again = false
+        lookers.push(Looker { player: p, conn: g.players[p].conn, x: at.x, z: at.z, range: g.players[p].view.view.to_f64() * 16.0, moved, spectator: g.players[p].is_spectator() })
+    }
+    let tracks = std.mem.take(mut g.level.w.life.tracks)
+    while tracks.len() < g.level.w.life.es.hot.len() { tracks.push(Track.empty()) }
+    // Gone, or on the way to another level.
+    for t in mut tracks {
+        if t.who == mcentity.NO_HANDLE || g.level.w.life.es.is_alive(t.who) { continue }
+        for conn in t.viewers { g.hide(conn, t.id) }
+        t.viewers.clear()
+        t.who = mcentity.NO_HANDLE
+    }
+    let n = g.level.w.life.es.order.len()
+    for k in 0..n {
+        let h = g.level.w.life.es.order[k]
+        if g.level.w.life.es.slot(h) is .Some(i) { g.show_to(mut tracks[i], i, lookers) }
+    }
+    // Only when everybody has been shown what is new: riders are told of by their vehicles.
+    for k in 0..n {
+        let h = g.level.w.life.es.order[k]
+        let .Some(i) = g.level.w.life.es.slot(h) else { continue }
+        if tracks[i].who == h { g.tell_changes(mut tracks[i], i) }
+    }
+    g.level.w.life.tracks = tracks
+}
+
+/// `getEffectiveRange`: what is ridden is seen as far as its riders.
+fn seen_from(kinds: TrackKinds, es: mcentity.Entities, i: u64, depth: i32) -> f64 {
+    let far = kinds.range[es.hot[i].type_id.to_u64()]
+    if depth > 64 { return far }
+    for h in es.cold[i].passengers {
+        if es.slot(h) is .Some(j) { far = far.max(seen_from(kinds, es, j, depth + 1)) }
+    }
+    far
+}
+
+/// `updatePlayers`: who sees the entity in slot `i` now, and who no longer.
+priv fn Game.show_to(mut g: Game, mut t: Track, i: u64, lookers: [Looker]) {
+    let kind = g.level.w.life.es.hot[i].type_id
+    if g.track_kinds.range[kind.to_u64()] == 0.0 { return }
+    let new = t.who != g.level.w.life.es.at(i)
+    let section = g.level.w.life.es.hot[i].section
+    let person: Option<u64> = .None
+    if kind == mcentity.PLAYER_TYPE_ID {
+        person = g.player_with(g.level.w.life.es.at(i))
+        // A body whose player is elsewhere already.
+        if person is .None {
+            for conn in t.viewers { g.hide(conn, t.id) }
+            t.viewers.clear()
+            return
+        }
+    }
+    if new {
+        t.viewers.clear()
+        t.begin(g.level.w.life.es, i)
+    }
+    let whole = new || person is .Some(_) || section != t.section
+    t.section = section
+    let (x, z) = (g.level.w.life.es.hot[i].x, g.level.w.life.es.hot[i].z)
+    let far: f64 = -1.0
+    // Those who left the level.
+    if !t.viewers.is_empty() {
+        t.viewers.retain({ c => lookers_have(lookers, c) })
+    }
+    for v in lookers {
+        if !whole && !v.moved || person == Option.Some(v.player) { continue }
+        if far < 0.0 { far = seen_from(g.track_kinds, g.level.w.life.es, i, 0) }
+        let range = far.min(v.range)
+        let (dx, dz) = (v.x - x, v.z - z)
+        let sees = dx * dx + dz * dz <= range * range && g.may_see(v, person) && g.players[v.player].has_entity_chunk(mcticket.pack_chunk(block_chunk(x), block_chunk(z)))
+        let knew = t.viewers.contains(v.conn)
+        if sees == knew { continue }
+        if sees {
+            // Nobody saw it: what it did since does not matter.
+            if t.viewers.is_empty() && person is .None { t.begin(g.level.w.life.es, i) }
+            t.viewers.push(v.conn)
+            g.show(v.player, t, i)
+        } else {
+            drop_id(mut t.viewers, v.conn)
+            g.hide(v.conn, t.id)
+        }
+    }
+}
+
+fn lookers_have(lookers: [Looker], conn: u64) -> bool {
+    for v in lookers { if v.conn == conn { return true } }
+    false
+}
+
+/// `ChunkMap.isChunkTracked`.
+fn Player.has_entity_chunk(p: Player, chunk: i64) -> bool { p.view.tracked(chunk) && !p.sender.is_pending(chunk) }
+
+/// `ServerPlayer.broadcastToPlayer`: only spectators see spectators.
+fn Game.may_see(g: Game, v: Looker, person: Option<u64>) -> bool {
+    let .Some(p) = person else { return true }
+    v.spectator || !g.players[p].is_spectator()
+}
+
+/// Takes an entity out of the level at hand at once, without dying, and out of everybody's sight.
+pub fn Game.take_away(mut g: Game, h: mcentity.Handle) {
+    let i = h.slot.to_u64()
+    if g.level.w.life.es.is_alive(h) && i < g.level.w.life.tracks.len() && g.level.w.life.tracks[i].who == h {
+        let id = g.level.w.life.tracks[i].id
+        for conn in std.mem.take(mut g.level.w.life.tracks[i].viewers) { g.hide(conn, id) }
+        g.level.w.life.tracks[i].who = mcentity.NO_HANDLE
+    }
+    g.level.w.life.leave(h)
+}
+
+priv fn Game.hide(mut g: Game, conn: u64, entity: i32) {
+    if g.find(conn) is .Some(p) { g.players[p].forget_entity(entity) }
+}
+
+/// `ServerEntity.addPairing`: everything a client needs to show an entity, taken in at once.
+priv fn Game.show(mut g: Game, v: u64, t: Track, i: u64) {
+    let b = std.mem.take(mut g.scratch)
+    g.players[v].out.begin(mcplay.ID_BUNDLE_DELIMITER)
+    g.players[v].out.finish()
+    b.clear()
+    {
+        let h: view mcentity.Hot = g.level.w.life.es.hot[i]
+        let s = t.told
+        mcplay.write_add_entity_body(mut b, mcwire.Uuid { high: h.uuid_hi.cast_unsigned(), low: h.uuid_lo.cast_unsigned() }, h.type_id.to_i32(), s.base.0, s.base.1, s.base.2, s.motion.0, s.motion.1, s.motion.2, s.pitch, s.yaw, s.head, add_data(g.level.w.life.es, i))
+    }
+    g.players[v].out.begin(mcplay.ID_ADD_ENTITY)
+    mcplay.encode_add_entity(mut g.players[v].out.bytes, t.id, b)
+    g.players[v].out.finish()
+    refresh_effects(mut g.level.w.life.es, i)
+    let fields: Vec<u32> = []
+    g.level.w.life.es.cold[i].data.non_defaults(mut fields)
+    if !fields.is_empty() {
+        b.clear()
+        g.level.w.life.write_data(mut b, i, fields)
+        g.players[v].out.put(mcplay.ID_SET_ENTITY_DATA, b)
+    }
+    if mcentity.is_living(g.level.w.life.es, i) {
+        b.clear()
+        if write_attributes(mut b, g.level.w.life.es, i, told_attributes(g.level.w.life.es, i, g.track_kinds.synced)) { g.players[v].out.put(mcplay.ID_UPDATE_ATTRIBUTES, b) }
+        if g.worn_by(i, 0xff) is .Some(worn) { g.players[v].out.put(mcplay.ID_SET_EQUIPMENT, worn) }
+    }
+    if !g.level.w.life.es.cold[i].passengers.is_empty() { g.players[v].send_riders(g.level.w.life.es, i) }
+    if mcentity.vehicle_of(g.level.w.life.es, i) is .Some(j) { g.players[v].send_riders(g.level.w.life.es, j) }
+    g.players[v].out.begin(mcplay.ID_BUNDLE_DELIMITER)
+    g.players[v].out.finish()
+    g.scratch = b
+}
+
+/// The number `getAddEntityPacket` sends along.
+fn add_data(es: mcentity.Entities, i: u64) -> i32 {
+    let kind = es.hot[i].type_id
+    if kind == mcentity.TYPE_FALLING_BLOCK { return es.cold[i].simple.state.to_i32() }
+    if kind == mcentity.TYPE_WARDEN { return if es.hot[i].pose == mcentity.POSE_EMERGING { 1 } else { 0 } }
+    if !mcentity.is_projectile(kind) { return 0 }
+    if es.slot(es.cold[i].simple.owner) is .Some(o) { return es.hot[o].entity_id }
+    if kind == mcentity.TYPE_FISHING_BOBBER { es.hot[i].entity_id } else { 0 }
+}
+
+/// `ClientboundSetPassengersPacket`.
+fn riders_body(mut b: std.bytes.Bytes, es: mcentity.Entities, i: u64) {
+    let ids: Vec<i32> = []
+    for h in es.cold[i].passengers { if es.slot(h) is .Some(j) { ids.push(es.hot[j].entity_id) } }
+    mcplay.encode_set_passengers(mut b, es.hot[i].entity_id, ids)
+}
+
+fn Player.send_riders(mut p: Player, es: mcentity.Entities, i: u64) {
+    p.out.begin(mcplay.ID_SET_PASSENGERS)
+    riders_body(mut p.out.bytes, es, i)
+    p.out.finish()
+}
+
+/// What an entity wears in the slots of a bit mask, as `set_equipment` wants it; nothing for bare hands when all are asked for.
+fn Game.worn_by(g: Game, i: u64, slots: u32) -> Option<std.bytes.Bytes> {
+    let life: view EntityStore = g.level.w.life
+    if life.es.hot[i].type_id == mcentity.PLAYER_TYPE_ID { return if g.player_with(life.es.at(i)) is .Some(p) { g.players[p].equipment() } else { .None } }
+    let all: Vec<(i32, Vec<u8>)> = []
+    for s in 0u64..8 {
+        let stack = life.es.cold[i].living.equipment[s]
+        if slots >> s.to_u32() & 1 == 0 || slots == 0xff && stack.empty() { continue }
+        all.push((s.to_i32(), stack_bytes(life.stack(stack))))
+    }
+    if all.is_empty() { .None } else { .Some(equipment_body(life.es.hot[i].entity_id, all)) }
+}
+
+/// `sendToTrackingPlayers`, and to the player whose body it is when `own`.
+fn Game.tell(mut g: Game, t: Track, own: Option<u64>, id: i32, body: [u8]) {
+    for conn in t.viewers { if g.find(conn) is .Some(p) { g.players[p].out.put(id, body) } }
+    if own is .Some(p) { g.players[p].out.put(id, body) }
+}
+
+/// The same for the entity with a network id, for what happens to it between two ticks of tracking.
+pub fn Game.tell_about(mut g: Game, entity: i32, own: bool, id: i32, body: [u8]) {
+    let tracks = std.mem.take(mut g.level.w.life.tracks)
+    let me: Option<u64> = if own { g.player_numbered(entity) } else { .None }
+    let seen = false
+    for t in tracks {
+        if t.id != entity || t.who == mcentity.NO_HANDLE { continue }
+        g.tell(t, me, id, body)
+        seen = true
+        break
+    }
+    if !seen && me is .Some(p) { g.players[p].out.put(id, body) }
+    g.level.w.life.tracks = tracks
+}
+
+/// `sendToTrackingPlayers` for the body of `g.players[t]`.
+pub fn Game.tell_watchers(mut g: Game, t: u64, id: i32, body: std.bytes.Bytes) { g.tell_about(g.players[t].entity, false, id, body) }
+
+/// Whether a connection sees an entity of the level at hand.
+pub fn Game.is_seen(g: Game, entity: i32, conn: u64) -> bool {
+    for t in g.level.w.life.tracks { if t.id == entity && t.who != mcentity.NO_HANDLE { return t.viewers.contains(conn) } }
+    false
+}
+
+/// `VecDeltaCodec.encodingPrecisionLoss` is not zero.
+fn is_rounded(v: f64) -> bool { steps_of(v).to_f64() / 4096.0 - v != 0.0 }
+
+/// `ServerEntity.sendChanges` for the entity in slot `i`.
+priv fn Game.tell_changes(mut g: Game, mut t: Track, i: u64) {
+    let kind = g.level.w.life.es.hot[i].type_id
+    let own: Option<u64> = if kind == mcentity.PLAYER_TYPE_ID { g.player_with(t.who) } else { .None }
+    if t.viewers.is_empty() && own is .None {
+        // Nobody to tell: whoever comes is told everything.
+        g.level.w.life.es.hot[i].needs_sync = false
+        g.level.w.life.es.hot[i].hurt_marked = false
+        return
+    }
+    refresh_effects(mut g.level.w.life.es, i)
+    let b = std.mem.take(mut g.scratch)
+    if t.riders != g.level.w.life.es.cold[i].passengers {
+        t.riders = g.level.w.life.es.cold[i].passengers.clone()
+        b.clear()
+        riders_body(mut b, g.level.w.life.es, i)
+        g.tell(t, .None, mcplay.ID_SET_PASSENGERS, b)
+    }
+    let interval = g.track_kinds.interval[kind.to_u64()]
+    let living = mcentity.is_living(g.level.w.life.es, i)
+    t.told.since_step += 1
+    let needs = g.level.w.life.es.hot[i].needs_sync
+    if needs || (interval != i32.MAX && t.told.ticks % std.num.max(interval, 1) == 0) || g.level.w.life.es.cold[i].data.is_dirty() {
+        g.tell_movement(mut t, i, living, needs, own, mut b)
+        g.level.w.life.es.hot[i].needs_sync = false
+        g.level.w.life.es.hot[i].teleported = false
+    }
+    t.told.ticks = t.told.ticks.wrapping_add(1)
+    if g.level.w.life.es.hot[i].hurt_marked {
+        g.level.w.life.es.hot[i].hurt_marked = false
+        b.clear()
+        mcplay.encode_set_entity_motion(mut b, t.id, g.level.w.life.es.hot[i].vx, g.level.w.life.es.hot[i].vy, g.level.w.life.es.hot[i].vz)
+        g.tell(t, own, mcplay.ID_SET_ENTITY_MOTION, b)
+    }
+    g.scratch = b
+}
+
+/// The part of it that comes once in an interval.
+priv fn Game.tell_movement(mut g: Game, mut t: Track, i: u64, living: bool, needs: bool, own: Option<u64>, mut b: std.bytes.Bytes) {
+    let kind = g.level.w.life.es.hot[i].type_id
+    let (x, y, z) = (g.level.w.life.es.hot[i].x, g.level.w.life.es.hot[i].y, g.level.w.life.es.hot[i].z)
+    let (y_rot, x_rot) = (g.level.w.life.es.hot[i].y_rot, g.level.w.life.es.hot[i].x_rot)
+    let on_ground = g.level.w.life.es.hot[i].on_ground
+    let head = head_of(g.level.w.life.es, i)
+    let yaw = pack_degrees(y_rot)
+    let pitch = pack_degrees(x_rot)
+    let s = t.told
+    let turned = yaw != s.yaw || pitch != s.pitch
+    if mcentity.is_passenger(g.level.w.life.es, i) {
+        if turned {
+            b.clear()
+            mcplay.encode_move_entity_rot(mut b, t.id, on_ground, yaw, pitch)
+            g.tell(t, .None, mcplay.ID_MOVE_ENTITY_ROT, b)
+            s.yaw = yaw
+            s.pitch = pitch
+        }
+        s.since_step = 0
+        s.base = (x, y, z)
+        s.was_riding = true
+        g.tell_data(t, i, living, own, mut b)
+    } else {
+        s.since_sync += 1
+        // A living entity's way comes with the ticks it took; the others go straight there. Shulkers do not go.
+        let steps = if living && kind != mcentity.TYPE_SHULKER && s.since_step > 0 { s.since_step } else { 0 }
+        s.since_step = 0
+        let (dx, dy, dz) = (x - s.base.0, y - s.base.1, z - s.base.2)
+        let arrow = kind == mcentity.TYPE_ARROW || kind == mcentity.TYPE_SPECTRAL_ARROW || kind == mcentity.TYPE_TRIDENT
+        let moved = arrow || dx * dx + dy * dy + dz * dz >= 7.6293945e-6f32.to_f64() || s.ticks % 60 == 0
+        let turns = arrow || turned
+        let delta = delta_of(s.base, (x, y, z))
+        let hit_side = g.level.w.life.es.hot[i].horizontal_collision
+        let hit_top = g.level.w.life.es.hot[i].vertical_collision
+        // `getRequiresPrecisePosition`: falling blocks and TNT against something.
+        let whole = (kind == mcentity.TYPE_FALLING_BLOCK || kind == mcentity.TYPE_TNT) && (hit_side || hit_top)
+        whole = whole || s.since_sync > 400 || s.was_riding || s.on_ground != on_ground
+        if whole {
+            s.on_ground = on_ground
+            s.since_sync = 0
+        } else if moved {
+            if delta is .Some((mx, my, mz)) {
+                if kind == mcentity.TYPE_ITEM {
+                    whole = hit_top && (mx != 0 && is_rounded(x) || mz != 0 && is_rounded(z)) || hit_side && (mx != 0 && is_rounded(z) || mz != 0 && is_rounded(x))
+                }
+            } else { whole = true }
+        }
+        let gliding = living && mcentity.flag(g.level.w.life.es, i, mcentity.FLAG_FALL_FLYING)
+        if needs || tells_motion(kind) || gliding {
+            let v = (g.level.w.life.es.hot[i].vx, g.level.w.life.es.hot[i].vy, g.level.w.life.es.hot[i].vz)
+            let (ex, ey, ez) = (v.0 - s.motion.0, v.1 - s.motion.1, v.2 - s.motion.2)
+            let diff = ex * ex + ey * ey + ez * ez
+            if diff > 1.0e-7 || diff > 0.0 && v.0 * v.0 + v.1 * v.1 + v.2 * v.2 == 0.0 {
+                s.motion = v
+                let power = flies_by_power(kind)
+                if power { g.tell(t, .None, mcplay.ID_BUNDLE_DELIMITER, []) }
+                b.clear()
+                mcplay.encode_set_entity_motion(mut b, t.id, v.0, v.1, v.2)
+                g.tell(t, .None, mcplay.ID_SET_ENTITY_MOTION, b)
+                if power {
+                    b.clear()
+                    mcplay.encode_projectile_power(mut b, t.id, g.level.w.life.es.cold[i].simple.accel)
+                    g.tell(t, .None, mcplay.ID_PROJECTILE_POWER, b)
+                    g.tell(t, .None, mcplay.ID_BUNDLE_DELIMITER, [])
+                }
+            }
+        }
+        b.clear()
+        let ground: i32 = if on_ground { 1 } else { 0 }
+        let id: i32 = -1
+        if whole {
+            id = mcplay.ID_ENTITY_POSITION_SYNC
+            if steps > 0 {
+                mcplay.encode_entity_path_sync(mut b, t.id, needs, [mcplay.PathStep { x, y, z, ticks: steps }], y_rot, x_rot, head, on_ground)
+            } else {
+                mcplay.encode_entity_position_sync(mut b, t.id, x, y, z, y_rot, x_rot, head, on_ground)
+            }
+            s.base = (x, y, z)
+            s.yaw = yaw
+            s.pitch = pitch
+            s.head = pack_degrees(head)
+        } else if moved && delta is .Some((mx, my, mz)) {
+            let path = [mcplay.DeltaStep { ticks: steps, xa: mx, ya: my, za: mz }]
+            if turns {
+                id = mcplay.ID_MOVE_ENTITY_POS_ROT
+                if steps > 0 { mcplay.encode_move_entity_steps_rot(mut b, t.id, ground | 2, needs, path, yaw, pitch) } else { mcplay.encode_move_entity_pos_rot(mut b, t.id, ground, mx, my, mz, yaw, pitch) }
+                s.yaw = yaw
+                s.pitch = pitch
+            } else {
+                id = mcplay.ID_MOVE_ENTITY_POS
+                if steps > 0 { mcplay.encode_move_entity_steps(mut b, t.id, ground | 2, needs, path) } else { mcplay.encode_move_entity_pos(mut b, t.id, ground, mx, my, mz) }
+            }
+            s.base = (x, y, z)
+        } else if turns {
+            id = mcplay.ID_MOVE_ENTITY_ROT
+            mcplay.encode_move_entity_rot(mut b, t.id, on_ground, yaw, pitch)
+            s.yaw = yaw
+            s.pitch = pitch
+        }
+        if id >= 0 { g.tell(t, .None, id, b) }
+        g.tell_data(t, i, living, own, mut b)
+        s.was_riding = false
+    }
+    let turned_head = pack_degrees(head)
+    if turned_head != s.head {
+        b.clear()
+        mcplay.encode_rotate_head(mut b, t.id, turned_head)
+        g.tell(t, .None, mcplay.ID_ROTATE_HEAD, b)
+        s.head = turned_head
+    }
+    t.told = s
+}
+
+/// `sendDirtyEntityData`.
+priv fn Game.tell_data(mut g: Game, t: Track, i: u64, living: bool, own: Option<u64>, mut b: std.bytes.Bytes) {
+    if g.level.w.life.es.cold[i].data.is_dirty() {
+        let fields: Vec<u32> = []
+        g.level.w.life.es.cold[i].data.take_dirty(mut fields)
+        b.clear()
+        g.level.w.life.write_data(mut b, i, fields)
+        g.tell(t, own, mcplay.ID_SET_ENTITY_DATA, b)
+    }
+    if !living { return }
+    let changed = g.level.w.life.es.cold[i].living.attrs.changed & g.track_kinds.synced
+    g.level.w.life.es.cold[i].living.attrs.changed = 0
+    if changed == 0 { return }
+    b.clear()
+    if write_attributes(mut b, g.level.w.life.es, i, changed) { g.tell(t, own, mcplay.ID_UPDATE_ATTRIBUTES, b) }
+}

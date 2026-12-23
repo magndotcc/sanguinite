@@ -1,0 +1,472 @@
+// The scoreboard: objectives, scores and teams, vanilla's `Scoreboard` and `ServerScoreboard`. What
+// players must hear about goes into `out` as packets for everyone.
+namespace mcexec
+
+/// How many display slots there are: the list, the sidebar, below names, and 16 team sidebars.
+pub const DISPLAY_SLOTS: u64 = 19
+
+pub const TEAM_COLORS: [str; 16] = [
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue",
+    "green", "aqua", "red", "light_purple", "yellow", "white",
+]
+
+pub struct Objective {
+    pub about: mcanvil.SavedObjective
+    /// Players are told of its scores, for it is shown somewhere.
+    pub tracked: bool
+    /// The game changes it, not commands.
+    pub read_only: bool
+    alive: bool
+}
+
+/// What a score shows instead of its owner's name and its number.
+pub struct ScoreLook {
+    pub display: Option<mctext.Component> = .None
+    pub format: Option<mcanvil.SavedNumberFormat> = .None
+}
+
+pub struct Score {
+    pub value: i32 = 0
+    /// Whether `/trigger` can't change it.
+    pub locked: bool = true
+    pub look: Option<Box<ScoreLook>> = .None
+}
+
+/// Someone who has scores.
+pub struct Holder {
+    pub name: str
+    /// Objectives by number, and the scores in them.
+    pub scores: Vec<(u32, Score)>
+}
+
+pub struct Team {
+    pub about: mcanvil.SavedTeam
+    pub members: mccoll.HashSet<str>
+}
+
+pub struct Scoreboard {
+    pub objectives: Vec<Objective>
+    objective_names: NameTable
+    free_objectives: Vec<u32>
+    /// Numbers given up since the last `settle_numbers`: commands under way may still hold them.
+    old_objectives: Vec<u32>
+    pub holders: Vec<Holder>
+    holder_names: NameTable
+    free_holders: Vec<u32>
+    old_holders: Vec<u32>
+    /// The objective each display slot shows, -1 for none.
+    pub shown: [i32; 19]
+    pub teams: Vec<Team>
+    team_names: NameTable
+    free_teams: Vec<u32>
+    member_names: NameTable
+    /// How many objectives are tracked.
+    tracked: u32
+    pub out: Frames
+    /// Players whose team changed: their waypoints are to be made anew.
+    pub moved: Vec<str>
+    /// Something changed since it was saved.
+    pub dirty: bool
+}
+
+pub fn Scoreboard.new() -> Scoreboard {
+    Scoreboard {
+        objectives: [], objective_names: NameTable.new(true), free_objectives: [], old_objectives: [],
+        holders: [], holder_names: NameTable.new(true), free_holders: [], old_holders: [],
+        shown: [-1; 19],
+        teams: [], team_names: NameTable.new(false), free_teams: [], member_names: NameTable.new(false),
+        tracked: 0, out: Frames.new(), moved: [], dirty: false,
+    }
+}
+
+/// `sidebar.team.red` and the like, by number.
+pub fn display_slot_name(slot: u64) -> str {
+    if slot == 0 { "list" }
+    else if slot == 1 { "sidebar" }
+    else if slot == 2 { "below_name" }
+    else { "sidebar.team.${TEAM_COLORS[(slot - 3) % 16]}" }
+}
+
+pub fn display_slot(name: str) -> Option<u64> {
+    for i in 0..DISPLAY_SLOTS { if display_slot_name(i) == name { return .Some(i) } }
+    .None
+}
+
+/// Whether only the game changes scores of these criteria.
+pub fn criteria_read_only(name: str) -> bool {
+    name == "health" || name == "food" || name == "air" || name == "armor" || name == "xp" || name == "level"
+}
+
+// Objectives.
+
+pub fn Scoreboard.objective(b: Scoreboard, name: str) -> Option<u32> { b.objective_names.find(name) }
+
+pub fn Scoreboard.objective_count(b: Scoreboard) -> u64 { b.objective_names.count }
+
+/// Every objective, in vanilla's order.
+pub fn Scoreboard.all_objectives(b: Scoreboard) -> Vec<u32> { b.objective_names.each() }
+
+/// Adds an objective whose name is new.
+pub fn Scoreboard.add_objective(mut b: Scoreboard, move about: mcanvil.SavedObjective) -> u32 {
+    let name = about.name.clone()
+    let new = Objective { read_only: criteria_read_only(about.criteria), about: move about, tracked: false, alive: true }
+    let id = b.objectives.len().to_u32()
+    if b.free_objectives.is_empty() {
+        b.objectives.push(move new)
+    } else {
+        id = b.free_objectives[b.free_objectives.len() - 1]
+        b.free_objectives.truncate(b.free_objectives.len() - 1)
+        b.objectives[id] = move new
+    }
+    b.objective_names.add(name, id)
+    b.dirty = true
+    id
+}
+
+pub fn Scoreboard.remove_objective(mut b: Scoreboard, id: u32) {
+    b.objective_names.remove(b.objectives[id].about.name.clone())
+    for slot in 0..DISPLAY_SLOTS { if b.shown[slot] == id.to_i32() { b.show_objective(slot, -1) } }
+    for h in mut b.holders { drop_score(mut h, id) }
+    if b.objectives[id].tracked { b.stop_tracking(id) }
+    b.objectives[id].alive = false
+    b.old_objectives.push(id)
+    b.dirty = true
+}
+
+/// To be called after changing `objectives[id].about`.
+pub fn Scoreboard.objective_changed(mut b: Scoreboard, id: u32) {
+    if b.objectives[id].tracked { b.send_objective(id, 2) }
+    b.dirty = true
+}
+
+/// Shows an objective in a slot, or none for -1.
+pub fn Scoreboard.show_objective(mut b: Scoreboard, slot: u64, id: i32) {
+    let old = b.shown[slot]
+    b.shown[slot] = id
+    if old != id && old >= 0 {
+        let elsewhere = false
+        for s in 0..DISPLAY_SLOTS { if b.shown[s] == old { elsewhere = true } }
+        if elsewhere { b.send_shown(slot) } else { b.stop_tracking(old.to_u32()) }
+    }
+    if id >= 0 {
+        if b.objectives[id.to_u32()].tracked { b.send_shown(slot) } else { b.start_tracking(id.to_u32()) }
+    }
+    b.dirty = true
+}
+
+// Scores.
+
+/// Lets the numbers of objectives and holders that are gone be given out again.
+fn Scoreboard.settle_numbers(mut b: Scoreboard) {
+    for id in b.old_objectives { b.free_objectives.push(id) }
+    b.old_objectives.clear()
+    for id in b.old_holders { b.free_holders.push(id) }
+    b.old_holders.clear()
+}
+
+/// Whether an objective is still there.
+fn Scoreboard.has_objective(b: Scoreboard, id: u32) -> bool { b.objectives[id].alive }
+
+/// A number for a name that has no scores and may get some: until then nobody lists it.
+fn Scoreboard.reserve(mut b: Scoreboard, name: str) -> u32 {
+    let id = b.holders.len().to_u32()
+    b.holders.push(Holder { name: name.clone(), scores: [] })
+    b.old_holders.push(id)
+    id
+}
+
+/// The holder that had this number: when it lost its scores since, it is made again.
+fn Scoreboard.holder_again(mut b: Scoreboard, id: u32) -> u32 {
+    if !b.holders[id].scores.is_empty() { return id }
+    let name = b.holders[id].name.clone()
+    b.holder_or_new(name)
+}
+
+pub fn Scoreboard.holder(b: Scoreboard, name: str) -> Option<u32> { b.holder_names.find(name) }
+
+/// The holder named after a UUID, as entities other than players are.
+pub fn Scoreboard.holder_of_uuid(b: Scoreboard, hi: u64, lo: u64) -> Option<u32> { b.holder_names.find_uuid(hi, lo) }
+
+/// Everyone who has scores, as `getTrackedPlayers` lists them.
+pub fn Scoreboard.all_holders(b: Scoreboard) -> Vec<u32> { b.holder_names.stream() }
+
+pub fn Scoreboard.holder_or_new(mut b: Scoreboard, name: str) -> u32 {
+    if b.holder_names.find(name) is .Some(id) { return id }
+    let new = Holder { name: name.clone(), scores: [] }
+    let id = b.holders.len().to_u32()
+    if b.free_holders.is_empty() {
+        b.holders.push(move new)
+    } else {
+        id = b.free_holders[b.free_holders.len() - 1]
+        b.free_holders.truncate(b.free_holders.len() - 1)
+        b.holders[id] = move new
+    }
+    b.holder_names.add(name, id)
+    id
+}
+
+priv fn place_in(h: Holder, objective: u32) -> Option<u64> {
+    for i in 0..h.scores.len() { if h.scores[i].0 == objective { return .Some(i) } }
+    .None
+}
+
+/// A holder's score, if there is one.
+pub fn Scoreboard.score(b: Scoreboard, holder: u32, objective: u32) -> Option<i32> {
+    let .Some(i) = place_in(b.holders[holder], objective) else { return .None }
+    .Some(b.holders[holder].scores[i].1.value)
+}
+
+/// The score, 0 if there is none.
+fn Scoreboard.score_or_zero(b: Scoreboard, holder: u32, objective: u32) -> i32 { b.score(holder, objective) ?? 0 }
+
+/// Makes the score if it isn't there; true if it was not. Nobody is told until it is set.
+fn Scoreboard.touch(mut b: Scoreboard, holder: u32, objective: u32) -> bool {
+    let (_, new) = b.score_or_new(holder, objective)
+    if new { b.dirty = true }
+    new
+}
+
+/// `getOrCreatePlayerScore`: the score's place among the holder's, and whether it is new.
+fn Scoreboard.score_or_new(mut b: Scoreboard, holder: u32, objective: u32) -> (u64, bool) {
+    if place_in(b.holders[holder], objective) is .Some(i) { return (i, false) }
+    b.holders[holder].scores.push((objective, Score {}))
+    (b.holders[holder].scores.len() - 1, true)
+}
+
+/// `ScoreAccess.set`. `name` is what the holder is called now, for objectives that keep up with it.
+pub fn Scoreboard.set_score(mut b: Scoreboard, holder: u32, objective: u32, value: i32, name: Option<mctext.Component>) {
+    b.set_made(holder, objective, value, name, false)
+}
+
+/// The same for a score that may have been `made` just before without telling anybody.
+fn Scoreboard.set_made(mut b: Scoreboard, holder: u32, objective: u32, value: i32, name: Option<mctext.Component>, made: bool) {
+    let (at, new) = b.score_or_new(holder, objective)
+    let changed = new || made
+    if b.objectives[objective].about.display_auto_update {
+        if name is .Some(display) {
+            if !same_text(b.holders[holder].scores[at].1.look, display) {
+                b.edit_look(holder, at, { mut look => look.display = .Some(display.clone()) })
+                changed = true
+            }
+        }
+    }
+    if b.holders[holder].scores[at].1.value != value {
+        b.holders[holder].scores[at].1.value = value
+        changed = true
+    }
+    if changed { b.score_changed(holder, at) }
+}
+
+priv fn same_text(look: Option<Box<ScoreLook>>, display: mctext.Component) -> bool {
+    let .Some(l) = look else { return false }
+    let .Some(d) = l.view().display else { return false }
+    d.to_json_stable() == display.to_json_stable()
+}
+
+priv fn Scoreboard.edit_look(mut b: Scoreboard, holder: u32, at: u64, change: |mut ScoreLook|) {
+    let look = ScoreLook {}
+    if b.holders[holder].scores[at].1.look is .Some(l) { look = l.get() }
+    change(mut look)
+    let plain = look.display.is_none() && look.format.is_none()
+    b.holders[holder].scores[at].1.look = if plain { .None } else { .Some(Box.new(move look)) }
+}
+
+/// `ScoreAccess.display`: another name for the holder in this objective, or none.
+pub fn Scoreboard.set_score_name(mut b: Scoreboard, holder: u32, objective: u32, display: Option<mctext.Component>) {
+    let (at, new) = b.score_or_new(holder, objective)
+    let same = if display is .Some(d) { same_text(b.holders[holder].scores[at].1.look, d) }
+        else if b.holders[holder].scores[at].1.look is .Some(l) { l.view().display.is_none() } else { true }
+    if same && !new { return }
+    b.edit_look(holder, at, { mut look => look.display = display.clone() })
+    b.score_changed(holder, at)
+}
+
+/// `ScoreAccess.numberFormatOverride`.
+pub fn Scoreboard.set_score_format(mut b: Scoreboard, holder: u32, objective: u32, format: Option<mcanvil.SavedNumberFormat>) {
+    let (at, _) = b.score_or_new(holder, objective)
+    b.edit_look(holder, at, { mut look => look.format = format.clone() })
+    b.score_changed(holder, at)
+}
+
+/// Whether `/trigger` can't change the score; none if there is no score.
+pub fn Scoreboard.locked(b: Scoreboard, holder: u32, objective: u32) -> Option<bool> {
+    let .Some(at) = place_in(b.holders[holder], objective) else { return .None }
+    .Some(b.holders[holder].scores[at].1.locked)
+}
+
+/// `ScoreAccess.lock` and `unlock`. A score that isn't there is made, locked.
+pub fn Scoreboard.set_locked(mut b: Scoreboard, holder: u32, objective: u32, locked: bool) {
+    let (at, made) = b.score_or_new(holder, objective)
+    b.holders[holder].scores[at].1.locked = locked
+    if made { b.score_changed(holder, at) }
+    b.dirty = true
+}
+
+priv fn Scoreboard.score_changed(mut b: Scoreboard, holder: u32, at: u64) {
+    b.dirty = true
+    let objective = b.holders[holder].scores[at].0
+    if b.objectives[objective].tracked { b.send_score(holder, at) }
+}
+
+priv fn drop_score(mut h: Holder, objective: u32) -> bool {
+    let .Some(i) = place_in(h, objective) else { return false }
+    remove_from(mut h.scores, i)
+    true
+}
+
+/// `resetAllPlayerScores`.
+pub fn Scoreboard.reset_holder(mut b: Scoreboard, holder: u32) {
+    let name = b.holders[holder].name.clone()
+    b.holder_names.remove(name)
+    b.holders[holder].scores.clear()
+    b.old_holders.push(holder)
+    if b.tracked > 0 {
+        let good = (try mcplay.encode_reset_score(mut b.out.bytes, name, false, "")).is_ok()
+        b.out.close(mcplay.ID_RESET_SCORE, good)
+    }
+    b.dirty = true
+}
+
+/// `resetSinglePlayerScore`.
+pub fn Scoreboard.reset_score(mut b: Scoreboard, holder: u32, objective: u32) {
+    let removed = drop_score(mut b.holders[holder], objective)
+    if b.holders[holder].scores.is_empty() {
+        b.reset_holder(holder)
+        return
+    }
+    if !removed { return }
+    if b.objectives[objective].tracked {
+        let good = (try mcplay.encode_reset_score(mut b.out.bytes, b.holders[holder].name, true, b.objectives[objective].about.name)).is_ok()
+        b.out.close(mcplay.ID_RESET_SCORE, good)
+    }
+    b.dirty = true
+}
+
+/// `entityRemoved`: an entity that isn't a player is gone for good.
+pub fn Scoreboard.forget_entity(mut b: Scoreboard, hi: u64, lo: u64) {
+    if b.holder_of_uuid(hi, lo) is .Some(h) { b.reset_holder(h) }
+    if b.member_names.find_uuid(hi, lo) is .Some(_) { let _ = b.leave_team(uuid_text(hi, lo)) }
+}
+
+/// `forAllObjectives`: changes the score `name` has in each objective of these criteria.
+pub fn Scoreboard.award(mut b: Scoreboard, criteria: str, name: str, display: Option<mctext.Component>, change: |i32| -> i32) {
+    for i in 0..b.objectives.len() {
+        if !b.objectives[i].alive || b.objectives[i].about.criteria != criteria { continue }
+        let h = b.holder_or_new(name)
+        let old = b.score(h, i.to_u32()) ?? 0
+        b.set_score(h, i.to_u32(), change(old), display)
+    }
+}
+
+// Teams.
+
+pub fn Scoreboard.team(b: Scoreboard, name: str) -> Option<u32> { b.team_names.find(name) }
+
+pub fn Scoreboard.team_of(b: Scoreboard, member: str) -> Option<u32> { b.member_names.find(member) }
+
+pub fn Scoreboard.team_of_uuid(b: Scoreboard, hi: u64, lo: u64) -> Option<u32> { b.member_names.find_uuid(hi, lo) }
+
+pub fn Scoreboard.all_teams(b: Scoreboard) -> Vec<u32> { b.team_names.each() }
+
+pub fn Scoreboard.team_count(b: Scoreboard) -> u64 { b.team_names.count }
+
+/// Adds a team whose name is new.
+pub fn Scoreboard.add_team(mut b: Scoreboard, name: str) -> u32 {
+    let about = mcanvil.SavedTeam {
+        name: name.clone(), display_name: .Some(mctext.Component.literal(name)), prefix: mctext.Component.empty(), suffix: mctext.Component.empty(),
+    }
+    let new = Team { about: move about, members: mccoll.HashSet.new() }
+    let id = b.teams.len().to_u32()
+    if b.free_teams.is_empty() {
+        b.teams.push(move new)
+    } else {
+        id = b.free_teams[b.free_teams.len() - 1]
+        b.free_teams.truncate(b.free_teams.len() - 1)
+        b.teams[id] = move new
+    }
+    b.team_names.add(name, id)
+    b.send_team(id, true)
+    b.dirty = true
+    id
+}
+
+pub fn Scoreboard.remove_team(mut b: Scoreboard, id: u32) {
+    let name = b.teams[id].about.name.clone()
+    b.team_names.remove(name)
+    for m in b.members(id) {
+        b.member_names.remove(m)
+        b.moved.push(m.clone())
+    }
+    let good = (try mcplay.encode_set_player_team(mut b.out.bytes, name, .Remove)).is_ok()
+    b.out.close(mcplay.ID_SET_PLAYER_TEAM, good)
+    b.free_teams.push(id)
+    b.dirty = true
+}
+
+/// To be called after changing `teams[id].about`.
+pub fn Scoreboard.team_changed(mut b: Scoreboard, id: u32) {
+    b.send_team(id, false)
+    for m in b.members(id) { b.moved.push(m.clone()) }
+    b.dirty = true
+}
+
+/// A team's members in the order of Java's `HashSet`.
+pub fn Scoreboard.members(b: Scoreboard, id: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(b.teams[id].members.len())
+    let c = b.teams[id].members.map.cursor()
+    while b.teams[id].members.map.advance(mut c) { out.push(b.teams[id].members.map.entries[c.at].key.clone()) }
+    out
+}
+
+/// `addPlayerToTeam`.
+pub fn Scoreboard.join_team(mut b: Scoreboard, member: str, id: u32) {
+    let _ = b.leave_team(member)
+    b.member_names.add(member, id)
+    let _ = b.teams[id].members.insert(member.clone())
+    let good = (try mcplay.encode_set_player_team(mut b.out.bytes, b.teams[id].about.name, .AddPlayers([member.clone()]))).is_ok()
+    b.out.close(mcplay.ID_SET_PLAYER_TEAM, good)
+    b.moved.push(member.clone())
+    b.dirty = true
+}
+
+/// `removePlayerFromTeam`: false if they had none.
+pub fn Scoreboard.leave_team(mut b: Scoreboard, member: str) -> bool {
+    let .Some(id) = b.member_names.find(member) else { return false }
+    b.member_names.remove(member)
+    let _ = b.teams[id].members.remove(member)
+    let good = (try mcplay.encode_set_player_team(mut b.out.bytes, b.teams[id].about.name, .RemovePlayers([member.clone()]))).is_ok()
+    b.out.close(mcplay.ID_SET_PLAYER_TEAM, good)
+    b.moved.push(member.clone())
+    b.dirty = true
+    true
+}
+
+// Names as text.
+
+/// `Objective.getFormattedDisplayName`.
+pub fn Scoreboard.objective_text(b: Scoreboard, id: u32) -> mctext.Component {
+    let c = b.objectives[id].about.display_name.clone()
+    in_brackets(c.hover_event(.ShowText(Box.new(mctext.Component.literal(b.objectives[id].about.name)))))
+}
+
+fn color_text(move c: mctext.Component, color: Option<u8>) -> mctext.Component {
+    if color is .Some(n) { c.color_named(TEAM_COLORS[n.to_u64() % 16]) } else { c }
+}
+
+/// `PlayerTeam.getFormattedDisplayName`.
+pub fn Scoreboard.team_text(b: Scoreboard, id: u32) -> mctext.Component {
+    let t = b.teams[id].about
+    let c = (t.display_name ?? mctext.Component.literal(t.name)).clone()
+    // What vanilla adds wins over what the name says for itself.
+    let over = mctext.Style { insertion: .Some(t.name.clone()), hover_event: .Some(.ShowText(Box.new(mctext.Component.literal(t.name)))) }
+    c.style = over.apply_to(c.style)
+    color_text(in_brackets(move c), t.color)
+}
+
+/// `PlayerTeam.formatNameForTeam`.
+pub fn Scoreboard.member_text(b: Scoreboard, team: Option<u32>, name: mctext.Component) -> mctext.Component {
+    let .Some(id) = team else { return name.clone() }
+    let t = b.teams[id].about
+    let c = mctext.Component.empty().append(t.prefix.clone()).append(name.clone()).append(t.suffix.clone())
+    color_text(move c, t.color)
+}

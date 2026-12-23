@@ -1,0 +1,164 @@
+namespace mcconf
+
+fn rcon_req(id: i32, kind: i32, text: str) -> std.bytes.Bytes {
+    rcon_packet(id, kind, std.bytes.of_str(text))
+}
+
+fn rcon_packets(bytes: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let len = rcon_read_i32_le(bytes, at).to_u64()
+        let total = len + 4
+        assert at + total <= bytes.len()
+        let id = rcon_read_i32_le(bytes, at + 4)
+        let kind = rcon_read_i32_le(bytes, at + 8)
+        let text = std.text.from_utf8_lossy(bytes[at + 12..at + total - 2])
+        out.push("${id} ${kind} ${text}")
+        at += total
+    }
+    out
+}
+
+fn rcon_step_text(mut s: RconSession, data: [u8], password: str) -> str {
+    let out = s.feed(data)
+    let ps = rcon_packets(out.bytes.view_of())
+    let text = ""
+    for i in 0..ps.len() {
+        if i > 0 {
+            text.push("|")
+        }
+        text.push(ps[i])
+    }
+    for e in out.events {
+        match e {
+            RconEvent.Auth { id, ok } => text.push("|auth ${id} ${ok}"),
+            RconEvent.Command { id, command } => text.push("|run ${id} ${command}"),
+            RconEvent.Closed { reason } => text.push("|closed ${reason}"),
+        }
+    }
+    text
+}
+
+test "rcon packets and session auth" {
+    assert std.enc.hex_str(rcon_req(7, 3, "pw").view_of()) == "0c000000070000000300000070770000"
+    assert std.enc.hex_str(rcon_auth_failure().view_of()) == "0a000000ffffffff020000000000"
+    assert rcon_enabled("secret")
+    assert !rcon_enabled("")
+
+    let s = RconSession.new("secret")
+    assert rcon_step_text(mut s, rcon_req(1, 2, "list").view_of(), "secret") == "-1 2 "
+    assert rcon_step_text(mut s, rcon_req(2, 3, "nope").view_of(), "secret") == "-1 2 |auth 2 false"
+    assert rcon_step_text(mut s, rcon_req(3, 3, "").view_of(), "secret") == "-1 2 |auth 3 false"
+    let empty = RconSession.new("")
+    assert rcon_step_text(mut empty, rcon_req(3, 3, "").view_of(), "") == "-1 2 |auth 3 false"
+    assert rcon_step_text(mut s, rcon_req(4, 3, "secret").view_of(), "secret") == "4 2 |auth 4 true"
+    assert s.is_authenticated()
+    assert rcon_step_text(mut s, rcon_req(5, 2, "/list").view_of(), "secret") == "|run 5 /list"
+    assert rcon_step_text(mut s, rcon_req(5, 2, "").view_of(), "secret") == "|run 5 "
+    assert rcon_step_text(mut s, rcon_req(6, 5, "x").view_of(), "secret") == "6 0 Unknown request 5"
+    assert rcon_step_text(mut s, rcon_req(6, -2, "x").view_of(), "secret") == "6 0 Unknown request fffffffe"
+    assert rcon_step_text(mut s, rcon_req(7, 3, "nope").view_of(), "secret") == "-1 2 |auth 7 false"
+    assert !s.is_authenticated()
+    assert rcon_step_text(mut s, rcon_req(8, 2, "list").view_of(), "secret") == "-1 2 "
+}
+
+test "rcon answers survive byte-by-byte fragmentation" {
+    let s = RconSession.new("secret")
+    let auth = rcon_req(1, 3, "secret")
+    let all_auth = auth.view_of()
+    let collected = std.bytes.Bytes.new()
+    for i in 0..all_auth.len() {
+        let out = s.feed(all_auth[i..i + 1])
+        collected.push_bytes(out.bytes.view_of())
+        if i + 1 < all_auth.len() {
+            assert out.events.is_empty() && out.bytes.is_empty()
+        } else {
+            assert out.events.len() == 1 && s.is_authenticated()
+        }
+    }
+    assert rcon_packets(collected.view_of())[0] == "1 2 "
+
+    let cmd = rcon_req(9, 2, "say hi")
+    let out1 = s.feed(cmd.view_of()[0..3])
+    assert out1.events.is_empty()
+    let out2 = s.feed(cmd.view_of()[3..7])
+    assert out2.events.is_empty()
+    let out3 = s.feed(cmd.view_of()[7..])
+    assert out3.events.len() == 1
+    for e in out3.events {
+        match e {
+            RconEvent.Command { id, command } => assert id == 9 && command == "say hi",
+            _ => assert false,
+        }
+    }
+
+    // Two complete packets in a single feed both process in order.
+    let two = std.bytes.Bytes.new()
+    two.push_bytes(rcon_req(10, 2, "one").view_of())
+    two.push_bytes(rcon_req(11, 2, "two").view_of())
+    let out4 = s.feed(two.view_of())
+    assert out4.events.len() == 2
+    assert out4.bytes.is_empty()
+}
+
+test "rcon rejects hostile lengths and closes without allocating" {
+    let s = RconSession.new("secret")
+    let bad: [u8; 10] = [6, 0, 0, 0, 1, 0, 0, 0, 3, 0]
+    let out = s.feed(bad)
+    assert out.closed && s.is_closed()
+    assert out.events.len() == 1
+    match out.events[0] {
+        RconEvent.Closed { reason } => assert reason is .MalformedLength,
+        _ => assert false,
+    }
+    assert out.bytes.is_empty()
+    // Further bytes do nothing.
+    let after = s.feed(rcon_req(1, 3, "secret").view_of())
+    assert after.bytes.is_empty() && after.events.is_empty()
+
+    let big = RconSession.new("secret")
+    let huge: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F]
+    let out2 = big.feed(huge)
+    assert out2.closed && big.is_closed() && out2.bytes.is_empty()
+    match out2.events[0] {
+        RconEvent.Closed { reason } => assert reason is .PacketTooLarge,
+        _ => assert false,
+    }
+
+    let exact = RconSession.new("secret")
+    let max_payload = 1456u64
+    let frame_len = max_payload + 4
+    let frame = std.bytes.Bytes.with_capacity(frame_len)
+    frame.push_u32_le(max_payload.to_u32())
+    frame.push_u32_le(1)
+    frame.push_u32_le(3)
+    for _ in 0..(max_payload - 10) {
+        frame.push_byte('a')
+    }
+    frame.push_byte(0)
+    frame.push_byte(0)
+    assert frame.len() == 1460
+    let out3 = exact.feed(frame.view_of())
+    assert !out3.closed && out3.events.len() == 1
+}
+
+test "rcon reply packets split at 4096 UTF-16 units" {
+    let empty = rcon_reply_packets(3, "")
+    assert rcon_packets(empty.view_of()).len() == 1 && rcon_packets(empty.view_of())[0] == "3 0 "
+    let exact = rcon_reply_packets(3, "a".repeat(4096))
+    assert rcon_packets(exact.view_of()).len() == 1
+    let over = rcon_packets(rcon_reply_packets(3, "a".repeat(4097)).view_of())
+    assert over.len() == 2 && over[0] == "3 0 ${"a".repeat(4096)}" && over[1] == "3 0 a"
+    let wide = rcon_reply_packets(9, "\u{20AC}".repeat(5000))
+    let wide_parts = rcon_packets(wide.view_of())
+    assert wide_parts.len() == 2
+    let text = "a".repeat(4095)
+    text.push("\u{1F600}b")
+    let cut = rcon_packets(rcon_reply_packets(1, text).view_of())
+    assert cut.len() == 2 && cut[0].ends_with("a?") && cut[1] == "1 0 ?b"
+    let whole = "a".repeat(4094)
+    whole.push("\u{1F600}b")
+    let kept = rcon_packets(rcon_reply_packets(1, whole).view_of())
+    assert kept.len() == 2 && kept[1] == "1 0 b"
+}

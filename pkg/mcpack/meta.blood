@@ -1,0 +1,458 @@
+// Ported from Calcite (MIT) pack/meta.calx: a pack's `pack.mcmeta`.
+namespace mcpack
+
+/// The data pack format this version reads.
+pub const FORMAT: Format = Format { major: 129, minor: 0 }
+// The newest major format whose packs must still say it the old way.
+const LAST_PRE_MINOR: i32 = 81
+const MAX_INT: i32 = 2147483647
+// The most overlays and filter patterns that are read. Vanilla has no limit.
+const MOST_OVERLAYS: u64 = 256
+const MOST_BLOCKS: u64 = 1024
+const LONGEST_PATTERN: u64 = 4096
+
+/// A pack format, vanilla's `PackFormat`.
+@derive(Copy, Eq, Ord)
+pub struct Format {
+    pub major: i32
+    pub minor: i32
+}
+
+/// As vanilla writes it: `121.0`, or `121.*` for every minor.
+pub fn Format.text(f: Format) -> str {
+    if f.minor == MAX_INT { "${f.major}.*" } else { "${f.major}.${f.minor}" }
+}
+
+/// Whether a pack is for this version. Only shown: a pack for another loads all the same.
+@derive(Copy, Eq)
+pub enum Compatibility {
+    TooOld
+    TooNew
+    /// Its formats can't be read.
+    Unknown
+    Compatible
+}
+
+/// What a pack's metadata says of it, vanilla's `Pack.Metadata`.
+pub struct PackMeta {
+    pub description: mctext.Component
+    pub compatibility: Compatibility
+    /// The feature flags it needs, a bit for each of `mcanvil.feature_names`.
+    pub features: u32
+    /// The folders of its overlays for this version, in the order it lists them, the top one last.
+    pub overlays: Vec<str>
+}
+
+/// A pattern of a pack's filter, vanilla's `IdentifierPattern`. A part that is none takes all.
+pub struct Block {
+    priv space: Option<mcanvil.JavaPattern>
+    priv path: Option<mcanvil.JavaPattern>
+}
+
+// Why a section can't be read: a codec's message, or an exception thrown on the way.
+enum Fault {
+    Codec(str)
+    Thrown(str)
+}
+
+fn Fault.line(f: Fault) -> str {
+    match f {
+        .Codec(m) => "com.google.gson.JsonParseException: $m",
+        .Thrown(l) => l.clone(),
+    }
+}
+
+fn codec<T>(message: str) -> Result<T, Fault> { .Err(.Codec(message.clone())) }
+
+fn warn(text: str) -> mcanvil.LogLine { mcanvil.LogLine.warn(mctext.to_utf8(text)) }
+
+/// Reads the metadata of pack `id` from its `pack.mcmeta`, none if it has no such file, as
+/// `Pack.readPackMetadata` does. None if it can't be read: the pack is then left out.
+pub fn PackMeta.read(id: str, file: Option<Vec<u8>>, mut logs: Vec<mcanvil.LogLine>) -> Option<PackMeta> {
+    let .Some(bytes) = file else {
+        logs.push(warn("Missing metadata in pack $id"))
+        return .None
+    }
+    let root = match parse_file(bytes) {
+        .Ok(r) => r,
+        .Err(line) => {
+            // The fallback reads the file again, and fails alike.
+            logs.push(warn("Error reading pack metadata, attempting fallback type\n$line"))
+            logs.push(warn("Failed to read pack $id metadata\n$line"))
+            return .None
+        },
+    }
+    let .Some(section) = raw_member(root, "pack") else {
+        logs.push(warn("Missing metadata in pack $id"))
+        return .None
+    }
+    match read_sections(root, section, mut logs) {
+        .Ok(m) => .Some(m),
+        .Err(f) => {
+            logs.push(warn("Failed to read pack $id metadata\n${f.line()}"))
+            .None
+        },
+    }
+}
+
+fn read_sections(root: mctext.Json, section: mctext.Json, mut logs: Vec<mcanvil.LogLine>) -> Result<PackMeta, Fault> {
+    let compatibility: Compatibility = .Unknown
+    let description = match pack_section(section) {
+        .Ok(p) => {
+            compatibility = compatible(p.1, p.2)
+            p.0
+        },
+        .Err(f) => {
+            logs.push(warn("Error reading pack metadata, attempting fallback type\n${f.line()}"))
+            description_of(section)?
+        },
+    }
+    let features: u32 = if raw_member(root, "features") is .Some(f) { features_section(f)? } else { 0 }
+    let overlays: Vec<str> = if raw_member(root, "overlays") is .Some(o) { overlays_section(o, mut logs)? } else { [] }
+    .Ok(PackMeta { description, compatibility, features, overlays })
+}
+
+/// Reads the filter of pack `id` from its `pack.mcmeta`, as `getPackFilterSection` does. None if it
+/// has none, or if it can't be read, which is logged.
+pub fn read_filter(id: str, file: Option<Vec<u8>>, mut logs: Vec<mcanvil.LogLine>) -> Option<Vec<Block>> {
+    let .Some(bytes) = file else { return .None }
+    let got = match parse_file(bytes) {
+        .Ok(root) => match raw_member(root, "filter") {
+            .Some(section) => filter_section(section),
+            .None => return .None,
+        },
+        .Err(_) => .None,
+    }
+    if got is .None { logs.push(mcanvil.LogLine.error("Failed to get filter section from pack $id")) }
+    got
+}
+
+// The object a `pack.mcmeta` starts with, or the exception.
+fn parse_file(bytes: [u8]) -> Result<mctext.Json, str> {
+    match parse_first_json(bytes) {
+        .Ok(v) => {
+            if v is .Object(_) { return .Ok(v) }
+            .Err("com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was ${json_class(v)}; at path $$")
+        },
+        .Err(b) => .Err("com.google.gson.JsonParseException: ${b.text()}\nCaused by: ${b.text()}"),
+    }
+}
+
+// A section, `null` among them, as `JsonObject.get` gives it.
+fn raw_member(root: mctext.Json, key: str) -> Option<view mctext.Json> {
+    match root {
+        .Object(ms) => {
+            for i in 0..ms.len() { if ms[i].key == key { return .Some(ms[i].value) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn need_object(v: mctext.Json) -> Result<(), Fault> {
+    if v is .Object(_) { .Ok(()) } else { codec("Not a JSON object: ${json_text(v)}") }
+}
+
+fn need_member(v: mctext.Json, key: str) -> Result<view mctext.Json, Fault> {
+    match member(v, key) {
+        .Some(m) => .Ok(m),
+        .None => codec("No key $key in MapLike[${json_text(v)}]"),
+    }
+}
+
+fn need_array(v: mctext.Json) -> Result<view Vec<mctext.Json>, Fault> {
+    match v {
+        .Array(xs) => .Ok(xs),
+        _ => codec("Not a json array: ${json_text(v)}"),
+    }
+}
+
+fn need_string(v: mctext.Json) -> Result<str, Fault> {
+    match v {
+        .Str(s) => .Ok(s.clone()),
+        .Number(t) => .Ok(t.clone()),
+        _ => codec("Not a string: ${json_text(v)}"),
+    }
+}
+
+fn need_int(v: mctext.Json) -> Result<i32, Fault> {
+    match v {
+        .Number(t) => match mcanvil.int_value(t) {
+            .Some(n) => .Ok(n),
+            .None => .Err(.Thrown("java.lang.NumberFormatException: Number has unsupported scale: $t")),
+        },
+        .Bool(b) => .Ok(if b { 1 } else { 0 }),
+        _ => codec("Not a number: ${json_text(v)}"),
+    }
+}
+
+fn non_negative(v: mctext.Json) -> Result<i32, Fault> {
+    let n = need_int(v)?
+    if n < 0 { return codec("Value must be non-negative: $n") }
+    .Ok(n)
+}
+
+fn description_of(section: mctext.Json) -> Result<mctext.Component, Fault> {
+    need_object(section)?
+    let d = need_member(section, "description")?
+    let c = mctext.Component.from_json_value(d) catch { mctext.Error { message } => return codec(message) }
+    .Ok(c)
+}
+
+fn pack_section(section: mctext.Json) -> Result<(mctext.Component, Format, Format), Fault> {
+    let description = description_of(section)?
+    let given = Given {
+        min: format_at(section, "min_format", 0)?,
+        max: format_at(section, "max_format", MAX_INT)?,
+        main: if member(section, "pack_format") is .Some(f) { .Some(need_int(f)?) } else { .None },
+        old: range_at(section, "supported_formats")?,
+    }
+    let (lo, hi) = given.check(true, false, "Pack", "supported_formats")?
+    .Ok((description, lo, hi))
+}
+
+// A format: a major alone, which gets `minor`, or a list with the major first and then the minor.
+fn format_at(v: mctext.Json, key: str, minor: i32) -> Result<Option<Format>, Fault> {
+    let .Some(f) = member(v, key) else { return .Ok(.None) }
+    if f is .Array(xs) {
+        let neither = "; Second: Not a number: ${json_text(f)}"
+        if xs.is_empty() { return codec("Failed to parse either. First: List is too short: 0, expected range [1-256]$neither") }
+        if xs.len() > 256 { return codec("Failed to parse either. First: List is too long: ${xs.len()}, expected range [1-256]$neither") }
+        let ns: Vec<i32> = []
+        for x in xs {
+            match non_negative(x) {
+                .Ok(n) => ns.push(n),
+                .Err(.Codec(first)) => return codec("Failed to parse either. First: $first$neither"),
+                .Err(e) => return .Err(e),
+            }
+        }
+        return .Ok(.Some(Format { major: ns[0], minor: if ns.len() > 1 { ns[1] } else { minor } }))
+    }
+    match non_negative(f) {
+        .Ok(major) => .Ok(.Some(Format { major, minor })),
+        .Err(.Codec(second)) => codec("Failed to parse either. First: Not a json array: ${json_text(f)}; Second: $second"),
+        .Err(e) => .Err(e),
+    }
+}
+
+// A range of majors: one number, a list of two, or an object of two.
+fn range_at(v: mctext.Json, key: str) -> Result<Option<(i32, i32)>, Fault> {
+    let .Some(r) = member(v, key) else { return .Ok(.None) }
+    let lo: i32 = 0
+    let hi: i32 = 0
+    match r {
+        .Array(xs) => {
+            if xs.len() != 2 { return codec("Input is not a list of 2 elements") }
+            lo = need_int(xs[0])?
+            hi = need_int(xs[1])?
+        },
+        .Object(_) => {
+            lo = need_int(need_member(r, "min_inclusive")?)?
+            hi = need_int(need_member(r, "max_inclusive")?)?
+        },
+        _ => {
+            lo = need_int(r)?
+            hi = lo
+        },
+    }
+    if lo > hi { return codec("min_inclusive must be less than or equal to max_inclusive") }
+    .Ok(.Some((lo, hi)))
+}
+
+// The formats a pack or an overlay says it is for, before they're checked.
+@derive(Copy)
+struct Given {
+    min: Option<Format>
+    max: Option<Format>
+    main: Option<i32>
+    old: Option<(i32, i32)>
+}
+
+// `PackFormat.IntermediaryFormat.validate`, with its messages.
+priv fn Given.check(g: Given, has_main: bool, need_old: bool, what: str, old: str) -> Result<(Format, Format), Fault> {
+    let last = LAST_PRE_MINOR
+    if (g.min is .None) != (g.max is .None) { return codec("$what missing field, must declare both min_format and max_format") }
+    if need_old && g.old is .None {
+        return codec("$what missing required field $old, must be present in all overlays for any overlays to work across game versions")
+    }
+    if g.min is .Some(lo) {
+        let hi = g.max ?? lo
+        if lo > hi { return codec("$what min_format (${lo.text()}) is greater than max_format (${hi.text()})") }
+        if lo.major > last && !need_old {
+            if g.old is .Some(_) {
+                return codec("$what key $old is deprecated starting from pack format ${last + 1}. Remove $old from your pack.mcmeta.")
+            }
+            if has_main { if g.main is .Some(f) { main_within(f, lo.major, hi.major)? } }
+            return .Ok((lo, hi))
+        }
+        let .Some(range) = g.old else {
+            return codec("$what declares support for format ${lo.major}, but game versions supporting formats 15 to $last require a $old field. Add \"$old\": [${lo.major}, $last] or require a version greater or equal to ${last + 1}.0.")
+        }
+        if range.0 != lo.major {
+            return codec("$what version declaration mismatch between $old (from ${range.0}) and min_format (${lo.text()})")
+        }
+        if range.1 != hi.major && range.1 != last {
+            return codec("$what version declaration mismatch between $old (up to ${range.1}) and max_format (${hi.text()})")
+        }
+        if has_main { main_within(need_main(g.main, what, lo.major)?, lo.major, hi.major)? }
+        return .Ok((lo, hi))
+    }
+    let too_new = "$what declares support for version newer than $last, but is missing mandatory fields min_format and max_format"
+    if g.old is .Some(range) {
+        if range.1 > last { return codec(too_new) }
+        if has_main { main_within(need_main(g.main, what, range.0)?, range.0, range.1)? }
+        return .Ok((Format { major: range.0, minor: 0 }, Format { major: range.1, minor: 0 }))
+    }
+    if has_main {
+        if g.main is .Some(f) {
+            if f > last { return codec(too_new) }
+            return .Ok((Format { major: f, minor: 0 }, Format { major: f, minor: 0 }))
+        }
+    }
+    codec("$what could not be parsed, missing format version information")
+}
+
+fn need_main(main: Option<i32>, what: str, lowest: i32) -> Result<i32, Fault> {
+    let last = LAST_PRE_MINOR
+    match main {
+        .Some(f) => .Ok(f),
+        .None => codec("$what declares support for formats up to $last, but game versions supporting formats 15 to $last require a pack_format field. Add \"pack_format\": $lowest or require a version greater or equal to ${last + 1}.0."),
+    }
+}
+
+fn main_within(main: i32, lo: i32, hi: i32) -> Result<(), Fault> {
+    if main < lo || main > hi {
+        return codec("Pack declared support for versions $lo to $hi but declared main format is $main")
+    }
+    if main < 15 {
+        return codec("Multi-version packs cannot support minimum version of less than 15, since this will leave versions in range unable to load pack.")
+    }
+    .Ok(())
+}
+
+fn compatible(lo: Format, hi: Format) -> Compatibility {
+    if lo.major == MAX_INT { .Unknown } else if hi < FORMAT { .TooOld } else if FORMAT < lo { .TooNew } else { .Compatible }
+}
+
+fn features_section(section: mctext.Json) -> Result<u32, Fault> {
+    need_object(section)?
+    let items = need_array(need_member(section, "enabled")?)?
+    let names = mcanvil.feature_names()
+    let bits: u32 = 0
+    // Listed in the order of a `HashSet`.
+    let unknown: mccoll.HashSet<Id> = mccoll.HashSet.new()
+    for item in items.view_of() {
+        let id = match Id.parse(need_string(item)?) {
+            .Ok(i) => i,
+            .Err(why) => return codec(why),
+        }
+        let known = false
+        for i in 0..names.len() {
+            if id.space == "minecraft" && id.path == names[i] {
+                bits |= 1u32 << i.to_u32()
+                known = true
+            }
+        }
+        if !known { let _ = unknown.insert(id) }
+    }
+    if unknown.is_empty() { return .Ok(bits) }
+    let ids: Vec<str> = []
+    let c = unknown.map.cursor()
+    while unknown.map.advance(mut c) { ids.push(unknown.map.entries[c.at].key.text()) }
+    codec("Unknown feature ids: [${std.text.join(ids, ", ")}]")
+}
+
+// Whether `dir` can name an overlay's folder. Vanilla takes `..` too, which leaves the pack.
+fn overlay_name(dir: str) -> bool {
+    if dir.is_empty() || dir == ".." { return false }
+    for i in 0..dir.len() {
+        let c = dir.byte(i)
+        if !(c == '-' || c == '_' || c == '.' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+fn overlays_section(section: mctext.Json, mut logs: Vec<mcanvil.LogLine>) -> Result<Vec<str>, Fault> {
+    need_object(section)?
+    let items = need_array(need_member(section, "entries")?)?
+    if items.len() > MOST_OVERLAYS { return codec("More than $MOST_OVERLAYS overlays") }
+    let entries: Vec<(Given, str)> = []
+    let lowest = MAX_INT
+    for item in items.view_of() {
+        need_object(item)?
+        let g = Given {
+            min: format_at(item, "min_format", 0)?,
+            max: format_at(item, "max_format", MAX_INT)?,
+            main: .None,
+            old: range_at(item, "formats")?,
+        }
+        let dir = need_string(need_member(item, "directory")?)?
+        if !overlay_name(dir) { return codec("$dir is not accepted directory name") }
+        if g.min is .Some(lo) { lowest = std.num.min(lowest, lo.major) }
+        if g.old is .Some(r) { lowest = std.num.min(lowest, r.0) }
+        entries.push((g, dir))
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.0.min is .None && e.0.max is .None && e.0.old is .None {
+            logs.push(warn("Unknown or broken overlay entry ${e.1}"))
+            continue
+        }
+        let (lo, hi) = e.0.check(false, lowest <= LAST_PRE_MINOR, "Overlay \"${e.1}\"", "formats")?
+        if lo <= FORMAT && FORMAT <= hi { out.push(e.1.clone()) }
+    }
+    .Ok(out)
+}
+
+fn filter_section(section: mctext.Json) -> Option<Vec<Block>> {
+    let .Some(block) = member(section, "block") else { return .None }
+    let .Ok(items) = need_array(block) else { return .None }
+    if items.len() > MOST_BLOCKS { return .None }
+    let out: Vec<Block> = []
+    for item in items.view_of() {
+        if need_object(item) is .Err(_) { return .None }
+        let .Ok(space) = pattern_at(item, "namespace") else { return .None }
+        let .Ok(path) = pattern_at(item, "path") else { return .None }
+        out.push(Block { space, path })
+    }
+    .Some(out)
+}
+
+fn pattern_at(item: mctext.Json, key: str) -> Result<Option<mcanvil.JavaPattern>, Fault> {
+    let .Some(v) = member(item, key) else { return .Ok(.None) }
+    let text = need_string(v)?
+    if text.len() > LONGEST_PATTERN { return codec("Pattern too long") }
+    let p = mcanvil.JavaPattern.compile(text) catch { mcanvil.BadPattern { why } => return codec(why) }
+    .Ok(.Some(p))
+}
+
+/// Steps all patterns may take over one listing of a pack's files. Vanilla has no limit, so there a
+/// pattern can run for ever.
+const PATTERN_STEPS: u64 = 100_000_000
+// Steps one try of a pattern may take, which bounds its memory.
+const STEPS_AT_ONCE: u64 = 1_000_000
+
+fn takes(p: Option<mcanvil.JavaPattern>, text: str, mut steps: u64) -> Option<bool> {
+    match p {
+        .Some(pattern) => {
+            let given = std.num.min(steps, STEPS_AT_ONCE)
+            let left = given
+            let found = pattern.find_within(text, mut left)?
+            steps -= given - left
+            .Some(found)
+        },
+        .None => .Some(true),
+    }
+}
+
+// Whether any of the patterns takes the namespace; none if they ran out of steps.
+fn blocks_space(filter: Vec<Block>, space: str, mut steps: u64) -> Option<bool> {
+    for b in filter { if takes(b.space, space, mut steps)? { return .Some(true) } }
+    .Some(false)
+}
+
+// Whether any of the patterns takes the path, whichever took the namespace.
+fn blocks_path(filter: Vec<Block>, path: str, mut steps: u64) -> Option<bool> {
+    for b in filter { if takes(b.path, path, mut steps)? { return .Some(true) } }
+    .Some(false)
+}

@@ -1,0 +1,190 @@
+namespace mcslot
+
+// The short way for the text items nearly always have: a string, or a compound of a text, one of
+// the 16 named colours, the five style switches, and more of the same in `extra`. Everything else,
+// and everything with a mistake in it, goes through the codec in `pkg/mctext`. What this answers
+// must be, byte for byte, what the codec would.
+
+/// The fields taken here, in the order Java's `HashMap` gives them.
+const QUICK_FIELDS: [str; 8] = ["color", "extra", "underlined", "text", "bold", "strikethrough", "italic", "obfuscated"]
+
+const HUE: u64 = 0
+const PARTS: u64 = 1
+const WORDS: u64 = 3
+
+/// Text nested deeper than this is left to the codec.
+const QUICK_DEPTH: u32 = 16
+
+/// Text larger than this is left to the codec, which weighs it against vanilla's quota.
+const QUICK_SIZE: u64 = 65536
+
+priv fn quick_color(s: str) -> bool {
+    match s {
+        "black" | "dark_blue" | "dark_green" | "dark_aqua" | "dark_red" | "dark_purple" | "gold" | "gray"
+        | "dark_gray" | "blue" | "green" | "aqua" | "red" | "light_purple" | "yellow" | "white" => true,
+        _ => false,
+    }
+}
+
+priv fn same_ascii(raw: [u8], s: str) -> bool {
+    if raw.len() != s.len() { return false }
+    for i in 0..raw.len() { if raw[i] != s.byte(i) { return false } }
+    true
+}
+
+// ---------- from the network ----------
+
+/// How many bytes at the start of `d` are a text that the codec would write back unchanged; 0 when
+/// that takes a closer look. `kind` is the tag's type, already read.
+fn canonical_text(d: [u8], kind: u8, depth: u32) -> u64 {
+    if kind == 8 { return ascii_string(d) }
+    if kind != 10 || depth >= QUICK_DEPTH { return 0 }
+    let at: u64 = 0
+    // Fields come in the order of `QUICK_FIELDS`, each at most once.
+    let next: u64 = 0
+    let has_text = false
+    let count: u64 = 0
+    loop {
+        if at >= d.len() { return 0 }
+        let t = d[at]
+        at += 1
+        if t == 0 { break }
+        let key = ascii_string(d[at..d.len()])
+        if key == 0 { return 0 }
+        let f = next
+        while f < 8 && !same_ascii(d[at + 2..at + key], QUICK_FIELDS[f]) { f += 1 }
+        if f == 8 { return 0 }
+        next = f + 1
+        at += key
+        let rest = d[at..d.len()]
+        let size: u64 = if f == WORDS {
+            has_text = true
+            if t == 8 { ascii_string(rest) } else { 0 }
+        } else if f == HUE {
+            let n = if t == 8 { ascii_string(rest) } else { 0 }
+            if n > 0 && quick_color(std.text.from_utf8_lossy(rest[2..n])) { n } else { 0 }
+        } else if f == PARTS {
+            if t == 9 { canonical_extra(rest, depth) } else { 0 }
+        } else if t == 1 && rest.len() > 0 && rest[0] <= 1 { 1 } else { 0 }
+        if size == 0 { return 0 }
+        at += size
+        count += 1
+    }
+    // A text and nothing else is written as a string.
+    if has_text && count > 1 { at } else { 0 }
+}
+
+/// `canonical_text` for the payload of a list of parts, all strings or all compounds.
+priv fn canonical_extra(d: [u8], depth: u32) -> u64 {
+    if d.len() < 5 || (d[0] != 8 && d[0] != 10) { return 0 }
+    let n = (d[1].to_u64() << 24) | (d[2].to_u64() << 16) | (d[3].to_u64() << 8) | d[4].to_u64()
+    // Each part takes at least a byte, so a wrong count ends at the end of the input.
+    if n == 0 || n > d.len() { return 0 }
+    let at: u64 = 5
+    for _ in 0..n {
+        let size = canonical_text(d[at..d.len()], d[0], depth + 1)
+        if size == 0 { return 0 }
+        at += size
+    }
+    at
+}
+
+/// The size of a string in NBT with its length in front; 0 when it is cut short or not ASCII.
+priv fn ascii_string(d: [u8]) -> u64 {
+    if d.len() < 2 { return 0 }
+    let end = 2 + ((d[0].to_u64() << 8) | d[1].to_u64())
+    if end > d.len() { return 0 }
+    for i in 2..end { if d[i] == 0 || d[i] >= 0x80 { return 0 } }
+    end
+}
+
+priv fn canonical_size(r: mcwire.Reader) -> u64 {
+    let ahead = r
+    let d = ahead.rest()
+    if d.len() == 0 { return 0 }
+    let size = canonical_text(d[1..d.len()], d[0], 0)
+    if size == 0 { 0 } else { size + 1 }
+}
+
+/// Reads a text that is already as the codec would write it; `.None`, with nothing read, otherwise.
+fn read_canonical_text(mut r: mcwire.Reader) -> Option<RawNbt> {
+    let size = canonical_size(r)
+    if size == 0 || size > QUICK_SIZE { return .None }
+    let taken: Result<Vec<u8>, mcwire.Error> = try { Result.Ok(r.take(size)?.to_vec()) } catch { e => Result.Err(e) }
+    match taken { .Ok(bytes) => .Some(RawNbt { bytes, long: [], twice: false, json: [] }), .Err(_) => .None }
+}
+
+// ---------- from saved data ----------
+
+/// The network form of a text held as NBT; `.None` when the codec has to look at it.
+fn quick_text(t: mcnbt.Tag) -> Option<RawNbt> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(quick_kind(t))
+    if !quick_payload(t, 0, mut out) || out.len() > QUICK_SIZE { return .None }
+    .Some(RawNbt { bytes: std.bytes.Bytes.into_vec(move out), long: [], twice: false, json: [] })
+}
+
+/// The type of tag a text is written as, if it can be written here.
+priv fn quick_kind(t: mcnbt.Tag) -> u8 {
+    if t is .Compound(c) {
+        if c.len() == 1 && c.contains("text") { return 8 }
+        return 10
+    }
+    8
+}
+
+priv fn push_ascii(s: str, mut out: std.bytes.Bytes) -> bool {
+    if s.len() > MAX_NBT_TEXT { return false }
+    for i in 0..s.len() { if s.byte(i) == 0 || s.byte(i) >= 0x80 { return false } }
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+    true
+}
+
+priv fn quick_payload(t: mcnbt.Tag, depth: u32, mut out: std.bytes.Bytes) -> bool {
+    if depth >= QUICK_DEPTH { return false }
+    match t {
+        .String(s) => push_ascii(s, mut out),
+        .Compound(c) => {
+            let only = c.len() == 1
+            let found: u64 = 0
+            let has_text = false
+            for f in 0..8u64 {
+                let .Some(v) = c.get(QUICK_FIELDS[f]) else { continue }
+                found += 1
+                if f == WORDS {
+                    let .String(s) = v else { return false }
+                    has_text = true
+                    if only { return push_ascii(s, mut out) }
+                    out.push_byte(8)
+                    if !push_ascii("text", mut out) || !push_ascii(s, mut out) { return false }
+                } else if f == HUE {
+                    let .String(s) = v else { return false }
+                    if !quick_color(s) { return false }
+                    out.push_byte(8)
+                    if !push_ascii("color", mut out) || !push_ascii(s, mut out) { return false }
+                } else if f == PARTS {
+                    let .List(xs) = v else { return false }
+                    if xs.len() == 0 || xs.len() > QUICK_SIZE { return false }
+                    let kind = quick_kind(xs[0])
+                    out.push_byte(9)
+                    if !push_ascii("extra", mut out) { return false }
+                    out.push_byte(kind)
+                    out.push_u32_be(xs.len().to_u32())
+                    for i in 0..xs.len() {
+                        if quick_kind(xs[i]) != kind || !quick_payload(xs[i], depth + 1, mut out) { return false }
+                    }
+                } else {
+                    let .Byte(b) = v else { return false }
+                    out.push_byte(1)
+                    if !push_ascii(QUICK_FIELDS[f], mut out) { return false }
+                    out.push_byte(if b != 0 { 1 } else { 0 })
+                }
+            }
+            if !has_text || found != c.len() { return false }
+            out.push_byte(0)
+            true
+        },
+        _ => false,
+    }
+}

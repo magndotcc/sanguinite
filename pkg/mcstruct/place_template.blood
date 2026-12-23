@@ -1,0 +1,350 @@
+// Ported from Calcite (MIT)
+// A template placed in the world: `StructureTemplate.placeInWorld`, with the processors structures use.
+namespace mcstruct
+
+/// What a template's blocks go through before they are placed, in the order they do.
+@derive(Copy)
+struct Passes {
+    /// `block_rot` over every block: the chance each stays. Over 1 for none.
+    keep: f32 = 2.0
+    /// `BlockIgnoreProcessor.STRUCTURE_BLOCK`, or `STRUCTURE_AND_AIR`.
+    no_markers: bool = true
+    no_air: bool = false
+    /// `JigsawReplacementProcessor`.
+    jigsaws: bool = false
+    /// A processor list of the library.
+    list: u32 = NONE
+    /// A ruined portal's own, by the piece's flags, its placement and its mossiness.
+    portal: bool = false
+    flags: u32 = 0
+    place: u8 = 0
+    moss: f32 = 0.0
+    /// `GravityProcessor`, one below the surface.
+    fall: bool = false
+    /// Air and structure blocks dropped last, by a legacy element.
+    legacy: bool = false
+    /// The suspicious blocks of an ocean ruin.
+    ruin: Ruin = .None
+}
+
+@derive(Copy, Eq)
+enum Ruin { None, Cold, Warm }
+
+/// Where and how a template is placed.
+@derive(Copy)
+struct Setting {
+    source: u32
+    at: mcblock.Pos
+    mirror: i32 = 0
+    turn: i32 = 0
+    px: i32 = 0
+    pz: i32 = 0
+    area: Bounds
+    /// What position tests measure from.
+    from: mcblock.Pos
+    entities: bool = true
+    /// Whether the mobs among the entities are finalized (`setFinalizeEntities`).
+    finalize: bool = false
+    waterlog: bool = true
+    known_shape: bool = false
+    passes: Passes = Passes {}
+    season: Season
+}
+
+/// A block on its way through the processors.
+@derive(Copy)
+struct Cell {
+    p: mcblock.Pos
+    /// Its height in the template.
+    up: i32
+    state: u32
+    nbt: u32
+    /// The loot table a rule gave it, by name, and its seed.
+    loot: u32 = NONE
+    seed: i64 = 0
+}
+
+/// The names of the tables an ocean ruin's rule gives, past those of the library.
+const COLD_LOOT: u32 = 0xFFFF_FFF0
+const WARM_LOOT: u32 = 0xFFFF_FFF1
+
+fn loot_name(l: Library, loot: u32) -> str {
+    if loot == COLD_LOOT { return "minecraft:archaeology/ocean_ruin_cold" }
+    if loot == WARM_LOOT { return "minecraft:archaeology/ocean_ruin_warm" }
+    l.names[loot.to_u64()].clone()
+}
+
+/// The random a block's own place gives.
+@inline
+fn random_at(p: mcblock.Pos) -> mcgen.LegacyRand { mcgen.LegacyRand.from_seed(mcgen.position_seed(p.x, p.y, p.z).to_u64()) }
+
+/// `placeInWorld`; false if there was nothing to place.
+fn place_in_world(l: Library, f: mcfeat.Features, mut d: mcfeat.Decorator, s: Setting) -> bool {
+    let t: view Template = l.templates[s.source.to_u64()]
+    if t.palettes.len() == 0 || t.size[0] < 1 || t.size[1] < 1 || t.size[2] < 1 { return false }
+    let which: u64 = 0
+    if t.palettes.len() > 1 {
+        let r = random_at(s.at)
+        which = r.next_bounded_i32(t.palettes.len().to_i32()).to_u64()
+    }
+    if t.palettes[which].count == 0 && (!s.entities || t.entities.len() == 0) { return false }
+    let cells = processed(l, mut d, s, t, which)
+    let list: Vec<mcfeat.ProcessedBlock> = Vec.with_capacity(cells.len())
+    for c in cells {
+        if s.area.holds(c.p) { list.push(mcfeat.ProcessedBlock { pos: c.p, state: c.state, nbt: cell_data(l, d, c) }) }
+    }
+    let how = mcfeat.PlaceSettings {
+        mirror: s.mirror.to_u8(), rotation: s.turn.to_u8(), known_shape: s.known_shape, waterlog: s.waterlog,
+        flags: if s.known_shape { mcblock.UPDATE_CLIENTS | mcblock.UPDATE_KNOWN_SHAPE } else { mcblock.UPDATE_CLIENTS },
+    }
+    let random = d.r
+    mcfeat.place_blocks(f.turns, mut d, mut list, how, mut random)
+    d.r = random
+    // A container keeps the seed only beside a loot table.
+    for c in cells {
+        if c.nbt == NONE || !s.area.holds(c.p) || !l.in_set(l.containers, c.state.to_u16()) { continue }
+        if d.l.w.block_entity(c.p) is .Some(data) && !data.contains("LootTable") {
+            let own = data
+            let _ = own.remove("LootTableSeed")
+            d.l.w.set_block_entity(c.p, own)
+        }
+    }
+    if s.entities { place_entities(l, mut d, s, t) }
+    true
+}
+
+/// The block entity's data a cell has.
+fn cell_data(l: Library, d: mcfeat.Decorator, c: Cell) -> Option<mcnbt.Compound> {
+    let own: Option<mcnbt.Compound> = if c.nbt == NONE { .None } else { stored(l, c.nbt) }
+    if c.loot == NONE { return own }
+    let tag = own ?? mcfeat.block_entity_at_start("minecraft:brushable_block", c.p)
+    tag.put_string("LootTable", loot_name(l, c.loot))
+    if c.seed != 0 { tag.put_long("LootTableSeed", c.seed) }
+    .Some(tag)
+}
+
+/// A compound of the library's.
+fn stored(l: Library, nbt: u32) -> Option<mcnbt.Compound> {
+    let read = try mcnbt.read_unnamed(l.nbts[nbt.to_u64()], ELEMENT_BUDGET)
+    match read { .Ok(.Compound(c)) => .Some(c), _ => .None }
+}
+
+/// `processBlockInfos`: the blocks in the area run through the processors, without those they drop.
+fn processed(l: Library, mut d: mcfeat.Decorator, s: Setting, t: Template, which: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.with_capacity(t.palettes[which].count.to_u64())
+    let capped = s.passes.ruin != .None || has_cap(l, s.passes.list)
+    let walk = BlockCursor {}
+    let jigsaw: u64 = 0
+    while t.next(which, mut walk) is .Some(b) {
+        let is_jigsaw = d.l.b.of(b.state.to_u32(), mcblock.B_JIGSAW)
+        if is_jigsaw { jigsaw += 1 }
+        let q = turned(b.x, b.y, b.z, s.mirror, s.turn, s.px, s.pz)
+        let c = Cell { p: s.at.off(q[0], q[1], q[2]), up: b.y, state: b.state.to_u32(), nbt: b.nbt }
+        // A block's own height can only change by falling, which is of no matter to its column.
+        if !capped && !s.area.has(c.p.x, if s.passes.fall { s.area.y0 } else { c.p.y }, c.p.z) { continue }
+        if is_jigsaw && s.passes.jigsaws {
+            let becomes = t.jigsaws[jigsaw - 1].becomes
+            if becomes == NONE { continue }
+            c.state = becomes
+        }
+        if process(l, d, s, mut c) { out.push(c) }
+    }
+    if s.passes.ruin != .None {
+        let warm = s.passes.ruin == .Warm
+        let rule = Rule {
+            input: .Block((if warm { mcblock.B_SAND } else { mcblock.B_GRAVEL }).to_u16()), location: .Always, position: .Always,
+            output: dflt(d, if warm { mcblock.B_SUSPICIOUS_SAND } else { mcblock.B_SUSPICIOUS_GRAVEL }).to_u16(), loot: if warm { WARM_LOOT } else { COLD_LOOT },
+        }
+        cap(l, d, s, 5, [rule], mut out)
+    } else if capped {
+        for p in l.processors[s.passes.list.to_u64()] {
+            if p is .Capped(most, rules) { cap(l, d, s, most, rules, mut out) }
+        }
+    }
+    out
+}
+
+fn has_cap(l: Library, list: u32) -> bool {
+    if list == NONE { return false }
+    for p in l.processors[list.to_u64()] {
+        if p is .Capped(_, _) { return true }
+    }
+    false
+}
+
+/// Runs a block through the processors; false if one drops it.
+fn process(l: Library, d: mcfeat.Decorator, s: Setting, mut c: Cell) -> bool {
+    let q = s.passes
+    if q.keep <= 1.0 {
+        let r = random_at(c.p)
+        if !(r.next_f32() <= q.keep) { return false }
+    }
+    let block = d.l.b.block(c.state)
+    if q.no_markers && block == mcblock.B_STRUCTURE_BLOCK || q.no_air && block == mcblock.B_AIR { return false }
+    if q.list != NONE {
+        for p in l.processors[q.list.to_u64()] {
+            match p {
+                .Rules(rules) => { let _ = apply_rules(l, d, s, rules, mut c) }
+                .Rot(chance, only) => {
+                    if only == NONE || l.in_set(only, c.state.to_u16()) {
+                        let r = random_at(c.p)
+                        if !(r.next_f32() <= chance) { return false }
+                    }
+                }
+                .Protect(set) => if l.in_set(set, d.at(c.p).to_u16()) { return false }
+                .Capped(_, _) => {}
+            }
+        }
+    }
+    if q.portal && !weather(d, q, mut c) { return false }
+    if q.fall { c.p = mcblock.pos(c.p.x, d.l.w.height_at(mcfeat.WORLD_SURFACE_WG, c.p.x, c.p.z) - 1 + c.up, c.p.z) }
+    if q.legacy {
+        let now = d.l.b.block(c.state)
+        if now == mcblock.B_STRUCTURE_BLOCK || now == mcblock.B_AIR { return false }
+    }
+    true
+}
+
+/// `RuleProcessor`: the first rule that holds; whether one did.
+fn apply_rules(l: Library, d: mcfeat.Decorator, s: Setting, rules: [Rule], mut c: Cell) -> bool {
+    let r = random_at(c.p)
+    for rule in rules {
+        if !rule_holds(l, d, rule.input, c.state, mut r) { continue }
+        if rule.location is .Always {} else if !rule_holds(l, d, rule.location, d.at(c.p), mut r) { continue }
+        if !place_holds(rule.position, c.p, s.from, mut r) { continue }
+        c.state = rule.output.to_u32()
+        if rule.loot != NONE {
+            c.loot = rule.loot
+            c.seed = r.next_i64()
+        }
+        return true
+    }
+    false
+}
+
+/// `RuleTest.test`.
+fn rule_holds(l: Library, d: mcfeat.Decorator, t: RuleTest, state: u32, mut r: mcgen.LegacyRand) -> bool {
+    match t {
+        .Always => true
+        .Block(b) => d.l.b.block(state) == b.to_u32()
+        .State(s) => state == s.to_u32()
+        .Tag(set) => l.in_set(set, state.to_u16())
+        .RandomBlock(b, chance) => d.l.b.block(state) == b.to_u32() && r.next_f32() < chance
+        .RandomState(s, chance) => state == s.to_u32() && r.next_f32() < chance
+    }
+}
+
+/// `PosRuleTest.test`.
+fn place_holds(t: PosTest, p: mcblock.Pos, from: mcblock.Pos, mut r: mcgen.LegacyRand) -> bool {
+    match t {
+        .Always => true
+        .Along(axis, by) => chance_at(by, if axis == 0 { (p.x - from.x).abs() } else if axis == 1 { (p.y - from.y).abs() } else { (p.z - from.z).abs() }, mut r)
+        .Linear(by) => chance_at(by, (p.x - from.x).abs() + (p.y - from.y).abs() + (p.z - from.z).abs(), mut r)
+    }
+}
+
+fn chance_at(t: LinearTest, dist: i32, mut r: mcgen.LegacyRand) -> bool {
+    let roll = r.next_f32()
+    let at = (dist.to_f32() - t.min_dist.to_f32()) / (t.max_dist.to_f32() - t.min_dist.to_f32())
+    let chance = if at < 0.0 { t.min_chance } else if at > 1.0 { t.max_chance } else { t.min_chance + at * (t.max_chance - t.min_chance) }
+    roll <= chance
+}
+
+/// `CappedProcessor.finalizeProcessing`: runs blocks in a shuffled order, from the world's seed at
+/// the template's place, through the rules until `most` have changed.
+fn cap(l: Library, d: mcfeat.Decorator, s: Setting, most: u32, rules: [Rule], mut out: Vec<Cell>) {
+    if out.len() == 0 { return }
+    let random = place_random(d, s.at.x, s.at.y, s.at.z)
+    let order: Vec<u32> = Vec.with_capacity(out.len())
+    for i in 0..out.len() { order.push(i.to_u32()) }
+    shuffle_list(mut order, mut random)
+    let changed: u32 = 0
+    for i in order {
+        if changed >= most { return }
+        let c = out[i.to_u64()]
+        if apply_rules(l, d, s, rules, mut c) && (c.state != out[i.to_u64()].state || c.loot != NONE) {
+            changed += 1
+            out[i.to_u64()] = c
+        }
+    }
+}
+
+/// `RuinedPortalPiece.makeSettings`' processors after the first: gold sometimes gone, lava and
+/// netherrack changed, stone aged, what features can't replace and lava kept, blackstone for stone.
+fn weather(d: mcfeat.Decorator, q: Passes, mut c: Cell) -> bool {
+    let block = d.l.b.block(c.state)
+    let cold = q.flags & COLD != 0
+    let r = random_at(c.p)
+    if block == mcblock.B_GOLD_BLOCK {
+        if r.next_f32() < 0.3 { c.state = 0 }
+    } else if block == mcblock.B_LAVA {
+        if q.place == ON_OCEAN_FLOOR { c.state = dflt(d, mcblock.B_MAGMA_BLOCK) } else if cold { c.state = dflt(d, mcblock.B_NETHERRACK) } else if r.next_f32() < 0.2 { c.state = dflt(d, mcblock.B_MAGMA_BLOCK) }
+    } else if block == mcblock.B_NETHERRACK && !cold && r.next_f32() < 0.07 {
+        c.state = dflt(d, mcblock.B_MAGMA_BLOCK)
+    }
+    c.state = aged(d, c.state, c.p, q.moss)
+    let here = d.at(c.p)
+    if d.l.b.tag(here, mcblock.T_FEATURES_CANNOT_REPLACE) { return false }
+    if d.l.b.of(here, mcblock.B_LAVA) && !d.l.b.is(c.state, mcblock.F_FULL_COLLISION) { c.state = dflt(d, mcblock.B_LAVA) }
+    if q.flags & BLACKSTONE != 0 { c.state = blackened(d, c.state) }
+    true
+}
+
+/// `BlockAgeProcessor`.
+fn aged(d: mcfeat.Decorator, state: u32, p: mcblock.Pos, moss: f32) -> u32 {
+    let block = d.l.b.block(state)
+    let r = random_at(p)
+    if block == mcblock.B_STONE_BRICKS || block == mcblock.B_STONE || block == mcblock.B_CHISELED_STONE_BRICKS {
+        if r.next_f32() >= 0.5 { return state }
+        // Both lists are made, each with its stairs turned at random, before the pick.
+        let plain = random_stairs(d, mcblock.B_STONE_BRICK_STAIRS, mut r)
+        let mossy = random_stairs(d, mcblock.B_MOSSY_STONE_BRICK_STAIRS, mut r)
+        let green = r.next_f32() < moss
+        let first = r.next_bounded_i32(2) == 0
+        return if green { if first { dflt(d, mcblock.B_MOSSY_STONE_BRICKS) } else { mossy } } else if first { dflt(d, mcblock.B_CRACKED_STONE_BRICKS) } else { plain }
+    }
+    if d.l.b.tag(state, mcblock.T_STAIRS) {
+        if r.next_f32() >= 0.5 { return state }
+        let green = r.next_f32() < moss
+        let first = r.next_bounded_i32(2) == 0
+        if green { return if first { d.l.b.copy_properties(state, dflt(d, mcblock.B_MOSSY_STONE_BRICK_STAIRS)) } else { dflt(d, mcblock.B_MOSSY_STONE_BRICK_SLAB) } }
+        return dflt(d, if first { mcblock.B_STONE_SLAB } else { mcblock.B_STONE_BRICK_SLAB })
+    }
+    if d.l.b.tag(state, mcblock.T_SLABS) { return if r.next_f32() < moss { d.l.b.copy_properties(state, dflt(d, mcblock.B_MOSSY_STONE_BRICK_SLAB)) } else { state } }
+    if d.l.b.tag(state, mcblock.T_WALLS) { return if r.next_f32() < moss { d.l.b.copy_properties(state, dflt(d, mcblock.B_MOSSY_STONE_BRICK_WALL)) } else { state } }
+    if block == mcblock.B_OBSIDIAN && r.next_f32() < 0.15 { return dflt(d, mcblock.B_CRYING_OBSIDIAN) }
+    state
+}
+
+/// `getRandomFacingStairs`.
+fn random_stairs(d: mcfeat.Decorator, block: u32, mut r: mcgen.LegacyRand) -> u32 {
+    let dir = HORIZONTAL[r.next_bounded_i32(4).to_u64()]
+    let half = r.next_bounded_i32(2).to_u32()
+    d.l.b.with_ix(facing(d, dflt(d, block), dir), mcblock.P_HALF, half)
+}
+
+/// `BlackstoneReplaceProcessor`.
+fn blackened(d: mcfeat.Decorator, state: u32) -> u32 {
+    let to = match d.l.b.block(state) {
+        mcblock.B_COBBLESTONE | mcblock.B_MOSSY_COBBLESTONE => mcblock.B_BLACKSTONE
+        mcblock.B_STONE => mcblock.B_POLISHED_BLACKSTONE
+        mcblock.B_STONE_BRICKS | mcblock.B_MOSSY_STONE_BRICKS => mcblock.B_POLISHED_BLACKSTONE_BRICKS
+        mcblock.B_COBBLESTONE_STAIRS | mcblock.B_MOSSY_COBBLESTONE_STAIRS => mcblock.B_BLACKSTONE_STAIRS
+        mcblock.B_STONE_STAIRS => mcblock.B_POLISHED_BLACKSTONE_STAIRS
+        mcblock.B_STONE_BRICK_STAIRS | mcblock.B_MOSSY_STONE_BRICK_STAIRS => mcblock.B_POLISHED_BLACKSTONE_BRICK_STAIRS
+        mcblock.B_COBBLESTONE_SLAB | mcblock.B_MOSSY_COBBLESTONE_SLAB => mcblock.B_BLACKSTONE_SLAB
+        mcblock.B_SMOOTH_STONE_SLAB | mcblock.B_STONE_SLAB => mcblock.B_POLISHED_BLACKSTONE_SLAB
+        mcblock.B_STONE_BRICK_SLAB | mcblock.B_MOSSY_STONE_BRICK_SLAB => mcblock.B_POLISHED_BLACKSTONE_BRICK_SLAB
+        mcblock.B_STONE_BRICK_WALL | mcblock.B_MOSSY_STONE_BRICK_WALL => mcblock.B_POLISHED_BLACKSTONE_BRICK_WALL
+        mcblock.B_COBBLESTONE_WALL | mcblock.B_MOSSY_COBBLESTONE_WALL => mcblock.B_BLACKSTONE_WALL
+        mcblock.B_CHISELED_STONE_BRICKS => mcblock.B_CHISELED_POLISHED_BLACKSTONE
+        mcblock.B_CRACKED_STONE_BRICKS => mcblock.B_CRACKED_POLISHED_BLACKSTONE_BRICKS
+        mcblock.B_IRON_BARS => mcblock.B_IRON_CHAIN
+        _ => return state
+    }
+    let s = dflt(d, to)
+    for prop in [mcblock.P_FACING, mcblock.P_HALF, mcblock.P_TYPE] {
+        if d.l.b.has(s, prop) && d.l.b.has(state, prop) { s = d.l.b.with_ix(s, prop, d.l.b.ix(state, prop)) }
+    }
+    s
+}

@@ -1,0 +1,263 @@
+// The one door to a world on disk, for the tick and all workers.
+namespace mcsave
+
+/// A dimension to load and save.
+pub struct LevelSpec {
+    /// Its ID, such as `minecraft` and `the_nether`.
+    pub ns: str
+    pub path: str
+    pub dimension: mcworld.Dimension
+    /// Its lowest section and how many it has.
+    pub min_section: i32
+    pub sections: i32
+    /// The dimension type's `has_skylight`: true in the End too.
+    pub sky_light: bool
+}
+
+/// How chunks are written.
+@derive(Copy)
+pub struct StoreOptions {
+    pub format: Format = .Vanilla
+    /// `region-file-compression`.
+    pub compression: mcanvil.Compression = .Deflate
+    /// `sync-chunk-writes`: every write waits for the disk, so that even a power cut loses
+    /// nothing written before.
+    pub sync: bool = true
+}
+
+/// A dimension's chunks: one of the two is used, as the options say.
+struct ChunkFolder {
+    vanilla: mcanvil.RegionStore
+    compact: CompactFolder
+}
+
+/// What is known of the chunks on disk without reading them.
+struct Known {
+    /// The status a chunk is saved with, one more than its ID (1 if there's none or it's broken),
+    /// or `REFUSED`.
+    chunks: mcticket.LongMap<u8>
+    /// Chunks without saved entities.
+    no_entities: mcticket.LongMap<u8>
+}
+
+/// What `Known.chunks` says of a chunk that couldn't be read but may be whole.
+const REFUSED: u8 = 200
+
+/// What a half-made chunk had that the generator doesn't hand back.
+struct Kept { opaque: Vec<u8>, inhabited_time: i64 }
+
+/// A dimension's files. Each kind has its own lock, held only while a file is read or written.
+struct Level {
+    spec: LevelSpec
+    /// Where bytes that can't be read are kept.
+    damaged: str
+    saved: mcanvil.SavedFiles
+    chunks: std.sync.Mutex<ChunkFolder>
+    entities: std.sync.Mutex<mcanvil.RegionStore>
+    poi: std.sync.Mutex<mcanvil.RegionStore>
+    known: std.sync.Mutex<Known>
+    recent: std.sync.Mutex<Recent>
+    kept: std.sync.Mutex<std.Map<i64, Kept>>
+}
+
+/// A world's saves. The tick puts states in, which takes no longer than the copies it makes;
+/// workers write them and load what is asked for. Borrow it on every thread.
+pub struct Store {
+    folder: mcanvil.WorldFolder
+    names: Names
+    options: StoreOptions
+    saved: mcanvil.SavedFiles
+    players: mcanvil.PlayerFiles
+    stats: mcanvil.ProgressFiles
+    advancements: mcanvil.ProgressFiles
+    levels: Vec<Level>
+    queue: std.sync.Mutex<Queue>
+    /// The queue's length and how many saves workers have, to look at without a lock.
+    count: std.sync.Atomic<u64>
+    busy: std.sync.Atomic<u64>
+    /// The world's age, for what the generator saves.
+    time: std.sync.Atomic<i64>
+}
+
+/// Opens the files of `levels` in a world's folder, which `open_world` gave. Fails if a
+/// dimension's name leads out of the folder.
+pub fn Store.new(move folder: mcanvil.WorldFolder, move names: Names, options: StoreOptions, specs: Vec<LevelSpec>, key: std.crypto.SipKey) -> Result<Store, str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for s in specs { folders.push(mcanvil.dimension_folder(folder, s.ns, s.path)?) }
+    let levels: Vec<Level> = Vec.new_linear()
+    for i in 0..specs.len() {
+        let home = folders[i].clone()
+        let damaged = mcanvil.path_join(home, "damaged")
+        let regions = mcanvil.path_join(home, "region")
+        let vanilla = mcanvil.RegionStore.open(regions, options.compression, options.sync)
+        vanilla.damaged = damaged.clone()
+        let chunks = ChunkFolder { vanilla, compact: CompactFolder { folder: regions, sync: options.sync, open: [], count: 0 } }
+        let entities = mcanvil.RegionStore.open(mcanvil.path_join(home, "entities"), options.compression, options.sync)
+        entities.damaged = mcanvil.path_join(damaged, "entities")
+        let poi = mcanvil.RegionStore.open(mcanvil.path_join(home, "poi"), options.compression, options.sync)
+        poi.damaged = mcanvil.path_join(damaged, "poi")
+        levels.push_linear(Level {
+            spec: specs[i].clone(),
+            damaged,
+            saved: mcanvil.SavedFiles.at(mcanvil.path_join(home, "data")),
+            chunks: std.sync.Mutex.new(move chunks),
+            entities: std.sync.Mutex.new(move entities),
+            poi: std.sync.Mutex.new(move poi),
+            known: std.sync.Mutex.new(Known { chunks: mcticket.LongMap.new(1024), no_entities: mcticket.LongMap.new(1024) }),
+            recent: std.sync.Mutex.new(Recent { next: 0, list: [] }),
+            kept: std.sync.Mutex.new(std.Map.new()),
+        })
+    }
+    .Ok(Store {
+        saved: mcanvil.SavedFiles.world(folder),
+        players: mcanvil.PlayerFiles.open(folder),
+        stats: mcanvil.ProgressFiles.stats(folder),
+        advancements: mcanvil.ProgressFiles.advancements(folder),
+        folder: move folder,
+        names: move names,
+        options,
+        levels: move levels,
+        queue: std.sync.Mutex.new(Queue.new(key)),
+        count: std.sync.Atomic.new(0),
+        busy: std.sync.Atomic.new(0),
+        time: std.sync.Atomic.new(0),
+    })
+}
+
+/// How many things wait to be written or are being written now. While it isn't 0, have workers
+/// call `write_some`.
+pub fn Store.waiting(s: Store) -> u64 { s.count.load(.Acquire) }
+
+/// Tells the store the world's age in ticks, which chunks the generator saves are marked with.
+/// Call it every tick.
+pub fn Store.set_time(s: Store, game_time: i64) { s.time.store(game_time, .Relaxed) }
+
+fn Store.put(s: Store, key: Key, move payload: Payload) {
+    let held = std.sync.Shared.new(move payload)
+    let old = s.queue.with({ mut q =>
+        let old = q.put(key, move held)
+        s.count.store(q.len(), .Release)
+        move old
+    })
+    // The state it replaces can be big: it's freed outside the lock.
+    drop_held(move old)
+}
+
+/// Saves a chunk. The last state put is the one a load gives from now on.
+pub fn Store.put_chunk(s: Store, dim: u8, move save: ChunkSave) {
+    let key = Key { kind: .Chunk, dim, a: save.rest.x.to_i64(), b: save.rest.z.to_i64() }
+    s.put(key, .Chunk(move save))
+    s.levels[dim.to_u64()].recent.with({ mut r => r.forget(key.a.to_i32(), key.b.to_i32()) })
+}
+
+/// Saves a chunk's entities; none forgets those it had. `entities` are `Entity.save`'s.
+pub fn Store.put_entities(s: Store, dim: u8, x: i32, z: i32, move entities: Vec<mcnbt.Compound>) {
+    let key = Key { kind: .Entities, dim, a: x.to_i64(), b: z.to_i64() }
+    if entities.is_empty() {
+        s.put(key, .Gone)
+        return
+    }
+    let root = mcnbt.Compound.new()
+    root.put_int("DataVersion", mcanvil.DATA_VERSION)
+    let list: Vec<mcnbt.Tag> = Vec.with_capacity(entities.len())
+    for e in move entities { list.push(.Compound(move e)) }
+    root.put_list("Entities", move list)
+    root.put_int_array("Position", [x, z])
+    s.put(key, .Tag { tag: .Compound(move root), name: "" })
+}
+
+/// Saves a chunk's points of interest.
+pub fn Store.put_poi(s: Store, dim: u8, x: i32, z: i32, poi: mcanvil.PoiChunk) {
+    s.put(Key { kind: .Poi, dim, a: x.to_i64(), b: z.to_i64() }, .Tag { tag: mcanvil.write_poi_chunk(poi, mcanvil.PoiFormat.vanilla()), name: "" })
+}
+
+/// Saves a player's data, with `DataVersion` in it. `name` is for the log.
+pub fn Store.put_player(s: Store, id: mcanvil.PlayerId, name: str, move data: mcnbt.Compound) {
+    s.put(player_key(.Player, id), .Tag { tag: .Compound(move data), name: name.clone() })
+}
+
+/// Saves a player's statistics, `mcstats`' `to_members`.
+pub fn Store.put_stats(s: Store, id: mcanvil.PlayerId, move members: Vec<mcanvil.JsonMember>) {
+    s.put(player_key(.Stats, id), .Json { members: move members, name: "" })
+}
+
+/// Saves a player's advancements.
+pub fn Store.put_advancements(s: Store, id: mcanvil.PlayerId, move members: Vec<mcanvil.JsonMember>) {
+    s.put(player_key(.Advancements, id), .Json { members: move members, name: "" })
+}
+
+fn player_key(kind: Kind, id: mcanvil.PlayerId) -> Key { Key { kind, dim: 0, a: half(id, 0), b: half(id, 8) } }
+
+fn half(id: mcanvil.PlayerId, from: u64) -> i64 {
+    let v: u64 = 0
+    for i in from..from + 8 { v = (v << 8) | id.bytes[i].to_u64() }
+    v.cast_signed()
+}
+
+/// The dimension of saved data that belongs to the whole world.
+pub const WORLD: u8 = 255
+
+/// Saves one of `mcanvil`'s kinds of saved data, of a dimension or of the `WORLD`.
+pub fn Store.put_data<T: mcanvil.SavedData>(s: Store, dim: u8, id: mcanvil.SavedId, value: T, names: mcanvil.SavedNames) {
+    let tag = mcanvil.java_order_tag(T.to_saved(value, names))
+    let name = id.to_string()
+    let number = s.queue.with({ mut q => q.data_number(name) })
+    s.put(Key { kind: .Data, dim, a: number, b: 0 }, .Tag { tag, name })
+}
+
+/// Saves level.dat. `now` is in milliseconds since 1970.
+pub fn Store.put_level(s: Store, level: mcanvil.LevelData, now: i64) {
+    s.put(Key { kind: .Level, dim: 0, a: 0, b: 0 }, .Tag { tag: level.write(now), name: "" })
+}
+
+/// Writes the saves that have waited longest, up to a few chunks of one region at once, and
+/// gives whether more can be written now. Workers call it until it says no. A save that fails
+/// is logged as vanilla logs it, keeps waiting, and is tried again some seconds later: nothing
+/// is forgotten because a disk is full.
+pub fn Store.write_some(s: Store, mut w: Worker, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } { s.write(mut w, false, mut lines).0 }
+
+/// Whether something was written or can be, and how many saves failed.
+fn Store.write(s: Store, mut w: Worker, failed_too: bool, mut lines: Vec<mcanvil.LogLine>) -> (bool, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let batch: Vec<Taken> = Vec.new_linear()
+    s.queue.with({ mut q =>
+        if move q.take(now, failed_too) is .Some(first) {
+            let key = first.key
+            batch.push_linear(move first)
+            if key.kind == .Chunk {
+                while batch.len_linear() < MOST_AT_ONCE {
+                    let .Some(more) = q.take_near(key) else { break }
+                    batch.push_linear(move more)
+                }
+            }
+        }
+    })
+    let n = batch.len_linear()
+    if n == 0 {
+        batch.drain_with({ move t => t.forget() })
+        return (false, 0)
+    }
+    let _ = s.busy.fetch_add(n, .AcqRel)
+    let written = s.write_batch(mut w, batch.view_linear(), mut lines)
+    let end = std.sys.Clock.now()
+    let failed: u64 = 0
+    let i: u64 = 0
+    batch.drain_with({ move t =>
+        let Taken { at, key: _, held } = move t
+        let ok = written[i]
+        i += 1
+        if !ok { failed += 1 }
+        let old = s.queue.with({ mut q =>
+            let old = q.done(at, ok, end)
+            s.count.store(q.len(), .Release)
+            move old
+        })
+        drop_held(move old)
+        std.sync.Shared.release(move held)
+    })
+    let _ = s.busy.fetch_sub(n, .AcqRel)
+    (s.queue.with({ mut q => q.has_ready(end) }), failed)
+}
+
+/// Chunks of one region that are written together, for one wait for the disk.
+const MOST_AT_ONCE: u64 = 16

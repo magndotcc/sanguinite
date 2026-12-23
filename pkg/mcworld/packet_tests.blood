@@ -1,0 +1,349 @@
+// Whole `level_chunk_with_light` packets against those of vanilla's own classes, recorded by tools/packets.sh: chunks
+// just made, saved and loaded, and changed. 90 of each kind, and three rounds of changes.
+namespace mcworld
+
+priv struct PkReader {
+    at: u64
+}
+
+priv fn PkReader.u8(mut r: PkReader, b: [u8]) -> u64 {
+    r.at += 1
+    b[r.at - 1].to_u64()
+}
+
+priv fn PkReader.u16(mut r: PkReader, b: [u8]) -> u64 { (r.u8(b) << 8) | r.u8(b) }
+
+priv fn PkReader.i32(mut r: PkReader, b: [u8]) -> i32 {
+    r.at += 4
+    std.bytes.load_u32_be(b, r.at - 4).cast_signed()
+}
+
+priv fn PkReader.bytes(mut r: PkReader, b: [u8]) -> (u64, u64) {
+    let n = r.i32(b).to_u64()
+    r.at += n
+    (r.at - n, r.at)
+}
+
+priv fn PkReader.varint(mut r: PkReader, b: [u8]) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let x = r.u8(b)
+        v |= (x & 127) << shift
+        shift += 7
+        if x < 128 { return v }
+    }
+}
+
+/// A container as a save has it: its palette and its words.
+priv fn PkReader.saved(mut r: PkReader, b: [u8]) -> (Vec<u16>, Vec<u64>) {
+    let palette: Vec<u16> = []
+    for _ in 0..r.u16(b) { palette.push(r.u16(b).to_u16()) }
+    let words: Vec<u64> = []
+    for _ in 0..r.u16(b) {
+        words.push(std.bytes.load_u64_be(b, r.at))
+        r.at += 8
+    }
+    (palette, words)
+}
+
+/// Skips to the values of a container on the wire, 4096 of them.
+priv fn PkReader.sent(mut r: PkReader, b: [u8], most: u64) -> Vec<u16> {
+    let bits = r.u8(b)
+    if bits == 0 { return Vec.filled(4096, r.varint(b).to_u16()) }
+    let palette: Vec<u16> = []
+    if bits <= most { for _ in 0..r.varint(b) { palette.push(r.varint(b).to_u16()) } }
+    let out: Vec<u16> = []
+    let per = 64 / bits
+    let mask = (1u64 << bits) - 1
+    for i in 0..4096u64 {
+        let v = (std.bytes.load_u64_be(b, r.at + i / per * 8) >> (i % per * bits)) & mask
+        out.push(if bits <= most { palette[v] } else { v.to_u16() })
+    }
+    r.at += (4096 + per - 1) / per * 8
+    out
+}
+
+/// A recorded world: 25 chunks, x outermost.
+struct PkWorld {
+    kind: u64
+    min_y: i32
+    sections: u64
+    sky: bool
+    chunks: Vec<Chunk>
+}
+
+impl LightChunks for PkWorld {
+    fn light_chunk(w: PkWorld, cx: i32, cz: i32) -> Option<view Chunk> {
+        let dx = cx - w.chunks[0].x
+        let dz = cz - w.chunks[0].z
+        if dx < 0 || dx > 4 || dz < 0 || dz > 4 { return .None }
+        .Some(w.chunks[(dx * 5 + dz).to_u64()])
+    }
+}
+
+fn pk_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("BMC_FIXTURES") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache/bmc-ref/fixtures"
+    "$base/mcworld"
+}
+
+/// What the block states are like: five tables of a byte a state.
+fn pk_tables(t: [u8]) -> BlockTables {
+    let n = BLOCK_STATE_COUNT
+    BlockTables { opacity: t[0..n], emission: t[n..2 * n], heightmap: t[2 * n..3 * n], fluid: t[3 * n..4 * n], air: t[4 * n..5 * n] }
+}
+
+fn pk_world(mut r: PkReader, b: [u8], tables: BlockTables) -> PkWorld {
+    let kind = r.u8(b)
+    let min_y = r.i32(b)
+    let sections = r.i32(b).to_u64()
+    let sky = r.u8(b) != 0
+    let biomes = r.i32(b).to_u32()
+    let dimension: Dimension = if kind < 2 { .Overworld } else if kind == 2 { .Nether } else { .End }
+    let w = PkWorld { kind, min_y, sections, sky, chunks: [] }
+    for _ in 0..25u64 {
+        let x = r.i32(b)
+        let z = r.i32(b)
+        let c = Chunk.new_sized(x, z, min_y, sections.to_i32() * 16, dimension)
+        for s in 0..sections {
+            let (palette, words) = r.saved(b)
+            match BlockPalette.unpack_with_registry(BLOCK_STATE_COUNT.to_u32(), palette, .Some(words)) {
+                .Ok(p) => c.sections[s].blocks = p,
+                .Err(_) => {},
+            }
+            let (names, places) = r.saved(b)
+            match BiomePalette.unpack_with_registry(biomes, names, .Some(places)) {
+                .Ok(p) => c.sections[s].biomes = p,
+                .Err(_) => {},
+            }
+        }
+        c.recount(tables)
+        c.prime_heightmaps(tables, [1i32, 3, 4, 5])
+        w.chunks.push(c)
+    }
+    w
+}
+
+fn pk_engine(w: PkWorld, tables: BlockTables) -> LightEngine fails { TooManyLightClasses } {
+    let faces = vanilla_state_face_sets()
+    let occludes = vanilla_face_occludes_table()
+    LightEngine.new(w.min_y, w.sections.to_i32() * 16, w.sky, LightTables.new(tables, ShapeTables { faces, occludes })?)
+}
+
+/// Lights new chunks and leaves the light in them, as a chunk worker does.
+fn pk_first_light(mut w: PkWorld, tables: BlockTables) fails { TooManyLightClasses } {
+    let e = pk_engine(w, tables)?
+    for c in w.chunks {
+        e.set_sources(c.x, c.z, SkySources.from_chunk(c, e.tables))
+        e.add_sections(c)
+    }
+    for c in w.chunks { e.propagate(w, c.x, c.z) }
+    let _ = e.run(w)
+    for i in 0..25u64 { e.store_chunk(mut w.chunks[i]) }
+}
+
+/// Puts chunks into a world as the server does, with the light they have.
+fn pk_arrive(mut w: PkWorld, tables: BlockTables) -> LightEngine fails { TooManyLightClasses } {
+    let e = pk_engine(w, tables)?
+    for i in 0..25u64 {
+        e.set_sources(w.chunks[i].x, w.chunks[i].z, SkySources.from_chunk(w.chunks[i], e.tables))
+        e.take_chunk(mut w.chunks[i])
+        e.add_sections(w.chunks[i])
+        e.set_enabled(w.chunks[i].x, w.chunks[i].z, true)
+    }
+    let _ = e.run(w)
+    e
+}
+
+fn pk_same(a: [u8], b: [u8]) -> bool { a == b }
+
+fn pk_inner(i: u64) -> bool { i / 5 >= 1 && i / 5 <= 3 && i % 5 >= 1 && i % 5 <= 3 }
+
+fn pk_packet(c: Chunk, e: LightEngine, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u32_be(c.x.cast_unsigned())
+    out.push_u32_be(c.z.cast_unsigned())
+    c.encode_heightmaps(mut out)
+    let sections = std.bytes.Bytes.new()
+    c.encode_sections(mut sections)
+    wire_varint_u64(mut out, sections.len())
+    out.push_bytes(sections)
+    out.push_byte(0)
+    e.write_chunk(c.x, c.z, mut out)
+}
+
+/// Whether two packets are the same apart from how the containers' palettes are ordered and how wide they are.
+priv fn pk_alike(a: [u8], b: [u8], sections: u64) -> bool {
+    let p = PkReader { at: 9 }
+    let q = PkReader { at: 9 }
+    for _ in 0..3u64 {
+        let _ = p.u8(a)
+        let longs = p.varint(a)
+        p.at += 8 * longs
+    }
+    if a[0..p.at] != b[0..p.at] { return false }
+    q.at = p.at
+    let _ = p.varint(a)
+    let _ = q.varint(b)
+    for _ in 0..sections {
+        if p.i32(a) != q.i32(b) { return false }
+        if p.sent(a, 8) != q.sent(b, 8) || p.sent(a, 8) != q.sent(b, 8) { return false }
+    }
+    a[p.at..a.len()] == b[q.at..b.len()]
+}
+
+/// Compares the nine inner chunks' packets with the recorded ones. Gives how many are equal.
+priv fn pk_compare(w: PkWorld, e: LightEngine, b: [u8], mut r: PkReader, exact: bool, mut sizes: (u64, u64)) -> u64 {
+    let passed: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for i in 0..25u64 {
+        if !pk_inner(i) { continue }
+        let (from, to) = r.bytes(b)
+        pk_packet(w.chunks[i], e, mut out)
+        sizes.0 += out.len()
+        sizes.1 += to - from
+        let same = if exact { pk_same(out.view_of(), b[from..to]) } else { pk_alike(out.view_of(), b[from..to], w.sections) }
+        if same {
+            passed += 1
+        } else if passed == i - 6 {
+            let at: u64 = 0
+            while at < out.len() && at < to - from && out.byte(at) == b[from + at] { at += 1 }
+            dbg("chunk ${w.chunks[i].x}, ${w.chunks[i].z}: ${out.len()} bytes, vanilla ${to - from}; different at $at")
+        }
+    }
+    passed
+}
+
+priv fn pk_set(mut w: PkWorld, mut e: LightEngine, tables: BlockTables, x: i32, y: i32, z: i32, state: u16) {
+    let i = (((x >> 4) - w.chunks[0].x) * 5 + (z >> 4) - w.chunks[0].z).to_u64()
+    let was_empty = w.chunks[i].section_only_air(((y - w.min_y) >> 4).to_u64())
+    let old = w.chunks[i].get_block(x & 15, y, z & 15)
+    if old == state { return }
+    let _ = w.chunks[i].set_block(x & 15, y, z & 15, state, tables)
+    e.block_set(w.chunks[i], x, y, z, old, state, was_empty)
+}
+
+priv fn pk_test(name: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { TooManyLightClasses, std.sys.IoError } {
+    let folder = pk_folder()
+    if !std.sys.Fs.exists("$folder/packets_$name.bin")? {
+        dbg("chunk packets of $name skipped: make them with pkg/mcworld/tools/packets.sh")
+        return true
+    }
+    let table = std.sys.Fs.read_regular_bounded("$folder/packet_tables.bin", 1 << 20)?
+    let tables = pk_tables(table)
+    let file = std.sys.Fs.read_regular_bounded("$folder/packets_$name.bin", 1 << 24)?
+    let b = file.view_of()
+    let r = PkReader { at: 0 }
+    let w = pk_world(mut r, b, tables)
+    if w.kind == 0 {
+        // The flat world's blocks in the order it is made: even its palettes are the same then.
+        for i in 0..25u64 {
+            let c = Chunk.new(w.chunks[i].x, w.chunks[i].z, .Overworld)
+            for y in 0..4i32 {
+                for k in 0..256i32 { let _ = c.set_block(k & 15, y - 64, k >> 4, w.chunks[i].get_block(k & 15, y - 64, k >> 4), tables) }
+            }
+            c.fill_biome(w.chunks[i].get_biome(0, 0, 0))
+            w.chunks[i] = c
+        }
+    }
+    pk_first_light(mut w, tables)?
+    let saved: Vec<Chunk> = w.chunks.clone()
+    let sizes: (u64, u64) = (0, 0)
+    let e = pk_arrive(mut w, tables)?
+    let made = pk_compare(w, e, b, mut r, w.kind == 0, mut sizes)
+
+    // Saving leaves out layers never written and gives containers their smallest form.
+    for i in 0..25u64 {
+        saved[i].compact()
+        for s in 0..w.sections {
+            if saved[i].block_light[s].is_unwritten() { saved[i].block_light[s] = LightSection.zero().as_implied() }
+            if saved[i].sky_light[s].is_unwritten() { saved[i].sky_light[s] = LightSection.zero().as_implied() }
+        }
+        if saved[i].border_light.block_below.is_unwritten() { saved[i].border_light.block_below = LightSection.zero().as_implied() }
+        if saved[i].border_light.block_above.is_unwritten() { saved[i].border_light.block_above = LightSection.zero().as_implied() }
+        if saved[i].border_light.sky_below.is_unwritten() { saved[i].border_light.sky_below = LightSection.zero().as_implied() }
+        if saved[i].border_light.sky_above.is_unwritten() { saved[i].border_light.sky_above = LightSection.zero().as_implied() }
+    }
+    w.chunks = saved
+    let e = pk_arrive(mut w, tables)?
+    let loaded = pk_compare(w, e, b, mut r, true, mut sizes)
+
+    let changed: u64 = 0
+    let updates: u64 = 0
+    let changes: Vec<LightChange> = []
+    for _ in 0..3u64 {
+        changes.clear()
+        e.take_changes(mut changes)
+        for _ in 0..r.i32(b) {
+            let x = r.i32(b)
+            let y = r.i32(b)
+            let z = r.i32(b)
+            pk_set(mut w, mut e, tables, x, y, z, r.i32(b).to_u16())
+        }
+        let _ = e.run(w)
+        changed += pk_compare(w, e, b, mut r, true, mut sizes)
+        changes.clear()
+        e.take_changes(mut changes)
+        for i in 0..25u64 {
+            if !pk_inner(i) { continue }
+            let (from, to) = r.bytes(b)
+            let out = std.bytes.Bytes.new()
+            e.write_changed(w.chunks[i].x, w.chunks[i].z, changes, mut out)
+            if pk_same(out.view_of(), b[from..to]) { updates += 1 }
+        }
+    }
+    dbg("$name: made $made of 9, loaded $loaded of 9, changed $changed of 27, light updates $updates of 27, ${sizes.0} bytes where vanilla has ${sizes.1}")
+    assert r.at == b.len()
+    made == 9 && loaded == 9 && changed == 27 && updates == 27
+}
+
+test "chunk packets of the flat world are vanilla's" { provide { std.sys.Host } { assert pk_test("flat")? } }
+test "chunk packets at the origin are vanilla's" { provide { std.sys.Host } { assert pk_test("plains")? } }
+test "chunk packets far away are vanilla's" { provide { std.sys.Host } { assert pk_test("far")? } }
+test "chunk packets in the west are vanilla's" { provide { std.sys.Host } { assert pk_test("west")? } }
+test "chunk packets in the south are vanilla's" { provide { std.sys.Host } { assert pk_test("south")? } }
+test "chunk packets of hills are vanilla's" { provide { std.sys.Host } { assert pk_test("hills")? } }
+test "chunk packets of the nether are vanilla's" { provide { std.sys.Host } { assert pk_test("nether")? } }
+test "chunk packets of nether lava are vanilla's" { provide { std.sys.Host } { assert pk_test("lava")? } }
+test "chunk packets of the end are vanilla's" { provide { std.sys.Host } { assert pk_test("end")? } }
+test "chunk packets of end islands are vanilla's" { provide { std.sys.Host } { assert pk_test("islands")? } }
+
+/// Bytes a loaded chunk of a recorded world takes with its light. `twice`: the light is copied, not moved.
+fn pk_memory(name: str, twice: bool) -> u64 needs { std.sys.Fs, std.sys.Env } fails { TooManyLightClasses, std.sys.IoError } {
+    let folder = pk_folder()
+    if !std.sys.Fs.exists("$folder/packets_$name.bin")? { return 0 }
+    let table = std.sys.Fs.read_regular_bounded("$folder/packet_tables.bin", 1 << 20)?
+    let tables = pk_tables(table)
+    let file = std.sys.Fs.read_regular_bounded("$folder/packets_$name.bin", 1 << 24)?
+    let r = PkReader { at: 0 }
+    let w = pk_world(mut r, file.view_of(), tables)
+    pk_first_light(mut w, tables)?
+    let e = pk_engine(w, tables)?
+    for i in 0..25u64 {
+        e.set_sources(w.chunks[i].x, w.chunks[i].z, SkySources.from_chunk(w.chunks[i], e.tables))
+        if twice { e.queue_chunk(w.chunks[i]) } else { e.take_chunk(mut w.chunks[i]) }
+        e.add_sections(w.chunks[i])
+        e.set_enabled(w.chunks[i].x, w.chunks[i].z, true)
+    }
+    let _ = e.run(w)
+    let blocks: u64 = 0
+    let own: u64 = 0
+    for c in w.chunks {
+        own += c.memory_bytes()
+        for s in c.sections { blocks += s.blocks.heap_bytes() + s.biomes.heap_bytes() }
+    }
+    let light = e.memory_bytes()
+    dbg("$name: ${(own + light) / 25} bytes a chunk: containers ${blocks / 25}, the rest of the chunk ${(own - blocks) / 25}, light ${light / 25}")
+    (own + light) / 25
+}
+
+test "a loaded chunk keeps its light once" {
+    provide { std.sys.Host } {
+        let _ = dbg("sizes: chunk ${std.mem.size_of<Chunk>()}, section ${std.mem.size_of<Section>()}, light section ${std.mem.size_of<LightSection>()}, maps ${std.mem.size_of<Heightmaps>()}")
+        for name in ["flat", "plains", "hills", "nether", "end"] {
+            let once = pk_memory(name, false)?
+            let twice = pk_memory(name, true)?
+            assert once == 0 || once < twice
+        }
+    }
+}

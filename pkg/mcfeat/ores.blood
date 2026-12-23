@@ -1,0 +1,417 @@
+// Rule tests, and the features that swap blocks: ores, scattered ores, blobs and single blocks.
+namespace mcfeat
+
+/// `RuleTest`: whether a block may be replaced.
+pub enum RuleTest {
+    Always
+    Block(u32)
+    State(u32)
+    RandomBlock(u32, f32)
+    RandomState(u32, f32)
+    Tag(BlockSet)
+    Height(i32, i32)
+    AllOf(Vec<RuleTest>)
+    AnyOf(Vec<RuleTest>)
+    /// The one inside must not pass.
+    Not(Vec<RuleTest>)
+}
+
+/// Reads `RuleTest.CODEC`.
+pub fn read_rule_test(mut c: Reader, node: std.json.DocNode) -> RuleTest fails { mcgen.Unreadable } {
+    let kind = mcgen.read_id(mcgen.field_of(node, "predicate_type")?)?
+    match kind {
+        "minecraft:always_true" => return .Always
+        "minecraft:block_match" => return .Block(block_named(c, mcgen.read_id(mcgen.field_of(node, "block")?)?)?.to_u32())
+        "minecraft:blockstate_match" => return .State(read_state(c, mcgen.field_of(node, "block_state")?)?)
+        "minecraft:random_block_match" => {
+            let block = block_named(c, mcgen.read_id(mcgen.field_of(node, "block")?)?)?.to_u32()
+            return .RandomBlock(block, mcgen.read_f32(mcgen.field_of(node, "probability")?)?)
+        }
+        "minecraft:random_blockstate_match" => {
+            let state = read_state(c, mcgen.field_of(node, "block_state")?)?
+            return .RandomState(state, mcgen.read_f32(mcgen.field_of(node, "probability")?)?)
+        }
+        "minecraft:tag_match" => return .Tag(read_block_tag(mut c, mcgen.field_of(node, "tag")?)?)
+        "minecraft:height_match" => return .Height(mcgen.read_i32(mcgen.field_of(node, "min_inclusive")?)?, mcgen.read_i32(mcgen.field_of(node, "max_inclusive")?)?)
+        "minecraft:all_of" => return .AllOf(read_rule_tests(mut c, node)?)
+        "minecraft:any_of" => return .AnyOf(read_rule_tests(mut c, node)?)
+        "minecraft:not" => return .Not([read_rule_test(mut c, mcgen.field_of(node, "rule")?)?])
+        _ => {}
+    }
+    unread("unknown rule test `$kind`")?
+}
+
+fn read_rule_tests(mut c: Reader, node: std.json.DocNode) -> Vec<RuleTest> fails { mcgen.Unreadable } {
+    let list = list_of(node, "rules")?
+    let all: Vec<RuleTest> = []
+    for i in 0..list.len() { all.push(read_rule_test(mut c, list.at(i) ?? continue)?) }
+    all
+}
+
+/// A random source rule tests draw from: features use the world generator's, rule processors a legacy one.
+pub trait Chances {
+    /// `nextFloat`.
+    fn draw_f32(mut r: Self) -> f32
+}
+
+impl Chances for mcgen.WorldgenRandom {
+    @inline
+    fn draw_f32(mut r: mcgen.WorldgenRandom) -> f32 { r.next_f32() }
+}
+
+impl Chances for mcgen.LegacyRand {
+    fn draw_f32(mut r: mcgen.LegacyRand) -> f32 { r.next_f32() }
+}
+
+/// `RuleTest.test`, for a block at height `y`.
+pub fn rule_passes<R: Chances>(t: RuleTest, b: mcblock.Blocks, mut r: R, state: u32, y: i32) -> bool {
+    match t {
+        .Always => true
+        .Block(block) => b.of(state, block)
+        .State(other) => state == other
+        .RandomBlock(block, chance) => b.of(state, block) && r.draw_f32() < chance
+        .RandomState(other, chance) => state == other && r.draw_f32() < chance
+        .Tag(set) => set.has(b.block(state))
+        .Height(low, high) => y >= low && y <= high
+        .AllOf(all) => {
+            for one in all {
+                if !rule_passes(one, b, mut r, state, y) { return false }
+            }
+            true
+        }
+        .AnyOf(all) => {
+            for one in all {
+                if rule_passes(one, b, mut r, state, y) { return true }
+            }
+            false
+        }
+        .Not(one) => !rule_passes(one[0], b, mut r, state, y)
+    }
+}
+
+/// `BlockReplacement`.
+pub struct Swap {
+    target: RuleTest,
+    state: u32,
+}
+
+fn read_swaps(mut c: Reader, node: std.json.DocNode) -> Vec<Swap> fails { mcgen.Unreadable } {
+    let list = list_of(node, "targets")?
+    let all: Vec<Swap> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? continue
+        let target = read_rule_test(mut c, mcgen.field_of(one, "target")?)?
+        all.push(Swap { target, state: read_state(c, mcgen.field_of(one, "state")?)? })
+    }
+    all
+}
+
+/// `ore` and `scattered_ore`.
+pub struct Ore {
+    swaps: Vec<Swap>,
+    size: i32,
+    discard: f32,
+}
+
+fn read_ore(mut c: Reader, node: std.json.DocNode) -> Ore fails { mcgen.Unreadable } {
+    Ore {
+        swaps: read_swaps(mut c, node)?, size: mcgen.read_i32_in(mcgen.field_of(node, "size")?, 0, 64)?,
+        discard: mcgen.read_f32_in(mcgen.field_of(node, "discard_chance_on_air_exposure")?, 0.0, 1.0)?,
+    }
+}
+
+/// `checkAirExposure`.
+fn ore_hidden(mut d: Decorator, discard: f32, p: mcblock.Pos) -> bool {
+    if discard <= 0.0 || discard < 1.0 && d.float() >= discard { return true }
+    for dir in 0u8..6 {
+        if d.empty(p.at(dir)) { return false }
+    }
+    true
+}
+
+const FLOAT_PI: f32 = 3.1415927
+
+fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+fn abs_i32(a: i32) -> i32 { if a < 0 { 0 - a } else { a } }
+fn clamp_i32(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if v > high { high } else { v } }
+
+/// `ore`: balls along a line, joined.
+fn place_ore(mut d: Decorator, q: Ore, p: mcblock.Pos) -> bool {
+    let size = q.size
+    let dir = (d.float() * FLOAT_PI).to_f64()
+    let spread = size.to_f32() / 8.0f32
+    let reach = spread.ceil().to_i32()
+    let radius = ((size.to_f32() / 16.0f32 * 2.0f32 + 1.0f32) / 2.0f32).ceil().to_i32()
+    let turn = heading(dir)
+    let sin = turn.0 * spread.to_f64()
+    let cos = turn.1 * spread.to_f64()
+    let x0 = p.x.to_f64() + sin
+    let x1 = p.x.to_f64() - sin
+    let z0 = p.z.to_f64() + cos
+    let z1 = p.z.to_f64() - cos
+    let y0 = (p.y + d.int(3) - 2).to_f64()
+    let y1 = (p.y + d.int(3) - 2).to_f64()
+    let x_start = p.x - reach - radius
+    let y_start = p.y - 2 - radius
+    let z_start = p.z - reach - radius
+    let width = 2 * (reach + radius)
+    if !d.l.w.floor_reaches(x_start, z_start, width, y_start) { return false }
+
+    // The balls: x, y, z and radius of each.
+    let balls: [f64; 256] = [0.0; 256]
+    let n = size.to_u64()
+    let most = 0.0
+    for i in 0..n {
+        let step = i.to_f32() / size.to_f32()
+        let at = step.to_f64()
+        balls[i * 4] = x0 + at * (x1 - x0)
+        balls[i * 4 + 1] = y0 + at * (y1 - y0)
+        balls[i * 4 + 2] = z0 + at * (z1 - z0)
+        let ss = d.r.next_f64() * size.to_f64() / 16.0
+        let r = ((mcgen.mth_sin((FLOAT_PI * step).to_f64()) + 1.0f32).to_f64() * ss + 1.0) / 2.0
+        balls[i * 4 + 3] = r
+        if r > most { most = r }
+    }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dz = z1 - z0
+    let apart = (dx * dx + dy * dy + dz * dz).sqrt() / size.to_f64()
+    for i in 0..n {
+        let r = balls[i * 4 + 3]
+        if r <= 0.0 { continue }
+        for j in i + 1..n {
+            let other = balls[j * 4 + 3]
+            if other <= 0.0 { continue }
+            let dist = (j - i).to_f64() * apart
+            let dr = r - other
+            if dr * dr > dist * dist {
+                if !(dr > 0.0) {
+                    balls[i * 4 + 3] = -1.0
+                    break
+                }
+                balls[j * 4 + 3] = -1.0
+            }
+            if dist > most { break }
+        }
+    }
+
+    // What the balls cover of each column, as whole numbers in floats: a row for each x, with room for
+    // four at a time past its end.
+    let row = (width + 4).to_u64()
+    let low: [f64; 780] = [0.0; 780]
+    let high: [f64; 780] = [0.0; 780]
+    std.slice.fill(mut low[0..width.to_u64() * row], f64.INFINITY)
+    std.slice.fill(mut high[0..width.to_u64() * row], f64.NEG_INFINITY)
+    let floor = std.simd.f64x4.splat(d.l.w.min_y.to_f64())
+    let top = std.simd.f64x4.splat((d.l.w.min_y + d.l.w.height - 1).to_f64())
+    let one = std.simd.f64x4.splat(1.0)
+    let none = std.simd.f64x4.splat(0.0)
+    let along = std.simd.f64x4.from_array([0.5, 1.5, 2.5, 3.5])
+    let min_x = width
+    let max_x: i32 = -1
+    let min_z = width
+    let max_z: i32 = -1
+    for i in 0..n {
+        let r = balls[i * 4 + 3]
+        if r < 0.0 { continue }
+        let square = r * r
+        let bx = balls[i * 4]
+        let bz = balls[i * 4 + 2]
+        let from_x = max_i32((bx - r).floor().to_i32(), x_start)
+        let from_z = max_i32((bz - r).floor().to_i32(), z_start)
+        let to_x = clamp_i32((bx + r).floor().to_i32(), from_x, x_start + width - 1)
+        let to_z = clamp_i32((bz + r).floor().to_i32(), from_z, z_start + width - 1)
+        min_x = min_i32(min_x, from_x - x_start)
+        max_x = max_i32(max_x, to_x - x_start)
+        min_z = min_i32(min_z, from_z - z_start)
+        max_z = max_i32(max_z, to_z - z_start)
+        let middle = std.simd.f64x4.splat(balls[i * 4 + 1] - 0.5)
+        let ball_z = std.simd.f64x4.splat(bz)
+        for x in from_x..to_x + 1 {
+            let ex = x.to_f64() + 0.5 - bx
+            let left_x = square - ex * ex
+            if left_x <= 0.0 { continue }
+            let z = from_z
+            while z <= to_z {
+                // What's past `to_z` is out of the ball, or in the room past the row's end.
+                let ez = std.simd.f64x4.splat(z.to_f64()) + along - ball_z
+                let left = std.simd.f64x4.splat(left_x) - ez * ez
+                let half = std.simd.f64x4.sqrt(std.simd.f64x4.max(left, none))
+                // The whole heights strictly between the ball's ends, inside the world.
+                let y_low = std.simd.f64x4.max(floors(middle - half) + one, floor)
+                let y_high = std.simd.f64x4.min(none - floors(none - (middle + half)) - one, top)
+                let at = ((x - x_start).to_u64() * row) + (z - z_start).to_u64()
+                let had_low = std.simd.f64x4.load_slice(low, at)
+                let had_high = std.simd.f64x4.load_slice(high, at)
+                let holds = (left > none) & (y_low <= y_high)
+                std.simd.f64x4.store_slice(std.simd.f64x4.select(holds & (y_low < had_low), y_low, had_low), mut low, at)
+                std.simd.f64x4.store_slice(std.simd.f64x4.select(holds & (y_high > had_high), y_high, had_high), mut high, at)
+                z += 4
+            }
+        }
+    }
+
+    let any = false
+    for gx in min_x..max_x + 1 {
+        for gz in min_z..max_z + 1 {
+            let at = gx.to_u64() * row + gz.to_u64()
+            if low[at] == f64.INFINITY { continue }
+            let x = x_start + gx
+            let z = z_start + gz
+            let y = low[at].to_i32()
+            let last = high[at].to_i32()
+            if !d.l.w.can_write(x, z) { continue }
+            while y <= last {
+                let here = mcblock.pos(x, y, z)
+                if d.l.w.may_write(here) {
+                    let state = d.l.w.raw(here)
+                    for swap in q.swaps {
+                        if rule_passes(swap.target, d.l.b, mut d.r, state, y) {
+                            if ore_hidden(mut d, q.discard, here) {
+                                d.l.w.set_raw(here, swap.state)
+                                any = true
+                            }
+                            break
+                        }
+                    }
+                }
+                y += 1
+            }
+        }
+    }
+    any
+}
+
+/// The greatest whole numbers not above some of no more than 50 bits.
+@inline
+fn floors(v: simd<f64, 4>) -> simd<f64, 4> {
+    let big = std.simd.f64x4.splat(6755399441055744.0)
+    let near = v + big - big
+    std.simd.f64x4.select(near > v, near - std.simd.f64x4.splat(1.0), near)
+}
+
+/// `Math.round(float)`.
+fn round_f32(v: f32) -> i32 { (v.to_f64() + 0.5).floor().to_i32() }
+
+/// `scattered_ore`.
+fn place_scattered_ore(mut d: Decorator, q: Ore, p: mcblock.Pos) -> bool {
+    let tries = d.int(q.size + 1)
+    for i in 0..tries {
+        let far = min_i32(i, 7).to_f32()
+        let off: [i32; 3] = [0, 0, 0]
+        for k in 0u64..3 {
+            let a = d.float()
+            off[k] = round_f32((a - d.float()) * far)
+        }
+        let here = p.off(off[0], off[1], off[2])
+        let state = d.at(here)
+        for swap in q.swaps {
+            if rule_passes(swap.target, d.l.b, mut d.r, state, here.y) {
+                if ore_hidden(mut d, q.discard, here) { d.put2(here, swap.state) }
+                break
+            }
+        }
+    }
+    true
+}
+
+fn place_replace_block(mut d: Decorator, swaps: Vec<Swap>, p: mcblock.Pos) -> bool {
+    for swap in swaps {
+        let state = d.at(p)
+        if rule_passes(swap.target, d.l.b, mut d.r, state, p.y) {
+            d.put2(p, swap.state)
+            break
+        }
+    }
+    true
+}
+
+/// `BlockPos.withinManhattan`: the positions around one, nearest first.
+@derive(Copy)
+struct Rings {
+    middle: mcblock.Pos,
+    rx: i32,
+    ry: i32,
+    rz: i32,
+    depth: i32,
+    max_x: i32,
+    max_y: i32,
+    x: i32,
+    y: i32,
+    /// The z that still has to be given on the other side, 0 for none.
+    other: i32,
+}
+
+fn rings(middle: mcblock.Pos, rx: i32, ry: i32, rz: i32) -> Rings {
+    Rings { middle, rx, ry, rz, depth: 0, max_x: 0, max_y: 0, x: 0, y: 0, other: 0 }
+}
+
+fn Rings.next(mut it: Rings) -> Option<mcblock.Pos> {
+    if it.other != 0 {
+        let z = 0 - it.other
+        it.other = 0
+        return .Some(it.middle.off(it.x, it.y - 1, z))
+    }
+    while true {
+        if it.y > it.max_y {
+            it.x += 1
+            if it.x > it.max_x {
+                it.depth += 1
+                if it.depth > it.rx + it.ry + it.rz { return .None }
+                it.max_x = min_i32(it.rx, it.depth)
+                it.x = 0 - it.max_x
+            }
+            it.max_y = min_i32(it.ry, it.depth - abs_i32(it.x))
+            it.y = 0 - it.max_y
+        }
+        let y = it.y
+        it.y += 1
+        let z = it.depth - abs_i32(it.x) - abs_i32(y)
+        if z <= it.rz {
+            it.other = z
+            return .Some(it.middle.off(it.x, y, z))
+        }
+    }
+    .None
+}
+
+fn manhattan(a: mcblock.Pos, b: mcblock.Pos) -> i32 { abs_i32(a.x - b.x) + abs_i32(a.y - b.y) + abs_i32(a.z - b.z) }
+
+/// `netherrack_replace_blobs`.
+pub struct Blobs {
+    target: u32,
+    state: u32,
+    radius: mcgen.IntProvider,
+}
+
+fn read_blobs(c: Reader, node: std.json.DocNode) -> Blobs fails { mcgen.Unreadable } {
+    Blobs {
+        target: c.b.block(read_state(c, mcgen.field_of(node, "target")?)?), state: read_state(c, mcgen.field_of(node, "state")?)?,
+        radius: mcgen.read_int_provider_in(mcgen.field_of(node, "radius")?, 0, 12)?,
+    }
+}
+
+fn place_blobs(mut d: Decorator, q: Blobs, p: mcblock.Pos) -> bool {
+    let floor = d.l.w.min_y + 1
+    let middle = mcblock.pos(p.x, clamp_i32(p.y, floor, d.l.w.min_y + d.l.w.height - 1), p.z)
+    while true {
+        if middle.y <= floor { return false }
+        if d.has(middle, q.target) { break }
+        middle = middle.below()
+    }
+    let rx = draw_int(q.radius, mut d.r)
+    let ry = draw_int(q.radius, mut d.r)
+    let rz = draw_int(q.radius, mut d.r)
+    let most = max_i32(rx, max_i32(ry, rz))
+    let any = false
+    let it = rings(middle, rx, ry, rz)
+    while it.next() is .Some(here) {
+        if manhattan(here, middle) > most { break }
+        if d.has(here, q.target) {
+            d.put(here, q.state)
+            any = true
+        }
+    }
+    any
+}

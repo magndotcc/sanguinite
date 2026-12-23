@@ -1,0 +1,247 @@
+// Functions and their tags (`ServerFunctionLibrary`), compiled by `mcexec` against what the packs define.
+namespace mcload
+
+// The bytes all functions may have together.
+const MOST_READ: u64 = 134_217_728
+
+const NOT_VALID: str = "Failed to validate function "
+
+// Loot a command names or holds: its registry, itself, and the parameters it is tried with.
+struct Held { of: str, value: mcnbt.Tag, set: str }
+
+// What is noted while a function is read.
+struct Noted {
+    notes: mcpack.Notes
+    held: Vec<Held>
+    // Whether its loot was checked already.
+    checked: bool
+}
+
+/// What commands are read with: the data the packs made.
+@derive(Copy)
+struct Names {
+    data: view mcdata.Dataset
+    items: view mcslot.Registries
+    reloaded: view mcpack.Reloaded
+    references: view mcpack.References
+    tree: view mccommand.Tree
+    english: view mctext.Language
+    reader: view mcpack.Reader
+    noted: view std.sync.Mutex<Noted>
+}
+
+fn Names.registry(n: Names, name: str) -> Option<u16> { mcdata.registry_find(n.data, name) }
+
+impl mccommand.RegistryLookup for Names {
+    fn has_resource(n: Names, registry: str, id: str) -> bool {
+        if n.reloaded.find(registry) is .Some(reg) { return reg.find(mcpack.Id.from_full(id)).is_some() }
+        match n.registry(registry) { .Some(at) => mcdata.registry_find_entry(n.data, at, id).is_some(), .None => false }
+    }
+    fn has_tag(n: Names, registry: str, id: str) -> bool {
+        let name = mcpack.Id.from_full(id)
+        if n.reloaded.find(registry) is .Some(reg) {
+            for t in reg.tags { if t.id == name { return true } }
+            return false
+        }
+        match n.registry(registry) { .Some(at) => mcdata.tag_find(n.data, at, id).is_some(), .None => false }
+    }
+    fn has_property(n: Names, registry: str, id: str, property: str) -> bool {
+        let .Some(b) = mcdata.block_find(n.data, id) else { return false }
+        mcdata.block_property_find(n.data, b, property).is_some()
+    }
+    fn property_valid(n: Names, registry: str, id: str, property: str, value: str) -> bool {
+        let .Some(b) = mcdata.block_find(n.data, id) else { return false }
+        let .Some(p) = mcdata.block_property_find(n.data, b, property) else { return false }
+        mcdata.block_property_value_index(n.data, b, p, value).is_some()
+    }
+    fn has_registry(n: Names, registry: str) -> bool { n.reloaded.find(registry).is_some() || n.registry(registry).is_some() }
+    fn loot_problem(n: Names, registry: str, value: mcnbt.Tag) -> Option<str> { match n.read_loot(registry, value) { .Ok(_) => .None, .Err(why) => .Some(why) } }
+    fn component_problem(n: Names, component: str, value: mcnbt.Tag) -> Option<str> {
+        let .Some(id) = mcslot.component_id(component) else { return .Some("Unknown component $component") }
+        match mcslot.Component.from_nbt_in(id, value, n.items) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+    }
+    fn component_patch_problem(n: Names, patch: mcnbt.Tag) -> Option<str> {
+        match mcslot.ComponentPatch.from_nbt_in(patch, n.items) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+    }
+}
+
+impl mcexec.Reading for Names {
+    fn data(n: Names) -> view mcdata.Dataset { n.data }
+    fn registries(n: Names) -> view mcslot.Registries { n.items }
+    fn id_of(n: Names, registry: str, name: str) -> Option<i32> {
+        if n.reloaded.find(registry) is .Some(reg) { return match reg.find(mcpack.Id.from_full(name)) { .Some(i) => .Some(i.to_i32()), .None => .None } }
+        match mcdata.registry_find_entry(n.data, n.registry(registry)?, name) { .Some(e) => .Some(e.to_i32()), .None => .None }
+    }
+    fn registry_size(n: Names, registry: str) -> i32 {
+        if n.reloaded.find(registry) is .Some(reg) { return reg.ids.len().to_i32() }
+        match n.registry(registry) { .Some(at) => mcdata.registry_entry_count(n.data, at).to_i32(), .None => 0 }
+    }
+    fn name_of(n: Names, registry: str, id: i32) -> str {
+        if id < 0 { return "" }
+        if n.reloaded.find(registry) is .Some(reg) { return if id.to_u64() < reg.ids.len() { reg.ids[id.to_u64()].text() } else { "" } }
+        match n.registry(registry) { .Some(at) => mcdata.registry_entry_name(n.data, at, id.to_u16()).to_owned(), .None => "" }
+    }
+    fn in_tag(n: Names, registry: str, tag: str, id: i32) -> bool {
+        let .Some(at) = n.registry(registry) else { return false }
+        let .Some(t) = mcdata.tag_find(n.data, at, tag) else { return false }
+        for i in 0..mcdata.tag_entry_count(n.data, t) { if mcdata.tag_entry(n.data, t, i) == .Some(id.to_u16()) { return true } }
+        false
+    }
+    fn english(n: Names, c: mctext.Component) -> str { c.get_string(n.english) }
+    fn check(n: Names, line: str, parsed: mccommand.ParseResult, mut problems: Vec<str>) {
+        for step in parsed.steps {
+            if !step.has_arg { continue }
+            let spec = n.tree.nodes[step.node.to_u64()].parser
+            let of = loot_registry(spec.kind)
+            if of.is_empty() { continue }
+            let held = match step.arg.value {
+                .Resource(r) => mcnbt.Tag.String("${r.ns}:${r.path}"),
+                .Raw(text) => match value_in(text) { .Some(t) => t, .None => continue },
+                _ => continue,
+            }
+            let set = mcpack.parameter_set(spec.context.to_u64())
+            // Checked once the function is read; until then this keeps it from being taken.
+            let more = n.noted.with({ mut l =>
+                if !l.checked { l.held.push(Held { of: of.clone(), value: held.clone(), set: set.clone() }) }
+                !l.checked
+            })
+            if more && problems.is_empty() { problems.push("") }
+        }
+    }
+    fn parse(n: Names, tree: mccommand.Tree, text: str, level: u8) -> mccommand.ParseResult { tree.parse_for_with_lookup(text, level, n) }
+}
+
+// The registry of what an argument of this kind names or holds, if loot is checked there.
+fn loot_registry(k: mccommand.ArgKind) -> str {
+    match k {
+        .LootTable => "minecraft:loot_table",
+        .LootPredicate => "minecraft:predicate",
+        .LootModifier => "minecraft:item_modifier",
+        .SlotSource => "minecraft:slot_source",
+        .ContextIntProvider => "minecraft:context_int_provider",
+        .ContextFloatProvider => "minecraft:context_float_provider",
+        _ => "",
+    }
+}
+
+// The value a command holds in full; names of slots aren't one.
+fn value_in(text: str) -> Option<mcnbt.Tag> {
+    if !text.starts_with("{") && !text.starts_with("[") { return .None }
+    match (try mcnbt.parse_snbt(text)) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+// Reads a value of the registry `of`, or says why vanilla can't.
+fn Names.read_loot(n: Names, of: str, t: mcnbt.Tag) -> Result<mcnbt.Tag, str> {
+    let shape = match of {
+        "minecraft:loot_table" => "loot_table_direct",
+        "minecraft:predicate" => "condition_direct",
+        "minecraft:item_modifier" => "item_modifier_direct",
+        "minecraft:slot_source" => "slot_source_direct",
+        "minecraft:context_int_provider" => "context_int_direct",
+        "minecraft:context_float_provider" => "context_float_direct",
+        "minecraft:dialog" => "dialog",
+        _ => return .Ok(t.clone()),
+    }
+    let got = n.noted.with({ mut l => n.reader.read_nbt(mut l.notes, shape, t) })
+    if got.error is .Some(why) { return .Err(why.clone()) }
+    match got.value { .Some(v) => .Ok(v.clone()), .None => .Err("nothing was read") }
+}
+
+// Checks the loot of the function that was read last: what `ServerFunctionLibrary` does when it is done with one.
+fn Names.check_held(n: Names) -> mcpack.Checker {
+    let held = n.noted.with({ mut l => std.mem.take(mut l.held) })
+    let found = mcpack.Checker.new()
+    // Vanilla keeps one of each.
+    let seen: std.Set<str> = std.Set.new()
+    for h in held {
+        if !seen.insert("${h.of} ${h.set} ${h.value.to_snbt()}") { continue }
+        if h.value is .String(_) { found.check_loot(n.references, h.of, h.value, h.set); continue }
+        if n.read_loot(h.of, h.value) is .Ok(v) { found.check_loot(n.references, h.of, v, h.set) }
+    }
+    found
+}
+
+// The lines of a file as `BufferedReader.lines` gives them.
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\n' || b == '\r' {
+            out.push(text[from..i].clone())
+            if b == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < text.len() { out.push(text[from..].clone()) }
+    out
+}
+
+// The line for a function that isn't there, `why` being the exception with its causes.
+fn failure(id: str, why: str) -> mcanvil.LogLine {
+    let first = why.clone()
+    for l in why.split("\nCaused by: ") { first = l.clone(); break }
+    mcanvil.LogLine.error(mctext.to_utf8("Failed to load function $id\njava.util.concurrent.CompletionException: $first\nCaused by: $why"))
+}
+
+// Why a function isn't there, as the exception vanilla throws.
+fn exception_of(why: str) -> str {
+    let state = why.starts_with("Command too long: ") || why.starts_with(NOT_VALID)
+    let line = "java.lang.${if state { "IllegalStateException" } else { "IllegalArgumentException" }}: $why"
+    if why.starts_with("Can't parse function line ") { "$line\nCaused by: java.lang.IllegalArgumentException: No variables in macro" } else { line }
+}
+
+/// Reads every function and function tag of the packs, `ServerFunctionLibrary.reload`. Those that are
+/// broken are logged and left out.
+fn read_functions(mut p: mcexec.Programs, mut files: mcpack.Resources, n: Names, level: u8, mut logs: Vec<mcanvil.LogLine>) -> Result<bool, str> needs { std.sys.Fs } {
+    let found = n.reader.tag_files(mut files, "function", mut logs)?
+    let listed = files.list("function", ".mcfunction", mut logs)?
+    let failed: mccoll.HashMap<mcpack.Id, str> = mccoll.HashMap.with_capacity(listed.len())
+    let made: mccoll.HashMap<mcpack.Id, u32> = mccoll.HashMap.new()
+    let order: Vec<mcpack.Id> = []
+    let left = MOST_READ
+    for f in listed {
+        let id = mcpack.Id { space: f.id.space.clone(), path: f.id.path[9..f.id.path.len() - 11].clone() }
+        let _ = failed.insert(id.clone(), "")
+        let name = id.text()
+        let bytes = match files.read(f.file) {
+            .Ok(b) => b,
+            .Err(why) => { let _ = failed.insert(id, "$why"); continue },
+        }
+        if bytes.len() > left { return .Err("The packs' functions are too large") }
+        left -= bytes.len()
+        let lines = lines_of(mcpack.file_text(bytes.view_of()))
+        n.noted.with({ mut l => { l.held = []; l.checked = false } })
+        let got = p.add_function(n, name, lines.view_of(), level)
+        let found = n.check_held()
+        // Vanilla looks at the loot of a broken function too, before it gives up on it.
+        if !found.is_empty() { logs.push(mcanvil.LogLine.warn(mctext.to_utf8("Found validation issues in '$name': ${found.tree_report()}"))) }
+        if got is .Err(why) {
+            if why.starts_with(NOT_VALID) && !found.has_errors() {
+                n.noted.with({ mut l => { l.checked = true } })
+                got = p.add_function(n, name, lines.view_of(), level)
+            }
+        }
+        match got {
+            .Ok(at) => { let _ = made.insert(id.clone(), order.len().to_u32()); order.push(id) },
+            .Err(why) => {
+                let whole = if why.starts_with(NOT_VALID) { "$NOT_VALID'$name': ${found.report()}" } else { why }
+                let _ = failed.insert(id, exception_of(whole))
+            },
+        }
+    }
+    let c = failed.cursor()
+    while failed.advance(mut c) {
+        let e = failed.entries[c.at]
+        if !e.val.is_empty() { logs.push(failure(e.key.text(), e.val)) }
+    }
+    let unbound: Vec<mcpack.Id> = []
+    for t in found.build(files, { id => made.get_cloned(id) }, false, mut unbound, mut logs)? {
+        let members: Vec<str> = []
+        for e in t.entries { members.push(order[e.to_u64()].text()) }
+        p.add_tag(t.id.text(), members.view_of())
+    }
+    .Ok(true)
+}

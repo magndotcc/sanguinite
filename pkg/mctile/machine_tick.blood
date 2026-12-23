@@ -1,0 +1,313 @@
+// Ported from Calcite (MIT)
+// Furnaces, campfires, brewing stands and crafters at work.
+namespace mctile
+
+/// `(int) Math.ceil(ticks / speed)`, in floats as Java does.
+fn at_speed(ticks: i32, speed: f32) -> i32 { (ticks.to_f32() / speed).to_f64().ceil().to_i32() }
+
+fn cook_time(time: i32, speed: f32) -> i32 { if speed > 0.0f32 { at_speed(time, speed) } else { time } }
+
+/// Takes a furnace's data out of its cell; `keep_furnace` puts it back.
+fn Tiles.lend_furnace(mut t: Tiles, i: u32) -> Box<Furnace> {
+    let data = std.mem.take(mut t.cells[i.to_u64()].e.data)
+    if move data is .Furnace(x) { return x }
+    Box.new(Furnace {})
+}
+
+fn Tiles.keep_furnace(mut t: Tiles, i: u32, move f: Box<Furnace>) { t.cells[i.to_u64()].e.data = .Furnace(move f) }
+
+fn Tiles.forget_recipe(mut t: Tiles, i: u32) {
+    if !t.cells[i.to_u64()].e.kind.is_furnace() { return }
+    let f = t.lend_furnace(i)
+    f.slot[0].known = false
+    f.slot[0].recipe = .None
+    t.keep_furnace(i, move f)
+}
+
+/// Looks up what the input cooks to, unless that is known.
+fn learn_recipe<L: Level>(mut l: L, mut t: Tiles, i: u32, mut f: Box<Furnace>) {
+    if f.slot[0].known { return }
+    let c = i.to_u64()
+    f.slot[0].recipe = if t.cells[c].e.item(0) is .Some(s) { Level.cook(mut l, t.cells[c].e.kind, s) } else { .None }
+    f.slot[0].known = true
+}
+
+/// Another item lies in the input slot (the end of `AbstractFurnaceBlockEntity.setItem`).
+fn new_input<L: Level>(mut l: L, mut t: Tiles, i: u32) {
+    let f = t.lend_furnace(i)
+    f.slot[0].known = false
+    learn_recipe(mut l, mut t, i, mut f)
+    let speed = f.view().speed
+    f.slot[0].total = if f.view().recipe is .Some(r) { cook_time(r.time, speed) } else { 200 }
+    f.slot[0].spent = 0
+    t.keep_furnace(i, move f)
+}
+
+/// `AbstractFurnaceBlockEntity.serverTick`.
+@overflow(wrap)
+fn tick_furnace<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let c = i.to_u64()
+    let p = t.cells[c].e.pos
+    let state = t.cells[c].e.state
+    let f = t.lend_furnace(i)
+    let changed = false
+    let was_lit = f.view().lit > 0
+    if was_lit { f.slot[0].lit -= 1 }
+    let lit = f.view().lit > 0
+    let has_input = t.cells[c].e.item(0) is .Some(_)
+    let has_fuel = t.cells[c].e.item(1) is .Some(_)
+    let drops = mcslot.ItemStack.empty()
+    let sleeps = true
+    if lit || has_input && has_fuel {
+        let cooks = false
+        if has_input {
+            learn_recipe(mut l, mut t, i, mut f)
+            cooks = f.view().recipe is .Some(r) && !r.result.is_empty() && t.furnace_room(i, r.result)
+        }
+        if cooks {
+            if !lit {
+                let fuel: Option<(i32, f32)> = if t.cells[c].e.item(1) is .Some(s) { Level.burn(mut l, p, state, s) } else { .None }
+                // Burning no time at all may be a matter of luck: ask again.
+                if fuel is .Some(_) { sleeps = false }
+                let (ticks, speed) = fuel ?? (0, 1.0f32)
+                f.slot[0].lit = ticks
+                f.slot[0].lit_total = ticks
+                f.slot[0].speed = speed
+                if f.view().total > 0 && f.view().spent < f.view().total {
+                    let done = f.view().spent.to_f32() / f.view().total.to_f32()
+                    let time = if f.view().recipe is .Some(r) { r.time } else { 0 }
+                    f.slot[0].total = cook_time(time, speed)
+                    f.slot[0].spent = (done * f.view().total.to_f32()).to_f64().ceil().to_i32()
+                }
+                if ticks > 0 {
+                    drops = use_one(mut l, mut t, i, 1)
+                    lit = true
+                    changed = true
+                }
+            }
+            if lit {
+                f.slot[0].spent += 1
+                if f.view().spent >= f.view().total {
+                    f.slot[0].spent = 0
+                    finish_cooking(mut t, i, mut f)
+                    changed = true
+                }
+            } else {
+                f.slot[0].spent = 0
+            }
+        } else {
+            f.slot[0].spent = 0
+        }
+    } else if f.view().spent > 0 {
+        let most = if f.view().total > 0 { f.view().total } else { 0 }
+        f.slot[0].spent = clamp_int(f.view().spent - 2, 0, most)
+        sleeps = false
+    }
+    if lit || f.view().spent > 0 { sleeps = false }
+    t.keep_furnace(i, move f)
+    if !drops.is_empty() { drop_stack(mut l, p, move drops) }
+    if changed { t.touch(i) }
+    if was_lit != lit {
+        changed = true
+        state = with_flag(d, state, "lit", lit)
+        let _ = tell_state(mut l, mut t, p, state, 3)
+        if !t.holds(i, p) { return true }
+    }
+    if changed { tell_changed(mut l, mut t, p, state) }
+    sleeps
+}
+
+/// `canBurn`: whether the output slot has room for the result.
+@overflow(wrap)
+fn Tiles.furnace_room(t: Tiles, i: u32, result: mcslot.ItemStack) -> bool {
+    let .Some(out) = t.cells[i.to_u64()].e.item(2) else { return true }
+    if !same_items(out, result) { return false }
+    let most = t.facts.max_stack(result)
+    out.count + result.count <= (if most < 99 { most } else { 99 })
+}
+
+/// Uses up one item of a slot; what remains of it takes its place, or is given back to be dropped.
+fn use_one<L: Level>(mut l: L, mut t: Tiles, i: u32, slot: u64) -> mcslot.ItemStack {
+    let c = i.to_u64()
+    let left = Level.remainder(l, t.cells[c].e.items[slot].item_id)
+    let _ = t.cells[c].e.items[slot].split(1)
+    if move left is .Some(s) {
+        if t.cells[c].e.items[slot].is_empty() { t.cells[c].e.items[slot] = move s } else { return s }
+    }
+    mcslot.ItemStack.empty()
+}
+
+/// `burn`, `getTotalCookTime` and `setRecipeUsed`.
+@overflow(wrap)
+fn finish_cooking(mut t: Tiles, i: u32, mut f: Box<Furnace>) {
+    let c = i.to_u64()
+    let speed = f.view().speed
+    let known: Option<Cooked> = std.mem.take(mut f.slot[0].recipe)
+    let .Some(r) = move known else { return }
+    f.slot[0].total = cook_time(r.time, speed)
+    if t.cells[c].e.item(2) is .None {
+        t.cells[c].e.set_item(2, r.result.clone())
+    } else {
+        t.cells[c].e.items[2].count += r.result.count
+    }
+    let wet = t.cells[c].e.items[0].item_id == t.facts.wet_sponge
+    if wet && t.cells[c].e.item(1) is .Some(s) && s.item_id == t.facts.bucket {
+        t.cells[c].e.set_item(1, mcslot.ItemStack.new(t.facts.water_bucket, 1))
+    }
+    let _ = t.cells[c].e.items[0].split(1)
+    let at: Option<u64> = .None
+    for k in 0..f.view().used.len() { if f.view().used[k].0 == r.recipe { at = .Some(k) } }
+    if at is .Some(k) {
+        f.slot[0].used[k].1 = f.view().used[k].1.wrapping_add(1)
+    } else {
+        f.slot[0].used.push((r.recipe.clone(), 1))
+    }
+    if t.cells[c].e.items[0].is_empty() { f.slot[0].known = false } else { f.slot[0].recipe = .Some(move r) }
+}
+
+/// `CampfireBlockEntity.cookTick` and `cooldownTick`.
+@overflow(wrap)
+fn tick_campfire<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let c = i.to_u64()
+    let p = t.cells[c].e.pos
+    let state = t.cells[c].e.state
+    let lit = (t.facts.bits_of(state) & ON) != 0
+    let fire = Campfire {}
+    let data = std.mem.take(mut t.cells[c].e.data)
+    if move data is .Campfire(x) { fire = x.take() }
+    let changed = false
+    for slot in 0..4u64 {
+        if !lit {
+            if fire.spent[slot] > 0 {
+                changed = true
+                fire.spent[slot] = clamp_int(fire.spent[slot] - 2, 0, if fire.total[slot] > 0 { fire.total[slot] } else { 0 })
+            }
+            continue
+        }
+        if t.cells[c].e.item(slot) is .None { continue }
+        changed = true
+        fire.spent[slot] = fire.spent[slot].wrapping_add(1)
+        if fire.spent[slot] < fire.total[slot] { continue }
+        let cooked: Option<Cooked> = if t.cells[c].e.item(slot) is .Some(s) { Level.cook(mut l, .Campfire, s) } else { .None }
+        let old = t.cells[c].e.swap_item(slot, mcslot.ItemStack.empty())
+        let result = if move cooked is .Some(r) { r.result.clone() } else { old }
+        t.cells[c].e.data = .Campfire(Box.new(fire.clone()))
+        t.touch(i)
+        drop_stack(mut l, p, move result)
+        Level.send(mut l, p)
+        tell_event(mut l, mut t, p, "block_change", state)
+        if !t.holds(i, p) { return true }
+    }
+    t.cells[c].e.data = .Campfire(Box.new(fire))
+    if changed { tell_changed(mut l, mut t, p, state) }
+    !changed
+}
+
+/// `BrewingStandBlockEntity.isBrewable`.
+fn brewable<L: Level>(mut l: L, t: Tiles, i: u32) -> bool {
+    let c = i.to_u64()
+    let .Some(reagent) = t.cells[c].e.item(INGREDIENT_SLOT) else { return false }
+    if !Level.is_reagent(l, reagent) { return false }
+    for slot in 0..3u64 { if t.cells[c].e.item(slot) is .Some(s) { if Level.brew(mut l, s, reagent) is .Some(_) { return true } } }
+    false
+}
+
+/// `BrewingStandBlockEntity.serverTick`.
+@overflow(wrap)
+fn tick_brewing<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let c = i.to_u64()
+    let p = t.cells[c].e.pos
+    let state = t.cells[c].e.state
+    let b = Brewing {}
+    let data = std.mem.take(mut t.cells[c].e.data)
+    if move data is .Brewing(x) { b = x.take() }
+    let changed = false
+    let sleeps = true
+    if b.fuel <= 0 {
+        let fuel: Option<(i32, f32)> = if t.cells[c].e.item(4) is .Some(s) && has(s, BREWING_FUEL) { Level.brew_fuel(mut l, p, state, s) } else { .None }
+        if fuel is .Some(got) {
+            b.fuel = got.0
+            b.fuel_total = got.0
+            b.speed = got.1
+            let rest = use_one(mut l, mut t, i, 4)
+            if !rest.is_empty() { drop_stack(mut l, p, move rest) }
+            changed = true
+        }
+    }
+    let ready = brewable(mut l, t, i)
+    if b.time > 0 {
+        sleeps = false
+        b.time -= 1
+        if b.time == 0 && ready {
+            finish_brew(mut l, mut t, i)
+        } else if !ready || !(t.cells[c].e.item(INGREDIENT_SLOT) is .Some(s) && s.item_id == b.ingredient) {
+            b.time = 0
+        }
+        changed = true
+    } else if ready && b.fuel > 0 {
+        b.fuel -= 1
+        b.time = at_speed(400, if b.speed > 0.0f32 { b.speed } else { 1.0f32 })
+        b.total = b.time
+        b.ingredient = if t.cells[c].e.item(INGREDIENT_SLOT) is .Some(s) { s.item_id } else { 0 }
+        changed = true
+    }
+    let bottles: u8 = 0
+    for slot in 0..3u8 { if t.cells[c].e.item(slot.to_u64()) is .Some(_) { bottles |= 1u8 << slot } }
+    let show = b.shown != bottles
+    b.shown = bottles
+    t.cells[c].e.data = .Brewing(Box.new(b))
+    if changed {
+        t.touch(i)
+        tell_changed(mut l, mut t, p, state)
+        if !t.holds(i, p) { return true }
+    }
+    if show {
+        for slot in 0..3u8 { state = with_flag(d, state, "has_bottle_$slot", (bottles >> slot) & 1 == 1) }
+        let _ = tell_state(mut l, mut t, p, state, 2)
+    }
+    sleeps && !changed
+}
+
+/// `doBrew`.
+fn finish_brew<L: Level>(mut l: L, mut t: Tiles, i: u32) {
+    let c = i.to_u64()
+    let p = t.cells[c].e.pos
+    for slot in 0..3u64 {
+        let made: Option<mcslot.ItemStack> = .None
+        if t.cells[c].e.item(slot) is .Some(s) {
+            if t.cells[c].e.item(INGREDIENT_SLOT) is .Some(r) { made = Level.brew(mut l, s, r) }
+        }
+        if move made is .Some(s) { t.cells[c].e.set_item(slot, move s) }
+    }
+    let rest = use_one(mut l, mut t, i, INGREDIENT_SLOT)
+    if !rest.is_empty() { drop_stack(mut l, p, move rest) }
+    Level.level_event(mut l, 1035, p, 0)
+}
+
+/// `CrafterBlockEntity.serverTick`.
+fn tick_crafter<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let c = i.to_u64()
+    let data = std.mem.take(mut t.cells[c].e.data)
+    let ticks = -1
+    if move data is .Crafter(x) {
+        ticks = x.view().ticks.wrapping_sub(1)
+        if ticks >= 0 { x.slot[0].ticks = ticks }
+        t.cells[c].e.data = .Crafter(move x)
+    }
+    if ticks == 0 {
+        let p = t.cells[c].e.pos
+        let state = with_flag(d, t.cells[c].e.state, "crafting", false)
+        let _ = tell_state(mut l, mut t, p, state, 3)
+    }
+    ticks <= 0
+}
+
+/// An item goes into a slot of a crafter, which opens it if it was closed.
+fn Tiles.enable_slot(mut t: Tiles, i: u32, slot: u64) {
+    let c = i.to_u64()
+    let data = std.mem.take(mut t.cells[c].e.data)
+    if move data is .Crafter(x) {
+        x.slot[0].disabled &= ~(1u16 << slot.to_u16())
+        t.cells[c].e.data = .Crafter(move x)
+    }
+}

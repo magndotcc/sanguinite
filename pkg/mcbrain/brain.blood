@@ -1,0 +1,341 @@
+// The brain's tick: old memories go, sensors look, behaviours start, run and stop, in vanilla's
+// order and with its random draws.
+namespace mcbrain
+
+/// Whether memories are there, or known and not there, as two masks ask.
+@inline
+priv fn ready(es: mcentity.Entities, i: u64, need: u64, lack: u64) -> bool {
+    let there = es.cold[i].brain.present
+    return need & ~there == 0 && lack & (there | ~es.cold[i].brain.ints[INT_KNOWN].to_u64()) == 0
+}
+
+/// `Provider.makeBrain`: a brain with a plan and what it remembers already, if anything. Draws the
+/// sensors' first waits from the mob's own random source.
+priv fn install<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, plan: u16) {
+    let k = (plan - 1).to_u64()
+    let family = w.plans().list[k].family.to_u64()
+    es.cold[i].brain.plan = plan
+    if es.cold[i].brain.index.len() != MEMORY_TYPES {
+        es.cold[i].brain.index = [255u8 for _ in 0..MEMORY_TYPES]
+        es.cold[i].brain.memories = [mcentity.Memory {} for _ in 0..64]
+        es.cold[i].brain.crowds = [Vec.new<mcentity.Handle>() for _ in 0..CROWDS]
+        es.cold[i].brain.places = [Vec.new<(i32, i32, i32)>() for _ in 0..PLACES]
+        es.cold[i].brain.ints = [0i64 for _ in 0..INTS]
+        es.cold[i].brain.ints[INT_BY] = pack(mcentity.NO_HANDLE)
+    }
+    let known = w.plans().list[k].known
+    for m in 0..MEMORY_TYPES {
+        let s = w.plans().slots[family][m]
+        es.cold[i].brain.index[m] = if s != 255 && known >> s.to_u64() & 1 != 0 { s } else { 255 }
+    }
+    es.cold[i].brain.ints[INT_KNOWN] = known.to_i64()
+    let keep = known & w.plans().saved[family]
+    forget_slots(mut es, i, ~keep)
+    es.cold[i].brain.sensors.clear()
+    for s in 0..w.plans().list[k].senses.len() {
+        let rate = w.plans().list[k].senses[s].rate
+        let first = es.hot[i].random.below(rate)
+        es.cold[i].brain.sensors.push(first)
+    }
+    es.cold[i].brain.fallback = A_IDLE
+    es.cold[i].brain.active = (1u32 << A_CORE.to_u32()) | (1u32 << A_IDLE.to_u32())
+    es.cold[i].brain.scheduled_at = -9999
+    if es.cold[i].brain.ints[INT_THINKING] != 0 { es.cold[i].brain.ints[INT_FRESH] = 1 } else { fresh_doings(mut es, mut w, mut env, i) }
+}
+
+/// Behaviours as they are when new: nothing runs, gates have their first order.
+priv fn fresh_doings<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let k = (es.cold[i].brain.plan - 1).to_u64()
+    let count = w.plans().list[k].nodes.len()
+    es.cold[i].brain.doings.clear()
+    for n in 0..count {
+        let node = w.plans().list[k].nodes[n]
+        let d = mcentity.Doing {}
+        if node.shuffled { d.a = mcentity.JavaRandom.of(w.gate_seed()).seed }
+        es.cold[i].brain.doings.push(d)
+    }
+    for n in 0..count {
+        let node = w.plans().list[k].nodes[n]
+        for q in 0..node.count {
+            let kid = w.plans().list[k].kids[(node.first + q).to_u64()]
+            let slot = w.plans().list[k].kids[(node.first + q).to_u64()].to_u64()
+            es.cold[i].brain.doings[slot].at = kid.to_u16()
+        }
+    }
+    es.cold[i].brain.ints[INT_FRESH] = 0
+    es.cold[i].brain.ints.truncate(INTS)
+    for q in 0..RUN_WORDS { es.cold[i].brain.ints[INT_RUN + q] = 0 }
+}
+
+/// Gives a mob another plan, or the same anew: `refreshBrain`. What runs stops; memories that are
+/// saved stay. Behaviours of the old brain that were still to have their turn this tick get it.
+pub fn renew<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, plan: u16) {
+    stop_all(mut es, mut w, mut env, i)
+    if es.cold[i].brain.ints[INT_THINKING] != 0 && es.cold[i].brain.ints[INT_FRESH] == 0 { es.cold[i].brain.ints[INT_FROZEN] = es.cold[i].brain.active.to_i64() }
+    install(mut es, mut w, mut env, i, plan)
+}
+
+/// `Brain.stopAll`.
+pub fn stop_all<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    if es.cold[i].brain.plan == 0 || es.cold[i].brain.ints[INT_FRESH] != 0 { return }
+    let now = w.game_time()
+    let k = (es.cold[i].brain.plan - 1).to_u64()
+    for q in 0..RUN_WORDS {
+        let left = es.cold[i].brain.ints[INT_RUN + q].to_u64()
+        while left != 0 {
+            let t = q * 64 + left.trailing_zeros()
+            left &= left - 1
+            let node = w.plans().list[k].tops[t].node.to_u64()
+            do_stop(mut es, mut w, mut env, i, now, k, node)
+        }
+        es.cold[i].brain.ints[INT_RUN + q] = 0
+    }
+}
+
+/// `Brain.tick`.
+pub fn think<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    if es.cold[i].brain.plan == 0 { return }
+    let me = es.at(i)
+    let now = w.game_time()
+    let k = (es.cold[i].brain.plan - 1).to_u64()
+    es.cold[i].brain.ints[INT_THINKING] = 1
+    follow_tracked(mut es, i)
+    forget_old(mut es, i)
+    for s in 0..es.cold[i].brain.sensors.len() {
+        es.cold[i].brain.sensors[s] -= 1
+        if es.cold[i].brain.sensors[s] > 0 { continue }
+        let sense = w.plans().list[k].senses[s]
+        es.cold[i].brain.sensors[s] = sense.rate
+        w.set_sight_range(mcentity.attr(es, i, mcentity.ATTR_FOLLOW_RANGE))
+        feel(mut es, mut w, mut env, i, sense.kind, s)
+    }
+    start_idle(mut es, mut w, mut env, i, now, k)
+    let runs: [u64; 3] = [0u64; 3]
+    for q in 0..RUN_WORDS { runs[q] = es.cold[i].brain.ints[INT_RUN + q].to_u64() }
+    for q in 0..RUN_WORDS {
+        let left = runs[q]
+        while left != 0 {
+            let bit = left & (0u64.wrapping_sub(left))
+            let t = q * 64 + left.trailing_zeros()
+            left &= left - 1
+            let node = w.plans().list[k].tops[t].node.to_u64()
+            tick_or_stop(mut es, mut w, mut env, i, now, k, node)
+            if !es.cold[i].brain.doings[node].running { es.cold[i].brain.ints[INT_RUN + q] = (es.cold[i].brain.ints[INT_RUN + q].to_u64() & ~bit).to_i64() }
+        }
+    }
+    if !es.is_alive(me) { return }
+    es.cold[i].brain.ints[INT_THINKING] = 0
+    if es.cold[i].brain.ints[INT_FRESH] != 0 { fresh_doings(mut es, mut w, mut env, i) }
+}
+
+/// The active activities as the brain that is thinking has them.
+@inline
+priv fn active_now(es: mcentity.Entities, i: u64) -> u32 { return if es.cold[i].brain.ints[INT_FRESH] != 0 { es.cold[i].brain.ints[INT_FROZEN].to_u32() } else { es.cold[i].brain.active } }
+
+/// `startEachNonRunningBehavior`.
+priv fn start_idle<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, now: i64, k: u64) {
+    let active = active_now(es, i)
+    let list = run_list(active)
+    let at: u64 = 0
+    while at < w.plans().list[k].runs[list].len() {
+        let t = w.plans().list[k].runs[list][at].to_u64()
+        at += 1
+        let top = w.plans().list[k].tops[t]
+        if !ready(es, i, top.need, top.lack) || top.act & active == 0 { continue }
+        let node = top.node.to_u64()
+        if es.cold[i].brain.doings[node].running { continue }
+        let _ = try_start(mut es, mut w, mut env, i, now, k, node)
+        if es.cold[i].brain.doings[node].running { es.cold[i].brain.ints[INT_RUN + t / 64] = (es.cold[i].brain.ints[INT_RUN + t / 64].to_u64() | 1u64 << (t % 64)).to_i64() }
+        let after = active_now(es, i)
+        if after == active { continue }
+        // Another activity: go on after this place in the order, with its behaviours.
+        active = after
+        list = run_list(active)
+        at = 0
+        while at < w.plans().list[k].runs[list].len() && w.plans().list[k].runs[list][at].to_u64() <= t { at += 1 }
+    }
+}
+
+/// The activity whose list of behaviours is walked: the one active beside the core.
+priv fn run_list(active: u32) -> u64 {
+    let other = active & ~(1u32 << A_CORE.to_u32())
+    return if other == 0 { A_CORE.to_u64() } else { other.trailing_zeros().to_u64() }
+}
+
+/// `BehaviorControl.tryStart`.
+priv fn try_start<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, now: i64, k: u64, node: u64) -> bool {
+    let n = w.plans().list[k].nodes[node]
+    if !ready(es, i, n.need, n.lack) || n.when != 0 && !own_condition(mut es, mut w, mut env, i, n.when) { return false }
+    match n.style {
+        SHOT => {
+            let yes = if n.kind == DO_TRIGGER_ONE { trigger_one(mut es, mut w, mut env, i, now, k, node, n) } else { trigger(mut es, mut w, mut env, i, now, n, node) }
+            if yes { es.cold[i].brain.doings[node].running = true }
+            return yes
+        }
+        IDLE_FOR => {
+            es.cold[i].brain.doings[node].running = true
+            es.cold[i].brain.doings[node].end = now + (n.min + env.random.below(n.max + 1 - n.min)).to_i64()
+            return true
+        }
+        GATE => {
+            es.cold[i].brain.doings[node].running = true
+            if n.shuffled { shuffle(mut es, mut w, mut env, i, k, node, n) }
+            for q in 0..n.count {
+                let kid = child(es, w, i, k, n, q)
+                if es.cold[i].brain.doings[kid].running { continue }
+                if try_start(mut es, mut w, mut env, i, now, k, kid) && !n.all { break }
+            }
+            return true
+        }
+        _ => {
+            if !can_start(mut es, mut w, mut env, i, now, n, node) { return false }
+            es.cold[i].brain.doings[node].running = true
+            es.cold[i].brain.doings[node].end = now + (n.min + env.random.below((n.max - n.min).wrapping_add(1))).to_i64()
+            start(mut es, mut w, mut env, i, now, n, node)
+            return true
+        }
+    }
+}
+
+/// `Trigger.trigger` of a one-shot that stands alone or in a trigger gate: its conditions, then what it does.
+priv fn trigger_one<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, now: i64, k: u64, node: u64, n: Node) -> bool {
+    if n.shuffled { shuffle(mut es, mut w, mut env, i, k, node, n) }
+    for q in 0..n.count {
+        let kid = child(es, w, i, k, n, q)
+        let c = w.plans().list[k].nodes[kid]
+        if ready(es, i, c.need, c.lack) && (c.when == 0 || own_condition(mut es, mut w, mut env, i, c.when)) && trigger(mut es, mut w, mut env, i, now, c, kid) && !n.all { break }
+    }
+    return true
+}
+
+/// The child that stands at a place of a gate's present order.
+priv fn child<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, i: u64, k: u64, n: Node, q: u32) -> u64 {
+    let slot = w.plans().list[k].kids[(n.first + q).to_u64()].to_u64()
+    return es.cold[i].brain.doings[slot].at.to_u64()
+}
+
+/// `ShufflingList.shuffle`: a random weight for each, then a stable sort.
+priv fn shuffle<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, k: u64, node: u64, n: Node) {
+    let random = mcentity.JavaRandom { seed: es.cold[i].brain.doings[node].a }
+    for q in 0..n.count {
+        let kid = child(es, w, i, k, n, q)
+        let weight = weight_of(w, k, n, kid)
+        let r = random.next_float()
+        es.cold[i].brain.doings[kid].weight = if weight == 1 { -r.to_f64() } else { -mcphys.jvm_pow(r.to_f64(), (1.0f32 / weight.to_f32()).to_f64()) }
+    }
+    es.cold[i].brain.doings[node].a = random.seed
+    let q: u32 = 1
+    while q < n.count {
+        let kid = child(es, w, i, k, n, q)
+        let mine = es.cold[i].brain.doings[kid].weight
+        let p = q
+        while p > 0 {
+            let before = child(es, w, i, k, n, p - 1)
+            if es.cold[i].brain.doings[before].weight <= mine { break }
+            place(mut es, w, i, k, n, p, before)
+            p -= 1
+        }
+        place(mut es, w, i, k, n, p, kid)
+        q += 1
+    }
+}
+
+priv fn place<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, i: u64, k: u64, n: Node, q: u32, kid: u64) {
+    let slot = w.plans().list[k].kids[(n.first + q).to_u64()].to_u64()
+    es.cold[i].brain.doings[slot].at = kid.to_u16()
+}
+
+priv fn weight_of<W: mcentity.World + mcphys.BlockAccess + Host>(w: W, k: u64, n: Node, kid: u64) -> i32 {
+    for q in 0..n.count { if w.plans().list[k].kids[(n.first + q).to_u64()].to_u64() == kid { return w.plans().list[k].weights[(n.first + q).to_u64()] } }
+    return 1
+}
+
+/// `BehaviorControl.tickOrStop`.
+priv fn tick_or_stop<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, now: i64, k: u64, node: u64) {
+    let n = w.plans().list[k].nodes[node]
+    match n.style {
+        SHOT => { es.cold[i].brain.doings[node].running = false }
+        IDLE_FOR => { if now > es.cold[i].brain.doings[node].end { es.cold[i].brain.doings[node].running = false } }
+        GATE => {
+            for q in 0..n.count {
+                let kid = child(es, w, i, k, n, q)
+                if es.cold[i].brain.doings[kid].running { tick_or_stop(mut es, mut w, mut env, i, now, k, kid) }
+            }
+            for q in 0..n.count { if es.cold[i].brain.doings[child(es, w, i, k, n, q)].running { return } }
+            do_stop(mut es, mut w, mut env, i, now, k, node)
+        }
+        _ => {
+            if (n.endless || now <= es.cold[i].brain.doings[node].end) && can_go_on(mut es, mut w, mut env, i, now, n, node) { tick(mut es, mut w, mut env, i, now, n, node) } else { do_stop(mut es, mut w, mut env, i, now, k, node) }
+        }
+    }
+}
+
+/// `BehaviorControl.doStop`.
+priv fn do_stop<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, now: i64, k: u64, node: u64) {
+    let n = w.plans().list[k].nodes[node]
+    es.cold[i].brain.doings[node].running = false
+    if n.style == LONG { stop(mut es, mut w, mut env, i, now, n, node) }
+    if n.style != GATE { return }
+    for q in 0..n.count {
+        let kid = child(es, w, i, k, n, q)
+        if es.cold[i].brain.doings[kid].running { do_stop(mut es, mut w, mut env, i, now, k, kid) }
+    }
+    forget_slots(mut es, i, n.erase)
+}
+
+// ---- activities ----
+
+/// Whether an activity is active.
+pub fn is_active(es: mcentity.Entities, i: u64, a: u8) -> bool { return es.cold[i].brain.active >> a.to_u32() & 1 != 0 }
+
+/// The active activity beside the core.
+pub fn activity_of(es: mcentity.Entities, i: u64) -> Option<u8> {
+    let other = es.cold[i].brain.active & ~(1u32 << A_CORE.to_u32())
+    return if other == 0 { .None } else { .Some(other.trailing_zeros().to_u8()) }
+}
+
+priv fn can_do<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, i: u64, a: u8) -> bool {
+    let act = w.plans().list[(es.cold[i].brain.plan - 1).to_u64()].acts[a.to_u64()]
+    return act.exists && ready(es, i, act.need, act.lack)
+}
+
+priv fn set_activity<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, i: u64, a: u8) {
+    if is_active(es, i, a) { return }
+    let left = es.cold[i].brain.active
+    while left != 0 {
+        let old = left.trailing_zeros().to_u64()
+        left &= left - 1
+        forget_slots(mut es, i, w.plans().list[(es.cold[i].brain.plan - 1).to_u64()].acts[old].erase)
+    }
+    es.cold[i].brain.active = (1u32 << A_CORE.to_u32()) | (1u32 << a.to_u32())
+}
+
+/// `setActiveActivityIfPossible`: the default one when its needs are not met.
+pub fn try_activity<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, i: u64, a: u8) {
+    let to = if can_do(es, w, i, a) { a } else { es.cold[i].brain.fallback }
+    set_activity(mut es, w, i, to)
+}
+
+pub fn default_activity<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, i: u64) {
+    let to = es.cold[i].brain.fallback
+    set_activity(mut es, w, i, to)
+}
+
+/// `setActiveActivityToFirstValid`.
+pub fn first_activity<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, i: u64, list: [u8]) {
+    for a in list {
+        if can_do(es, w, i, a) {
+            set_activity(mut es, w, i, a)
+            return
+        }
+    }
+}
+
+/// `updateActivityFromSchedule`: at most once in 20 ticks.
+pub fn follow_schedule<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, w: W, i: u64) {
+    let now = w.game_time()
+    if now - es.cold[i].brain.scheduled_at <= 20 { return }
+    es.cold[i].brain.scheduled_at = now
+    let a = if es.hot[i].type_id == mcentity.TYPE_VILLAGER { w.villager_activity(mcentity.is_baby(es, i), es.hot[i].x, es.hot[i].y, es.hot[i].z) } else { A_IDLE }
+    if !is_active(es, i, a) { try_activity(mut es, w, i, a) }
+}

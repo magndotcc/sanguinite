@@ -1,0 +1,201 @@
+// What several tests share: a world to save into, vanilla's chunks, and comparison.
+namespace mcsave
+
+struct Game {
+    d: mcdata.Dataset
+    facts: mcchunk.Facts
+}
+
+fn game() -> Game needs { std.sys.Fs } fails { std.Malformed } {
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat") catch { _ => fail std.Malformed { at: 0 } }
+    let facts = mcchunk.Facts.new(d, 68) catch { _ => fail std.Malformed { at: 1 } }
+    Game { d, facts }
+}
+
+fn names_for(g: Game, format: Format) -> Names fails { std.Malformed } {
+    Names.new(g.d, [], format, .Some("minecraft:noise")) ?? fail std.Malformed { at: 2 }
+}
+
+fn vanilla_levels() -> Vec<LevelSpec> {
+    let out: Vec<LevelSpec> = []
+    for (path, dimension) in [("overworld", mcworld.Dimension.Overworld), ("the_nether", .Nether), ("the_end", .End)] {
+        out.push(LevelSpec { ns: "minecraft", path: path.clone(), dimension, min_section: dimension.min_y() >> 4, sections: dimension.section_count().to_i32(), sky_light: path != "the_nether" })
+    }
+    out
+}
+
+fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+fn open_store(g: Game, universe: str, options: StoreOptions, levels: Vec<LevelSpec>) -> Store needs { std.sys.Fs } fails { std.Malformed } {
+    let lines: Vec<mcanvil.LogLine> = []
+    let folder = match mcanvil.WorldFolder.open(universe, "w", mut lines) {
+        .Ok(f) => f,
+        .Err(why) => {
+            dbg("can't open: $why")
+            fail std.Malformed { at: 3 }
+        },
+    }
+    match move Store.new(move folder, names_for(g, options.format)?, options, levels, test_key()) {
+        .Ok(s) => s,
+        .Err(why) => {
+            dbg("no store: $why")
+            fail std.Malformed { at: 4 }
+        },
+    }
+}
+
+/// Runs `body` on the world `w` in `universe`, and closes it whatever happens.
+fn with_store<T>(g: Game, universe: str, options: StoreOptions, body: |Store| -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { TestFailed, E } {
+    let s = open_store(g, universe, options, vanilla_levels()) catch { _ => fail bad("the store didn't open") }
+    defer close_shown(move s)
+    body(s)?
+}
+
+/// The same with other dimensions.
+fn with_levels<T>(g: Game, universe: str, options: StoreOptions, levels: Vec<LevelSpec>, body: |Store| -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { TestFailed, E } {
+    let s = open_store(g, universe, options, levels) catch { _ => fail bad("the store didn't open") }
+    defer close_shown(move s)
+    body(s)?
+}
+
+fn close_shown(move s: Store) needs { std.sys.Fs } {
+    let lines: Vec<mcanvil.LogLine> = []
+    s.close(mut lines)
+    show(lines, 5)
+}
+
+struct TestFailed { why: str }
+
+/// A failure that is seen: the test runner doesn't show what an error holds.
+fn bad(why: str) -> TestFailed {
+    let _ = dbg("$why")
+    TestFailed { why: why.clone() }
+}
+
+/// The fixture files of mcstore, which vanilla's classes wrote. Missing ones fail the test.
+fn fixture(name: str) -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/bmc-ref/fixtures"
+    mcanvil.path_join(dir, name)
+}
+
+/// The loaded chunk as the running game would save it, with nothing changed.
+fn again(g: Game, c: LoadedChunk) -> ChunkSave {
+    let state = ChunkState {
+        game_time: c.rest.last_update, inhabited_time: c.rest.inhabited_time, light_correct: c.rest.light_correct,
+        block_ticks: c.block_ticks.clone(), fluid_ticks: c.fluid_ticks.clone(),
+    }
+    for b in c.block_entities { state.block_entities.push(b.save(g.d)) }
+    ChunkSave.of(c.chunk, c.rest, move state)
+}
+
+fn nbt_of(names: Names, mut w: Worker, c: ChunkSave) -> mcnbt.Compound fails { TestFailed } {
+    try {
+        w.bytes.clear()
+        w.writer.write_chunk(names.anvil, c.chunk, c.rest, mut w.bytes)?
+        compound_of(w.bytes.view_of())?
+    } catch { mcanvil.ChunkError { exception, message } => fail bad("$exception: $message") }
+}
+
+/// A chunk's NBT with sky light in every section, as vanilla's engine reads what is saved: a
+/// section without any has the lowest layer of the one above, or 15 with none above.
+fn full_sky(chunk: mcnbt.Compound) -> mcnbt.Compound {
+    let out = chunk.clone()
+    let .Some(.List(sections)) = out.remove("sections") else { return out }
+    let done: Vec<mcnbt.Tag> = []
+    let above: Vec<i8> = Vec.filled(2048, -1i8)
+    // Sections are saved from the lowest up.
+    let i = sections.len()
+    while i > 0 {
+        i -= 1
+        let .Compound(s) = sections[i] else { continue }
+        let section = s.clone()
+        if section.get("SkyLight") is .Some(.ByteArray(b)) { above = b.clone() } else {
+            let layer: Vec<i8> = []
+            for k in 0..2048u64 { layer.push(above[k % 128]) }
+            section.put_byte_array("SkyLight", layer)
+        }
+        done.push(.Compound(move section))
+    }
+    done.reverse()
+    out.put_list("sections", move done)
+    out
+}
+
+/// A chunk's NBT with its block entities in order of their places: vanilla saves them in the order
+/// of a hash set, which says nothing.
+fn in_order(chunk: mcnbt.Compound) -> mcnbt.Compound {
+    let out = chunk.clone()
+    let .Some(.List(list)) = out.remove("block_entities") else { return out }
+    let left: Vec<mcnbt.Tag> = list.clone()
+    let done: Vec<mcnbt.Tag> = []
+    while !left.is_empty() {
+        let first: u64 = 0
+        for i in 1..left.len() { if place_key(left[i]) < place_key(left[first]) { first = i } }
+        done.push(left[first].clone())
+        left.swap(first, left.len() - 1)
+        left.truncate(left.len() - 1)
+    }
+    out.put_list("block_entities", move done)
+    out
+}
+
+fn place_key(t: mcnbt.Tag) -> i64 {
+    let .Compound(c) = t else { return 0 }
+    ((c.get_int("y") ?? 0).to_i64() + 4096) * 1048576 + (c.get_int("z") ?? 0).to_i64() * 1024 + (c.get_int("x") ?? 0).to_i64()
+}
+
+/// Where two compounds first differ, or nothing.
+fn difference(a: mcnbt.Tag, b: mcnbt.Tag, at: str) -> str {
+    match (a, b) {
+        (.Compound(x), .Compound(y)) => {
+            for e in x.entries() {
+                let .Some(other) = y.get(e.key) else { return "$at/${e.key} is only in the first" }
+                let inner = difference(e.value, other, "$at/${e.key}")
+                if inner != "" { return inner }
+            }
+            for e in y.entries() { if !x.contains(e.key) { return "$at/${e.key} is only in the second" } }
+            ""
+        },
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return "$at has ${x.len()} and ${y.len()} entries" }
+            for i in 0..x.len() {
+                let inner = difference(x[i], y[i], "$at[$i]")
+                if inner != "" { return inner }
+            }
+            ""
+        },
+        (.LongArray(x), .LongArray(y)) => if x == y { "" } else { "$at, ${x.len()} and ${y.len()} longs, differs" },
+        (.ByteArray(x), .ByteArray(y)) => if x == y { "" } else { "$at, ${x.len()} and ${y.len()} bytes, differs" },
+        _ => if a.to_snbt() == b.to_snbt() { "" } else { "$at is ${short(a.to_snbt())} and ${short(b.to_snbt())}" },
+    }
+}
+
+fn short(text: str) -> str { if text.len() > 160 { "${text[0..160]}..." } else { text.clone() } }
+
+fn show(lines: Vec<mcanvil.LogLine>, most: u64) { for i in 0..std.num.min(most, lines.len()) { dbg("  log: ${short(lines[i].message)}") } }
+
+/// Where the light of two chunks differs, for a person to read.
+fn light_differences(a: mcnbt.Compound, b: mcnbt.Compound) -> str {
+    let (.Some(.List(x)), .Some(.List(y))) = (full_sky(a).get("sections"), full_sky(b).get("sections")) else { return "no sections" }
+    let out: str = ""
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let (.Compound(p), .Compound(q)) = (x[i].clone(), y[i].clone()) else { continue }
+        let (.Some(.ByteArray(l)), .Some(.ByteArray(m))) = (p.get("SkyLight"), q.get("SkyLight")) else { continue }
+        let count: u64 = 0
+        let low = (15u64, 15u64)
+        let high = (0u64, 0u64)
+        let more: u64 = 0
+        for k in 0..4096u64 {
+            let shift = (k % 2 * 4).to_u8()
+            let u = (l[k / 2].to_u8() >> shift) & 15
+            let v = (m[k / 2].to_u8() >> shift) & 15
+            if u == v { continue }
+            count += 1
+            if v > u { more += 1 }
+            low = (std.num.min(low.0, k % 16), std.num.min(low.1, k / 16 % 16))
+            high = (std.num.max(high.0, k % 16), std.num.max(high.1, k / 16 % 16))
+        }
+        if count > 0 { out.push(" section $i: $count cells differ, brighter in the second in $more, x ${low.0}..${high.0}, z ${low.1}..${high.1};") }
+    }
+    out
+}

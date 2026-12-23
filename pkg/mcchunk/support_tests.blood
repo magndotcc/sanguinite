@@ -1,0 +1,234 @@
+// What the pipeline's tests share: a decorator whose order shows, the plain way to make an area, and a
+// number that stands for all of a chunk.
+namespace mcchunk
+
+fn fixtures() -> str needs { std.sys.Env } { "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/bmc-ref/fixtures" }
+
+fn read_fixture(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded("${fixtures()}/$path", 67_108_864)?
+}
+
+/// A maker of some of the vanilla dimensions, by their numbers in `DIMENSIONS`.
+fn test_maker(dims: [u64], features: bool, structures: bool) -> Maker needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, mcgen.BadPacked, mcdata.Error, mcstruct.DataError, NotMade } {
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let pack = mcgen.PackFiles.read_packed(read_fixture("mcgen/mcgen.dat")?.view_of())?
+    let library: Option<mcstruct.Library> = .None
+    if structures { library = .Some(mcstruct.load(read_fixture("mcstruct/structures.dat")?.view_of(), d)?) }
+    let m = Maker.new(d, move library)?
+    m.decorated = features
+    for i in dims { let _ = m.add(pack, d, DIMENSIONS[i], 20261223)? }
+    m
+}
+
+const DIMENSIONS: [str; 3] = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+
+@overflow(wrap)
+fn stir(h: u64, v: u64) -> u64 {
+    let n = (h ^ v) * 0x9E37_79B9_7F4A_7C15
+    n ^ (n >> 29)
+}
+
+/// Writes all over the nine chunks what depends on what is there, so that any other order of two
+/// decorations that meet gives other chunks.
+@derive(Copy)
+struct Scribbler {
+    done: u64
+}
+
+/// Places a chunk gets.
+const SCRIBBLES: u64 = 300
+
+impl Decorator for Scribbler {
+    fn decorate(mut d: Scribbler, m: Maker, dim: u64, mut nine: Vec<Proto>, near: NearStarts, mut changes: Vec<mcstruct.PieceChange>) fails { mcgen.Thrown } {
+        d.done += 1
+        let w: view World = m.worlds[dim]
+        let cx = nine[4].feat.terrain.x
+        let cz = nine[4].feat.terrain.z
+        for i in 0..9 {
+            assert nine[i].feat.terrain.x == cx + (i % 3).to_i32() - 1 && nine[i].feat.terrain.z == cz + (i / 3).to_i32() - 1
+        }
+        let h = stir(w.gen.seed, cx.to_u32().to_u64() << 32 | cz.to_u32().to_u64())
+        let top = if w.height > 128 { 128 } else { w.height }
+        for _ in 0..SCRIBBLES {
+            h = stir(h, 1)
+            let x = (h & 0xFFFF) % 48
+            let z = (h >> 16 & 0xFFFF) % 48
+            let y = (h >> 32 & 0xFFFF).to_i32() % top
+            let one = x / 16 + z / 16 * 3
+            let at = (y.to_u64() << 8) | (z & 15) << 4 | (x & 15)
+            let old = nine[one].feat.terrain.blocks[at]
+            // Lights, leaves, stone and holes: what comes next depends on what was there.
+            h = stir(h, old.to_u64())
+            nine[one].feat.terrain.blocks[at] = SCRIBBLE_STATES[h >> 60]
+            if h >> 56 & 15 == 0 { nine[one].feat.terrain.mark((x & 15).to_i32(), y + w.min_y, (z & 15).to_i32()) }
+        }
+        // What pieces are like by now shows in the blocks, and is changed for those that come after.
+        for i in 0..near.list.len() {
+            for k in 0..near.list[i].starts.len() {
+                let s: view mcstruct.Start = near.list[i].starts[k]
+                for p in 0..s.pieces.len() {
+                    let state = s.pieces[p].state()
+                    h = stir(h, state.flags.to_u64())
+                    let at = (h >> 8 & 0xFF) << 4 | (h & 15)
+                    nine[4].feat.terrain.blocks[at] = SCRIBBLE_STATES[h >> 60]
+                    if h >> 40 & 3 != 0 { continue }
+                    state.flags = (h >> 20).to_u32()
+                    changes.push(mcstruct.PieceChange { structure: s.structure, chunk_x: s.chunk_x, chunk_z: s.chunk_z, piece: p.to_u32(), state: state })
+                }
+            }
+        }
+    }
+}
+
+/// Air, stone, glowstone, water, oak leaves and more, by number.
+const SCRIBBLE_STATES: [u16; 16] = [0, 1, 2, 0, 252, 252, 86, 102, 0, 6877, 6877, 1, 10, 0, 279, 3]
+
+@overflow(wrap)
+fn full_hash(c: mcworld.Chunk, rest: Rest) -> u64 {
+    let h = stir(c.x.to_u32().to_u64(), c.z.to_u32().to_u64())
+    let cells: Vec<u16> = []
+    let levels: Vec<u8> = []
+    for i in 0..c.sections.len() {
+        let s: view mcworld.Section = c.sections[i]
+        s.blocks.decode_into(mut cells)
+        for v in cells { h = stir(h, v.to_u64()) }
+        s.biomes.decode_into(mut cells)
+        for v in cells { h = stir(h, v.to_u64()) }
+        h = stir(h, s.non_air_count.to_u64() << 48 | s.fluid_count.to_u64() << 32 | s.ticking_count.to_u64() << 16 | s.ticking_fluid_count.to_u64())
+        c.block_light[i].unpack_into(mut levels)
+        for v in levels { h = stir(h, v.to_u64()) }
+        c.sky_light[i].unpack_into(mut levels)
+        for v in levels { h = stir(h, v.to_u64()) }
+        for v in rest.extras.marks[i] { h = stir(h, v.to_u64()) }
+    }
+    for kind in [1i32, 3, 4, 5] {
+        for x in 0i32..16 {
+            for z in 0i32..16 { h = stir(h, c.heightmaps.get_id(kind, x, z, c.min_y()).to_u32().to_u64()) }
+        }
+    }
+    for t in rest.extras.block_ticks { h = stir(h, t.kind.to_u64() << 32 | stir(t.pos.x.to_u32().to_u64(), t.pos.y.to_u32().to_u64() << 32 | t.pos.z.to_u32().to_u64())) }
+    for t in rest.extras.fluid_ticks { h = stir(h, t.kind.to_u64() << 32 | stir(t.pos.x.to_u32().to_u64(), t.pos.y.to_u32().to_u64() << 32 | t.pos.z.to_u32().to_u64())) }
+    for e in rest.extras.block_entities { h = stir(h, stir(e.pos.x.to_u32().to_u64(), e.pos.y.to_u32().to_u64() << 32 | e.pos.z.to_u32().to_u64()) << 1 | (if e.data.is_some() { 1 } else { 0 })) }
+    h = stir(h, rest.extras.entities.len())
+    for s in rest.starts {
+        h = stir(h, s.structure.to_u64() << 32 | s.references.to_u32().to_u64())
+        for i in 0..s.pieces.len() { h = stir(h, s.pieces[i].state().flags.to_u64()) }
+    }
+    for r in rest.references {
+        h = stir(h, r.structure.to_u64())
+        for k in r.chunks { h = stir(h, k.to_u64()) }
+    }
+    h
+}
+
+/// Chunks made around an area: as far as decorations it can feel reach, and one more.
+const PLAIN_EDGE: i32 = 9
+
+struct PlainArea {
+    x: i32
+    z: i32
+    side: i32
+    chunks: Vec<Option<Proto>>
+}
+
+fn PlainArea.at(a: PlainArea, x: i32, z: i32) -> u64 { ((z - a.z) * a.side + x - a.x).to_u64() }
+
+/// The hashes of `side` by `side` chunks from `x`, `z`, by `x` then `z`, made the plain way: the terrain
+/// of them all, then a whole class of decorations after another, then light over everything at once. It
+/// shares the steps with the pipeline and nothing of the order.
+fn plain_hashes<D: Decorator>(m: Maker, mut d: D, dim: u64, x: i32, z: i32, side: i32) -> Vec<u64> fails { mcgen.Thrown } { plain_in_turn(m, mut d, dim, x, z, side, [])? }
+
+/// `plain_hashes` with the decorations `turns` names, in that order, instead of all of them by class.
+fn plain_in_turn<D: Decorator>(m: Maker, mut d: D, dim: u64, x: i32, z: i32, side: i32, turns: [(i32, i32)]) -> Vec<u64> fails { mcgen.Thrown } {
+    let w: view World = m.worlds[dim]
+    let a = PlainArea { x: x - PLAIN_EDGE, z: z - PLAIN_EDGE, side: side + PLAIN_EDGE * 2, chunks: [] }
+    let gen = mcgen.GenWorker.new()
+    let starter = mcstruct.StartWorker.new()
+    let f = Field.new(0, w.sites.is_some(), m.decorated, false)
+    f.as_asked = turns.len() != 0
+    if m.library is .Some(l) {
+        if w.sites is .Some(s) {
+            for cx in ((a.x - 8) >> 2) << 2..a.x + a.side + 12 {
+                for cz in ((a.z - 8) >> 2) << 2..a.z + a.side + 12 {
+                    let t = f.tile(cx, cz)
+                    let starts = mcstruct.create_starts(l, w.gen, s, mut starter, cx, cz)?
+                    if starts.len() != 0 { f.tiles[t].starts.push(ChunkStarts { x: cx, z: cz, starts: starts }) }
+                }
+            }
+        }
+    }
+    for cz in a.z..a.z + a.side {
+        for cx in a.x..a.x + a.side {
+            let near = f.starts_near(cx, cz, false)
+            let p = Proto { feat: bare_chunk(mcgen.GenChunk.new(cx, cz, w.min_y, w.height)), references: mcstruct.create_references(near, cx, cz), fault: .None }
+            if m.library is .Some(l) { mcstruct.fill_beard(l, near, p.references, cx, cz, mut gen.cx.beard) }
+            w.gen.fill_biomes(mut gen, mut p.feat.terrain)?
+            w.gen.fill_terrain(mut gen, mut p.feat.terrain)?
+            gen.cx.beard.clear()
+            if m.features is .Some(f) { p.feat = mcfeat.FeatChunk.new(std.mem.replace(mut p.feat.terrain, mcgen.GenChunk.new(0, 0, 0, 0)), f.facts) }
+            a.chunks.push(.Some(move p))
+        }
+    }
+    if m.decorated {
+        let line: Vec<(i32, i32)> = []
+        for t in turns { line.push(t) }
+        for rank in 0u8..9 {
+            if turns.len() != 0 { break }
+            for cz in a.z + 1..a.z + a.side - 1 {
+                for cx in a.x + 1..a.x + a.side - 1 {
+                    if rank_of(cx, cz) == rank { line.push((cx, cz)) }
+                }
+            }
+        }
+        for (cx, cz) in line {
+            assert cx > a.x && cz > a.z && cx < a.x + a.side - 1 && cz < a.z + a.side - 1
+            let nine: Vec<Proto> = []
+            for i in 0i32..9 {
+                let at = a.at(cx + i % 3 - 1, cz + i / 3 - 1)
+                if std.mem.replace(mut a.chunks[at], .None) is .Some(p) { nine.push(p) }
+            }
+            let near = f.starts_near(cx, cz, true)
+            let changes: Vec<mcstruct.PieceChange> = []
+            d.decorate(m, dim, mut nine, near, mut changes)?
+            let cell = f.cell(cx, cz)
+            f.note_changes(cell, changes)
+            for p in move nine {
+                let at = a.at(p.feat.terrain.x, p.feat.terrain.z)
+                a.chunks[at] = .Some(move p)
+            }
+        }
+    }
+    let tally = Tally.new()
+    let lent: Vec<Lent> = []
+    for one in move a.chunks {
+        let .Some(p) = move one else { continue }
+        let (s, _) = seal_chunk(m.facts, mut tally, if w.sky { .Overworld } else { .Nether }, move p)
+        lent.push(Lent { cell: 0, held: .Sealed(move s) })
+    }
+    let all = Area.new(move lent)
+    let engine = mcworld.LightEngine.new(w.min_y, w.height, w.sky, m.facts.light.clone())
+    light_area(mut engine, all)
+    let out: Vec<u64> = []
+    for cx in x..x + side {
+        for cz in z..z + side {
+            let .Some(s) = all.at(cx, cz) else { continue }
+            let c = s.chunk.clone()
+            engine.store_chunk(mut c)
+            out.push(full_hash(c, Rest { extras: clone_extras(s.extras), starts: f.own_starts(cx, cz), references: clone_references(s.references) }))
+        }
+    }
+    out
+}
+
+fn made_hash(o: Outcome) -> u64 {
+    match o {
+        .Full { chunk, rest } => full_hash(chunk, rest),
+        .Reached => 1,
+        .Saved => 2,
+        .Flushed => 3,
+        .Failed { why } => {
+            dbg("failed: $why")
+            0
+        },
+    }
+}

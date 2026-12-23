@@ -1,0 +1,366 @@
+// Damaged and cut files: nothing in a world folder may stop the server, and what can still be
+// read or written must be.
+namespace mcanvil
+
+/// Changes one thing about `bytes`: cuts them, or flips, sets, drops or repeats some. `spots` are
+/// the offsets to prefer, if there are any.
+priv fn damaged(bytes: [u8], spots: [u64], mut seed: u64) -> Vec<u8> {
+    let n = bytes.len()
+    let r = sample_random(mut seed)
+    let at = if spots.len() > 0 && r % 4 != 0 { spots[(r >> 8) % spots.len()] } else { (r >> 8) % n }
+    let out: Vec<u8> = Vec.with_capacity(n + 8)
+    let some = std.num.min(1 + (r >> 40) % 8, n - at)
+    match (r >> 4) % 7 {
+        0 => out.push_bytes(bytes[..at]),
+        1 => {
+            out.push_bytes(bytes[..at])
+            out.push_bytes(bytes[at + some..])
+        },
+        2 => {
+            out.push_bytes(bytes[..at + some])
+            out.push_bytes(bytes[at..])
+        },
+        3 => {
+            out.push_bytes(bytes)
+            out[at] = 0xff
+        },
+        4 => {
+            out.push_bytes(bytes)
+            out[at] = ((r >> 48) % 14).to_u8()
+        },
+        _ => {
+            out.push_bytes(bytes)
+            out[at] = out[at] ^ (1u8 << ((r >> 48) % 8).to_u8())
+        },
+    }
+    out
+}
+
+/// Offsets near names, where NBT keeps its kinds and lengths.
+priv fn near_names(bytes: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let last: u64 = 0
+    for i in 0..bytes.len() - 4 {
+        let letters = true
+        for k in 0..4u64 {
+            let c = bytes[i + k]
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') { letters = false }
+        }
+        if !letters { continue }
+        let from = std.num.max(last, if i > 6 { i - 6 } else { 0 })
+        for k in from..std.num.min(i + 12, bytes.len()) { out.push(k) }
+        last = std.num.max(last, i + 12)
+    }
+    out
+}
+
+/// What reading `bytes` through a tag tree gives, which `ChunkReader` must give too.
+priv fn read_by_tags(names: ChunkNames<BlockNames, RegistryNames, RegistryNames, RegistryNames>, bytes: [u8], mut lines: Vec<LogLine>) -> Option<ChunkNbt> fails { ChunkError } {
+    let named = mcnbt.read_named(bytes, CHUNK_QUOTA) catch { e => fail bad_nbt(e) }
+    let root = match move named.tag {
+        .Compound(c) => c,
+        _ => fail ChunkError { exception: "IOException", message: "Root tag must be a named compound tag" },
+    }
+    if !has_status(root) { return .None }
+    check_chunk_version(root)?
+    parse_chunk_any_version(names.blocks, names.biomes, names.statuses, names.fluids, -4, 24, root, mut lines)?
+}
+
+priv fn rewritten(names: ChunkNames<BlockNames, RegistryNames, RegistryNames, RegistryNames>, mut w: ChunkWriter, nbt: Option<ChunkNbt>) -> Option<Vec<u8>> fails { ChunkError } {
+    match nbt {
+        .Some(data) => {
+            let out = std.bytes.Bytes.new()
+            w.write_nbt(names, data, mut out)?
+            .Some(out.view_of().to_vec())
+        },
+        .None => .None,
+    }
+}
+
+/// A chunk of few bytes with something of everything in it.
+priv fn small_chunk_nbt() -> Vec<u8> fails { ChunkError, mcnbt.Error } {
+    let root = match move mcnbt.read_named(nbt_of(sample_chunk(3, -2, 5))?.view_of(), CHUNK_QUOTA)?.tag {
+        .Compound(c) => c,
+        _ => mcnbt.Compound.new(),
+    }
+    let kept: Vec<mcnbt.Tag> = Vec.new()
+    match root.get("sections") {
+        .Some(.List(all)) => { for i in [0u64, 8, 9] { kept.push(all[i].clone()) } },
+        _ => {},
+    }
+    root.put_list("sections", kept)
+    root.put("custom", mcnbt.parse_snbt("{a:[{b:1b},{b:2b}],c:[L;1L,2L]}")?)
+    named_bytes(root)?
+}
+
+priv fn named_bytes(root: mcnbt.Compound) -> Vec<u8> fails { mcnbt.Error } {
+    let out = std.bytes.Bytes.new()
+    mcnbt.write_file(.Compound(root.clone()), mcnbt.WriteOptions { java_order: true }, mut out)?
+    out.view_of().to_vec()
+}
+
+test "a damaged chunk is read, or refused, alike with and without a tag tree" {
+    let names = sample_names()
+    let good = small_chunk_nbt()?
+    let spots = near_names(good.view_of())
+    assert spots.len() > 300
+    let r = ChunkReader.new()
+    let w = ChunkWriter.new()
+    let seed: u64 = 77
+    let refused: u64 = 0
+    let tries: u64 = 4000
+    for i in 0..tries + 200 {
+        // The start is cut at each byte, and then anything goes.
+        let bytes = if i < 200 { good.view_of()[..i].to_vec() } else { damaged(good.view_of(), spots.view_of(), mut seed) }
+        let slow_lines: Vec<LogLine> = Vec.new()
+        let want: Result<Option<Vec<u8>>, ChunkError> = try {
+            let nbt = read_by_tags(names, bytes.view_of(), mut slow_lines)?
+            rewritten(names, mut w, nbt)?
+        }
+        let lines: Vec<LogLine> = Vec.new()
+        let got: Result<Option<Vec<u8>>, ChunkError> = try {
+            let nbt = r.read(names, -4, 24, bytes.view_of(), mut lines)?
+            // Whatever could be read can also be used.
+            if nbt is .Some(n) {
+                let used = try SavedChunk.from_nbt(n.clone(), .Overworld, SAMPLE_FULL, SAMPLE_TERRAIN)
+                if used is .Ok(s) { let _ = s.chunk.heightmaps.get_id(4, 3, 3, -64) }
+            }
+            rewritten(names, mut w, nbt)?
+        }
+        if want is .Err(_) { refused += 1 }
+        let want_bytes = chunk_answer_bytes(ChunkAnswer { lines: slow_lines, result: want })
+        let got_bytes = chunk_answer_bytes(ChunkAnswer { lines, result: got })
+        if first_diff(got_bytes.view_of(), want_bytes.view_of()) is .Some(at) {
+            dbg("try ${i} at ${at}: got ${shown_near(got_bytes.view_of(), at)} want ${shown_near(want_bytes.view_of(), at)}")
+            assert false
+        }
+    }
+    dbg("mcanvil damaged chunks: ${tries + 200}, ${refused} refused, ${r.slow_reads} read the slow way")
+    // Both ways were really taken, and damage was really noticed.
+    assert refused > 500 && refused < tries
+    assert r.slow_reads > 500 && r.slow_reads < tries
+}
+
+priv const REGION_PLACES: [(i32, i32); 5] = [(0, 0), (1, 0), (2, 0), (31, 31), (7, 3)]
+
+priv fn sample_region(path: str, folder: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<LogLine> = Vec.new()
+    let r = RegionFile.open(path, folder, mut lines)?
+    let kinds = [Compression.Deflate, Compression.Gzip, Compression.Lz4, Compression.Stored, Compression.Deflate]
+    for i in 0..5u64 {
+        let (x, z) = REGION_PLACES[i]
+        let data = marked(i.to_u8(), 900)
+        data.push_bytes(data.clone().view_of())
+        if i == 4 { data.push_bytes(marked(9, 5000).view_of()) }
+        r.write_chunk(x, z, encode_chunk(data.view_of(), kinds[i]), 7, true, mut lines)?
+    }
+    r.close()?
+    std.sys.Fs.read(path)?.view_of().to_vec()
+}
+
+test "a damaged region file opens, and takes new chunks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/region")?
+        let path = "/w/region/r.0.0.mca"
+        let good = sample_region(path, "/w/region")?
+        assert good.len() >= 8 * 4096
+        // The places in the header, and the start of each chunk and its stream.
+        let spots: Vec<u64> = Vec.new()
+        for (x, z) in REGION_PLACES { for k in 0..4u64 { spots.push(region_index(x, z) * 4 + k) } }
+        for sector in 2..good.len() / 4096 { for k in 0..30u64 { spots.push(sector * 4096 + k) } }
+        let seed: u64 = 5
+        let lost: u64 = 0
+        let tries: u64 = 3000
+        for i in 0..tries + good.len() / 97 {
+            let bytes = if i < tries { damaged(good.view_of(), spots.view_of(), mut seed) } else { good.view_of()[..(i - tries) * 97].to_vec() }
+            std.sys.Fs.write(path, bytes)?
+            let lines: Vec<LogLine> = Vec.new()
+            let r = RegionFile.open(path, "/w/region", mut lines)?
+            for (x, z) in REGION_PLACES {
+                let there = r.does_chunk_exist(x, z)
+                let read = try r.read_chunk(x, z, mut lines)
+                if !(read is .Ok(.Some(_))) { lost += 1 }
+                assert !there || r.has_chunk(x, z)
+            }
+            let (x, z) = REGION_PLACES[i % 5]
+            let fresh = marked(50, 1 + i * 7 % 9000)
+            r.write_chunk(x, z, encode_chunk(fresh.view_of(), .Stored), 9, true, mut lines)?
+            r.write_chunk(20, 20, encode_chunk(fresh.view_of(), .Lz4), 9, true, mut lines)?
+            let gone = REGION_PLACES[(i + 1) % 5]
+            r.clear(gone.0, gone.1, 9, true)?
+            r.close()?
+            let again_lines: Vec<LogLine> = Vec.new()
+            let again = RegionFile.open(path, "/w/region", mut again_lines)?
+            assert again.read_chunk(x, z, mut again_lines)? == .Some(fresh.clone())
+            assert again.read_chunk(20, 20, mut again_lines)? == .Some(fresh)
+            assert !again.has_chunk(gone.0, gone.1)
+            // Padding a file out to whole sectors is part of closing it.
+            assert std.sys.Fs.read(path)?.len() % 4096 == 0
+            again.close()?
+        }
+        dbg("mcanvil damaged regions: ${tries + good.len() / 97}, ${lost} chunks lost to damage")
+        assert lost > 1000
+    }
+}
+
+test "a damaged level.dat falls back to the old one" {
+    provide { std.sys.MemFs } {
+        let lines: Vec<LogLine> = Vec.new()
+        let world = match WorldFolder.open("/u", "w", mut lines) { .Ok(w) => w, .Err(_) => fail std.Malformed { at: 0 } }
+        let now = std.time.utc(std.time.Timestamp { ns: 1767225600000000000 })
+        let new = LevelData.parse(mcnbt.parse_compound("{LevelName:\"new\",Time:77L,spawn:{pos:[I;1,2,3],dimension:\"minecraft:overworld\",yaw:0.0f,pitch:0.0f}}")?).write(5)
+        let old = LevelData.parse(mcnbt.parse_compound("{LevelName:\"old\"}")?).write(4)
+        assert world.save_level(old, mut lines) && world.save_level(new, mut lines)
+        let good = std.sys.Fs.read("/u/w/level.dat")?.view_of().to_vec()
+        let good_old = std.sys.Fs.read("/u/w/level.dat_old")?.view_of().to_vec()
+        assert lines.is_empty()
+        let olds: u64 = 0
+        let seed: u64 = 9
+        for i in 0..good.len() * 4 {
+            let cut = i < good.len()
+            let bytes = if cut { good.view_of()[..i].to_vec() } else { damaged(good.view_of(), [], mut seed) }
+            std.sys.Fs.write("/u/w/level.dat", bytes)?
+            std.sys.Fs.write("/u/w/level.dat_old", good_old)?
+            let said: Vec<LogLine> = Vec.new()
+            let got = world.load_level(now, mut said) ?? fail std.Malformed { at: i }
+            let tag = mcnbt.Tag.Compound(got.clone())
+            if said.is_empty() {
+                // Cut data is whole or refused, and flipped data at worst parses.
+                if cut { assert tag.to_snbt() == new.to_snbt() }
+                let _ = LevelData.parse(got).write(1)
+            } else {
+                olds += 1
+                assert tag.to_snbt() == old.to_snbt()
+                // The good one was moved into place.
+                assert std.sys.Fs.read("/u/w/level.dat")?.view_of() == good_old.view_of()
+            }
+        }
+        dbg("mcanvil damaged level.dat: ${good.len() * 4}, ${olds} fell back")
+        assert olds > good.len()
+        world.close()
+    }
+}
+
+test "damaged player, saved and progress files are never fatal" {
+    provide { std.sys.MemFs } {
+        let lines: Vec<LogLine> = Vec.new()
+        let world = match WorldFolder.open("/u", "w", mut lines) { .Ok(w) => w, .Err(_) => fail std.Malformed { at: 0 } }
+        let now = std.time.utc(std.time.Timestamp { ns: 1767225600000000000 })
+        let players = PlayerFiles.open(world)
+        let id = PlayerId.parse("069a79f4-44e9-4726-a5be-fca90e38aaf5") ?? fail std.Malformed { at: 1 }
+        let data = mcnbt.Tag.Compound(mcnbt.parse_compound("{DataVersion:${DATA_VERSION},Health:20.0f,Inventory:[{id:\"minecraft:stone\",count:3,Slot:0b}],Pos:[1.0d,2.0d,3.0d]}")?)
+        assert players.save(id, "Someone", data, mut lines) && players.save(id, "Someone", data, mut lines)
+        let saved = SavedFiles.world(world)
+        let map = SavedId.parse("minecraft:maps/1") ?? fail std.Malformed { at: 2 }
+        assert saved.save(map, data, mut lines) is .Ok(true)
+        let map_path = match saved.file(map) { .Ok(p) => p, .Err(_) => fail std.Malformed { at: 3 } }
+        let stats = ProgressFiles.stats(world)
+        let stats_path = stats.file("069a79f4-44e9-4726-a5be-fca90e38aaf5")
+        make_dirs_safe(parent_path(stats_path)) is .Ok(_)
+        let json = "{\"stats\":{\"minecraft:custom\":{\"minecraft:jump\":12,\"minecraft:\\u00e9\":-3.5e2}},\"DataVersion\":${DATA_VERSION}}"
+        assert lines.is_empty()
+
+        let player_file = "${players.folder}/${id.to_string()}.dat"
+        let good_player = std.sys.Fs.read(player_file)?.view_of().to_vec()
+        let good_map = std.sys.Fs.read(map_path)?.view_of().to_vec()
+        let good_json = std.bytes.of_str(json).view_of().to_vec()
+        let seed: u64 = 3
+        let bad: [u64; 3] = [0, 0, 0]
+        for i in 0..2000u64 {
+            let said: Vec<LogLine> = Vec.new()
+            std.sys.Fs.write(player_file, if i < good_player.len() { good_player.view_of()[..i].to_vec() } else { damaged(good_player.view_of(), [], mut seed) })?
+            match players.load(id, "Someone", now, NoFixer {}, mut said) {
+                .Ok(.Some(got)) => {
+                    // The copy vanilla keeps of a save is read when the save can't be.
+                    if !said.is_empty() {
+                        bad[0] += 1
+                        assert mcnbt.Tag.Compound(got).to_snbt() == data.to_snbt()
+                    }
+                },
+                .Ok(.None) => assert false,
+                // Flipped bits that made it look like an old version's.
+                .Err(why) => assert why.contains("needs a data fixer"),
+            }
+            std.sys.Fs.write(map_path, if i < good_map.len() { good_map.view_of()[..i].to_vec() } else { damaged(good_map.view_of(), [], mut seed) })?
+            let maps: Vec<LogLine> = Vec.new()
+            if saved.load(map, NoFixer {}, mut maps) is .Err(_) {
+                bad[1] += 1
+                assert maps.len() == 1
+            }
+            std.sys.Fs.write(stats_path, if i < good_json.len() { good_json.view_of()[..i].to_vec() } else { damaged(good_json.view_of(), [], mut seed) })?
+            let logged: Vec<LogLine> = Vec.new()
+            match stats.load(stats_path, NoFixer {}, mut logged) {
+                .Ok(.Some(_)) => {},
+                _ => bad[2] += 1,
+            }
+        }
+        dbg("mcanvil damaged files: ${bad[0]} players, ${bad[1]} maps, ${bad[2]} stats of 2000 each")
+        assert bad[0] > 200 && bad[1] > 200 && bad[2] > 200
+        world.close()
+    }
+}
+
+test "damaged entity and POI chunks are read as far as they go" {
+    let entities = named_bytes(mcnbt.parse_compound("{DataVersion:${DATA_VERSION},Position:[I;1,2],Entities:[{id:\"minecraft:pig\",Pos:[0.5d,64.0d,0.5d],Passengers:[{id:\"minecraft:cow\"}]},{id:\"minecraft:bat\"}]}")?)?
+    let poi = named_bytes(mcnbt.parse_compound("{DataVersion:${DATA_VERSION},Sections:{\"0\":{Valid:1b,Records:[{pos:[I;1,2,3],type:\"minecraft:home\",free_tickets:1},{pos:[I;1,2,4],type:\"minecraft:meeting\"}]},\"-3\":{Valid:0b,Records:[]}}}")?)?
+    let seed: u64 = 12
+    let read: u64 = 0
+    let logged: u64 = 0
+    for i in 0..6000u64 {
+        let bytes = if i % 2 == 0 { damaged(entities.view_of(), near_names(entities.view_of()).view_of(), mut seed) } else { damaged(poi.view_of(), near_names(poi.view_of()).view_of(), mut seed) }
+        let root = match (try mcnbt.read_named(bytes.view_of(), CHUNK_QUOTA)) {
+            .Ok(named) => match move named.tag { .Compound(c) => c, _ => continue },
+            .Err(_) => continue,
+        }
+        read += 1
+        let lines: Vec<LogLine> = Vec.new()
+        let _ = write_entities(1, 2, root)
+        let chunk = read_entity_chunk(1, 2, root.clone(), mut lines)
+        if !lines.is_empty() || !chunk.problems.is_empty() { logged += 1 }
+        let format = PoiFormat.vanilla()
+        let _ = write_poi_chunk(read_poi_chunk(format, -4, 24, move root, mut lines), format)
+    }
+    dbg("mcanvil damaged entities and POI: ${read} of 6000 still NBT, ${logged} with something to say")
+    assert read > 1000 && read < 6000 && logged > 200
+}
+
+priv fn remove_test_folder(path: str) needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove_tree(path)
+    if gone is .Err(_) { let _ = dbg("left behind: ${path}") }
+}
+
+test "a world folder can be open once" {
+    provide { std.sys.Host } {
+        let lines: Vec<LogLine> = Vec.new()
+        let universe = temp_path("/tmp/mcanvil-lock-", "")
+        std.sys.Fs.make_dir_all(universe)?
+        defer remove_test_folder(universe)
+        let first = match WorldFolder.open(universe, "w", mut lines) { .Ok(w) => w, .Err(_) => fail std.Malformed { at: 0 } }
+        match WorldFolder.open(universe, "w", mut lines) {
+            .Ok(_) => assert false,
+            .Err(why) => assert why == "net.minecraft.util.DirectoryLock$$LockException: ${universe}/w/session.lock: already locked (possibly by other Minecraft instance?)",
+        }
+        first.close()
+        first.close()
+        let again = match WorldFolder.open(universe, "w", mut lines) { .Ok(w) => w, .Err(_) => fail std.Malformed { at: 1 } }
+        again.close()
+    }
+}
+
+test "numbers of any size in JSON are cut as Java cuts them" {
+    let cases: [(str, i32, i64); 8] = [
+        ("-9223372036854775808.5", 0, std.i64.MIN),
+        ("9223372036854775808", 0, std.i64.MIN),
+        ("-9223372036854775809", -1, 9223372036854775807),
+        ("18446744073709551617.9", 1, 1),
+        ("-1e0", -1, -1),
+        ("-3.5e2", -350, -350),
+        ("1e9999", 0, 0),
+        ("4294967297", 1, 4294967297),
+    ]
+    for (text, small, large) in cases {
+        assert int_value(text) == .Some(small)
+        assert long_value(text) == .Some(large)
+    }
+    for text in ["x", "", "1e10000", "1e-10000", "1e99999999999999999999"] { assert int_value(text).is_none() }
+}

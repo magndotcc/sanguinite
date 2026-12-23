@@ -1,0 +1,128 @@
+// Finds every name a payload uses without knowing the game's registries, so that a string table
+// can be rebuilt around chunks that this game cannot read. FORMAT.md, "Chunk payload".
+namespace mcstore
+
+/// Where a payload names something.
+@derive(Copy)
+struct NameRef {
+    kind: NameKind,
+    sid: u32,
+    /// Byte of a varint, or of an index's low byte.
+    at: u64,
+    /// Bytes of the varint, or 0 for an index in a palette.
+    len: u64,
+    /// Where a palette index has its high byte.
+    high: u64,
+}
+
+@overflow(wrap)
+priv fn name_varint(data: [u8], mut c: Cursor, kind: NameKind, mut refs: Vec<NameRef>) {
+    let at = c.at
+    let sid = c.varint(data)
+    if sid > 65535 { c.bad = true }
+    refs.push(NameRef { kind, sid: sid.to_u32(), at, len: c.at - at, high: 0 })
+}
+
+@overflow(wrap)
+priv fn group_names(data: [u8], mut c: Cursor, kind: NameKind, sections: u64, mut refs: Vec<NameRef>) -> u64 fails { StoreError } {
+    let done: u64 = 0
+    let all: u64 = 0
+    while done < sections {
+        let count = c.varint(data)
+        let entries = c.byte(data)
+        let plain = entries == 0
+        if plain { entries = c.varint(data) }
+        if c.bad || count == 0 || count > sections - done || entries == 0 || entries > CELLS || (plain && count != 1) {
+            fail StoreError.new(.CorruptPayload, "bad palette group")
+        }
+        let from = c.take(data, entries * 2)
+        let _ = c.take(data, if plain { CELLS * 2 } else { count })
+        if c.bad { fail StoreError.new(.Truncated, "payload ends inside a palette") }
+        for i in 0..entries {
+            let sid = data[from + i].to_u32() | (data[from + entries + i].to_u32() << 8)
+            refs.push(NameRef { kind, sid, at: from + i, len: 0, high: from + entries + i })
+        }
+        all += entries
+        done += count
+    }
+    all
+}
+
+/// Lists the names of `data` in `refs`, in the payload's order, replacing its contents. The cells,
+/// light and NBT behind them are not looked at.
+@overflow(wrap)
+fn payload_names(data: [u8], mut refs: Vec<NameRef>) fails { StoreError } {
+    refs.clear()
+    check_payload_version(data)?
+    let c = Cursor { at: 3, bad: false }
+    for _ in 0..3 { let _ = c.varint(data) }
+    let n = c.varint(data)
+    for _ in 0..3 { let _ = c.varint(data) }
+    if c.bad || n == 0 || n > MAX_SECTIONS {
+        fail StoreError.new(.CorruptPayload, "payload ends inside its header")
+    }
+    name_varint(data, mut c, .Status, mut refs)
+    let entries = group_names(data, mut c, .BlockState, n, mut refs)?
+    let _ = group_names(data, mut c, .Biome, n, mut refs)?
+    let kinds = c.byte(data).to_u8()
+    let learnt = c.byte(data).to_u8()
+    if learnt != 0 { let _ = c.take(data, entries) }
+    let bits = mcworld.heightmap_bits_for((n * 16).to_i32()).to_u64()
+    let stored = (kinds & ~learnt).popcount().to_u64()
+    let _ = c.take(data, stored * 8 * ((256 + 64 / bits - 1) / (64 / bits)))
+    for kind in [NameKind.Block, NameKind.Fluid] {
+        let ticks = c.varint(data)
+        if c.bad || ticks > MAX_TICKS { fail StoreError.new(.CorruptPayload, "bad scheduled ticks") }
+        for _ in 0..ticks * 5 { let _ = c.varint(data) }
+        for _ in 0..ticks { name_varint(data, mut c, kind, mut refs) }
+    }
+    let entities = c.varint(data)
+    if c.bad || entities > MAX_BLOCK_ENTITIES { fail StoreError.new(.CorruptPayload, "bad block entities") }
+    for _ in 0..entities {
+        name_varint(data, mut c, .BlockEntity, mut refs)
+        for _ in 0..4 { let _ = c.varint(data) }
+    }
+    if c.bad { fail StoreError.new(.Truncated, "payload ends inside its names") }
+}
+
+/// Copies `data` to `out`, replacing its contents, with name `i` turned into `ids[i]`.
+@overflow(wrap)
+fn rename_payload(data: [u8], refs: Vec<NameRef>, ids: Vec<u32>, mut out: std.bytes.Bytes) fails { StoreError } {
+    out.clear()
+    let from: u64 = 0
+    // Palette indices keep their width: they are changed after the copy, `moved` bytes further on.
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if r.sid.to_u64() >= ids.len() {
+            fail StoreError.new(.UnknownString, "payload names string ${r.sid} of ${ids.len()}")
+        }
+        if r.len != 0 {
+            out.push_bytes(data[from..r.at])
+            put_varint(mut out, ids[r.sid.to_u64()].to_u64())
+            from = r.at + r.len
+        }
+    }
+    out.push_bytes(data[from..])
+    // The only name before the palettes is the status.
+    let moved = refs[0].at + varint_len(ids[refs[0].sid.to_u64()].to_u64())
+    let start = refs[0].at + refs[0].len
+    let bytes = out.slice_mut(0, out.len())
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if r.len == 0 {
+            let id = ids[r.sid.to_u64()]
+            bytes[r.at - start + moved] = id.to_u8()
+            bytes[r.high - start + moved] = (id >> 8).to_u8()
+        }
+    }
+}
+
+fn varint_len(v: u64) -> u64 {
+    let n: u64 = 1
+    let x: u64 = v
+    while x >= 128 {
+        x >>= 7
+        n += 1
+    }
+    n
+}

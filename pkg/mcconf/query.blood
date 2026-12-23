@@ -1,0 +1,293 @@
+namespace mcconf
+
+// GameSpy4 Query (vanilla's QueryThreadGs4) as a pure state machine: a datagram and its source
+// address in, reply bytes and an event out, with no sockets. Challenges are required for every
+// status reply, bound to the source address, expire after 30 seconds, and are capped at 1024 so
+// the server cannot be used as a reflection/amplification source. Ported from Calcite (MIT).
+
+/// The most bytes of a datagram that are read, vanilla's buffer size.
+pub const QUERY_MAX_PACKET_SIZE: u64 = 1460
+/// How long a challenge lasts, in milliseconds.
+pub const QUERY_CHALLENGE_MS: u64 = 30000
+/// The most addresses that may hold a challenge at once.
+pub const QUERY_MAX_CHALLENGES: u64 = 1024
+/// How long a full status is cached, in milliseconds.
+pub const QUERY_RESPONSE_CACHE_MS: u64 = 5000
+
+/// The settings the query answers with.
+pub struct QueryInfo {
+    pub server_name: str
+    pub world_name: str
+    pub max_players: i32
+    pub server_port: i32
+    pub host_ip: str
+    pub version: str
+    /// Whether the full status lists the configured plugins (Calcite's query-plugins; vanilla
+    /// always sends an empty plugins string).
+    pub plugins: bool = true
+}
+
+/// What a query datagram produced.
+@derive(Copy, Eq)
+pub enum QueryEvent {
+    /// A challenge was issued for a handshake.
+    Challenge { session_id: u32, token: i32 }
+    /// A basic status was answered.
+    Basic { session_id: u32 }
+    /// A full status was answered.
+    Full { session_id: u32 }
+    /// The datagram was ignored: not a query, unknown type, or a missing/wrong challenge.
+    Rejected
+}
+
+/// The result of answering one datagram.
+pub struct QueryReply {
+    /// The reply datagram, or none when this datagram is ignored.
+    pub bytes: Option<std.bytes.Bytes>
+    pub event: QueryEvent
+}
+
+struct QueryChallenge {
+    address: str
+    token: i32
+    ident: [u8; 4]
+    made_ms: u64
+}
+
+/// The query's pure state: challenge table, 5-second full-status cache and random token source.
+pub struct QueryState {
+    info: QueryInfo
+    buf: [u8; 1460]
+    challenges: Vec<QueryChallenge>
+    rules: Vec<u8>
+    rules_at: Option<u64>
+    rng_state: u64
+    plugins: str
+}
+
+pub fn QueryState.new(info: QueryInfo, seed: u64) -> QueryState {
+    QueryState {
+        info: QueryInfo {
+            server_name: info.server_name.clone(), world_name: info.world_name.clone(),
+            max_players: info.max_players, server_port: info.server_port,
+            host_ip: info.host_ip.clone(), version: info.version.clone(), plugins: info.plugins,
+        },
+        buf: [0u8; 1460],
+        challenges: Vec.new<QueryChallenge>(),
+        rules: Vec.new<u8>(),
+        rules_at: .None,
+        rng_state: seed,
+        plugins: "",
+    }
+}
+
+
+/// Creates state with a seed drawn from `std.sys.Random`, for production token unpredictability.
+pub fn QueryState.new_random(info: QueryInfo) -> QueryState needs { std.sys.Random } fails { std.os.Errno } {
+    let bs = std.sys.Random.bytes(8)?
+    let seed: u64 = 0
+    for b in bs {
+        seed = (seed << 8) | b.to_u64()
+    }
+    QueryState.new(info, seed)
+}
+
+/// Sets the plugins text the full status lists when `info.plugins` is on.
+pub fn QueryState.set_plugins(mut s: QueryState, text: str) {
+    s.plugins = text.clone()
+}
+
+/// How many addresses currently hold a challenge.
+pub fn QueryState.challenge_count(s: QueryState) -> u64 {
+    s.challenges.len()
+}
+
+/// Whether the full status is built again at `now_ms`: none was built or the last is 5 seconds
+/// old.
+pub fn QueryState.rules_due(s: QueryState, now_ms: u64) -> bool {
+    match s.rules_at {
+        .Some(at) => now_ms >= at + QUERY_RESPONSE_CACHE_MS,
+        .None => true,
+    }
+}
+
+/// Answers one datagram from `from` at monotonic `now_ms`, with the current player names.
+pub fn QueryState.answer(mut s: QueryState, data: [u8], from: str, now_ms: u64, players: [str]) -> QueryReply {
+    let raw_len = data.len()
+    let len: u64 = if raw_len > QUERY_MAX_PACKET_SIZE { QUERY_MAX_PACKET_SIZE } else { raw_len }
+    for i in 0..len {
+        s.buf[i] = data[i]
+    }
+    if len < 3 || s.buf[0] != 0xFE || s.buf[1] != 0xFD {
+        return QueryReply { bytes: .None, event: QueryEvent.Rejected }
+    }
+    let kind = s.buf[2]
+    if kind == 9 {
+        s.expire_challenges(now_ms)
+        let ident = [s.buf[3], s.buf[4], s.buf[5], s.buf[6]]
+        let token = s.next_token()
+        let session_id = ((ident[0].to_u32() << 24) | (ident[1].to_u32() << 16) | (ident[2].to_u32() << 8) | ident[3].to_u32())
+        let answer = std.bytes.Bytes.new()
+        answer.push_byte(9)
+        let ident_text = std.text.from_utf8_lossy(ident)
+        answer.push_str(ident_text)
+        answer.push_u64(token.to_i64().to_u64())
+        answer.push_byte(0)
+        s.store_challenge(from, token, ident, now_ms)
+        return QueryReply { bytes: .Some(answer), event: QueryEvent.Challenge { session_id: session_id, token: token } }
+    }
+    if kind != 0 {
+        return QueryReply { bytes: .None, event: QueryEvent.Rejected }
+    }
+    s.expire_challenges(now_ms)
+    let .Some(idx) = s.find_challenge(from) else {
+        return QueryReply { bytes: .None, event: QueryEvent.Rejected }
+    }
+    let token = int_be(s.buf, 7, len)
+    if s.challenges[idx].token != token {
+        return QueryReply { bytes: .None, event: QueryEvent.Rejected }
+    }
+    let ident = s.challenges[idx].ident
+    let session_id = ((ident[0].to_u32() << 24) | (ident[1].to_u32() << 16) | (ident[2].to_u32() << 8) | ident[3].to_u32())
+    if len == 15 {
+        let out = s.full(ident, now_ms, players)
+        return QueryReply { bytes: .Some(out), event: QueryEvent.Full { session_id: session_id } }
+    }
+    let out = s.basic(ident, players)
+    QueryReply { bytes: .Some(out), event: QueryEvent.Basic { session_id: session_id } }
+}
+
+fn QueryState.find_challenge(s: QueryState, from: str) -> Option<u64> {
+    for i in 0..s.challenges.len() {
+        if s.challenges[i].address == from {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn QueryState.store_challenge(mut s: QueryState, from: str, token: i32, ident: [u8; 4], now_ms: u64) {
+    for i in 0..s.challenges.len() {
+        if s.challenges[i].address == from {
+            s.challenges[i].token = token
+            s.challenges[i].ident = ident
+            s.challenges[i].made_ms = now_ms
+            return
+        }
+    }
+    s.challenges.push(QueryChallenge { address: from.clone(), token: token, ident: ident, made_ms: now_ms })
+    if s.challenges.len() > QUERY_MAX_CHALLENGES {
+        let oldest: u64 = 0
+        let oldest_at = s.challenges[0].made_ms
+        for i in 1..s.challenges.len() {
+            if s.challenges[i].made_ms < oldest_at {
+                oldest = i
+                oldest_at = s.challenges[i].made_ms
+            }
+        }
+        let _ = s.challenges.try_remove(oldest)
+    }
+}
+
+fn QueryState.expire_challenges(mut s: QueryState, now_ms: u64) {
+    let i = s.challenges.len()
+    while i > 0 {
+        i -= 1
+        let made = s.challenges[i].made_ms
+        if now_ms >= made && now_ms - made >= QUERY_CHALLENGE_MS {
+            let _ = s.challenges.try_remove(i)
+        }
+    }
+}
+
+fn QueryState.basic(s: QueryState, ident: [u8; 4], players: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_bytes(ident)
+    push_cstring(mut out, s.info.server_name)
+    push_cstring(mut out, "SMP")
+    push_cstring(mut out, s.info.world_name)
+    push_cstring(mut out, "${players.len()}")
+    push_cstring(mut out, "${s.info.max_players}")
+    let port = (s.info.server_port.to_i64() & 0xFFFF).to_u64()
+    out.push_byte((port & 0xFF).to_u8())
+    out.push_byte(((port >> 8) & 0xFF).to_u8())
+    push_cstring(mut out, s.info.host_ip)
+    out
+}
+
+fn QueryState.full(mut s: QueryState, ident: [u8; 4], now_ms: u64, players: [str]) -> std.bytes.Bytes {
+    if !s.rules_due(now_ms) {
+        let out = std.bytes.Bytes.with_capacity(s.rules.len())
+        out.push_bytes(s.rules)
+        let v = out.slice_mut(1, 5)
+        v[0] = ident[0]
+        v[1] = ident[1]
+        v[2] = ident[2]
+        v[3] = ident[3]
+        return out
+    }
+    s.rules_at = .Some(now_ms)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_bytes(ident)
+    push_cstring(mut out, "splitnum")
+    out.push_byte(128)
+    out.push_byte(0)
+    let plugins_text = if s.info.plugins { s.plugins } else { "" }
+    push_kv(mut out, "hostname", s.info.server_name)
+    push_kv(mut out, "gametype", "SMP")
+    push_kv(mut out, "game_id", "MINECRAFT")
+    push_kv(mut out, "version", s.info.version)
+    push_kv(mut out, "plugins", plugins_text)
+    push_kv(mut out, "map", s.info.world_name)
+    push_kv(mut out, "numplayers", "${players.len()}")
+    push_kv(mut out, "maxplayers", "${s.info.max_players}")
+    push_kv(mut out, "hostport", "${s.info.server_port}")
+    push_kv(mut out, "hostip", s.info.host_ip)
+    out.push_byte(0)
+    out.push_byte(1)
+    push_cstring(mut out, "player_")
+    out.push_byte(0)
+    for p in players {
+        push_cstring(mut out, p)
+    }
+    out.push_byte(0)
+    s.rules.clear()
+    s.rules.push_bytes(out.view_of())
+    out
+}
+
+priv fn push_cstring(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, key: str, value: str) {
+    push_cstring(mut out, key)
+    push_cstring(mut out, value)
+}
+
+// A splitmix64 draw masked to 24 bits, the same range as vanilla's nextInt(16777216).
+@overflow(wrap)
+fn QueryState.next_token(mut s: QueryState) -> i32 {
+    s.rng_state = s.rng_state + 0x9E3779B97F4A7C15
+    let z = s.rng_state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    (z & 0xFFFFFF).to_i32()
+}
+
+/// The big-endian int at `offset` in `b`, or 0 when `length` leaves fewer than four bytes.
+pub fn int_be(b: [u8], offset: u64, length: u64) -> i32 {
+    if length < offset + 4 {
+        return 0
+    }
+    let v = (b[offset].to_u32() << 24) | (b[offset + 1].to_u32() << 16) | (b[offset + 2].to_u32() << 8) | b[offset + 3].to_u32()
+    if v <= 2147483647 {
+        v.to_i32()
+    } else {
+        -(4294967296 - v.to_u64()).to_i64().to_i32()
+    }
+}

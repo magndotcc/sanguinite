@@ -1,0 +1,292 @@
+// Vanilla's own listener, recorded by fixtures/Moves.java, against ours: random packets and ticks in small
+// worlds, and after each of them the player's place, motion, ground, fall and what they were sent.
+namespace bmc
+
+/// A big-endian reader over one recorded byte string.
+struct Tape {
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+fn Tape.byte(mut t: Tape) -> u8 {
+    t.at += 1
+    t.data[t.at - 1]
+}
+fn Tape.signed(mut t: Tape) -> i32 {
+    let v = t.byte().to_i32()
+    if v > 127 { v - 256 } else { v }
+}
+fn Tape.flag(mut t: Tape) -> bool { t.byte() != 0 }
+fn Tape.short(mut t: Tape) -> u32 {
+    let hi = t.byte().to_u32()
+    hi << 8 | t.byte().to_u32()
+}
+fn Tape.word(mut t: Tape) -> u32 {
+    t.at += 4
+    std.bytes.load_u32_be(t.data, t.at - 4)
+}
+fn Tape.int(mut t: Tape) -> i32 { t.word().cast_signed() }
+fn Tape.double(mut t: Tape) -> f64 {
+    t.at += 8
+    f64.from_bits(std.bytes.load_u64_be(t.data, t.at - 8))
+}
+fn Tape.float(mut t: Tape) -> f32 { f32.from_bits(t.word()) }
+fn Tape.vec3(mut t: Tape) -> mcphys.Vec3 {
+    let x = t.double()
+    let y = t.double()
+    let z = t.double()
+    mcphys.Vec3 { x, y, z }
+}
+fn Tape.text(mut t: Tape) -> str {
+    let n = t.short().to_u64()
+    t.at += n
+    std.text.from_utf8_lossy(t.data[t.at - n..t.at])
+}
+
+/// A recorded box of blocks, air around it.
+struct TapeWorld {
+    table: mcphys.StateTable
+    low: (i32, i32, i32)
+    size: (i32, i32, i32)
+    cells: Vec<u32>
+    /// Blocks put outside the box later on.
+    more: Map<(i32, i32, i32), u32>
+    edges: (f64, f64, f64, f64)
+    gone: Vec<(i32, i32)>
+}
+
+fn TapeWorld.new(move table: mcphys.StateTable) -> TapeWorld { TapeWorld { table, low: (0, 0, 0), size: (0, 0, 0), cells: [], more: Map.new(), edges: (0.0, 0.0, 0.0, 0.0), gone: [] } }
+
+fn TapeWorld.read(mut w: TapeWorld, mut t: Tape) {
+    let (x, y, z) = (t.int(), t.int(), t.int())
+    w.low = (x, y, z)
+    let (sx, sy, sz) = (t.byte().to_i32(), t.byte().to_i32(), t.byte().to_i32())
+    w.size = (sx, sy, sz)
+    let kinds: Vec<u32> = []
+    for _ in 0..t.short() { kinds.push(t.short()) }
+    w.cells.clear()
+    for _ in 0..sx * sy * sz { w.cells.push(kinds[t.byte().to_u64()]) }
+    w.more.clear()
+    w.gone.clear()
+    w.edges = (-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0)
+}
+
+fn TapeWorld.cell(w: TapeWorld, x: i32, y: i32, z: i32) -> Option<u64> {
+    let (a, b, c) = (x - w.low.0, y - w.low.1, z - w.low.2)
+    if a < 0 || b < 0 || c < 0 || a >= w.size.0 || b >= w.size.1 || c >= w.size.2 { return .None }
+    .Some(((b * w.size.2 + c) * w.size.0 + a).to_u64())
+}
+
+fn TapeWorld.state(w: TapeWorld, x: i32, y: i32, z: i32) -> u32 {
+    if !mcphys.BlockAccess.loaded(w, x, y, z) { return 0 }
+    if w.cell(x, y, z) is .Some(k) { return w.cells[k] }
+    if w.more.is_empty() { return 0 }
+    w.more.get_cloned((x, y, z)) ?? 0
+}
+
+impl mcphys.BlockAccess for TapeWorld {
+    fn block(s: TapeWorld, x: i32, y: i32, z: i32) -> mcphys.BlockInfo { s.table.info(s.state(x, y, z), x, y, z) }
+    fn flags(s: TapeWorld, x: i32, y: i32, z: i32) -> u64 { s.table.flags_of(s.state(x, y, z)) }
+    fn loaded(s: TapeWorld, x: i32, y: i32, z: i32) -> bool {
+        let c = (x >> 4, z >> 4)
+        if c.0 < -4 || c.0 >= 4 || c.1 < -4 || c.1 >= 4 { return false }
+        !s.gone.contains(c)
+    }
+    fn border(s: TapeWorld) -> Option<(f64, f64, f64, f64)> { .Some(s.edges) }
+}
+
+fn differ(mut bad: Vec<str>, what: str, got: f64, want: f64) {
+    if got.to_bits() != want.to_bits() { bad.push("${what} ${got} not ${want}") }
+}
+fn differ_whole(mut bad: Vec<str>, what: str, got: i64, want: i64) {
+    if got != want { bad.push("${what} ${got} not ${want}") }
+}
+
+/// Replays one case; how many steps there were, and what differed in the first that did not agree.
+fn replay_moves(mut w: TapeWorld, sines: mcphys.SinTable, mut scratch: mcphys.CollisionScratch, mut t: Tape, mut want: Tape, mut seen: Map<str, u64>) -> (u64, Vec<str>) {
+    w.read(mut t)
+    let at = t.vec3()
+    let mode = t.byte()
+    let set = t.short()
+    let b = mcphys.Body.new(at.x, at.y, at.z, 0.6, 1.8, 1.62)
+    b.player = true
+    b.authoritative = false
+    b.no_physics = mode == 3
+    let l = Listener.new()
+    let base = MoveFacts { creative: mode == 1, spectator: mode == 3, may_fly: set & 1 != 0, allow_flight: set & 8 != 0, check_way: set & 16 != 0, check_gliding: set & 32 != 0 }
+    b.can_glide = set & 4 != 0
+    l.load_timer = t.int()
+    let steps: u64 = 0
+    while true {
+        let kind = t.byte()
+        if kind == 255 { return (steps, []) }
+        let now = t.short()
+        let f = base
+        f.sleeping = now & 1 != 0
+        b.gliding = now & 2 != 0
+        f.spinning = now & 4 != 0
+        f.thrown = now & 8 != 0
+        b.shift = now & 16 != 0
+        b.sprinting = now & 32 != 0
+        b.swimming = now & 64 != 0
+        b.flying = now & 128 != 0
+        b.immobile = f.sleeping
+        b.levitation = t.signed()
+        b.jump_boost = t.signed()
+        b.slow_falling = t.flag()
+        b.width = t.float()
+        b.height = t.float()
+        b.eyes = t.float()
+        let out = Moved {}
+        let floated_off = false
+        match kind {
+            0 => {
+                if l.load_timer > 0 { l.load_timer -= 1 }
+                l.settle(b.position())
+                tick_player_body(mut b, w.table.shapes, w, sines, mut scratch, f.sleeping, false)
+                floated_off = l.tick(mut b, f)
+            },
+            1 | 2 | 3 | 4 => {
+                let r = MoveRequest {}
+                if kind <= 2 { r.to = .Some(t.vec3()) }
+                if kind == 2 || kind == 3 {
+                    let yaw = t.float()
+                    r.look = .Some((yaw, t.float()))
+                }
+                let flags = t.byte()
+                r.on_ground = flags & 1 != 0
+                r.against_wall = flags & 2 != 0
+                out = l.move_player(mut b, f, w.table.shapes, w, sines, mut scratch, r)
+            },
+            5 => {
+                let id = t.int()
+                let to = t.vec3()
+                let yaw = t.float()
+                out = l.accept_teleport(mut b, f, w.table.shapes, w, sines, mut scratch, id, to, yaw, t.float())
+            },
+            6 => l.had_position = false,
+            7 => b.shift = t.flag(),
+            8 => b.sprinting = t.flag(),
+            9 => l.load_timer = 0,
+            10 => {
+                let to = t.vec3()
+                let yaw = t.float()
+                l.teleport_to(mut b, to, yaw, t.float())
+                out.sent_back = true
+            },
+            11 => {
+                let v = t.vec3()
+                b.vx = v.x
+                b.vy = v.y
+                b.vz = v.z
+            },
+            12 => {
+                let p = (t.int(), t.int(), t.int())
+                let state = t.short()
+                if w.cell(p.0, p.1, p.2) is .Some(k) { w.cells[k] = state } else { w.more.insert(p, state) }
+            },
+            13 => w.edges = (t.double(), t.double(), t.double(), t.double()),
+            _ => w.gone.push((t.int(), t.int())),
+        }
+        if out.fall_on is .Some(_) {
+            let was = b.on_ground
+            b.on_ground = out.lands
+            mcphys.body_fall(mut b, out.went.y)
+            b.on_ground = was
+        }
+        if out.rose { b.fall = 0.0 }
+        let name = "${kind} ${out.verdict}"
+        seen.insert(name.clone(), (seen.get_cloned(name) ?? 0) + 1)
+        steps += 1
+        let bad = compare_moves(b, l, out, floated_off, mut want)
+        if !bad.is_empty() {
+            bad.push("in step ${steps}, a ${name}")
+            return (steps, bad)
+        }
+    }
+    (steps, [])
+}
+
+fn compare_moves(b: mcphys.Body, l: Listener, out: Moved, floated_off: bool, mut want: Tape) -> Vec<str> {
+    let bad: Vec<str> = []
+    differ(mut bad, "x", b.x, want.double())
+    differ(mut bad, "y", b.y, want.double())
+    differ(mut bad, "z", b.z, want.double())
+    differ(mut bad, "vx", b.vx, want.double())
+    differ(mut bad, "vy", b.vy, want.double())
+    differ(mut bad, "vz", b.vz, want.double())
+    differ(mut bad, "yaw", b.y_rot.to_f64(), want.float().to_f64())
+    differ(mut bad, "pitch", b.x_rot.to_f64(), want.float().to_f64())
+    let flags: u8 = (if b.on_ground { 1 } else { 0 }) | (if b.horizontal_collision { 2 } else { 0 }) | (if b.vertical_below { 4 } else { 0 }) | (if l.floating { 8 } else { 0 }) | (if l.had_position { 16 } else { 0 }) | (if b.in_powder_snow { 32 } else { 0 })
+    differ_whole(mut bad, "flags", flags.to_i64(), want.byte().to_i64())
+    differ(mut bad, "fall", b.fall, want.double())
+    let held = want.flag()
+    let on = (want.int(), want.int(), want.int())
+    let support = b.support ?? (0, 0, 0)
+    if held != (b.support is .Some(_)) || held && on != support { bad.push("support ${b.support is .Some(_)} ${support} not ${held} ${on}") }
+    differ_whole(mut bad, "floated", l.floated.to_i64(), want.int().to_i64())
+    differ_whole(mut bad, "teleport", l.teleport.to_i64(), want.int().to_i64())
+    let waits = want.flag()
+    let goal = want.vec3()
+    let ours = l.awaiting ?? mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if waits != (l.awaiting is .Some(_)) { bad.push("awaiting not ${waits}") }
+    differ(mut bad, "goal x", ours.x, goal.x)
+    differ(mut bad, "goal y", ours.y, goal.y)
+    differ(mut bad, "goal z", ours.z, goal.z)
+    differ_whole(mut bad, "load timer", l.load_timer.to_i64(), want.int().to_i64())
+    // What the client was told: a teleport, the end, blocks; and the jump that statistics count.
+    let (sent, kicked, blocks, jumped) = (false, "", 0i64, false)
+    for _ in 0..want.byte() {
+        let e = want.text()
+        if e.starts_with("P ") { sent = true }
+        if e.starts_with("K ") { kicked = e[2..].clone() }
+        if e.starts_with("B ") { blocks += 1 }
+        if e.starts_with("S jump") { jumped = true }
+    }
+    if sent != out.sent_back { bad.push("sent back ${out.sent_back} not ${sent}") }
+    let ends = if out.verdict is .Invalid { "multiplayer.disconnect.invalid_player_movement" } else if floated_off { "multiplayer.disconnect.flying" } else { "" }
+    if ends != kicked { bad.push("kicked '${ends}' not '${kicked}'") }
+    if (blocks > 0) != out.resend_ground { bad.push("ground sent again ${out.resend_ground} not ${blocks}") }
+    if jumped != out.jumped { bad.push("jumped ${out.jumped} not ${jumped}") }
+    bad
+}
+
+/// The lines of a recording in `$BMC_FIXTURES/bmc`, or where fixtures/*.sh put it.
+fn recording(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let root = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "${home}/.cache/bmc-ref/fixtures"
+    let path = std.path.join(std.path.join(root, "bmc"), name)
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { let _ = dbg("no recording in ${path}: make it with pkg/bmc/fixtures") }
+    assert !text.is_empty()
+    text
+}
+
+test "players move as vanilla's own listener lets them" {
+    provide { std.sys.Host } {
+        let text = recording("moves.jsonl")
+        let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
+        let w = TapeWorld.new(mcphys.StateTable.from_mcdata(d))
+        let sines = mcphys.SinTable.new()
+        let scratch = mcphys.CollisionScratch.new()
+        let seen: Map<str, u64> = Map.new()
+        let (cases, good, steps) = (0u64, 0u64, 0u64)
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            let row = std.json.Cursor.new(std.bytes.of_str(line))
+            let input = std.enc.hex_decode_vec(row.field("in")?.as_str()?)?
+            let output = std.enc.hex_decode_vec(row.field("out")?.as_str()?)?
+            let want = Tape { data: output }
+            let tape = Tape { data: input }
+            let (n, bad) = replay_moves(mut w, sines, mut scratch, mut tape, mut want, mut seen)
+            cases += 1
+            steps += n
+            if bad.is_empty() && want.at == want.data.len() { good += 1 } else if cases - good <= 12 {
+                let id = row.field("id")?.as_str()?.clone()
+                let _ = dbg("${id}: ${bad}")
+            }
+        }
+        let _ = dbg("${good} of ${cases} games agree, ${steps} steps: ${seen}")
+        assert cases >= 600 && good == cases
+    }
+}

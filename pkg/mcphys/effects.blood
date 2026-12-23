@@ -1,0 +1,477 @@
+// The blocks a movement passes through and what they do to it: vanilla 26.4.1's
+// Entity.applyEffectsFromBlocks, checkInsideBlocks and BlockGetter.forEachBlockIntersectedBetween.
+namespace mcphys
+
+// One stretch of movement being looked at.
+@derive(Copy)
+struct Passage {
+    from: Vec3
+    to: Vec3
+    // The box where it starts, and the slightly smaller one where it ends.
+    start: Aabb
+    target: Aabb
+    far: bool
+    most: i32
+    // Only the end of a fall and the fluids met matter (`body_pass_down`), and which portals end one.
+    falling: bool = false
+    portals: u64 = 0
+    // The last step a block was visited on.
+    step: i32 = 0
+}
+
+// `AABB.collidedAlongVector`, for a moving box whose centre is `c`, against one box.
+priv fn passes_box(start: Aabb, by: Vec3, part: Aabb) -> bool {
+    let c = start.center()
+    let to = c.add(by)
+    let grown = part.inflate((start.max_x - start.min_x) * 0.5 - 1.0e-7, (start.max_y - start.min_y) * 0.5 - 1.0e-7, (start.max_z - start.min_z) * 0.5 - 1.0e-7)
+    return grown.holds(to) || grown.holds(c) || !(clip_aabb(grown, c, to) is .None)
+}
+
+priv fn passes_shape(shapes: ShapeTable, shape: u32, p: Passage, x: i32, y: i32, z: i32) -> bool {
+    let by = p.to.sub(p.from)
+    for i in shapes.box_start(shape)..shapes.box_end(shape) {
+        if passes_box(p.start, by, shapes.box(i).moved(x.to_f64(), y.to_f64(), z.to_f64())) {
+            return true
+        }
+    }
+    return false
+}
+
+// `BlockState.entityInside` where it changes how the entity moves.
+priv fn enter_block<B: BlockAccess>(mut b: Body, blocks: B, f: u64, x: i32, y: i32, z: i32, precise: bool) {
+    if f & BLOCK_COBWEB != 0 && !b.ignores_webs {
+        if b.weaving {
+            body_make_stuck(mut b, 0.5, 0.25, 0.5)
+        } else {
+            body_make_stuck(mut b, 0.25, 0.05f32.to_f64(), 0.25)
+        }
+    }
+    if f & BLOCK_BERRY_BUSH != 0 && b.living && !b.ignores_berries {
+        body_make_stuck(mut b, 0.8f32.to_f64(), 0.75, 0.8f32.to_f64())
+    }
+    if f & BLOCK_POWDER_SNOW != 0 {
+        if !b.living || blocks.flags(floor(b.x), floor(b.y), floor(b.z)) & BLOCK_POWDER_SNOW != 0 {
+            body_make_stuck(mut b, 0.9f32.to_f64(), 1.5, 0.9f32.to_f64())
+        }
+        b.in_powder_snow = true
+    }
+    if f & BLOCK_HONEY != 0 {
+        body_honey_slide(mut b, x, y, z)
+    }
+    if f & BLOCK_BUBBLE_COLUMN != 0 && precise && !(b.player && b.flying) {
+        let above = blocks.block(x, y + 1, z)
+        let down = f & BLOCK_BUBBLE_DRAG != 0
+        let open = above.shape == EMPTY_SHAPE && above.fluid is .None
+        if b.simulates() {
+            if open {
+                b.vy = if down { java_max_f64(-0.9, b.vy - 0.03) } else { java_min_f64(1.8, b.vy + 0.1) }
+            } else {
+                b.vy = if down { java_max_f64(-0.3, b.vy - 0.03) } else { java_min_f64(0.7, b.vy + 0.06) }
+            }
+        }
+        if !open {
+            b.fall = 0.0
+        }
+    }
+}
+
+const HONEY_DRAG: f64 = 0.9800000190734863
+
+/// `HoneyBlock.entityInside`: sliding down the side of a honey block.
+pub fn body_honey_slide(mut b: Body, x: i32, y: i32, z: i32) {
+    if b.on_ground || b.y > y.to_f64() + 0.9375 - 1.0e-7 {
+        return
+    }
+    let falling = b.vy / HONEY_DRAG + 0.08
+    if falling >= -0.08 {
+        return
+    }
+    let dx = (x.to_f64() + 0.5 - b.x).abs()
+    let dz = (z.to_f64() + 0.5 - b.z).abs()
+    let reach = 0.4375 + (b.width / 2.0f32).to_f64()
+    if !(dx + 1.0e-7 > reach || dz + 1.0e-7 > reach) {
+        return
+    }
+    if falling < -0.13 {
+        let less = -0.05 / falling
+        b.vx *= less
+        b.vz *= less
+    }
+    b.vy = (-0.05 - 0.08) * HONEY_DRAG
+    b.fall = 0.0
+}
+
+// The visitor of `Entity.checkInsideBlocks`; false ends the stretch.
+priv fn visit_block<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut inside: Vec<InsideBlock>, mut p: Passage, x: i32, y: i32, z: i32, step: i32) -> bool {
+    if step >= p.most {
+        return false
+    }
+    p.step = step
+    let f = blocks.flags(x, y, z)
+    if p.falling {
+        visit_falling(mut b, shapes, blocks, p, f, x, y, z)
+        return true
+    }
+    let quiet = BLOCK_INERT | BLOCK_DRY
+    if f & BLOCK_AIR != 0 || f & quiet == quiet {
+        return true
+    }
+    for i in 0..inside.len() {
+        if inside[i].x == x && inside[i].y == y && inside[i].z == z {
+            return true
+        }
+    }
+    let info = blocks.block(x, y, z)
+    let shape = info.inside
+    if f & BLOCK_POWDER_SNOW != 0 {
+        let solid = collision_shape_of(blocks, info, x, y, z, b.mover())
+        shape = if solid == EMPTY_SHAPE { UNIT_SHAPE } else { solid }
+    }
+    let in_block = shape == UNIT_SHAPE || passes_shape(shapes, shape, p, x, y, z)
+    let in_fluid = passes_fluid(blocks, info, p, x, y, z)
+    if !in_block && !in_fluid {
+        return true
+    }
+    let precise = p.far || p.target.intersects(x.to_f64(), y.to_f64(), z.to_f64(), x.to_f64() + 1.0, y.to_f64() + 1.0, z.to_f64() + 1.0)
+    inside.push(InsideBlock { x: x, y: y, z: z, step: step, in_block: in_block, in_fluid: in_fluid, precise: precise })
+    if in_block {
+        enter_block(mut b, blocks, f, x, y, z, precise)
+        if f & BLOCK_FALL_RESET != 0 && !(shape_clip_table(shapes, shape, 0.0, 0.0, 0.0, p.from, p.to, x, y, z) is .None) {
+            b.fall = 0.0
+        }
+    }
+    if in_fluid {
+        touch_fluid(mut b, info)
+    }
+    return true
+}
+
+// `Entity.collidedWithFluid`.
+priv fn passes_fluid<B: BlockAccess>(blocks: B, info: BlockInfo, p: Passage, x: i32, y: i32, z: i32) -> bool {
+    if info.fluid is .None {
+        return false
+    }
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let pz = z.to_f64()
+    let height = fluid_height_at(blocks, info, x, y, z).to_f64()
+    return passes_box(p.start, p.to.sub(p.from), Aabb { min_x: px, min_y: py, min_z: pz, max_x: px + 1.0, max_y: py + height, max_z: pz + 1.0 })
+}
+
+// `EntityFluidInteraction.visitedFluidDuringMovement`.
+priv fn touch_fluid(mut b: Body, info: BlockInfo) {
+    if info.fluid is .Lava {
+        b.lava.touched = true
+    } else {
+        b.water.touched = true
+    }
+}
+
+// The visitor of `ServerPlayer.fallDamageResettingHack`.
+priv fn visit_falling<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, p: Passage, f: u64, x: i32, y: i32, z: i32) {
+    if f & (BLOCK_FALL_RESET | p.portals) == 0 && f & BLOCK_DRY != 0 {
+        return
+    }
+    let info = blocks.block(x, y, z)
+    if f & p.portals != 0 || f & BLOCK_FALL_RESET != 0 && !(shape_clip_table(shapes, info.inside, 0.0, 0.0, 0.0, p.from, p.to, x, y, z) is .None) {
+        b.fall = 0.0
+    }
+    if passes_fluid(blocks, info, p, x, y, z) {
+        touch_fluid(mut b, info)
+    }
+}
+
+/// `ServerPlayer.fallDamageResettingHack`: what the way from `from` to where the body is now does to its
+/// fall. `nether_portals`: the game rule `players_nether_portal_default_delay` is 0, so that they end a
+/// fall as end portals do. The way's length is not limited here, nor is `scratch.inside` touched.
+pub fn body_pass_down<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch, from: Vec3, nether_portals: bool) {
+    let to = b.position()
+    let portals = if nether_portals { BLOCK_END_PORTAL | BLOCK_NETHER_PORTAL } else { BLOCK_END_PORTAL }
+    let p = Passage { from: from, to: to, start: b.box_at(from), target: b.box_at(to), far: false, most: i32.MAX, falling: true, portals: portals }
+    let _ = pass_between(mut b, shapes, blocks, mut scratch, p)
+}
+
+// The corners of a block range walked in the order a movement meets them,
+// `BlockPos.betweenCornersInDirection`.
+@derive(Copy)
+struct BlockWalk {
+    sx: i32
+    sy: i32
+    sz: i32
+    // Blocks to go on each axis after the first, and which way.
+    nx: i32
+    ny: i32
+    nz: i32
+    dx: i32
+    dy: i32
+    dz: i32
+    z_first: bool
+}
+
+priv fn block_walk(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32, way: Vec3) -> BlockWalk {
+    let x0 = i32_min(ax, bx)
+    let x1 = i32_max(ax, bx)
+    let y0 = i32_min(ay, by)
+    let y1 = i32_max(ay, by)
+    let z0 = i32_min(az, bz)
+    let z1 = i32_max(az, bz)
+    let px = way.x >= 0.0
+    let py = way.y >= 0.0
+    let pz = way.z >= 0.0
+    return BlockWalk {
+        sx: if px { x0 } else { x1 }, sy: if py { y0 } else { y1 }, sz: if pz { z0 } else { z1 },
+        nx: x1 - x0, ny: y1 - y0, nz: z1 - z0,
+        dx: if px { 1 } else { -1 }, dy: if py { 1 } else { -1 }, dz: if pz { 1 } else { -1 },
+        z_first: way.x.abs() < way.z.abs(),
+    }
+}
+
+// Block `k` of a walk: y is the slowest, then the longer of x and z.
+priv fn BlockWalk.at(w: BlockWalk, k: i32) -> (i32, i32, i32) {
+    let inner = if w.z_first { w.nx + 1 } else { w.nz + 1 }
+    let middle = if w.z_first { w.nz + 1 } else { w.nx + 1 }
+    let i = k % inner
+    let j = k / inner % middle
+    let y = w.sy + k / (inner * middle) * w.dy
+    return if w.z_first { (w.sx + i * w.dx, y, w.sz + j * w.dz) } else { (w.sx + j * w.dx, y, w.sz + i * w.dz) }
+}
+
+priv fn BlockWalk.count(w: BlockWalk) -> i32 {
+    return (w.nx + 1) * (w.ny + 1) * (w.nz + 1)
+}
+
+priv fn block_key(x: i32, y: i32, z: i32) -> i64 {
+    return (x.to_i64() & 0x3ffffff) << 38 | (z.to_i64() & 0x3ffffff) << 12 | (y.to_i64() & 0xfff)
+}
+
+// `LongSet.add`.
+priv fn first_visit(mut seen: Vec<i64>, x: i32, y: i32, z: i32) -> bool {
+    let k = block_key(x, y, z)
+    for i in 0..seen.len() {
+        if seen[i] == k {
+            return false
+        }
+    }
+    seen.push(k)
+    return true
+}
+
+// `BlockGetter.getFurthestCorner`.
+priv fn furthest_corner(way: Vec3) -> (i32, i32, i32) {
+    let sx: i32 = if way.x >= 0.0 { 1 } else { -1 }
+    let sy: i32 = if way.y >= 0.0 { 1 } else { -1 }
+    let sz: i32 = if way.z >= 0.0 { 1 } else { -1 }
+    let x = way.x.abs()
+    let y = way.y.abs()
+    let z = way.z.abs()
+    if x <= y && x <= z {
+        return (-sx, -sz, sy)
+    }
+    return if y <= z { (sz, -sy, -sx) } else { (-sy, sx, -sz) }
+}
+
+// `Entity.checkInsideBlocks(from, to, ..)`: how many steps it took.
+priv fn pass_blocks<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch, from: Vec3, to: Vec3, most: i32) -> i32 {
+    let p = Passage { from: from, to: to, start: b.box_at(from), target: b.box_at(to).deflate(SLACK), far: to.sub(from).length_sqr() > 0.9999800001000005, most: most }
+    return pass_between(mut b, shapes, blocks, mut scratch, p)
+}
+
+// `BlockGetter.forEachBlockIntersectedBetween`: how many steps it took.
+priv fn pass_between<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch, passage: Passage) -> i32 {
+    let p = passage
+    let target = p.target
+    let way = p.to.sub(p.from)
+    if way.length_sqr() < SLACK * SLACK {
+        // `BlockPos.betweenClosed`: x fastest, then y, then z.
+        for z in floor(target.min_z)..=floor(target.max_z) {
+            for y in floor(target.min_y)..=floor(target.max_y) {
+                for x in floor(target.min_x)..=floor(target.max_x) {
+                    if !visit_block(mut b, shapes, blocks, mut scratch.inside, mut p, x, y, z, 0) {
+                        return p.step + 1
+                    }
+                }
+            }
+        }
+        return p.step + 1
+    }
+    scratch.visited.clear()
+    let back = target.moved(way.x * -1.0, way.y * -1.0, way.z * -1.0)
+    let w = block_walk(floor(back.min_x), floor(back.min_y), floor(back.min_z), floor(back.max_x), floor(back.max_y), floor(back.max_z), way)
+    for k in 0..w.count() {
+        let (x, y, z) = w.at(k)
+        if !visit_block(mut b, shapes, blocks, mut scratch.inside, mut p, x, y, z, 0) {
+            return p.step + 1
+        }
+        scratch.visited.push(block_key(x, y, z))
+    }
+    let steps = pass_along(mut b, shapes, blocks, mut scratch, mut p, way)
+    if steps >= 0 {
+        let t = block_walk(floor(target.min_x), floor(target.min_y), floor(target.min_z), floor(target.max_x), floor(target.max_y), floor(target.max_z), way)
+        for k in 0..t.count() {
+            let (x, y, z) = t.at(k)
+            if first_visit(mut scratch.visited, x, y, z) && !visit_block(mut b, shapes, blocks, mut scratch.inside, mut p, x, y, z, steps + 1) {
+                break
+            }
+        }
+    }
+    return p.step + 1
+}
+
+// `BlockGetter.addCollisionsAlongTravel`: the blocks between start and end, or -1 when it was cut short.
+priv fn pass_along<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch, mut p: Passage, way: Vec3) -> i32 {
+    let t = p.target
+    let size_x = t.max_x - t.min_x
+    let size_y = t.max_y - t.min_y
+    let size_z = t.max_z - t.min_z
+    let (cx, cy, cz) = furthest_corner(way)
+    let c = t.center()
+    let to = Vec3 { x: c.x + size_x * 0.5 * cx.to_f64(), y: c.y + size_y * 0.5 * cy.to_f64(), z: c.z + size_z * 0.5 * cz.to_f64() }
+    let from = to.sub(way)
+    let bx = floor(from.x)
+    let by = floor(from.y)
+    let bz = floor(from.z)
+    let sx = sign_double(way.x)
+    let sy = sign_double(way.y)
+    let sz = sign_double(way.z)
+    let step_x = if sx == 0 { f64.MAX } else { sx.to_f64() / way.x }
+    let step_y = if sy == 0 { f64.MAX } else { sy.to_f64() / way.y }
+    let step_z = if sz == 0 { f64.MAX } else { sz.to_f64() / way.z }
+    let tx = step_x * (if sx > 0 { 1.0 - frac(from.x) } else { frac(from.x) })
+    let ty = step_y * (if sy > 0 { 1.0 - frac(from.y) } else { frac(from.y) })
+    let tz = step_z * (if sz > 0 { 1.0 - frac(from.z) } else { frac(from.z) })
+    let steps: i32 = 0
+    while tx <= 1.0 || ty <= 1.0 || tz <= 1.0 {
+        if tx < ty && tx < tz {
+            bx += sx
+            tx += step_x
+        } else if !(tx < ty) && ty < tz {
+            by += sy
+            ty += step_y
+        } else {
+            bz += sz
+            tz += step_z
+        }
+        let fx = bx.to_f64()
+        let fy = by.to_f64()
+        let fz = bz.to_f64()
+        let .Some(hit) = clip_aabb(Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + 1.0, max_z: fz + 1.0 }, from, to) else { continue }
+        steps += 1
+        let hx = clamp_f64(hit.x, fx + SLACK, fx + 1.0 - SLACK)
+        let hy = clamp_f64(hit.y, fy + SLACK, fy + 1.0 - SLACK)
+        let hz = clamp_f64(hit.z, fz + SLACK, fz + 1.0 - SLACK)
+        let w = block_walk(bx, by, bz, floor(hx - size_x * cx.to_f64()), floor(hy - size_y * cy.to_f64()), floor(hz - size_z * cz.to_f64()), way)
+        for k in 0..w.count() {
+            let (x, y, z) = w.at(k)
+            if first_visit(mut scratch.visited, x, y, z) && !visit_block(mut b, shapes, blocks, mut scratch.inside, mut p, x, y, z, steps) {
+                return -1
+            }
+        }
+    }
+    return steps
+}
+
+// Whether every block near a movement is one that does nothing, so that walking through it can't matter.
+priv fn all_quiet<B: BlockAccess>(b: Body, blocks: B, m: Movement) -> bool {
+    let u = b.box_at(m.from).minmax(b.box_at(m.to))
+    let quiet = BLOCK_INERT | BLOCK_DRY
+    for y in floor(u.min_y - 1.0e-4)..=floor(u.max_y + 1.0e-4) {
+        for z in floor(u.min_z - 1.0e-4)..=floor(u.max_z + 1.0e-4) {
+            for x in floor(u.min_x - 1.0e-4)..=floor(u.max_x + 1.0e-4) {
+                let f = blocks.flags(x, y, z)
+                if f & BLOCK_AIR == 0 && f & quiet != quiet {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// `Entity.checkInsideBlocks(movements, ..)` for one movement.
+priv fn pass_movement<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch, m: Movement) {
+    if all_quiet(b, blocks, m) {
+        return
+    }
+    let way = m.to.sub(m.from)
+    let left: i32 = 16
+    let asked = m.asked ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if !(m.asked is .None) && way.length_sqr() > 0.0 {
+        let at = m.from
+        let z_first = asked.x.abs() < asked.z.abs()
+        for i in 0i32..3 {
+            let axis: i32 = if i == 0 { AXIS_Y } else if (i == 1) == z_first { AXIS_Z } else { AXIS_X }
+            let d = if axis == AXIS_X { way.x } else if axis == AXIS_Y { way.y } else { way.z }
+            if d == 0.0 {
+                continue
+            }
+            let to = Vec3 { x: at.x + (if axis == AXIS_X { d } else { 0.0 * d }), y: at.y + (if axis == AXIS_Y { d } else { 0.0 * d }), z: at.z + (if axis == AXIS_Z { d } else { 0.0 * d }) }
+            left -= pass_blocks(mut b, shapes, blocks, mut scratch, at, to, left)
+            at = to
+        }
+    } else {
+        left -= pass_blocks(mut b, shapes, blocks, mut scratch, m.from, m.to, 16)
+    }
+    if left <= 0 {
+        let _ = pass_blocks(mut b, shapes, blocks, mut scratch, m.to, m.to, 1)
+    }
+}
+
+/// `Entity.applyEffectsFromBlocks`: everything the movements since the last call went through, then the
+/// fall. `scratch.inside` holds the blocks afterwards; `b.landed` is a fall that just ended.
+pub fn body_apply_effects<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch) {
+    let here = b.position()
+    if b.moves.len() == 0 {
+        b.moves.push(Movement { from: Vec3 { x: b.xo, y: b.yo, z: b.zo }, to: here })
+    } else {
+        let last = b.moves[b.moves.len() - 1].to
+        if last.distance_sqr(here) > 9.9999994e-11f32.to_f64() {
+            b.moves.push(Movement { from: last, to: here })
+        }
+    }
+    scratch.inside.clear()
+    b.landed = 0.0
+    if !b.no_physics {
+        if b.on_ground {
+            let p = body_on_pos(b, blocks, 0.2f32)
+            if blocks.flags(p.0, p.1, p.2) & BLOCK_SLIME != 0 {
+                let v = b.vy.abs()
+                if v < 0.1 && !b.shift {
+                    let slow = 0.4 + v * 0.2
+                    b.vx *= slow
+                    b.vz *= slow
+                }
+            }
+        }
+        for i in 0..b.moves.len() {
+            let m = b.moves[i]
+            pass_movement(mut b, shapes, blocks, mut scratch, m)
+        }
+        if b.authoritative {
+            let y = 0.0
+            for i in 0..b.moves.len() {
+                y += b.moves[i].to.y - b.moves[i].from.y
+            }
+            body_fall(mut b, y)
+        }
+    }
+    b.moves.clear()
+}
+
+/// `Entity.updateFallDistanceAndCheckFallDamage`: falls by `-y`, less in fluids, and lands if on ground.
+pub fn body_fall(mut b: Body, y: f64) {
+    if y < 0.0 {
+        b.fall -= y
+    }
+    let keep = 1.0f32
+    if b.lava.height > 0.0 {
+        keep = 0.5f32
+    }
+    if b.water.height > 0.0 || b.water.touched {
+        keep = 0.0f32
+    }
+    b.fall *= keep.to_f64()
+    if b.on_ground {
+        b.landed = b.fall
+        b.fall = 0.0
+    }
+}

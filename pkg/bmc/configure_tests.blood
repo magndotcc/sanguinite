@@ -1,0 +1,243 @@
+// The configuration phase and the step into play without a socket.
+namespace bmc
+
+/// Logs in offline as "Tester" and stops where the pack offer went out.
+priv fn configuring(move h: Host) -> TestClient needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { mcwire.Error, std.NotFound } {
+    let t = TestClient.new(h)
+    t.hello("Tester")?
+    let _ = t.read()?
+    t.acknowledge()?
+    if t.ids()? != "1 15" { fail std.NotFound {} }
+    t
+}
+
+/// A client's select_known_packs with the vanilla core pack of `version`.
+priv fn packs_body(version: str) -> std.bytes.Bytes fails { mcwire.Error } {
+    let b = std.bytes.Bytes.new()
+    mcwire.write_var_int(mut b, 1)
+    mcwire.write_string(mut b, "minecraft", 32767)?
+    mcwire.write_string(mut b, "core", 32767)?
+    mcwire.write_string(mut b, version, 32767)?
+    b
+}
+
+test "registries carry their contents only for clients without the core pack" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        for (version, want) in [("26.4.1", "known"), ("26.4", "full")] {
+            let t = configuring(small_host(256)?)?
+            t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, packs_body(version)?)?
+            let sent = t.read()?
+            assert sent.len() == 3 && sent[0].id == 7 && sent[1].id == 14 && sent[2].id == 3
+            assert std.text.from_utf8_lossy(sent[0].payload) == want
+        }
+    }
+}
+
+test "configuration runs its tasks in vanilla's order and joins" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let h = small_host(256)?
+        h.conducts = [
+            Conduct { language: "de_de", frame: frame_packet(20, b"deutsch", 256)? },
+            Conduct { language: "en_us", frame: frame_packet(20, b"english", 256)? },
+        ]
+        h.resource_pack = .Some(ResourcePack { required: true, frame: frame_packet(9, b"pack", 256)? })
+        let t = configuring(h)?
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_CLIENT_INFORMATION, b"\x05fr_fr\x0a\x00\x01\x7f\x01\x00\x01\x00")?
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, packs_body("26.4.1")?)?
+        let sent = t.read()?
+        assert sent.len() == 3 && sent[2].id == 20 && sent[2].payload.view_of().eq(b"english")
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_ACCEPT_CODE_OF_CONDUCT, b"")?
+        assert t.ids()? == "9"
+        let answer = std.bytes.Bytes.new()
+        mcwire.write_uuid(mut answer, mcwire.Uuid { high: 0, low: 0 })
+        answer.push_byte(3)
+        // Accepted and downloaded are not the end of the pack; loaded is.
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_RESOURCE_PACK, answer)?
+        assert t.ids()? == "" && t.ended() == ""
+        answer.truncate(16)
+        answer.push_byte(0)
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_RESOURCE_PACK, answer)?
+        assert t.ids()? == "3"
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_FINISH_CONFIGURATION, b"")?
+        assert t.ended() == "" && t.c.state is .Play
+        assert t.x.online.len() == 1 && t.x.online[0].name == "Tester" && t.x.online[0].listing
+        let .Joined(info) = t.x.events[0] else { fail std.NotFound {} }
+        assert info.conn == 1 && info.profile.name == "Tester" && info.info.language == "fr_fr" && info.ip == "127.0.0.1"
+    }
+}
+
+test "declining a required pack disconnects, an optional one does not" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        for required in [true, false] {
+            let h = small_host(-1)?
+            h.resource_pack = .Some(ResourcePack { required, frame: frame_packet(9, b"pack", -1)? })
+            let t = configuring(h)?
+            t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+            assert t.ids()? == "7 14 9"
+            let answer = std.bytes.Bytes.new()
+            mcwire.write_uuid(mut answer, mcwire.Uuid { high: 0, low: 0 })
+            answer.push_byte(1)
+            t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_RESOURCE_PACK, answer)?
+            if required {
+                assert t.ids()? == "2" && t.ended() == "{\"translate\":\"multiplayer.requiredTexturePrompt.disconnect\"}"
+            } else {
+                assert t.ids()? == "3" && t.ended() == ""
+            }
+        }
+    }
+}
+
+test "answers to tasks that are not running end the connection" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let answer = std.bytes.Bytes.new()
+        mcwire.write_uuid(mut answer, mcwire.Uuid { high: 0, low: 0 })
+        answer.push_byte(0)
+        for id in [
+            mcdata.PACKET_CONFIGURATION_SERVERBOUND_FINISH_CONFIGURATION,
+            mcdata.PACKET_CONFIGURATION_SERVERBOUND_ACCEPT_CODE_OF_CONDUCT,
+            mcdata.PACKET_CONFIGURATION_SERVERBOUND_RESOURCE_PACK,
+        ] {
+            let t = configuring(small_host(-1)?)?
+            if id == mcdata.PACKET_CONFIGURATION_SERVERBOUND_RESOURCE_PACK { t.send(id, answer)? } else { t.send(id, b"")? }
+            assert t.ended() == "{\"translate\":\"disconnect.packetError\"}" && t.ids()? == "2"
+            assert t.x.events.len() == 0
+        }
+        let twice = configuring(small_host(-1)?)?
+        twice.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+        twice.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+        assert twice.ids()? == "7 14 3 2" && twice.ended() == "{\"translate\":\"disconnect.packetError\"}"
+        let cookie = configuring(small_host(-1)?)?
+        cookie.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_COOKIE_RESPONSE, b"\x03a:b\x00")?
+        assert cookie.ended() == "{\"translate\":\"multiplayer.disconnect.unexpected_query_response\"}"
+        let odd = configuring(small_host(-1)?)?
+        odd.send(77, b"")?
+        assert odd.ended().contains("Received unknown packet id 77") && odd.ids()? == "2"
+        let fine = configuring(small_host(-1)?)?
+        fine.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_PONG, b"\0\0\0\x01")?
+        fine.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_CUSTOM_PAYLOAD, b"\x03a:bjunk")?
+        assert fine.ended() == "" && fine.ids()? == ""
+    }
+}
+
+test "configuration keep-alives" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = configuring(small_host(-1)?)?
+        t.x.now_ms = 15_999
+        t.c.tick(mut t.x)
+        assert t.ids()? == ""
+        t.x.now_ms = 16_000
+        t.c.tick(mut t.x)
+        let sent = t.read()?
+        assert sent.len() == 1 && sent[0].id == 4
+        t.x.now_ms = 16_100
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_KEEP_ALIVE, sent[0].payload)?
+        assert t.ended() == "" && t.c.latency_ms == 25
+        t.x.now_ms = 31_000
+        t.c.tick(mut t.x)
+        assert t.ids()? == "4"
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_PONG, b"\0\0\0\x01")?
+        t.x.now_ms = 46_000
+        t.c.tick(mut t.x)
+        assert t.ids()? == "2" && t.ended() == "{\"translate\":\"disconnect.timeout\"}"
+
+        let wrong = configuring(small_host(-1)?)?
+        wrong.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_KEEP_ALIVE, b"\0\0\0\0\0\0\0\x01")?
+        assert wrong.ended() == "{\"translate\":\"disconnect.timeout\"}"
+
+        // After finish_configuration there is no keep-alive, only a limit.
+        let slow = configuring(small_host(-1)?)?
+        slow.x.now_ms = 10_000
+        slow.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+        assert slow.ids()? == "7 14 3"
+        slow.x.now_ms = 24_999
+        slow.c.tick(mut slow.x)
+        assert slow.ids()? == "" && slow.ended() == ""
+        slow.x.now_ms = 25_000
+        slow.c.tick(mut slow.x)
+        assert slow.ids()? == "2" && slow.ended() == "{\"translate\":\"disconnect.timeout\"}"
+    }
+}
+
+/// A client that has finished configuration.
+priv fn playing(move h: Host) -> TestClient needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { mcwire.Error, std.NotFound } {
+    let t = configuring(h)?
+    t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+    let _ = t.read()?
+    t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_FINISH_CONFIGURATION, b"")?
+    t
+}
+
+test "who may play is asked again at the end of configuration" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let id = mccrypt.offline_uuid("Tester")
+        let t = configuring(small_host(-1)?)?
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+        let _ = t.read()?
+        t.x.online.push(OnlinePlayer { conn: 9, id, name: "Tester", listing: false })
+        t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_FINISH_CONFIGURATION, b"")?
+        // The refusal is a play disconnect: vanilla switched the outbound protocol already.
+        let sent = t.read()?
+        assert sent.len() == 1 && sent[0].id == mcdata.PACKET_PLAY_CLIENTBOUND_DISCONNECT.to_i32()
+        assert t.ended() == "{\"translate\":\"multiplayer.disconnect.duplicate_login\"}" && t.x.events.len() == 0
+
+        let u = configuring(small_host(-1)?)?
+        u.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_SELECT_KNOWN_PACKS, b"\x00")?
+        u.x.host.max_players = 0
+        u.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_FINISH_CONFIGURATION, b"")?
+        assert u.ended() == "{\"translate\":\"multiplayer.disconnect.server_full\"}" && u.x.online.len() == 0
+    }
+}
+
+test "a full tick queue leaves packets waiting, in order, and loses none" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = playing(small_host(-1)?)?
+        t.x.events.clear()
+        t.x.play_room = 3
+        for n in 0..10 {
+            let body = std.bytes.Bytes.new()
+            mcwire.write_i64(mut body, n.to_i64())
+            t.send(mcdata.PACKET_PLAY_SERVERBOUND_KEEP_ALIVE, body)?
+        }
+        assert t.x.events.len() == 3 && t.c.stalled
+        // A stalled client is not read, so its silence is not a timeout.
+        t.x.now_ms = 60_000
+        t.c.tick(mut t.x)
+        assert t.ended() == ""
+        t.x.play_room = 100
+        t.c.pump(mut t.x)
+        assert t.x.events.len() == 10 && !t.c.stalled
+        for n in 0..10 {
+            let .Packet(d) = t.x.events[n] else { fail std.NotFound {} }
+            let .KeepAlive(k) = d.packet else { fail std.NotFound {} }
+            assert k.challenge == n.to_i64() && d.conn == 1
+        }
+    }
+}
+
+test "floods, backlogs and broken frames end the connection" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let limited = small_host(-1)?
+        limited.rate_limit = 10
+        let t = configuring(limited)?
+        for _ in 0..60 { t.send(mcdata.PACKET_CONFIGURATION_SERVERBOUND_PONG, b"\0\0\0\x01")? }
+        assert t.ended() == ""
+        t.x.now_ms = 2000
+        t.c.tick(mut t.x)
+        assert t.ended() == "{\"translate\":\"disconnect.exceeded_packet_rate\"}"
+
+        let burst = configuring(small_host(-1)?)?
+        let many = std.bytes.Bytes.new()
+        for _ in 0..9000 { many.push_bytes(b"\x05\x05\0\0\0\x01") }
+        burst.feed(many)
+        assert burst.ended() == "{\"translate\":\"disconnect.exceeded_packet_rate\"}"
+
+        let long = TestClient.new(test_host())
+        long.feed(b"\xff\xff\xff\xff")
+        assert long.ended() != ""
+
+        let deaf = playing(small_host(-1)?)?
+        let big: Vec<u8> = Vec.filled(1_000_000, 0)
+        for _ in 0..20 { deaf.c.send(mut deaf.x.enc, 1, big) }
+        assert deaf.ended() == "disconnect.overflow" && deaf.c.out.len() == 0
+    }
+}

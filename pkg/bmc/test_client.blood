@@ -1,0 +1,142 @@
+// A client without a socket: what it sends goes into `Conn.receive`, what the server queued is
+// decrypted, inflated and read back as packets.
+namespace bmc
+
+struct TestClient {
+    x: Ctx
+    c: Conn
+    enc: mcwire.Encoder
+    dec: mcwire.Decoder
+    ciphers: Vec<mccrypt.StreamCiphers>
+}
+
+fn TestClient.new(move host: Host) -> TestClient {
+    let key: [u8; 32] = [7; 32]
+    let x = Ctx.new(host, mccrypt.ServerSideFactory.from_entropy(9_000_000_000_000, 5, key, 0))
+    x.now_ms = 1000
+    x.play_room = 100
+    TestClient { x, c: Conn.new(1, -1, "127.0.0.1", 1000), enc: mcwire.Encoder.new(), dec: mcwire.Decoder.new(), ciphers: [] }
+}
+
+/// One framed packet as the client would send it now.
+fn TestClient.frame(mut t: TestClient, id: u32, body: [u8]) -> std.bytes.Bytes needs { mccrypt.AesNative } fails { mcwire.Error } {
+    let out = std.bytes.Bytes.new()
+    t.enc.encode(id.to_i32(), body, mut out)?
+    if t.ciphers.len() > 0 {
+        let n = out.len()
+        t.ciphers[0].outbound.encrypt_native(mut out.slice_mut(0, n))
+    }
+    out
+}
+
+fn TestClient.feed(mut t: TestClient, bytes: [u8]) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    t.c.receive(mut t.x, mut b)
+}
+
+fn TestClient.send(mut t: TestClient, id: u32, body: [u8]) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { mcwire.Error } {
+    let f = t.frame(id, body)?
+    t.feed(f)
+}
+
+/// Whole packets the server sent since the last call.
+fn TestClient.read(mut t: TestClient) -> Vec<mcwire.Packet> needs { mccrypt.AesNative } fails { mcwire.Error } {
+    let n = t.c.out.len()
+    if t.ciphers.len() > 0 { t.ciphers[0].inbound.decrypt_native(mut t.c.out.slice_mut(0, n)) }
+    t.dec.push(t.c.out)
+    t.c.out.clear()
+    let all: Vec<mcwire.Packet> = []
+    while t.dec.next()? is .Some(p) { all.push(p) }
+    all
+}
+
+/// The ids of what the server sent, as text.
+fn TestClient.ids(mut t: TestClient) -> str needs { mccrypt.AesNative } fails { mcwire.Error } {
+    let out = ""
+    for p in t.read()? {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${p.id}")
+    }
+    out
+}
+
+/// Why the connection ended, "" while it is open.
+fn TestClient.ended(t: TestClient) -> str {
+    if t.c.closing { t.c.reason.clone() } else { "" }
+}
+
+fn text_body(s: str) -> std.bytes.Bytes fails { mcwire.Error } {
+    let b = std.bytes.Bytes.new()
+    mcwire.write_string(mut b, s, 32767)?
+    b
+}
+
+fn intention_body(protocol: i32, intent: i32) -> std.bytes.Bytes fails { mcwire.Error } {
+    let b = std.bytes.Bytes.new()
+    mcwire.write_var_int(mut b, protocol)
+    mcwire.write_string(mut b, "localhost", 255)?
+    mcwire.write_u16(mut b, 25565)
+    mcwire.write_var_int(mut b, intent)
+    b
+}
+
+fn hello_body(name: str) -> std.bytes.Bytes fails { mcwire.Error } {
+    let b = text_body(name)?
+    mcwire.write_uuid(mut b, mcwire.Uuid { high: 0, low: 0 })
+    b
+}
+
+/// Sends the handshake for a login and the hello.
+fn TestClient.hello(mut t: TestClient, name: str) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { mcwire.Error } {
+    let i = intention_body(779, 2)?
+    t.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, i)?
+    let h = hello_body(name)?
+    t.send(mcdata.PACKET_LOGIN_SERVERBOUND_HELLO, h)?
+}
+
+/// Sends login_acknowledged and compresses from there on if the server asked for it.
+fn TestClient.acknowledge(mut t: TestClient) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { mcwire.Error } {
+    let ack = t.frame(mcdata.PACKET_LOGIN_SERVERBOUND_LOGIN_ACKNOWLEDGED, b"")?
+    t.compress()
+    t.feed(ack)
+}
+
+fn TestClient.compress(mut t: TestClient) {
+    let n = t.x.host.compression_threshold
+    if n < 0 { return }
+    t.enc.set_compression(n.to_u64())
+    t.dec.set_compression(n.to_u64())
+}
+
+/// Answers the server's key packet; `spoil` breaks the signature. The ciphers come back unused.
+fn TestClient.answer_key(mut t: TestClient, name: str, spoil: bool) -> mccrypt.StreamCiphers needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } fails { mcwire.Error, mcproto.Error, mccrypt.SessionKeyError, mccrypt.Cfb8Error, std.NotFound } {
+    let sent = t.read()?
+    let .Key(key) = mcproto.decode_login_clientbound(sent[0].id, sent[0].payload)? else { fail std.NotFound {} }
+    let common = mccrypt.SessionCommonInfo { protocol_version: 779, salt: key.salt, authentication_requested: key.should_authenticate }
+    let own: [u8; 32] = [9; 32]
+    let side = mccrypt.SessionKeyExchange.from_private(common, .B, name, own)
+    let keys = side.create_session_keys(key.server_key, key.server_id)?
+    let body = std.bytes.Bytes.new()
+    let der = side.public_key_der()
+    mcwire.write_byte_array(mut body, der, 64)?
+    let proof = keys.integrity_digest()
+    if spoil { proof[3] ^= 1 }
+    body.push_bytes(proof)
+    t.send(mcdata.PACKET_LOGIN_SERVERBOUND_KEY, body)?
+    keys.stream_ciphers(.B)?
+}
+
+/// A host whose configuration is small but real: a brand, the pack offer, one registry, tags.
+fn small_host(threshold: i32) -> Host fails { SetupFailed } {
+    let h = test_host()
+    h.compression_threshold = threshold
+    h.config = PreparedConfig {
+        opening: [frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD.to_i32(), b"brand", threshold)?],
+        offer: frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_SELECT_KNOWN_PACKS.to_i32(), b"offer", threshold)?,
+        known: [frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_REGISTRY_DATA.to_i32(), b"known", threshold)?],
+        full: [frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_REGISTRY_DATA.to_i32(), b"full", threshold)?],
+        tags: frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_UPDATE_TAGS.to_i32(), b"tags", threshold)?,
+    }
+    h
+}

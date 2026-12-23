@@ -1,0 +1,537 @@
+// Slime files: those made by the published writers of each version (tools/slime), damaged ones, and
+// ones made here to be refused.
+namespace mcstore
+
+priv fn slime_dir() -> str needs { std.sys.Env } { "${fixture_dir()}/slime" }
+
+/// False, with a message, on a machine without the recorded files.
+priv fn has_slime() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if mcanvil.fs_is_file("${slime_dir()}/v13-all.slime") { return true }
+    dbg("skipped: no ${slime_dir()} (tools/slime/gen.sh makes it)")
+    false
+}
+
+/// Imports into both formats, checks that they hold the same, and gives the Anvil folder's name.
+priv fn import_both<N: NameLookup + std.Clone>(file: str, root: str, names: N) -> SlimeReport needs { std.sys.Fs } fails { StoreError } {
+    remove_all("$root/a")?
+    remove_all("$root/s")?
+    let r = import_slime(file, "$root/a", SlimeOptions { to: .Anvil }, names)?
+    let s = import_slime(file, "$root/s", SlimeOptions { to: .Mcstore }, names)?
+    assert r.chunks == s.chunks && r.regions == s.regions && r.entities == s.entities && r.block_entities == s.block_entities
+    let found: u64 = 0
+    let entries = std.sys.Fs.list("$root/a/region") catch { std.sys.IoError { .. } => fail io_error("cannot list $root/a/region") }
+    for e in entries { found += same_in_both(root, e.name, names)? }
+    assert found == r.chunks
+    r
+}
+
+/// Compares every chunk of a region in both formats; gives how many there are.
+priv fn same_in_both<N: NameLookup + std.Clone>(root: str, name: str, names: N) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let .Some((rx, rz)) = region_of_name(name, .Anvil) else { fail io_error(name) }
+    let a = RegionIn.open(.Anvil, "$root/a/region/$name", "$root/a/region", rx, rz)?
+    let b = RegionIn.open(.Mcstore, "$root/s/region/r.$rx.$rz.mcs", "$root/s/region", rx, rz)?
+    let p = fs_open("$root/a/region/$name", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move p)
+    let q = fs_open("$root/s/region/r.$rx.$rz.mcs", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move q)
+    let keep = KeepNames.new(names.clone())
+    let found: u64 = 0
+    for i in 0..REGION_CHUNK_COUNT {
+        if a.has(i) != b.has(i) { fail io_error("$name: place $i is only in one format") }
+        if !a.has(i) { continue }
+        let (x, z) = chunk_at(rx, rz, i)
+        let same = match (a.read(p, x, z, mut keep)?, b.read(q, x, z, mut keep)?) {
+            (.Some(c), .Some(d)) => same_tag(.Compound(c.root.clone()), .Compound(d.root.clone())) && c.saved_at == d.saved_at,
+            _ => false,
+        }
+        if !same { fail io_error("$name: chunk $x $z is not the same in both formats") }
+        found += 1
+    }
+    found
+}
+
+/// The chunk at `(x, z)` of the Anvil files in `folder`.
+priv fn chunk_in(folder: str, x: i32, z: i32) -> Option<mcnbt.Compound> needs { std.sys.Fs } fails { StoreError } {
+    let (rx, rz) = (x >> 5, z >> 5)
+    let path = "$folder/r.$rx.$rz.mca"
+    if !mcanvil.fs_is_file(path) { return .None }
+    let a = AnvilIn.open(path, folder, rx, rz)?
+    let fd = fs_open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    match a.read(fd, x, z)? { .Some(c) => .Some(c.root.clone()), .None => .None }
+}
+
+priv fn rest_in(folder: str) -> mcnbt.Compound needs { std.sys.Fs } fails { StoreError } {
+    let bytes = std.compress.gzip.decompress(load_file("$folder/$SLIME_REST")?, 1 << 26) catch { _ => fail io_error("not gzip") }
+    parse_root(bytes, 0, 0)?
+}
+
+priv fn as_tag(c: mcnbt.Compound) -> mcnbt.Tag { .Compound(c.clone()) }
+
+/// What must come out for vanilla's chunk `v`, as the generator saved it.
+priv fn expected_new(v: mcnbt.Compound, version: u8, all: bool, low: i32, count: i32) -> mcnbt.Compound fails { mcnbt.Error } {
+    let x = v.get_int("xPos") ?? 0
+    let z = v.get_int("zPos") ?? 0
+    let t = mcnbt.Compound.new()
+    for key in ["DataVersion", "xPos", "zPos", "Heightmaps", "block_entities"] { if v.get(key) is .Some(e) { t.put(key, e.to_owned()) } }
+    t.put_int("yPos", low)
+    t.put_string("status", "minecraft:full")
+    let sections: Vec<mcnbt.Tag> = Vec.new()
+    let lit = false
+    for tag in v.get_list("sections") ?? [] {
+        let .Some(s) = tag.as_compound() else { continue }
+        let y = (s.get_byte("Y") ?? 0).to_i32()
+        if y < low || y >= low + count { continue }
+        if s.contains("BlockLight") || s.contains("SkyLight") { lit = true }
+        sections.push(tag.clone())
+    }
+    t.put_list("sections", sections)
+    if lit { t.put_byte("isLightOn", 1) }
+    if version >= 12 { t.put_compound("ChunkBukkitValues", mcnbt.parse_compound("{\"test:x\":$x}")?) }
+    if all {
+        let at = "x:${x * 16 + 1},y:5,z:${z * 16 + 2},t:9,p:-1"
+        for (key, ids) in [("block_ticks", "stone"), ("fluid_ticks", "water lava")] {
+            let list: Vec<mcnbt.Tag> = Vec.new()
+            for id in ids.split(" ") { list.push(as_tag(mcnbt.parse_compound("{i:\"minecraft:$id\",$at}")?)) }
+            t.put_list(key, list)
+        }
+    }
+    t
+}
+
+priv fn check_new() -> bool needs { std.sys.Env, std.sys.Fs } fails { StoreError, std.sys.IoError, mcnbt.Error } {
+    let .Some(names) = load_names() else { return false }
+    if !has_slime() { return false }
+    let root = "${scratch_dir()}/slime-new"
+    remove_all(root)?
+    defer clean_up(root)
+    ensure_dirs(root)?
+    for (file, version, source, count, low, height) in [
+        ("v10-overworld", 10u8, "overworld", 8u64, -4i32, 24i32), ("v10-nether", 10, "nether", 6, 0, 16),
+        ("v11-overworld", 11, "overworld", 8, -4, 24), ("v11-nether", 11, "nether", 6, 0, 16),
+        ("v12-overworld", 12, "overworld", 8, -4, 24), ("v12-nether", 12, "nether", 6, 0, 16),
+        ("v13-overworld", 13, "overworld", 8, -4, 24), ("v13-nether", 13, "nether", 6, 0, 16), ("v13-all", 13, "overworld", 8, -4, 24),
+    ] {
+        let r = import_both("${slime_dir()}/$file.slime", root, names)?
+        assert r.version == version && r.data_version == 5141 && !r.guessed_version && r.chunks == count && r.entities == count
+        assert r.partial == 0 && r.outside == 0 && r.has_rest && r.unknown_names.is_empty()
+        assert r.environment == (if source == "nether" { "nether" } else { "normal" }) && (r.unused_bytes != 0) == (version < 12)
+        let chunks = split_nbts(std.sys.Fs.read("${fixture_dir()}/${source}_64.nbts")?)
+        let same: u64 = 0
+        let tiles: u64 = 0
+        for i in 0..count {
+            let v = parse_root(chunks[i], 0, 0)?
+            let x = v.get_int("xPos") ?? 0
+            let z = v.get_int("zPos") ?? 0
+            tiles += (v.get_list("block_entities") ?? []).len()
+            let got = chunk_in("$root/a/region", x, z)? ?? mcnbt.Compound.new()
+            let want = expected_new(v, version, file == "v13-all", low, height)?
+            let fine = same_tag(as_tag(got), as_tag(want))
+            if !fine { for e in want.entries() { if got.get(e.key) is .Some(t) && same_tag(t, e.value) { continue }; dbg("$file $x $z: ${e.key} differs") } }
+            if fine { same += 1 }
+            let pig = "{id:\"minecraft:pig\",Pos:[${(x * 16).to_f64() + 0.5}d,70.0d,${(z * 16).to_f64() + 15.5}d]}"
+            let entities = mcnbt.parse_compound("{DataVersion:5141,Position:[I;$x,$z],Entities:[$pig]}")?
+            assert same_tag(as_tag(chunk_in("$root/a/entities", x, z)? ?? mcnbt.Compound.new()), as_tag(entities))
+            let poi = chunk_in("$root/a/poi", x, z)?
+            if file == "v13-all" {
+                assert same_tag(as_tag(poi ?? mcnbt.Compound.new()), as_tag(mcnbt.parse_compound("{DataVersion:5141,Sections:{\"3\":{Valid:1b,Records:[]}}}")?))
+            } else { assert poi is .None }
+        }
+        assert r.block_entities == tiles
+        let rest = rest_in("$root/a")?
+        let made = rest.get_compound("extra") ?? mcnbt.Compound.new()
+        assert rest.len() == 2 && made.get_string("made-by") is .Some("mcstore's generator") && made.contains("properties")
+        dbg("$file: $same of $count chunks as vanilla saved them, $tiles block entities")
+        assert same == count
+    }
+    // The caller's lowest section counts, not the environment's.
+    let r = import_slime("${slime_dir()}/v13-nether.slime", "$root/low", SlimeOptions { to: .Anvil, min_section: .Some(-2) }, names)?
+    let v = parse_root(split_nbts(std.sys.Fs.read("${fixture_dir()}/nether_64.nbts")?)[0], 0, 0)?
+    let got = chunk_in("$root/low/region", v.get_int("xPos") ?? 0, v.get_int("zPos") ?? 0)? ?? mcnbt.Compound.new()
+    assert r.chunks == 6 && got.get_int("yPos") is .Some(-2)
+    true
+}
+
+test "slime files of versions 10 to 13 hold the chunks their writers were given" {
+    provide { std.sys.Host } { let _ = check_new()? }
+}
+
+/// What a writer lost: version 4 the biomes of worlds before 1.13 (its files hold zeros), version 5
+/// that a world is of 1.14.
+priv fn change_level(mut c: mcnbt.Compound, key: str, move value: mcnbt.Tag) {
+    let level = (c.get_compound("Level") ?? mcnbt.Compound.new()).to_owned()
+    level.put(key, value)
+    c.put_compound("Level", level)
+}
+
+/// Compares an imported chunk of before 1.18 with the one the importer of the time read. Gives the
+/// first key that differs.
+priv fn old_difference(got: mcnbt.Compound, want: mcnbt.Compound, data_version: i32) -> str {
+    if got.get_int("DataVersion") != .Some(data_version) { return "DataVersion" }
+    let .Some(a) = got.get_compound("Level") else { return "Level" }
+    let .Some(b) = want.get_compound("Level") else { return "the source" }
+    for e in b.entries() {
+        if e.key == "Sections" { continue }
+        let same = if a.get(e.key) is .Some(t) { same_tag(t, e.value) } else { false }
+        if !same { return e.key.clone() }
+    }
+    let left = a.get_list("Sections") ?? []
+    // The importers skip sections without blocks.
+    let right: Vec<mcnbt.Tag> = [t.clone() for t in b.get_list("Sections") ?? [] if t.as_compound() is .Some(s) && s.len() > 1]
+    if left.len() != right.len() { return "the number of sections" }
+    for i in 0..left.len() { if !same_tag(left[i], right[i]) { return "section $i" } }
+    ""
+}
+
+priv fn check_old() -> bool needs { std.sys.Env, std.sys.Fs } fails { StoreError } {
+    let .Some(names) = load_names() else { return false }
+    if !has_slime() { return false }
+    let root = "${scratch_dir()}/slime-old"
+    remove_all(root)?
+    defer clean_up(root)
+    ensure_dirs(root)?
+    let files: u64 = 0
+    for name in ["3", "4", "5", "6", "7", "8a", "8", "9"] {
+        let version = if name == "8a" { 8 } else { (name.parse_i64() ?? 0).to_u8() }
+        for (world, data_version, first) in [("w1343", 99i32, 3u8), ("w1513", 1631, 4), ("w1976", 1976, 5), ("w2230", 1976, 8)] {
+            if version < first || (name == "8a" && world != "w1343") { continue }
+            files += 1
+            let r = import_both("${slime_dir()}/v$name-$world.slime", root, names)?
+            // Version 5 only says whether the world is older than 1.13, not that it is of 1.14.
+            let unsaid = world == "w1976" && version == 5
+            let want = if unsaid { 1631 } else { data_version }
+            // From version 6 on the writer named the game version; 1.12 is the third.
+            if world == "w1343" && version >= 6 { want = 922 }
+            let same: u64 = 0
+            for (x, z) in [(0i32, 0i32), (1, 0), (-2, 3), (5, -1), (31, 2), (32, 1)] {
+                let got = chunk_in("$root/a/region", x, z)? ?? mcnbt.Compound.new()
+                let from = chunk_in("${slime_dir()}/$world/region", x, z)? ?? mcnbt.Compound.new()
+                if version == 4 && world == "w1343" { change_level(mut from, "Biomes", .ByteArray(Vec.filled(256, 0i8))) }
+                if unsaid { change_level(mut from, "Status", .String("postprocessed")) }
+                let what = old_difference(got, from, want)
+                if what == "" { same += 1 } else { dbg("v$name-$world $x $z: $what differs") }
+            }
+            dbg("v$name-$world: $same of 6 chunks as they were, data version ${r.data_version}")
+            assert r.version == version && r.chunks == 6 && r.regions == 4 && r.entities == 12 && r.block_entities == 6 && r.outside == 0 && r.guessed_version
+            assert same == 6
+        }
+    }
+    assert files == 21
+    true
+}
+
+test "slime files of versions 3 to 9 hold the chunks their importers read" {
+    provide { std.sys.Host } { let _ = check_old()? }
+}
+
+// ---- Files made here. ----
+
+priv fn pack_part(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let packed = std.compress.zstd.compress_with_dict_options(bytes, std.compress.zstd.Dict.raw_content([]), packed_zstd_opts())
+    out.push_u32_be(packed.len().to_u32())
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(packed)
+}
+
+priv fn put_nbt(mut out: std.bytes.Bytes, snbt: str) fails { mcnbt.Error } {
+    let bytes = chunk_bytes(snbt)?
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+/// A chunk of version 13 with `sections` sections, its flags in `parts`.
+priv fn small_chunk(mut b: std.bytes.Bytes, x: i32, z: i32, sections: u64, parts: u8) fails { mcnbt.Error } {
+    b.push_u32_be(x.to_u32())
+    b.push_u32_be(z.to_u32())
+    b.push_u32_be(sections.to_u32())
+    for i in 0..sections {
+        b.push_byte(1)
+        b.push_bytes(Vec.filled(LIGHT_BYTES, i.to_u8()))
+        put_nbt(mut b, "{palette:[\"test:block_state_${i + 1}\"]}")?
+        put_nbt(mut b, "{palette:[\"test:biome_1\"]}")?
+    }
+    put_nbt(mut b, "{}")?
+    for bit in 0..8u8 {
+        if parts & (1 << bit) == 0 { continue }
+        put_nbt(mut b, match bit { 0 => "{\"3\":{Valid:1b,Records:[]}}", 1 => "{block_ticks:[]}", 2 => "{fluid_ticks:[]}", _ => "{later:1b}" })?
+    }
+    put_nbt(mut b, "{tileEntities:[{id:\"test:block_entity_1\",x:${x * 16},y:3,z:${z * 16}}]}")?
+    put_nbt(mut b, "{entities:[{id:\"minecraft:pig\"}]}")?
+    put_nbt(mut b, "{ChunkBukkitValues:{a:1},sections:\"mine\"}")?
+}
+
+/// A file of version 13 around a body.
+priv fn file_around(version: u8, data_version: i32, parts: u8, body: [u8]) -> Vec<u8> fails { mcnbt.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0xB1, 0x0B, version])
+    out.push_u32_be(data_version.to_u32())
+    if version >= 13 { out.push_byte(parts) }
+    pack_part(mut out, body)
+    pack_part(mut out, chunk_bytes("{properties:{environment:\"the_end\"},mine:1}")?)
+    out.into_vec()
+}
+
+priv fn small_body(places: [(i32, i32)], parts: u8) -> Vec<u8> fails { mcnbt.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(places.len().to_u32())
+    for (x, z) in places { small_chunk(mut b, x, z, 2, parts)? }
+    b.into_vec()
+}
+
+/// Reads a file and makes the NBT of all its chunks; how that failed.
+priv fn read_all(bytes: [u8]) -> str {
+    try {
+        let f = SlimeFile.read(bytes)?
+        for s in f.chunks {
+            if f.version < 10 { let _ = old_chunk_nbt(f, s, [], [])? } else { let _ = new_chunk_nbt(f, s, 0, [])? }
+        }
+        ""
+    } catch { e => word(e.kind) }
+}
+
+test "slime files that cannot be right are refused, and nothing is written" {
+    provide { std.sys.MemFs } {
+        let good = file_around(13, 5141, 0, small_body([(1, 2), (-1, 0)], 0)?)?
+        assert read_all(good) == ""
+        let cases: Vec<(str, Vec<u8>, str)> = Vec.new()
+        cases.push(("nothing", [], "InvalidHeader"))
+        cases.push(("another file", b"PK\x03\x04aaaaaaaaaaaaaaa".to_vec(), "InvalidHeader"))
+        for (version, want) in [(0u8, "OldVersion"), (1, "OldVersion"), (2, "OldVersion"), (14, "NewerVersion"), (255, "NewerVersion")] {
+            let b = good.clone()
+            b[2] = version
+            cases.push(("version $version", b, "$want"))
+        }
+        cases.push(("1.18 as version 9", [0xB1, 0x0B, 9, 8, 0, 0, 0, 0, 0, 1, 0, 1, 0], "OldVersion"))
+        cases.push(("world version 9", [0xB1, 0x0B, 9, 9, 0, 0, 0, 0, 0, 1, 0, 1, 0], "CorruptPayload"))
+        cases.push(("no width", [0xB1, 0x0B, 9, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0], "CorruptPayload"))
+        cases.push(("a mask of half a gigabyte", [0xB1, 0x0B, 9, 5, 0, 0, 0, 0, 255, 255, 255, 255, 0], "Truncated"))
+        cases.push(("1.17 as version 12", file_around(12, 2730, 0, small_body([], 0)?)?, "OldVersion"))
+        cases.push(("a chunk twice", file_around(13, 5141, 0, small_body([(1, 2), (3, 3), (1, 2)], 0)?)?, "InvalidChunk"))
+        cases.push(("a chunk far away", file_around(13, 5141, 0, small_body([(1 << 21, 2)], 0)?)?, "InvalidChunk"))
+        cases.push(("bytes at the end", { let b = good.clone(); b.push(0); b }, "CorruptPayload"))
+        // Lengths that are not true.
+        for (name, at, value, want) in [
+            ("packed length", 8u64, 0x7fff_ffffu32, "TooLarge"), ("negative packed length", 8, 0xffff_ffff, "TooLarge"),
+            ("a longer part", 8, 1 << 20, "Truncated"), ("a bomb", 12, 0x7fff_ffff, "TooLarge"),
+            ("more than there is", 12, 1 << 20, "CorruptPayload"), ("less than there is", 12, 100, "Compression"),
+        ] {
+            let b = std.bytes.Bytes.from_vec(good.clone())
+            b.put_u32_be(at, value)
+            cases.push(("$name", b.into_vec(), "$want"))
+        }
+        for (name, at, value, want) in [
+            ("two billion chunks", 0u64, 0x7fff_ffffu32, "TooLarge"), ("many chunks", 0, 1 << 28, "Truncated"), ("negative chunks", 0, 0x8000_0000, "TooLarge"),
+            ("255 sections", 12, 255, "TooLarge"), ("254 sections", 12, 254, "Truncated"),
+            ("a palette longer than all", 16 + 1 + 2048, 1 << 24, "Truncated"),
+        ] {
+            let b = std.bytes.Bytes.from_vec(small_body([(1, 2)], 0)?)
+            b.put_u32_be(at, value)
+            cases.push(("$name", file_around(13, 5141, 0, b.view_of())?, "$want"))
+        }
+        let flags = small_body([(1, 2)], 0)?
+        flags[16] = 5
+        cases.push(("unknown section flags", file_around(13, 5141, 0, flags)?, "CorruptPayload"))
+        // A list of empty compounds: a byte each in the file, a hundred times that in memory.
+        let wide = std.bytes.Bytes.new()
+        wide.push_bytes([10, 0, 0, 9, 0, 1, 97, 10])
+        wide.push_u32_be(30_000_000)
+        wide.push_bytes(Vec.filled(30_000_001, 0u8))
+        let bomb = std.bytes.Bytes.new()
+        bomb.push_bytes([0xB1, 0x0B, 12])
+        bomb.push_u32_be(5141)
+        pack_part(mut bomb, [0, 0, 0, 0])
+        pack_part(mut bomb, wide.view_of())
+        cases.push(("a list that would fill the memory", bomb.into_vec(), "CorruptPayload"))
+        // Each part alone is within the limit, both together are not.
+        let both = std.bytes.Bytes.new()
+        both.push_bytes([0xB1, 0x0B, 12])
+        both.push_u32_be(5141)
+        pack_part(mut both, [0, 0, 0, 0])
+        for v in [1u32, MAX_SLIME_BYTES.to_u32() - 3] { both.push_u32_be(v) }
+        both.push_byte(0)
+        cases.push(("parts too large together", both.into_vec(), "TooLarge"))
+        // More regions than any small world has; each chunk is only a few bytes.
+        let far = std.bytes.Bytes.new()
+        far.push_u32_be(4097)
+        for i in 0..4097i32 { far.push_u32_be((i * 32).to_u32()); far.push_bytes(Vec.filled(24, 0u8)) }
+        cases.push(("too many regions", file_around(12, 5141, 0, far.view_of())?, "TooLarge"))
+        for (name, bytes, want) in cases {
+            save_file("/x.slime", bytes)?
+            let said = try { let _ = import_slime("/x.slime", "/new", SlimeOptions { to: .Mcstore }, FakeNames.new())?; "" } catch { e => word(e.kind) }
+            if said != want { dbg("$name: $said, not $want") }
+            assert said == want && !mcanvil.fs_exists("/new") && !mcanvil.fs_exists("/new.importing")
+        }
+        assert cases.len() > 25
+    }
+}
+
+test "a slime import keeps what has no place, and takes only a new folder" {
+    provide { std.sys.MemFs } {
+        save_file("/x.slime", file_around(13, 5141, 0b1000_0111, small_body([(1, 2), (-1, 0)], 0b1000_0111)?)?)?
+        let names = FakeNames.new()
+        ensure_dirs("/t")?
+        let r = import_slime("/x.slime", "/t", SlimeOptions { to: .Anvil }, names)?
+        assert r.chunks == 2 && r.partial == 0 && r.regions == 2 && r.environment == "the_end" && r.has_rest && r.entities == 2 && r.text().contains("2 chunks")
+        assert mcanvil.fs_is_file("/t/poi/r.0.0.mca") && mcanvil.fs_is_file("/t/entities/r.-1.0.mca") && !mcanvil.fs_exists("/t/$CONVERT_MARKER")
+        let c = chunk_in("/t/region", 1, 2)? ?? mcnbt.Compound.new()
+        assert c.get_int("yPos") is .Some(0) && (c.get_list("sections") ?? []).len() == 2 && c.contains("block_ticks") && c.contains("ChunkBukkitValues")
+        let clash = c.get_compound("slime:extra") ?? mcnbt.Compound.new()
+        assert clash.get_string("sections") is .Some("mine")
+        // The part this program does not know is there, byte for byte.
+        let part: [i8] = c.get_byte_array("slime:part_7") ?? []
+        let bytes: Vec<u8> = [b.to_u8() for b in part]
+        assert parse_root(bytes, 0, 0)?.get_byte("later") is .Some(1)
+
+        for (folder, file) in [("/t", ""), ("/u", "/u/mine"), ("/v", "/v.importing/mine")] {
+            if file != "" { put_file(file, b"mine")? }
+            let said = try { let _ = import_slime("/x.slime", folder, SlimeOptions { to: .Anvil }, names)?; "" } catch { e => word(e.kind) }
+            assert said == "BadFolder" && (file == "" || load_file(file)? == b"mine".to_vec())
+        }
+        // What an interrupted import left is replaced.
+        put_file("/w.importing/$CONVERT_MARKER", b"slime")?
+        put_file("/w.importing/world/region/r.9.9.mca", b"half")?
+        let again = import_slime("/x.slime", "/w", SlimeOptions { to: .Anvil }, names)?
+        assert again.chunks == 2 && !mcanvil.fs_exists("/w.importing") && all_files("/w")? == all_files("/t")?
+    }
+}
+
+/// Entities and block entities of the versions that keep them apart from the chunks.
+test "slime entities outside the file's chunks are not lost" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(1)
+        for v in [1u32, 2, 0, 0] { b.push_u32_be(v) }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([0xB1, 0x0B, 10])
+        out.push_u32_be(5141)
+        pack_part(mut out, b.view_of())
+        pack_part(mut out, chunk_bytes("{tiles:[{id:\"a\",x:16,y:0,z:47},{id:\"b\",x:15,y:0,z:47},{id:\"c\"}]}")?)
+        pack_part(mut out, chunk_bytes("{entities:[{id:\"in\",Pos:[31.9d,0d,32d]},{id:\"out\",Pos:[-0.1d,0d,0d]},{id:\"none\"},{id:\"nan\",Pos:[1e300d,0d,0d]}]}")?)
+        pack_part(mut out, chunk_bytes("{}")?)
+        save_file("/x.slime", out.into_vec())?
+        let r = import_slime("/x.slime", "/t", SlimeOptions { to: .Anvil }, FakeNames.new())?
+        assert r.entities == 4 && r.block_entities == 3 && r.outside == 4
+        let c = chunk_in("/t/region", 1, 2)? ?? mcnbt.Compound.new()
+        assert (c.get_list("block_entities") ?? []).len() == 1
+        let inside = chunk_in("/t/entities", 1, 2)? ?? mcnbt.Compound.new()
+        let outside = chunk_in("/t/entities", -1, 0)? ?? mcnbt.Compound.new()
+        assert (inside.get_list("Entities") ?? []).len() == 1 && (outside.get_list("Entities") ?? []).len() == 1
+        let rest = rest_in("/t")?
+        assert (rest.get_list("block_entities") ?? []).len() == 2 && (rest.get_list("entities") ?? []).len() == 2
+    }
+}
+
+test "a power cut during a slime import leaves the whole folder or none" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let file = file_around(13, 5141, 1, small_body([(1, 2), (-1, 0)], 1)?)?
+        let edges: u64 = 0
+        let k: u64 = 0
+        let whole: u64 = 0
+        let none: u64 = 0
+        while k <= edges {
+            for side in 0..2u64 {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                put_file("/d/x.slime", file)?
+                let _ = sync_file("/d/x.slime")?
+                sync_parent_dir("/d/x.slime")?
+                sync_parent_dir("/d")?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before: side == 0 })?
+                let done = try { import_slime("/d/x.slime", "/d/t", SlimeOptions { to: if k % 2 == 0 { .Mcstore } else { .Anvil } }, FakeNames.new())?.chunks } catch { e => { if k == 0 { dbg(e.detail) }; 0u64 } }
+                if k == 0 {
+                    assert done == 2
+                    edges = match std.sim.Disk.run(std.sim.SimOp.CutState)? { .Cut { edges: n, .. } => n, _ => 0 }
+                    continue
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: k * 5 + side })?
+                if mcanvil.fs_exists("/d/t") { whole += 1 } else {
+                    none += 1
+                    let again = try { import_slime("/d/x.slime", "/d/t", SlimeOptions { to: if k % 2 == 0 { .Mcstore } else { .Anvil } }, FakeNames.new())?.chunks } catch { e => {
+                        dbg("cut $k $side: ${e.detail}")
+                        0u64
+                    } }
+                    assert again == 2
+                }
+                assert all_files("/d/t")?.len() == 7 && !mcanvil.fs_exists("/d/t/$CONVERT_MARKER")
+                for (rx, x, z) in [(0i32, 1i32, 2i32), (-1, -1, 0)] {
+                    let there = try {
+                        if k % 2 == 0 {
+                            let o = RegionFile.open_read("/d/t/region/r.$rx.0.mcs", rx, 0)?
+                            o.read_chunk(x, z, FakeNames.new())? is .Some(_)
+                        } else { chunk_in("/d/t/region", x, z)? is .Some(_) }
+                    } catch { e => {
+                        dbg("cut $k $side: ${e.detail}")
+                        false
+                    } }
+                    assert there
+                }
+            }
+            k += 1
+        }
+        dbg("${whole + none} power cuts: $whole left the folder whole, $none left none")
+        assert none > 20 && whole > 0
+    }
+}
+
+/// Changes bytes behind the compression, where the parser meets them.
+priv fn check_damaged() -> bool needs { std.sys.Env, std.sys.Fs } fails { StoreError, std.sys.IoError, mcnbt.Error } {
+    let r = Rng { s: 77 }
+    let tried: u64 = 0
+    let refused: u64 = 0
+    let small = file_around(13, 5141, 0x87, small_body([(1, 2), (-1, 0)], 0x87)?)?
+    for i in 0..small.len() {
+        if read_all(small[0..i]) == "" { dbg("cut at $i and still read"); assert false }
+    }
+    let body = small_body([(1, 2), (-1, 0)], 0x87)?
+    for i in 0..body.len() {
+        // The light is only copied; everything else is tried at each place.
+        if i % (LIGHT_BYTES + 100) > 200 && i % 97 != 0 { continue }
+        let bad = body.clone()
+        bad[i] = r.next().to_u8()
+        if i % 2 == 0 { bad.truncate(i) }
+        tried += 1
+        if read_all(file_around(13, 5141, 0x87, bad)?) != "" { refused += 1 }
+    }
+    if !has_slime() { return false }
+    for file in ["v3-w1343", "v4-w1513", "v5-w1976", "v8-w1343", "v8a-w1343", "v9-w2230", "v10-nether", "v11-nether", "v12-nether", "v13-all"] {
+        let good = std.sys.Fs.read("${slime_dir()}/$file.slime")?
+        if read_all(good) != "" { dbg("$file: ${read_all(good)}"); assert false }
+        for _ in 0..12u64 {
+            let cut = r.below(good.len())
+            if read_all(good[0..cut]) == "" { dbg("$file cut at $cut and still read"); assert false }
+        }
+        // Where the packed body starts, by version.
+        let at = if good[2] < 10 { body_start(good) } else if good[2] < 13 { 7 } else { 8 }
+        let packed = std.bytes.load_u32_be(good, at).to_u64()
+        let plain = std.compress.zstd.decompress(good[at + 8..at + 8 + packed], MAX_SLIME_BYTES) catch { _ => fail io_error("$file: no body at $at") }
+        for i in 0..30u64 {
+            let bad = plain.clone()
+            for _ in 0..1 + r.below(3) {
+                // The first bytes hold most lengths.
+                let place = if i % 3 == 0 { r.below(64) } else { r.below(bad.len()) }
+                bad[place] = if i % 2 == 0 { 0xff } else { r.next().to_u8() }
+            }
+            if i % 5 == 0 { bad.truncate(r.below(bad.len())) }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(good[0..at])
+            pack_part(mut out, bad)
+            out.push_bytes(good[at + 8 + packed..])
+            tried += 1
+            if read_all(out.view_of()) != "" { refused += 1 }
+        }
+    }
+    dbg("$refused of $tried damaged files refused; the others gave other chunks")
+    assert refused > 100 && refused < tried
+    true
+}
+
+/// Where the first packed part of a file of version 3 to 9 is.
+priv fn body_start(good: [u8]) -> u64 {
+    let at: u64 = if good[2] == 3 { 3 } else { 4 }
+    let width = good[at + 4].to_u64() * 256 + good[at + 5].to_u64()
+    let depth = good[at + 6].to_u64() * 256 + good[at + 7].to_u64()
+    at + 8 + (width * depth + 7) / 8
+}
+
+test "damaged slime files are refused or give other chunks, and never trap" {
+    provide { std.sys.Host } { let _ = check_damaged()? }
+}

@@ -1,0 +1,221 @@
+// Where players appear: vanilla's `MinecraftServer.setInitialSpawn` for the world's spawn point, and
+// `PlayerSpawnFinder` for a place near it. A player enters once the chunk to stand in is loaded.
+namespace bmc
+
+/// The game rule `respawn_radius` until commands change it.
+const RESPAWN_RADIUS: i32 = 10
+/// How long a start waits for a chunk before it looks again.
+const LOOK_AGAIN_MS: i64 = 1
+const HALF_WIDTH: f64 = 0.3
+
+/// A player who has finished configuration and has no place in the world yet.
+pub struct Arrival {
+    info: JoinInfo
+    offset: i32
+    next: i32
+    /// The chunk with a ticket for this search.
+    held: Option<i64>
+    /// What they sent meanwhile: for them the game began already.
+    early: Vec<PlayDelivery>
+}
+
+/// Packets kept for somebody who has no place yet. Clients send a handful.
+const MOST_EARLY: u64 = 64
+
+/// What a look at one candidate came to.
+enum Look {
+    Waiting(i64)
+    Unfit
+    Fit(f64, f64, f64)
+}
+
+/// `Block.isFaceFull` of the collision shape's top.
+fn top_is_full(states: mcphys.StateTable, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let info = states.info(state, x, y, z)
+    if info.offset_x != 0.0 || info.offset_z != 0.0 { return false }
+    // The boxes of a shape do not overlap.
+    let covered: f64 = 0.0
+    for k in states.shapes.box_start(info.shape)..states.shapes.box_end(info.shape) {
+        let b = states.shapes.box(k)
+        if b.max_y >= 1.0 - 1.0e-7 { covered += (b.max_x - b.min_x) * (b.max_z - b.min_z) }
+    }
+    covered >= 1.0 - 1.0e-6
+}
+
+/// `getLevelRespawnPos`: the height of the first block a player can stand on under the sky, not in water.
+fn standing_height(c: mcworld.Chunk, b: mcblock.Blocks, states: mcphys.StateTable, x: i32, z: i32) -> Option<i32> {
+    let low = c.min_y()
+    let top = c.heightmaps.get_id(4, x & 15, z & 15, low) - 1
+    if top < low { return .None }
+    let surface = c.heightmaps.get_id(1, x & 15, z & 15, low) - 1
+    if surface <= top && surface > c.heightmaps.get_id(3, x & 15, z & 15, low) - 1 { return .None }
+    let y = top + 1
+    while y >= low {
+        let state = if y < low + c.height() { c.get_block(x & 15, y, z & 15).to_u32() } else { 0u32 }
+        if mcblock.fluid_id(b.fluid(state)) != 0 { return .None }
+        if top_is_full(states, state, x, y, z) { return .Some(y + 1) }
+        y -= 1
+    }
+    .None
+}
+
+/// `getSpawnPosInChunk`.
+fn standing_in_chunk(c: mcworld.Chunk, b: mcblock.Blocks, states: mcphys.StateTable) -> Option<mcblock.Pos> {
+    for x in c.x * 16..c.x * 16 + 16 {
+        for z in c.z * 16..c.z * 16 + 16 {
+            if standing_height(c, b, states, x, z) is .Some(y) { return .Some(mcblock.Pos { x, y, z }) }
+        }
+    }
+    .None
+}
+
+/// Finds the world's spawn point, making the chunks it looks at. `origin` is the chunk the generator
+/// likes best. Runs before the first tick and ends early when the server stops.
+pub fn Game.find_world_spawn(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let (ox, oz) = g.rules.origin
+    g.spawn = mcblock.Pos { x: ox * 16 + 8, y: 64, z: oz * 16 + 8 }
+    let (x, z, dx, dz) = (0i32, 0i32, 0i32, -1i32)
+    for _ in 0..121 {
+        // Every step of the spiral stays within five chunks.
+        let .Some(c) = g.fetch(w, mcticket.pack_chunk(ox + x, oz + z)) else { return }
+        let found = standing_in_chunk(c.chunk, g.level.b, g.level.w.states)
+        g.chunks.source.put_back(c)
+        if found is .Some(p) {
+            g.spawn = p
+            return
+        }
+        if x == z || (x < 0 && x == -z) || (x > 0 && x == 1 - z) {
+            let old = dx
+            dx = -dz
+            dz = old
+        }
+        x += dx
+        z += dz
+    }
+}
+
+/// Waits for one chunk. None when the server stops or the chunk cannot be made.
+priv fn Game.fetch(mut g: Game, w: Wires, chunk: i64) -> Option<Arrived> needs { std.sys.Clock } {
+    g.chunks.source.want(w, chunk, 0)
+    while !w.stopping() {
+        g.sort_answers(w)
+        if g.chunks.source.take(w) is .Some(c) { return .Some(c) }
+        g.log_faults(w)
+        if !g.chunks.source.expects(chunk) { return .None }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+    .None
+}
+
+/// Chunks that could not be made; vanilla would stop with this error.
+pub fn Game.log_faults(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if g.chunks.source.faults.is_empty() { return }
+    for f in std.mem.take(mut g.chunks.source.faults) { w.log_as("ERROR", f) }
+}
+
+/// A player finished configuration: the search for a place begins.
+pub fn Game.arrive(mut g: Game, move info: JoinInfo) {
+    let offset = g.places.below(candidates(g.spawn_radius))
+    g.arrivals.push(Arrival { info, offset, next: 0, held: .None, early: [] })
+}
+
+/// A packet of somebody who is not in the world: kept for one who is about to be, else dropped.
+fn Game.take_early(mut g: Game, w: Wires, move d: PlayDelivery) {
+    let .Some(i) = g.arrivals.find_index({ a => a.info.conn == d.conn }) else { return }
+    if g.arrivals[i].early.len() < MOST_EARLY { g.arrivals[i].early.push(d) } else if g.arrivals[i].early.len() == MOST_EARLY {
+        let _ = w.tell_net(.Kick { conn: d.conn, message: mctext.Component.translatable("disconnect.exceeded_packet_rate", []) })
+        g.arrivals[i].early.push(d)
+    }
+}
+
+fn candidates(radius: i32) -> i32 { std.num.min(1024, (radius * 2 + 1) * (radius * 2 + 1)) }
+
+/// Goes on with every search as far as chunks are loaded; who has a place enters the world.
+pub fn Game.let_in(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let i: u64 = 0
+    while i < g.arrivals.len() {
+        let look = g.look(g.arrivals[i].offset, g.arrivals[i].next)
+        match look {
+            .Unfit => g.arrivals[i].next += 1,
+            .Waiting(chunk) => {
+                if g.arrivals[i].held != .Some(chunk) { g.release(i) }
+                // Another search may have given the ticket up.
+                let _ = g.chunks.tickets.add_ticket(chunk, search_ticket())
+                g.arrivals[i].held = .Some(chunk)
+                i += 1
+            },
+            .Fit(x, y, z) => {
+                g.release(i)
+                let Arrival { info, early, .. } = g.arrivals.remove(i) catch { std.NotFound => return }
+                g.enter(w, info, Place { x, y, z, yaw: 0.0, pitch: 0.0, on_ground: false })
+                for d in move early { g.take(w, .Packet(d)) }
+            },
+        }
+    }
+}
+
+/// The spawn point moves: whoever looks for a place starts anew. Their chunks are let go in the old level.
+fn Game.give_up_places(mut g: Game) {
+    let old = g.visit(g.spawn_dim)
+    for i in 0..g.arrivals.len() {
+        g.release(i)
+        g.arrivals[i].next = 0
+    }
+    let _ = g.visit(old)
+}
+
+/// Whether `conn` was still looking for a place; then it is forgotten.
+pub fn Game.give_up_arrival(mut g: Game, conn: u64) -> bool {
+    let .Some(i) = g.arrivals.find_index({ a => a.info.conn == conn }) else { return false }
+    g.release(i)
+    let _ = g.arrivals.remove(i) catch { std.NotFound => return false }
+    true
+}
+
+priv fn Game.release(mut g: Game, i: u64) {
+    if g.arrivals[i].held is .Some(chunk) { let _ = g.chunks.tickets.remove_ticket(chunk, search_ticket()) }
+    g.arrivals[i].held = .None
+}
+
+fn search_ticket() -> mcticket.Ticket { mcticket.Ticket.new(.SpawnSearch, 33) }
+
+/// `PlayerSpawnFinder.findSpawn`: candidate `n` of the search that began at `offset`.
+priv fn Game.look(g: Game, offset: i32, n: i32) -> Look {
+    let s = g.spawn
+    if g.rules.game_mode == 3 { return .Fit(s.x.to_f64() + 0.5, s.y.to_f64(), s.z.to_f64() + 0.5) }
+    let radius = g.spawn_radius
+    let count = candidates(radius)
+    let last = n >= count || g.rules.game_mode == 2
+    // The step has no divisor in common with the count, so every place comes once.
+    let step: i32 = if count <= 16 { count - 1 } else { 17 }
+    let value = (offset + step * n) % count
+    let wide = radius * 2 + 1
+    let (x, z) = if last { (s.x, s.z) } else { (s.x + value % wide - radius, s.z + value / wide - radius) }
+    let chunk = mcticket.pack_chunk(x >> 4, z >> 4)
+    let .Some(i) = g.level.w.cells.find(chunk) else { return .Waiting(chunk) }
+    if last { return .Fit(x.to_f64() + 0.5, g.free_height(s).to_f64(), z.to_f64() + 0.5) }
+    let .Some(y) = standing_height(g.level.w.cells.all[i].chunk, g.level.b, g.level.w.states, x, z) else { return .Unfit }
+    if !g.has_room(mcblock.Pos { x, y, z }) { return .Unfit }
+    .Fit(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)
+}
+
+/// `fixupSpawnHeight`: up until there is room, then down to the ground.
+priv fn Game.free_height(g: Game, from: mcblock.Pos) -> i32 {
+    let p = from
+    let (low, high) = (mcblock.World.min_y(g.level.w), mcblock.World.max_y(g.level.w))
+    while !g.has_room(p) && p.y < high { p.y += 1 }
+    p.y -= 1
+    while g.has_room(p) && p.y > low { p.y -= 1 }
+    p.y + 1
+}
+
+/// `noCollisionNoLiquid`: whether a standing player fits at a block.
+priv fn Game.has_room(g: Game, p: mcblock.Pos) -> bool {
+    for up in 0i32..2 {
+        let block = g.level.b.block(mcblock.at(g.level, mcblock.Pos { x: p.x, y: p.y + up, z: p.z }))
+        if block == mcblock.B_WATER || block == mcblock.B_LAVA { return false }
+    }
+    let (x, y, z) = (p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5)
+    let body = mcphys.Aabb.of(x - HALF_WIDTH, y, z - HALF_WIDTH, x + HALF_WIDTH, y + 1.8, z + HALF_WIDTH)
+    !mcphys.has_collider(g.level.w.states.shapes, g.level.w, body, mcphys.Mover.empty())
+}

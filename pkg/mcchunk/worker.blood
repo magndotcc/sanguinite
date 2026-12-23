@@ -1,0 +1,292 @@
+// The jobs, done with what one worker keeps of its own from chunk to chunk.
+namespace mcchunk
+
+/// Placing what goes on finished terrain: structures' pieces and features, vanilla's
+/// `applyBiomeDecoration`. Each worker has its own.
+pub trait Decorator {
+    /// Decorates the middle one of nine chunks, given with `z` outermost. All nine may be written.
+    /// `near` holds the starts that reach into it; what placing them changes about their pieces goes
+    /// into `changes`, for the chunks that come after it.
+    fn decorate(mut d: Self, m: Maker, dim: u64, mut nine: Vec<Proto>, near: NearStarts, mut changes: Vec<mcstruct.PieceChange>) fails { mcgen.Thrown }
+}
+
+/// No features and no structures' pieces. A `Maker` with `decorated` off never calls it.
+@derive(Copy)
+pub struct NoDecorator {}
+
+impl Decorator for NoDecorator {
+    fn decorate(mut _d: NoDecorator, _m: Maker, _dim: u64, mut _nine: Vec<Proto>, _near: NearStarts, mut _changes: Vec<mcstruct.PieceChange>) fails { mcgen.Thrown } {}
+}
+
+/// Emptied chunks a worker keeps for the next ones.
+const SPARE_CHUNKS: u64 = 12
+
+/// What a worker keeps for one dimension.
+struct Desk {
+    gen: mcgen.GenWorker
+    starts: mcstruct.StartWorker
+    light: mcworld.LightEngine
+}
+
+/// A worker's own.
+pub struct Worker<D: Decorator> {
+    decorator: D
+    desks: Vec<Option<Desk>>
+    tally: Tally
+    spare: Vec<mcgen.GenChunk>
+}
+
+pub fn Worker.new<D: Decorator>(move decorator: D) -> Worker<D> {
+    Worker { decorator: move decorator, desks: [], tally: Tally.new(), spare: [] }
+}
+
+fn Worker.blank<D: Decorator>(mut w: Worker<D>) -> mcgen.GenChunk {
+    let n = w.spare.len()
+    if n == 0 { return mcgen.GenChunk.new(0, 0, 0, 16) }
+    w.spare.swap_remove(n - 1) ?? mcgen.GenChunk.new(0, 0, 0, 16)
+}
+
+fn Worker.keep<D: Decorator>(mut w: Worker<D>, move c: mcgen.GenChunk) {
+    if w.spare.len() < SPARE_CHUNKS { w.spare.push(move c) }
+}
+
+/// The dimension's desk, made when its first job comes.
+fn Worker.take_desk<D: Decorator>(mut w: Worker<D>, m: Maker, dim: u64) -> Desk {
+    while w.desks.len() <= dim { w.desks.push(.None) }
+    if std.mem.replace(mut w.desks[dim], .None) is .Some(d) { return d }
+    let world: view World = m.worlds[dim]
+    Desk {
+        gen: mcgen.GenWorker.new(), starts: mcstruct.StartWorker.new(),
+        light: mcworld.LightEngine.new(world.min_y, world.height, world.sky, m.facts.light.clone()),
+    }
+}
+
+/// Does one job.
+fn Worker.run<D: Decorator>(mut w: Worker<D>, m: Maker, move job: Job) -> Done needs { SavedChunks } {
+    let Job { slot, dim, work } = move job
+    let desk = w.take_desk(m, dim.to_u64())
+    let result = w.at_desk(mut desk, m, dim.to_u64(), move work)
+    w.desks[dim.to_u64()] = .Some(move desk)
+    Done { slot: slot, result: move result }
+}
+
+fn Worker.at_desk<D: Decorator>(mut w: Worker<D>, mut desk: Desk, m: Maker, dim: u64, move work: Work) -> Finished needs { SavedChunks } {
+    let world: view World = m.worlds[dim]
+    match move work {
+        .Starts { tile, x, z } => .Starts { tile: tile, starts: w.make_starts(m, world, mut desk, dim.to_u8(), x, z) },
+        .Biomes { tile, x, z } => {
+            let quarts: Vec<Vec<u16>> = []
+            for dx in 0i32..TILE {
+                for dz in 0i32..TILE {
+                    // What throws here throws again making the chunk's terrain, which says so.
+                    quarts.push(world.gen.make_quarts(mut desk.gen, x + dx, z + dz, world.min_y, world.height) catch { mcgen.Thrown { .. } => [] })
+                }
+            }
+            .Biomes { tile: tile, quarts: quarts }
+        },
+        .Terrain { cell, x, z, quarts, near } => {
+            for i in 0i32..9 { desk.gen.give_quarts(x + i / 3 - 1, z + i % 3 - 1, world.min_y, world.height, quarts[i.to_u64()]) }
+            let c = w.blank()
+            c.reset(x, z, world.min_y, world.height)
+            let references = mcstruct.create_references(near, x, z)
+            if m.library is .Some(l) { mcstruct.fill_beard(l, near, references, x, z, mut desk.gen.cx.beard) }
+            let fault: Option<str> = .None
+            fill_chunk(world, mut desk.gen, mut c) catch {
+                mcgen.Thrown { exception, message } => fault = .Some("terrain of $x, $z: $exception: $message"),
+            }
+            desk.gen.cx.beard.clear()
+            let p = Proto { feat: wrap_terrain(m, move c), references: references, fault: fault }
+            .Chunks { cell: cell, step: STEP_TERRAIN, back: [Lent { cell: cell, held: .Raw(move p) }], changes: [] }
+        },
+        .Light { tile, targets, starts, area } => {
+            let a = Area.new(move area)
+            light_area(mut desk.light, a)
+            let made: Vec<(u32, Outcome)> = []
+            let begun = move starts
+            for i in 0..targets.len() {
+                let t = targets[i]
+                if a.fault_near(t.1, t.2) is .Some(why) {
+                    made.push((t.0, .Failed { why: why }))
+                    continue
+                }
+                let .Some(s) = a.at(t.1, t.2) else { continue }
+                let c = s.chunk.clone()
+                desk.light.store_chunk(mut c)
+                made.push((t.0, .Full { chunk: move c, rest: Rest { extras: clone_extras(s.extras), starts: std.mem.take(mut begun[i]), references: clone_references(s.references) } }))
+            }
+            clear_light(mut desk.light, a)
+            .Lit { tile: tile, made: made, back: a.lent() }
+        },
+        .Seal { one } => w.seal(m, dim, move one),
+        .Park { one } => .Parked { back: w.park(m, move one) },
+        .Look { tile, x, z } => {
+            let levels: Vec<u8> = Vec.with_capacity(16)
+            for dx in 0i32..TILE {
+                for dz in 0i32..TILE { levels.push(SavedChunks.status(dim.to_u8(), x + dx, z + dz)) }
+            }
+            .Looked { tile: tile, levels: levels }
+        },
+        .Load { cell, x, z } => .Loaded { back: Lent { cell: cell, held: w.load(m, dim, x, z) } },
+        .Save { one, x, z, status, starts } => {
+            let Lent { cell, held } = move one
+            w.save(m, dim, mut desk, move held, x, z, status, move starts)
+            .Saved { cell: cell }
+        },
+        .Decorate { nine, near } => w.decorate(m, dim, move nine, move near),
+    }
+}
+
+/// A chunk with its terrain, ready for features.
+priv fn wrap_terrain(m: Maker, move c: mcgen.GenChunk) -> mcfeat.FeatChunk {
+    match m.features {
+        .Some(f) => mcfeat.FeatChunk.new(move c, f.facts),
+        .None => bare_chunk(move c),
+    }
+}
+
+/// A chunk no feature is placed in: its final heights aren't known.
+fn bare_chunk(move c: mcgen.GenChunk) -> mcfeat.FeatChunk {
+    mcfeat.FeatChunk { terrain: move c, heights: [], filled: [], block_entities: [], block_ticks: [], fluid_ticks: [], entities: [], biomes: [] }
+}
+
+priv fn fill_chunk(w: World, mut gen: mcgen.GenWorker, mut c: mcgen.GenChunk) fails { mcgen.Thrown } {
+    w.gen.fill_biomes(mut gen, mut c)?
+    w.gen.fill_terrain(mut gen, mut c)?
+}
+
+/// The starts of 4x4 chunks, those that have any.
+priv fn Worker.make_starts<D: Decorator>(mut k: Worker<D>, m: Maker, w: World, mut desk: Desk, dim: u8, x: i32, z: i32) -> Vec<ChunkStarts> needs { SavedChunks } {
+    let out: Vec<ChunkStarts> = []
+    let .Some(l) = m.library else { return out }
+    let .Some(s) = w.sites else { return out }
+    for cx in x..x + TILE {
+        for cz in z..z + TILE {
+            if SavedChunks.starts(dim, cx, cz) is .Some(kept) {
+                if kept.len() != 0 { out.push(ChunkStarts { x: cx, z: cz, starts: kept }) }
+                continue
+            }
+            // Vanilla ends the server when a structure throws; here the chunk goes without.
+            let starts = mcstruct.create_starts(l, w.gen, s, mut desk.starts, cx, cz) catch { mcgen.Thrown { .. } => [] }
+            if starts.len() != 0 { out.push(ChunkStarts { x: cx, z: cz, starts: starts }) }
+        }
+    }
+    out
+}
+
+/// A lent chunk with a number for each block.
+fn Worker.open<D: Decorator>(mut w: Worker<D>, move h: Held) -> Proto {
+    match move h {
+        .Raw(p) => p,
+        .Packed(p) => unpack_proto(move p, w.blank()),
+        // The planner lends nothing else; if it did, the chunk would say so instead of being wrong.
+        _ => Proto { feat: bare_chunk(w.blank()), references: [], fault: .Some("a chunk was lent for a step it is past") },
+    }
+}
+
+/// Reads a saved chunk.
+fn Worker.load<D: Decorator>(mut w: Worker<D>, m: Maker, dim: u64, x: i32, z: i32) -> Held needs { SavedChunks } {
+    let world: view World = m.worlds[dim]
+    let found = SavedChunks.load(dim.to_u8(), x, z)
+    if move found is .Some(c) {
+        if c.chunk.x == x && c.chunk.z == z && c.chunk.min_y() == world.min_y && c.chunk.height() == world.height {
+            if c.status >= SAVED_FULL { return .Sealed(sealed_of(move c)) }
+            return .Raw(proto_of(m, world, move c, w.blank()))
+        }
+    }
+    // Everything it touches fails, rather than being made wrong.
+    let c = w.blank()
+    c.reset(x, z, world.min_y, world.height)
+    for s in mut c.biomes { s.all = 0 }
+    .Raw(Proto { feat: wrap_terrain(m, move c), references: [], fault: .Some("chunk $x, $z is saved but can't be read") })
+}
+
+/// Has a chunk saved, unless it is one that couldn't be made.
+fn Worker.save<D: Decorator>(mut w: Worker<D>, m: Maker, dim: u64, mut desk: Desk, move held: Held, x: i32, z: i32, status: u8, move starts: Vec<mcstruct.Start>) needs { SavedChunks } {
+    let world: view World = m.worlds[dim]
+    let kind: mcworld.Dimension = if world.sky { .Overworld } else { .Nether }
+    let quarts = if status == SAVED_FULL { [] } else { world.gen.make_quarts(mut desk.gen, x, z, world.min_y, world.height) catch { mcgen.Thrown { .. } => [] } }
+    match move held {
+        .Sealed(s) => {
+            if s.fault.is_some() { return }
+            let Sealed { chunk, extras, references, fault: _ } = move s
+            // Its world generation heightmaps went when it was sealed; whoever goes on works them out.
+            SavedChunks.save(dim.to_u8(), SavedChunk { status: status, chunk: move chunk, worldgen_heights: [], noise_biomes: quarts, rest: Rest { extras: move extras, starts: starts, references: references } })
+        },
+        .Nothing => {},
+        .Raw(p) => w.save_open(m, dim.to_u8(), kind, status, move p, move starts, move quarts),
+        .Packed(p) => {
+            let into = w.blank()
+            w.save_open(m, dim.to_u8(), kind, status, unpack_proto(move p, move into), move starts, move quarts)
+        },
+    }
+}
+
+priv fn Worker.save_open<D: Decorator>(mut w: Worker<D>, m: Maker, dim: u8, kind: mcworld.Dimension, status: u8, move p: Proto, move starts: Vec<mcstruct.Start>, move quarts: Vec<u16>) needs { SavedChunks } {
+    if p.fault.is_some() { return }
+    let (c, spare) = saved_of(m.facts, mut w.tally, kind, status, move p, move starts, move quarts)
+    w.keep(move spare)
+    SavedChunks.save(dim, move c)
+}
+
+fn Worker.seal<D: Decorator>(mut w: Worker<D>, m: Maker, dim: u64, move one: Lent) -> Finished {
+    let Lent { cell, held } = move one
+    let p = w.open(move held)
+    let kind: mcworld.Dimension = if m.worlds[dim].sky { .Overworld } else { .Nether }
+    let (s, spare) = seal_chunk(m.facts, mut w.tally, kind, move p)
+    w.keep(move spare)
+    .Chunks { cell: cell, step: STEP_SEAL, back: [Lent { cell: cell, held: .Sealed(move s) }], changes: [] }
+}
+
+fn Worker.park<D: Decorator>(mut w: Worker<D>, m: Maker, move one: Lent) -> Lent {
+    let Lent { cell, held } = move one
+    let p = w.open(move held)
+    let (packed, spare) = pack_proto(m.facts, mut w.tally, move p)
+    w.keep(move spare)
+    Lent { cell: cell, held: .Packed(move packed) }
+}
+
+fn Worker.decorate<D: Decorator>(mut w: Worker<D>, m: Maker, dim: u64, move nine: Vec<Lent>, move near: NearStarts) -> Finished {
+    let cells: Vec<u32> = []
+    let open: Vec<Proto> = []
+    // Finished ones are read and given back as they were: vanilla writes nothing into them either.
+    let finished: Vec<Option<Sealed>> = []
+    for one in move nine {
+        let Lent { cell, held } = move one
+        cells.push(cell)
+        if held is .Sealed(_) {
+            let .Sealed(s) = move held else { continue }
+            open.push(proto_beside(m, m.worlds[dim], s, w.blank()))
+            finished.push(.Some(move s))
+        } else {
+            open.push(w.open(move held))
+            finished.push(.None)
+        }
+    }
+    let fault: Option<str> = .None
+    for i in 0..open.len() {
+        if open[i].fault is .Some(why) { fault = .Some(why.clone()) }
+    }
+    let changes: Vec<mcstruct.PieceChange> = []
+    if fault.is_none() {
+        w.decorator.decorate(m, dim, mut open, near, mut changes) catch {
+            mcgen.Thrown { exception, message } => fault = .Some("features of ${open[4].feat.terrain.x}, ${open[4].feat.terrain.z}: $exception: $message"),
+        }
+    }
+    // What was to be put into all nine is missing.
+    if fault is .Some(why) {
+        for i in 0..open.len() {
+            if open[i].fault.is_none() { open[i].fault = .Some(why.clone()) }
+        }
+    }
+    let back: Vec<Lent> = []
+    let i: u64 = 0
+    for p in move open {
+        if std.mem.replace(mut finished[i], .None) is .Some(s) {
+            back.push(Lent { cell: cells[i], held: .Sealed(move s) })
+        } else {
+            back.push(Lent { cell: cells[i], held: .Raw(move p) })
+        }
+        i += 1
+    }
+    .Chunks { cell: cells[4], step: STEP_FEATURES, back: back, changes: changes }
+}

@@ -1,0 +1,215 @@
+// What each loot modifier does to a stack (`LootItemFunction.apply`).
+namespace mcitem
+
+/// Applies modifier `m` to `x`, if its condition holds.
+fn LootBook.modify<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, m: i32, mut x: mcslot.ItemStack) {
+    if m < 0 || s.threw() { return }
+    let def = b.modifiers[m.to_u64()]
+    if !b.rules.holds(d, g, w, mut s, def.cond) { return }
+    match def.what {
+        .All(steps) => { for i in steps { b.modify(d, g, mut w, mut s, i, mut x) } },
+        .Bonus(id, formula) => {
+            if s.tool is .Some(tool) {
+                let level = tool_level(tool, id)
+                if formula is .Uniform(by) { if by.wrapping_mul(level).wrapping_add(1) < 1 { return s.stop() } }
+                x.count = bonus_count(mut s.rand, formula, x.count, level)
+            }
+        },
+        .ExplosionDecay => {
+            if s.explosion > 0.0f32 {
+                let p = 1.0f32 / s.explosion
+                let left: i32 = 0
+                for _ in 0..x.count { if s.rand.next_f32() <= p { left += 1 } }
+                x.count = left
+            }
+        },
+        .CopyState(names) => { copy_state(d, s.state, names, mut x) },
+        .CopyParts(ids) => {
+            if s.block_parts is .Some(p) {
+                for e in p.entries() {
+                    if !ids.contains(e.id) { continue }
+                    if e.value is .Some(c) { set_component_in(mut x, e.id, g.items.regs, c.clone()) }
+                }
+            }
+        },
+        .LootingCount(id, n, limit) => {
+            let level = match s.attacker { .Some(e) => worn_level(g, id, e), .None => 0 }
+            if level == 0 { return }
+            let more = level.to_f32() * b.rules.float(d, g, w, mut s, n)
+            x.count = x.count.wrapping_add(java_round(more))
+            if limit > 0 && x.count > limit { x.count = limit }
+        },
+        .EnchantRandomly(options, fits, price) => { enchant_randomly(g, mut s, options, fits, price, mut x) },
+        .EnchantWithLevels(n, options, price) => {
+            let cost = b.rules.int(d, g, w, mut s, n)
+            let made = std.mem.replace(mut x, mcslot.ItemStack.empty())
+            x = enchant_item(mut s.rand, g.enchants, g.items, g.books, move made, cost, options)
+            if price && s.extra_cost && !x.is_empty() && cost > 0 { set_component(mut x, C_EXTRA_COST, .AdditionalTradeCost(cost)) }
+        },
+        .ExplorationMap(to, radius, skip, zoom, decoration) => {
+            if x.is_empty() || !s.has_origin { return }
+            let map = LootWorld.treasure_map(mut w, to, radius, skip, zoom, decoration) ?? return
+            set_component(mut x, C_MAP_ID, .MapId(map.map))
+            let text = "{\"+\":{type:\"${full(decoration)}\",x:${map.x}.0d,z:${map.z}.0d,rotation:180.0f}}"
+            if mcslot.Component.from_snbt_in(C_MAP_DECORATIONS, text, g.items.regs) is .Ok(c) { set_component(mut x, C_MAP_DECORATIONS, c) }
+        },
+        .Filtered(filter, pass, fail) => { b.modify(d, g, mut w, mut s, if filter.holds(d, g, x) { pass } else { fail }, mut x) },
+        .Limit(lo, hi) => {
+            let least = if lo >= 0 { b.rules.int(d, g, w, mut s, lo) } else { -2147483648 }
+            let most = if hi >= 0 { b.rules.int(d, g, w, mut s, hi) } else { 2147483647 }
+            if x.count > most { x.count = most }
+            if x.count < least { x.count = least }
+        },
+        .SetParts(p) => {
+            let made = x.clone()
+            apply_component_patch(mut made, p, g.items.regs)
+            if stack_is_valid(g.items, made) { x = made }
+        },
+        .SetEnchants(list, add) => {
+            if x.item_id == g.books.book { x = transmute_copy(x, g.books.enchanted_book, x.count, g.items.regs) }
+            let c = enchant_component(g.books, x)
+            if !has_component(x, c) { return }
+            let v = enchants_in(x, c)
+            for e in list {
+                let level = b.rules.int(d, g, w, mut s, e.1)
+                if add { level = level.wrapping_add(entry_level(v, e.0)) }
+                put_level(mut v, e.0, if level < 0 { 0 } else { level })
+            }
+            set_enchants(mut x, c, v)
+        },
+        .SetInstrument(options) => {
+            if options.is_empty() { return }
+            let id = options[s.rand.below(options.len().to_i32()).to_u64()]
+            set_component_in(mut x, C_INSTRUMENT, g.items.regs, .Instrument(.Id(id)))
+        },
+        .SetCount(n, add) => {
+            x.count = (if add { x.count } else { 0 }).wrapping_add(b.rules.int(d, g, w, mut s, n))
+            // Vanilla reads a negative count as none, so a later bonus starts from 0.
+            if x.count < 0 { x.count = 0 }
+        },
+        .SetDamage(n, add) => {
+            if !is_damageable_item(g.items, x) { return }
+            let max = max_damage(g.items, x)
+            let base = if add { 1.0f32 - damage_value(g.items, x).to_f32() / max.to_f32() } else { 0.0f32 }
+            let left = b.rules.float(d, g, w, mut s, n) + base
+            if left < 0.0f32 { left = 0.0f32 }
+            if left > 1.0f32 { left = 1.0f32 }
+            put_damage(g.items, mut x, ((1.0f32 - left) * max.to_f32()).floor().to_i32())
+        },
+        .SetName(c, name) => {
+            set_component(mut x, c, if c == C_ITEM_NAME { .ItemName(name.clone()) } else { .CustomName(name.clone()) })
+        },
+        .SetOminous(n) => {
+            let v = b.rules.int(d, g, w, mut s, n)
+            set_component(mut x, C_OMINOUS_AMPLIFIER, .OminousBottleAmplifier(if v < 0 { 0 } else if v > 4 { 4 } else { v }))
+        },
+        .RandomPotion(options) => {
+            if options.is_empty() { return }
+            set_potion(mut x, options[s.rand.below(options.len().to_i32()).to_u64()])
+        },
+        .SetPotion(id) => { set_potion(mut x, id) },
+        .RandomDyes(n) => {
+            let rolls = b.rules.int(d, g, w, mut s, n)
+            if rolls <= 0 { return }
+            let names: Vec<str> = Vec.new()
+            for _ in 0..rolls { names.push(DYE_NAMES[s.rand.below(16).to_u64()].clone()) }
+            let now: Option<i32> = .None
+            if component_of(x, C_DYED_COLOR) is .Some(.DyedColor(c)) { now = .Some(c) }
+            let made = copy_with_count(x, 1)
+            set_component(mut made, C_DYED_COLOR, .DyedColor(mixed_dyes(now, names)))
+            x = made
+        },
+        .StewEffect(list) => {
+            if list.is_empty() || x.item_id != g.ids.stew { return }
+            let e = list[s.rand.below(list.len().to_i32()).to_u64()]
+            let time = b.rules.int(d, g, w, mut s, e.1)
+            let have: Vec<mcslot.SuspiciousStewEffect> = Vec.new()
+            if component_of(x, C_STEW_EFFECTS) is .Some(.SuspiciousStewEffects(old)) { have = old }
+            have.push(mcslot.SuspiciousStewEffect { id: e.0, duration: if e.2 { time } else { time.wrapping_mul(20) } })
+            set_component(mut x, C_STEW_EFFECTS, .SuspiciousStewEffects(have))
+        },
+        .Smelt(all) => {
+            if x.is_empty() { return }
+            let r = match_smelting(d, g.items, g.recipes, x) ?? return
+            let made = recipe_result(d, g.items, g.recipes, r) ?? return
+            if made.is_empty() { return }
+            let n = (if all { x.count } else { 1 }).wrapping_mul(made.count)
+            let max = max_stack_size(g.items, made)
+            x = copy_with_count(made, if n < max { n } else { max })
+        },
+        .Discard => { x = mcslot.ItemStack.empty() },
+    }
+}
+
+/// `PotionContents.withPotion` on what the stack has.
+priv fn set_potion(mut x: mcslot.ItemStack, id: i32) {
+    let p = mcslot.PotionContents { potion: .None, custom_color: .None, custom_effects: Vec.new(), custom_name: .None }
+    if component_of(x, C_POTION) is .Some(.PotionContents(old)) { p = old }
+    p.potion = .Some(id)
+    set_component(mut x, C_POTION, .PotionContents(p))
+}
+
+const DYE_NAMES: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray"
+    "cyan", "purple", "blue", "brown", "green", "red", "black"]
+
+priv fn bonus_count(mut r: Rand, f: BonusFormula, count: i32, level: i32) -> i32 {
+    match f {
+        .OreDrops => {
+            if level <= 0 { return count }
+            let more = r.below(level.wrapping_add(2)) - 1
+            count.wrapping_mul((if more < 0 { 0 } else { more }) + 1)
+        },
+        .Uniform(by) => count.wrapping_add(r.below(by.wrapping_mul(level).wrapping_add(1))),
+        .Binomial(extra, chance) => {
+            let n = count
+            for _ in 0..level.wrapping_add(extra) { if r.next_f32() < chance { n += 1 } }
+            n
+        },
+    }
+}
+
+/// Copies block properties into the item's `block_state` component.
+priv fn copy_state(d: mcdata.Dataset, state: i32, names: Vec<str>, mut x: mcslot.ItemStack) {
+    if state < 0 { return }
+    let have: Vec<mcslot.BlockStateEntry> = Vec.new()
+    if component_of(x, C_BLOCK_STATE) is .Some(.BlockState(old)) { have = old }
+    for name in names {
+        let value = mcdata.state_property_by_name(d, state.to_u32(), name) ?? continue
+        let at: Option<u64> = .None
+        for i in 0..have.len() { if have[i].name == name { at = .Some(i) } }
+        let e = mcslot.BlockStateEntry { name: name.clone(), value: value.to_owned() }
+        if at is .Some(i) { have[i] = e } else { have.push(e) }
+    }
+    set_component(mut x, C_BLOCK_STATE, .BlockState(have))
+}
+
+/// `EnchantRandomlyFunction`: one of the options at a random level.
+priv fn enchant_randomly(g: ItemRules, mut s: Scene, options: Vec<i32>, fits: bool, price: bool, mut x: mcslot.ItemStack) {
+    let is_book = x.item_id == g.books.book
+    let n: i32 = 0
+    for id in options { if suits(g, id, x, is_book || !fits) { n += 1 } }
+    if n == 0 { return }
+    let at = s.rand.below(n)
+    let chosen = -1
+    for id in options {
+        if !suits(g, id, x, is_book || !fits) { continue }
+        if at == 0 {
+            chosen = id
+            break
+        }
+        at -= 1
+    }
+    let e = g.enchants.get(chosen) ?? return
+    let level = s.rand.between(1, e.max_level)
+    if is_book { x = mcslot.ItemStack.new(g.books.enchanted_book, 1) }
+    enchant_stack(g.books, mut x, chosen, level)
+    if price && s.extra_cost {
+        let extra = 2 + s.rand.below(5 + level * 10) + 3 * level
+        set_component(mut x, C_EXTRA_COST, .AdditionalTradeCost(extra))
+    }
+}
+
+priv fn suits(g: ItemRules, id: i32, x: mcslot.ItemStack, any: bool) -> bool {
+    if any { return true }
+    match g.enchants.get(id) { .Some(e) => e.supported.has(x.item_id), .None => false }
+}

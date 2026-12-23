@@ -1,0 +1,358 @@
+// Material rules made ready to run, `MaterialRule.compile`, and `MaterialRuleContext`: what they're
+// asked of one block.
+namespace mcgen
+
+/// A density function a rule reads, `getDensitiesInChunk`.
+@derive(Copy)
+struct RuleDensity {
+    sampler: u32
+    /// Whether it doesn't depend on y.
+    flat: bool
+    /// Whether the whole chunk is sampled at once, rather than a block at a time.
+    whole: bool
+    /// Whether some vein asks it where its ore is: if not, it's sampled once there is some.
+    first: bool = false
+    /// The heights between which veins ask for it, both in it. Elsewhere there's no ore.
+    low: i32 = 2147483647
+    high: i32 = -2147483648
+}
+
+/// Rules for one world: the tree, with its noises, randoms and functions found.
+pub struct RuleProgram {
+    rules: Vec<RuleNode>
+    tests: Vec<TestNode>
+    lists: Vec<u32>
+    ores: Vec<OreVein>
+    /// By set, then by biome.
+    sets: Vec<bool>
+    biome_count: u64
+    noises: Vec<u32>
+    randoms: Vec<AnyFactory>
+    densities: Vec<RuleDensity>
+    ore_random: AnyFactory
+    root: u32
+    /// The root for columns of one biome alone, by biome: see `prune`.
+    by_biome: Vec<u32>
+}
+
+/// `RandomState.getOrCreateNoise`, for a noise the pack has.
+fn DfCompiler.world_noise(mut c: DfCompiler, pack: PackFiles, id: str) -> u32 fails { Thrown } {
+    let missing = "Missing element ResourceKey[minecraft:worldgen/noise / $id]"
+    let at = c.graph.noise_named(pack, id) catch { Unreadable { .. } => fail Thrown { exception: "IllegalStateException", message: missing } }
+    if id != "minecraft:nether/temperature" && id != "minecraft:nether/vegetation" { return c.noise(at)? }
+    // Density functions have these two from other randoms.
+    let r = c.random.from_hash_of(id)
+    let made = c.graph.noises[at.to_u64()].noise.create(mut r)
+    c.add_noise(NoiseObj.from_stack(move made))
+}
+
+fn DfCompiler.random_named(c: DfCompiler, id: str) -> AnyFactory {
+    let r = c.random.from_hash_of(id)
+    r.fork_positional()
+}
+
+/// The place of a function among `densities`, added if it's new.
+fn DfCompiler.rule_density(mut c: DfCompiler, mut list: Vec<RuleDensity>, function: u32, whole: bool) -> u32 fails { Thrown } {
+    let sampler = c.sampler(function)?
+    for i in 0..list.len() {
+        if list[i].sampler == sampler {
+            if whole { list[i].whole = true }
+            return i.to_u32()
+        }
+    }
+    list.push(RuleDensity { sampler: sampler, flat: c.graph.axes_at(function) & AXIS_Y == 0, whole: whole })
+    (list.len() - 1).to_u32()
+}
+
+pub fn DfCompiler.rules(mut c: DfCompiler, pack: PackFiles, biomes: Biomes, move t: RuleTree) -> RuleProgram fails { Thrown } {
+    let count = biomes.names.len()
+    let sets: Vec<bool> = Vec.filled(count * t.sets.len(), false)
+    for i in 0..t.sets.len() {
+        for b in t.sets[i] { sets[i * count + b.to_u64()] = true }
+    }
+    let noises: Vec<u32> = []
+    for id in t.noises { noises.push(c.world_noise(pack, id)?) }
+    let randoms: Vec<AnyFactory> = []
+    for id in t.randoms { randoms.push(c.random_named(id)) }
+    let densities: Vec<RuleDensity> = []
+    for ore in mut t.ores {
+        ore.density = c.rule_density(mut densities, ore.density, true)?
+        ore.richness = c.rule_density(mut densities, ore.richness, true)?
+        ore.gap = c.rule_density(mut densities, ore.gap, false)?
+    }
+    for ore in t.ores {
+        let i = ore.density.to_u64()
+        let rows = c.program.rows_above_zero(densities[i].sampler, c.heights)
+        densities[i].first = true
+        for k in [i, ore.richness.to_u64()] {
+            if rows.0 < densities[k].low { densities[k].low = rows.0 }
+            if rows.1 > densities[k].high { densities[k].high = rows.1 }
+        }
+    }
+    let ore_random = c.random_named("minecraft:ore")
+    let RuleTree { rules, tests, lists, ores, root, .. } = move t
+    let p = RuleProgram {
+        rules: rules, tests: tests, lists: lists, ores: ores, sets: sets, biome_count: count, noises: noises, randoms: randoms,
+        densities: densities, ore_random: ore_random, root: root, by_biome: [],
+    }
+    p.prune()
+    p
+}
+
+/// `MaterialRuleContext`, in a worker: the block asked about, and what's been worked out for it and
+/// for its column.
+pub struct RuleContext {
+    x: i32
+    y: i32
+    z: i32
+    /// The number of the column and of the block, so what's kept is known to be its.
+    column: u32
+    block: u32
+    gradient_x: i32
+    gradient_z: i32
+    surface_depth: i32
+    water_height: i32
+    depth_above: i32
+    depth_below: i32
+    biome: u16
+    secondary: f64
+    secondary_column: u32
+    min_surface: i32
+    min_surface_column: u32
+    /// By noise: its value, and the column or block it's of.
+    flat_noise: Vec<f64>
+    flat_noise_column: Vec<u32>
+    full_noise: Vec<f64>
+    full_noise_block: Vec<u32>
+    /// `expectedVolume`, and the functions sampled over all of it that matters: which that is, and the
+    /// values, empty until they're needed.
+    volume: Volume
+    parts: Vec<Option<Volume>>
+    sampled: Vec<Vec<f32>>
+    /// The preliminary surface over the chunk, empty until it's needed.
+    surface: Vec<f32>
+}
+
+fn RuleContext.new() -> RuleContext {
+    RuleContext {
+        x: 0, y: 0, z: 0, column: 0, block: 0, gradient_x: 0, gradient_z: 0, surface_depth: 0, water_height: 0, depth_above: 0,
+        depth_below: 0, biome: NO_BIOME, secondary: 0.0, secondary_column: 0, min_surface: 0, min_surface_column: 0, flat_noise: [],
+        flat_noise_column: [], full_noise: [], full_noise_block: [],
+        volume: Volume { size_x: 1, size_y: 1, size_z: 1, min_x: 0, min_y: 0, min_z: 0 }, parts: [], sampled: [], surface: [],
+    }
+}
+
+/// The volume's columns, at y 0.
+fn flat_volume(v: Volume) -> Volume {
+    Volume { size_x: v.size_x, size_y: 1, size_z: v.size_z, min_x: v.min_x, min_y: 0, min_z: v.min_z, step_x: v.step_x, step_y: 1, step_z: v.step_z }
+}
+
+/// Starts a chunk: `MaterialRuleContext`'s constructor and `MaterialRule.compile`.
+fn WorldGen.start_rules(g: WorldGen, mut w: GenWorker, v: Volume) fails { Thrown } {
+    let n = g.rules.noises.len()
+    w.rule.column = 0
+    w.rule.block = 0
+    w.rule.secondary_column = 0
+    w.rule.min_surface_column = 0
+    w.rule.surface.clear()
+    w.rule.volume = v
+    if w.rule.flat_noise.len() != n {
+        w.rule.flat_noise = Vec.filled(n, 0.0)
+        w.rule.flat_noise_column = Vec.filled(n, 0u32)
+        w.rule.full_noise = Vec.filled(n, 0.0)
+        w.rule.full_noise_block = Vec.filled(n, 0u32)
+    } else {
+        std.slice.fill(mut w.rule.flat_noise_column, 0u32)
+        std.slice.fill(mut w.rule.full_noise_block, 0u32)
+    }
+    w.rule.parts.clear()
+    while w.rule.sampled.len() < g.rules.densities.len() { w.rule.sampled.push([]) }
+    for i in 0..g.rules.densities.len() {
+        let old = std.mem.take(mut w.rule.sampled[i])
+        if old.len() > 0 { w.cx.give(move old) }
+        let d = g.rules.densities[i]
+        let part: Option<Volume> = .None
+        if d.whole && d.flat {
+            part = .Some(flat_volume(v))
+        } else if d.whole {
+            let low = if d.low > v.min_y { d.low - v.min_y } else { 0 }
+            let high = if d.high < v.min_y + v.size_y - 1 { d.high - v.min_y } else { v.size_y - 1 }
+            if low <= high { part = .Some(v.rows(low, high)) }
+        }
+        w.rule.parts.push(part)
+        if d.first { g.sample_part(mut w, i)? }
+    }
+}
+
+/// Samples a function where it matters, if it hasn't been.
+fn WorldGen.sample_part(g: WorldGen, mut w: GenWorker, i: u64) fails { Thrown } {
+    if w.rule.sampled[i].len() != 0 { return }
+    let .Some(part) = w.rule.parts[i] else { return }
+    let buffer = w.cx.take(part)
+    g.program.volume(mut w.cx, g.rules.densities[i].sampler, mut buffer, part)?
+    w.rule.sampled[i] = buffer
+}
+
+/// `updateXZ`.
+fn WorldGen.rule_column(g: WorldGen, mut w: GenWorker, x: i32, z: i32, gradient_x: i32, gradient_z: i32) {
+    w.rule.column += 1
+    w.rule.block += 1
+    w.rule.x = x
+    w.rule.z = z
+    w.rule.gradient_x = gradient_x
+    w.rule.gradient_z = gradient_z
+    w.rule.surface_depth = g.surface_depth(x, z)
+}
+
+/// `updateY`.
+fn RuleContext.at_block(mut r: RuleContext, above: i32, below: i32, water_height: i32, y: i32) {
+    r.block += 1
+    r.biome = NO_BIOME
+    r.y = y
+    r.water_height = water_height
+    r.depth_above = above
+    r.depth_below = below
+}
+
+/// `getMinSurfaceLevel`.
+@overflow(wrap)
+fn WorldGen.min_surface_level(g: WorldGen, mut w: GenWorker) -> i32 fails { Thrown } {
+    if w.rule.min_surface_column != w.rule.column {
+        w.rule.min_surface_column = w.rule.column
+        let v = flat_volume(w.rule.volume)
+        if w.rule.surface.len() == 0 {
+            let levels = w.cx.take(v)
+            g.program.volume(mut w.cx, g.chunk_surface, mut levels, v)?
+            w.rule.surface.append_copy(levels)
+            w.cx.give(move levels)
+        }
+        let level = w.rule.surface[v.index_of_block(w.rule.x, 0, w.rule.z).to_u64()]
+        w.rule.min_surface = level.floor().to_i32() + w.rule.surface_depth - 8
+    }
+    w.rule.min_surface
+}
+
+/// `RuleEvaluator.tryApply`: the block a rule gives the block the context is at, or `NO_BLOCK`.
+fn WorldGen.apply_rule(g: WorldGen, mut w: GenWorker, c: GenChunk, at: u32) -> u16 fails { Thrown } {
+    let rule = g.rules.rules[at.to_u64()]
+    match rule.op {
+        .Block => rule.state
+        .Bands => g.band(w.rule.x, w.rule.y, w.rule.z)?
+        .Sequence => {
+            for i in rule.first..rule.first + rule.count {
+                let made = g.apply_rule(mut w, c, g.rules.lists[i.to_u64()])?
+                if made != NO_BLOCK { return made }
+            }
+            NO_BLOCK
+        }
+        .Condition => if g.test_rule(mut w, c, rule.cond)? { g.apply_rule(mut w, c, rule.first)? } else { NO_BLOCK }
+        .Ore => g.ore_block(mut w, g.rules.ores[rule.cond.to_u64()])?
+    }
+}
+
+@overflow(wrap)
+fn WorldGen.test_rule(g: WorldGen, mut w: GenWorker, c: GenChunk, at: u32) -> bool fails { Thrown } {
+    let t: view TestNode = g.rules.tests[at.to_u64()]
+    match t.op {
+        .Biome => g.rules.sets[t.at.to_u64() * g.rules.biome_count + w.rule.biome_here(c).to_u64()]
+        .Noise => {
+            let value = if t.flag { g.full_noise(mut w, t.at) } else { g.flat_noise(mut w, t.at) }
+            value >= t.f && value <= t.g
+        }
+        .Gradient => {
+            let y = w.rule.y
+            if y <= t.a { return true }
+            if y >= t.b { return false }
+            // `Mth.map(y, a, b, 1.0, 0.0)`.
+            let chance = 1.0 + (y.to_f64() - t.a.to_f64()) / (t.b.to_f64() - t.a.to_f64()) * (0.0 - 1.0)
+            let r = g.rules.randoms[t.at.to_u64()].at(w.rule.x, y, w.rule.z)
+            r.next_f32().to_f64() < chance
+        }
+        .YAbove => w.rule.y + (if t.flag { w.rule.depth_above } else { 0 }) >= t.a + w.rule.surface_depth * t.b
+        .Water => w.rule.water_height == i32.MIN
+            || w.rule.y + (if t.flag { w.rule.depth_above } else { 0 }) >= w.rule.water_height + t.a + w.rule.surface_depth * t.b
+        .Temperature => {
+            let b = w.rule.biome_here(c)
+            g.biome_noises.snows(g.biome_info[b.to_u64()], w.rule.x, w.rule.y, w.rule.z, g.settings.sea_level)
+        }
+        .Steep => w.rule.gradient_x <= -4 || w.rule.gradient_z >= 4
+        .Not => !g.test_rule(mut w, c, t.at)?
+        .Hole => w.rule.surface_depth <= 0
+        .AboveSurface => w.rule.y >= g.min_surface_level(mut w)?
+        .StoneDepth => {
+            let depth = if t.at == 0 { w.rule.depth_below } else { w.rule.depth_above }
+            depth <= g.stone_depth(mut w, t)
+        }
+    }
+}
+
+/// `StoneDepthCheck`'s greatest depth in the context's column.
+@overflow(wrap)
+fn WorldGen.stone_depth(g: WorldGen, mut w: GenWorker, t: TestNode) -> i32 {
+    let extra = if t.flag { w.rule.surface_depth } else { 0 }
+    let secondary: i32 = 0
+    if t.b != 0 { secondary = (0.0 + (g.surface_secondary(mut w) - -1.0) / (1.0 - -1.0) * (t.b.to_f64() - 0.0)).to_i32() }
+    1 + t.a + extra + secondary
+}
+
+@inline
+fn RuleContext.biome_here(mut r: RuleContext, c: GenChunk) -> u16 {
+    if r.biome == NO_BIOME { r.biome = c.biome_at(r.x & 15, r.y, r.z & 15) }
+    r.biome
+}
+
+/// `getSurfaceSecondary`.
+fn WorldGen.surface_secondary(g: WorldGen, mut w: GenWorker) -> f64 {
+    if w.rule.secondary_column != w.rule.column {
+        w.rule.secondary_column = w.rule.column
+        w.rule.secondary = g.program.noises[g.surface.secondary.to_u64()].get(w.rule.x.to_f64(), 0.0, w.rule.z.to_f64()).to_f64()
+    }
+    w.rule.secondary
+}
+
+fn WorldGen.flat_noise(g: WorldGen, mut w: GenWorker, at: u32) -> f64 {
+    let i = at.to_u64()
+    if w.rule.flat_noise_column[i] != w.rule.column {
+        w.rule.flat_noise_column[i] = w.rule.column
+        w.rule.flat_noise[i] = g.program.noises[g.rules.noises[i].to_u64()].get(w.rule.x.to_f64(), 0.0, w.rule.z.to_f64()).to_f64()
+    }
+    w.rule.flat_noise[i]
+}
+
+fn WorldGen.full_noise(g: WorldGen, mut w: GenWorker, at: u32) -> f64 {
+    let i = at.to_u64()
+    if w.rule.full_noise_block[i] != w.rule.block {
+        w.rule.full_noise_block[i] = w.rule.block
+        w.rule.full_noise[i] = g.program.noises[g.rules.noises[i].to_u64()].get(w.rule.x.to_f64(), w.rule.y.to_f64(), w.rule.z.to_f64()).to_f64()
+    }
+    w.rule.full_noise[i]
+}
+
+/// `PrefillableDensityGetter.get`.
+fn WorldGen.rule_density(g: WorldGen, mut w: GenWorker, at: u32) -> f32 fails { Thrown } {
+    let i = at.to_u64()
+    let d = g.rules.densities[i]
+    if w.rule.parts[i] is .Some(part) {
+        let place = part.index_of_block(w.rule.x, if d.flat { 0 } else { w.rule.y }, w.rule.z)
+        if place != -1 {
+            g.sample_part(mut w, i)?
+            return w.rule.sampled[i][place.to_u64()]
+        }
+    }
+    g.program.value(mut w.cx, d.sampler, w.rule.x, w.rule.y, w.rule.z)?
+}
+
+/// `OreVeinRule`'s evaluator.
+fn WorldGen.ore_block(g: WorldGen, mut w: GenWorker, ore: OreVein) -> u16 fails { Thrown } {
+    let d = g.rules.densities[ore.density.to_u64()]
+    if w.rule.y < d.low || w.rule.y > d.high { return NO_BLOCK }
+    let density = g.rule_density(mut w, ore.density)?
+    if density <= 0.0 { return NO_BLOCK }
+    let r = g.rules.ore_random.at(w.rule.x, w.rule.y, w.rule.z)
+    if r.next_f32() > density { return NO_BLOCK }
+    let richness = g.rule_density(mut w, ore.richness)?
+    if r.next_f32() < richness && g.rule_density(mut w, ore.gap)? < 0.0 {
+        return if r.next_f32() < ore.raw_chance { ore.raw_ore } else { ore.ore }
+    }
+    ore.filler
+}

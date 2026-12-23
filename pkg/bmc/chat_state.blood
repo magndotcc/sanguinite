@@ -1,0 +1,210 @@
+// What the server remembers about one player's chat: which signed messages they saw, the chain of
+// their own signatures, and how fast they talk. Vanilla's `LastSeenMessagesValidator`,
+// `MessageSignatureCache`, `SignedMessageChain` and `TickThrottler`.
+namespace bmc
+
+/// Messages a client's "last seen" window covers.
+pub const SEEN_WINDOW: u64 = 20
+/// Signatures both sides remember, so that they can be sent as a number.
+pub const CACHED_SIGNATURES: u64 = 128
+pub const SIGNATURE_BYTES: u64 = 256
+
+/// `TickThrottler` with a step of 20: every message costs a second, every tick gives one back.
+@derive(Copy)
+pub struct Throttle {
+    pub threshold: i32
+    pub count: i32 = 0
+}
+
+pub fn Throttle.tick(mut t: Throttle) {
+    if t.count > 0 { t.count -= 1 }
+}
+
+/// Counts one more; whether that was too many. A threshold of 0 or less allows everything.
+pub fn Throttle.is_spam(mut t: Throttle) -> bool {
+    t.count = t.count.saturating_add(20)
+    t.threshold > 0 && t.count >= t.threshold
+}
+
+/// The client's account of what it saw doesn't fit what it was sent.
+pub struct BadAcknowledgement {}
+
+struct Seen {
+    signature: Vec<u8>
+    pending: bool
+}
+
+/// `LastSeenMessagesValidator`: the last 20 places, then everything sent since.
+pub struct SeenMessages {
+    tracked: Vec<Option<Seen>>
+    last: Vec<u8>
+}
+
+pub fn SeenMessages.new() -> SeenMessages {
+    let tracked: Vec<Option<Seen>> = []
+    for _ in 0..SEEN_WINDOW { tracked.push(.None) }
+    SeenMessages { tracked, last: [] }
+}
+
+/// A signed message was sent to the client. Returns how many are tracked now.
+pub fn SeenMessages.add_pending(mut s: SeenMessages, signature: [u8]) -> u64 {
+    if s.last.view_of() != signature {
+        s.tracked.push(.Some(Seen { signature: signature.to_vec(), pending: true }))
+        s.last = signature.to_vec()
+    }
+    s.tracked.len()
+}
+
+/// `applyOffset`: the window moves on by `offset` messages.
+pub fn SeenMessages.advance(mut s: SeenMessages, offset: i32) fails { BadAcknowledgement } {
+    if offset < 0 || offset.to_u64() > s.tracked.len() - SEEN_WINDOW { fail BadAcknowledgement {} }
+    s.tracked.drop_front(offset.to_u64())
+}
+
+/// `applyUpdate`: the signatures the client says it saw, oldest first.
+pub fn SeenMessages.apply(mut s: SeenMessages, u: mcproto.LastSeenUpdate) -> Vec<Vec<u8>> fails { BadAcknowledgement } {
+    s.advance(u.offset)?
+    let seen: Vec<Vec<u8>> = []
+    // The bit set has 24 bits on the wire; only 20 mean anything.
+    for i in SEEN_WINDOW..u.acknowledged.len() * 8 { if bit(u.acknowledged, i) { fail BadAcknowledgement {} } }
+    for i in 0..SEEN_WINDOW {
+        if bit(u.acknowledged, i) {
+            let .Some(m) = s.tracked[i] else { fail BadAcknowledgement {} }
+            seen.push(m.signature.clone())
+            s.tracked[i] = .Some(Seen { signature: m.signature.clone(), pending: false })
+        } else {
+            if s.tracked[i] is .Some(m) && !m.pending { fail BadAcknowledgement {} }
+            s.tracked[i] = .None
+        }
+    }
+    if u.checksum != 0 && u.checksum != seen_checksum(seen) { fail BadAcknowledgement {} }
+    seen
+}
+
+fn bit(bits: [u8], i: u64) -> bool { i / 8 < bits.len() && (bits[i / 8].to_u64() >> (i % 8)) & 1 != 0 }
+
+/// `LastSeenMessages.computeChecksum`: Java's list hash of its array hashes, in one byte, never 0.
+@overflow(wrap)
+fn seen_checksum(seen: [Vec<u8>]) -> i8 {
+    let sum: i32 = 1
+    for i in 0..seen.len() {
+        let one: i32 = 1
+        for b in seen[i] { one = 31 * one + if b < 128 { b.to_i32() } else { b.to_i32() - 256 } }
+        sum = 31 * sum + one
+    }
+    let low = sum & 255
+    if low == 0 { 1 } else if low < 128 { low.to_i8() } else { (low - 256).to_i8() }
+}
+
+/// `MessageSignatureCache`: filled from the front, so what was used last has the smallest numbers.
+pub struct SignatureCache {
+    entries: Vec<Vec<u8>>
+}
+
+pub fn SignatureCache.new() -> SignatureCache { SignatureCache { entries: [] } }
+
+/// The signature's number, or -1.
+pub fn SignatureCache.find(c: SignatureCache, signature: [u8]) -> i32 {
+    for i in 0..c.entries.len() { if c.entries[i].view_of() == signature { return i.to_i32() } }
+    -1
+}
+
+/// `push`: the message's own signature first, then what it had seen from the newest on, then what
+/// was here before.
+pub fn SignatureCache.push(mut c: SignatureCache, seen: [Vec<u8>], signature: [u8]) {
+    let next: Vec<Vec<u8>> = [signature.to_vec()]
+    let i = seen.len()
+    while i > 0 {
+        i -= 1
+        next.push(seen[i].clone())
+    }
+    let fresh = next.len()
+    for k in 0..c.entries.len() {
+        if next.len() == CACHED_SIGNATURES { break }
+        let known: bool = false
+        for j in 0..fresh { if next[j] == c.entries[k] { known = true } }
+        if !known { next.push(c.entries[k].clone()) }
+    }
+    c.entries = next
+}
+
+/// A chat message as it is passed on, `PlayerChatMessage`.
+pub struct ChatMessage {
+    pub sender: mcwire.Uuid
+    /// Its place in the sender's chain.
+    pub index: i32
+    /// Empty without one.
+    pub signature: Vec<u8>
+    pub content: str
+    pub time_ms: i64
+    pub salt: i64
+    pub seen: Vec<Vec<u8>>
+    /// What to show instead of `content`, as network NBT; empty for `content` itself.
+    pub shown: Vec<u8> = []
+}
+
+/// `withUnsignedContent`.
+fn ChatMessage.shown_as(m: ChatMessage, shown: Vec<u8>) -> ChatMessage {
+    ChatMessage { sender: m.sender, index: m.index, signature: m.signature.clone(), content: m.content.clone(), time_ms: m.time_ms, salt: m.salt, seen: m.seen.clone(), shown: shown.clone() }
+}
+
+/// Why a message is not passed on: a translation key told to the sender in red.
+pub struct ChatRefused {
+    pub key: str
+}
+
+/// `PlayerChatMessage.unsigned`.
+pub fn unsigned_message(sender: mcwire.Uuid, content: str, now_ms: i64) -> ChatMessage {
+    ChatMessage { sender, index: 0, signature: [], content: content.clone(), time_ms: now_ms, salt: 0, seen: [] }
+}
+
+/// `SignedMessageChain` of one chat session, with the key that must have signed each link.
+pub struct ChatChain {
+    pub session: mcproto.ChatSession
+    key: mccrypt.RsaPublicKey
+    // The next link's index; none once the chain is broken.
+    next: Option<i32> = .Some(0)
+    last_ms: i64 = 0
+}
+
+pub fn ChatChain.new(session: mcproto.ChatSession, key: mccrypt.RsaPublicKey) -> ChatChain { ChatChain { session: session.clone(), key: key.clone() } }
+
+pub fn ChatChain.break_off(mut c: ChatChain) { c.next = .None }
+
+/// `Decoder.unpack`: checks the message `m`, whose index is not set yet, and takes the next link.
+pub fn ChatChain.unpack(mut c: ChatChain, m: ChatMessage, now_ms: i64) -> ChatMessage fails { ChatRefused } {
+    if m.signature.is_empty() { fail ChatRefused { key: "chat.disabled.missingProfileKey" } }
+    if c.session.expires_at < now_ms { fail ChatRefused { key: "chat.disabled.expiredProfileKey" } }
+    let .Some(index) = c.next else { fail ChatRefused { key: "chat.disabled.chain_broken" } }
+    if m.time_ms < c.last_ms {
+        c.next = .None
+        fail ChatRefused { key: "chat.disabled.out_of_order_chat" }
+    }
+    c.last_ms = m.time_ms
+    if !c.key.verify_sha256(signed_bytes(m, c.session.session_id, index), m.signature) {
+        c.next = .None
+        fail ChatRefused { key: "chat.disabled.invalid_signature" }
+    }
+    c.next = if index == i32.MAX { .None } else { .Some(index + 1) }
+    let out = m.clone()
+    out.index = index
+    out
+}
+
+/// What the client signed: `PlayerChatMessage.updateSignature`.
+pub fn signed_bytes(m: ChatMessage, session: mcwire.Uuid, index: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    mcwire.write_i32(mut b, 1)
+    mcwire.write_uuid(mut b, m.sender)
+    mcwire.write_uuid(mut b, session)
+    mcwire.write_i32(mut b, index)
+    mcwire.write_i64(mut b, m.salt)
+    // `Instant.getEpochSecond` rounds down, also before 1970.
+    mcwire.write_i64(mut b, std.i64.div_floor(m.time_ms, 1000))
+    let text = std.bytes.of_str(m.content)
+    mcwire.write_i32(mut b, text.len().to_i32())
+    b.push_bytes(text)
+    mcwire.write_i32(mut b, m.seen.len().to_i32())
+    for i in 0..m.seen.len() { b.push_bytes(m.seen[i]) }
+    b.view_of().to_vec()
+}

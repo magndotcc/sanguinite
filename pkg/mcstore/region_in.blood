@@ -1,0 +1,113 @@
+// Region files of both formats, opened to be read only: the converter must not touch its source.
+namespace mcstore
+
+/// A chunk of either format.
+struct ChunkIn {
+    root: mcnbt.Compound,
+    saved_at: u32,
+    /// Known to hold what the game cannot read. An Anvil file does not say.
+    partial: bool,
+}
+
+/// An Anvil region file. Nothing here writes, unlike mcanvil's `RegionFile`, which creates, pads
+/// and repairs files.
+struct AnvilIn {
+    path: str,
+    folder: str,
+    rx: i32,
+    rz: i32,
+    size: u64,
+    offsets: Vec<u32>,
+    times: Vec<u32>,
+}
+
+priv const ANVIL_SECTOR: u64 = 4096
+
+/// Reads the header. A short one counts as filled up with zeros, as in vanilla.
+fn AnvilIn.open(path: str, folder: str, rx: i32, rz: i32) -> AnvilIn needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = fs_size(fd, path)?
+    let header = std.bytes.Bytes.from_vec(read_at_bytes(fd, 0, std.num.min(size, 2 * ANVIL_SECTOR), 0, 0)?)
+    header.resize(2 * ANVIL_SECTOR, 0)
+    let r = std.bytes.Reader.new(header.view_of())
+    let all: Vec<u32> = Vec.with_capacity(2048)
+    for _ in 0..2048 { all.push(r.u32_be() ?? 0) }
+    AnvilIn { path: path.clone(), folder: folder.clone(), rx, rz, size, offsets: all[0..1024].to_vec(), times: all[1024..2048].to_vec() }
+}
+
+/// Reads and inflates a chunk's NBT, or `.None` when the header has no place for it.
+fn AnvilIn.read(a: AnvilIn, fd: std.os.Fd, x: i32, z: i32) -> Option<ChunkIn> needs { std.sys.Fs } fails { StoreError } {
+    let i = region_index(x, z)
+    let place = a.offsets[i]
+    if place == 0 { return .None }
+    let at = (place >> 8).to_u64() * ANVIL_SECTOR
+    let len = (place & 255).to_u64() * ANVIL_SECTOR
+    if at < 2 * ANVIL_SECTOR || len == 0 || at >= a.size {
+        fail StoreError.at(.InvalidHeader, x, z, "the region's header puts the chunk at byte $at, $len bytes long, in a file of ${a.size}")
+    }
+    let sectors = read_at_bytes(fd, at, std.num.min(len, a.size - at), x, z)?
+    let external = mcanvil.External.NotExternal
+    if sectors.len() >= 5 && sectors[4] & 128 != 0 {
+        let path = "${a.folder}/${external_name(x, z)}"
+        external = if mcanvil.fs_is_file(path) {
+            let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CHUNK_RECORD) catch {
+                std.sys.IoError { .. } => fail StoreError.at(.Io, x, z, "cannot read $path")
+            }
+            .Bytes(bytes.into_vec())
+        } else {
+            .Missing(path)
+        }
+    }
+    let lines: Vec<mcanvil.LogLine> = Vec.new()
+    let stored = mcanvil.Stored { sectors, length: len.to_i64(), external }
+    let nbt = mcanvil.unpack_chunk(x, z, stored, mut lines) catch {
+        e => fail StoreError.at(.Compression, x, z, "${e.exception} ${e.message}")
+    }
+    let .Some(bytes) = nbt else {
+        fail StoreError.at(.CorruptPayload, x, z, if lines.is_empty() { "the chunk cannot be read" } else { lines[0].message.clone() })
+    }
+    .Some(ChunkIn { root: parse_root(bytes, x, z)?, saved_at: a.times[i], partial: false })
+}
+
+/// The chunk's own file, for chunks of a megabyte or more.
+fn external_name(x: i32, z: i32) -> str { "c.$x.$z.mcc" }
+
+fn parse_root(bytes: [u8], x: i32, z: i32) -> mcnbt.Compound fails { StoreError } {
+    let named = mcnbt.read_named(bytes, NBT_BUDGET) catch { _ => fail StoreError.at(.CorruptPayload, x, z, "the chunk's NBT cannot be read") }
+    match move named.tag {
+        .Compound(c) => c,
+        _ => fail StoreError.at(.CorruptPayload, x, z, "the chunk's NBT is not a compound"),
+    }
+}
+
+/// A region file of either format: one of the lists has it.
+struct RegionIn {
+    anvil: Vec<AnvilIn>
+    store: Vec<RegionFile>
+}
+
+/// Opens the region file `path` in `folder`.
+fn RegionIn.open(format: WorldFormat, path: str, folder: str, rx: i32, rz: i32) -> RegionIn needs { std.sys.Fs } fails { StoreError } {
+    let r = RegionIn { anvil: Vec.new(), store: Vec.new() }
+    match format {
+        .Anvil => r.anvil.push(AnvilIn.open(path, folder, rx, rz)?),
+        .Mcstore => r.store.push(RegionFile.open_read(path, rx, rz)?),
+    }
+    r
+}
+
+/// Whether the header has a chunk at place `i`.
+fn RegionIn.has(r: RegionIn, i: u64) -> bool {
+    if !r.anvil.is_empty() { return r.anvil[0].offsets[i] != 0 }
+    r.store[0].slot.offsets[i] != 0 || r.store[0].slot.lengths[i] != 0
+}
+
+/// A chunk's NBT and the time it was saved. `names` learns what the game does not know.
+fn RegionIn.read<N: NameLookup>(mut r: RegionIn, fd: std.os.Fd, x: i32, z: i32, mut names: KeepNames<N>) -> Option<ChunkIn> needs { std.sys.Fs } fails { StoreError } {
+    if !r.anvil.is_empty() { return r.anvil[0].read(fd, x, z)? }
+    match r.store[0].read_any(x, z, mut names)? {
+        .Some(c) => .Some(ChunkIn { root: to_nbt(c, names)?, saved_at: c.saved_at, partial: c.partial }),
+        .None => .None,
+    }
+}

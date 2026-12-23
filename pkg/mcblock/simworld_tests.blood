@@ -1,0 +1,512 @@
+// A level in memory that writes down everything block behaviour does to it, in the numbers of fixtures/Rig.java.
+namespace mcblock
+
+const EV_WRITE: i32 = 1
+const EV_BTICK: i32 = 2
+const EV_FTICK: i32 = 3
+const EV_BEVENT: i32 = 4
+const EV_LEVENT: i32 = 5
+const EV_SOUND: i32 = 6
+const EV_GEVENT: i32 = 7
+const EV_LOOT: i32 = 8
+const EV_ENTITY: i32 = 9
+const EV_RESULT: i32 = 10
+const EV_EXPLODE: i32 = 11
+const EV_GROW: i32 = 12
+/// Fields after each event code.
+const EV_FIELDS: [u64; 13] = [0, 5, 6, 6, 6, 5, 6, 4, 1, 5, 1, 5, 4]
+
+const SIM_LOW: i32 = -40
+const SIM_WIDE: i32 = 96
+const SIM_FLOOR: i32 = 0
+const SIM_TALL: i32 = 128
+
+@derive(Copy)
+struct SimTick {
+    due: i64,
+    priority: i32,
+    order: u64,
+    pos: Pos,
+    kind: u32,
+}
+
+@derive(Copy)
+struct SimEvent {
+    pos: Pos,
+    block: u32,
+    a: i32,
+    b: i32,
+}
+
+@derive(Copy)
+struct SimMoving {
+    pos: Pos,
+    m: Moving,
+    gone: bool = false,
+}
+
+@derive(Copy)
+struct SimNote {
+    pos: Pos,
+    what: i32,
+    value: i32,
+}
+
+struct SimWorld {
+    cells: Vec<u16>
+    /// The state each block entity was made for, plus one; 0 for none.
+    ents: Vec<u16>
+    touched: Vec<u64>
+    events: Vec<i32>
+    logging: bool
+    seed: i64
+    now: i64
+    env: i32
+    crowd: i32
+    order: u64
+    ticks: Vec<SimTick>
+    fluid_ticks: Vec<SimTick>
+    running: Vec<SimTick>
+    waiting: Vec<SimEvent>
+    movings: Vec<SimMoving>
+    notes: Vec<SimNote>
+    loot: Vec<i32>
+    spills: Vec<i32>
+    flowers: Vec<i32>
+    /// Which states have a block entity.
+    ent_state: Vec<bool>
+    block_of: Vec<u32>
+    /// Lecterns with a book.
+    books: Vec<bool>
+    composter: u32
+    /// The item a hive with honey leaves in creative mode, as `entity` writes it; 0 for other states.
+    hives: Vec<i32>
+    handling: bool
+    /// A write or tick fell outside the little world: the case proves nothing and counts as failed.
+    lost: bool
+    names: Map<i32, str>
+    /// Items used up, wear and hunger of the player who acts, and whether another item came into the hand.
+    used: i32
+    worn: i32
+    swapped: bool
+    hungry: bool
+    /// How often in 100 the item in use adds a layer to a composter, 0 when it cannot.
+    compost: i32
+    /// Items that turned into another in creative mode too.
+    traded: i32
+    sun: f32
+}
+
+fn sim_world(b: Blocks) -> SimWorld {
+    let n = (SIM_WIDE * SIM_WIDE * SIM_TALL).to_u64()
+    let ent_state: Vec<bool> = Vec.with_capacity(b.states.to_u64())
+    let block_of: Vec<u32> = Vec.with_capacity(b.states.to_u64())
+    let books: Vec<bool> = []
+    let hives: Vec<i32> = []
+    for s in 0..b.states {
+        ent_state.push(b.is(s, F_BLOCK_ENTITY))
+        block_of.push(b.block(s))
+        books.push(b.of(s, B_LECTERN) && b.flag(s, P_HAS_BOOK))
+        hives.push(if b.kind(s) == K_BEEHIVE && b.num(s, P_HONEY_LEVEL) > 0 { (b.item_of(b.block(s)).to_i32() << 7) | 1 } else { 0 })
+    }
+    SimWorld {
+        cells: Vec.filled(n, 0u16), ents: Vec.filled(n, 0u16), touched: [], events: [], logging: false, seed: 0, now: 0, env: 0, crowd: 0, order: 0,
+        ticks: [], fluid_ticks: [], running: [], waiting: [], movings: [], notes: [], loot: [], spills: [], flowers: [], ent_state: move ent_state, block_of: move block_of, books: move books, composter: b.with_num(b.dflt(B_COMPOSTER), P_LEVEL, 0), hives: move hives, handling: false, lost: false,
+        names: Map.new(), used: 0, worn: 0, swapped: false, hungry: false, compost: 0, traded: 0, sun: 0.0f32,
+    }
+}
+
+fn sim_cell(p: Pos) -> Option<u64> {
+    let x = p.x.wrapping_sub(SIM_LOW)
+    let z = p.z.wrapping_sub(SIM_LOW)
+    let y = p.y.wrapping_sub(SIM_FLOOR)
+    if x < 0 || z < 0 || y < 0 || x >= SIM_WIDE || z >= SIM_WIDE || y >= SIM_TALL { return .None }
+    .Some(((y * SIM_WIDE + z) * SIM_WIDE + x).to_u64())
+}
+
+/// 32-bit FNV-1a, as `Rig.hash`.
+@overflow(wrap)
+fn sim_hash(s: [u8]) -> i32 {
+    let h: u32 = 0x811c9dc5
+    for c in s { h = (h ^ c.to_u32()) * 0x01000193 }
+    h.to_i32()
+}
+
+fn SimWorld.reset(mut s: SimWorld) {
+    for i in 0..s.touched.len() {
+        s.cells[s.touched[i]] = 0
+        s.ents[s.touched[i]] = 0
+    }
+    s.touched.clear()
+    s.events.clear()
+    s.ticks.clear()
+    s.fluid_ticks.clear()
+    s.running.clear()
+    s.waiting.clear()
+    s.movings.clear()
+    s.notes.clear()
+    s.logging = false
+    s.handling = false
+    s.lost = false
+    s.order = 0
+}
+
+/// Puts a block without telling anybody.
+fn SimWorld.place(mut s: SimWorld, p: Pos, state: u32) {
+    let .Some(i) = sim_cell(p) else {
+        s.lost = true
+        return
+    }
+    s.touched.push(i)
+    s.cells[i] = state.to_u16()
+    s.ents[i] = if s.ent_state[state.to_u64()] { state.to_u16() + 1 } else { 0 }
+}
+
+fn SimWorld.log(mut s: SimWorld, v: [i32]) {
+    if s.logging { for x in v { s.events.push(x) } }
+}
+
+fn SimWorld.name(mut s: SimWorld, n: str) -> i32 {
+    let h = sim_hash(n)
+    if !s.names.contains(h) { s.names.insert(h, "$n") }
+    h
+}
+
+fn SimWorld.empty_composter(s: SimWorld, p: Pos) -> bool { if sim_cell(p) is .Some(i) { s.cells[i].to_u32() == s.composter } else { false } }
+
+fn SimWorld.entity(mut s: SimWorld, kind: str, p: Pos, extra: i32) {
+    let h = s.name(kind)
+    s.log([EV_ENTITY, h, p.x, p.y, p.z, extra])
+}
+
+fn sim_schedule(mut list: Vec<SimTick>, t: SimTick) {
+    for q in list { if q.pos == t.pos && q.kind == t.kind { return } }
+    list.push(t)
+}
+
+fn sim_waits(list: Vec<SimTick>, p: Pos, kind: u32) -> bool {
+    for t in list { if t.pos == p && t.kind == kind { return true } }
+    false
+}
+
+fn sim_bits(w: SimWorld, at: i32, mask: i32) -> i32 { (w.env >> at) & mask }
+
+fn sim_floor(v: f64) -> i32 { v.floor().to_i32() }
+
+fn sim_orb(n: i32) -> i32 {
+    for v in [2477i32, 1237, 617, 307, 149, 73, 37, 17, 7, 3] { if n >= v { return v } }
+    1
+}
+
+impl World for SimWorld {
+    fn state(s: SimWorld, p: Pos) -> u32 { if sim_cell(p) is .Some(i) { s.cells[i].to_u32() } else { 0 } }
+    fn write(mut s: SimWorld, p: Pos, state: u32, flags: u32) -> bool {
+        let .Some(i) = sim_cell(p) else {
+            s.lost = true
+            return false
+        }
+        if s.cells[i].to_u32() == state { return false }
+        s.log([EV_WRITE, p.x, p.y, p.z, state.to_i32(), flags.to_i32()])
+        s.touched.push(i)
+        s.cells[i] = state.to_u16()
+        true
+    }
+    fn min_y(s: SimWorld) -> i32 { -64 }
+    fn max_y(s: SimWorld) -> i32 { 319 }
+    fn time(s: SimWorld) -> i64 { s.now }
+    @overflow(wrap)
+    fn random_bits(mut s: SimWorld, bits: u32) -> i32 {
+        s.seed = (s.seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+        (s.seed >> (48 - bits.to_i64())).to_i32()
+    }
+    fn experiments(s: SimWorld) -> bool { sim_bits(s, 14, 1) != 0 }
+    fn handling_tick(s: SimWorld) -> bool { s.handling }
+    fn schedule_block(mut s: SimWorld, p: Pos, block: u32, delay: i32, priority: i32) {
+        s.log([EV_BTICK, p.x, p.y, p.z, block.to_i32(), delay, priority])
+        s.order += 1
+        let t = SimTick { due: s.now + delay.to_i64(), priority, order: s.order, pos: p, kind: block }
+        sim_schedule(mut s.ticks, t)
+    }
+    fn schedule_fluid(mut s: SimWorld, p: Pos, fluid: u8, delay: i32) {
+        s.log([EV_FTICK, p.x, p.y, p.z, fluid.to_i32(), delay, 0])
+        s.order += 1
+        let t = SimTick { due: s.now + delay.to_i64(), priority: 0, order: s.order, pos: p, kind: fluid.to_u32() }
+        sim_schedule(mut s.fluid_ticks, t)
+    }
+    fn is_scheduled(s: SimWorld, p: Pos, block: u32) -> bool { sim_waits(s.ticks, p, block) }
+    fn ticks_now(s: SimWorld, p: Pos, block: u32) -> bool { sim_waits(s.running, p, block) }
+    fn queue_event(mut s: SimWorld, p: Pos, block: u32, a: i32, b: i32) {
+        s.log([EV_BEVENT, p.x, p.y, p.z, block.to_i32(), a, b])
+        for e in s.waiting { if e.pos == p && e.block == block && e.a == a && e.b == b { return } }
+        s.waiting.push(SimEvent { pos: p, block, a, b })
+    }
+    fn level_event(mut s: SimWorld, kind: i32, p: Pos, data: i32) { s.log([EV_LEVENT, kind, p.x, p.y, p.z, data]) }
+    fn sound(mut s: SimWorld, p: Pos, name: str, volume: f32, pitch: f32) {
+        let h = s.name(name)
+        s.log([EV_SOUND, p.x, p.y, p.z, h, volume.to_bits().to_i32(), pitch.to_bits().to_i32()])
+    }
+    fn game_event(mut s: SimWorld, p: Pos, name: str) {
+        let h = s.name(name)
+        s.log([EV_GEVENT, p.x, p.y, p.z, h])
+    }
+    fn drop_loot(mut s: SimWorld, p: Pos, state: u32) {
+        let table = s.loot[state.to_u64()]
+        if table != 0 { s.log([EV_LOOT, table]) }
+    }
+    fn drop_table(mut s: SimWorld, p: Pos, table: str) {
+        let h = s.name(table)
+        s.log([EV_LOOT, h])
+    }
+    fn spawn_item(mut s: SimWorld, x: f64, y: f64, z: f64, item: u32, count: i32) {
+        s.entity("item", pos(sim_floor(x), sim_floor(y), sim_floor(z)), (item.to_i32() << 7) | count)
+    }
+    fn spawn_experience(mut s: SimWorld, p: Pos, amount: i32) {
+        let left = amount
+        while left > 0 {
+            let v = sim_orb(left)
+            left -= v
+            let _ = next_int(mut s, 40)
+            s.entity("experience_orb", p, v)
+        }
+    }
+    fn spawn_falling(mut s: SimWorld, p: Pos, state: u32, hurt: f32) { s.entity("falling_block", p, state.to_i32()) }
+    fn spawn_tnt(mut s: SimWorld, p: Pos, angle: f64, fuse: i32) { s.entity("tnt", p, fuse) }
+    fn spawn_entity(mut s: SimWorld, p: Pos, kind: str, data: i32) { s.entity(kind, p, 0) }
+    fn spawn_at(mut s: SimWorld, x: f64, y: f64, z: f64, yaw: f32, kind: str) { s.entity(kind, pos(sim_floor(x), sim_floor(y), sim_floor(z)), 0) }
+    fn spawn_portal_piglin(mut s: SimWorld, p: Pos) { s.entity("portal", p, 0) }
+    fn explode(mut s: SimWorld, p: Pos, power: f32, fire: bool) { s.log([EV_EXPLODE, p.x, p.y, p.z, power.to_bits().to_i32(), if fire { 1 } else { 0 }]) }
+    fn count_entities(s: SimWorld, p: Pos, box: [i32; 6], what: Sought) -> i32 { if what == .Minecart { 0 } else { s.crowd } }
+    fn env(s: SimWorld, p: Pos, what: Env) -> i32 {
+        match what {
+            .BlockLight => sim_bits(s, 0, 15),
+            .SkyLight => sim_bits(s, 4, 15),
+            .SkyDarken => sim_bits(s, 8, 15),
+            .SeesSky => sim_bits(s, 12, 1),
+            .Raining => sim_bits(s, 13, 1),
+            .FastLava => sim_bits(s, 15, 1),
+            .WaterEvaporates => sim_bits(s, 16, 1),
+            .FireSpreads => sim_bits(s, 17, 1),
+            .EyeblossomOpen => sim_bits(s, 18, 3),
+            .CreakingActive => sim_bits(s, 20, 1),
+            .PortalPiglins => sim_bits(s, 22, 1),
+            .AnchorWorks => sim_bits(s, 29, 1),
+            .SunAngle => s.sun.to_bits().to_i32(),
+            .Difficulty => 2,
+            .PortalsWork => 1,
+            .TurtleHatchChance => 0.002f32.to_bits().to_i32(),
+            _ => 0,
+        }
+    }
+    fn memory(s: SimWorld, p: Pos, what: Memory) -> i32 { sim_note(s, p, sim_memory(what)) }
+    fn remember(mut s: SimWorld, p: Pos, what: Memory, value: i32) { sim_remember(mut s, p, sim_memory(what), value) }
+    fn has_entity(s: SimWorld, p: Pos) -> bool { if sim_cell(p) is .Some(i) { s.ents[i] != 0 || s.ent_state[s.cells[i].to_u64()] && s.block_of[s.cells[i].to_u64()] != B_MOVING_PISTON } else { false } }
+    fn create_entity(mut s: SimWorld, p: Pos, state: u32) { if sim_cell(p) is .Some(i) { s.ents[i] = state.to_u16() + 1 } }
+    fn remove_entity(mut s: SimWorld, p: Pos, spill: bool) {
+        if sim_cell(p) is .Some(i) {
+            if s.ents[i] != 0 {
+                let was = (s.ents[i] - 1).to_u64()
+                // A moving piston without its entity: vanilla looks for one after the new block is in, makes that block's, and empties it.
+                let none = s.block_of[was] == B_MOVING_PISTON && s.moving(p).is_none()
+                if spill && none { for _ in 0..s.spills[s.cells[i].to_u64()] { let _ = s.random_bits(1) } }
+                if spill { for _ in 0..s.spills[was] { let _ = s.random_bits(1) } }
+                if s.block_of[was] == B_LECTERN && spill && s.books[was] { s.entity("item", p.above(), 0) }
+                if s.block_of[was] == B_JUKEBOX {
+                    s.game_event(p, "jukebox_stop_play")
+                    s.level_event(1011, p, 0)
+                }
+                if s.block_of[was] == B_BEACON { s.sound(p, "block.beacon.deactivate", 1.0f32, 1.0f32) }
+            }
+            s.ents[i] = 0
+        }
+        for i in 0..s.movings.len() { if s.movings[i].pos == p { s.movings[i].gone = true } }
+        let i: u64 = 0
+        while i < s.notes.len() { if s.notes[i].pos == p { sim_cut(mut s.notes, i) } else { i += 1 } }
+    }
+    fn moving(s: SimWorld, p: Pos) -> Option<Moving> {
+        for m in s.movings { if !m.gone && m.pos == p { return .Some(m.m) } }
+        .None
+    }
+    fn set_moving(mut s: SimWorld, p: Pos, m: Moving) {
+        if sim_cell(p) is .Some(i) { s.ents[i] = s.cells[i] + 1 }
+        for i in 0..s.movings.len() {
+            if !s.movings[i].gone && s.movings[i].pos == p {
+                s.movings[i].m = m
+                return
+            }
+        }
+        s.movings.push(SimMoving { pos: p, m })
+    }
+    fn use_up_item(mut s: SimWorld) { s.used += 1 }
+    fn finish_item(mut s: SimWorld) { s.game_event(pos(8, 80, 8), "item_interact_finish") }
+    fn rule(s: SimWorld, rule: Rule) -> bool {
+        // The recorder turns a rule away from its usual value.
+        match rule {
+            .BlockDrops => sim_bits(s, 23, 1) == 0,
+            .LavaSourceConversion => sim_bits(s, 24, 1) != 0,
+            .WaterSourceConversion => sim_bits(s, 25, 1) == 0,
+            .MobGriefing => sim_bits(s, 26, 1) == 0,
+            .SpreadVines => sim_bits(s, 27, 1) == 0,
+            .TntExplodes => sim_bits(s, 28, 1) == 0,
+        }
+    }
+    /// What `BeehiveBlock.playerWillDestroy` leaves to the server.
+    fn breaking(mut s: SimWorld, p: Pos, state: u32, no_drops: bool) {
+        let item = s.hives[state.to_u64()]
+        if no_drops && item != 0 && World.rule(s, .BlockDrops) { s.entity("item", p, item) }
+    }
+    fn wear_item(mut s: SimWorld) { s.worn += 1 }
+    fn swap_item(mut s: SimWorld, item: u32) {
+        s.used += 1
+        s.swapped = true
+    }
+    fn is_compostable(s: SimWorld, item: u32) -> bool { s.compost > 0 }
+    fn compost_layers(mut s: SimWorld, p: Pos, item: u32) -> i32 {
+        if s.empty_composter(p) { return 1 }
+        if next_int(mut s, 100) < s.compost { 1 } else { 0 }
+    }
+    fn trade_item(mut s: SimWorld, item: u32) {
+        s.traded += 1
+        s.swapped = true
+    }
+    fn sound_at_player(mut s: SimWorld, name: str) { World.sound(mut s, pos(8, 80, 8), name, 1.0f32, 1.0f32) }
+    fn explode_anchor(mut s: SimWorld, p: Pos, wet: bool) { s.log([EV_EXPLODE, p.x, p.y, p.z, 5.0f32.to_bits().to_i32(), if wet { 3 } else { 1 }]) }
+    fn eat(mut s: SimWorld, food: i32, saturation: f32) -> bool { s.hungry }
+    fn drop_carved(mut s: SimWorld, p: Pos, d: u8) { s.drop_table(p, "carve/pumpkin") }
+    fn drop_blast_loot(mut s: SimWorld, p: Pos, state: u32) { s.drop_loot(p, state) }
+    fn ring_bell(mut s: SimWorld, p: Pos, dir: u8) { s.queue_event(p, B_BELL, 1, dir.to_i32()) }
+    fn power_command(mut s: SimWorld, p: Pos, on: bool) -> bool {
+        let was = sim_note(s, p, SIM_POWERED) != 0
+        if on == was { return false }
+        sim_remember(mut s, p, SIM_POWERED, if on { 1 } else { 0 })
+        let .Some(i) = sim_cell(p) else { return false }
+        on && s.block_of[s.cells[i].to_u64()] != B_CHAIN_COMMAND_BLOCK
+    }
+    fn grow(mut s: SimWorld, p: Pos, feature: str) -> bool {
+        let h: i32 = 0
+        if feature == BIOME_FLOWERS {
+            if s.flowers.len() == 0 { return false }
+            let n = s.flowers.len().to_i32()
+            h = s.flowers[next_int(mut s, n).to_u64()]
+        } else { h = s.name(feature) }
+        s.log([EV_GROW, p.x, p.y, p.z, h])
+        sim_bits(s, 21, 1) != 0
+    }
+}
+
+/// Note kind: a command block has power.
+const SIM_POWERED: i32 = 100
+
+fn sim_note(s: SimWorld, p: Pos, k: i32) -> i32 {
+    for n in s.notes { if n.pos == p && n.what == k { return n.value } }
+    0
+}
+
+fn sim_remember(mut s: SimWorld, p: Pos, k: i32, value: i32) {
+    for i in 0..s.notes.len() {
+        if s.notes[i].pos == p && s.notes[i].what == k {
+            s.notes[i].value = value
+            return
+        }
+    }
+    s.notes.push(SimNote { pos: p, what: k, value })
+}
+
+fn sim_memory(what: Memory) -> i32 {
+    match what {
+        .ComparatorOutput => 0,
+        .ContainerSignal => 1,
+        .VibrationFrequency => 2,
+        .JukeboxSignal => 3,
+        .LecternSignal => 4,
+        .CommandSuccess => 5,
+        .BookshelfSlot => 6,
+        .CreakingSignal => 7,
+        .ShelfItems => 8,
+        .MinecartSignal => 9,
+        .JukeboxPlaying => 10,
+        .ChestViewers => 11,
+        .TestPowered => 12,
+        .ShulkerOpen => 13,
+        .Bees => 14,
+    }
+}
+
+fn sim_cut<T>(mut v: Vec<T>, i: u64) {
+    if i >= v.len() { return }
+    let last = v.len() - 1
+    for k in i..last { v.swap(k, k + 1) }
+    v.truncate(last)
+}
+
+/// Takes the ticks that are due out of the waiting list, in the order vanilla runs them.
+fn sim_due(mut list: Vec<SimTick>, now: i64) -> Vec<SimTick> {
+    let out: Vec<SimTick> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].due <= now {
+            out.push(list[i])
+            sim_cut(mut list, i)
+        } else { i += 1 }
+    }
+    std.slice.sort_by(mut out, |a, b| if a.due != b.due { a.due.cmp(b.due) } else if a.priority != b.priority { a.priority.cmp(b.priority) } else { a.order.cmp(b.order) })
+    out
+}
+
+/// The part of a block tick that belongs to block entities, as the empty ones of the rig do it.
+fn sim_then(mut l: Level<SimWorld>, p: Pos, then: Then) {
+    match then {
+        .Dispense => {
+            l.w.level_event(1001, p, 0)
+            l.w.game_event(p, "block_activate")
+        },
+        .Craft => l.w.level_event(1050, p, 0),
+        // Nobody looks into a chest, which its block entity tells the clients.
+        .Special => {
+            let block = l.b.block(at(l, p))
+            if l.b.kind(at(l, p)) == K_TEST && l.b.ix(at(l, p), P_MODE) == 0 {
+                l.w.remember(p, .TestPowered, 0)
+                update_neighbors(mut l, p, block)
+            }
+            let k = l.b.kind(at(l, p))
+            if k == K_CHEST || k == K_TRAPPED_CHEST || k == K_COPPER_CHEST || k == K_ENDER_CHEST { l.w.queue_event(p, block, 1, 0) }
+        },
+        // No command is set, so only the timing of a repeating block is left.
+        .RunCommand => {
+            let s = at(l, p)
+            if l.b.of(s, B_REPEATING_COMMAND_BLOCK) && sim_note(l.w, p, SIM_POWERED) != 0 { l.w.schedule_block(p, l.b.block(s), 1, 0) }
+            update_comparators(mut l, p, l.b.block(s))
+        },
+        _ => {},
+    }
+}
+
+/// One game tick: block ticks, fluid ticks, block events, moving pistons.
+fn sim_game_tick(mut l: Level<SimWorld>) {
+    l.w.now += 1
+    l.w.handling = true
+    let due = sim_due(mut l.w.ticks, l.w.now)
+    for i in 0..due.len() {
+        l.w.running.clear()
+        for j in i + 1..due.len() { l.w.running.push(due[j]) }
+        if l.b.block(at(l, due[i].pos)) == due[i].kind {
+            let then = block_tick(mut l, due[i].pos)
+            sim_then(mut l, due[i].pos, then)
+        }
+    }
+    l.w.running.clear()
+    let wet = sim_due(mut l.w.fluid_ticks, l.w.now)
+    for t in wet { if sim_fluid(l.b, at(l, t.pos)) == t.kind { fluid_tick(mut l, t.pos) } }
+    while l.w.waiting.len() > 0 {
+        let e = l.w.waiting[0]
+        sim_cut(mut l.w.waiting, 0)
+        if l.b.block(at(l, e.pos)) == e.block { let _ = block_event(mut l, e.pos, e.a, e.b) }
+    }
+    l.w.handling = false
+    let n = l.w.movings.len()
+    for i in 0..n { if !l.w.movings[i].gone { moving_tick(mut l, l.w.movings[i].pos) } }
+    let i: u64 = 0
+    while i < l.w.movings.len() { if l.w.movings[i].gone { sim_cut(mut l.w.movings, i) } else { i += 1 } }
+}
+
+/// The registry id of a state's fluid as `Rig.Ticks` writes it.
+fn sim_fluid(b: Blocks, s: u32) -> u32 { fluid_id(b.fluid(s)).to_u32() }

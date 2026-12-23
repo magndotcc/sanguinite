@@ -1,0 +1,216 @@
+// Ported from Calcite (MIT) world/fluids.calx, on vanilla 26.4.1's FlowingFluid and
+// EntityFluidInteraction.
+namespace mcphys
+
+/// What an entity knows of one fluid it touches, `EntityFluidInteraction.Tracker`.
+@derive(Copy)
+pub struct FluidTouch {
+    /// How far the fluid reaches above its feet.
+    pub height: f64 = 0.0
+    /// Whether its eyes are in it.
+    pub eyes: bool = false
+    /// Whether its last movement went through it.
+    pub touched: bool = false
+    priv kept: bool = false
+    priv flow_x: f64 = 0.0
+    priv flow_y: f64 = 0.0
+    priv flow_z: f64 = 0.0
+    priv flows: i32 = 0
+}
+
+/// `FluidState.getOwnHeight`.
+pub fn fluid_own_height(info: BlockInfo) -> f32 {
+    return info.fluid_amount().to_f32() / 9.0f32
+}
+
+priv fn same_fluid(a: Fluid, b: Fluid) -> bool {
+    return match a {
+        .None => b is .None,
+        .Water => b is .Water,
+        .Lava => b is .Lava,
+    }
+}
+
+priv fn fluid_at<B: BlockAccess>(blocks: B, x: i32, y: i32, z: i32) -> Fluid {
+    return if blocks.flags(x, y, z) & BLOCK_DRY != 0 { .None } else { blocks.block(x, y, z).fluid }
+}
+
+/// `FluidState.getHeight`: whole where the same fluid is above.
+pub fn fluid_height_at<B: BlockAccess>(blocks: B, info: BlockInfo, x: i32, y: i32, z: i32) -> f32 {
+    if info.fluid is .None {
+        return 0.0f32
+    }
+    return if same_fluid(fluid_at(blocks, x, y + 1, z), info.fluid) { 1.0f32 } else { fluid_own_height(info) }
+}
+
+// `Direction.Plane.HORIZONTAL` in order: north, east, south, west, as (direction, x, z).
+const SIDES: [(i32, i32, i32); 4] = [(2, 0, -1), (5, 1, 0), (3, 0, 1), (4, -1, 0)]
+
+// `FlowingFluid.isSolidFace`.
+priv fn solid_face<B: BlockAccess>(blocks: B, fluid: Fluid, x: i32, y: i32, z: i32, direction: i32) -> bool {
+    return !same_fluid(fluid_at(blocks, x, y, z), fluid) && blocks.flags(x, y, z) & BLOCK_ICE == 0 && blocks.sturdy_face(x, y, z, direction)
+}
+
+/// `FluidState.getFlow`: the way a fluid runs, a unit vector or nothing.
+pub fn fluid_flow<B: BlockAccess>(blocks: B, info: BlockInfo, x: i32, y: i32, z: i32) -> Vec3 {
+    let own = fluid_own_height(info)
+    let fx = 0.0
+    let fz = 0.0
+    for i in 0..4 {
+        let (_dir, sx, sz) = SIDES[i]
+        let f = blocks.flags(x + sx, y, z + sz)
+        let side = if f & BLOCK_DRY != 0 { BlockInfo {} } else { blocks.block(x + sx, y, z + sz) }
+        if !(side.fluid is .None) && !same_fluid(side.fluid, info.fluid) {
+            continue
+        }
+        let height = fluid_own_height(side)
+        let drop = 0.0f32
+        if height == 0.0f32 {
+            if f & BLOCK_FLUID_BLOCKER == 0 && blocks.flags(x + sx, y - 1, z + sz) & BLOCK_DRY == 0 {
+                let below = blocks.block(x + sx, y - 1, z + sz)
+                if same_fluid(below.fluid, info.fluid) {
+                    height = fluid_own_height(below)
+                    if height > 0.0f32 {
+                        drop = own - (height - 0.8888889f32)
+                    }
+                }
+            }
+        } else if height > 0.0f32 {
+            drop = own - height
+        }
+        if drop != 0.0f32 {
+            fx += (sx.to_f32() * drop).to_f64()
+            fz += (sz.to_f32() * drop).to_f64()
+        }
+    }
+    let flow = Vec3 { x: fx, y: 0.0, z: fz }
+    if info.fluid_falling {
+        for i in 0..4 {
+            let (dir, sx, sz) = SIDES[i]
+            if solid_face(blocks, info.fluid, x + sx, y, z + sz, dir) || solid_face(blocks, info.fluid, x + sx, y + 1, z + sz, dir) {
+                let n = flow.normalize()
+                flow = Vec3 { x: n.x + 0.0, y: n.y - 6.0, z: n.z + 0.0 }
+                break
+            }
+        }
+    }
+    return flow.normalize()
+}
+
+// `Tracker.reset`: forgets the last tick; a fluid it had left is gone altogether.
+priv fn FluidTouch.next(t: FluidTouch) -> FluidTouch {
+    return FluidTouch { kept: !(t.height == 0.0 && !t.eyes) }
+}
+
+// `CurrentAccumulator.getImpulse`.
+priv fn FluidTouch.impulse(t: FluidTouch, scale: f64, player: bool) -> Vec3 {
+    let sum = Vec3 { x: t.flow_x, y: t.flow_y, z: t.flow_z }
+    if t.flows == 0 || sum.length_sqr() < SLACK {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    let way = if player { sum.scale(1.0 / t.flows.to_f64()) } else { sum.normalize() }
+    return way.scale(scale)
+}
+
+// `EntityFluidInteraction.hasFluidAndLoaded`'s second half.
+priv fn all_loaded<B: BlockAccess>(blocks: B, x0: i32, y: i32, z0: i32, x1: i32, z1: i32) -> bool {
+    for cz in z0 >> 4..=z1 >> 4 {
+        for cx in x0 >> 4..=x1 >> 4 {
+            if !B.loaded(blocks, cx << 4, y, cz << 4) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// `EntityFluidInteraction.update`: what `b`, the whole bounding box, touches of water and lava.
+/// (`x`, `y`, `z`) are the feet, `eyes` how high the eyes are; `still` leaves currents out.
+pub fn fluids_touched<B: BlockAccess>(blocks: B, b: Aabb, x: f64, y: f64, z: f64, eyes: f32, still: bool, was_water: FluidTouch, was_lava: FluidTouch) -> (FluidTouch, FluidTouch) {
+    let water = was_water.next()
+    let lava = was_lava.next()
+    let x0 = floor(b.min_x + 0.001)
+    let y0 = floor(b.min_y + 0.001)
+    let z0 = floor(b.min_z + 0.001)
+    let x1 = ceil(b.max_x - 0.001) - 1
+    let y1 = ceil(b.max_y - 0.001) - 1
+    let z1 = ceil(b.max_z - 0.001) - 1
+    if !blocks.may_have_fluid(x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1) {
+        return (water, lava)
+    }
+    let asked = false
+    for bx in x0..=x1 {
+        for by in y0..=y1 {
+            for bz in z0..=z1 {
+                if blocks.flags(bx, by, bz) & BLOCK_DRY != 0 {
+                    continue
+                }
+                let info = blocks.block(bx, by, bz)
+                if info.fluid is .None {
+                    continue
+                }
+                if !asked {
+                    if !all_loaded(blocks, x0 - 1, y0, z0 - 1, x1 + 1, z1 + 1) {
+                        return (water, lava)
+                    }
+                    asked = true
+                }
+                let bottom = by.to_f64()
+                let height = fluid_height_at(blocks, info, bx, by, bz)
+                let top = bottom + height.to_f64()
+                if top < b.min_y + 0.001 {
+                    continue
+                }
+                let t = if info.fluid is .Lava { lava } else { water }
+                t.kept = true
+                let eye = y + eyes.to_f64()
+                if bx == floor(x) && bz == floor(z) && eye >= bottom {
+                    let full = info.fluid_source && blocks.sturdy_face(bx, by + 1, bz, DIR_DOWN)
+                    if eye <= bottom + (if full { 1.0 } else { height.to_f64() }) {
+                        t.eyes = true
+                    }
+                }
+                t.height = java_max_f64(top - b.min_y, t.height)
+                if !still {
+                    let flow = fluid_flow(blocks, info, bx, by, bz)
+                    if t.height < 0.4 {
+                        flow = flow.scale(t.height)
+                    }
+                    t.flow_x += flow.x
+                    t.flow_y += flow.y
+                    t.flow_z += flow.z
+                    t.flows += 1
+                }
+                if info.fluid is .Lava { lava = t } else { water = t }
+            }
+        }
+    }
+    return (water, lava)
+}
+
+/// `EntityFluidInteraction.applyCurrentsTo`: what the currents add to a motion of `vx`, `vz`.
+pub fn fluid_push(water: FluidTouch, lava: FluidTouch, vx: f64, vz: f64, player: bool, fast_lava: bool) -> Vec3 {
+    let a = water.impulse(0.014, player)
+    let b = lava.impulse(if fast_lava { 0.007 } else { 0.0023333333333333335 }, player)
+    let push = Vec3 { x: 0.0, y: 0.0, z: 0.0 }.add(a).add(b)
+    let mx = vx + push.x
+    let mz = vz + push.z
+    if mx * mx + mz * mz < 9.0e-6 && push.length() > SLACK && push.length() < 0.0045000000000000005 {
+        return push.normalize().scale(0.0045000000000000005)
+    }
+    return push
+}
+
+/// `LevelReader.containsAnyLiquid`: any fluid in a block the box touches.
+pub fn any_liquid<B: BlockAccess>(blocks: B, b: Aabb) -> bool {
+    for y in floor(b.min_y)..=floor(b.max_y) {
+        for z in floor(b.min_z)..=floor(b.max_z) {
+            for x in floor(b.min_x)..=floor(b.max_x) {
+                if !(fluid_at(blocks, x, y, z) is .None) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}

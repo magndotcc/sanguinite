@@ -1,0 +1,220 @@
+// Payloads, records and string tables that lie. Nothing may trap, and nothing may pass that a
+// chunk cannot be built from.
+namespace mcstore
+
+/// Decodes a payload; when that works, the chunk must be good enough to store again.
+/// 0 refused, 1 accepted.
+priv fn feed(mut d: Decoder, mut e: Encoder, bytes: [u8], names: FakeNames, table: StringTable, mut out: std.bytes.Bytes) -> u64 fails { StoreError } {
+    let got: Option<StoredChunk> = try { .Some(d.decode(bytes, names, table, .None)?) } catch { StoreError { .. } => .None }
+    let .Some(c) = got else { return 0 }
+    e.encode_into(c, names, mut out)?
+    let again = d.decode(out.view_of(), names, e.table, .Some((c.chunk.x, c.chunk.z)))?
+    let what = difference(c, again)
+    if what != "" { fail StoreError.new(.CorruptPayload, "an accepted chunk changes in $what") }
+    1
+}
+
+test "payloads: every cut is refused, changed bytes never trap" {
+    let names = FakeNames.new()
+    let r = Rng { s: 77 }
+    let accepted: u64 = 0
+    let tried: u64 = 0
+    // A chunk with everything but wide sections, a wide one, and an almost empty one.
+    for kind in 0..3u64 {
+        let c = if kind == 0 { random_chunk(4, 1, 2, .Nether) } else { marked_chunk(5, 6, 7, 40) }
+        if kind == 0 {
+            for s in 0..c.chunk.sections.len() {
+                let few = random_values(mut r, s % 3, 2 + s, s % 4 == 0, 1000)
+                c.chunk.sections[s].blocks = mcworld.BlockPalette.from_values_with_registry(few, mcworld.BLOCK_STATE_COUNT.to_u32())
+                if s > 5 {
+                    c.chunk.block_light[s] = mcworld.LightSection.new(3)
+                    c.chunk.sky_light[s] = mcworld.LightSection.new(15)
+                    c.chunk.sections[s].blocks = mcworld.BlockPalette.new_with_registry(4, mcworld.BLOCK_STATE_COUNT.to_u32())
+                }
+                let seen = Vec.filled(65536, 0u16)
+                count_section(mut c.chunk.sections[s], names, mut seen)
+            }
+        } else if kind == 1 {
+            let wide = random_values(mut r, 0, 3000, true, 30000)
+            c.chunk.sections[2].blocks = mcworld.BlockPalette.from_values_with_registry(wide, mcworld.BLOCK_STATE_COUNT.to_u32())
+            put_block(mut c, 2, 0, 1)
+        }
+        let enc = Encoder.new()
+        let good = enc.encode(c, names)?
+        let table = enc.table.clone()
+        let d = Decoder.new()
+        let out = std.bytes.Bytes.new()
+        assert feed(mut d, mut enc, good, names, table, mut out)? == 1
+        let step = good.len() / 400 + 1
+        let cut: u64 = 0
+        while cut < good.len() {
+            assert feed(mut d, mut enc, good[0..cut], names, table, mut out)? == 0
+            cut += if cut < 200 || good.len() - cut < 100 { 1 } else { step }
+        }
+        let longer = good.clone()
+        longer.push(0)
+        assert feed(mut d, mut enc, longer, names, table, mut out)? == 0
+        // The front holds the counts and lengths: every byte of it, with several changes.
+        for round in 0..2500u64 {
+            let bad = good.clone()
+            let at = if round < 1200 { round / 4 % good.len() } else { r.below(good.len()) }
+            bad[at] = match round % 4 {
+                0 => 255u8,
+                1 => 0,
+                2 => bad[at] ^ (1u8 << r.below(8).to_u8()),
+                _ => r.next().to_u8(),
+            }
+            if round % 5 == 0 {
+                let other = r.below(good.len())
+                bad[other] = r.next().to_u8()
+            }
+            accepted += feed(mut d, mut enc, bad, names, table, mut out)?
+            tried += 1
+        }
+        // After all that the decoder still reads the good one.
+        let back = d.decode(good, names, table, .Some((c.chunk.x, c.chunk.z)))?
+        assert difference(c, back) == ""
+    }
+    dbg("$tried changed payloads: $accepted still a chunk")
+    // Some changes hit a time or a literal and give another valid chunk; most must not.
+    assert tried == 7500 && accepted > 100 && accepted < 6000
+}
+
+test "payloads: noise after a right version is refused" {
+    let names = FakeNames.new()
+    let table = StringTable.from_names(["minecraft:full", "test:block_state_0", "test:biome_0"])?
+    let r = Rng { s: 1 }
+    let d = Decoder.new()
+    for i in 0..3000u64 {
+        let bytes: Vec<u8> = Vec.new()
+        bytes.push(PAYLOAD_VERSION)
+        // Small numbers get further.
+        for _ in 0..r.below(400) { bytes.push(if i % 2 == 0 { r.below(3).to_u8() } else { r.next().to_u8() }) }
+        let failed = try { let _ = d.decode(bytes, names, table, .None)?; false } catch { StoreError { .. } => true }
+        assert failed
+    }
+}
+
+test "payloads: versions, positions and unknown names" {
+    let names = FakeNames.new()
+    let enc = Encoder.new()
+    let c = marked_chunk(5, -6, 7, 0)
+    put_block(mut c, 0, 0, 900)
+    let good = enc.encode(c, names)?
+    let d = Decoder.new()
+    let bad = good.clone()
+    bad[0] = PAYLOAD_VERSION + 1
+    let newer = try { let _ = d.decode(bad, names, enc.table, .Some((5, -6)))?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+    assert newer == "NewerVersion 5 -6"
+    let moved = try { let _ = d.decode(good, names, enc.table, .Some((6, -6)))?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+    assert moved == "CorruptPayload 6 -6"
+    let short = try { let _ = d.decode(good, names, StringTable.new(), .None)?; "" } catch { e => word(e.kind) }
+    assert short == "UnknownString"
+    let fresh = Decoder.new()
+    let gone = try { let _ = fresh.decode(good, FakeNames { limit: 100 }, enc.table, .None)?; "" } catch { e => word(e.kind) }
+    assert gone == "UnknownBlock"
+    // A decoder that moves to another file's table forgets what it knew.
+    let other = Encoder.new()
+    let e = marked_chunk(1, 1, 1, 0)
+    put_block(mut e, 0, 0, 901)
+    let second = other.encode(e, names)?
+    let _ = d.decode(good, names, enc.table, .None)?
+    assert difference(d.decode(second, names, other.table, .None)?, e) == ""
+    // Chunks that cannot be stored are refused with their position, and leave no names behind.
+    let before = enc.table.len()
+    put_block(mut c, 1, 0, 950)
+    c.status = std.text.repeat("s", MAX_STATUS_LEN + 1)
+    let long = try { let _ = enc.encode(c, names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+    assert long == "TooLarge 5 -6" && enc.table.len() == before
+    c.status = "minecraft:full"
+    c.chunk.block_ticks.push(mcworld.ScheduledTick { x: 0, y: 0, z: 0, delay: 0, priority: 0, type_id: 70_000 })
+    let nameless = try { let _ = enc.encode(c, names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+    assert nameless == "UnknownName 5 -6" && enc.table.len() == before
+    c.chunk.block_ticks.clear()
+    let table = enc.table.clone()
+    let fine = enc.encode(c, names)?
+    assert enc.table.len() == before + 1 && table.len() == before
+    assert difference(d.decode(fine, names, enc.table, .None)?, c) == ""
+}
+
+test "records: every changed bit and every cut is refused, and so is a wrong stream" {
+    let p = Packer.new()
+    let r = Rng { s: 3 }
+    let payload: Vec<u8> = [if i % 5 == 0 { r.next().to_u8() } else { (i / 16).to_u8() } for i in 0..900u64]
+    let good = std.bytes.Bytes.new()
+    p.pack(payload, 1234, mut good)?
+    let out: Vec<u8> = Vec.new()
+    assert p.unpack(good.view_of(), mut out, 1, 2)? == 1234
+    assert out == payload
+    for i in 0..good.len() * 8 {
+        let bad = std.slice.to_vec(good.view_of())
+        bad[i / 8] = bad[i / 8] ^ (1u8 << (i % 8).to_u8())
+        let said = try { let _ = p.unpack(bad, mut out, 1, 2)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+        assert said == "ChecksumMismatch 1 2"
+        if i < good.len() {
+            let cut = try { let _ = p.unpack(good.view_of()[0..i], mut out, 1, 2)?; "" } catch { e => word(e.kind) }
+            assert cut == (if i <= RECORD_HEADER_BYTES { "Truncated" } else { "ChecksumMismatch" })
+        }
+    }
+    // The same with a checksum that fits: zstd must notice, or give other bytes.
+    let refused: u64 = 0
+    for i in RECORD_HEADER_BYTES..good.len() {
+        let bad = std.bytes.Bytes.from_vec(std.slice.to_vec(good.view_of()))
+        let one = bad.slice_mut(i, i + 1)
+        one[0] = r.next().to_u8()
+        let sum = record_sum(bad.view_of()[RECORD_HEADER_BYTES..], payload.len(), 1234)
+        bad.put_u32_le(8, (sum & 0xffff_ffff).to_u32())
+        bad.put_u32_le(12, (sum >> 32).to_u32())
+        let failed = try { let _ = p.unpack(bad.view_of(), mut out, 1, 2)?; false } catch { StoreError { .. } => true }
+        if failed { refused += 1 } else { assert out.len() == payload.len() }
+    }
+    assert refused > 10
+    assert p.unpack(good.view_of(), mut out, 1, 2)? == 1234
+    assert out == payload
+}
+
+test "string tables: limits, damage and rollback" {
+    let t = StringTable.new()
+    for i in 0..300u64 { assert t.intern("name:$i")? == i.to_u32() }
+    assert t.intern("name:7")? == 7 && t.len() == 300 && t.find("name:300") is .None && t.name(299)? == "name:299"
+    let blob = t.encode()?
+    let back = StringTable.decode(blob)?
+    assert back.names_view() == t.names_view() && back.prefix_hash(300) == t.prefix_hash(300)
+    for cut in 0..blob.len() {
+        let failed = try { let _ = StringTable.decode(blob[0..cut])?; false } catch { StoreError { .. } => true }
+        assert failed
+    }
+    let r = Rng { s: 4 }
+    let refused: u64 = 0
+    for i in 0..2000u64 {
+        let bad = blob.clone()
+        let at = if i < 100 { i } else { r.below(blob.len()) }
+        bad[at] = r.next().to_u8()
+        refused += try { let _ = StringTable.decode(bad)?; 0u64 } catch { StoreError { .. } => 1 }
+    }
+    assert refused > 300
+    for (name, want) in [("", "BadName"), (std.text.repeat("n", MAX_NAME_LEN + 1), "BadName")] {
+        let said = try { let _ = t.intern(name)?; "" } catch { e => word(e.kind) }
+        assert said == want
+    }
+    assert t.intern(std.text.repeat("n", MAX_NAME_LEN))? == 300
+    t.rollback(10)
+    assert t.len() == 10 && t.find("name:10") is .None && t.intern("other")? == 10 && t.find("name:9") is .Some(9)
+    // As many names as ids allow, and no more.
+    let full = StringTable.new()
+    for i in 0..MAX_STRINGS { let _ = full.intern("n$i")? }
+    let more = try { let _ = full.intern("one more")?; "" } catch { e => word(e.kind) }
+    assert more == "TableLimit" && StringTable.decode(full.encode()?)?.len() == MAX_STRINGS
+    // As many bytes as a file may hold.
+    let big = StringTable.new()
+    let pad = std.text.repeat("x", MAX_NAME_LEN - 8)
+    let added: u64 = 0
+    let said = try {
+        for i in 0..MAX_STRINGS {
+            let _ = big.intern("$pad$i")?
+            added += 1
+        }
+        ""
+    } catch { e => word(e.kind) }
+    assert said == "TableLimit" && added > 16_000 && big.encode()?.len() <= MAX_TABLE_BYTES
+}

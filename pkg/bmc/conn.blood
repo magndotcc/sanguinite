@@ -1,0 +1,411 @@
+// One client connection without its socket: framing, compression, encryption, the protocol state
+// and the timeouts. The net loop feeds it received bytes and sends what lands in `out`.
+namespace bmc
+
+/// Undecoded bytes a connection may hold before it is dropped: two whole frames.
+pub const MAX_INBOUND_BUFFER: u64 = 4_194_304
+/// Unsent bytes a client that stops reading may pile up before it is dropped.
+pub const MAX_OUTBOUND_BACKLOG: u64 = 16_777_216
+/// A sent buffer bigger than this is freed instead of kept for the next packets.
+const KEEP_OUT_BUFFER: u64 = 65_536
+/// Received bytes per second before a kick.
+pub const MAX_BYTES_PER_SECOND: u64 = 4_194_304
+/// Bytes per second after inflating: a zip bomb is cheap to send and dear to unpack.
+pub const MAX_INFLATED_PER_SECOND: u64 = 33_554_432
+/// Packets per second before a kick, whatever `rate-limit` says.
+pub const MAX_PACKETS_PER_SECOND: u64 = 8192
+/// Vanilla's login limit (600 ticks), and here also the limit for a handshake or status exchange.
+pub const LOGIN_TIMEOUT_MS: u64 = 30_000
+/// Vanilla's `ReadTimeoutHandler(30)`: silence this long ends a connection in any state.
+pub const READ_TIMEOUT_MS: u64 = 30_000
+/// Vanilla's keep-alive interval. An answer has until the next one is due.
+pub const KEEPALIVE_MS: u64 = 15_000
+
+/// Where a connection is in the protocol. The login states are vanilla's
+/// `ServerLoginPacketListenerImpl.State`.
+@derive(Copy, Eq)
+pub enum ConnState {
+    Handshake
+    Status
+    Hello
+    Key
+    Authenticating
+    ApplyingEncryption
+    WaitingForDupe
+    ProtocolSwitching
+    Configuration
+    Play
+}
+
+/// The configuration task waiting for the client, in vanilla's order.
+@derive(Copy, Eq)
+pub enum ConfigTask {
+    KnownPacks
+    CodeOfConduct
+    ResourcePack
+    JoinWorld
+}
+
+/// What a connection asks the net loop to do.
+pub enum ConnEvent {
+    /// Look this login up and answer with `Conn.on_auth`.
+    Auth(AuthJob)
+    /// Disconnect whoever plays as `id`; the asker waits until they are gone.
+    KickDuplicate { id: std.Uuid }
+    /// Configuration finished.
+    Joined(JoinInfo)
+    Packet(PlayDelivery)
+}
+
+/// One connection, owned by the net thread.
+pub struct Conn {
+    pub id: u64
+    pub fd: i32
+    pub ip: str
+    pub state: ConnState
+    pub task: ConfigTask
+    pub dec: mcwire.Decoder
+    /// The compression threshold in use, negative for none.
+    pub threshold: i32
+    /// Holds one element once the stream is encrypted.
+    pub ciphers: Vec<mccrypt.StreamCiphers>
+    /// The keys agreed on, waiting for the client's `options_applied`.
+    pub pending_ciphers: Vec<mccrypt.StreamCiphers>
+    pub exchange: Option<mccrypt.SessionKeyExchange>
+    pub transferred: bool
+    pub profile: mcproto.GameProfile
+    pub info: mcproto.ClientInformation
+    pub latency_ms: i32
+    pub status_sent: bool
+    /// Framed (and encrypted) bytes for the socket.
+    pub out: std.bytes.Bytes
+    /// Set once nothing more may be read or queued; the socket closes when `out` is sent.
+    pub closing: bool
+    /// Why, for the log.
+    pub reason: str
+    /// The socket is gone: only the slot is left to free.
+    pub dead: bool
+    /// `now_ms` after which a closing connection is dropped, sent or not; 0 while open.
+    pub drop_ms: u64
+    /// The end of our side was sent.
+    pub finished: bool
+    /// The readiness the poll queue reports for the socket: 1 readable, 2 writable.
+    pub watched: u8
+    /// Listed to be flushed at the end of this pass.
+    pub dirty: bool
+    /// The tick's queue was full: packets wait in `dec` and the socket is not read.
+    pub stalled: bool
+    pub read_ms: u64
+    /// When the current state's own deadline started: accept, then the first login packet.
+    pub since_ms: u64
+    pub alive_ms: u64
+    pub alive_pending: bool
+    pub finish_ms: u64
+    pub window_ms: u64
+    pub window_bytes: u64
+    pub window_inflated: u64
+    pub window_packets: u64
+    pub average_packets: f32
+}
+
+/// A connection that has sent nothing yet.
+pub fn Conn.new(id: u64, fd: i32, ip: str, now_ms: u64) -> Conn {
+    Conn {
+        id,
+        fd,
+        ip: ip.clone(),
+        state: .Handshake,
+        task: .KnownPacks,
+        dec: mcwire.Decoder.new(),
+        threshold: -1,
+        ciphers: [],
+        pending_ciphers: [],
+        exchange: .None,
+        transferred: false,
+        profile: mcproto.GameProfile { id: mcwire.Uuid { high: 0, low: 0 }, name: "", properties: [] },
+        info: default_client_info(),
+        latency_ms: 0,
+        status_sent: false,
+        out: std.bytes.Bytes.new(),
+        closing: false,
+        reason: "",
+        dead: false,
+        drop_ms: 0,
+        finished: false,
+        watched: 0,
+        dirty: false,
+        stalled: false,
+        read_ms: now_ms,
+        since_ms: now_ms,
+        alive_ms: now_ms,
+        alive_pending: false,
+        finish_ms: 0,
+        window_ms: now_ms,
+        window_bytes: 0,
+        window_inflated: 0,
+        window_packets: 0,
+        average_packets: 0.0,
+    }
+}
+
+/// Whether the connection is in one of vanilla's login states.
+pub fn Conn.in_login(c: Conn) -> bool {
+    match c.state {
+        .Handshake | .Status | .Configuration | .Play => false,
+        _ => true,
+    }
+}
+
+/// The profile id as `std.Uuid`.
+pub fn Conn.uuid(c: Conn) -> std.Uuid {
+    std.Uuid { hi: c.profile.id.high, lo: c.profile.id.low }
+}
+
+/// Queues one packet: framed and compressed by the shared encoder, encrypted in place.
+pub fn Conn.send(mut c: Conn, mut enc: mcwire.Encoder, id: i32, body: [u8]) needs { mccrypt.AesNative } {
+    if c.closing { return }
+    if c.threshold >= 0 {
+        enc.set_compression(c.threshold.to_u64())
+    } else {
+        enc.clear_compression()
+    }
+    let start = c.out.len()
+    let framed = try {
+        enc.encode(id, body, mut c.out)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !framed {
+        // Vanilla's encoder throws on a packet too big for a frame, which ends the connection.
+        c.out.truncate(start)
+        c.close("disconnect.packetError")
+        return
+    }
+    c.seal(start)
+}
+
+/// Queues bytes that are already framed and compressed for this connection's threshold.
+pub fn Conn.send_frame(mut c: Conn, frame: [u8]) needs { mccrypt.AesNative } {
+    if c.closing { return }
+    let start = c.out.len()
+    c.out.push_bytes(frame)
+    c.seal(start)
+}
+
+/// Encrypts what was queued from `start` and drops a client that stopped reading.
+priv fn Conn.seal(mut c: Conn, start: u64) needs { mccrypt.AesNative } {
+    let end = c.out.len()
+    if c.ciphers.len() > 0 && end > start {
+        c.ciphers[0].outbound.encrypt_native(mut c.out.slice_mut(start, end))
+    }
+    if end > MAX_OUTBOUND_BACKLOG {
+        c.out.clear()
+        c.close("disconnect.overflow")
+    }
+}
+
+/// Ends the connection without telling the client; what is queued still goes out.
+pub fn Conn.close(mut c: Conn, reason: str) {
+    if c.closing { return }
+    c.closing = true
+    c.reason = reason.clone()
+}
+
+/// The socket is gone: nothing more can be sent.
+pub fn Conn.lose(mut c: Conn, reason: str) {
+    c.close(reason)
+    c.dead = true
+    c.out.clear()
+}
+
+/// Writes as much of `out` as the socket takes.
+pub fn Conn.flush(mut c: Conn) needs { std.sys.Net } {
+    let at: u64 = 0
+    while at < c.out.len() {
+        match sock_send(c.fd, c.out, at) {
+            .Moved(n) => at += n,
+            .Blocked => break,
+            .Ended => {
+                c.lose("disconnect.endOfStream")
+                return
+            },
+        }
+    }
+    if at == c.out.len() && at > KEEP_OUT_BUFFER {
+        c.out = std.bytes.Bytes.new()
+    } else {
+        c.out.consume(at)
+    }
+}
+
+/// Sends the disconnect packet of the current state, then ends the connection. A handshake or
+/// status client gets none, as in vanilla.
+pub fn Conn.disconnect(mut c: Conn, mut enc: mcwire.Encoder, message: mctext.Component) needs { mccrypt.AesNative } {
+    if c.closing { return }
+    if c.in_login() {
+        let body = std.bytes.Bytes.new()
+        let p = mcproto.ClientboundLoginDisconnect { reason_json: message.to_json() }
+        let ok = try { mcproto.encode_login_login_disconnect(mut body, p)?; true } catch { _ => false }
+        if ok { c.send(mut enc, mcdata.PACKET_LOGIN_CLIENTBOUND_LOGIN_DISCONNECT.to_i32(), body) }
+    } else if c.state is .Configuration | .Play {
+        let id = if c.state is .Play { mcdata.PACKET_PLAY_CLIENTBOUND_DISCONNECT } else { mcdata.PACKET_CONFIGURATION_CLIENTBOUND_DISCONNECT }
+        let nbt = message.to_nbt_bytes() catch { mctext.Error { .. } => [] }
+        if nbt.len() > 0 { c.send(mut enc, id.to_i32(), nbt) }
+    }
+    c.close(message.to_json())
+}
+
+/// Disconnects with a translated message that takes no arguments.
+pub fn Conn.kick(mut c: Conn, mut enc: mcwire.Encoder, key: str) needs { mccrypt.AesNative } {
+    c.disconnect(mut enc, mctext.Component.translatable(key, []))
+}
+
+/// Disconnects the way vanilla's `Connection.exceptionCaught` does for a Java exception.
+pub fn Conn.fault(mut c: Conn, mut enc: mcwire.Encoder, exception: str) needs { mccrypt.AesNative } {
+    let text = mctext.Component.literal("Internal Exception: ${exception}")
+    c.disconnect(mut enc, mctext.Component.translatable("disconnect.genericReason", [text]))
+}
+
+/// A `Validate.validState` that failed on vanilla's network thread.
+pub fn Conn.illegal_state(mut c: Conn, mut enc: mcwire.Encoder, message: str) needs { mccrypt.AesNative } {
+    c.fault(mut enc, "java.lang.IllegalStateException: ${message}")
+}
+
+/// A packet that does not decode.
+pub fn Conn.bad_packet(mut c: Conn, mut enc: mcwire.Encoder, e: mcproto.Error) needs { mccrypt.AesNative } {
+    let what = match e {
+        .UnknownId(id) => "Received unknown packet id ${id}",
+        _ => "Failed to decode packet",
+    }
+    c.fault(mut enc, "io.netty.handler.codec.DecoderException: ${what}")
+}
+
+/// Takes bytes off the socket: counts, decrypts in place and buffers them, then handles every
+/// whole packet. `bytes` is the read buffer; it is left decrypted.
+pub fn Conn.receive(mut c: Conn, mut x: Ctx, mut bytes: std.bytes.Bytes) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
+    if c.closing || bytes.len() == 0 { return }
+    c.read_ms = x.now_ms
+    c.roll_window(mut x)
+    c.window_bytes += bytes.len()
+    if c.window_bytes > MAX_BYTES_PER_SECOND {
+        c.kick(mut x.enc, "disconnect.exceeded_packet_rate")
+        return
+    }
+    if c.state is .Handshake && c.dec.buffered() == 0 {
+        let ping = if x.host.enable_status && x.host.enable_legacy_status { legacy_ping(bytes) } else { LegacyPing.No }
+        if !(ping is .No) {
+            // `UNKNOWN_SERVER_DETAILS` carries no `_id`, so a list of allowed ids refuses it.
+            if x.host.allowed_ids.is_empty() {
+                c.out.push_bytes(legacy_answer(x.host, x.online.len(), ping).view_of())
+            }
+            c.close("legacy ping")
+            return
+        }
+    }
+    if c.ciphers.len() > 0 {
+        let n = bytes.len()
+        c.ciphers[0].inbound.decrypt_native(mut bytes.slice_mut(0, n))
+    }
+    c.dec.push(bytes)
+    c.pump(mut x)
+    if !c.closing && c.dec.buffered() > MAX_INBOUND_BUFFER { c.close("disconnect.overflow") }
+}
+
+/// Handles buffered packets until none is whole, the connection ends, or the tick has no room.
+pub fn Conn.pump(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
+    c.stalled = false
+    while !c.closing {
+        if c.state is .Play && x.play_room == 0 {
+            c.stalled = true
+            return
+        }
+        let next = c.dec.next() catch {
+            e => {
+                c.fault(mut x.enc, "io.netty.handler.codec.DecoderException: ${e}")
+                return
+            },
+        }
+        let .Some(packet) = next else { return }
+        c.window_packets += 1
+        c.window_inflated += packet.payload.len()
+        if c.window_packets > MAX_PACKETS_PER_SECOND || c.window_inflated > MAX_INFLATED_PER_SECOND {
+            c.kick(mut x.enc, "disconnect.exceeded_packet_rate")
+            return
+        }
+        match c.state {
+            .Handshake => on_handshake_packet(mut c, mut x, packet),
+            .Status => on_status_packet(mut c, mut x, packet),
+            .Configuration => on_configuration_packet(mut c, mut x, packet),
+            .Play => on_play_packet(mut c, mut x, packet),
+            _ => on_login_packet(mut c, mut x, packet),
+        }
+    }
+}
+
+/// Starts a new one-second window, applying `rate-limit` as `RateKickingConnection` does: to a
+/// running average that weighs the last second by a quarter.
+priv fn Conn.roll_window(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    if x.now_ms < c.window_ms + 1000 { return }
+    let got = c.window_packets.to_f32()
+    c.average_packets = got + 0.75 * (c.average_packets - got)
+    c.window_ms = x.now_ms
+    c.window_bytes = 0
+    c.window_inflated = 0
+    c.window_packets = 0
+    if x.host.rate_limit > 0 && c.average_packets > x.host.rate_limit.to_f32() {
+        c.kick(mut x.enc, "disconnect.exceeded_packet_rate")
+    }
+}
+
+/// Turns encryption on in both directions at once. Bytes that were already buffered behind the
+/// client's `options_applied` were sent encrypted, so they are decrypted here.
+pub fn Conn.start_encryption(mut c: Conn) needs { mccrypt.AesNative } {
+    c.ciphers = std.mem.take(mut c.pending_ciphers)
+    let n = c.dec.buf.len()
+    if n > 0 && c.ciphers.len() > 0 {
+        c.ciphers[0].inbound.decrypt_native(mut c.dec.buf.slice_mut(0, n))
+    }
+}
+
+/// Turns compression on in both directions. The decoder reads its threshold per frame, so frames
+/// already buffered behind the switching packet are read compressed.
+pub fn Conn.start_compression(mut c: Conn, threshold: i32) {
+    if threshold < 0 { return }
+    c.threshold = threshold
+    c.dec.set_compression(threshold.to_u64())
+}
+
+/// The state's timeouts and keep-alives. The net loop calls it a few times a second.
+pub fn Conn.tick(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    if c.closing { return }
+    c.roll_window(mut x)
+    // A stalled connection is silent because the net thread does not read it.
+    if !c.stalled && x.now_ms >= c.read_ms + READ_TIMEOUT_MS {
+        c.close("disconnect.timeout")
+        return
+    }
+    match c.state {
+        .Handshake | .Status => if x.now_ms >= c.since_ms + LOGIN_TIMEOUT_MS { c.close("disconnect.timeout") },
+        .Play => {},
+        .Configuration => c.keep_config_alive(mut x),
+        _ => if x.now_ms >= c.since_ms + LOGIN_TIMEOUT_MS { c.kick(mut x.enc, "multiplayer.disconnect.slow_login") },
+    }
+}
+
+/// `ServerCommonPacketListenerImpl.keepConnectionAlive`. No keep-alive follows the terminal
+/// finish_configuration; the client then has 15 seconds to acknowledge it.
+priv fn Conn.keep_config_alive(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    if x.now_ms < c.alive_ms + KEEPALIVE_MS { return }
+    if c.alive_pending {
+        c.kick(mut x.enc, "disconnect.timeout")
+    } else if c.task is .JoinWorld {
+        if x.now_ms >= c.finish_ms + KEEPALIVE_MS { c.kick(mut x.enc, "disconnect.timeout") }
+    } else {
+        c.alive_ms = x.now_ms
+        c.alive_pending = true
+        x.body.clear()
+        mcwire.write_i64(mut x.body, x.now_ms.to_i64())
+        c.send(mut x.enc, mcdata.PACKET_CONFIGURATION_CLIENTBOUND_KEEP_ALIVE.to_i32(), x.body)
+    }
+}

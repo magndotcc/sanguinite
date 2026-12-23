@@ -1,0 +1,164 @@
+// Ported from Advanced Slime Paper and Slime World Manager (GPL-3.0)
+// Slime files, versions 3 to 13: header and parts. FORMAT.md, "Slime files". The file is hostile
+// input: every length is checked against what is left before it is used.
+namespace mcstore
+
+/// A place in the unpacked bytes: numbers are big-endian, and reading past the end fails.
+@derive(Copy)
+struct SlimeCursor {
+    at: u64
+    end: u64
+}
+
+/// A part of the bytes; empty where the file has nothing.
+@derive(Copy)
+struct Span {
+    from: u64 = 0
+    to: u64 = 0
+}
+
+fn slime_error(kind: ErrorKind, detail: str) -> StoreError { StoreError.new(kind, "Slime file: $detail") }
+
+fn SlimeCursor.take(mut c: SlimeCursor, n: u64) -> Span fails { StoreError } {
+    if n > c.end - c.at { fail slime_error(.Truncated, "it ends before a part is complete") }
+    c.at += n
+    Span { from: c.at - n, to: c.at }
+}
+
+fn SlimeCursor.u8(mut c: SlimeCursor, data: [u8]) -> u8 fails { StoreError } { data[c.take(1)?.from] }
+
+fn SlimeCursor.i16(mut c: SlimeCursor, data: [u8]) -> i32 fails { StoreError } {
+    let p = c.take(2)?
+    ((data[p.from].to_u16() << 8) | data[p.from + 1].to_u16()).to_i16().to_i32()
+}
+
+fn SlimeCursor.i32(mut c: SlimeCursor, data: [u8]) -> i32 fails { StoreError } {
+    std.bytes.load_u32_be(data, c.take(4)?.from).to_i32()
+}
+
+fn SlimeCursor.flag(mut c: SlimeCursor, data: [u8]) -> bool fails { StoreError } { c.u8(data)? != 0 }
+
+/// A number of things, at most `most`.
+fn SlimeCursor.count(mut c: SlimeCursor, data: [u8], most: u64, what: str) -> u64 fails { StoreError } {
+    let n = c.i32(data)?
+    if n < 0 || n.to_u64() > most { fail slime_error(.TooLarge, "$n $what") }
+    n.to_u64()
+}
+
+/// Bytes with their length before them.
+fn SlimeCursor.sized(mut c: SlimeCursor, data: [u8]) -> Span fails { StoreError } {
+    let n = c.count(data, MAX_SLIME_BYTES, "bytes")?
+    c.take(n)?
+}
+
+/// Unpacks a part. `left` is how many bytes the file's parts may still have.
+fn SlimeCursor.unpack(mut c: SlimeCursor, data: [u8], mut left: u64) -> Vec<u8> fails { StoreError } {
+    let packed = c.count(data, MAX_SLIME_BYTES, "bytes")?
+    let len = c.count(data, left, "unpacked bytes")?
+    let p = c.take(packed)?
+    left -= len
+    if packed == 0 && len == 0 { return Vec.new() }
+    let out = std.compress.zstd.decompress(data[p.from..p.to], len) catch { _ => fail slime_error(.Compression, "a part cannot be unpacked") }
+    if out.len() != len { fail slime_error(.CorruptPayload, "a part has ${out.len()} bytes, not $len") }
+    out
+}
+
+/// Most bytes, as vanilla counts them, that one part's NBT may need in memory.
+priv const SLIME_NBT_BUDGET: u64 = 1 << 30
+
+/// The compound in a part; none if the part is empty.
+fn read_part(data: [u8], p: Span) -> mcnbt.Compound fails { StoreError } {
+    if p.from == p.to { return mcnbt.Compound.new() }
+    let named = mcnbt.read_named(data[p.from..p.to], SLIME_NBT_BUDGET) catch { _ => fail slime_error(.CorruptPayload, "NBT that cannot be read") }
+    match move named.tag {
+        .Compound(c) => c,
+        _ => fail slime_error(.CorruptPayload, "NBT that is not a compound"),
+    }
+}
+
+/// The list `key`, or nothing if it is missing.
+fn list_of(root: mcnbt.Compound, key: str) -> Vec<mcnbt.Tag> fails { StoreError } {
+    if !root.contains(key) { return Vec.new() }
+    let .Some(list) = root.get_list(key) else { fail slime_error(.CorruptPayload, "`$key` is not a list") }
+    for t in list { if t.as_compound() is .None { fail slime_error(.CorruptPayload, "`$key` holds something that is not a compound") } }
+    [t.clone() for t in list]
+}
+
+/// Bytes as NBT has them.
+fn byte_tag(data: [u8], p: Span) -> mcnbt.Tag {
+    let out: Vec<i8> = Vec.with_capacity(p.to - p.from)
+    for b in data[p.from..p.to] { out.push(b.to_i8()) }
+    .ByteArray(out)
+}
+
+/// A chunk's place in `SlimeFile.body`.
+@derive(Copy)
+struct SlimeSpot {
+    x: i32
+    z: i32
+    at: Span
+    sections: u64
+}
+
+/// An unpacked file. The chunks are still bytes, but they have been walked once.
+struct SlimeFile {
+    version: u8
+    /// The world version of the versions up to 9: how their chunks are laid out.
+    world: u8 = 0
+    data_version: i32 = 0
+    /// Version 8, before 1.13: chunks have the length of their biomes, 64 words.
+    old_biome_length: bool = false
+    /// Version 13: what chunks have besides their fixed parts.
+    parts: u8 = 0
+    body: Vec<u8> = Vec.new()
+    chunks: Vec<SlimeSpot> = Vec.new()
+    /// Of the whole world, up to version 10.
+    tiles: Vec<mcnbt.Tag> = Vec.new()
+    entities: Vec<mcnbt.Tag> = Vec.new()
+    maps: Vec<mcnbt.Tag> = Vec.new()
+    extra: mcnbt.Compound = mcnbt.Compound.new()
+    unused_bytes: u64 = 0
+}
+
+/// Chunks lie within the world border's largest size.
+priv const FARTHEST_CHUNK: i32 = 1 << 21
+
+fn SlimeFile.add(mut f: SlimeFile, s: SlimeSpot) fails { StoreError } {
+    if s.x < -FARTHEST_CHUNK || s.x >= FARTHEST_CHUNK || s.z < -FARTHEST_CHUNK || s.z >= FARTHEST_CHUNK {
+        fail slime_error(.InvalidChunk, "chunk ${s.x} ${s.z} is outside any world")
+    }
+    f.chunks.push(s)
+}
+
+/// Sorts the chunks by region. No chunk may be there twice.
+priv fn SlimeFile.sort_chunks(mut f: SlimeFile) fails { StoreError } {
+    f.chunks.sort_by(|a, b| {
+        let (p, q) = (spot_key(a), spot_key(b))
+        if p < q { .Less } else if p == q { .Equal } else { .Greater }
+    })
+    let regions: u64 = 0
+    for i in 0..f.chunks.len() {
+        let s = f.chunks[i]
+        if i == 0 || region_of(s) != region_of(f.chunks[i - 1]) { regions += 1 }
+        if i != 0 && spot_key(s) == spot_key(f.chunks[i - 1]) { fail slime_error(.InvalidChunk, "chunk ${s.x} ${s.z} is there twice") }
+    }
+    if regions > MAX_SLIME_REGIONS { fail slime_error(.TooLarge, "chunks in $regions regions; at most $MAX_SLIME_REGIONS can be imported") }
+}
+
+priv fn spot_key(s: SlimeSpot) -> (i32, i32, i32, i32) { (s.x >> 5, s.z >> 5, s.z, s.x) }
+
+fn region_of(s: SlimeSpot) -> (i32, i32) { (s.x >> 5, s.z >> 5) }
+
+/// Reads a whole file.
+fn SlimeFile.read(data: [u8]) -> SlimeFile fails { StoreError } {
+    let c = SlimeCursor { at: 0, end: data.len() }
+    if data.len() < 3 || data[0] != 0xB1 || data[1] != 0x0B { fail slime_error(.InvalidHeader, "it does not start as one") }
+    c.at = 2
+    let version = c.u8(data)?
+    if version > MAX_SLIME_VERSION { fail slime_error(.NewerVersion, "version $version; this program reads up to $MAX_SLIME_VERSION") }
+    if version < 3 { fail slime_error(.OldVersion, "version $version was replaced before any release and is not supported") }
+    let f = SlimeFile { version }
+    if version < 10 { read_old_file(mut f, mut c, data)? } else { read_new_file(mut f, mut c, data)? }
+    f.sort_chunks()?
+    f
+}

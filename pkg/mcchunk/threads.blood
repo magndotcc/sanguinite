@@ -1,0 +1,143 @@
+// The bounded channels between a server's tick, the planner's thread and the workers, and what the
+// last two run. This package starts no threads: its user does.
+namespace mcchunk
+
+/// Jobs each worker has waiting besides the one it does, so that it never waits for the planner.
+const JOBS_AHEAD: u64 = 2
+const ASK_QUEUE: u64 = 16_384
+const MADE_QUEUE: u64 = 1024
+/// How soon the planner tries again to hand over chunks nobody took, in nanoseconds.
+const TRY_AGAIN: u64 = 2_000_000
+
+enum Ask {
+    Want { dim: u8, x: i32, z: i32, status: Status, priority: u32 }
+    Unwant { dim: u8, x: i32, z: i32 }
+    Done(Done)
+    Flush
+}
+
+pub struct Ports {
+    ask: std.sync.Channel<Ask>
+    jobs: std.sync.Channel<Job>
+    made: std.sync.Channel<Made>
+    workers: u64
+    pub limits: Limits
+    /// Whether the workers have `SavedChunks`: set it before the threads start.
+    pub saves: bool
+}
+
+/// Channels for a number of threads that run `make_chunks`. They decorate chunks as they are asked for,
+/// unless `limits.as_asked` is turned off before the threads start.
+pub fn Ports.new(workers: u64) -> Ports {
+    let n = if workers == 0 { 1 } else { workers }
+    let limits = Limits.of(n)
+    limits.as_asked = true
+    Ports {
+        // Workers wait for room here, but the planner never waits for anything else, so it always comes.
+        ask: std.sync.Channel.new(ASK_QUEUE), jobs: std.sync.Channel.new(n * (JOBS_AHEAD + 1)), made: std.sync.Channel.new(MADE_QUEUE),
+        workers: n, limits: limits, saves: false,
+    }
+}
+
+/// Wants chunk `x`, `z` of a dimension brought to a status; a smaller priority goes first. Asked again
+/// for the same chunk it changes both. Never waits: false if there's no room now, so ask again.
+pub fn Ports.want(ports: Ports, dim: u8, x: i32, z: i32, status: Status, priority: u32) -> bool {
+    ports.ask.try_send(.Want { dim: dim, x: x, z: z, status: status, priority: priority }).is_ok()
+}
+
+/// Gives up a chunk. One that is on its way may still come. False if there's no room now.
+pub fn Ports.unwant(ports: Ports, dim: u8, x: i32, z: i32) -> bool { ports.ask.try_send(.Unwant { dim: dim, x: x, z: z }).is_ok() }
+
+/// Gives up all wanted chunks and has every half-made one saved, before `close`; then `.Flushed` comes.
+/// False if there's no room now.
+pub fn Ports.flush(ports: Ports) -> bool { ports.ask.try_send(.Flush).is_ok() }
+
+/// The next finished chunk, if there is one now.
+pub fn Ports.take(ports: Ports) -> Option<Made> { if ports.made.try_recv() is .Ok(m) { .Some(m) } else { .None } }
+
+/// The next finished chunk, waiting for it: for tools, not for a tick. None once the ports are closed.
+pub fn Ports.wait(ports: Ports) -> Option<Made> { (try ports.made.recv()).ok() }
+
+/// Ends the threads: each returns after what it's doing.
+pub fn Ports.close(ports: Ports) {
+    ports.ask.close()
+    ports.jobs.close()
+    ports.made.close()
+}
+
+pub fn Ports.release(move ports: Ports) {
+    let Ports { ask, jobs, made, workers: _, limits: _, saves: _ } = move ports
+    std.sync.Channel.release(move ask)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move made)
+}
+
+/// The planner's thread: returns once the ports are closed.
+pub fn plan_chunks(ports: Ports, m: Maker) {
+    let p = Planner.with_saves(m, ports.limits, ports.saves)
+    let most = ports.workers * JOBS_AHEAD
+    loop {
+        // Hand out all there's room for.
+        let stuck = false
+        while p.take() is .Some(made) {
+            if ports.made.try_send(move made) is .Err(back) {
+                let .Some(kept) = unsent(move back) else { return }
+                p.put_back(move kept)
+                stuck = true
+                break
+            }
+        }
+        while p.jobs_out() < most {
+            let .Some(job) = p.next() else { break }
+            if ports.jobs.try_send(move job).is_err() { return }
+        }
+        // A plan can find that a chunk is as far as it's wanted already.
+        if p.made.len() != 0 && !stuck { continue }
+        if stuck {
+            if ports.ask.recv_timeout(TRY_AGAIN) is .Ok(a) {
+                p.hear(move a)
+            } else {
+                if ports.ask.is_closed() { return }
+                continue
+            }
+        } else {
+            let .Some(a) = (try ports.ask.recv()).ok() else { return }
+            p.hear(move a)
+        }
+        while ports.ask.try_recv() is .Ok(a) { p.hear(move a) }
+    }
+}
+
+priv fn unsent(move e: std.sync.SendError<Made>) -> Option<Made> {
+    match move e {
+        .Full(m) => .Some(m),
+        .Closed(_) => .None,
+    }
+}
+
+priv fn Planner.hear(mut p: Planner, move a: Ask) {
+    match move a {
+        // Past its limit a want is lost; `Limits.wants` is more than any server asks for at once.
+        .Want { dim, x, z, status, priority } => {
+            if !p.want(dim, x, z, status, priority) { p.made.push_back(Made { dim: dim, x: x, z: z, outcome: .Failed { why: "too many chunks are wanted, or it's too far out" } }) }
+        },
+        .Unwant { dim, x, z } => p.unwant(dim, x, z),
+        .Done(d) => p.done(move d),
+        .Flush => p.flush(),
+    }
+}
+
+/// A worker's thread: returns once the ports are closed.
+pub fn make_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) {
+    provide { SavedChunks.Nothing } { go_on_with_chunks(ports, m, move decorator) }
+}
+
+/// `make_chunks` for a world with saved chunks, which the `SavedChunks` provided around it reads and
+/// writes. `ports.saves` must be on.
+pub fn go_on_with_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) needs { SavedChunks } {
+    let w = Worker.new(move decorator)
+    while (try ports.jobs.recv()).ok() is .Some(job) {
+        let done = w.run(m, move job)
+        if ports.ask.send(.Done(move done)).is_err() { return }
+    }
+}

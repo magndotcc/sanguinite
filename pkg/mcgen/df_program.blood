@@ -1,0 +1,576 @@
+// The samplers density functions compile to, one flat list of instructions, and the compiler:
+// vanilla's `DensityFunctionCompiler`, its rewrites and each function's `compileSampler`.
+namespace mcgen
+
+@derive(Copy, Eq)
+pub enum DfCode {
+    Constant
+    Noise
+    ShiftedXz
+    ShiftedXyz
+    ShiftB
+    EndIslands
+    Distance
+    Gradient
+    Beardifier
+    Abs
+    Square
+    Cube
+    Sqrt
+    Leaky
+    Reciprocal
+    Negate
+    Squeeze
+    Log
+    Sign
+    RoundWhole
+    RoundMultiple
+    Add
+    Sub
+    Mul
+    Div
+    Min
+    Max
+    AddConst
+    SubConst
+    MulConst
+    DivConst
+    MinConst
+    MaxConst
+    Pow
+    PowConstBase
+    PowConstExponent
+    Lerp
+    LerpConstFirst
+    LerpConstSecond
+    Clamp
+    Choice
+    ChoiceConst
+    Select
+    Spline
+    Cache
+    BlendDensity
+    UpscaleNearest
+    Upscale
+    SliceX
+    SliceY
+    SliceZ
+    SliceXz
+    FindTop
+    WarpConst
+    WarpFlat
+    Warp
+}
+
+/// One sampler. `a` to `d` are the samplers it reads, by their place in the program.
+pub struct DfIns {
+    pub code: DfCode
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub d: u32 = 0
+    /// The noise, curve, list, cache cell or upscaler it uses.
+    pub at: u32 = 0
+    pub count: u32 = 0
+    pub op: DfOp = .Constant
+    pub i: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    pub f: f32 = 0.0
+    pub g: f32 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// A cubic spline's curve: which of the sampler's coordinates it follows, and its points.
+@derive(Copy)
+pub struct Curve {
+    pub coordinate: u32
+    pub first: u32
+    pub count: u32
+}
+
+/// A curve's point: its value a constant, or the curve `curve`.
+@derive(Copy)
+pub struct CurvePoint {
+    pub location: f32
+    pub derivative: f32
+    pub value: f32
+    pub curve: u32
+}
+
+pub struct DfProgram {
+    pub ins: Vec<DfIns>
+    pub noises: Vec<NoiseObj>
+    pub curves: Vec<Curve>
+    pub points: Vec<CurvePoint>
+    /// Sampler lists: a spline's coordinates, and an interval select's functions.
+    pub lists: Vec<u32>
+    pub thresholds: Vec<f32>
+    pub upscalers: Vec<Upscaler>
+    pub cache_count: u32
+}
+
+/// Makes the samplers of one world's functions: vanilla's `RandomState`.
+pub struct DfCompiler {
+    pub graph: DfGraph
+    pub program: DfProgram
+    pub seed: u64
+    pub legacy: bool
+    pub heights: Heights
+    pub random: AnyFactory
+    samplers: Map<u32, u32>
+    compiled: Map<u32, u32>
+    prepared: Map<u32, u32>
+    noise_at: Map<u32, u32>
+}
+
+pub fn DfCompiler.new(move graph: DfGraph, seed: u64, legacy: bool, heights: Heights) -> DfCompiler {
+    let r = AnyRandom.of(legacy, seed)
+    let random = r.fork_positional()
+    DfCompiler {
+        graph: graph,
+        program: DfProgram { ins: [], noises: [], curves: [], points: [], lists: [], thresholds: [], upscalers: [], cache_count: 0 },
+        seed: seed, legacy: legacy, heights: heights, random: random,
+        samplers: Map.new(), compiled: Map.new(), prepared: Map.new(), noise_at: Map.new(),
+    }
+}
+
+/// `RandomState.getSampler`: the sampler of the function `at`, optimized and compiled.
+pub fn DfCompiler.sampler(mut c: DfCompiler, at: u32) -> u32 fails { Thrown } {
+    if c.samplers.lookup(at) is .Some(known) { return known }
+    let optimized = c.optimize(at)?
+    let made = c.compile(optimized)?
+    c.samplers.insert(at, made)
+    made
+}
+
+fn DfCompiler.optimize(mut c: DfCompiler, at: u32) -> u32 fails { Thrown } {
+    let inlined = c.inline_references(at)?
+    slice_uniform_axes(mut c.graph, inlined, 7)
+}
+
+/// The compiler's first rule: a function named by ID gives way to the function, and each cache is
+/// one cell, whichever function it's in.
+fn DfCompiler.inline_references(mut c: DfCompiler, at: u32) -> u32 fails { Thrown } {
+    let n = c.graph.nodes[at.to_u64()]
+    if n.op == .Reference { return c.inline_references(n.kids[0])? }
+    if n.op == .Cache {
+        if c.prepared.lookup(n.kids[0]) is .Some(known) { return known }
+        let id = c.program.cache_count
+        c.program.cache_count += 1
+        let input = c.optimize(n.kids[0])?
+        let made = c.graph.node(DfNode { op: .PreparedCache, kids: [input, NO_NODE, NO_NODE, NO_NODE], ints: [id.to_i32(), 0, 0, 0, 0, 0] })
+        c.prepared.insert(n.kids[0], made)
+        return made
+    }
+    if n.op == .PreparedCache { return at }
+    let next = n
+    for i in 0..4 {
+        if n.kids[i] != NO_NODE { next.kids[i] = c.inline_references(n.kids[i])? }
+    }
+    let span = function_span(c.graph, n)
+    if span.0 < span.1 {
+        let list = c.graph.lists[n.list.to_u64()].clone()
+        for i in span.0..span.1 { list[i] = c.inline_references(list[i])? }
+        next.list = c.graph.list(move list)
+    }
+    c.graph.node(next)
+}
+
+/// Which of a node's list are functions the rewrites go into.
+fn function_span(g: DfGraph, n: DfNode) -> (u64, u64) {
+    match n.op {
+        .IntervalSelect => ((n.ints[0] - 1).to_u64(), g.lists[n.list.to_u64()].len())
+        .Spline => (n.ints[0].to_u64() * 2, n.ints[0].to_u64() * 3)
+        _ => (0, 0)
+    }
+}
+
+/// `DfRewriteRule.SliceUniformAxes`: a function within one that depends on more axes is sampled at 0
+/// on those it doesn't.
+fn slice_uniform_axes(mut g: DfGraph, at: u32, parent: u8) -> u32 {
+    let n = g.nodes[at.to_u64()]
+    if n.op == .Constant { return at }
+    let axes = g.axes_at(at)
+    let made = slice_children(mut g, at, axes)
+    let removed = parent & ~axes
+    if removed == 0 { return made }
+    let have: u8 = 0
+    let inner = made
+    while g.nodes[inner.to_u64()].op == .Slice {
+        have |= axis_bit(g.nodes[inner.to_u64()].ints[0])
+        inner = g.nodes[inner.to_u64()].kids[0]
+    }
+    let wanted = removed & ~have
+    if wanted & AXIS_X != 0 { made = slice_node(mut g, 0, made) }
+    if wanted & AXIS_Z != 0 { made = slice_node(mut g, 2, made) }
+    if wanted & AXIS_Y != 0 { made = slice_node(mut g, 1, made) }
+    made
+}
+
+fn slice_node(mut g: DfGraph, axis: i32, input: u32) -> u32 {
+    g.node(DfNode { op: .Slice, kids: [input, NO_NODE, NO_NODE, NO_NODE], ints: [axis, 0, 0, 0, 0, 0] })
+}
+
+fn slice_children(mut g: DfGraph, at: u32, axes: u8) -> u32 {
+    let n = g.nodes[at.to_u64()]
+    if n.op == .PreparedCache { return at }
+    if n.op == .Spline { return slice_curve(mut g, at, axes) }
+    let next = n
+    for i in 0..4 {
+        if n.kids[i] != NO_NODE { next.kids[i] = slice_uniform_axes(mut g, n.kids[i], axes) }
+    }
+    let span = function_span(g, n)
+    if span.0 < span.1 {
+        let list = g.lists[n.list.to_u64()].clone()
+        for i in span.0..span.1 { list[i] = slice_uniform_axes(mut g, list[i], axes) }
+        next.list = g.list(move list)
+    }
+    g.node(next)
+}
+
+/// A spline's coordinates are rewritten, each against the whole spline's axes; its curves aren't
+/// functions of their own.
+fn slice_curve(mut g: DfGraph, at: u32, axes: u8) -> u32 {
+    let n = g.nodes[at.to_u64()]
+    if n.op != .Spline || n.ints[0] == 0 { return at }
+    let next = n
+    next.kids[0] = slice_uniform_axes(mut g, n.kids[0], axes)
+    let span = function_span(g, n)
+    let list = g.lists[n.list.to_u64()].clone()
+    for i in span.0..span.1 { list[i] = slice_curve(mut g, list[i], axes) }
+    next.list = g.list(move list)
+    g.node(next)
+}
+
+fn DfCompiler.emit(mut c: DfCompiler, move ins: DfIns) -> u32 {
+    c.program.ins.push(ins)
+    (c.program.ins.len() - 1).to_u32()
+}
+
+/// The place in the program of the noise `at` of the graph, made the first time: a noise named by
+/// ID from its ID's random, but for the Nether's two old ones.
+pub fn DfCompiler.noise(mut c: DfCompiler, at: u32) -> u32 fails { Thrown } {
+    if c.noise_at.lookup(at) is .Some(known) { return known }
+    let entry: view DfNoise = c.graph.noises[at.to_u64()]
+    if entry.inline { fail Thrown { exception: "NoSuchElementException", message: "No value present" } }
+    let made: Stack = Stack.empty()
+    if entry.id == "minecraft:nether/temperature" || entry.id == "minecraft:nether/vegetation" {
+        let offset: u64 = if entry.id == "minecraft:nether/temperature" { 0 } else { 1 }
+        let r = AnyRandom.of(true, c.seed.wrapping_add(offset))
+        match move entry.noise.legacy_nether(mut r) {
+            .Ok(stack) => { made = stack }
+            .Err(e) => { fail e }
+        }
+    } else {
+        let r = c.random.from_hash_of(entry.id)
+        made = entry.noise.create(mut r)
+    }
+    let place = c.add_noise(NoiseObj.from_stack(move made))
+    c.noise_at.insert(at, place)
+    place
+}
+
+fn DfCompiler.add_noise(mut c: DfCompiler, move n: NoiseObj) -> u32 {
+    c.program.noises.push(n)
+    (c.program.noises.len() - 1).to_u32()
+}
+
+/// `compileSampler`. Equal functions are one node, so each is compiled once.
+fn DfCompiler.compile(mut c: DfCompiler, at: u32) -> u32 fails { Thrown } {
+    if c.compiled.lookup(at) is .Some(known) { return known }
+    let made = c.compile_new(at)?
+    c.compiled.insert(at, made)
+    made
+}
+
+fn DfCompiler.compile_new(mut c: DfCompiler, at: u32) -> u32 fails { Thrown } {
+    let n = c.graph.nodes[at.to_u64()]
+    let ka = n.kids[0]
+    let kb = n.kids[1]
+    let kc = n.kids[2]
+    match n.op {
+        .Constant => c.emit(DfIns { code: .Constant, f: n.float(0) })
+        .Reference | .Cache => fail Thrown { exception: "IllegalStateException", message: "Cannot compile cache before it has been deduplicated" }
+        .Noise => c.compile_noise(n)?
+        .ShiftA | .Shift => {
+            let noise = c.noise(n.ints[0].to_u32())?
+            let raw = c.emit(DfIns { code: .Noise, at: noise, x: 0.25, y: if n.op == .Shift { 0.25 } else { 0.0 } })
+            c.emit(DfIns { code: .MulConst, a: raw, f: 4.0 })
+        }
+        .ShiftB => {
+            let noise = c.noise(n.ints[0].to_u32())?
+            c.emit(DfIns { code: .ShiftB, at: noise })
+        }
+        .BlendedNoise => c.compile_blended(n)
+        .EndIslands => {
+            let r = AnyRandom.of(true, c.seed)
+            r.skip(17292)
+            let noise = c.add_noise(NoiseObj.simplex(mut r, true))
+            c.emit(DfIns { code: .EndIslands, at: noise })
+        }
+        .DistanceToPoint => c.emit(DfIns { code: .Distance, i: n.ints })
+        .Gradient => c.compile_gradient(n)
+        .BlendAlpha => c.emit(DfIns { code: .Constant, f: 1.0 })
+        .BlendOffset => c.emit(DfIns { code: .Constant, f: 0.0 })
+        .Beardifier => c.emit(DfIns { code: .Beardifier })
+        .Abs => c.unary(.Abs, ka)?
+        .Square => c.unary(.Square, ka)?
+        .Cube => c.unary(.Cube, ka)?
+        .Sqrt => c.unary(.Sqrt, ka)?
+        .Reciprocal => c.unary(.Reciprocal, ka)?
+        .Negate => c.unary(.Negate, ka)?
+        .Squeeze => c.unary(.Squeeze, ka)?
+        .Log => c.unary(.Log, ka)?
+        .Sign => c.unary(.Sign, ka)?
+        .BlendDensity => c.unary(.BlendDensity, ka)?
+        .HalfNegative => {
+            let input = c.compile(ka)?
+            c.emit(DfIns { code: .Leaky, a: input, f: 0.5 })
+        }
+        .QuarterNegative => {
+            let input = c.compile(ka)?
+            c.emit(DfIns { code: .Leaky, a: input, f: 0.25 })
+        }
+        .Floor | .Round | .Ceil | .Truncate => {
+            let input = c.compile(ka)?
+            if c.graph.constant_value(kb) is .Some(m) && m == 1.0 {
+                return c.emit(DfIns { code: .RoundWhole, a: input, op: n.op })
+            }
+            let multiple = c.compile(kb)?
+            c.emit(DfIns { code: .RoundMultiple, a: input, b: multiple, op: n.op })
+        }
+        .Add | .Sub | .Mul | .Div | .Min | .Max => c.compile_binary(n)?
+        .Pow => c.compile_pow(ka, kb)?
+        .Lerp => {
+            let alpha = c.compile(ka)?
+            let first = c.compile(kb)?
+            let second = c.compile(kc)?
+            if c.graph.constant_value(kb) is .Some(v) { return c.emit(DfIns { code: .LerpConstFirst, a: alpha, c: second, f: v }) }
+            if c.graph.constant_value(kc) is .Some(v) { return c.emit(DfIns { code: .LerpConstSecond, a: alpha, b: first, f: v }) }
+            c.emit(DfIns { code: .Lerp, a: alpha, b: first, c: second })
+        }
+        .Clamp => {
+            let range = c.graph.range(ka)?
+            let input = c.compile(ka)?
+            let min = n.float(0)
+            let max = n.float(1)
+            if min <= range.min && max >= range.max { return input }
+            if max >= range.max { return c.emit(DfIns { code: .MaxConst, a: input, f: min }) }
+            if min <= range.min { return c.emit(DfIns { code: .MinConst, a: input, f: max }) }
+            c.emit(DfIns { code: .Clamp, a: input, f: min, g: max })
+        }
+        .RangeChoice => {
+            let input = c.compile(ka)?
+            let inside = c.compile(kb)?
+            let outside = c.compile(kc)?
+            let known = c.graph.constant_value(kb).is_some() && c.graph.constant_value(kc).is_some()
+            c.emit(DfIns { code: if known { .ChoiceConst } else { .Choice }, a: input, b: inside, c: outside, f: n.float(0), g: n.float(1) })
+        }
+        .IntervalSelect => {
+            let input = c.compile(ka)?
+            let list = c.graph.lists[n.list.to_u64()].clone()
+            let functions = n.ints[0].to_u64()
+            let made: Vec<u32> = []
+            for i in functions - 1..list.len() { made.push(c.compile(list[i])?) }
+            let first = c.program.lists.len().to_u32()
+            let threshold = c.program.thresholds.len().to_u32()
+            c.program.lists.append_copy(made)
+            for i in 0..functions - 1 { c.program.thresholds.push(f32.from_bits(list[i])) }
+            c.emit(DfIns { code: .Select, a: input, at: first, b: threshold, count: functions.to_u32() })
+        }
+        .Spline => c.compile_spline(n)?
+        .PreparedCache => {
+            let input = c.compile(ka)?
+            c.emit(DfIns { code: .Cache, a: input, at: n.ints[0].to_u32() })
+        }
+        .Upscale => {
+            let input = c.compile(ka)?
+            let i = n.ints
+            if i[0] == 0 && i[2] == 0 && i[4] == 0 { return c.emit(DfIns { code: .UpscaleNearest, a: input, i: [i[1], i[3], i[5], 0, 0, 0] }) }
+            c.program.upscalers.push(Upscaler.new(i))
+            c.emit(DfIns { code: .Upscale, a: input, at: (c.program.upscalers.len() - 1).to_u32() })
+        }
+        .Slice => c.compile_slice(n)?
+        .FindTopSurface => {
+            let density = c.compile(ka)?
+            let upper = c.compile(kb)?
+            let inner = c.emit(DfIns { code: .FindTop, a: density, b: upper, i: n.ints })
+            c.emit(DfIns { code: .SliceY, a: inner })
+        }
+        .DomainWarp => {
+            let input = c.compile(ka)?
+            let kd = n.kids[3]
+            if c.graph.constant_value(kb) is .Some(x) && c.graph.constant_value(kc) is .Some(y) && c.graph.constant_value(kd) is .Some(z) {
+                return c.emit(DfIns { code: .WarpConst, a: input, i: [x.to_i32(), y.to_i32(), z.to_i32(), 0, 0, 0] })
+            }
+            let x = c.compile(kb)?
+            let z = c.compile(kd)?
+            if c.graph.axes_at(ka) & AXIS_Y == 0 { return c.emit(DfIns { code: .WarpFlat, a: input, b: x, d: z }) }
+            let y = c.compile(kc)?
+            c.emit(DfIns { code: .Warp, a: input, b: x, c: y, d: z })
+        }
+    }
+}
+
+fn DfCompiler.unary(mut c: DfCompiler, code: DfCode, input: u32) -> u32 fails { Thrown } {
+    let a = c.compile(input)?
+    c.emit(DfIns { code: code, a: a })
+}
+
+fn DfCompiler.compile_noise(mut c: DfCompiler, n: DfNode) -> u32 fails { Thrown } {
+    let noise = c.noise(n.ints[0].to_u32())?
+    let zero = c.graph.zero()
+    let xz = n.double(0)
+    let y = n.double(1)
+    if n.kids[0] == zero && n.kids[1] == zero && n.kids[2] == zero {
+        return c.emit(DfIns { code: .Noise, at: noise, x: xz, y: y })
+    }
+    let sx = c.compile(n.kids[0])?
+    let sz = c.compile(n.kids[2])?
+    if n.kids[1] == zero { return c.emit(DfIns { code: .ShiftedXz, a: sx, c: sz, at: noise, x: xz, y: y }) }
+    let sy = c.compile(n.kids[1])?
+    c.emit(DfIns { code: .ShiftedXyz, a: sx, b: sy, c: sz, at: noise, x: xz, y: y })
+}
+
+pub const BLENDED_SCALE: f64 = 684.412
+pub const LIMIT_FACTOR: f32 = 0.99998474
+
+fn DfCompiler.compile_blended(mut c: DfCompiler, n: DfNode) -> u32 {
+    let xz = BLENDED_SCALE * n.double(0)
+    let y = BLENDED_SCALE * n.double(1)
+    let limit_smear = y * n.double(4)
+    let main_smear = limit_smear / n.double(3)
+    let r = if c.legacy { AnyRandom.of(true, c.seed) } else { c.random.from_hash_of("minecraft:terrain") }
+    let low = c.add_noise(fbm_stack(mut r, -15, limit_smear, LIMIT_FACTOR.to_f64()))
+    let high = c.add_noise(fbm_stack(mut r, -15, limit_smear, LIMIT_FACTOR.to_f64()))
+    let main = c.add_noise(fbm_stack(mut r, -7, main_smear, 12.75))
+    let first = c.emit(DfIns { code: .Noise, at: low, x: xz, y: y })
+    let second = c.emit(DfIns { code: .Noise, at: high, x: xz, y: y })
+    let blend = c.emit(DfIns { code: .Noise, at: main, x: xz / n.double(2), y: y / n.double(3) })
+    let shifted = c.emit(DfIns { code: .AddConst, a: blend, f: 0.5 })
+    let alpha = c.emit(DfIns { code: .Clamp, a: shifted, f: 0.0, g: 1.0 })
+    c.emit(DfIns { code: .Lerp, a: alpha, b: first, c: second })
+}
+
+fn fbm_stack(mut r: AnyRandom, first_octave: i32, smear: f64, factor: f64) -> NoiseObj {
+    let made = fbm(mut r, first_octave, smear, factor)
+    NoiseObj.from_stack(Stack.new(move made.layers, true))
+}
+
+@overflow(wrap)
+fn DfCompiler.compile_gradient(mut c: DfCompiler, n: DfNode) -> u32 {
+    let from = resolve_coordinate(n.ints[2], n.ints[3], c.heights)
+    let to = resolve_coordinate(n.ints[4], n.ints[5], c.heights)
+    if from == to { to = from + 1 }
+    let span = to - from
+    let factor = (n.float(1) - n.float(0)) / span.to_f32()
+    let low = if from < to { from } else { to }
+    let high = if from < to { to } else { from }
+    c.emit(DfIns { code: .Gradient, i: [n.ints[0], n.ints[1], from, span, low, high], f: n.float(0), g: factor })
+}
+
+fn DfCompiler.compile_binary(mut c: DfCompiler, n: DfNode) -> u32 fails { Thrown } {
+    let ka = n.kids[0]
+    let kb = n.kids[1]
+    let left = c.compile(ka)?
+    let right = c.compile(kb)?
+    let lv = c.graph.constant_value(ka)
+    let rv = c.graph.constant_value(kb)
+    if n.op == .Min || n.op == .Max {
+        let l = c.graph.range(ka)?
+        let r = c.graph.range(kb)?
+        let least = n.op == .Min
+        if (least && l.max < r.min) || (!least && l.min > r.max) { return left }
+        if (least && r.max < l.min) || (!least && r.min > l.max) { return right }
+        if lv is .Some(v) { return c.emit(DfIns { code: if least { .MinConst } else { .MaxConst }, a: right, f: v }) }
+        if rv is .Some(v) { return c.emit(DfIns { code: if least { .MinConst } else { .MaxConst }, a: left, f: v }) }
+        return c.emit(DfIns { code: if least { .Min } else { .Max }, a: left, b: right, f: if least { r.min } else { r.max } })
+    }
+    if lv is .Some(v) {
+        let code: DfCode = match n.op { .Add => .AddConst, .Sub => .SubConst, .Mul => .MulConst, _ => .DivConst }
+        return c.emit(DfIns { code: code, a: right, f: v })
+    }
+    if rv is .Some(v) {
+        return match n.op {
+            .Add => c.emit(DfIns { code: .AddConst, a: left, f: v })
+            .Sub => c.emit(DfIns { code: .AddConst, a: left, f: -v })
+            .Mul => c.emit(DfIns { code: .MulConst, a: left, f: v })
+            _ => c.emit(DfIns { code: .MulConst, a: left, f: 1.0 / v })
+        }
+    }
+    let code: DfCode = match n.op { .Add => .Add, .Sub => .Sub, .Mul => .Mul, _ => .Div }
+    c.emit(DfIns { code: code, a: left, b: right })
+}
+
+fn DfCompiler.compile_pow(mut c: DfCompiler, ka: u32, kb: u32) -> u32 fails { Thrown } {
+    let base = c.compile(ka)?
+    let exponent = c.compile(kb)?
+    if c.graph.constant_value(ka) is .Some(v) { return c.emit(DfIns { code: .PowConstBase, a: exponent, x: v.to_f64() }) }
+    if c.graph.constant_value(kb) is .Some(v) {
+        let size = v.abs()
+        let special = base
+        if size == 0.5 {
+            special = c.emit(DfIns { code: .Sqrt, a: base })
+        } else if size == 2.0 {
+            special = c.emit(DfIns { code: .Square, a: base })
+        } else if size == 3.0 {
+            special = c.emit(DfIns { code: .Cube, a: base })
+        } else if size != 1.0 {
+            return c.emit(DfIns { code: .PowConstExponent, a: base, x: v.to_f64() })
+        }
+        return if v >= 0.0 { special } else { c.emit(DfIns { code: .Reciprocal, a: special }) }
+    }
+    c.emit(DfIns { code: .Pow, a: base, b: exponent })
+}
+
+fn DfCompiler.compile_slice(mut c: DfCompiler, n: DfNode) -> u32 fails { Thrown } {
+    let axis = n.ints[0]
+    let coordinate = n.ints[1]
+    let inner = c.graph.nodes[n.kids[0].to_u64()]
+    if inner.op == .Slice && axis != 1 && inner.ints[0] == 2 - axis {
+        let input = c.compile(inner.kids[0])?
+        let x = if axis == 0 { coordinate } else { inner.ints[1] }
+        let z = if axis == 0 { inner.ints[1] } else { coordinate }
+        return c.emit(DfIns { code: .SliceXz, a: input, i: [x, z, 0, 0, 0, 0] })
+    }
+    let input = c.compile(n.kids[0])?
+    let code: DfCode = if axis == 0 { .SliceX } else if axis == 1 { .SliceY } else { .SliceZ }
+    c.emit(DfIns { code: code, a: input, i: [coordinate, 0, 0, 0, 0, 0] })
+}
+
+fn DfCompiler.compile_spline(mut c: DfCompiler, n: DfNode) -> u32 fails { Thrown } {
+    if n.ints[0] == 0 { return c.compile(n.kids[0])? }
+    let coordinates: Vec<u32> = []
+    let curve = c.add_curve(n, mut coordinates)?
+    let made: Vec<u32> = []
+    for k in coordinates { made.push(c.compile(k)?) }
+    let first = c.program.lists.len().to_u32()
+    c.program.lists.append_copy(made)
+    c.emit(DfIns { code: .Spline, at: curve, b: first, count: made.len().to_u32() })
+}
+
+/// Adds the curve `n` and those within it, gathering the coordinates they follow, each once.
+fn DfCompiler.add_curve(mut c: DfCompiler, n: DfNode, mut coordinates: Vec<u32>) -> u32 fails { Thrown } {
+    let at = coordinates.len()
+    for i in 0..coordinates.len() {
+        if coordinates[i] == n.kids[0] { at = i }
+    }
+    if at == coordinates.len() { coordinates.push(n.kids[0]) }
+    let count = n.ints[0].to_u64()
+    let list = c.graph.lists[n.list.to_u64()].clone()
+    let points: Vec<CurvePoint> = []
+    for i in 0..count {
+        let point = CurvePoint { location: f32.from_bits(list[i]), derivative: f32.from_bits(list[count + i]), value: 0.0, curve: NO_NODE }
+        let value = c.graph.nodes[list[count * 2 + i].to_u64()]
+        if value.op == .Spline {
+            point.curve = c.add_curve(value, mut coordinates)?
+        } else {
+            point.value = value.float(0)
+        }
+        points.push(point)
+    }
+    let first = c.program.points.len().to_u32()
+    c.program.points.append_copy(points)
+    c.program.curves.push(Curve { coordinate: at.to_u32(), first: first, count: count.to_u32() })
+    (c.program.curves.len() - 1).to_u32()
+}

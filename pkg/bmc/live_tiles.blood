@@ -1,0 +1,351 @@
+// The level's block entities (`mctile`) in the running game: what they need beside the world, and the world as
+// they see it.
+//
+// `mctile` works on a type of ours with its trait `Level`: `TileSide` (tile_side.blood). It takes the whole level in for
+// the call, so that a furnace that lights up goes through the same `mcblock.set_block` as a player's click.
+namespace bmc
+
+/// What recipes, fuels and loot tables say.
+pub struct Kit {
+    pub rules: mcitem.ItemRules
+    loot: mcitem.LootBook
+    fuel: mcitem.FuelBook
+    scratch: mcitem.LootScratch
+    /// `RandomSequences`: loot tables' own random numbers, the same for all levels.
+    pub sequences: Map<str, mcitem.Rand>
+}
+
+/// A player as block entities see them.
+@derive(Copy)
+pub struct Guest {
+    /// The entity's network id, which is how `mctile` names entities.
+    pub id: u64
+    pub conn: u64
+    pub uid: mctile.Uid
+    pub at: mctile.Vec3
+    pub height: f64
+    pub eye: f64
+    pub creative: bool
+    pub spectator: bool
+    pub sneaking: bool
+    pub reach: f64
+    /// The container they look into, and its other half.
+    pub looks: Option<mctile.Pos>
+    pub looks_too: Option<mctile.Pos>
+}
+
+/// A game event on its way to the sculk near it.
+@derive(Copy)
+struct Whisper {
+    event: u8
+    at: mctile.Vec3
+    source: Option<mctile.Uid>
+    state: Option<u32>
+    spectator: bool
+    careful: bool
+}
+
+/// Game events that can wait at a time; the rest nobody hears.
+const MOST_WHISPERS: u64 = 4096
+/// Heaps of experience that can wait at a time.
+const MOST_ORBS: u64 = 4096
+
+/// What a level's block entities need beside its world.
+pub struct TileWork {
+    /// The game data. It and `kit` belong to the level at hand; the others have none.
+    pub data: Option<Box<mcdata.Dataset>>
+    pub kit: Option<Box<Kit>>
+    /// Empty stores for `mctile` to work with.
+    spares: Vec<mctile.Tiles>
+    /// The adapters that take the level in; one is away while it works.
+    side: Vec<TileSide>
+    /// The players of this level.
+    pub guests: Vec<Guest>
+    /// Where sculk listens.
+    ears: Vec<mctile.Pos>
+    whispers: Vec<Whisper>
+    /// Experience that is to come into the world, see `Game.pay_out`.
+    orbs: Vec<(mctile.Vec3, i32)>
+    /// The chunks within the simulation distance, while block entities tick.
+    simulated: mcticket.LongMap<u8>
+    /// `Level.soundSeedGenerator`.
+    sound_seed: i64
+    pub world_seed: i64
+    /// The stack a block is being placed from.
+    pub placing: Option<mcslot.ItemStack>
+    pub placer_is_operator: bool
+    /// Where the loot table at work is rolled.
+    loot_at: mcblock.Pos
+}
+
+fn TileWork.new(seed: i64) -> TileWork {
+    TileWork {
+        data: .None, kit: .None, spares: [], side: [], guests: [], ears: [], whispers: [], orbs: [], simulated: mcticket.LongMap.new(16),
+        sound_seed: seed.wrapping_mul(31).wrapping_add(17) & LCG_MASK, world_seed: 0, placing: .None, placer_is_operator: false,
+        loot_at: mcblock.Pos { x: 0, y: 0, z: 0 },
+    }
+}
+
+/// Gives a new level what its block entities need.
+pub fn equip(mut l: mcblock.Level<LiveWorld>, d: mcdata.Dataset) fails { SetupFailed } {
+    l.w.work.data = .Some(Box.new(d.clone()))
+    l.w.work.kit = .Some(Box.new(Kit { rules: mcitem.ItemRules.load(d), loot: mcitem.LootBook.load(d), fuel: mcitem.FuelBook.load(d), scratch: mcitem.LootScratch.new(), sequences: Map.new() }))
+    for _ in 0..4 { l.w.work.spares.push(mctile.Tiles.new(d, still_key())) }
+    // One for a call from outside, and one for what that calls through block behaviour.
+    for _ in 0..2 {
+        let side = TileSide.new(l, d)?
+        l.w.work.side.push(side)
+    }
+}
+
+/// The tools go to the level that comes to hand.
+pub fn TileWork.trade_tools(mut a: TileWork, mut b: TileWork) {
+    std.mem.swap(mut a.data, mut b.data)
+    std.mem.swap(mut a.kit, mut b.kit)
+    std.mem.swap(mut a.side, mut b.side)
+    std.mem.swap(mut a.spares, mut b.spares)
+}
+
+/// For stores nobody's positions get into.
+fn still_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([0; 16]) }
+
+pub fn tile_pos(p: mcblock.Pos) -> mctile.Pos { mctile.Pos { x: p.x, y: p.y, z: p.z } }
+pub fn block_at(p: mctile.Pos) -> mcblock.Pos { mcblock.Pos { x: p.x, y: p.y, z: p.z } }
+
+/// A spare store. There are as many as calls can be inside each other; one more is a store without tables, which `mctile`
+/// treats like any other that holds nothing.
+fn LiveWorld.take_spare(mut w: LiveWorld) -> Option<mctile.Tiles> {
+    let t = w.work.spares.pop() catch { std.NotFound => return .None }
+    .Some(t)
+}
+
+/// The kind of block entity a state comes with. A moving piston's is made by the piston.
+fn LiveWorld.kind_for(w: LiveWorld, state: u32) -> Option<mctile.Kind> {
+    let .Some(d) = w.work.data else { return .None }
+    let id = mcdata.block_entity_type(d.view(), mcdata.state_block_id(d.view(), state)) ?? return .None
+    let kind = mctile.Kind.from_id(id.to_i32()) ?? return .None
+    if kind == .Piston { .None } else { .Some(kind) }
+}
+
+/// Remembers in the chunk that something with a block entity is here, or is not any more.
+fn LiveWorld.note_tile(mut w: LiveWorld, p: mctile.Pos, there: bool, hears: bool) {
+    if w.cells.find(chunk_of(block_at(p))) is .Some(i) {
+        let place = tile_place(p, w.cells.all[i].chunk.min_y())
+        let known: Option<u64> = .None
+        for k in 0..w.cells.all[i].tiles.len() { if w.cells.all[i].tiles[k] == place { known = .Some(k) } }
+        if there && known is .None { w.cells.all[i].tiles.push(place) }
+        if !there && known is .Some(k) { let _ = w.cells.all[i].tiles.swap_remove(k) catch { std.NotFound => return } }
+        w.cells.all[i].changed = true
+    }
+    if !hears { return }
+    for k in 0..w.work.ears.len() {
+        if w.work.ears[k] == p {
+            if !there { let _ = w.work.ears.remove(k) catch { std.NotFound => return } }
+            return
+        }
+    }
+    if there { w.work.ears.push(p) }
+}
+
+/// A block's place in its chunk, as `since_frame` has it.
+fn tile_place(p: mctile.Pos, bottom: i32) -> u32 { ((p.y - bottom).to_u32() << 8) | ((p.z & 15).to_u32() << 4) | (p.x & 15).to_u32() }
+
+/// Puts a block entity into the level.
+pub fn LiveWorld.add_tile(mut w: LiveWorld, move e: mctile.BlockEntity) {
+    let p = e.pos
+    let hears = e.kind.hears() is .Some(_)
+    w.tiles.add(e)
+    w.note_tile(p, true, hears)
+}
+
+/// The block entity of a state just written: the old one goes on when it fits.
+pub fn LiveWorld.fit_tile(mut w: LiveWorld, p: mctile.Pos, state: u32) {
+    let kind = w.kind_for(state)
+    let old: Option<mctile.Kind> = if w.tiles.get(p) is .Some(e) { .Some(e.kind) } else { .None }
+    if old is .Some(_) && old == kind {
+        w.tiles.state_changed(p, state)
+        return
+    }
+    if kind is .None { return }
+    if old is .Some(k) {
+        let _ = w.tiles.remove(p)
+        w.note_tile(p, false, k.hears() is .Some(_))
+    }
+    let new: Option<mctile.BlockEntity> = if w.work.data is .Some(d) { mctile.BlockEntity.for_state(p, state, d.view()) } else { .None }
+    if move new is .Some(e) { w.add_tile(e) }
+}
+
+/// Takes the block entity here out after its block was replaced; with `spill` what it holds drops first.
+pub fn LiveWorld.drop_tile(mut w: LiveWorld, p: mctile.Pos, spill: bool) {
+    let .Some(kind) = (if w.tiles.get(p) is .Some(e) { Option<mctile.Kind>.Some(e.kind) } else { Option<mctile.Kind>.None }) else { return }
+    let hears = kind.hears() is .Some(_)
+    // The data goes out of the world below, so a loot table is rolled now.
+    if spill && kind.has_loot() { w.with_spare({ mut s, mut spare => mctile.unpack_loot(mut s, mut spare, p, .None) }) }
+    let data = std.mem.take(mut w.work.data)
+    if data is .Some(d) { w.with_spare({ mut s, mut spare => { let _ = mctile.remove_tile(mut s, d.view(), mut spare, p, spill) } }) }
+    w.work.data = data
+    let _ = w.tiles.remove(p)
+    w.note_tile(p, false, hears)
+}
+
+/// The block entity here changed what clients see of it: they are told at the end of the tick, and so is whoever gets the
+/// chunk's frame made before.
+fn LiveWorld.show_tile(mut w: LiveWorld, p: mcblock.Pos) {
+    let .Some(i) = w.cells.find(chunk_of(p)) else { return }
+    let rel = p.y - w.cells.all[i].chunk.min_y()
+    if rel < 0 || rel >= w.cells.all[i].chunk.height() { return }
+    let place = tile_place(tile_pos(p), w.cells.all[i].chunk.min_y())
+    remember_place(mut w.cells.all[i].since_frame, place)
+    remember_place(mut w.cells.all[i].since_encode, place)
+    w.touched.push(p)
+}
+
+fn LiveWorld.mark_chunk(mut w: LiveWorld, p: mcblock.Pos) { if w.cells.find(chunk_of(p)) is .Some(i) { w.cells.all[i].changed = true } }
+
+/// The seed clients choose a sound's variant with.
+@overflow(wrap)
+fn LiveWorld.next_sound_seed(mut w: LiveWorld) -> i64 {
+    let r = mcitem.Rand.legacy_state(w.work.sound_seed)
+    let seed = r.next_i64()
+    w.work.sound_seed = r.a
+    seed
+}
+
+/// A game event for the sculk near; `source` is the player who made it.
+pub fn LiveWorld.whisper(mut w: LiveWorld, at: mctile.Vec3, name: str, source: u64, state: Option<u32>) {
+    if w.work.ears.is_empty() || w.work.whispers.len() >= MOST_WHISPERS { return }
+    let .Some(event) = mctile.event_id(if name.starts_with("minecraft:") { name.clone() } else { "minecraft:${name}" }) else { return }
+    let h = Whisper { event, at, source: .None, state, spectator: false, careful: false }
+    for g in w.work.guests {
+        if source != 0 && g.id == source {
+            h.source = .Some(g.uid)
+            h.spectator = g.spectator
+            h.careful = g.sneaking
+        }
+    }
+    w.work.whispers.push(h)
+}
+
+/// The entity id of the player who acts now, 0 for nobody.
+fn LiveWorld.acting(w: LiveWorld) -> u64 {
+    if w.actor == 0 { return 0 }
+    for g in w.work.guests { if g.conn == w.actor { return g.id } }
+    0
+}
+
+/// An item entity; without `motion` it makes the little hop of its own.
+fn LiveWorld.put_item(mut w: LiveWorld, stack: mcslot.ItemStack, at: mctile.Vec3, motion: Option<mctile.Vec3>) -> mcentity.Handle {
+    if stack.is_empty() { return mcentity.NO_HANDLE }
+    let h = w.life.drop(at.x, at.y, at.z, stack)
+    if motion is .Some(m) && w.life.es.slot(h) is .Some(i) {
+        w.life.es.hot[i].vx = m.x
+        w.life.es.hot[i].vy = m.y
+        w.life.es.hot[i].vz = m.z
+    }
+    h
+}
+
+fn LiveWorld.pay(mut w: LiveWorld, at: mctile.Vec3, amount: i32) { if amount > 0 && w.work.orbs.len() < MOST_ORBS { w.work.orbs.push((at, amount)) } }
+
+/// Whether a box touches a player's.
+fn Guest.touches(g: Guest, low: mctile.Vec3, high: mctile.Vec3) -> bool {
+    g.at.x - 0.3 < high.x && g.at.x + 0.3 > low.x && g.at.y < high.y && g.at.y + g.height > low.y && g.at.z - 0.3 < high.z && g.at.z + 0.3 > low.z
+}
+
+fn Guest.body(g: Guest) -> mctile.Body {
+    mctile.Body {
+        id: g.id, uid: g.uid, at: g.at, eyes: mctile.Vec3 { x: g.at.x, y: g.at.y + g.eye, z: g.at.z }, width: 0.6f32, height: g.height.to_f32(),
+        player: true, creative: g.creative, spectator: g.spectator,
+    }
+}
+
+/// `isWithinBlockInteractionRange`: whether the block is as near to the eyes as they can reach, and `more`.
+pub fn Guest.can_use(g: Guest, p: mctile.Pos, more: f64) -> bool {
+    let range = g.reach + more
+    let dx = beyond(g.at.x, p.x.to_f64())
+    let dy = beyond(g.at.y + g.eye, p.y.to_f64())
+    let dz = beyond(g.at.z, p.z.to_f64())
+    dx * dx + dy * dy + dz * dz < range * range
+}
+
+fn cooked_from(d: mcdata.Dataset, g: mcitem.ItemRules, station: mctile.Kind, input: mcslot.ItemStack) -> Option<mctile.Cooked> {
+    let found: Option<u32> = match station {
+        .Furnace => mcitem.match_smelting(d, g.items, g.recipes, input),
+        .BlastFurnace => mcitem.match_blasting(d, g.items, g.recipes, input),
+        .Smoker => mcitem.match_smoking(d, g.items, g.recipes, input),
+        .Campfire => mcitem.match_campfire(d, g.items, g.recipes, input),
+        _ => .None,
+    }
+    let i = found ?? return .None
+    let result = mcitem.recipe_result(d, g.items, g.recipes, i) ?? return .None
+    let .Some(r) = g.recipes.get(i) else { return .None }
+    .Some(mctile.Cooked { recipe: r.name.clone(), time: mcitem.recipe_cooking_time(g.recipes, i), result })
+}
+
+fn LiveWorld.block_of(w: LiveWorld, p: mcblock.Pos) -> u32 {
+    let .Some(d) = w.work.data else { return 0 }
+    mcdata.state_block_id(d.view(), mcblock.World.state(w, p))
+}
+
+/// The numbers block behaviour asks block entities for.
+fn LiveWorld.tile_number(w: LiveWorld, p: mctile.Pos, what: mcblock.Memory) -> i32 {
+    match what {
+        .ChestViewers => w.tiles.viewers(p),
+        .ShulkerOpen => if w.tiles.get(p) is .Some(e) && e.data is .Shulker(x) && x.view().lid != 0 { 1 } else { 0 },
+        .JukeboxPlaying => if w.tiles.get(p) is .Some(e) && e.data is .Jukebox(x) && x.view().song is .Some(_) { 15 } else { 0 },
+        .TestPowered => if w.tiles.get(p) is .Some(e) && e.data is .Test(x) && x.view().powered { 15 } else { 0 },
+        .Bees => if w.tiles.get(p) is .Some(e) && e.data is .Hive(x) { x.view().bees.len().to_i32() } else { 0 },
+        // Minecarts are entities.
+        .MinecartSignal => 0,
+        .ComparatorOutput | .ContainerSignal | .VibrationFrequency | .JukeboxSignal | .LecternSignal | .CommandSuccess | .BookshelfSlot | .CreakingSignal | .ShelfItems => w.tiles.signal(p),
+    }
+}
+
+/// `BlockItem.updateBlockStateFromTag`: the properties the item in use carries (`minecraft:block_state`).
+fn LiveWorld.placed_state(w: LiveWorld, state: u32) -> u32 {
+    let .Some(d) = w.work.data else { return state }
+    let .Some(stack) = w.work.placing else { return state }
+    let .Some(.BlockState(list)) = mcitem.component_of(stack, mcitem.C_BLOCK_STATE) else { return state }
+    let out = state
+    let block = mcdata.state_block_id(d.view(), state)
+    for x in list {
+        for k in 0..mcdata.block_property_count(d.view(), block).to_u16() {
+            if mcdata.block_property_name(d.view(), block, k) != x.name { continue }
+            if mcdata.block_property_parse(d.view(), block, k, x.value) is .Some(v) { out = mcdata.state_with(d.view(), out, k, v) ?? out }
+        }
+    }
+    out
+}
+
+/// `updateCustomBlockEntityTag` and `updateBlockEntityComponents`: the block entity just placed takes over what the item holds.
+fn LiveWorld.load_placed(mut w: LiveWorld, p: mctile.Pos) {
+    let placing = std.mem.take(mut w.work.placing)
+    let data = std.mem.take(mut w.work.data)
+    if placing is .Some(stack) && data is .Some(d) {
+        let operator = w.work.placer_is_operator
+        let _ = w.tiles.edit(p, { e =>
+            if mcitem.component_of(stack, C_BLOCK_ENTITY_DATA) is .Some(.BlockEntityData(x)) {
+                if x.kind == e.kind.id() && (operator || !(e.kind is .CommandBlock | .Lectern | .Sign | .HangingSign | .MobSpawner | .TrialSpawner)) {
+                    let quiet = mctile.Problems.new()
+                    if x.data.tag() is .Compound(c) { e.load_custom(c, d.view(), mut quiet) }
+                }
+            }
+            e.apply_components(stack)
+        })
+        w.mark_chunk(block_at(p))
+    }
+    w.work.data = data
+    w.work.placing = placing
+}
+
+const C_BLOCK_ENTITY_DATA: i32 = 63
+
+/// How many layers an item adds to a composter, by the level's random numbers.
+fn LiveWorld.compost_with(mut w: LiveWorld, state: u32, stack: mcslot.ItemStack) -> Option<i32> {
+    let r = mcitem.Rand.legacy_state(w.seed)
+    let .Some(d) = w.work.data else { return .None }
+    let .Some(k) = w.work.kit else { return .None }
+    let layers = k.view().fuel.compost(d.view(), k.view().rules, stack, state.to_i32(), mut r)
+    w.seed = r.a
+    layers
+}

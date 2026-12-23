@@ -1,0 +1,148 @@
+// The configuration phase, after vanilla's ServerConfigurationPacketListenerImpl: brand, server
+// links, features, then one task at a time until the client joins the world.
+namespace bmc
+
+/// `startConfiguration`: the opening packets and the first task.
+pub fn start_configuration(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    c.state = .Configuration
+    c.alive_ms = x.now_ms
+    for frame in x.host.config.opening { c.send_frame(frame) }
+    c.start_task(mut x, .KnownPacks)
+}
+
+priv fn Conn.start_task(mut c: Conn, mut x: Ctx, task: ConfigTask) needs { mccrypt.AesNative } {
+    c.task = task
+    match task {
+        .KnownPacks => c.send_frame(x.host.config.offer),
+        .CodeOfConduct => {
+            let n = x.host.conducts.len()
+            if n == 0 { return c.start_task(mut x, .ResourcePack) }
+            let i = conduct_for(x.host.conducts, c.info.language)
+            c.send_frame(x.host.conducts[i].frame)
+        },
+        .ResourcePack => match x.host.resource_pack {
+            .Some(pack) => c.send_frame(pack.frame),
+            .None => c.start_task(mut x, .JoinWorld),
+        },
+        .JoinWorld => {
+            c.finish_ms = x.now_ms
+            c.send(mut x.enc, mcdata.PACKET_CONFIGURATION_CLIENTBOUND_FINISH_CONFIGURATION.to_i32(), b"")
+        },
+    }
+}
+
+/// The text for `language`, then `en_us`, then the first one.
+priv fn conduct_for(all: [Conduct], language: str) -> u64 {
+    let want = language.lower()
+    let english: u64 = 0
+    for i in 0..all.len() {
+        if all[i].language == want { return i }
+        if all[i].language == "en_us" { english = i }
+    }
+    english
+}
+
+/// Ends `task` if it is the current one. Vanilla throws otherwise, on the server thread, which
+/// reads as a packet error to the client.
+priv fn Conn.finish_task(mut c: Conn, mut x: Ctx, task: ConfigTask) -> bool needs { mccrypt.AesNative } {
+    if c.task == task { return true }
+    c.kick(mut x.enc, "disconnect.packetError")
+    false
+}
+
+/// A configuration packet.
+pub fn on_configuration_packet(mut c: Conn, mut x: Ctx, packet: mcwire.Packet) needs { mccrypt.AesNative } {
+    let p = mcproto.decode_configuration_serverbound(packet.id, packet.payload) catch {
+        e => {
+            c.bad_packet(mut x.enc, e)
+            return
+        },
+    }
+    match move p {
+        .ClientInformation(info) => c.info = info,
+        .KeepAlive(k) => {
+            if c.alive_pending && k.challenge == c.alive_ms.to_i64() {
+                c.alive_pending = false
+                c.latency_ms = average_latency(c.latency_ms, x.now_ms - c.alive_ms)
+            } else {
+                c.kick(mut x.enc, "disconnect.timeout")
+            }
+        },
+        .CookieResponse(_) => c.kick(mut x.enc, "multiplayer.disconnect.unexpected_query_response"),
+        .SelectKnownPacks(s) => {
+            if !c.finish_task(mut x, .KnownPacks) { return }
+            let n = x.host.config.full.len()
+            let knows = knows_core_pack(s.packs)
+            for i in 0..n {
+                if knows { c.send_frame(x.host.config.known[i]) } else { c.send_frame(x.host.config.full[i]) }
+            }
+            c.send_frame(x.host.config.tags)
+            c.start_task(mut x, .CodeOfConduct)
+        },
+        .AcceptCodeOfConduct(_) => {
+            if c.finish_task(mut x, .CodeOfConduct) { c.start_task(mut x, .ResourcePack) }
+        },
+        .ResourcePack(r) => {
+            if r.action is .Declined && x.host.resource_pack is .Some(pack) && pack.required {
+                c.kick(mut x.enc, "multiplayer.requiredTexturePrompt.disconnect")
+                return
+            }
+            if r.action is .Accepted | .Downloaded { return }
+            if c.finish_task(mut x, .ResourcePack) { c.start_task(mut x, .JoinWorld) }
+        },
+        .FinishConfiguration(_) => {
+            if c.finish_task(mut x, .JoinWorld) { join(mut c, mut x) }
+        },
+        .CustomPayload(_) | .Pong(_) | .CustomClickAction(_) => {},
+    }
+}
+
+/// Whether the client accepted exactly the packs offered, so it has their registries already.
+priv fn knows_core_pack(packs: [mcproto.KnownPack]) -> bool {
+    packs.len() == 1 && packs[0].namespace_name == "minecraft" && packs[0].id == "core" && packs[0].version == GAME_VERSION
+}
+
+/// `handleConfigurationFinished`: the outbound protocol is play from here on, also for a refusal.
+priv fn join(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    c.state = .Play
+    if x.playing(c.uuid()) is .Some(_) {
+        c.kick(mut x.enc, "multiplayer.disconnect.duplicate_login")
+        return
+    }
+    if refusal(x, c) is .Some(message) {
+        c.disconnect(mut x.enc, message)
+        return
+    }
+    x.online.push(OnlinePlayer { conn: c.id, id: c.uuid(), name: c.profile.name.clone(), listing: c.info.allows_listing })
+    x.status_json = ""
+    x.events.push(.Joined(JoinInfo {
+        conn: c.id,
+        profile: c.profile.clone(),
+        info: c.info.clone(),
+        latency_ms: c.latency_ms,
+        transferred: c.transferred,
+        ip: c.ip.clone(),
+    }))
+}
+
+/// A play packet, decoded here and handled by the tick.
+pub fn on_play_packet(mut c: Conn, mut x: Ctx, packet: mcwire.Packet) needs { mccrypt.AesNative } {
+    let p = mcproto.decode_play_serverbound(packet.id, packet.payload) catch {
+        e => {
+            c.bad_packet(mut x.enc, e)
+            return
+        },
+    }
+    if p is .ClientInformation(info) {
+        for player in mut x.online {
+            if player.conn == c.id { player.listing = info.allows_listing }
+        }
+    }
+    x.play_room -= 1
+    x.events.push(.Packet(PlayDelivery { conn: c.id, packet: p, at_ms: x.now_ms }))
+}
+
+/// Vanilla's running latency: three parts old, one part new.
+pub fn average_latency(old: i32, sample_ms: u64) -> i32 {
+    ((old.to_i64() * 3 + sample_ms.to_i64()) / 4).to_i32()
+}

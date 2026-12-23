@@ -1,0 +1,139 @@
+// The world's spawn point: choosing it in a new world, and finding a place near it for a player.
+namespace mctravel
+
+/// `getRespawnData`: the world's spawn point as it counts now. Outside the border it is the border's middle.
+pub fn world_spawn<G: Game>(g: G) -> Spawn {
+    let s = Game.spawn(g)
+    let b = Game.border_of(g, s.dim)
+    if b.holds_block(s.pos) { return s }
+    let (x, z) = (mcphys.floor(b.center_x), mcphys.floor(b.center_z))
+    Spawn { pos: mcblock.pos(x, Game.height(g, s.dim, .MotionBlocking, x, z), z), ..s }
+}
+
+/// Whether a box collision shape covers the whole top of its block (`Block.isFaceFull(shape, UP)`).
+fn covers_top<G: Game>(g: G, dim: u8, p: mcblock.Pos) -> bool {
+    let info = Game.info_at(g, dim, p.x, p.y, p.z)
+    if (info.flags & mcphys.BLOCK_FULL_CUBE) != 0 { return true }
+    let shape = mcphys.collision_shape_of(land_of(g, dim), info, p.x, p.y, p.z, mcphys.Mover.empty())
+    let t = Game.shapes(g)
+    if t.is_empty_shape(shape) || info.offset_x != 0.0 || info.offset_z != 0.0 { return false }
+    // Shapes are made of sixteenths.
+    let seen: [u16; 16] = [0; 16]
+    for k in t.box_start(shape)..t.box_end(shape) {
+        let b = t.box(k)
+        if b.max_y < 1.0 - SAME { continue }
+        for x in 0u64..16 {
+            for z in 0u16..16 {
+                let (mx, mz) = ((x.to_f64() + 0.5) / 16.0, (z.to_f64() + 0.5) / 16.0)
+                if mx > b.min_x && mx < b.max_x && mz > b.min_z && mz < b.max_z { seen[x] |= 1u16 << z }
+            }
+        }
+    }
+    for row in seen { if row != 0xffff { return false } }
+    true
+}
+
+/// `PlayerSpawnFinder.getLevelRespawnPos`: the block a player stands in on this column, none where that is water, or where
+/// there is no ground.
+pub fn column_place<G: Game>(g: G, dim: u8, x: i32, z: i32) -> Option<mcblock.Pos> {
+    let d = Game.dimension(g, dim)
+    let top = if d.ceiling { d.spawn_height } else { Game.height(g, dim, .MotionBlocking, x, z) - 1 }
+    if top < d.min_y { return .None }
+    let surface = Game.height(g, dim, .WorldSurface, x, z) - 1
+    if surface <= top && surface > Game.height(g, dim, .OceanFloor, x, z) - 1 { return .None }
+    let y = top + 1
+    while y >= d.min_y {
+        let p = mcblock.pos(x, y, z)
+        if Game.blocks(g).fluid(Game.state_at(g, dim, p)) != 0 { return .None }
+        if covers_top(g, dim, p) { return .Some(p.above()) }
+        y -= 1
+    }
+    .None
+}
+
+/// `noCollisionNoLiquid`: a player has room in this block, without water or lava.
+fn has_room<G: Game>(g: G, dim: u8, p: mcblock.Pos) -> bool {
+    let box = body(floor_of(p), PLAYER_WIDTH, PLAYER_HEIGHT)
+    if !free_of_blocks(g, dim, box, mcphys.Mover.empty()) { return false }
+    // The box is narrower than the block, and reaches into the one above.
+    if Game.blocks(g).is(Game.state_at(g, dim, p), mcblock.F_LIQUID) || Game.blocks(g).is(Game.state_at(g, dim, p.above()), mcblock.F_LIQUID) { return false }
+    !Game.entity_in(g, dim, box)
+}
+
+/// `fixupSpawnHeight`: up until there is room, then down as far as there is.
+fn fit_height<G: Game>(g: G, dim: u8, p: mcblock.Pos) -> mcblock.Pos {
+    let d = Game.dimension(g, dim)
+    let at = p
+    while at.y < d.max_y && !has_room(g, dim, at) { at.y += 1 }
+    at.y -= 1
+    while at.y > d.min_y && has_room(g, dim, at) { at.y -= 1 }
+    at.above()
+}
+
+/// A search for a place near a spawn point (`PlayerSpawnFinder`), which can wait for chunks between its steps.
+@derive(Copy)
+pub struct Search {
+    pub dim: u8,
+    /// Where it began.
+    pub from: mcblock.Pos,
+    columns: mcentity.SpawnSearch,
+    /// Neither survival nor creative: only the height is looked for, or nothing.
+    mode: u8,
+}
+
+/// Begins a search near `from`.
+pub fn Search.new<G: Game>(mut g: G, dim: u8, from: mcblock.Pos) -> Search {
+    let mode = Game.default_mode(g)
+    let radius = mcentity.search_radius(Game.rule_of(g, .RespawnRadius), Game.border_of(g, dim).distance(from.x.to_f64(), from.z.to_f64()))
+    let offset = if mode < 2 { Game.random_i32(mut g, mcentity.candidate_count(radius)) } else { 0 }
+    Search { dim, from, columns: mcentity.SpawnSearch.new(from.x, from.y, from.z, radius, offset), mode }
+}
+
+/// Goes on with it. None while a chunk is missing: call it again with the same search.
+pub fn Search.go<G: Game>(mut s: Search, mut g: G) -> Option<mcblock.Pos> {
+    if s.mode == 3 { return .Some(s.from) }
+    if s.mode == 2 { return if Game.ready(mut g, s.dim, s.from, s.from) { .Some(fit_height(g, s.dim, s.from)) } else { .None } }
+    loop {
+        let before = s.columns
+        let c = s.columns.next()
+        let column = mcblock.pos(c.x, s.from.y, c.z)
+        if !Game.ready(mut g, s.dim, column, column) {
+            s.columns = before
+            return .None
+        }
+        if c.last { return .Some(fit_height(g, s.dim, s.from)) }
+        if column_place(g, s.dim, c.x, c.z) is .Some(p) { if has_room(g, s.dim, p) { return .Some(p) } }
+    }
+}
+
+/// `PlayerSpawnFinder.getSpawnPosInChunk`.
+priv fn chunk_place<G: Game>(g: G, dim: u8, cx: i32, cz: i32) -> Option<mcblock.Pos> {
+    for x in cx * 16..cx * 16 + 16 {
+        for z in cz * 16..cz * 16 + 16 { if column_place(g, dim, x, z) is .Some(p) { return .Some(p) } }
+    }
+    .None
+}
+
+/// `MinecraftServer.setInitialSpawn`: the spawn point of a new world, found around the chunk `cx`, `cz` the generator
+/// begins in (`getOrigin`). None while chunks are missing. The bonus chest is `mcfeat`'s feature `bonus_chest` there.
+pub fn first_spawn<G: Game>(mut g: G, dim: u8, cx: i32, cz: i32) -> Option<Spawn> {
+    let d = Game.dimension(g, dim)
+    let (bx, bz) = (cx * 16 + 8, cz * 16 + 8)
+    if !Game.ready(mut g, dim, mcblock.pos(bx, 0, bz), mcblock.pos(bx, 0, bz)) { return .None }
+    let height = if d.spawn_height < d.min_y { Game.height(g, dim, .WorldSurface, bx, bz) } else { d.spawn_height }
+    let (x, z, dx, dz) = (0i32, 0i32, 0i32, -1i32)
+    for _ in 0..121 {
+        // The way round eleven by eleven chunks never leaves them.
+        let low = mcblock.pos((cx + x) * 16, 0, (cz + z) * 16)
+        if !Game.ready(mut g, dim, low, low.off(15, 0, 15)) { return .None }
+        if chunk_place(g, dim, cx + x, cz + z) is .Some(p) { return .Some(Spawn { dim, pos: p }) }
+        if x == z || x < 0 && x == -z || x > 0 && x == 1 - z {
+            let old = dx
+            dx = -dz
+            dz = old
+        }
+        x += dx
+        z += dz
+    }
+    .Some(Spawn { dim, pos: mcblock.pos(bx, height, bz) })
+}

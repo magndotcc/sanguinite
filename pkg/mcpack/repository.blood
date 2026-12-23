@@ -1,0 +1,361 @@
+// Ported from Calcite (MIT) pack/repository.calx: vanilla's `PackRepository`, the packs there are,
+// and `configurePackRepository`, which picks those a starting server loads.
+namespace mcpack
+
+/// Where a pack comes from, vanilla's `PackSource`.
+@derive(Copy, Eq)
+pub enum Source {
+    /// Vanilla's own pack.
+    BuiltIn
+    /// One of vanilla's feature packs. It loads only if it's asked for, or if the world has its feature.
+    Feature
+    /// The world's `datapacks` folder.
+    World
+}
+
+/// Where a pack's files are.
+enum Place {
+    /// In `vanilla.pack`.
+    Vanilla
+    /// In the folder at this path.
+    Folder(str)
+    /// In the zip file at this path.
+    Zipped(str)
+}
+
+/// A pack that was found.
+pub struct Found {
+    /// Its name, such as `vanilla` or `file/pack.zip`.
+    pub id: str
+    pub source: Source
+    pub meta: PackMeta
+    place: Place
+    // Read when it was found, and used by the first `Resources.open`.
+    mcmeta: Option<Vec<u8>>
+    zip: Option<Zip>
+}
+
+/// The packs there are, by name in Java's order.
+pub struct Repository {
+    pub packs: Vec<Found>
+}
+
+/// How the packs of a starting server are picked.
+pub struct Setup {
+    /// The packs on and off: from `level.dat`, or for a new world from server.properties.
+    pub config: mcanvil.DataPacks
+    /// The world's feature flags, a bit for each of `mcanvil.feature_names`.
+    pub features: u32
+    /// Whether the world is new. Then packs may turn on any feature.
+    pub init: bool
+    /// Whether the server started with `--safeMode`: only vanilla's pack loads.
+    pub safe: bool
+}
+
+/// The packs picked.
+pub struct Selection {
+    /// Those that load, as places in `Repository.packs`, the bottom one first.
+    pub order: Vec<u64>
+    /// What `level.dat` saves: those that load, in order, and every other pack as off.
+    pub packs: mcanvil.DataPacks
+    /// The world's feature flags from now on.
+    pub features: u32
+}
+
+/// Whether only vanilla's own pack loads. Then the server uses `bmc.dat` as it is, and nothing
+/// else of this package.
+pub fn Selection.is_vanilla(s: Selection, r: Repository) -> bool {
+    s.order.len() == 1 && r.packs[s.order[0]].source is .BuiltIn
+}
+
+/// Vanilla's own packs. Their metadata never changes, so no file is read for it.
+fn own_packs() -> Vec<Found> {
+    let out: Vec<Found> = [own_pack("vanilla", .BuiltIn, mcanvil.VANILLA_FEATURES)]
+    let names = mcanvil.feature_names()
+    for i in 0..names.len() {
+        // Each feature but vanilla's has a pack of the same name.
+        let bit = 1u32 << i.to_u32()
+        if bit & mcanvil.VANILLA_FEATURES == 0 { out.push(own_pack(names[i], .Feature, bit)) }
+    }
+    out
+}
+
+fn own_pack(id: str, source: Source, features: u32) -> Found {
+    let description = mctext.Component.translatable("dataPack.$id.description", [])
+    let meta = PackMeta { description, compatibility: .Compatible, features, overlays: [] }
+    Found { id: id.clone(), source, meta, place: .Vanilla, mcmeta: .None, zip: .None }
+}
+
+/// Finds the packs, as `PackRepository.reload` does: vanilla's own, and those in the world's folder
+/// `datapacks`, which is made if it's missing. `allow` says where links may lead.
+pub fn Repository.find(datapacks: str, mut allow: mcanvil.AllowList, mut logs: Vec<mcanvil.LogLine>) -> Repository needs { std.sys.Fs } {
+    let packs = own_packs()
+    find_in_folder(datapacks, mut allow, mut packs, mut logs)
+    packs.sort_by { a, b => mccoll.string_cmp(a.id, b.id) }
+    Repository { packs }
+}
+
+/// Vanilla's own packs alone, without a look at the disk.
+pub fn Repository.vanilla() -> Repository {
+    let packs = own_packs()
+    packs.sort_by { a, b => mccoll.string_cmp(a.id, b.id) }
+    Repository { packs }
+}
+
+fn find_in_folder(folder: str, mut allow: mcanvil.AllowList, mut packs: Vec<Found>, mut logs: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    if mcanvil.make_dirs_safe(folder) is .Err(why) {
+        logs.push(warn("Failed to list packs in $folder\n$why"))
+        return
+    }
+    let names = match listed(folder) {
+        .Ok(n) => n,
+        .Err(e) => {
+            logs.push(warn("Failed to list packs in $folder\n${mcanvil.fs_exception(e, folder)}"))
+            return
+        },
+    }
+    for name in names {
+        let content = mcanvil.path_join(folder, name)
+        match detect(content, mut allow, mut logs) {
+            .Ok(.Nothing) => logs.push(mcanvil.LogLine.info(mctext.to_utf8("Found non-pack entry '$content', ignoring"))),
+            .Ok(.Refused(why)) => logs.push(warn("Ignoring potential pack entry: $why")),
+            .Ok(.Folder(path)) => add_folder("file/$name", path, mut packs, mut logs),
+            .Ok(.Zipped(path)) => add_zip("file/$name", path, mut packs, mut logs),
+            .Err(why) => logs.push(warn("Failed to read properties of '$content', ignoring\n$why")),
+        }
+    }
+}
+
+/// The names in a folder. Java gives them in the order the system does, which is any order: here
+/// they're sorted.
+fn listed(folder: str) -> Result<Vec<str>, std.sys.IoError> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { e => return .Err(e) }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    .Ok(names)
+}
+
+enum Detected {
+    Nothing
+    /// A link where it may not lead, or a folder with one in it.
+    Refused(str)
+    /// A pack in a folder, where it really is.
+    Folder(str)
+    Zipped(str)
+}
+
+/// What is at `content`, as `PackDetector.detectPackResources` tells, or the exception.
+fn detect(content: str, mut allow: mcanvil.AllowList, mut logs: Vec<mcanvil.LogLine>) -> Result<Detected, str> needs { std.sys.Fs } {
+    let kind = mcanvil.fs_kind(content) ?? return .Ok(.Nothing)
+    let target = content.clone()
+    if kind is .Symlink {
+        // Vanilla takes the link's text as a path from where the server runs, not from the link.
+        target = std.sys.Fs.read_link(content) catch { e => return .Err(mcanvil.fs_exception(e, content)) }
+        if !allow.matches(target, mut logs) {
+            return .Ok(.Refused(mcanvil.symlink_refusal(content, [mcanvil.Forbidden { link: content.clone(), target }])))
+        }
+        let there = std.sys.Fs.lstat(target) catch { e => return .Err(mcanvil.fs_exception(e, target)) }
+        kind = there.kind
+    }
+    match kind {
+        .Dir => {
+            let found: Vec<mcanvil.Forbidden> = []
+            forbidden_links(target, 0, mut allow, mut found, mut logs)?
+            if !found.is_empty() { return .Ok(.Refused(mcanvil.symlink_refusal(target, found.view_of()))) }
+            if mcanvil.fs_is_file(mcanvil.path_join(target, "pack.mcmeta")) { .Ok(.Folder(target)) } else { .Ok(.Nothing) }
+        },
+        .File => if target.ends_with(".zip") && mcanvil.base_path(target) != "" { .Ok(.Zipped(target)) } else { .Ok(.Nothing) },
+        _ => .Ok(.Nothing),
+    }
+}
+
+/// How deep folders in a pack are walked.
+const DEEPEST: u64 = 256
+/// The most files a pack in a folder may have.
+const MOST_FILES: u64 = 262_144
+
+// The links under `dir` that `allow` refuses, as `DirectoryValidator.validateKnownDirectory` walks it.
+fn forbidden_links(dir: str, depth: u64, mut allow: mcanvil.AllowList, mut found: Vec<mcanvil.Forbidden>, mut logs: Vec<mcanvil.LogLine>) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > DEEPEST { return .Err("java.io.IOException: Folders are nested too deep: $dir") }
+    let entries = std.sys.Fs.list(dir) catch { e => return .Err(mcanvil.fs_exception(e, dir)) }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.kind is .File { continue }
+        let path = mcanvil.path_join(dir, e.name)
+        match mcanvil.fs_kind(path) {
+            .Some(.Dir) => forbidden_links(path, depth + 1, mut allow, mut found, mut logs)?,
+            .Some(.Symlink) => {
+                let target = std.sys.Fs.read_link(path) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+                if !allow.matches(target, mut logs) { found.push(mcanvil.Forbidden { link: path, target }) }
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+/// Reads a file of a pack in a folder: a regular file, of no more than `most` bytes.
+fn read_file(path: str, most: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let got = std.sys.Fs.read_regular_bounded(path, most) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+    .Ok(got.into_vec())
+}
+
+/// The largest single file read from a pack in a folder.
+const MAX_FILE: u64 = 268_435_456
+
+fn add_folder(id: str, path: str, mut packs: Vec<Found>, mut logs: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    let mcmeta = match read_file(mcanvil.path_join(path, "pack.mcmeta"), MAX_JSON) {
+        .Ok(b) => b,
+        .Err(why) => {
+            logs.push(warn("Failed to read pack $id metadata\n$why"))
+            return
+        },
+    }
+    if PackMeta.read(id, .Some(mcmeta.clone()), mut logs) is .Some(meta) {
+        packs.push(Found { id: id.clone(), source: .World, meta: meta.clone(), place: .Folder(path.clone()), mcmeta: .Some(mcmeta), zip: .None })
+    }
+}
+
+fn open_zip(path: str) -> Result<Zip, str> needs { std.sys.Fs } {
+    let bytes = read_file(path, MAX_ZIP)?
+    Zip.open(move bytes)
+}
+
+fn add_zip(id: str, path: str, mut packs: Vec<Found>, mut logs: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    let zip = match open_zip(path) {
+        .Ok(z) => z,
+        .Err(why) => {
+            logs.push(mcanvil.LogLine.error(mctext.to_utf8("Failed to open pack $path\n$why")))
+            logs.push(warn("Missing metadata in pack $id"))
+            return
+        },
+    }
+    let mcmeta: Option<Vec<u8>> = .None
+    if zip.find("pack.mcmeta") is .Some(i) {
+        match zip.read(i) {
+            .Ok(b) => { mcmeta = .Some(b) },
+            .Err(why) => {
+                logs.push(warn("Failed to read pack $id metadata\n$why"))
+                return
+            },
+        }
+    }
+    if PackMeta.read(id, mcmeta, mut logs) is .Some(meta) {
+        packs.push(Found { id: id.clone(), source: .World, meta: meta.clone(), place: .Zipped(path.clone()), mcmeta, zip: .Some(zip) })
+    }
+}
+
+/// The place of the pack called `id`.
+pub fn Repository.index(r: Repository, id: str) -> Option<u64> {
+    for i in 0..r.packs.len() { if r.packs[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn has_name(names: Vec<str>, id: str) -> bool {
+    for n in names { if n == id { return true } }
+    false
+}
+
+/// Picks the packs a starting server loads, as `MinecraftServer.configurePackRepository` does, with
+/// its lines.
+pub fn Repository.configure(r: Repository, setup: Setup, mut logs: Vec<mcanvil.LogLine>) -> Selection {
+    let forced: u32 = if setup.init { 0 } else { setup.features }
+    let allowed: u32 = if setup.init { all_features() } else { setup.features }
+    if setup.safe { return r.selection(["vanilla"], forced, false, mut logs) }
+    // The first `enabled` of each pack counts, as in vanilla's `LinkedHashSet`.
+    let chosen: Vec<bool> = std.Vec.filled(r.packs.len(), false)
+    let order: Vec<u64> = []
+    for id in setup.config.enabled {
+        match r.index(id) {
+            .Some(i) => if !chosen[i] {
+                chosen[i] = true
+                order.push(i)
+            },
+            .None => logs.push(warn("Missing data pack $id")),
+        }
+    }
+    for i in 0..r.packs.len() {
+        let p = r.packs[i]
+        if has_name(setup.config.disabled, p.id) { continue }
+        let lacks = p.meta.features & ~allowed
+        if !chosen[i] {
+            if p.source is .Feature { continue }
+            if lacks == 0 {
+                logs.push(mcanvil.LogLine.info(mctext.to_utf8("Found new data pack ${p.id}, loading it automatically")))
+                chosen[i] = true
+                order.push(i)
+            } else {
+                logs.push(mcanvil.LogLine.info(mctext.to_utf8("Found new data pack ${p.id}, but can't load it due to missing features ${flag_names(lacks)}")))
+            }
+        } else if lacks != 0 {
+            logs.push(warn("Pack ${p.id} requires features ${flag_names(lacks)} that are not enabled for this world, disabling pack."))
+            chosen[i] = false
+        }
+    }
+    let names: Vec<str> = []
+    for i in order { if chosen[i] { names.push(r.packs[i].id.clone()) } }
+    if names.is_empty() {
+        logs.push(mcanvil.LogLine.info("No datapacks selected, forcing vanilla"))
+        names.push("vanilla")
+    }
+    r.selection(names, forced, true, mut logs)
+}
+
+/// The packs `names` pick, as `/reload` and `/datapack` load them: those there, in that order, and
+/// every other pack off. The world keeps the features it had: `Selection.features` is only what
+/// these packs give.
+pub fn Repository.reselect(r: Repository, names: Vec<str>) -> Selection {
+    let unlogged: Vec<mcanvil.LogLine> = []
+    r.selection(names, 0, true, mut unlogged)
+}
+
+/// What `/reload` loads after the packs were found again, as `ReloadCommand.discoverNewPacks` has it:
+/// the packs that were on, `current`, then each new one that isn't in `disabled`, which is
+/// `level.dat`'s. A pack that is gone is left out.
+pub fn Repository.with_new(r: Repository, current: Vec<str>, disabled: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for n in current { if r.index(n) is .Some(_) { names.push(n.clone()) } }
+    for p in r.packs {
+        if !has_name(disabled, p.id) && !has_name(names, p.id) { names.push(p.id.clone()) }
+    }
+    names
+}
+
+fn all_features() -> u32 { (1u32 << mcanvil.feature_names().len().to_u32()) - 1 }
+
+/// The names of `features`, as `FeatureFlags.printMissingFlags` writes them.
+pub fn flag_names(features: u32) -> str { std.text.join(mcanvil.feature_ids(features), ", ") }
+
+// `configureRepositoryWithSelection` and `enableForcedFeaturePacks`: the packs called `names`, then
+// each feature pack that gives a feature of `forced` that those don't.
+fn Repository.selection(r: Repository, names: Vec<str>, forced: u32, off: bool, mut logs: Vec<mcanvil.LogLine>) -> Selection {
+    let order: Vec<u64> = []
+    let features = forced
+    let missing = forced
+    for n in names {
+        if r.index(n) is .Some(i) {
+            order.push(i)
+            missing &= ~r.packs[i].meta.features
+        }
+    }
+    for i in 0..r.packs.len() {
+        let p = r.packs[i]
+        let gives = p.meta.features
+        if p.source is .Feature && gives & missing != 0 && gives & ~forced == 0 {
+            order.push(i)
+            logs.push(mcanvil.LogLine.info("Found feature pack ('${p.id}') for requested feature, forcing to enabled"))
+            missing &= ~gives
+        }
+    }
+    let on: Vec<bool> = std.Vec.filled(r.packs.len(), false)
+    let enabled: Vec<str> = []
+    for i in order {
+        on[i] = true
+        enabled.push(r.packs[i].id.clone())
+        features |= r.packs[i].meta.features
+    }
+    let disabled: Vec<str> = []
+    if off { for i in 0..r.packs.len() { if !on[i] { disabled.push(r.packs[i].id.clone()) } } }
+    Selection { order, packs: mcanvil.DataPacks { enabled, disabled }, features }
+}

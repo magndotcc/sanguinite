@@ -1,0 +1,466 @@
+// Ported from Calcite (MIT): the runs of world/light.calx, vanilla's `runLightUpdates`.
+namespace mcworld
+
+/// Working sections kept between runs.
+priv const LIGHT_WORK_KEPT: u64 = 256
+
+/// Spreads all light that is due and shows it to readers. Returns how many steps it took, the
+/// same number as vanilla.
+pub fn LightEngine.run<C: LightChunks>(mut e: LightEngine, chunks: C) -> i32 {
+    if !e.has_work() && e.changed.len() == 0 { return 0 }
+    light_checks_drain(mut e.checks, mut e.work.checks)
+    let count = light_run_kind(mut e, chunks, 0)
+    if e.sky { count += light_run_kind(mut e, chunks, 1) }
+    light_end_work(mut e)
+    light_settle(mut e)
+    light_show(mut e)
+    count.to_i32()
+}
+
+priv fn light_run_kind<C: LightChunks>(mut e: LightEngine, chunks: C, kind: u64) -> u64 {
+    if e.work.checks.len() == 0 && e.kinds[kind].pending.len() == 0 { return 0 }
+    // Sections already worked on keep their classes and take in the other kind's levels.
+    for w in 0..e.work.slots.len() {
+        light_load_levels(e.layers[e.work.slots[w].to_u64() * 2 + kind], mut e.hot.cells.items.slice_mut(w * 4096, w * 4096 + 4096), false)
+    }
+    light_take_pending(mut e, chunks, kind)
+    for i in 0..e.work.checks.len() {
+        let node = e.work.checks[i]
+        if kind == 0 { light_check_block(mut e, chunks, node) } else { light_check_sky(mut e, chunks, node) }
+    }
+    let count: u64 = 0
+    loop {
+        light_queue_room(mut e.hot.increase, LIGHT_STEP_ROOM)
+        light_queue_room(mut e.hot.decrease, LIGHT_STEP_ROOM)
+        let v = light_view(e.tables, e.work, kind)
+        count += light_spread_decrease(
+            mut e.hot.cells,
+            mut e.hot.marks,
+            mut e.hot.decrease.ring,
+            mut e.hot.increase.ring,
+            v,
+            mut e.hot.decrease.head,
+            mut e.hot.decrease.tail,
+            e.hot.increase.head,
+            mut e.hot.increase.tail,
+        )
+        if e.hot.decrease.head == e.hot.decrease.tail { break }
+        count += light_help(mut e, chunks, kind, false)
+    }
+    loop {
+        light_queue_room(mut e.hot.increase, LIGHT_STEP_ROOM)
+        let v = light_view(e.tables, e.work, kind)
+        count += light_spread_increase(
+            mut e.hot.cells,
+            mut e.hot.marks,
+            mut e.hot.increase.ring,
+            v,
+            mut e.hot.increase.head,
+            mut e.hot.increase.tail,
+        )
+        if e.hot.increase.head == e.hot.increase.tail { break }
+        count += light_help(mut e, chunks, kind, true)
+    }
+    for w in 0..e.work.slots.len() {
+        let mask = e.hot.marks[w]
+        if mask == 0 { continue }
+        e.hot.marks[w] = 0
+        let s = e.work.slots[w].to_u64()
+        light_store_levels(mut e.layers[s * 2 + kind], e.hot.cells.view_of()[w * 4096..w * 4096 + 4096], mut e.work.spare)
+        let info = e.slot_info[s]
+        let c = info.column.to_u64()
+        let x = e.columns[c].x
+        let z = e.columns[c].z
+        light_note(mut e, x, info.y, z, mask, kind == 1)
+    }
+    count
+}
+
+priv fn light_view(t: LightTables, w: LightWork, kind: u64) -> LightView {
+    LightView {
+        next: w.next.view_of(),
+        gap: if kind == 0 { w.no_glow.view_of()[0..0] } else { w.gap.view_of() },
+        lit: w.lit.view_of(),
+        cost: t.cost.view_of(),
+        emit: if kind == 0 { t.emit.view_of() } else { w.no_glow.view_of() },
+        faces: t.faces.view_of(),
+        pair: t.pair.view_of(),
+        edge: w.edge.view_of(),
+        around: w.around.view_of(),
+    }
+}
+
+/// Makes slot `s` a working section, reading its blocks and its light, and returns its place.
+priv fn light_open<C: LightChunks>(mut e: LightEngine, chunks: C, s: u64, kind: u64) -> u64 {
+    let info = e.slot_info[s]
+    if info.work != LIGHT_UNKNOWN { return info.work.to_u64() }
+    let w: u64 = e.work.slots.len()
+    e.slot_info[s].work = w.to_u32()
+    e.work.slots.push(s.to_u32())
+    e.hot.marks.push(0)
+    let c = info.column.to_u64()
+    let end = (w + 1) * 4096
+    if e.hot.cells.len() < end {
+        e.hot.cells.reserve(4096)
+        for _ in 0..4096u64 { e.hot.cells.push(0) }
+    }
+    let cells = e.hot.cells.items.slice_mut(w * 4096, end)
+    match chunks.light_chunk(e.columns[c].x, e.columns[c].z) {
+        .None => light_fill_cells(mut cells, LIGHT_CLASS_OPAQUE << 4),
+        .Some(chunk) => {
+            let i = info.y - e.min_section
+            if i < 0 || i >= e.sections || chunk.section_only_air(i.to_u64()) {
+                light_fill_cells(mut cells, 0)
+            } else {
+                light_load_classes(e.tables, chunk.sections[i.to_u64()].blocks, mut cells)
+            }
+        },
+    }
+    light_load_levels(e.layers[s * 2 + kind], mut cells, true)
+    e.work.lit.push(if (e.columns[c].flags & LIGHT_COL_ON) != 0 { 15 } else { 0 })
+    let below = light_slot(e, c, info.y - 1)
+    e.work.gap.push(if below == LIGHT_NO_SLOT && info.y - 1 >= e.lowest { 1 } else { 0 })
+    for d in 0..6u64 {
+        let n = light_beside(e, c, info.y, d)
+        if n == LIGHT_NO_SLOT {
+            e.work.next.push(LIGHT_NONE)
+            continue
+        }
+        let other = e.slot_info[n.to_u64()].work
+        e.work.next.push(other)
+        if other != LIGHT_UNKNOWN { e.work.next[other.to_u64() * 6 + (d ^ 1)] = w.to_u32() }
+    }
+    w
+}
+
+/// The slot next to section `y` of column `c` in direction `d`.
+priv fn light_beside(e: LightEngine, c: u64, y: i32, d: u64) -> u32 {
+    if d == 0 { return light_slot(e, c, y - 1) }
+    if d == 1 { return light_slot(e, c, y + 1) }
+    let n = e.columns[c].next[d - 2]
+    if n == LIGHT_NO_SLOT { return LIGHT_NO_SLOT }
+    light_slot(e, n.to_u64(), y)
+}
+
+/// Queues what was found before the run.
+priv fn light_take_pending<C: LightChunks>(mut e: LightEngine, chunks: C, kind: u64) {
+    let pending = std.mem.take(mut e.kinds[kind].pending)
+    let entries = std.mem.take(mut e.kinds[kind].entries)
+    let at: u64 = 0
+    light_queue_room(mut e.hot.increase, entries.len())
+    for p in pending {
+        let s = light_slot_at(e, p.x, p.y, p.z)
+        if s != LIGHT_NO_SLOT {
+            let base = light_open(mut e, chunks, s.to_u64(), kind) << 24
+            for i in at..at + p.count {
+                let q = e.hot.increase.tail & (e.hot.increase.ring.len() - 1)
+                e.hot.increase.ring[q] = base | entries[i].to_u64()
+                e.hot.increase.tail += 1
+            }
+        }
+        at += p.count
+    }
+    pending.clear()
+    entries.clear()
+    e.kinds[kind].pending = pending
+    e.kinds[kind].entries = entries
+}
+
+/// Makes the first entry of a queue one the loops can handle, or handles it here.
+priv fn light_help<C: LightChunks>(mut e: LightEngine, chunks: C, kind: u64, increase: bool) -> u64 {
+    let entry = if increase {
+        e.hot.increase.ring[e.hot.increase.head & (e.hot.increase.ring.len() - 1)]
+    } else {
+        e.hot.decrease.ring[e.hot.decrease.head & (e.hot.decrease.ring.len() - 1)]
+    }
+    let at = entry >> 12
+    let w = at >> 12
+    let idx = at & 4095
+    let info = e.slot_info[e.work.slots[w].to_u64()]
+    let c = info.column.to_u64()
+    let cross = (entry >> 4) & 63 & e.work.edge[idx].to_u64()
+    for d in 0..6u64 {
+        if ((cross >> d) & 1) == 0 || e.work.next[w * 6 + d] != LIGHT_UNKNOWN { continue }
+        let n = light_beside(e, c, info.y, d)
+        if n == LIGHT_NO_SLOT { e.work.next[w * 6 + d] = LIGHT_NONE } else { let _ = light_open(mut e, chunks, n.to_u64(), kind) }
+    }
+    if kind == 0 || idx >= 256 || (cross & 60) == 0 || e.work.gap[w] == 0 { return 0 }
+    light_step_over_gap(mut e, chunks, entry, increase)
+    if increase { e.hot.increase.head += 1 } else { e.hot.decrease.head += 1 }
+    1
+}
+
+/// Handles a sky entry on the bottom rim of a section with nothing stored below it, though the
+/// columns beside it may have sections there: light goes down their sides at once.
+priv fn light_step_over_gap<C: LightChunks>(mut e: LightEngine, chunks: C, entry: u64, increase: bool) {
+    let at = entry >> 12
+    let w = at >> 12
+    let idx = at & 4095
+    let level = entry & 15
+    let info = e.slot_info[e.work.slots[w].to_u64()]
+    let c = info.column.to_u64()
+    let empty: i32 = 0
+    while info.y - empty - 1 >= e.lowest && light_slot(e, c, info.y - empty - 1) == LIGHT_NO_SLOT { empty += 1 }
+    let cell = e.hot.cells[at]
+    if increase && (cell & 15).to_u64() != level {
+        if (entry & LIGHT_FROM_GLOW) == 0 || (cell & 15).to_u64() > level { return }
+        light_put_level(mut e, at, level)
+    }
+    let from: u64 = if (entry & LIGHT_FROM_AIR) != 0 { 0 } else { e.tables.faces[(cell >> 4).to_u64()].to_u64() << 6 }
+    for d in 0..6u64 {
+        if ((entry >> (d + 4)) & 1) == 0 { continue }
+        let to = at.wrapping_add(LIGHT_STEP[d])
+        let crossed = ((e.work.edge[idx].to_u64() >> d) & 1) != 0
+        if crossed {
+            let n = e.work.next[w * 6 + d]
+            if n == LIGHT_NONE { continue }
+            to = (n.to_u64() << 12) + idx.wrapping_add(LIGHT_CROSS[d])
+        }
+        let there = e.hot.cells[to]
+        let old = (there & 15).to_u64()
+        let back = LIGHT_ALL_WAYS & ~(16u64 << (d ^ 1))
+        let new: u64 = 0
+        if increase {
+            let class = (there >> 4).to_u64()
+            let cost = e.tables.cost[class].to_u64()
+            if old + 1 >= level || old + cost >= level { continue }
+            if ((e.tables.pair[from | e.tables.faces[class].to_u64()].to_u64() >> d) & 1) != 0 { continue }
+            new = level - cost
+            light_put_level(mut e, to, new)
+            if new > 1 { light_queue_push(mut e.hot.increase, to, back | new) }
+        } else {
+            if old == 0 { continue }
+            if old >= level {
+                light_queue_push(mut e.hot.increase, to, (16u64 << (d ^ 1)) | old)
+                continue
+            }
+            light_put_level(mut e, to, 0)
+            light_queue_push(mut e.hot.decrease, to, back | old)
+        }
+        if !crossed || d < 2 || empty == 0 { continue }
+        let side = e.columns[c].next[d - 2]
+        if side == LIGHT_NO_SLOT { continue }
+        for k in 1..=empty {
+            let s = light_slot(e, side.to_u64(), info.y - k)
+            if s == LIGHT_NO_SLOT { continue }
+            let base = light_open(mut e, chunks, s.to_u64(), 1) << 12
+            for y in 0..16u64 {
+                let deep = base | ((15 - y) << 8) | (to & 255)
+                light_put_level(mut e, deep, new)
+                if increase {
+                    if new > 1 { light_queue_push(mut e.hot.increase, deep, back | LIGHT_FROM_AIR | new) }
+                } else {
+                    light_queue_push(mut e.hot.decrease, deep, back | old)
+                }
+            }
+        }
+    }
+}
+
+priv fn light_put_level(mut e: LightEngine, at: u64, level: u64) {
+    e.hot.cells[at] = (e.hot.cells[at] & 0xfff0) | level.to_u16()
+    e.hot.marks[at >> 12] |= e.work.around[at & 4095]
+}
+
+priv fn light_check_block<C: LightChunks>(mut e: LightEngine, chunks: C, node: u64) {
+    let x = light_node_x(node)
+    let y = light_node_y(node)
+    let z = light_node_z(node)
+    let s = light_slot_at(e, x >> 4, y >> 4, z >> 4)
+    if s == LIGHT_NO_SLOT { return }
+    let w = light_open(mut e, chunks, s.to_u64(), 0)
+    let at = (w << 12) | light_cell_index((x & 15).to_u64(), (y & 15).to_u64(), (z & 15).to_u64())
+    let cell = e.hot.cells[at]
+    let old = (cell & 15).to_u64()
+    let glow = (e.tables.emit[(cell >> 4).to_u64()] & e.work.lit[w]).to_u64()
+    if glow < old {
+        light_put_level(mut e, at, 0)
+        light_queue_push(mut e.hot.decrease, at, LIGHT_ALL_WAYS | old)
+    } else {
+        light_queue_push(mut e.hot.decrease, at, LIGHT_ALL_WAYS | 1)
+    }
+    if glow > 0 { light_queue_push(mut e.hot.increase, at, LIGHT_ALL_WAYS | LIGHT_FROM_GLOW | glow) }
+}
+
+/// Lowest sky source at world `x`, `z`, or `missing` when the chunk is not there.
+priv fn light_lowest_source(e: LightEngine, x: i32, z: i32, missing: i32) -> i32 {
+    let .Some(c) = light_column(e, x >> 4, z >> 4) else { return missing }
+    if (e.columns[c].flags & LIGHT_COL_CHUNK) == 0 { return missing }
+    e.columns[c].sources.lowest_y(x, z)
+}
+
+/// Flags of a sky source: full level, every way but up.
+priv const LIGHT_SKY_ENTRY: u64 = 1008 - 32 + 15
+
+priv fn light_check_sky<C: LightChunks>(mut e: LightEngine, chunks: C, node: u64) {
+    let x = light_node_x(node)
+    let y = light_node_y(node)
+    let z = light_node_z(node)
+    let .Some(c) = light_column(e, x >> 4, z >> 4) else { return }
+    let lowest = if (e.columns[c].flags & LIGHT_COL_ON) != 0 { light_lowest_source(e, x, z, i32.MAX) } else { i32.MAX }
+    let col = (((z & 15) << 4) | (x & 15)).to_u64()
+    if lowest != i32.MAX && e.lowest != i32.MAX {
+        light_close_below(mut e, chunks, c, col, lowest)
+        light_open_above(mut e, chunks, c, col, x, z, lowest)
+    }
+    let s = light_slot(e, c, y >> 4)
+    if s == LIGHT_NO_SLOT { return }
+    let at = (light_open(mut e, chunks, s.to_u64(), 1) << 12) | ((y & 15).to_u64() << 8) | col
+    if y >= lowest {
+        light_queue_push(mut e.hot.decrease, at, LIGHT_SKY_ENTRY)
+        light_queue_push(mut e.hot.increase, at, LIGHT_SKY_ENTRY)
+        return
+    }
+    let old = (e.hot.cells[at] & 15).to_u64()
+    if old > 0 {
+        light_put_level(mut e, at, 0)
+        light_queue_push(mut e.hot.decrease, at, LIGHT_ALL_WAYS | old)
+    } else {
+        light_queue_push(mut e.hot.decrease, at, LIGHT_ALL_WAYS | 1)
+    }
+}
+
+/// Takes the sky sources of a column away below `lowest`.
+priv fn light_close_below<C: LightChunks>(mut e: LightEngine, chunks: C, c: u64, col: u64, lowest: i32) {
+    if lowest <= e.lowest * 16 { return }
+    let y = lowest - 1
+    while (y >> 4) >= e.lowest {
+        let s = light_slot(e, c, y >> 4)
+        let bottom = (y >> 4) * 16
+        if s != LIGHT_NO_SLOT {
+            let base = light_open(mut e, chunks, s.to_u64(), 1) << 12
+            while y >= bottom {
+                let at = base | ((y & 15).to_u64() << 8) | col
+                if (e.hot.cells[at] & 15) != 15 { return }
+                light_put_level(mut e, at, 0)
+                light_queue_push(mut e.hot.decrease, at, if y == lowest - 1 { LIGHT_ALL_WAYS | 15 } else { LIGHT_SKY_ENTRY })
+                y -= 1
+            }
+        }
+        y = bottom - 1
+    }
+}
+
+/// Makes the blocks of a column sky sources from `lowest` up.
+priv fn light_open_above<C: LightChunks>(mut e: LightEngine, chunks: C, c: u64, col: u64, x: i32, z: i32, lowest: i32) {
+    let near = light_lowest_source(e, x - 1, z, i32.MIN)
+    let other = light_lowest_source(e, x + 1, z, i32.MIN)
+    if other > near { near = other }
+    other = light_lowest_source(e, x, z - 1, i32.MIN)
+    if other > near { near = other }
+    other = light_lowest_source(e, x, z + 1, i32.MIN)
+    if other > near { near = other }
+    let y = if lowest > e.lowest * 16 { lowest } else { e.lowest * 16 }
+    let top = light_top(e, c)
+    if top == e.lowest { return }
+    while (y >> 4) < top {
+        let s = light_slot(e, c, y >> 4)
+        let next = ((y >> 4) + 1) * 16
+        if s != LIGHT_NO_SLOT {
+            let base = light_open(mut e, chunks, s.to_u64(), 1) << 12
+            while y < next {
+                let at = base | ((y & 15).to_u64() << 8) | col
+                if (e.hot.cells[at] & 15) == 15 { return }
+                light_put_level(mut e, at, 15)
+                if y < near || y == lowest { light_queue_push(mut e.hot.increase, at, LIGHT_SKY_ENTRY) }
+                y += 1
+            }
+        }
+        y = next
+    }
+}
+
+/// Lets go of the run's working sections, keeping some of their room.
+priv fn light_end_work(mut e: LightEngine) {
+    for s in e.work.slots { e.slot_info[s.to_u64()].work = LIGHT_UNKNOWN }
+    e.work.slots.clear()
+    e.hot.marks.clear()
+    e.work.next.clear()
+    e.work.gap.clear()
+    e.work.lit.clear()
+    e.work.checks.clear()
+    if e.hot.cells.len() > LIGHT_WORK_KEPT * 4096 { e.hot.cells = [] }
+    if e.hot.increase.ring.len() > 65536 { e.hot.increase = light_queue_new() }
+    if e.hot.decrease.ring.len() > 65536 { e.hot.decrease = light_queue_new() }
+}
+
+/// Removes sections that went and takes in light handed over, `markNewInconsistencies`.
+priv fn light_settle(mut e: LightEngine) {
+    if e.leaving.len() != 0 {
+        let leaving = std.mem.take(mut e.leaving)
+        for s32 in leaving {
+            let s = s32.to_u64()
+            if !e.slot_info[s].leaving { continue }
+            let c = e.slot_info[s].column.to_u64()
+            let y = e.slot_info[s].y
+            let keep = (e.columns[c].flags & LIGHT_COL_KEEP) != 0
+            let key = light_section_key(e.columns[c].x, y, e.columns[c].z)
+            for kind in 0..(if e.sky { 2u64 } else { 1u64 }) {
+                let layer = std.mem.replace(mut e.layers[s * 2 + kind], LightLayer.filled(0))
+                if e.kinds[kind].queued.index_of_opt(key) is .Some(i) {
+                    if !keep {
+                        let _ = e.kinds[kind].queued.remove(key)
+                    } else {
+                        let items = e.kinds[kind].queued.values_view_mut()
+                        if items[i].taken {
+                            items[i].layer = layer
+                            items[i].taken = false
+                        }
+                    }
+                } else if keep {
+                    e.kinds[kind].queued.insert(key, LightQueued { layer, taken: false })
+                } else if layer.data.len() != 0 && e.work.spare.len() < 256 {
+                    e.work.spare.push(layer.data)
+                }
+            }
+            e.slots[c * e.rows + (y - e.min_section + 2).to_u64()] = LIGHT_NO_SLOT
+            e.slot_info[s].leaving = false
+            for kind in 0..2u64 {
+                if e.seen[s * 2 + kind] == LIGHT_SEEN_NOW { e.changed.push(s * 2 + kind) }
+                e.seen[s * 2 + kind] = LIGHT_SEEN_NONE
+            }
+            e.free_slots.push(s32)
+        }
+        for s32 in leaving {
+            let c = e.slot_info[s32.to_u64()].column.to_u64()
+            let top = light_top(e, c)
+            if e.columns[c].top != i32.MIN && light_slot(e, c, top - 1) == LIGHT_NO_SLOT {
+                while top > e.lowest && light_slot(e, c, top - 1) == LIGHT_NO_SLOT { top -= 1 }
+                e.columns[c].top = if top > e.lowest { top } else { i32.MIN }
+            }
+        }
+        // Shown before the column may go.
+        light_show(mut e)
+        for s32 in leaving {
+            let c = e.slot_info[s32.to_u64()].column.to_u64()
+            light_drop_column(mut e, c)
+        }
+        leaving.clear()
+        e.leaving = leaving
+    }
+    for kind in 0..2u64 {
+        if !e.kinds[kind].unsettled { continue }
+        e.kinds[kind].unsettled = false
+        let i = e.kinds[kind].queued.len()
+        while i > 0 {
+            i -= 1
+            let key = e.kinds[kind].queued.keys_view()[i]
+            let s = light_slot_at(e, light_key_x(key), light_key_y(key), light_key_z(key))
+            if s == LIGHT_NO_SLOT { continue }
+            if e.kinds[kind].queued.remove(key) is .Some(q) {
+                if !q.taken { e.layers[s.to_u64() * 2 + kind] = q.layer }
+            }
+        }
+    }
+}
+
+/// Shows readers the light as it is now, vanilla's `swapSectionMap`.
+priv fn light_show(mut e: LightEngine) {
+    for at in e.changed {
+        if e.seen[at] == LIGHT_SEEN_OLD { e.before[at] = LightLayer.filled(0) }
+        e.seen[at] = LIGHT_SEEN_NOW
+        let c = e.slot_info[at / 2].column.to_u64()
+        e.columns[c].seen_top = e.columns[c].top
+    }
+    e.changed.clear()
+}

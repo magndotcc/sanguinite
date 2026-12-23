@@ -1,0 +1,836 @@
+// Ported from Calcite (MIT): the storage of world/light.calx, vanilla's `LevelLightEngine`,
+// `LayerLightSectionStorage` and `SkyLightSectionStorage`.
+namespace mcworld
+
+/// No light storage in this section.
+priv const LIGHT_NO_SLOT: u32 = 0xffff_ffff
+/// Column flags: its light is on, its layers are kept when their section goes, its chunk is there.
+priv const LIGHT_COL_ON: u8 = 1
+priv const LIGHT_COL_KEEP: u8 = 2
+priv const LIGHT_COL_CHUNK: u8 = 4
+/// The section holds blocks; the low bits count neighbours that do.
+priv const LIGHT_HAS_BLOCKS: u8 = 32
+/// What readers see of a layer: the layer itself, the copy kept from before, or nothing yet.
+priv const LIGHT_SEEN_NOW: u8 = 0
+priv const LIGHT_SEEN_OLD: u8 = 1
+priv const LIGHT_SEEN_NONE: u8 = 2
+
+/// One column of light sections.
+priv struct LightColumn {
+    x: i32
+    z: i32
+    flags: u8
+    /// One above the highest sky section, or `i32.MIN` for none; and the same as readers see it.
+    top: i32
+    seen_top: i32
+    /// Columns north, south, west and east.
+    next: [u32; 4]
+    sources: SkySources
+}
+
+/// One section with light storage, shared by both kinds of light.
+@derive(Copy)
+priv struct LightSlot {
+    column: u32
+    /// Section Y.
+    y: i32
+    /// Its last block or neighbour went; it goes too when the next run ends.
+    leaving: bool
+    /// Place among the working sections of the current run.
+    work: u32
+}
+
+/// Light for a section handed over from a save, or kept from a section that went.
+priv struct LightQueued {
+    layer: LightLayer
+    /// The section took the layer in already and the entry only names it.
+    taken: bool
+}
+
+/// Entries queued before a run, `count` of them for one section.
+@derive(Copy)
+priv struct LightPending {
+    x: i32
+    y: i32
+    z: i32
+    count: u64
+}
+
+/// What one kind of light keeps beside its layers.
+priv struct LightKind {
+    queued: Map<u64, LightQueued>
+    /// Sections came, went or were handed light since the last run.
+    unsettled: bool
+    pending: Vec<LightPending>
+    entries: Vec<u32>
+}
+
+/// A section whose light changed for players: the light packet of its chunk is due.
+@derive(Copy, Eq, Ord, Hash)
+pub struct LightChange {
+    pub x: i32
+    pub z: i32
+    pub y: i32
+    pub sky: bool
+}
+
+/// What the spreading loops write, apart from what they only read.
+priv struct LightHot {
+    /// 4096 cells a working section, see light_spread.blood.
+    cells: Vec<u16>
+    /// Sections around each working section that its changes touch.
+    marks: Vec<u32>
+    increase: LightQueue
+    decrease: LightQueue
+}
+
+/// Scratch space of a run, kept to be used again.
+priv struct LightWork {
+    slots: Vec<u32>
+    next: Vec<u32>
+    gap: Vec<u8>
+    lit: Vec<u8>
+    checks: Vec<u64>
+    spare: Vec<Vec<u8>>
+    edge: Vec<u8>
+    around: Vec<u32>
+    no_glow: Vec<u8>
+}
+
+/// Block and sky light of one dimension, vanilla's `LevelLightEngine` to the nibble.
+///
+/// Tell it of chunks with `add_chunk` and `set_sources`, of sections with `set_section_empty`,
+/// light new chunks with `set_enabled` and `propagate`, tell it of set blocks with `block_set`,
+/// then `run`. Readers see the light of the last run.
+pub struct LightEngine {
+    priv tables: LightTables
+    priv min_y: i32
+    priv min_section: i32
+    priv sections: i32
+    /// Rows of a column: the sections, one above and below for light, and one more for counting.
+    priv rows: u64
+    priv sky: bool
+    priv index: Map<u64, u32>
+    priv columns: Vec<LightColumn>
+    priv free_columns: Vec<u32>
+    priv states: Vec<u8>
+    priv slots: Vec<u32>
+    priv slot_info: Vec<LightSlot>
+    priv free_slots: Vec<u32>
+    /// Two per slot: block light, then sky light. `before` and `seen` say what readers get.
+    priv layers: Vec<LightLayer>
+    priv before: Vec<LightLayer>
+    priv seen: Vec<u8>
+    priv changed: Vec<u64>
+    priv leaving: Vec<u32>
+    /// Lowest section that ever had storage.
+    priv lowest: i32
+    priv kinds: Vec<LightKind>
+    priv checks: LightChecks
+    priv work: LightWork
+    priv hot: LightHot
+    priv changes: Set<LightChange>
+}
+
+/// An engine without chunks for a world of `height` blocks from `min_y`, with sky light or not.
+pub fn LightEngine.new(min_y: i32, height: i32, sky: bool, move tables: LightTables) -> LightEngine {
+    let sections = height / 16
+    let kinds: Vec<LightKind> = Vec.with_capacity(2)
+    for _ in 0..2u64 {
+        kinds.push(LightKind { queued: Map.new(), unsettled: false, pending: [], entries: [] })
+    }
+    LightEngine {
+        tables,
+        min_y,
+        min_section: min_y >> 4,
+        sections,
+        rows: (sections + 4).to_u64(),
+        sky,
+        index: Map.new(),
+        columns: [],
+        free_columns: [],
+        states: [],
+        slots: [],
+        slot_info: [],
+        free_slots: [],
+        layers: [],
+        before: [],
+        seen: [],
+        changed: [],
+        leaving: [],
+        lowest: i32.MAX,
+        kinds,
+        checks: light_checks_new(),
+        hot: LightHot { cells: [], marks: [], increase: light_queue_new(), decrease: light_queue_new() },
+        work: LightWork {
+            slots: [],
+            next: [],
+            gap: [],
+            lit: [],
+            checks: [],
+            spare: [],
+            edge: light_edge_table(),
+            around: light_around_table(),
+            no_glow: Vec.filled(4096, 0u8),
+        },
+        changes: Set.new(),
+    }
+}
+
+/// The tables the engine was made with.
+pub fn LightEngine.tables_view(e: LightEngine) -> view LightTables { e.tables }
+
+// ---- columns and slots ----------------------------------------------------------------------
+
+priv fn light_column(e: LightEngine, x: i32, z: i32) -> Option<u64> {
+    match e.index.lookup(chunk_key(x, z)) {
+        .Some(c) => .Some(c.to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn light_make_column(mut e: LightEngine, x: i32, z: i32) -> u64 {
+    if light_column(e, x, z) is .Some(c) { return c }
+    let fresh = LightColumn {
+        x,
+        z,
+        flags: 0,
+        top: i32.MIN,
+        seen_top: i32.MIN,
+        next: [LIGHT_NO_SLOT; 4],
+        sources: SkySources { floor: e.min_y - 1, lowest: [] },
+    }
+    let c: u64 = e.columns.len()
+    if e.free_columns.try_pop() is .Some(free) {
+        c = free.to_u64()
+        e.columns[c] = fresh
+    } else {
+        e.columns.push(fresh)
+        for _ in 0..e.rows {
+            e.states.push(0)
+            e.slots.push(LIGHT_NO_SLOT)
+        }
+    }
+    e.index.insert(chunk_key(x, z), c.to_u32())
+    for d in 0..4u64 {
+        let dx: i32 = if d == 2 { -1 } else if d == 3 { 1 } else { 0 }
+        let dz: i32 = if d == 0 { -1 } else if d == 1 { 1 } else { 0 }
+        if light_column(e, x + dx, z + dz) is .Some(n) {
+            e.columns[c].next[d] = n.to_u32()
+            e.columns[n].next[d ^ 1] = c.to_u32()
+        }
+    }
+    c
+}
+
+/// Lets go of a column that holds nothing any more.
+priv fn light_drop_column(mut e: LightEngine, c: u64) {
+    if e.columns[c].flags != 0 { return }
+    for r in 0..e.rows {
+        if e.states[c * e.rows + r] != 0 || e.slots[c * e.rows + r] != LIGHT_NO_SLOT { return }
+    }
+    let key = chunk_key(e.columns[c].x, e.columns[c].z)
+    if !e.index.contains(key) { return }
+    e.index.remove(key)
+    for d in 0..4u64 {
+        let n = e.columns[c].next[d]
+        if n != LIGHT_NO_SLOT { e.columns[n.to_u64()].next[d ^ 1] = LIGHT_NO_SLOT }
+    }
+    e.free_columns.push(c.to_u32())
+}
+
+/// The slot of section `y` in column `c`, or `LIGHT_NO_SLOT`.
+@inline
+priv fn light_slot(e: LightEngine, c: u64, y: i32) -> u32 {
+    let row = y - e.min_section + 2
+    if row < 0 || row.to_u64() >= e.rows { return LIGHT_NO_SLOT }
+    e.slots[c * e.rows + row.to_u64()]
+}
+
+priv fn light_slot_at(e: LightEngine, x: i32, y: i32, z: i32) -> u32 {
+    match light_column(e, x, z) {
+        .Some(c) => light_slot(e, c, y),
+        .None => LIGHT_NO_SLOT,
+    }
+}
+
+priv fn light_top(e: LightEngine, c: u64) -> i32 {
+    let t = e.columns[c].top
+    if t == i32.MIN { e.lowest } else { t }
+}
+
+/// Key of a section for the queued layers.
+priv fn light_section_key(x: i32, y: i32, z: i32) -> u64 {
+    ((x.to_i64().to_u64() & 0x3f_ffff) << 42) | ((z.to_i64().to_u64() & 0x3f_ffff) << 20) | (y.to_i64().to_u64() & 0xf_ffff)
+}
+
+priv fn light_key_x(k: u64) -> i32 { (k.to_i64() >> 42).to_i32() }
+priv fn light_key_y(k: u64) -> i32 { ((k << 44).to_i64() >> 44).to_i32() }
+priv fn light_key_z(k: u64) -> i32 { ((k << 22).to_i64() >> 42).to_i32() }
+
+/// Keeps the layer as readers see it before it is written to outside a run.
+priv fn light_touch(mut e: LightEngine, at: u64) {
+    if e.seen[at] != LIGHT_SEEN_NOW { return }
+    e.before[at] = e.layers[at].clone()
+    e.seen[at] = LIGHT_SEEN_OLD
+    e.changed.push(at)
+}
+
+priv fn light_note(mut e: LightEngine, x: i32, y: i32, z: i32, mask: u32, sky: bool) {
+    let m = mask
+    while m != 0 {
+        let k = m.trailing_zeros().to_i32()
+        m &= m - 1
+        let _ = e.changes.insert(LightChange { x: x + k % 3 - 1, z: z + (k / 3) % 3 - 1, y: y + k / 9 - 1, sky })
+    }
+}
+
+/// Gives section `y` of column `c` its light storage.
+priv fn light_start_section(mut e: LightEngine, c: u64, y: i32) {
+    let place = c * e.rows + (y - e.min_section + 2).to_u64()
+    let had = e.slots[place]
+    if had != LIGHT_NO_SLOT {
+        e.slot_info[had.to_u64()].leaving = false
+        return
+    }
+    let info = LightSlot { column: c.to_u32(), y, leaving: false, work: LIGHT_UNKNOWN }
+    let s: u64 = e.slot_info.len()
+    let fresh = true
+    if e.free_slots.try_pop() is .Some(free) {
+        s = free.to_u64()
+        e.slot_info[s] = info
+        fresh = false
+    } else {
+        e.slot_info.push(info)
+    }
+    let x = e.columns[c].x
+    let z = e.columns[c].z
+    for kind in 0..2u64 {
+        let layer = if kind == 1 && !e.sky { LightLayer.filled(0) } else { light_first_layer(mut e, c, x, y, z, kind) }
+        if fresh {
+            e.layers.push(layer)
+            e.before.push(LightLayer.filled(0))
+            e.seen.push(LIGHT_SEEN_NONE)
+        } else {
+            e.layers[s * 2 + kind] = layer
+            e.seen[s * 2 + kind] = LIGHT_SEEN_NONE
+        }
+        e.changed.push(s * 2 + kind)
+        e.kinds[kind].unsettled = true
+        if kind == 0 || e.sky { light_note(mut e, x, y, z, 0x7ff_ffff, kind == 1) }
+    }
+    e.slots[place] = s.to_u32()
+    if e.lowest > y { e.lowest = y }
+    if light_top(e, c) < y + 1 { e.columns[c].top = y + 1 }
+}
+
+/// The layer a new section starts with, `createDataLayer`.
+priv fn light_first_layer(mut e: LightEngine, c: u64, x: i32, y: i32, z: i32, kind: u64) -> LightLayer {
+    let key = light_section_key(x, y, z)
+    if e.kinds[kind].queued.index_of_opt(key) is .Some(i) {
+        let items = e.kinds[kind].queued.values_view_mut()
+        items[i].taken = true
+        return std.mem.replace(mut items[i].layer, LightLayer.filled(0))
+    }
+    if kind == 0 { return LightLayer.filled(0) }
+    let top = light_top(e, c)
+    if top != e.lowest && y < top {
+        for up in y + 1..top {
+            let s = light_slot(e, c, up)
+            if s != LIGHT_NO_SLOT { return light_repeat_first(e.layers[s.to_u64() * 2 + 1]) }
+        }
+    }
+    LightLayer.filled(if (e.columns[c].flags & LIGHT_COL_ON) != 0 { 15 } else { 0 })
+}
+
+// ---- what the world tells ---------------------------------------------------------------------
+
+/// Tells of a chunk that is there now, still without blocks. Its light stays off.
+pub fn LightEngine.add_chunk(mut e: LightEngine, cx: i32, cz: i32) {
+    e.set_sources(cx, cz, SkySources.new(e.min_y))
+}
+
+/// Hands over a chunk's sky sources, worked out by `SkySources.from_chunk` from its blocks, as
+/// vanilla's `initializeLightSources`. The chunk counts as there from now on.
+pub fn LightEngine.set_sources(mut e: LightEngine, cx: i32, cz: i32, move sources: SkySources) {
+    let c = light_make_column(mut e, cx, cz)
+    e.columns[c].flags |= LIGHT_COL_CHUNK
+    e.columns[c].sources = sources
+}
+
+/// The sky sources of a chunk that is there.
+pub fn LightEngine.sources_view(e: LightEngine, cx: i32, cz: i32) -> Option<view SkySources> {
+    match light_column(e, cx, cz) {
+        .Some(c) => if (e.columns[c].flags & LIGHT_COL_CHUNK) != 0 { .Some(e.columns[c].sources) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Tells that a chunk is gone. Its sections go with `set_section_empty`, as in vanilla.
+pub fn LightEngine.remove_chunk(mut e: LightEngine, cx: i32, cz: i32) {
+    let .Some(c) = light_column(e, cx, cz) else { return }
+    e.columns[c].flags &= ~LIGHT_COL_CHUNK
+    e.columns[c].sources = SkySources { floor: e.min_y - 1, lowest: [] }
+    light_drop_column(mut e, c)
+}
+
+/// Tells whether a section holds only air, vanilla's `updateSectionStatus`. Sections outside the
+/// world by more than one are ignored.
+pub fn LightEngine.set_section_empty(mut e: LightEngine, cx: i32, sy: i32, cz: i32, empty: bool) {
+    let row = sy - e.min_section + 2
+    if row < 1 || row > e.sections + 2 { return }
+    let r = row.to_u64()
+    let had: u8 = match light_column(e, cx, cz) {
+        .Some(c) => e.states[c * e.rows + r],
+        .None => 0,
+    }
+    if ((had & LIGHT_HAS_BLOCKS) == 0) == empty { return }
+    let near: [u64; 9] = [0; 9]
+    for k in 0..9u64 {
+        near[k] = light_make_column(mut e, cx + (k / 3).to_i32() - 1, cz + (k % 3).to_i32() - 1)
+    }
+    light_put_state(mut e, near[4], r, had ^ LIGHT_HAS_BLOCKS)
+    for kx in 0..3u64 {
+        for ky in 0..3u64 {
+            for kz in 0..3u64 {
+                if kx == 1 && ky == 1 && kz == 1 { continue }
+                let c = near[kx * 3 + kz]
+                let old = e.states[c * e.rows + r + ky - 1]
+                light_put_state(mut e, c, r + ky - 1, if empty { old - 1 } else { old + 1 })
+            }
+        }
+    }
+}
+
+priv fn light_put_state(mut e: LightEngine, c: u64, row: u64, state: u8) {
+    let at = c * e.rows + row
+    let old = e.states[at]
+    e.states[at] = state
+    if state != 0 {
+        if old == 0 { light_start_section(mut e, c, row.to_i32() + e.min_section - 2) }
+    } else if old != 0 {
+        let s = e.slots[at]
+        if s != LIGHT_NO_SLOT && !e.slot_info[s.to_u64()].leaving {
+            e.slot_info[s.to_u64()].leaving = true
+            e.leaving.push(s)
+        }
+        e.kinds[0].unsettled = true
+        e.kinds[1].unsettled = true
+    }
+}
+
+/// Tells of every section of `c` that is not only air, as a chunk's first light starts.
+pub fn LightEngine.add_sections(mut e: LightEngine, c: Chunk) {
+    for i in 0..c.section_count() {
+        if !c.section_only_air(i) { e.set_section_empty(c.x, e.min_section + i.to_i32(), c.z, false) }
+    }
+}
+
+/// Turns a column's light on or off, vanilla's `setLightEnabled`.
+pub fn LightEngine.set_enabled(mut e: LightEngine, cx: i32, cz: i32, on: bool) {
+    if !on {
+        let .Some(c) = light_column(e, cx, cz) else { return }
+        e.columns[c].flags &= ~LIGHT_COL_ON
+        return
+    }
+    let c = light_make_column(mut e, cx, cz)
+    e.columns[c].flags |= LIGHT_COL_ON
+    if !e.sky { return }
+    let highest = if (e.columns[c].flags & LIGHT_COL_CHUNK) != 0 { e.columns[c].sources.highest_lowest_y() } else { i32.MIN }
+    // Vanilla takes one from the lowest int there is and gets the highest: nothing is filled.
+    if highest == i32.MIN { return }
+    let bottom = ((highest - 1) >> 4) + 1
+    if bottom < e.lowest { bottom = e.lowest }
+    let y = light_top(e, c)
+    while y > bottom {
+        y -= 1
+        let s = light_slot(e, c, y)
+        if s == LIGHT_NO_SLOT { continue }
+        let at = s.to_u64() * 2 + 1
+        light_touch(mut e, at)
+        if e.layers[at].is_empty() { e.layers[at] = LightLayer.filled(15) }
+    }
+}
+
+/// Keeps a column's layers, or not, when their sections go, vanilla's `retainData`.
+pub fn LightEngine.retain(mut e: LightEngine, cx: i32, cz: i32, keep: bool) {
+    if keep {
+        let c = light_make_column(mut e, cx, cz)
+        e.columns[c].flags |= LIGHT_COL_KEEP
+    } else if light_column(e, cx, cz) is .Some(c) {
+        e.columns[c].flags &= ~LIGHT_COL_KEEP
+    }
+}
+
+/// Hands over a section's saved light, or takes back what was handed over with `.None`.
+pub fn LightEngine.queue_layer(mut e: LightEngine, sky: bool, cx: i32, sy: i32, cz: i32, move layer: Option<LightLayer>) {
+    if sky && !e.sky { return }
+    let kind: u64 = if sky { 1 } else { 0 }
+    let key = light_section_key(cx, sy, cz)
+    match move layer {
+        .Some(l) => {
+            e.kinds[kind].queued.insert(key, LightQueued { layer: l, taken: false })
+            e.kinds[kind].unsettled = true
+        },
+        .None => {
+            let _ = e.kinds[kind].queued.remove(key)
+        },
+    }
+}
+
+/// Tells that the light at a block may have changed, vanilla's `checkBlock`.
+pub fn LightEngine.check_block(mut e: LightEngine, x: i32, y: i32, z: i32) {
+    let _ = light_checks_add(mut e.checks, light_node(x, y, z))
+}
+
+/// Tells of a block set in a chunk that is there, after it was set: `c` holds `new` where `old`
+/// was, and `was_empty` says whether the section was only air before.
+pub fn LightEngine.block_set(mut e: LightEngine, c: Chunk, x: i32, y: i32, z: i32, old: u16, new: u16, was_empty: bool) {
+    let i = (y - e.min_y) >> 4
+    if i < 0 || i >= e.sections { return }
+    let is_empty = c.section_only_air(i.to_u64())
+    if is_empty != was_empty { e.set_section_empty(c.x, y >> 4, c.z, is_empty) }
+    if !e.tables.differ(old, new) { return }
+    if light_column(e, c.x, c.z) is .Some(col) && (e.columns[col].flags & LIGHT_COL_CHUNK) != 0 {
+        let _ = e.columns[col].sources.update(c, e.tables, x & 15, y, z & 15)
+    }
+    e.check_block(x, y, z)
+}
+
+// ---- first light of a chunk -------------------------------------------------------------------
+
+/// Turns a column's light on and starts light from its glowing blocks and the sky, vanilla's
+/// `propagateLightSources`. `run` then spreads it. Call it once the eight chunks around have their
+/// sources and sections (`set_sources`, `add_sections`): light does not enter a chunk without them,
+/// and is not sent again when they come later.
+pub fn LightEngine.propagate<C: LightChunks>(mut e: LightEngine, chunks: C, cx: i32, cz: i32) {
+    let c = light_make_column(mut e, cx, cz)
+    e.columns[c].flags |= LIGHT_COL_ON
+    if chunks.light_chunk(cx, cz) is .Some(chunk) { light_start_blocks(mut e, chunk, cx, cz) }
+    if e.sky { light_start_sky(mut e, cx, cz) }
+}
+
+priv fn light_start_blocks(mut e: LightEngine, c: Chunk, cx: i32, cz: i32) {
+    let cells: [u16; 4096] = [0; 4096]
+    for i in 0..c.section_count() {
+        if c.section_only_air(i) || !light_may_glow(e.tables, c.sections[i].blocks) { continue }
+        light_load_classes(e.tables, c.sections[i].blocks, mut cells)
+        let count: u64 = 0
+        for k in 0..4096u64 {
+            let glow = e.tables.emit[(cells[k] >> 4).to_u64()]
+            if glow != 0 {
+                e.kinds[0].entries.push(((k << 12) | LIGHT_ALL_WAYS | LIGHT_FROM_GLOW | glow.to_u64()).to_u32())
+                count += 1
+            }
+        }
+        if count != 0 { e.kinds[0].pending.push(LightPending { x: cx, y: e.min_section + i.to_i32(), z: cz, count }) }
+    }
+}
+
+priv fn light_may_glow(t: LightTables, p: BlockPalette) -> bool {
+    if p.bits == 0 { return t.emit[light_state_class(t, p.single).to_u64()] != 0 }
+    if p.direct { return true }
+    for s in p.palette {
+        if t.emit[light_state_class(t, s).to_u64()] != 0 { return true }
+    }
+    false
+}
+
+/// Lowest source heights of a chunk with the columns around it: `(z + 1) * 18 + x + 1`.
+priv fn light_source_grid(e: LightEngine, c: u64, mut grid: [i32]) {
+    for v in mut grid { v = i32.MIN }
+    if (e.columns[c].flags & LIGHT_COL_CHUNK) != 0 {
+        for i in 0..256u64 { grid[((i >> 4) + 1) * 18 + (i & 15) + 1] = light_source_y(e.columns[c].sources, i) }
+    }
+    for d in 0..4u64 {
+        let n32 = e.columns[c].next[d]
+        if n32 == LIGHT_NO_SLOT { continue }
+        let n = n32.to_u64()
+        if (e.columns[n].flags & LIGHT_COL_CHUNK) == 0 { continue }
+        for k in 0..16u64 {
+            let from = if d == 0 { 240 + k } else if d == 1 { k } else if d == 2 { k * 16 + 15 } else { k * 16 }
+            let to = if d == 0 { k + 1 } else if d == 1 { 17 * 18 + k + 1 } else if d == 2 { (k + 1) * 18 } else { (k + 1) * 18 + 17 }
+            grid[to] = light_source_y(e.columns[n].sources, from)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn light_start_sky(mut e: LightEngine, cx: i32, cz: i32) {
+    let c = light_make_column(mut e, cx, cz)
+    let grid: [i32; 324] = [0; 324]
+    light_source_grid(e, c, mut grid)
+    // Below `open` some column is closed; `busy` is where the highest neighbour starts.
+    let open = i32.MIN
+    let busy = i32.MIN
+    let near: [i32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let g = ((i >> 4) + 1) * 18 + (i & 15) + 1
+        if grid[g] > open { open = grid[g] }
+        let m = grid[g - 18]
+        if grid[g + 18] > m { m = grid[g + 18] }
+        if grid[g - 1] > m { m = grid[g - 1] }
+        if grid[g + 1] > m { m = grid[g + 1] }
+        near[i] = m
+        if m > busy { busy = m }
+    }
+    let sy = light_top(e, c)
+    while sy > e.lowest {
+        sy -= 1
+        let s = light_slot(e, c, sy)
+        if s == LIGHT_NO_SLOT { continue }
+        let at = s.to_u64() * 2 + 1
+        light_touch(mut e, at)
+        let low = sy * 16
+        let high = low + 15
+        if open <= low {
+            // All of it is under the open sky.
+            let page = std.mem.replace(mut e.layers[at], LightLayer { data: [], level: 15, written: true })
+            if page.data.len() != 0 && e.work.spare.len() < 256 { e.work.spare.push(page.data) }
+            if open < low && busy <= low { continue }
+        }
+        let cells: [u16; 4096] = [0; 4096]
+        if open > low { light_load_levels(e.layers[at], mut cells, true) }
+        let wrote = false
+        let below = false
+        let count: u64 = 0
+        for i in 0..256u64 {
+            let g = ((i >> 4) + 1) * 18 + (i & 15) + 1
+            let lowest = grid[g]
+            if lowest > high { continue }
+            wrote = true
+            if lowest < low { below = true }
+            let last = if lowest > low { lowest } else { low }
+            if open > low {
+                for y in last..=high { cells[((y - low).to_u64() << 8) | i] = 15 }
+            }
+            // Only the lowest source and those beside closed blocks shine sideways or down.
+            let y = high
+            if near[i] <= y { y = if near[i] == i32.MIN { i32.MIN } else { near[i] - 1 } }
+            if y < last { y = if last == lowest { last } else { last - 1 } }
+            while y >= last {
+                let ways: u64 = 0
+                if y == lowest { ways |= 16 }
+                if y < grid[g - 18] { ways |= 64 }
+                if y < grid[g + 18] { ways |= 128 }
+                if y < grid[g - 1] { ways |= 256 }
+                if y < grid[g + 1] { ways |= 512 }
+                let k = ((y - low).to_u64() << 8) | i
+                e.kinds[1].entries.push(((k << 12) | ways | 15).to_u32())
+                count += 1
+                y -= 1
+            }
+        }
+        if wrote && open > low { light_store_levels(mut e.layers[at], cells, mut e.work.spare) }
+        if count != 0 { e.kinds[1].pending.push(LightPending { x: cx, y: sy, z: cz, count }) }
+        if !below { break }
+    }
+}
+
+// ---- reading ----------------------------------------------------------------------------------
+
+/// The layer at `at` as readers see it.
+priv fn light_seen_layer(e: LightEngine, at: u64) -> Option<view LightLayer> {
+    let how = e.seen[at]
+    if how == LIGHT_SEEN_NONE { return .None }
+    if how == LIGHT_SEEN_OLD { return .Some(e.before[at]) }
+    .Some(e.layers[at])
+}
+
+/// A section's light, `y` from one below the world's sections to one above: handed-over light
+/// first, then that of the last run, vanilla's `getDataLayerData`.
+pub fn LightEngine.layer(e: LightEngine, sky: bool, cx: i32, sy: i32, cz: i32) -> Option<view LightLayer> {
+    if sky && !e.sky { return .None }
+    let kind: u64 = if sky { 1 } else { 0 }
+    let s = light_slot_at(e, cx, sy, cz)
+    if e.kinds[kind].queued.len() != 0 {
+        if e.kinds[kind].queued.get_view(light_section_key(cx, sy, cz)) is .Some(q) {
+            if !q.taken { return .Some(q.layer) }
+            if s != LIGHT_NO_SLOT { return .Some(e.layers[s.to_u64() * 2 + kind]) }
+        }
+    }
+    if s == LIGHT_NO_SLOT { return .None }
+    light_seen_layer(e, s.to_u64() * 2 + kind)
+}
+
+/// Block or sky light at a block, from the last run. Vanilla packs positions with 12 bits for Y,
+/// so heights past 2047 and -2048 come round again.
+pub fn LightEngine.level(e: LightEngine, sky: bool, x: i32, y0: i32, z: i32) -> u8 {
+    let y = ((y0 & 0xfff) ^ 0x800) - 0x800
+    let place = (((y & 15) << 8) | ((z & 15) << 4) | (x & 15)).to_u64()
+    if !sky {
+        let s = light_slot_at(e, x >> 4, y >> 4, z >> 4)
+        if s == LIGHT_NO_SLOT { return 0 }
+        return match light_seen_layer(e, s.to_u64() * 2) {
+            .Some(l) => l.get(place),
+            .None => 0,
+        }
+    }
+    if !e.sky { return 0 }
+    let .Some(c) = light_column(e, x >> 4, z >> 4) else { return 15 }
+    let top = e.columns[c].seen_top
+    if top == i32.MIN { return 15 }
+    let sy = y >> 4
+    if sy < e.min_section - 1 { sy = e.min_section - 2 }
+    while sy < top {
+        let s = light_slot(e, c, sy)
+        if s != LIGHT_NO_SLOT {
+            if light_seen_layer(e, s.to_u64() * 2 + 1) is .Some(l) {
+                return l.get(if sy == y >> 4 { place } else { place & 255 })
+            }
+        }
+        sy += 1
+    }
+    15
+}
+
+/// Whether a column's light is on.
+pub fn LightEngine.enabled(e: LightEngine, cx: i32, cz: i32) -> bool {
+    match light_column(e, cx, cz) {
+        .Some(c) => (e.columns[c].flags & LIGHT_COL_ON) != 0,
+        .None => false,
+    }
+}
+
+/// Whether `run` has anything to do.
+pub fn LightEngine.has_work(e: LightEngine) -> bool {
+    if e.checks.size != 0 { return true }
+    for k in 0..(if e.sky { 2u64 } else { 1u64 }) {
+        if e.kinds[k].unsettled || e.kinds[k].pending.len() != 0 { return true }
+    }
+    false
+}
+
+/// Moves the sections whose light changed since the last call into `out`, each once.
+pub fn LightEngine.take_changes(mut e: LightEngine, mut out: Vec<LightChange>) {
+    for c in e.changes.items_view() { out.push(c) }
+    e.changes = Set.new()
+}
+
+/// Appends a chunk's whole light as `level_chunk_with_light` and `light_update` send it: four bit
+/// sets (sky, block, empty sky, empty block), then the sky and block layers.
+pub fn LightEngine.write_chunk(e: LightEngine, cx: i32, cz: i32, mut out: std.bytes.Bytes) {
+    light_write(e, cx, cz, [255; 80], mut out)
+}
+
+/// Appends the light of only those sections of a chunk that `changes` names, as vanilla's
+/// `light_update` after a change. `changes` may name other chunks too.
+pub fn LightEngine.write_changed(e: LightEngine, cx: i32, cz: i32, changes: [LightChange], mut out: std.bytes.Bytes) {
+    let wanted: [u8; 80] = [0; 80]
+    for c in changes {
+        let row = c.y - e.min_section + 1
+        if c.x != cx || c.z != cz || row < 0 || row > e.sections + 1 { continue }
+        wanted[(if c.sky { 0u64 } else { 40u64 }) + (row >> 3).to_u64()] |= 1u8 << (row & 7).to_u8()
+    }
+    light_write(e, cx, cz, wanted, mut out)
+}
+
+/// Writes the sections `wanted` has a bit for: 40 bytes for sky light, then 40 for block light.
+priv fn light_write(e: LightEngine, cx: i32, cz: i32, wanted: [u8; 80], mut out: std.bytes.Bytes) {
+    let m = LightMasks.new()
+    let n = (e.sections + 2).to_u64()
+    for i in 0..n {
+        for k in 0..2u64 {
+            if (wanted[k * 40 + (i >> 3)] >> (i & 7).to_u8()) & 1 == 0 { continue }
+            let .Some(l) = e.layer(k == 0, cx, e.min_section - 1 + i.to_i32(), cz) else { continue }
+            m.add(k, i, l.is_empty())
+        }
+    }
+    m.write(mut out)
+    for k in 0..2u64 {
+        wire_varint_u64(mut out, m.counts[k])
+        for i in 0..n {
+            if (m.sets[k * 40 + (i >> 3)] >> (i & 7).to_u8()) & 1 == 0 { continue }
+            let .Some(l) = e.layer(k == 0, cx, e.min_section - 1 + i.to_i32(), cz) else { continue }
+            wire_varint_u64(mut out, LIGHT_SECTION_BYTES)
+            l.push_bytes(mut out)
+        }
+    }
+}
+
+/// Copies a chunk's light into the chunk, border sections included, for saving or for handing the
+/// chunk to another engine. Sections without stored light become `implied`: sky light above the
+/// highest stored section is full, and between stored ones it is that of the lowest layer above.
+pub fn LightEngine.store_chunk(e: LightEngine, mut c: Chunk) {
+    let above = LightSection.new(15).as_implied()
+    for i in 0..c.section_count() + 2 {
+        let row = c.section_count() + 1 - i
+        let y = e.min_section - 1 + row.to_i32()
+        let block = match e.layer(false, c.x, y, c.z) {
+            .Some(l) => light_to_section(l),
+            .None => LightSection.zero().as_implied(),
+        }
+        let _ = c.swap_light(false, row, block)
+        if !e.sky { continue }
+        if e.layer(true, c.x, y, c.z) is .Some(l) {
+            let _ = c.swap_light(true, row, light_to_section(l))
+            above = light_to_section(light_repeat_first(l)).as_implied()
+        } else {
+            let _ = c.swap_light(true, row, above.clone())
+        }
+    }
+}
+
+/// Puts a light section in place and gives the one that was there. Row 0 is just below the world.
+priv fn Chunk.swap_light(mut c: Chunk, sky: bool, row: u64, move l: LightSection) -> LightSection {
+    let n = c.sections.len()
+    if row == 0 {
+        if sky { return std.mem.replace(mut c.border_light.sky_below, l) }
+        return std.mem.replace(mut c.border_light.block_below, l)
+    }
+    if row > n {
+        if sky { return std.mem.replace(mut c.border_light.sky_above, l) }
+        return std.mem.replace(mut c.border_light.block_above, l)
+    }
+    if sky { return std.mem.replace(mut c.sky_light[row - 1], l) }
+    std.mem.replace(mut c.block_light[row - 1], l)
+}
+
+priv fn light_to_section(l: LightLayer) -> LightSection {
+    LightSection { uniform: l.data.len() == 0, level: l.level, data: l.data.clone(), written: l.written, implied: false }
+}
+
+/// Hands over the light a chunk came with, `store_chunk`'s counterpart. Call it before
+/// `add_sections`; the chunk then needs `set_enabled` but no `propagate`. Implied sections are left to the
+/// engine, as vanilla leaves those a save doesn't have.
+pub fn LightEngine.queue_chunk(mut e: LightEngine, c: Chunk) {
+    for row in 0..c.section_count() + 2 {
+        let y = e.min_section - 1 + row.to_i32()
+        for sky in [false, true] {
+            let l = c.light_row(sky, row)
+            if !l.is_implied() { e.queue_layer(sky, c.x, y, c.z, .Some(light_from_section(l.to_owned()))) }
+        }
+    }
+}
+
+/// Like `queue_chunk`, but moves the light out of the chunk instead of copying it, so that a loaded
+/// chunk's light is in memory once. The chunk's own light is dark and `implied` afterwards; ask the engine,
+/// and call `store_chunk` before saving.
+pub fn LightEngine.take_chunk(mut e: LightEngine, mut c: Chunk) {
+    for row in 0..c.section_count() + 2 {
+        let y = e.min_section - 1 + row.to_i32()
+        for sky in [false, true] {
+            let l = c.swap_light(sky, row, LightSection.zero().as_implied())
+            if !l.is_implied() { e.queue_layer(sky, c.x, y, c.z, .Some(light_from_section(l))) }
+        }
+    }
+}
+
+priv fn light_from_section(move s: LightSection) -> LightLayer {
+    LightLayer { data: s.data, level: s.level, written: s.written }
+}
+
+/// Bytes the light of the chunks takes: columns, sections and their layers. Scratch space for runs, a few
+/// megabytes however many chunks there are, is not in it.
+pub fn LightEngine.memory_bytes(e: LightEngine) -> u64 {
+    let n = e.columns.cap() * std.mem.size_of<LightColumn>() + e.states.cap() + e.slots.cap() * 4
+    for c in e.columns { n += c.sources.lowest.cap() * 2 }
+    n += e.slot_info.cap() * std.mem.size_of<LightSlot>() + e.seen.cap()
+    n += (e.layers.cap() + e.before.cap()) * std.mem.size_of<LightLayer>()
+    for l in e.layers { n += l.data.cap() }
+    for l in e.before { n += l.data.cap() }
+    for k in e.kinds {
+        for q in k.queued.values_view() { n += q.layer.data.cap() + std.mem.size_of<LightQueued>() + 8 }
+    }
+    n
+}

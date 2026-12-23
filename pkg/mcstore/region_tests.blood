@@ -1,0 +1,342 @@
+// Region files: reading, replacing, compacting, damage and hostile headers.
+namespace mcstore
+
+const FILE: str = "/r.0.0.mcs"
+
+/// An error kind without its type's name.
+fn word(kind: ErrorKind) -> str {
+    let s = std.text.show(kind)
+    s["ErrorKind.".len()..].clone()
+}
+
+fn load_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.read(path) catch { _ => fail StoreError.new(.Io, "cannot read $path") }
+}
+
+fn save_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.write(path, bytes) catch { _ => fail StoreError.new(.Io, "cannot write $path") }
+}
+
+/// Changes the bits `mask` of one byte of a file.
+fn flip(path: str, at: u64, mask: u8) needs { std.sys.Fs } fails { StoreError } {
+    let bytes = load_file(path)?
+    bytes[at] = bytes[at] ^ mask
+    save_file(path, bytes)?
+}
+
+/// The `last_update` of the stored chunk after comparing the whole of it with `marked_chunk`;
+/// -1 without a chunk, -2 when it is not what `extra` bytes and its mark say.
+fn mark_at(mut r: RegionFile, x: i32, z: i32, extra: u64) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    match r.read_chunk(x, z, FakeNames.new())? {
+        .None => -1,
+        .Some(c) => if difference(c, marked_chunk(x, z, c.last_update, extra)) == "" { c.last_update } else { -2 },
+    }
+}
+
+/// What kind of error `read_chunk` gives, if any, and whether it names the chunk.
+fn read_problem(mut r: RegionFile, x: i32, z: i32) -> Option<ErrorKind> needs { std.sys.Fs } {
+    try {
+        let _ = r.read_chunk(x, z, FakeNames.new())?
+        .None
+    } catch {
+        e => if e.chunk_x == x && e.chunk_z == z { .Some(e.kind) } else { .Some(.Io) },
+    }
+}
+
+fn open_problem(path: str) -> Option<ErrorKind> needs { std.sys.Fs } {
+    try {
+        let _ = RegionFile.open(path, 0, 0)?
+        .None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+test "region names and places" {
+    assert region_file_name(0, 0) == "r.0.0.mcs" && region_file_name(-1, 32) == "r.-1.1.mcs"
+    assert region_coords_of(-1, 32) == (-1, 1) && region_coords_of(-33, -32) == (-2, -1)
+    assert region_index(0, 0) == 0 && region_index(31, 31) == 1023 && region_index(-1, 32) == 31
+}
+
+test "region: every kind of chunk comes back after reopening" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let r = RegionFile.open(FILE, 0, 0)?
+        assert r.file_len() == 0 && r.chunk_count() == 0 && r.read_chunk(0, 0, names)? is .None
+        let places = [(0i32, 0i32), (31, 31), (5, 5), (31, 0), (0, 31)]
+        for i in 0..5u64 {
+            r.write_chunk(random_chunk(i + 11, places[i].0, places[i].1, .Overworld), names)?
+        }
+        for again in [false, true] {
+            if again { r = RegionFile.open(FILE, 0, 0)? }
+            assert r.chunk_count() == 5 && !r.has_chunk(10, 10) && r.entry(10, 10) is .None && !r.has_chunk(32, 0)
+            for i in [3u64, 0, 4, 2, 1] {
+                let .Some(c) = r.read_chunk(places[i].0, places[i].1, names)? else { fail StoreError.new(.InvalidChunk, "chunk $i is gone") }
+                assert unmarked_light(c) == "" && difference(c, random_chunk(i + 11, places[i].0, places[i].1, .Overworld)) == ""
+            }
+            assert r.read_chunk(10, 10, names)? is .None
+        }
+        let outside = try { r.stage_chunk(marked_chunk(32, 0, 5, 0), names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+        assert outside == "InvalidChunk 32 0"
+        let elsewhere = try { let _ = RegionFile.open(FILE, 1, 0)?; "" } catch { e => "${word(e.kind)}" }
+        assert elsewhere == "InvalidHeader"
+    }
+}
+
+test "region: replaced chunks reuse space, compaction gives the rest back" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let r = RegionFile.open(FILE, 0, 0)?
+        for i in 0..10u64 { r.stage_chunk(marked_chunk(i.to_i32(), 0, i.to_i64(), 300 + i * 50), names)? }
+        assert r.flush(names)? == 10 && r.flush(names)? == 0
+        let first = r.file_len()
+        assert r.wasted() == 0
+        for round in 0..40i64 { r.write_chunk(marked_chunk(0, 0, round, 300), names)? }
+        // The old and the new record never share sectors, so one record of growth is needed.
+        assert r.file_len() <= first + 1024
+        for i in 2..9i32 { assert r.delete_chunk(i, 0, names)? }
+        assert !r.delete_chunk(5, 0, names)? && !r.has_chunk(5, 0) && r.chunk_count() == 3
+        let old = r.file_len()
+        let wasted = r.wasted()
+        assert wasted > 7 * 300
+        let saved = r.compact(names)?
+        assert saved == wasted && r.file_len() == old - saved && r.wasted() == 0 && r.compact(names)? == 0
+        for again in [false, true] {
+            if again { r = RegionFile.open(FILE, 0, 0)? }
+            assert load_file(FILE)?.len() == r.file_len()
+            assert mark_at(mut r, 0, 0, 300)? == 39 && mark_at(mut r, 1, 0, 350)? == 1 && mark_at(mut r, 9, 0, 750)? == 9
+            for i in 2..9i32 { assert mark_at(mut r, i, 0, 0)? == -1 }
+        }
+        // The compacted file can be written again.
+        r.write_chunk(marked_chunk(4, 4, 77, 900), names)?
+        r = RegionFile.open(FILE, 0, 0)?
+        assert mark_at(mut r, 4, 4, 900)? == 77 && mark_at(mut r, 0, 0, 300)? == 39
+    }
+}
+
+test "region: a damaged chunk is named, kept and never replaced" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let r = RegionFile.open(FILE, 0, 0)?
+        for i in 0..4i32 { r.stage_chunk(marked_chunk(i, 0, i.to_i64(), 200), names)? }
+        let _ = r.flush(names)?
+        let good = load_file(FILE)?
+        let (at, len) = r.entry(2, 0) ?? (0, 0)
+        assert len > RECORD_HEADER_BYTES
+        // Any changed bit of the record is noticed, and noticed for this chunk only.
+        for i in 0..len {
+            flip(FILE, at + i, 1u8 << (i % 8).to_u8())?
+            r = RegionFile.open(FILE, 0, 0)?
+            assert read_problem(mut r, 2, 0) is .Some(.ChecksumMismatch)
+            if i % 16 == 0 { assert mark_at(mut r, 1, 0, 200)? == 1 && mark_at(mut r, 3, 0, 200)? == 3 }
+            save_file(FILE, good)?
+        }
+        flip(FILE, at + len - 1, 4)?
+        let damaged = load_file(FILE)?[at..at + len].to_vec()
+        for read_first in [true, false] {
+            r = RegionFile.open(FILE, 0, 0)?
+            if read_first {
+                assert read_problem(mut r, 2, 0) is .Some(.ChecksumMismatch)
+                let staged = try { r.stage_chunk(marked_chunk(2, 0, 9, 9), names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+                assert staged == "Unreadable 2 0"
+                r.write_chunk(marked_chunk(1, 0, 101, 200), names)?
+            } else {
+                // Nobody read it: the flush finds the damage, saves the others and keeps this one.
+                r.stage_chunk(marked_chunk(2, 0, 102, 200), names)?
+                r.stage_chunk(marked_chunk(3, 0, 103, 200), names)?
+                let flushed = try { let _ = r.flush(names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+                assert flushed == "Unreadable 2 0"
+            }
+            let deleted = try { let _ = r.delete_chunk(2, 0, names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+            assert deleted == "Unreadable 2 0"
+            let compacted = try { let _ = r.compact(names)?; "" } catch { e => "${e.chunk_x} ${e.chunk_z}" }
+            assert compacted == "2 0"
+            assert load_file(FILE)?[at..at + len] == damaged.view_of()
+        }
+        let other = RegionFile.open(FILE, 0, 0)?
+        assert mark_at(mut other, 1, 0, 200)? == 101 && mark_at(mut other, 3, 0, 200)? == 103
+        // After the caller gave it up, the waiting chunk is written.
+        r.give_up_chunk(2, 0)?
+        assert r.flush(names)? == 1
+        other = RegionFile.open(FILE, 0, 0)?
+        assert mark_at(mut other, 2, 0, 200)? == 102 && mark_at(mut other, 0, 0, 200)? == 0
+    }
+}
+
+test "region: a chunk with names this game lacks is kept" {
+    provide { std.sys.MemFs } {
+        let r = RegionFile.open(FILE, 0, 0)?
+        let c = marked_chunk(3, 3, 8, 0)
+        put_block(mut c, 4, 9, 30_000)
+        r.write_chunk(c, FakeNames.new())?
+        r = RegionFile.open(FILE, 0, 0)?
+        let old = FakeNames { limit: 20_000 }
+        let said = try { let _ = r.read_chunk(3, 3, old)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.detail}" }
+        assert said.starts_with("UnknownBlock 3 ") && said.contains("test:block_state_30000")
+        let staged = try { r.stage_chunk(marked_chunk(3, 3, 1, 0), old)?; "" } catch { e => "${word(e.kind)}" }
+        assert staged == "Unreadable"
+        assert difference((r.read_chunk(3, 3, FakeNames.new())?) ?? marked_chunk(0, 0, 0, 0), c) == ""
+    }
+}
+
+test "region: damaged headers fall back to the state before, never to nonsense" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let r = RegionFile.open(FILE, 0, 0)?
+        r.write_chunk(marked_chunk(0, 0, 1, 100), names)?
+        r.write_chunk(marked_chunk(0, 0, 2, 100), names)?
+        let active = r.active
+        let good = load_file(FILE)?
+        let used = HEADER_HASH_AT + 8
+        // Every byte of the fixed fields and the checksum, and a sample of the table.
+        let i: u64 = 0
+        while i < HEADER_SLOT_BYTES {
+            for slot in 0..2u64 {
+                flip(FILE, slot * HEADER_SLOT_BYTES + i, 1u8 << (i % 8).to_u8())?
+                r = RegionFile.open(FILE, 0, 0)?
+                let want: i64 = if slot == active && i < used { 1 } else { 2 }
+                assert mark_at(mut r, 0, 0, 100)? == want
+                // And the file goes on from there.
+                if i < 8 {
+                    r.write_chunk(marked_chunk(1, 1, 3, 100), names)?
+                    r = RegionFile.open(FILE, 0, 0)?
+                    assert mark_at(mut r, 0, 0, 100)? == want && mark_at(mut r, 1, 1, 100)? == 3
+                }
+                save_file(FILE, good)?
+            }
+            i += if i < 64 || i + 32 > used { 1 } else { 61 }
+        }
+        // Both damaged: refuse.
+        flip(FILE, 100, 1)?
+        flip(FILE, HEADER_SLOT_BYTES + 100, 1)?
+        assert open_problem(FILE) is .Some(.ChecksumMismatch)
+        save_file(FILE, good)?
+        flip(FILE, 0, 1)?
+        flip(FILE, HEADER_SLOT_BYTES, 1)?
+        assert open_problem(FILE) is .Some(.InvalidHeader)
+    }
+}
+
+/// Writes `slot` over both headers of the file, with a right checksum and version `version`.
+priv fn forge(slot: Slot, version: u32) needs { std.sys.Fs } fails { StoreError } {
+    let bytes = load_file(FILE)?
+    let header = std.bytes.Bytes.from_vec(Slot.encode(slot))
+    header.put_u32_le(8, version)
+    let sum = std.hash.xxh64(header.view_of()[0..HEADER_HASH_AT], 0)
+    header.put_u32_le(HEADER_HASH_AT, (sum & 0xffff_ffff).to_u32())
+    header.put_u32_le(HEADER_HASH_AT + 4, (sum >> 32).to_u32())
+    bytes.items.copy_from_slice(0, header.view_of(), 0, HEADER_SLOT_BYTES)
+    bytes.items.copy_from_slice(HEADER_SLOT_BYTES, header.view_of(), 0, HEADER_SLOT_BYTES)
+    save_file(FILE, bytes)?
+}
+
+test "region: newer versions are refused, hostile headers do no harm" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let r = RegionFile.open(FILE, 0, 0)?
+        r.write_chunk(marked_chunk(0, 0, 1, 100), names)?
+        r.write_chunk(marked_chunk(1, 0, 2, 100), names)?
+        let good = load_file(FILE)?
+        let slot = Slot { ..r.slot }
+        forge(slot, REGION_VERSION + 1)?
+        assert open_problem(FILE) is .Some(.NewerVersion)
+        forge(slot, 0)?
+        assert open_problem(FILE) is .Some(.InvalidHeader)
+        // One slot of a newer game is enough.
+        let half = load_file(FILE)?
+        forge(slot, REGION_VERSION + 1)?
+        let newer = load_file(FILE)?
+        half.items.copy_from_slice(0, good.view_of(), 0, HEADER_SLOT_BYTES)
+        half.items.copy_from_slice(HEADER_SLOT_BYTES, newer.view_of(), 0, HEADER_SLOT_BYTES)
+        save_file(FILE, half)?
+        assert open_problem(FILE) is .Some(.NewerVersion)
+
+        // Entries that point into the header, past the end, or claim far too much.
+        for (offset, len, want) in [
+            (1u32, 100u32, "InvalidHeader"), (0, 100, "InvalidHeader"), (0xffff_ffff, 100, "Truncated"), (300, 0xffff_ffff, "TooLarge"),
+            (258, 30_000_000, "Truncated"), (258, 12, "Truncated"), (258, 0, "Truncated"),
+        ] {
+            save_file(FILE, good)?
+            let bad = Slot { ..slot }
+            bad.offsets[0] = offset
+            bad.lengths[0] = len
+            forge(bad, REGION_VERSION)?
+            r = RegionFile.open(FILE, 0, 0)?
+            let said = try { let _ = r.read_chunk(0, 0, names)?; "" } catch { e => "${word(e.kind)}" }
+            if said != want { dbg("$offset $len: $said") }
+            assert said == want && mark_at(mut r, 1, 0, 100)? == 2
+            r.write_chunk(marked_chunk(2, 0, 3, 100), names)?
+            r = RegionFile.open(FILE, 0, 0)?
+            assert mark_at(mut r, 1, 0, 100)? == 2 && mark_at(mut r, 2, 0, 100)? == 3
+            assert load_file(FILE)?.len() < good.len() + 2000
+
+            save_file(FILE, good)?
+            bad = Slot { ..slot }
+            bad.table_offset = offset
+            bad.table_len = std.num.max(len, 1)
+            forge(bad, REGION_VERSION)?
+            assert open_problem(FILE) is .Some(_)
+        }
+    }
+}
+
+test "region: a file cut short loses only what was cut" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let r = RegionFile.open(FILE, 0, 0)?
+        for i in 0..3i32 { r.stage_chunk(marked_chunk(i, 0, i.to_i64(), 60), names)? }
+        let _ = r.flush(names)?
+        let good = load_file(FILE)?
+        let ends: Vec<u64> = Vec.new()
+        for i in 0..3i32 {
+            let (at, len) = r.entry(i, 0) ?? (0, 0)
+            ends.push(at + len)
+        }
+        let table_end = r.slot.table_offset.to_u64() * SECTOR_BYTES + r.slot.table_len.to_u64()
+        for cut in DATA_START_BYTE + 1..good.len() {
+            save_file(FILE, good[0..cut].to_vec())?
+            if cut < table_end {
+                assert open_problem(FILE) is .Some(.Truncated)
+                continue
+            }
+            r = RegionFile.open(FILE, 0, 0)?
+            for i in 0..3i32 {
+                if cut < ends[i.to_u64()] {
+                    assert read_problem(mut r, i, 0) is .Some(.Truncated)
+                } else {
+                    assert mark_at(mut r, i, 0, 60)? == i.to_i64()
+                }
+            }
+        }
+        // Nothing but a header can be left of a first flush that a crash stopped.
+        for cut in [0u64, 1, 100, HEADER_SLOT_BYTES, DATA_START_BYTE - 1] {
+            save_file(FILE, good[0..cut].to_vec())?
+            r = RegionFile.open(FILE, 0, 0)?
+            assert r.chunk_count() == 0
+            r.write_chunk(marked_chunk(7, 7, 7, 10), names)?
+            r = RegionFile.open(FILE, 0, 0)?
+            assert r.chunk_count() == 1 && mark_at(mut r, 7, 7, 10)? == 7
+        }
+    }
+}
+
+test "region: names past the table's limit fail the chunk and change nothing" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames { limit: 65536 }
+        let r = RegionFile.open(FILE, 0, 0)?
+        // 65,534 names (the status is another one), without a chunk using them all.
+        for i in 0..MAX_STRINGS - 3 { let _ = r.enc.table.intern("filler:$i")? }
+        r.write_chunk(marked_chunk(0, 0, 1, 10), names)?
+        assert r.string_count() == MAX_STRINGS
+        let before = load_file(FILE)?
+        let c = marked_chunk(1, 0, 2, 10)
+        put_block(mut c, 0, 0, 7)
+        let said = try { r.stage_chunk(c, names)?; "" } catch { e => "${word(e.kind)} ${e.chunk_x} ${e.chunk_z}" }
+        assert said == "TableLimit 1 0" && r.string_count() == MAX_STRINGS && r.flush(names)? == 0
+        assert load_file(FILE)? == before
+        // Known names still work, also after reopening.
+        r = RegionFile.open(FILE, 0, 0)?
+        r.write_chunk(marked_chunk(2, 0, 3, 10), names)?
+        assert mark_at(mut r, 0, 0, 10)? == 1 && mark_at(mut r, 2, 0, 10)? == 3
+    }
+}

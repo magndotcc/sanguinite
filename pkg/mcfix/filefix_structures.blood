@@ -1,0 +1,316 @@
+// Ported from Calcite (MIT) storage/filefix.calx: `LegacyStructureFileFix` (1493). A world from
+// before 1.13 keeps its structures in `data/<name>.dat`, the Nether's and the End's in the world's
+// own `data/` too. Each start goes into the chunk it starts in, and its position into each chunk
+// within 8 of that one, as the chunk's `Structures`; the chunk is upgraded to 1493 first, and one
+// that isn't there is left out.
+//
+// Vanilla reads a file's `Features` into a `HashMap` whose keys' hashes change from one run to the
+// next, and with them the order of a chunk's references to two starts of one structure. Here
+// they're in the order of `Features` itself.
+namespace mcfix
+
+// What a chunk is given: the starts in it by their names, and the positions of the starts within 8
+// chunks of it by theirs.
+priv struct LegacyData {
+    pub x: i32
+    pub z: i32
+    pub starts: Fields
+    pub names: Vec<str>
+    pub positions: Vec<Vec<i64>>
+}
+
+// A dimension's region folder, its structure files, its name and its generator.
+priv struct LegacyDimension {
+    pub folder: str
+    pub files: Vec<str>
+    pub dimension: str
+    pub generator: str
+}
+
+/// `LegacyStructureFileFix`. Without a level.dat nothing is done. `now` is in seconds since 1970.
+pub fn legacy_structures(mut t: Tree, now: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(level) = t.read_level(1493, mut lines)? else { return .Ok(()) }
+    let name = string_at(level, "generatorName") ?? "buffet"
+    let generator = if name == "flat" { "minecraft:flat" } else if name == "debug_all_block_states" { "minecraft:debug" } else { "minecraft:noise" }
+    let dims = [
+        LegacyDimension { folder: "region", files: ["data/Monument.dat", "data/Stronghold.dat", "data/Mineshaft.dat", "data/Temple.dat", "data/Mansion.dat"], dimension: "minecraft:overworld", generator: generator }
+        LegacyDimension { folder: "DIM-1/region", files: ["data/Fortress.dat", "DIM-1/data/Fortress.dat"], dimension: "minecraft:the_nether", generator: "minecraft:noise" }
+        LegacyDimension { folder: "DIM1/region", files: ["data/EndCity.dat", "DIM1/data/EndCity.dat"], dimension: "minecraft:the_end", generator: "minecraft:noise" }
+    ]
+    // Every dimension's files are read first, as vanilla counts the chunks before it writes any.
+    let found: Vec<Vec<LegacyData>> = []
+    for d in dims {
+        let structures: Vec<LegacyData> = []
+        let at: Map<i64, u64> = Map.new()
+        for path in d.files {
+            let .Some(root) = t.read_nbt(names([], path), FILE_QUOTA)? else { continue }
+            let from = version_in(root)
+            let warned: Vec<str> = []
+            let fixed = match fix_saved_data("structure_feature_indices", move root, from, 1493, mut warned) {
+                .Ok(.Some(f)) => f,
+                .Ok(.None) => return .Err(.Other("legacy structures' $path threw in a fix up to 1493, which none does")),
+                .Err(e) => return .Err(.Other(e)),
+            }
+            for w in warned { lines.push(mcanvil.LogLine.warn(w)) }
+            extract_structures(compound_in(compound_in(fixed, "data"), "Features"), mut structures, mut at)
+        }
+        t.total = t.total.wrapping_add(structures.len().to_i32())
+        found.push(move structures)
+    }
+    for i in 0..dims.len() { store_structures(mut t, dims[i], found[i], now, mut lines)? }
+    .Ok(())
+}
+
+// `ChunkPos.pack`.
+priv fn pack(x: i32, z: i32) -> i64 { (x.to_i64() & 0xFFFFFFFF) | (z.to_i64() << 32) }
+
+// `extractLegacyStructureData`: each feature with an `id`, or with a first piece of a legacy
+// temple's or igloo's, whose structure is then its `id`, as a start in its chunk and a reference
+// in each within 8 of it.
+priv fn extract_structures(features: Fields, mut structures: Vec<LegacyData>, mut at: Map<i64, u64>) {
+    for i in features.order() {
+        let .Compound(m) = features.value_at(i) else { continue }
+        let f = m.clone()
+        let x = int_or(f, "ChunkX", 0)
+        let z = int_or(f, "ChunkZ", 0)
+        let piece = ""
+        if f.contains("Children") {
+            if f.at("Children") is .List(items) { if items.len() > 0 { if items[0] is .Compound(first) { piece = string_at(first, "id") ?? "" } } }
+        }
+        let renamed = match piece { "Iglu" => "Igloo", "TeDP" => "Desert_Pyramid", "TeJP" => "Jungle_Pyramid", "TeSH" => "Swamp_Hut", _ => "" }
+        if !renamed.is_empty() { f.put("id", Tag.Str(renamed.clone())) }
+        let .Some(id) = string_at(f, "id") else { continue }
+        let start = pack(x, z)
+        let own = legacy_data(mut structures, mut at, x, z)
+        structures[own].starts.put(id, Tag.Compound(f))
+        for dx in -8i32..9 {
+            for dz in -8i32..9 {
+                let j = legacy_data(mut structures, mut at, x.wrapping_add(dx), z.wrapping_add(dz))
+                let k = structures[j].names.find_index(|n| n == id) ?? structures[j].names.len()
+                if k == structures[j].names.len() {
+                    structures[j].names.push(id.clone())
+                    structures[j].positions.push([])
+                }
+                if !structures[j].positions[k].contains(start) { structures[j].positions[k].push(start) }
+            }
+        }
+    }
+}
+
+// The place of the chunk's, made if it isn't there.
+priv fn legacy_data(mut structures: Vec<LegacyData>, mut at: Map<i64, u64>, x: i32, z: i32) -> u64 {
+    let key = pack(x, z)
+    if at.get_cloned(key) is .Some(i) { return i }
+    structures.push(LegacyData { x, z, starts: Fields.new(), names: [], positions: [] })
+    at.insert(key, structures.len() - 1)
+    structures.len() - 1
+}
+
+// `storeLegacyStructureDataToChunks`: each chunk that's in the folder's region files upgraded,
+// given its structures, and written with `now` as its time.
+priv fn store_structures(mut t: Tree, d: LegacyDimension, structures: [LegacyData], now: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs, std.sys.Clock } {
+    let folder = names([], d.folder)
+    let files: Vec<str> = []
+    let by_file: Vec<Vec<u64>> = []
+    let places: Map<str, u64> = Map.new()
+    for i in 0..structures.len() {
+        let file = mcanvil.region_file_name(structures[i].x, structures[i].z)
+        let at = places.get_cloned(file) ?? files.len()
+        if at == files.len() {
+            places.insert(file.clone(), at)
+            files.push(file)
+            by_file.push([])
+        }
+        by_file[at].push(i)
+    }
+    for i in 0..files.len() {
+        let p = child(folder, files[i])
+        if !t.exists(p) || t.is_dir(p) {
+            for _ in by_file[i] { t.finish(mut lines) }
+            continue
+        }
+        store_in_region(mut t, d, folder, files[i], structures, by_file[i], now, mut lines)?
+    }
+    .Ok(())
+}
+
+// The chunks of one region file, on a copy of it on the disk with a copy of each chunk's own file.
+priv fn store_in_region(mut t: Tree, d: LegacyDimension, folder: [str], file: str, structures: [LegacyData], entries: [u64], now: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = t.scratch_folder()?
+    let _ = t.copy_out(child(folder, file), dir)?
+    for i in entries { let _ = t.copy_out(child(folder, own_file(structures[i])), dir)? }
+    let said: Vec<mcanvil.LogLine> = []
+    let path = mcanvil.path_join(dir, file)
+    let mca = mcanvil.RegionFile.open(path, dir, mut said) catch { e => return .Err(.Io(mcanvil.fs_exception(e, path))) }
+    let written: Vec<(u64, Vec<u8>)> = []
+    let failed: Option<FileFailure> = .None
+    for i in entries {
+        match with_structures(mca, structures[i], d, mut said) {
+            .Ok(.Some(raw)) => written.push((i, mcanvil.encode_chunk(raw, .Deflate))),
+            .Ok(.None) => {},
+            .Err(e) => {
+                failed = .Some(e)
+                break
+            },
+        }
+        t.finish(mut said)
+    }
+    if failed.is_none() && !written.is_empty() {
+        for (i, bytes) in written {
+            mca.write_chunk(structures[i].x, structures[i].z, bytes, now, false, mut said) catch { e => return .Err(.Io(mcanvil.fs_exception(e, path))) }
+        }
+        mca.close() catch { e => return .Err(.Io(mcanvil.fs_exception(e, path))) }
+    }
+    // The file as vanilla's copy-on-write paths name it.
+    for line in said { lines.push(mcanvil.LogLine { level: line.level, message: line.message.replace(dir, shown(folder)) }) }
+    if move failed is .Some(e) { return .Err(e) }
+    if written.is_empty() { return .Ok(()) }
+    t.write_spilled(child(folder, file), path)?
+    for (i, _) in written {
+        let own = own_file(structures[i])
+        let made = mcanvil.path_join(dir, own)
+        if mcanvil.fs_is_file(made) { t.write_spilled(child(folder, own), made)? } else { t.delete(folder, own, mut lines) }
+    }
+    .Ok(())
+}
+
+// The name of a chunk's own file, for one too big for its region file.
+priv fn own_file(s: LegacyData) -> str { "c.${s.x}.${s.z}.mcc" }
+
+// A chunk with its structures, as its region file will hold it, or none where it isn't there.
+priv fn with_structures(mca: mcanvil.RegionFile, data: LegacyData, d: LegacyDimension, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<Vec<u8>>, FileFailure> needs { std.sys.Fs } {
+    let .Some(chunk) = read_chunk(mca, data.x, data.z, mut lines)? else { return .Ok(.None) }
+    let from = version_in(chunk)
+    let warned: Vec<str> = []
+    let context = ChunkContext { dimension: d.dimension.clone(), generator: .Some(d.generator.clone()) }
+    let upgraded = upgrade_chunk_to(move chunk, from, context, 1493, mut warned)
+    for w in warned { lines.push(mcanvil.LogLine.warn(w)) }
+    let fixed: Option<Fields> = match move upgraded {
+        .Fixed(c) => .Some(c),
+        .Logged(error, data_) => {
+            lines.push(mcanvil.LogLine.error(error))
+            match move data_ {
+                .Compound(c) => .Some(c),
+                _ => .None,
+            }
+        },
+        .Threw(_) => .None,
+    }
+    // What the fixer throws is reported as a crash, and waiting on the chunk's future throws that
+    // on, wrapped.
+    let .Some(root) = move fixed else { return .Err(.Other("java.util.concurrent.CompletionException: net.minecraft.ReportedException: Updated chunk")) }
+    let level = compound_in(root, "Level")
+    let structure = compound_in(level, "Structures")
+    let starts = compound_in(structure, "Starts")
+    let references = compound_in(structure, "References")
+    for i in data.starts.order() { starts.put(data.starts.key_at(i).to_owned(), data.starts.value_at(i).to_owned()) }
+    for i in 0..data.names.len() { references.put(data.names[i], Tag.LongArray(data.positions[i].clone())) }
+    structure.put("Starts", Tag.Compound(starts))
+    structure.put("References", Tag.Compound(references))
+    level.put("Structures", Tag.Compound(structure))
+    root.put("Level", Tag.Compound(level))
+    let raw = std.bytes.Bytes.new()
+    let _ = mcnbt.write_file(mcnbt.Tag.Compound(root.to_nbt()), mcnbt.WriteOptions {}, mut raw) catch { _ => return .Err(.Other("java.util.concurrent.CompletionException: java.io.UTFDataFormatException")) }
+    .Ok(.Some(raw.into_vec()))
+}
+
+// A chunk as `RegionFileStorage.read` reads it, or none where the region file has none. What the
+// read throws, `IOWorker.loadAsync` logs, and it fails the fix.
+priv fn read_chunk(mca: mcanvil.RegionFile, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<Fields>, FileFailure> needs { std.sys.Fs } {
+    match chunk_root(mca, x, z, mut lines) {
+        .Ok(c) => .Ok(c),
+        .Err(thrown) => {
+            lines.push(mcanvil.LogLine.warn("Failed to read chunk [$x, $z]"))
+            .Err(.Other("java.util.concurrent.CompletionException: $thrown"))
+        },
+    }
+}
+
+priv fn chunk_root(mca: mcanvil.RegionFile, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<Fields>, str> needs { std.sys.Fs } {
+    let found = mca.read_stored(x, z) catch { e => return .Err(java_error(e)) }
+    let .Some(stored) = found else { return .Ok(.None) }
+    let cut: Option<str> = .None
+    let raw: Vec<u8> = []
+    match (try mcanvil.unpack_chunk(x, z, stored, mut lines)) {
+        .Ok(.Some(bytes)) => raw = bytes,
+        .Ok(.None) => return .Ok(.None),
+        .Err(e) => {
+            // A stream that ends too soon fails only where the reader asks for more than there was.
+            if e.exception != "EOFException" { return .Err(java_error(e)) }
+            let .Some(part) = inflated_part(stored) else { return .Err(java_error(e)) }
+            raw = part
+            cut = .Some(java_error(e))
+        },
+    }
+    match root_of(raw, cut) {
+        .Ok(c) => .Ok(.Some(c)),
+        .Err(e) => .Err(e),
+    }
+}
+
+// What a chunk's stream inflates to before it ends too soon.
+priv fn inflated_part(stored: mcanvil.Stored) -> Option<Vec<u8>> {
+    let own = (stored.sectors[4] & mcanvil.EXTERNAL_FLAG) != 0
+    let id = stored.sectors[4] & 127
+    let bytes: Vec<u8> = []
+    if own {
+        let .Bytes(b) = stored.external else { return .None }
+        bytes = b.clone()
+    } else {
+        let end = 4 + mcanvil.be_i32(stored.sectors, 0).to_u64()
+        bytes = stored.sectors[5..std.num.min(end, stored.sectors.len())].to_vec()
+    }
+    let options = std.compress.deflate.Options { max_out: FILE_QUOTA, max_blocks: 1_000_000, size_hint: 0 }
+    let out: Vec<u8> = []
+    let whole = if id == 2 {
+        (try std.compress.deflate.inflate_zlib_prefix_into(bytes, options, mut out)).is_ok()
+    } else if id == 1 {
+        let start = mcanvil.gzip_body(bytes).ok()?
+        (try std.compress.deflate.inflate_prefix_into(bytes[start..], options, 32768, mut out)).is_ok()
+    } else {
+        false
+    }
+    if whole { .Some(out) } else { .None }
+}
+
+/// The root compound of `bytes`, NBT as `NbtIo.read` reads it from a stream that ends or, where
+/// `cut` is given, fails with that after them. What fails before the payload is thrown as it is;
+/// an `IOException` in the payload is thrown as a crash report.
+pub fn root_of(bytes: [u8], cut: Option<str>) -> Result<Fields, str> {
+    let name = if bytes.len() < 3 { 0 } else { (bytes[1].to_u64() << 8) | bytes[2].to_u64() }
+    // The name is skipped, which a stream's end doesn't fail.
+    if bytes.is_empty() || (bytes[0] != 0 && (bytes.len() < 3 || (cut.is_some() && 3 + name > bytes.len()))) {
+        return match cut {
+            .Some(e) => .Err(e.clone()),
+            .None => .Err("java.io.EOFException"),
+        }
+    }
+    match (try mcnbt.read_named(bytes, FILE_QUOTA)) {
+        .Ok(root) => match root.tag {
+            .Compound(c) => .Ok(Fields.from_nbt(c)),
+            _ => .Err("java.io.IOException: Root tag must be a named compound tag"),
+        },
+        // Which can be the name's: read without it.
+        .Err(.InvalidModifiedUtf8) if name > 0 && 3 + name <= bytes.len() => {
+            let unnamed: Vec<u8> = [bytes[0], 0, 0]
+            unnamed.append_cloned(bytes[3 + name..].to_vec())
+            root_of(unnamed, cut)
+        },
+        .Err(.BudgetExceeded) => .Err("net.minecraft.nbt.NbtAccounterException: Tried to read NBT tag that was too big"),
+        .Err(.DepthExceeded) => .Err("net.minecraft.nbt.NbtAccounterException: Tried to read NBT tag with too high complexity, depth > 512"),
+        .Err(.NegativeLength) => .Err("java.lang.NegativeArraySizeException"),
+        .Err(.InvalidListType(_)) => .Err("net.minecraft.nbt.NbtFormatException: Missing type on ListTag"),
+        .Err(_) => .Err("net.minecraft.nbt.ReportedNbtException: Loading NBT data"),
+    }
+}
+
+priv fn java_error(e: mcanvil.ReadError) -> str {
+    let name = java_class(e.exception)
+    if e.message.is_empty() { name } else { "$name: ${e.message}" }
+}
+
+// The full name of the exception a read throws, by its simple name.
+priv fn java_class(simple: str) -> str {
+    let from = if simple == "ZipException" { "java.util.zip" } else if simple.starts_with("Nbt") || simple == "ReportedNbtException" { "net.minecraft.nbt" } else if simple == "IllegalArgumentException" { "java.lang" } else { "java.io" }
+    "$from.$simple"
+}

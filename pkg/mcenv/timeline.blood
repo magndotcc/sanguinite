@@ -1,0 +1,169 @@
+// Ported from Calcite (MIT) world/environment.calx: timelines, and their tracks at a clock's ticks.
+namespace mcenv
+
+@derive(Copy)
+struct Keyframe {
+    ticks: i32
+    value: Value
+}
+
+/// A timeline's track of one attribute, `AttributeTrack` and what its sampler needs.
+struct Track {
+    at: u8
+    op: Op
+    ease: Ease
+    /// The clock it goes by, in `EnvData.clocks`.
+    clock: u8
+    /// 0 for a timeline that never starts again.
+    period: i32
+    frames: Vec<Keyframe>
+    // What it is this tick, once asked, `AttributeTrackSampler`'s own cache.
+    now: Value = Value {}
+    known: bool = false
+}
+
+/// A moment of a clock that a timeline names, `ClockTimeMarker`.
+pub struct TimeMarker {
+    /// Such as `minecraft:wake_up_from_sleep`.
+    pub name: str
+    /// The clock's ID in `minecraft:world_clock`.
+    pub clock: u8
+    pub ticks: i32
+    /// 0 where it comes only once.
+    pub period: i32
+    /// Whether `/time set` suggests it.
+    pub show_in_commands: bool
+}
+
+/// Vanilla's `Timeline`.
+pub struct Timeline {
+    pub name: str
+    pub clock: u8
+    /// 0 for a timeline that never starts again.
+    pub period: i32
+    pub markers: Vec<TimeMarker>
+    priv tracks: Vec<Track>
+}
+
+/// `getCurrentTicks` of a clock that has run `total` ticks.
+pub fn Timeline.current_ticks(t: Timeline, total: i64) -> i64 { if t.period == 0 { total } else { total % t.period.to_i64() } }
+
+/// `getPeriodCount`: how often it has started again.
+pub fn Timeline.period_count(t: Timeline, total: i64) -> i32 { if t.period == 0 { 0 } else { (total / t.period.to_i64()).to_i32() } }
+
+/// The track's argument at `total` ticks of its clock, `KeyframeTrackSampler.sample`.
+fn Track.sample(t: Track, total: i64) -> Value {
+    let n = t.frames.len()
+    if n == 1 { return t.frames[0].value }
+    let period = t.period.to_i64()
+    let ticks = total
+    if period != 0 {
+        ticks = total % period
+        if ticks < 0 { ticks += period }
+    }
+    // Before the first keyframe and after the last, a track with a period goes from the last to the first.
+    let i: u64 = 0
+    while i < n && ticks >= t.frames[i].ticks.to_i64() { i += 1 }
+    let from = t.frames[if i == 0 { n - 1 } else { i - 1 }]
+    let to = t.frames[if i == n { 0 } else { i }]
+    let start = from.ticks.to_i64()
+    let end = to.ticks.to_i64()
+    if period == 0 {
+        if i == 0 { return to.value }
+        if i == n { return from.value }
+    } else if i == 0 {
+        start -= period
+    } else if i == n {
+        end += period
+    }
+    if ticks <= start { return from.value }
+    if ticks >= end { return to.value }
+    keyframe_lerp(KINDS[t.at.to_u64()], t.ease.apply((ticks - start).to_f32() / (end - start).to_f32()), from.value, to.value)
+}
+
+fn read_ease(v: std.json.Value) -> Ease fails { BadData } {
+    if v.as_str() is .Some(name) {
+        let .Some(e) = ease_named(name) else { fail bad("Unknown easing: $name") }
+        return e
+    }
+    let c = need(v, "cubic_bezier")?
+    if !c.is_array() || c.len() != 4 { fail bad("Not a list of 4 floats") }
+    let f: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let .Some(x) = c.at_view(i) else { fail bad("Not a list of 4 floats") }
+        f[i] = read_f32(x)?
+    }
+    if f[0] < 0.0 || f[0] > 1.0 { fail bad("x1 must be in range [0; 1]") }
+    if f[2] < 0.0 || f[2] > 1.0 { fail bad("x2 must be in range [0; 1]") }
+    .Bezier(Curve.of(f[0], f[2]), Curve.of(f[1], f[3]))
+}
+
+/// `KeyframeTrack.validateKeyframes`, which counts keyframes on one tick from the second on.
+fn check_frames(frames: Vec<Keyframe>, period: i32) fails { BadData } {
+    if frames.is_empty() { fail bad("Keyframes must not be empty") }
+    let last = frames[frames.len() - 1].ticks
+    let repeats: u64 = 0
+    for i in 0..frames.len() {
+        let ticks = frames[i].ticks
+        if i > 0 && ticks < frames[i - 1].ticks { fail bad("Keyframes must be ordered by ticks field") }
+        if period != 0 && ticks > period { fail bad("Keyframe at tick $ticks must be in range [0; $period]") }
+        if frames.len() == 1 { continue }
+        if ticks == last {
+            repeats += 1
+            if repeats > 2 { fail bad("More than 2 keyframes on same tick: $ticks") }
+        } else {
+            repeats = 0
+        }
+        last = ticks
+    }
+}
+
+fn read_track(mut pool: Pool, d: mcdata.Dataset, at: u8, clock: u8, period: i32, v: std.json.Value) -> Track fails { BadData } {
+    let op: Op = if v.get_view("modifier") is .Some(name) { op_named(attribute_kind(at), read_text(name)?)? } else { .Override }
+    let ease: Ease = if v.get_view("ease") is .Some(e) { read_ease(e)? } else { .Linear }
+    let list = need(v, "keyframes")?
+    if !list.is_array() { fail bad("Not a list") }
+    let frames: Vec<Keyframe> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let .Some(f) = list.at_view(i) else { fail bad("Not a list") }
+        let ticks = read_non_negative(need(f, "ticks")?)?
+        let value = read_argument(mut pool, d, at.to_u64(), op, need(f, "value")?)?
+        frames.push(Keyframe { ticks, value })
+    }
+    check_frames(frames, period)?
+    Track { at, op, ease, clock, period, frames }
+}
+
+/// `Timeline.DIRECT_CODEC`. Tracks that only clients work out are left out.
+fn read_timeline(mut pool: Pool, d: mcdata.Dataset, clocks: Vec<str>, name: str, v: std.json.Value) -> Timeline fails { BadData } {
+    let clock_name = full_id(read_text(need(v, "clock")?)?)
+    let clock: u64 = 0
+    while clock < clocks.len() && clocks[clock] != clock_name { clock += 1 }
+    if clock == clocks.len() { fail bad("Unknown clock: $clock_name") }
+    let period: i32 = 0
+    if v.get_view("period_ticks") is .Some(p) {
+        period = read_i32(p)?
+        if period < 1 { fail bad("Value must be positive: $period") }
+    }
+    let out = Timeline { name: name.clone(), clock: clock.to_u8(), period, markers: [], tracks: [] }
+    if v.get_view("tracks") is .Some(tracks) {
+        let .Object { keys, values } = tracks else { fail bad("Not a JSON object") }
+        for i in 0..keys.len() {
+            let at = read_attribute(keys[i])?
+            if attribute_kind(at) == .Client { continue }
+            let track = read_track(mut pool, d, at, out.clock, period, values[i])?
+            out.tracks.push(track)
+        }
+    }
+    if v.get_view("time_markers") is .Some(markers) {
+        let .Object { keys, values } = markers else { fail bad("Not a JSON object") }
+        for i in 0..keys.len() {
+            let whole = values[i].is_object()
+            let ticks = if whole { read_non_negative(need(values[i], "ticks")?)? } else { read_non_negative(values[i])? }
+            if period != 0 && ticks >= period { fail bad("Time Marker ${keys[i]} must be in range [0; $period)") }
+            let show = whole && read_flag_or_false(values[i], "show_in_commands")?
+            out.markers.push(TimeMarker { name: full_id(keys[i]), clock: out.clock, ticks, period, show_in_commands: show })
+        }
+    }
+    out
+}

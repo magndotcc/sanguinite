@@ -1,0 +1,228 @@
+// By the mcfeat agent: replays the recorded `features` cases that have structures, all 192 of them.
+//
+// pkg/mcfeat/tools/fixtures.mjs --structured makes the files. Nothing of vanilla's but the answer is in them: the
+// starts, terrain, structures and features are all ours. A chunk is compared by `chunk_difference`.
+namespace mcstruct
+
+/// A recorded case.
+struct GridCase {
+    id: str
+    input: str
+    want: Vec<u8>
+}
+
+/// A world that cases share: its generator, and the starts of its chunks as they are before anything is placed.
+struct GridWorld {
+    /// The input up to its ops: seed, settings, level and source.
+    name: str
+    g: mcgen.WorldGen
+    s: Sites
+    w: StartWorker
+    store: StartStore
+    order: mcfeat.StepOrder
+    /// Whether the dimension has sky light.
+    sky: bool
+}
+
+/// The bytes of one of mcfeat's fixtures. A missing file fails, for these cases have no other test.
+fn grid_file(name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let given = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "${home()}/.cache/bmc-ref/fixtures"
+    let path = "$given/mcfeat/$name.bin"
+    std.sys.Fs.read(path) catch { why => {
+        dbg("$path is missing: node pkg/mcfeat/tools/fixtures.mjs --structured makes it")
+        fail why
+    } }
+}
+
+/// Splits a file into its cases; fails if any of it is missing.
+fn grid_cases(file: [u8]) -> Vec<GridCase> fails { mcgen.Unreadable } {
+    if file.len() < 4 { fail mcgen.Unreadable { why: "the file is empty" } }
+    let out: Vec<GridCase> = []
+    let c = Cur { at: 4 }
+    for _ in 0..std.bytes.load_u32_le(file, 0) {
+        let head = c.take(file, 8)
+        if head.len() < 8 { fail mcgen.Unreadable { why: "the file is cut short" } }
+        let zipped = c.take(file, std.bytes.load_u32_le(head, 4).to_u64())
+        let b = std.compress.deflate.inflate_zlib(zipped, std.compress.deflate.Options { max_out: 1 << 28 }) catch { _ => fail mcgen.Unreadable { why: "a case is damaged or cut short" } }
+        let q = Cur {}
+        let id = grid_text(b, mut q)?
+        let input = grid_text(b, mut q)?
+        if q.bad || q.at == b.len() || b.len() != std.bytes.load_u32_le(head, 0).to_u64() { fail mcgen.Unreadable { why: "a case is cut short" } }
+        out.push(GridCase { id, input, want: b[q.at..].to_vec() })
+    }
+    if c.bad || c.at != file.len() { fail mcgen.Unreadable { why: "the file has more than its cases" } }
+    out
+}
+
+fn grid_text(b: [u8], mut q: Cur) -> str fails { mcgen.Unreadable } {
+    let n = q.varint(b)
+    std.text.from_utf8_slice(q.take(b, n)) catch { _ => fail mcgen.Unreadable { why: "a text is damaged" } }
+}
+
+fn grid_world(r: Replay, input: str) -> GridWorld fails { mcgen.Unreadable, mcgen.Thrown, std.json.Bad, std.NotFound } {
+    let doc = std.json.Doc.parse(input)?
+    let root = doc.root()
+    let seed = std.num.parse_i64(mcgen.read_str(mcgen.field_of(root, "seed")?)?) catch { _ => fail mcgen.Unreadable { why: "the seed" } }
+    let settings = mcgen.read_id(mcgen.field_of(root, "settings")?)?
+    let from = input.find("\"source\":")? + 9
+    let to = input.find_from("}", from)? + 1
+    let g = mcgen.WorldGen.create(r.pack, mcgen.GenBlocks.new(r.d)?, mcgen.Biomes.new(r.d)?, settings, input[from..to].clone(), seed.to_u64())?
+    let level = mcgen.field_of(root, "level")?
+    let s = Sites.new(r.l, g, number(level, 0), number(level, 1))
+    let w = StartWorker.new()
+    s.find_rings(r.l, g, mut w.gen)?
+    let order = r.f.order(g.source.possible())?
+    GridWorld { name: input[0..to].clone(), g, s, w, store: StartStore { slots: Map.new(), list: [] }, order, sky: settings != "minecraft:nether" }
+}
+
+/// Compares a case's changes of points of interest, which come after its chunks.
+fn grid_poi(got: [mcfeat.PoiChange], mut q: Cur, want: [u8]) -> str {
+    let n = q.i32(want).to_u64()
+    let why = if n == got.len() { "" } else { " ${got.len()} poi changes, vanilla $n" }
+    for k in 0..n {
+        let one = mcfeat.PoiChange { pos: mcblock.pos(q.i32(want), q.i32(want), q.i32(want)), old: q.i32(want), new: q.i32(want) }
+        if why.is_empty() && one != got[k] { why = " poi change $k, vanilla at ${one.pos.x} ${one.pos.y} ${one.pos.z}" }
+    }
+    why
+}
+
+fn poi_order(a: mcfeat.PoiChange, b: mcfeat.PoiChange) -> std.Ordering {
+    a.pos.x.cmp(b.pos.x).then(a.pos.y.cmp(b.pos.y)).then(a.pos.z.cmp(b.pos.z)).then(a.old.cmp(b.old)).then(a.new.cmp(b.new))
+}
+
+/// Replays a case and says what differs; nothing if all of it is the same.
+fn grid_replay(r: Replay, mut w: GridWorld, one: GridCase, mut done: u64) -> str fails { mcgen.Unreadable, mcgen.Thrown, std.json.Bad } {
+    let doc = std.json.Doc.parse(one.input)?
+    let input = doc.root()
+    let shared = if input.get("shared") is .Some(v) { mcgen.read_bool(v)? } else { false }
+    let final = if input.get("final") is .Some(v) { mcgen.read_bool(v)? } else { false }
+    let ops = mcgen.field_of(input, "ops")?
+    let world = mcfeat.Region.new(mcfeat.RegionFacts.new(r.b), w.s.seed, w.g.settings.sea_level, w.sky)
+    let d = mcfeat.Decorator.new(r.b.clone(), world, mcgen.Heights { min_y: w.g.settings.min_y, height: w.g.settings.height, sea_level: w.g.settings.sea_level })
+    let kept: Map<i64, u32> = Map.new()
+    let chunks: Vec<Option<mcfeat.FeatChunk>> = []
+    let poi: Vec<mcfeat.PoiChange> = []
+    let placing = Placing.new()
+    let q = Cur {}
+    let want: [u8] = one.want
+    for i in 0..ops.len() {
+        let op = ops.at(i) ?? continue
+        let cx = number(op, 1)
+        let cz = number(op, 2)
+        done += 1
+        if !shared {
+            kept.clear()
+            chunks.clear()
+        }
+        // The recorder makes a world's starts anew for every op, so what placing changes about them is let go
+        // of, and they can be shared by all ops and cases of the world.
+        for x in cx - 9..=cx + 9 {
+            for z in cz - 9..=cz + 9 {
+                if w.store.slots.contains(pack_chunk(x, z)) { continue }
+                w.store.slots.insert(pack_chunk(x, z), w.store.list.len().to_u32())
+                w.store.list.push(create_starts(r.l, w.g, w.s, mut w.w, x, z)?)
+            }
+        }
+        quarts_around(w.g, mut w.w.gen, w.s, kept, chunks, cx, cz)?
+        let nine: Vec<mcfeat.FeatChunk> = []
+        for z in cz - 1..=cz + 1 {
+            for x in cx - 1..=cx + 1 {
+                if kept.get_cloned(pack_chunk(x, z)) is .Some(slot) {
+                    if std.mem.replace(mut chunks[slot.to_u64()], .None) is .Some(chunk) { nine.push(chunk) }
+                    continue
+                }
+                let refs = create_references(w.store, x, z)
+                w.w.gen.cx.beard.clear()
+                fill_beard(r.l, w.store, refs, x, z, mut w.w.gen.cx.beard)
+                let t = mcgen.GenChunk.new(x, z, w.s.min_y, w.s.height)
+                w.g.fill_biomes(mut w.w.gen, mut t)?
+                w.g.fill_terrain(mut w.w.gen, mut t)?
+                w.w.gen.cx.beard.clear()
+                nine.push(mcfeat.FeatChunk.new(t, d.l.w.facts))
+            }
+        }
+        if nine.len() != 9 { return "a chunk is lost" }
+        d.l.w.fill(nine, w.g.random)
+        let refs = create_references(w.store, cx, cz)
+        placing.changes.clear()
+        let seed = mcfeat.decorate_start(w.order, mut d)
+        for step in 0u32..mcfeat.DECORATION_STEPS {
+            place_step(r.l, r.f, r.pools, w.store, refs, mut d, mut placing, seed, step)
+            mcfeat.decorate_step(r.f, w.order, mut d, seed, step)
+        }
+        if d.fault != .None { return "$cx, $cz: decorating stops where vanilla doesn't" }
+        if final {
+            poi.append_copy(d.l.w.poi)
+        } else {
+            let why = ""
+            for at in 0u64..9 {
+                let part = chunk_difference(d.l, at, mut q, want)
+                if !part.is_empty() { why.push(" chunk $at:$part") }
+            }
+            why.push(grid_poi(d.l.w.poi, mut q, want))
+            if !why.is_empty() { return "op $i, $cx, $cz:$why" }
+        }
+        let after = d.l.w.take()
+        for chunk in move after {
+            let key = pack_chunk(chunk.terrain.x, chunk.terrain.z)
+            let slot = kept.get_cloned(key) ?? chunks.len().to_u32()
+            if slot.to_u64() == chunks.len() {
+                kept.insert(key, slot)
+                chunks.push(.None)
+            }
+            chunks[slot.to_u64()] = .Some(chunk)
+        }
+    }
+    if final {
+        let why = ""
+        let count = q.i32(want).to_u64()
+        if count != chunks.len() { return "${chunks.len()} chunks, vanilla $count" }
+        for _ in 0..count {
+            let x = q.i32(want)
+            let z = q.i32(want)
+            let slot = kept.get_cloned(pack_chunk(x, z)) ?? return "no chunk $x, $z"
+            let .Some(chunk) = std.mem.replace(mut chunks[slot.to_u64()], .None) else { return "chunk $x, $z twice" }
+            // `chunk_difference` reads through a region, so the chunk stands in its middle.
+            let nine: Vec<mcfeat.FeatChunk> = []
+            for _ in 0u64..9 { nine.push(chunk.clone()) }
+            d.l.w.fill(nine, w.g.random)
+            let part = chunk_difference(d.l, 4, mut q, want)
+            if !part.is_empty() { why.push(" chunk $x, $z:$part") }
+        }
+        poi.sort_by(|a, b| poi_order(a, b))
+        why.push(grid_poi(poi, mut q, want))
+        if !why.is_empty() { return "at the end:$why" }
+    }
+    if q.bad || q.at != want.len() { return "the recording doesn't read" }
+    ""
+}
+
+/// Replays every case of a file, which must have this many cases and ops. `$MCFEAT_CASE` picks cases, to look closer.
+fn check_grid(name: str, cases: u64, ops: u64) needs { std.sys.Fs, std.sys.Env } fails {
+    std.sys.IoError, std.Malformed, mcdata.Error, DataError, mcgen.Unreadable, mcgen.Thrown, std.json.Bad, std.NotFound, mcblock.BadBlocks
+} {
+    let list = grid_cases(grid_file(name)?)?
+    assert list.len() == cases
+    let r = replay_load()?
+    // The world of the last case, which the next most often shares.
+    let world: Vec<GridWorld> = []
+    let only = std.sys.Env.var_non_empty("MCFEAT_CASE") ?? ""
+    let passed: u64 = 0
+    let done: u64 = 0
+    for one in list {
+        if !one.id.contains(only) { continue }
+        if world.len() == 0 || !one.input.starts_with(world[0].name) {
+            world.clear()
+            world.push(grid_world(r, one.input)?)
+        }
+        let why = grid_replay(r, mut world[0], one, mut done) catch {
+            mcgen.Unreadable { why } => "unreadable: $why"
+            mcgen.Thrown { exception, message } => "$exception: $message"
+            _ => ?
+        }
+        if why.is_empty() { passed += 1 } else { dbg("FAIL ${one.id}: $why") }
+    }
+    dbg("$name: $passed / $cases cases, $done ops")
+    assert passed == cases
+    assert done == ops
+}

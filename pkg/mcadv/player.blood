@@ -1,0 +1,293 @@
+// What one player has done (`PlayerAdvancements`, `AdvancementProgress`): awards, revokes, listeners
+// and what the client has to hear.
+//
+// A trigger that nobody waits for costs a look at one length. One that somebody does gives a mark, and the
+// caller takes what was earned one by one, since a reward may set off the next trigger:
+//
+//     let mark = p.fire(set, .SleptInBed)
+//     while p.next_earned(set, mark, now) is .Some(a) { /* give set.all[a].rewards, tell the chat */ }
+namespace mcadv
+
+/// A set of small numbers.
+struct Bits {
+    words: Vec<u64>
+}
+
+fn Bits.new(count: u64) -> Bits {
+    let b = Bits { words: Vec.with_capacity((count + 63) / 64) }
+    for _ in 0..(count + 63) / 64 { b.words.push(0) }
+    b
+}
+@inline
+fn Bits.has(b: Bits, i: u32) -> bool { (b.words[i >> 6] >> (i & 63)) & 1 == 1 }
+@inline
+fn Bits.add(mut b: Bits, i: u32) { b.words[i >> 6] = b.words[i >> 6] | (1u64 << (i & 63)) }
+@inline
+fn Bits.drop(mut b: Bits, i: u32) { b.words[i >> 6] = b.words[i >> 6] & ~(1u64 << (i & 63)) }
+
+/// An advancement as a key of vanilla's hash sets.
+@derive(Copy, Eq)
+struct Key {
+    index: u32
+    hash: i32
+}
+
+impl mccoll.JavaHash for Key { fn java_hash(k: Key) -> i32 { k.hash } }
+impl mccoll.JavaOrd for Key { fn java_cmp(a: Key, b: Key) -> Ordering { .Equal } }
+
+/// A criterion that was reached.
+@derive(Copy)
+struct Reached {
+    criterion: u32
+    // Milliseconds since 1970.
+    time: i64
+}
+
+/// One player's advancements. It belongs to the `Advancements` it was made with: after a reload of the
+/// data packs make a new one from the saved file.
+pub struct PlayerAdvancements {
+    reached: Bits
+    // Those in `reached`, by criterion.
+    times: Vec<Reached>
+    finished: Bits
+    visible: Bits
+    // The advancements the file had, in the order they came in; vanilla keeps the others after them.
+    loaded: Vec<u32>
+    // The orders of criteria that a file made different, by advancement.
+    orders: Vec<(u32, Vec<u32>)>
+    changed: mccoll.HashSet<Key>
+    roots: mccoll.HashSet<Key>
+    listeners: Vec<Listeners>
+    first: bool
+    tab: Option<u32>
+    // Criteria that have matched but aren't awarded yet, the next one last.
+    matched: Vec<u32>
+    // What conditions of chance draw from.
+    dice: mcitem.Rand
+    // Places among the listeners of the trigger at hand, kept for its memory.
+    near: Vec<u32>
+}
+
+/// What an award or a revoke did.
+@derive(Copy)
+pub struct Outcome {
+    /// Whether the criterion changed.
+    pub changed: bool
+    /// Whether the advancement got done by it: give its rewards and tell the chat.
+    pub earned: bool
+}
+
+/// A player who has done nothing. Listens for everything.
+pub fn PlayerAdvancements.new(s: Advancements) -> PlayerAdvancements {
+    let p = PlayerAdvancements.bare(s)
+    for l in s.fresh { p.listeners.push(l.clone()) }
+    p
+}
+
+fn PlayerAdvancements.bare(s: Advancements) -> PlayerAdvancements {
+    PlayerAdvancements {
+        reached: Bits.new(s.criteria.len()), times: [], finished: Bits.new(s.all.len()), visible: Bits.new(s.all.len())
+        loaded: [], orders: [], changed: mccoll.HashSet.new(), roots: mccoll.HashSet.new(), listeners: [], first: true
+        tab: .None, matched: [], dice: mcitem.Rand.legacy(0), near: []
+    }
+}
+
+/// Waits for all that isn't reached, once the file is in.
+fn PlayerAdvancements.listen(mut p: PlayerAdvancements, s: Advancements) {
+    for t in 0..TRIGGERS {
+        let l = Listeners.new()
+        let whole = s.fresh[t].items.len()
+        for c in s.fresh[t].items { if p.waits(s, c) { l.items.push(c) } }
+        let n = l.items.len()
+        // The order of all with some left out is right for a table of the same length.
+        if n > 48 && table_for(n) == s.fresh[t].size { l.size = s.fresh[t].size }
+        else if n == whole { l.size = s.fresh[t].size }
+        else {
+            // Those of a bucket came in the order of their places.
+            l.items.sort()
+            l.arrange(s.criteria)
+        }
+        p.listeners.push(l)
+    }
+}
+
+fn PlayerAdvancements.waits(p: PlayerAdvancements, s: Advancements, c: u32) -> bool {
+    !p.reached.has(c) && !p.finished.has(s.criteria[c].advancement)
+}
+
+/// Whether anything waits for `t`. Ask this before gathering what a trigger needs to know.
+@inline
+pub fn PlayerAdvancements.listens(p: PlayerAdvancements, t: Trigger) -> bool { !p.listeners[t.index()].items.is_empty() }
+
+/// The criteria that wait for `t`, by their places in the set, in vanilla's order.
+pub fn PlayerAdvancements.waiting(p: PlayerAdvancements, t: Trigger) -> [u32] { p.listeners[t.index()].items.view_of() }
+
+/// The place `next_earned` stops at, which is before anything that is matched from here on.
+@inline
+pub fn PlayerAdvancements.mark(p: PlayerAdvancements) -> u64 { p.matched.len() }
+
+/// Notes the criteria waiting for `t` that `fits` accepts. Returns the mark for `next_earned`.
+fn PlayerAdvancements.match_all(mut p: PlayerAdvancements, t: Trigger, fits: (u32) -> bool) -> u64 {
+    let mark = p.matched.len()
+    let items = p.listeners[t.index()].items.view_of()
+    let i = items.len()
+    // From the back, so that the first is on top.
+    while i > 0 {
+        i -= 1
+        if fits(items[i]) { p.matched.push(items[i]) }
+    }
+    mark
+}
+
+/// Awards the matched criteria down to `mark` until one makes an advancement done, and returns that:
+/// give its rewards, then tell the chat if `announces`, and call again. `now` is in milliseconds since 1970.
+pub fn PlayerAdvancements.next_earned(mut p: PlayerAdvancements, s: Advancements, mark: u64, now: i64) -> Option<u32> {
+    while p.matched.len() > mark {
+        let .Some(c) = p.matched.try_pop() else { return .None }
+        if p.award(s, c, now).earned { return .Some(s.criteria[c].advancement) }
+    }
+    .None
+}
+
+/// Whether advancement `a` is done.
+pub fn PlayerAdvancements.is_done(p: PlayerAdvancements, a: u32) -> bool { p.finished.has(a) }
+
+/// Whether criterion `c` is reached.
+pub fn PlayerAdvancements.is_reached(p: PlayerAdvancements, c: u32) -> bool { p.reached.has(c) }
+
+/// Whether any criterion of advancement `a` is reached.
+pub fn PlayerAdvancements.has_progress(p: PlayerAdvancements, s: Advancements, a: u32) -> bool {
+    let i = p.time_index(s.all[a].first)
+    i < p.times.len() && p.times[i].criterion < s.all[a].first + s.all[a].count
+}
+
+fn PlayerAdvancements.time_index(p: PlayerAdvancements, c: u32) -> u64 {
+    let low: u64 = 0
+    let high = p.times.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if p.times[mid].criterion < c { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// When criterion `c` was reached.
+pub fn PlayerAdvancements.time_of(p: PlayerAdvancements, c: u32) -> Option<i64> {
+    if p.reached.has(c) { .Some(p.times[p.time_index(c)].time) } else { .None }
+}
+
+fn PlayerAdvancements.reach(mut p: PlayerAdvancements, c: u32, time: i64) {
+    if p.reached.has(c) { return }
+    p.reached.add(c)
+    let at = p.time_index(c)
+    p.times.insert_copy(at, Reached { criterion: c, time }) catch { std.NotFound { .. } => return }
+}
+
+// `AdvancementRequirements.test`.
+fn PlayerAdvancements.meets(p: PlayerAdvancements, s: Advancements, a: u32) -> bool {
+    let count = s.group_count(a)
+    if count == 0 { return false }
+    for g in 0..count {
+        let any = for c in s.group(a, g) { if p.reached.has(c) { break true } } else { false }
+        if !any { return false }
+    }
+    true
+}
+
+fn Advancements.key(s: Advancements, a: u32) -> Key { Key { index: a, hash: s.all[a].hash } }
+
+fn PlayerAdvancements.look_again(mut p: PlayerAdvancements, s: Advancements, a: u32) {
+    if s.tree.root_of(a) is .Some(r) { let _ = p.roots.insert(s.key(r)) }
+}
+
+/// Grants criterion `c` (`award`).
+pub fn PlayerAdvancements.award(mut p: PlayerAdvancements, s: Advancements, c: u32, now: i64) -> Outcome {
+    if p.reached.has(c) { return Outcome { changed: false, earned: false } }
+    let a = s.criteria[c].advancement
+    let was = p.finished.has(a)
+    p.reach(c, now)
+    let done = was || p.meets(s, a)
+    let _ = p.changed.insert(s.key(a))
+    if done && !was {
+        p.finished.add(a)
+        let first = s.all[a].first
+        for x in first..first + s.all[a].count { p.listeners[s.criteria[x].trigger.index()].remove(s.criteria, x) }
+        p.look_again(s, a)
+    } else if !done { p.listeners[s.criteria[c].trigger.index()].remove(s.criteria, c) }
+    Outcome { changed: true, earned: done && !was }
+}
+
+/// Takes criterion `c` away (`revoke`). Whether it was there.
+pub fn PlayerAdvancements.revoke(mut p: PlayerAdvancements, s: Advancements, c: u32) -> bool {
+    if !p.reached.has(c) { return false }
+    let a = s.criteria[c].advancement
+    p.reached.drop(c)
+    let _ = p.times.try_remove(p.time_index(c))
+    let was = p.finished.has(a)
+    let done = p.meets(s, a)
+    if !done { p.finished.drop(a) }
+    let first = s.all[a].first
+    for x in first..first + s.all[a].count {
+        if p.waits(s, x) { p.listeners[s.criteria[x].trigger.index()].add(s.criteria, x) }
+    }
+    let _ = p.changed.insert(s.key(a))
+    if was && !done { p.look_again(s, a) }
+    true
+}
+
+/// The criteria of advancement `a` in the order this player's `HashMap` has them.
+fn PlayerAdvancements.order_of(p: PlayerAdvancements, s: Advancements, a: u32) -> [u32] from { p, s } {
+    for i in 0..p.orders.len() { if p.orders[i].0 == a { return p.orders[i].1.view_of() } }
+    s.orders.at(a.to_u64())
+}
+
+/// `/advancement grant` of a whole advancement: all its criteria, for `next_earned` to award down to the
+/// mark. None if it is done already.
+pub fn PlayerAdvancements.grant_all(mut p: PlayerAdvancements, s: Advancements, a: u32) -> Option<u64> {
+    if p.finished.has(a) { return .None }
+    let left: Vec<u32> = []
+    for c in p.order_of(s, a) { if !p.reached.has(c) { left.push(c) } }
+    let mark = p.matched.len()
+    push_back(left, mut p.matched)
+    .Some(mark)
+}
+
+/// `/advancement revoke` of a whole advancement. Whether anything of it was reached.
+pub fn PlayerAdvancements.revoke_all(mut p: PlayerAdvancements, s: Advancements, a: u32) -> bool {
+    let some: Vec<u32> = []
+    for c in p.order_of(s, a) { if p.reached.has(c) { some.push(c) } }
+    for c in some { let _ = p.revoke(s, c) }
+    !some.is_empty()
+}
+
+/// Which advancements a command is about besides the one it names (`AdvancementCommands.Mode`).
+@derive(Copy, Eq)
+pub enum Reach {
+    Only
+    /// It and all after it.
+    From
+    /// It and all before it.
+    Until
+    /// It, all before and all after it.
+    Through
+}
+
+/// The advancements a command acts on, in vanilla's order.
+pub fn Advancements.targets(s: Advancements, a: u32, reach: Reach) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.tree.root_of(a) is .None { return [a] }
+    if reach == .Until || reach == .Through {
+        let up = s.tree.parent_of(a)
+        while up is .Some(x) { out.push(x); up = s.tree.parent_of(x) }
+    }
+    out.push(a)
+    if reach == .From || reach == .Through {
+        let todo: Vec<u32> = []
+        push_back(s.tree.children[a], mut todo)
+        while todo.try_pop() is .Some(x) {
+            out.push(x)
+            push_back(s.tree.children[x], mut todo)
+        }
+    }
+    out
+}

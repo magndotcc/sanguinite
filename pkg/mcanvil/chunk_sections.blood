@@ -1,0 +1,358 @@
+// Ported from Calcite (MIT) storage/chunk.calx: chunk sections from NBT as vanilla's codecs read
+// them, with the same log lines and exceptions.
+namespace mcanvil
+
+priv struct Place {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+priv fn recoverable(at: Place, message: str) -> LogLine {
+    LogLine.error("Recoverable errors when loading section [${at.x}, ${at.y}, ${at.z}]: ${message}")
+}
+
+/// A container that couldn't be read: vanilla logs why, then throws it.
+priv fn unreadable(at: Place, message: str, mut lines: Vec<LogLine>) -> ChunkError {
+    lines.push(recoverable(at, message))
+    ChunkError { exception: "ChunkReadException", message: message.clone() }
+}
+
+priv fn missing_entry(index: u64) -> ChunkError {
+    ChunkError { exception: "MissingPaletteEntryException", message: "Missing Palette entry for index ${index}." }
+}
+
+/// A container's palette as IDs and the longs that go with it, before they're put together.
+priv struct RawContainer {
+    entries: Vec<u32>,
+    errors: Vec<str>,
+    data: Option<Vec<u64>>,
+}
+
+/// Reads one section. Sections outside the world keep only their light.
+priv fn parse_section<B: BlockStateLookup, Bio: BiomeLookup>(
+    blocks: B,
+    biomes: Bio,
+    min_section: i32,
+    sections: i32,
+    cx: i32,
+    cz: i32,
+    fields: mcnbt.Compound,
+    mut lines: Vec<LogLine>,
+) -> ChunkSectionData fails { ChunkError } {
+    let y = byte_or(fields, "Y", 0).to_i32()
+    let out = ChunkSectionData {
+        y, blocks: .None, biomes: .None, noise_biomes: .None, block_light: .None, sky_light: .None,
+        broken_biomes: .None, broken_noise: .None,
+    }
+    if y >= min_section && y < min_section + sections {
+        let at = Place { x: cx, y, z: cz }
+        let air = blocks.air_state()
+        let plains = biomes.plains()
+        // Vanilla counts the blocks once it has the biomes too, which is when it meets a value
+        // past the palette's end.
+        let broken_blocks: Option<ChunkError> = .None
+        out.blocks = .Some(match fields.get_compound("block_states") {
+            .Some(c) => read_blocks(blocks, c, at, mut lines, mut broken_blocks)?,
+            .None => mcworld.BlockPalette.new(air.to_u16()),
+        })
+        out.biomes = .Some(match fields.get_compound("biomes") {
+            .Some(c) => read_biomes(biomes, c, at, mut lines, mut out.broken_biomes)?,
+            .None => mcworld.BiomePalette.new_with_registry(plains.to_u16(), biomes.count()),
+        })
+        if fields.get_compound("noise_biomes") is .Some(c) {
+            out.noise_biomes = .Some(read_noise(biomes, c, at, mut lines, mut out.broken_noise)?)
+        }
+        if broken_blocks is .Some(e) { fail e.clone() }
+    }
+    out.block_light = read_light(fields, "BlockLight")?
+    out.sky_light = read_light(fields, "SkyLight")?
+    out
+}
+
+/// Light as vanilla's `DataLayer` takes it: a byte array of 2048 bytes, and nothing for anything
+/// that isn't a byte array.
+priv fn read_light(fields: mcnbt.Compound, key: str) -> Option<mcworld.LightSection> fails { ChunkError } {
+    let bytes = fields.get_byte_array(key) ?? return .None
+    if bytes.len() != mcworld.LIGHT_SECTION_BYTES {
+        fail ChunkError {
+            exception: "IllegalArgumentException",
+            message: "DataLayer should be 2048 bytes not: ${bytes.len()}",
+        }
+    }
+    let nibbles: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { nibbles.push(b.to_u8()) }
+    mcworld.LightSection.from_bytes(nibbles)
+}
+
+/// The `palette` and `data` of a container. `decode` gives an entry's ID; an entry it can't read
+/// becomes `fallback`.
+priv fn read_raw(
+    c: mcnbt.Compound,
+    fallback: u32,
+    decode: mcnbt.Tag -> Result<u32, str>,
+    at: Place,
+    mut lines: Vec<LogLine>,
+) -> RawContainer fails { ChunkError } {
+    let palette = match c.get("palette") {
+        .Some(t) => t,
+        .None => fail unreadable(at, no_key("palette", .Compound(c.clone())), mut lines),
+    }
+    let raw = RawContainer { entries: Vec.new(), errors: Vec.new(), data: .None }
+    match palette {
+        .List(items) => {
+            raw.entries.reserve(items.len())
+            for item in items { add_entry(mut raw, decode(item), fallback) }
+        },
+        // A list codec reads arrays as lists of their numbers.
+        .ByteArray(values) => { for v in values { add_entry(mut raw, decode(.Byte(v)), fallback) } },
+        .IntArray(values) => { for v in values { add_entry(mut raw, decode(.Int(v)), fallback) } },
+        .LongArray(values) => { for v in values { add_entry(mut raw, decode(.Long(v)), fallback) } },
+        _ => fail unreadable(at, "Not a list: ${palette.to_snbt()}", mut lines),
+    }
+    if c.get("data") is .Some(d) { raw.data = longs_of(d) }
+    raw
+}
+
+priv fn add_entry(mut raw: RawContainer, move read: Result<u32, str>, fallback: u32) {
+    match read {
+        .Ok(id) => raw.entries.push(id),
+        .Err(message) => {
+            raw.entries.push(fallback)
+            raw.errors.push("(${message} -> using default)")
+        },
+    }
+}
+
+/// The numbers `Codec.LONG_STREAM` reads from `tag`: any array, or a list of only numbers.
+priv fn longs_of(tag: mcnbt.Tag) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.new()
+    match tag {
+        .LongArray(values) => {
+            out.reserve(values.len())
+            for v in values { out.push(v.cast_unsigned()) }
+        },
+        .IntArray(values) => { for v in values { out.push(v.to_i64().cast_unsigned()) } },
+        .ByteArray(values) => { for v in values { out.push(v.to_i64().cast_unsigned()) } },
+        .List(items) => {
+            for item in items {
+                let v = tag_number_long(item)?
+                out.push(v.cast_unsigned())
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// What came of putting a container together, once vanilla's logging is done.
+priv enum Outcome {
+    /// It fits.
+    Good
+    /// It has a value past its palette's end, which vanilla only meets later.
+    Later(ChunkError)
+}
+
+/// Logs and throws as vanilla does for `problem`, or gives what it throws later.
+priv fn judge(
+    raw: RawContainer,
+    problem: Option<mcworld.PaletteUnpackError>,
+    direct: bool,
+    at: Place,
+    mut lines: Vec<LogLine>,
+) -> Outcome fails { ChunkError } {
+    let entry_errors = newest_first(raw.errors.view_of())
+    match problem {
+        .Some(e) => match e {
+            .MissingData | .Length { .. } => {
+                let message = if raw.errors.is_empty() { e.message() } else { "${entry_errors}; ${e.message()}" }
+                fail unreadable(at, message, mut lines)
+            },
+            // With this many entries vanilla looks each value up at once, before it logs anything.
+            .Index { index, .. } => if direct { fail missing_entry(index) },
+            .Empty => {},
+        },
+        .None => {},
+    }
+    if !raw.errors.is_empty() { lines.push(recoverable(at, entry_errors)) }
+    match problem {
+        .Some(e) => match e {
+            .Index { index, .. } => .Later(missing_entry(index)),
+            _ => .Later(ChunkError { exception: "IllegalStateException", message: "Missing Palette entry for id 0." }),
+        },
+        .None => .Good,
+    }
+}
+
+priv fn read_blocks<B: BlockStateLookup>(
+    blocks: B,
+    c: mcnbt.Compound,
+    at: Place,
+    mut lines: Vec<LogLine>,
+    mut broken: Option<ChunkError>,
+) -> mcworld.BlockPalette fails { ChunkError } {
+    let air = blocks.air_state()
+    let raw = read_raw(c, air, { t => blocks.decode_state(t) }, at, mut lines)?
+    let direct = raw.entries.len() > 256
+    let states = small_ids(raw.entries)
+    match mcworld.BlockPalette.unpack_with_registry(mcworld.BLOCK_STATE_COUNT.to_u32(), states, raw.data.clone()) {
+        .Ok(p) => {
+            let _ = judge(raw, .None, direct, at, mut lines)?
+            p
+        },
+        .Err(e) => {
+            match judge(raw, .Some(e), direct, at, mut lines)? {
+                .Good => {},
+                .Later(late) => {
+                    broken = .Some(late.clone())
+                    if e is .Index { .. } {
+                        broken = .Some(missing_entry(first_counted_past(raw.data ?? Vec.new(), raw.entries.len())))
+                    }
+                },
+            }
+            mcworld.BlockPalette.new(air.to_u16())
+        },
+    }
+}
+
+priv fn read_biomes<Bio: BiomeLookup>(
+    biomes: Bio,
+    c: mcnbt.Compound,
+    at: Place,
+    mut lines: Vec<LogLine>,
+    mut broken: Option<ChunkError>,
+) -> mcworld.BiomePalette fails { ChunkError } {
+    let plains = biomes.plains()
+    let raw = read_raw(c, plains, { t => biomes.decode_biome(t) }, at, mut lines)?
+    let direct = raw.entries.len() > 256
+    let ids = small_ids(raw.entries)
+    match mcworld.BiomePalette.unpack_with_registry(biomes.count(), ids, raw.data.clone()) {
+        .Ok(p) => {
+            let _ = judge(raw, .None, direct, at, mut lines)?
+            p
+        },
+        .Err(e) => {
+            if judge(raw, .Some(e), direct, at, mut lines)? is .Later(late) { broken = .Some(late.clone()) }
+            mcworld.BiomePalette.new_with_registry(plains.to_u16(), biomes.count())
+        },
+    }
+}
+
+priv fn read_noise<Bio: BiomeLookup>(
+    biomes: Bio,
+    c: mcnbt.Compound,
+    at: Place,
+    mut lines: Vec<LogLine>,
+    mut broken: Option<ChunkError>,
+) -> mcworld.PalettedContainer fails { ChunkError } {
+    let plains = biomes.plains()
+    let raw = read_raw(c, plains, { t => biomes.decode_biome(t) }, at, mut lines)?
+    let direct = raw.entries.len() > 8
+    match mcworld.PalettedContainer.unpack(.NoiseBiomes, biomes.count(), raw.entries, raw.data.clone()) {
+        .Ok(p) => {
+            let _ = judge(raw, .None, direct, at, mut lines)?
+            p
+        },
+        .Err(e) => {
+            if judge(raw, .Some(e), direct, at, mut lines)? is .Later(late) { broken = .Some(late.clone()) }
+            mcworld.PalettedContainer.new(plains, .NoiseBiomes, biomes.count())
+        },
+    }
+}
+
+priv fn small_ids(ids: Vec<u32>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(ids.len())
+    for id in ids { out.push(id.to_u16()) }
+    out
+}
+
+/// If any section has noise biomes, gives every section of the world some, `plains` where it has
+/// none, and sections of the same Y the last one's, as vanilla's `NoiseBiomeChunk` does.
+priv fn fill_noise_biomes<Bio: BiomeLookup>(biomes: Bio, min_section: i32, sections: i32, mut list: Vec<ChunkSectionData>) {
+    let any = false
+    for s in list {
+        if s.noise_biomes.is_some() { any = true }
+    }
+    if !any { return }
+    for i in 0..list.len() {
+        let y = list[i].y
+        if y < min_section || y >= min_section + sections { continue }
+        let from: Option<u64> = .None
+        for j in 0..list.len() {
+            if list[j].y == y && list[j].noise_biomes.is_some() { from = .Some(j) }
+        }
+        match from {
+            .Some(j) => {
+                if j != i {
+                    let copy = list[j].noise_biomes.clone()
+                    let broken = list[j].broken_noise.clone()
+                    list[i].noise_biomes = copy
+                    list[i].broken_noise = broken
+                }
+            },
+            .None => list[i].noise_biomes = .Some(mcworld.PalettedContainer.new(biomes.plains(), .NoiseBiomes, biomes.count())),
+        }
+    }
+}
+
+// ----- the order vanilla counts a section's blocks in -----
+
+@overflow(wrap)
+priv fn fastutil_mix(k: u32) -> u32 {
+    let h = k * 0x9E3779B9u32
+    h ^ (h >> 16)
+}
+
+/// The first value past a palette of `count` entries, 16 to 256 of them, that vanilla's count of
+/// a section's blocks meets: it walks fastutil's `Int2IntOpenHashMap` of how often each value
+/// occurs, 0 first and then its slots from the last to the first.
+priv fn first_counted_past(words: Vec<u64>, count: u64) -> u64 {
+    let bits: u64 = 4
+    while (1u64 << bits) < count { bits += 1 }
+    let per = 64 / bits
+    let size: u64 = 32
+    let table: Vec<u32> = Vec.filled(size, 0u32)
+    let used: u64 = 0
+    let zero = false
+    for i in 0..4096u64 {
+        let at = i / per
+        if at >= words.len() { break }
+        let v = ((words[at] >> ((i % per) * bits)) & ((1u64 << bits) - 1)).to_u32()
+        if v == 0 {
+            if zero { continue }
+            zero = true
+        } else if !insert_counted(mut table, v) {
+            continue
+        }
+        used += 1
+        // The map grows past three quarters full, moving its keys from the last slot down.
+        if used > size * 3 / 4 {
+            size *= 2
+            let bigger: Vec<u32> = Vec.filled(size, 0u32)
+            let slot = table.len()
+            while slot > 0 {
+                slot -= 1
+                if table[slot] != 0 { let _ = insert_counted(mut bigger, table[slot]) }
+            }
+            table = bigger
+        }
+    }
+    let slot = table.len()
+    while slot > 0 {
+        slot -= 1
+        if table[slot].to_u64() >= count { return table[slot].to_u64() }
+    }
+    0
+}
+
+/// Puts `v`, which isn't 0, in the table; false if it was there.
+priv fn insert_counted(mut table: Vec<u32>, v: u32) -> bool {
+    let mask = table.len() - 1
+    let slot = fastutil_mix(v).to_u64() & mask
+    while table[slot] != 0 {
+        if table[slot] == v { return false }
+        slot = (slot + 1) & mask
+    }
+    table[slot] = v
+    true
+}

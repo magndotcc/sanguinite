@@ -1,0 +1,552 @@
+// Ported from Calcite (MIT) and Minecraft 26.4.1 SessionKeyExchange / SessionKeys /
+// StreamCryptoUtils / LegacyRandomSource.
+namespace mccrypt
+
+/// X25519 public key size in bytes.
+pub const X25519_PUBLIC_KEY_LEN: u64 = 32
+
+/// X.509 SubjectPublicKeyInfo DER length for an X25519 public key.
+pub const X25519_SPKI_LEN: u64 = 44
+
+/// AES-128 stream key length in bytes.
+pub const STREAM_KEY_LEN: u64 = 16
+
+/// HMAC-SHA256 key and integrity digest length in bytes.
+pub const INTEGRITY_KEY_LEN: u64 = 32
+
+/// Digest separator byte used by the session authentication messages.
+pub const DIGEST_SEPARATOR: u8 = 43
+
+const X25519_SPKI_HEADER: [u8; 12] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x6e\x03\x21\x00"
+
+const HKDF_SALT_CONST: [u8; 24] = b"\x2c\x57\xd3\x11\xd9\xda\xf2\x87\x73\x38\x2f\x89\x2c\x0a\x48\xfc\x5e\x4a\xc3\x55\x53\x3c\x9a\x90"
+
+/// Which side of the exchange owns a key or stream: A is the server, B the client.
+@derive(Copy, Eq)
+pub enum Side {
+    A
+    B
+}
+
+/// The common session inputs carried by the key packet and HKDF salt.
+@derive(Copy, Eq)
+pub struct SessionCommonInfo {
+    pub protocol_version: i32
+    pub salt: i64
+    pub authentication_requested: bool
+}
+
+/// Failure of X25519 key exchange or session key derivation.
+@derive(Copy)
+pub enum SessionKeyError {
+    MalformedPublicKey
+    LowOrderPoint
+    DerivationFailed
+}
+
+/// Encodes an X25519 public key as the 44-byte X.509 SubjectPublicKeyInfo DER.
+pub fn x25519_public_der(public_key: [u8; 32]) -> [u8; 44] {
+    let out: [u8; 44] = [0; 44]
+    for i in 0..12 {
+        out[i] = X25519_SPKI_HEADER[i]
+    }
+    for i in 0..32 {
+        out[12 + i] = public_key[i]
+    }
+    out
+}
+
+/// Decodes an X25519 public key from its 44-byte X.509 SubjectPublicKeyInfo DER, rejecting any
+/// other algorithm or length.
+pub fn x25519_public_from_der(der: [u8]) -> Option<[u8; 32]> {
+    if der.len() != X25519_SPKI_LEN {
+        return .None
+    }
+    for i in 0..12 {
+        if der[i] != X25519_SPKI_HEADER[i] {
+            return .None
+        }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = der[12 + i]
+    }
+    .Some(out)
+}
+
+/// One side of a Minecraft 26.4 X25519 login key exchange.
+pub struct SessionKeyExchange {
+    priv common: SessionCommonInfo
+    priv own_side: Side
+    priv own_name: str
+    priv private_key: [u8; 32]
+    priv public_key_der: [u8; 44]
+}
+
+/// Builds an exchange side from a fixed 32-byte private scalar (tests and deterministic callers).
+pub fn SessionKeyExchange.from_private(
+    common: SessionCommonInfo,
+    own_side: Side,
+    own_name: str,
+    private_key: [u8; 32],
+) -> SessionKeyExchange {
+    SessionKeyExchange {
+        common: common,
+        own_side: own_side,
+        own_name: own_name.clone(),
+        private_key: private_key,
+        public_key_der: x25519_public_der(std.crypto.x25519_public(private_key)),
+    }
+}
+
+/// Creates the client side of the exchange with a fresh key from OS randomness.
+pub fn SessionKeyExchange.create_client_side(
+    client_name: str,
+    protocol_version: i32,
+    salt: i64,
+    authentication_requested: bool,
+) -> SessionKeyExchange needs { std.sys.Random } fails { std.os.Errno } {
+    let key = random_key32()?
+    let common = SessionCommonInfo {
+        protocol_version: protocol_version,
+        salt: salt,
+        authentication_requested: authentication_requested,
+    }
+    SessionKeyExchange.from_private(common, Side.B, client_name, key)
+}
+
+/// The common inputs of this exchange.
+pub fn SessionKeyExchange.common_info(k: SessionKeyExchange) -> SessionCommonInfo {
+    k.common
+}
+
+/// Which side this exchange represents.
+pub fn SessionKeyExchange.own_side(k: SessionKeyExchange) -> Side {
+    k.own_side
+}
+
+/// This side's public key in X.509 SubjectPublicKeyInfo DER (44 bytes).
+pub fn SessionKeyExchange.public_key_der(k: SessionKeyExchange) -> [u8; 44] {
+    k.public_key_der
+}
+
+/// Derives the session keys from the peer's X.509 X25519 public key and name.
+pub fn SessionKeyExchange.create_session_keys(
+    k: SessionKeyExchange,
+    peer_public_der: [u8],
+    peer_name: str,
+) -> SessionKeys fails { SessionKeyError } {
+    let .Some(peer_raw) = x25519_public_from_der(peer_public_der) else {
+        fail .MalformedPublicKey
+    }
+    let shared = try {
+        std.crypto.x25519_shared(k.private_key, peer_raw)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .LowOrderPoint
+    }
+    let peer_der: [u8; 44] = [0; 44]
+    for i in 0..44 {
+        peer_der[i] = peer_public_der[i]
+    }
+    if k.own_side is .A {
+        SessionKeys.derive_unchecked(k.common, k.own_name, k.public_key_der, peer_name, peer_der, shared)?
+    } else {
+        SessionKeys.derive_unchecked(k.common, peer_name, peer_der, k.own_name, k.public_key_der, shared)?
+    }
+}
+
+/// Per-direction AES/CFB8 IVs derived from the integrity digest.
+@derive(Copy, Eq)
+pub struct IvPair {
+    pub server_to_client: [u8; 16]
+    pub client_to_server: [u8; 16]
+}
+
+/// Keys and digests agreed by a 26.4 login key exchange.
+pub struct SessionKeys {
+    priv common: SessionCommonInfo
+    priv peer_a_name: str
+    priv peer_a_key_der: [u8; 44]
+    priv peer_b_name: str
+    priv peer_b_key_der: [u8; 44]
+    priv stream_a_to_b: [u8; 16]
+    priv stream_b_to_a: [u8; 16]
+    priv auth_signature: [u8; 32]
+    priv integrity_signature: [u8; 32]
+}
+
+/// Derives session keys directly from an agreed 32-byte shared secret and both public keys.
+pub fn SessionKeys.from_shared(
+    common: SessionCommonInfo,
+    peer_a_name: str,
+    peer_a_key_der: [u8],
+    peer_b_name: str,
+    peer_b_key_der: [u8],
+    shared: [u8; 32],
+) -> SessionKeys fails { SessionKeyError } {
+    let .Some(_) = x25519_public_from_der(peer_a_key_der) else {
+        fail .MalformedPublicKey
+    }
+    let .Some(_) = x25519_public_from_der(peer_b_key_der) else {
+        fail .MalformedPublicKey
+    }
+    let all_zero = true
+    for b in shared {
+        if b != 0 {
+            all_zero = false
+        }
+    }
+    if all_zero {
+        fail .LowOrderPoint
+    }
+    let a_der: [u8; 44] = [0; 44]
+    let b_der: [u8; 44] = [0; 44]
+    for i in 0..44 {
+        a_der[i] = peer_a_key_der[i]
+        b_der[i] = peer_b_key_der[i]
+    }
+    SessionKeys.derive_unchecked(common, peer_a_name, a_der, peer_b_name, b_der, shared)?
+}
+
+priv fn SessionKeys.derive_unchecked(
+    common: SessionCommonInfo,
+    peer_a_name: str,
+    peer_a_key_der: [u8; 44],
+    peer_b_name: str,
+    peer_b_key_der: [u8; 44],
+    shared: [u8; 32],
+) -> SessionKeys fails { SessionKeyError } {
+    let salt = std.bytes.Bytes.with_capacity(32)
+    salt.push_u64_be(common.salt.to_u64())
+    salt.push_bytes(HKDF_SALT_CONST)
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared)
+
+    let conn = "a="
+    conn.push(peer_a_name)
+    conn.push(";b=")
+    conn.push(peer_b_name)
+    conn.push(";protocol=")
+    conn.push_i64(common.protocol_version.to_i64())
+
+    let auth = "a="
+    auth.push(peer_a_name)
+    auth.push(";b=")
+    auth.push(peer_b_name)
+
+    let info_ab = "a_to_b;"
+    info_ab.push(conn)
+    let info_ba = "b_to_a;"
+    info_ba.push(conn)
+    let info_auth = "authenticate;"
+    info_auth.push(auth)
+    let info_verify = "verify;"
+    info_verify.push(auth)
+
+    let stream_a_to_b = hkdf_expand16(prk, info_ab)?
+    let stream_b_to_a = hkdf_expand16(prk, info_ba)?
+    let auth_signature = hkdf_expand32(prk, info_auth)?
+    let integrity_signature = hkdf_expand32(prk, info_verify)?
+    SessionKeys {
+        common: common,
+        peer_a_name: peer_a_name.clone(),
+        peer_a_key_der: peer_a_key_der,
+        peer_b_name: peer_b_name.clone(),
+        peer_b_key_der: peer_b_key_der,
+        stream_a_to_b: stream_a_to_b,
+        stream_b_to_a: stream_b_to_a,
+        auth_signature: auth_signature,
+        integrity_signature: integrity_signature,
+    }
+}
+
+/// The common inputs used to derive these keys.
+pub fn SessionKeys.common_info(k: SessionKeys) -> SessionCommonInfo {
+    k.common
+}
+
+/// The AES-128 key for the A-to-B stream (server to client).
+pub fn SessionKeys.stream_a_to_b(k: SessionKeys) -> [u8; 16] {
+    k.stream_a_to_b
+}
+
+/// The AES-128 key for the B-to-A stream (client to server).
+pub fn SessionKeys.stream_b_to_a(k: SessionKeys) -> [u8; 16] {
+    k.stream_b_to_a
+}
+
+/// The HMAC-SHA256 key used for the Mojang authentication digest.
+pub fn SessionKeys.auth_signature(k: SessionKeys) -> [u8; 32] {
+    k.auth_signature
+}
+
+/// The HMAC-SHA256 key used for the key-packet integrity digest.
+pub fn SessionKeys.integrity_signature(k: SessionKeys) -> [u8; 32] {
+    k.integrity_signature
+}
+
+/// The incoming stream key for `side`.
+pub fn SessionKeys.inbound_stream_key(k: SessionKeys, side: Side) -> [u8; 16] {
+    match side {
+        .A => k.stream_b_to_a,
+        .B => k.stream_a_to_b,
+    }
+}
+
+/// The outgoing stream key for `side`.
+pub fn SessionKeys.outbound_stream_key(k: SessionKeys, side: Side) -> [u8; 16] {
+    match side {
+        .A => k.stream_a_to_b,
+        .B => k.stream_b_to_a,
+    }
+}
+
+/// `SessionKeys.computeIntegrityDigest`: HMAC-SHA256 over the common info and both peers.
+pub fn SessionKeys.integrity_digest(k: SessionKeys) -> [u8; 32] {
+    let msg = std.bytes.Bytes.with_capacity(256)
+    msg.push_u32_be(k.common.protocol_version.to_u32())
+    msg.push_byte(DIGEST_SEPARATOR)
+    msg.push_u64_be(k.common.salt.to_u64())
+    msg.push_byte(DIGEST_SEPARATOR)
+    let flag: u8 = if k.common.authentication_requested { 1 } else { 2 }
+    msg.push_byte(flag)
+    msg.push_byte(DIGEST_SEPARATOR)
+    msg.push_str(k.peer_a_name)
+    msg.push_byte(DIGEST_SEPARATOR)
+    msg.push_bytes(k.peer_a_key_der)
+    msg.push_byte(DIGEST_SEPARATOR)
+    msg.push_str(k.peer_b_name)
+    msg.push_byte(DIGEST_SEPARATOR)
+    msg.push_bytes(k.peer_b_key_der)
+    std.crypto.hmac_sha256(k.integrity_signature, msg.view_of())
+}
+
+/// Whether `signature` equals the computed integrity digest, in constant time.
+pub fn SessionKeys.verify_integrity(k: SessionKeys, signature: [u8]) -> bool {
+    if signature.len() != INTEGRITY_KEY_LEN {
+        return false
+    }
+    let expected = SessionKeys.integrity_digest(k)
+    std.crypto.ct_eq_fixed(expected, signature)
+}
+
+/// `SessionKeys.computeKeysAuthenticationDigest`: the 40-character Base32hex string sent as
+/// `serverId` to the Mojang session server.
+pub fn SessionKeys.keys_authentication_digest(k: SessionKeys) -> str {
+    let msg = std.bytes.Bytes.with_capacity(89)
+    msg.push_bytes(k.peer_a_key_der)
+    msg.push_byte(DIGEST_SEPARATOR)
+    msg.push_bytes(k.peer_b_key_der)
+    let digest = std.crypto.hmac_sha256(k.auth_signature, msg.view_of())
+    std.enc.base32_str(digest[0..25], std.enc.Base32.HexNoPad)
+}
+
+/// The IV pair seeded by this session's computed integrity digest.
+pub fn SessionKeys.iv_pair(k: SessionKeys) -> IvPair {
+    iv_pair_from_seed(SessionKeys.integrity_digest(k))
+}
+
+/// The IV pair for a 32-byte seed, matching Java's `Arrays.hashCode` and
+/// `java.util.Random.nextBytes`.
+pub fn iv_pair_from_seed(seed: [u8]) -> IvPair {
+    let hash = java_arrays_hash_code(seed)
+    let state = ((hash.to_i64().to_u64() ^ 0x5deece66d) & 0xffffffffffff)
+    let (s2c, next) = java_random_bytes16(state)
+    let (c2s, _) = java_random_bytes16(next)
+    IvPair {
+        server_to_client: s2c,
+        client_to_server: c2s,
+    }
+}
+
+/// The incoming CFB8 stream for `side`.
+pub fn SessionKeys.inbound_cfb8(k: SessionKeys, side: Side) -> Cfb8 fails { Cfb8Error } {
+    let ivs = SessionKeys.iv_pair(k)
+    let key = SessionKeys.inbound_stream_key(k, side)
+    match side {
+        .A => Cfb8.with_key_iv(key, ivs.client_to_server)?,
+        .B => Cfb8.with_key_iv(key, ivs.server_to_client)?,
+    }
+}
+
+/// The outgoing CFB8 stream for `side`.
+pub fn SessionKeys.outbound_cfb8(k: SessionKeys, side: Side) -> Cfb8 fails { Cfb8Error } {
+    let ivs = SessionKeys.iv_pair(k)
+    let key = SessionKeys.outbound_stream_key(k, side)
+    match side {
+        .A => Cfb8.with_key_iv(key, ivs.server_to_client)?,
+        .B => Cfb8.with_key_iv(key, ivs.client_to_server)?,
+    }
+}
+
+/// Ready-made inbound and outgoing CFB8 states for one side.
+pub struct StreamCiphers {
+    pub inbound: Cfb8
+    pub outbound: Cfb8
+}
+
+/// Creates both CFB8 stream states for `side` from the derived keys and IV pair.
+pub fn SessionKeys.stream_ciphers(k: SessionKeys, side: Side) -> StreamCiphers fails { Cfb8Error } {
+    let ivs = SessionKeys.iv_pair(k)
+    let in_key = SessionKeys.inbound_stream_key(k, side)
+    let out_key = SessionKeys.outbound_stream_key(k, side)
+    let in_iv: [u8; 16] = match side {
+        .A => ivs.client_to_server,
+        .B => ivs.server_to_client,
+    }
+    let out_iv: [u8; 16] = match side {
+        .A => ivs.server_to_client,
+        .B => ivs.client_to_server,
+    }
+    let inbound = Cfb8.with_key_iv(in_key, in_iv)?
+    let outbound = Cfb8.with_key_iv(out_key, out_iv)?
+    StreamCiphers {
+        inbound: inbound,
+        outbound: outbound,
+    }
+}
+
+/// Server-side factory for login key exchanges, rotating its key pair after
+/// `min_rekey_time_ms` (0 rotates on every login).
+pub struct ServerSideFactory {
+    priv min_rekey_time_ms: i64
+    priv last_rekey_ms: i64
+    priv random_state: u64
+    priv private_key: [u8; 32]
+    priv public_key_der: [u8; 44]
+}
+
+/// Creates a factory with a fresh key pair and random seed from OS randomness.
+pub fn ServerSideFactory.new(min_rekey_time_ms: i64) -> ServerSideFactory needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let seed_bytes = std.sys.Random.bytes(8)?
+    let key = random_key32()?
+    let seed = std.bytes.load_i64_be(seed_bytes, 0)
+    ServerSideFactory.from_entropy(min_rekey_time_ms, seed, key, wall_ms())
+}
+
+/// Creates a factory from fixed entropy and time (deterministic tests and fixtures).
+pub fn ServerSideFactory.from_entropy(
+    min_rekey_time_ms: i64,
+    seed: i64,
+    private_key: [u8; 32],
+    now_ms: i64,
+) -> ServerSideFactory {
+    ServerSideFactory {
+        min_rekey_time_ms: min_rekey_time_ms,
+        last_rekey_ms: now_ms,
+        random_state: legacy_seed(seed),
+        private_key: private_key,
+        public_key_der: x25519_public_der(std.crypto.x25519_public(private_key)),
+    }
+}
+
+/// Creates the server side for one login, rekeying according to the configured interval and
+/// deriving the salt from the factory's legacy random stream plus the channel hash.
+pub fn ServerSideFactory.create_server_side(
+    mut f: ServerSideFactory,
+    channel_hash: i32,
+    server_name: str,
+    protocol_version: i32,
+    authentication_requested: bool,
+) -> SessionKeyExchange needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let now = wall_ms()
+    let elapsed = now.wrapping_sub(f.last_rekey_ms)
+    if f.min_rekey_time_ms == 0 || elapsed > f.min_rekey_time_ms {
+        let seed_bytes = std.sys.Random.bytes(8)?
+        let key = random_key32()?
+        let seed = std.bytes.load_i64_be(seed_bytes, 0)
+        f.random_state = legacy_seed(seed)
+        f.last_rekey_ms = now
+        f.private_key = key
+        f.public_key_der = x25519_public_der(std.crypto.x25519_public(key))
+    }
+    let (original_seed, next_state) = legacy_next_long(f.random_state)
+    f.random_state = next_state
+    let salt = original_seed.wrapping_add(channel_hash.to_i64())
+    let common = SessionCommonInfo {
+        protocol_version: protocol_version,
+        salt: salt,
+        authentication_requested: authentication_requested,
+    }
+    SessionKeyExchange.from_private(common, Side.A, server_name, f.private_key)
+}
+
+priv fn hkdf_expand16(prk: [u8; 32], info: str) -> [u8; 16] fails { SessionKeyError } {
+    let out: [u8; 16] = [0; 16]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail .DerivationFailed
+    }
+    out
+}
+
+priv fn hkdf_expand32(prk: [u8; 32], info: str) -> [u8; 32] fails { SessionKeyError } {
+    let out: [u8; 32] = [0; 32]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail .DerivationFailed
+    }
+    out
+}
+
+priv fn random_key32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        key[i] = bytes[i]
+    }
+    key
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+}
+
+@overflow(wrap)
+priv fn java_arrays_hash_code(bytes: [u8]) -> i32 {
+    let h: i32 = 1
+    for b in bytes {
+        let signed = b.to_i8().to_i32()
+        h = h * 31 + signed
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn java_random_next32(state: u64) -> (u32, u64) {
+    let next = (state * 0x5deece66d + 0xb) & 0xffffffffffff
+    ((next >> 16).to_u32(), next)
+}
+
+priv fn java_random_bytes16(state: u64) -> ([u8; 16], u64) {
+    let out: [u8; 16] = [0; 16]
+    let st = state
+    let at: u64 = 0
+    while at < 16 {
+        let (rnd, next) = java_random_next32(st)
+        st = next
+        let r = rnd
+        let k: u64 = 0
+        while k < 4 && at < 16 {
+            out[at] = (r & 0xff).to_u8()
+            r = r >> 8
+            at += 1
+            k += 1
+        }
+    }
+    (out, st)
+}
+
+priv fn legacy_seed(seed: i64) -> u64 {
+    (seed.to_u64() ^ 0x5deece66d) & 0xffffffffffff
+}
+
+@overflow(wrap)
+priv fn legacy_next_long(state: u64) -> (i64, u64) {
+    let (upper, s1) = java_random_next32(state)
+    let (lower, s2) = java_random_next32(s1)
+    let hi = upper.to_i32().to_i64() << 32
+    let value = hi.wrapping_add(lower.to_i32().to_i64())
+    (value, s2)
+}

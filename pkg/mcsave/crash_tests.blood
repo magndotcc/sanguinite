@@ -1,0 +1,147 @@
+// The power goes at any step of saving, on a simulated disk that loses and reorders what wasn't
+// synced: everything is there afterwards as it was last saved, or as it was being saved.
+namespace mcsave
+
+const LAST: i64 = 4
+
+/// A small chunk with a stamp all through it.
+fn tiny(x: i32, stamp: i64) -> ChunkSave {
+    let c = made_up(x, 0, stamp, FULL)
+    for i in 0..6u64 { c.chunk.sections[i].blocks = mcworld.BlockPalette.new((stamp % 2000 * 10 + x.to_i64()).to_u16() + i.to_u16()) }
+    c
+}
+
+fn crash_player() -> mcanvil.PlayerId { mcanvil.PlayerId { bytes: [3u8; 16] } }
+
+/// Puts one state after the other and has each written. `done` is the last that is safe.
+fn save_states(s: view Store, names: mcanvil.SavedNames, from: i64, mut done: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    for stamp in from + 1..=LAST {
+        for x in 0..3i32 { s.put_chunk(0, tiny(x, stamp)) }
+        s.put_entities(0, 0, 0, [pig(stamp.to_i32())])
+        s.put_player(crash_player(), "Kim", pig(stamp.to_i32()))
+        s.put_kind(0, mcanvil.WeatherData { rain_time: stamp.to_i32() }, names)
+        let level = NewWorld { name: "W", game_type: .Survival, difficulty: .Easy, hardcore: false }.level()
+        level.time = stamp
+        s.put_level(level, stamp)
+        if !s.flush(mut w, mut lines) { return }
+        done = stamp
+    }
+}
+
+fn sim_store(names: Names, options: StoreOptions) -> Result<Store, str> needs { std.sys.Fs } {
+    let lines: Vec<mcanvil.LogLine> = []
+    let folder = mcanvil.WorldFolder.open("/u", "w", mut lines)?
+    Store.new(move folder, names.clone(), options, [vanilla_levels()[0].clone()], test_key())
+}
+
+/// The stamps of everything after the crash; -1 for what can't be read.
+fn stamps_left(g: Game, s: view Store, names: mcanvil.SavedNames) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    let out: Vec<i64> = []
+    for x in 0..3i32 {
+        out.push(match move s.load_chunk(mut w, g.d, g.facts.tables(), 0, x, 0, mut lines) {
+            .Missing => 0,
+            .Found(c) => {
+                let stamp = c.rest.inhabited_time
+                let want = try nbt_of(s.names, mut w, tiny(x, stamp))
+                let have = try nbt_of(s.names, mut w, again(g, c))
+                match (want, have) {
+                    (.Ok(a), .Ok(b)) => if difference(.Compound(a.clone()), .Compound(b.clone()), "") == "" { stamp } else { -1 },
+                    _ => -1,
+                }
+            },
+            _ => -1,
+        })
+    }
+    out.push(match s.load_entities(0, 0, 0, mut lines) { .Ok(e) => if e.is_empty() { 0 } else { (e[0].get_int("Mark") ?? -1).to_i64() }, .Err(_) => -1 })
+    out.push(match s.load_player(crash_player(), "Kim", mut lines) { .Ok(.Some(p)) => (p.get_int("Mark") ?? -1).to_i64(), .Ok(.None) => 0, .Err(_) => -1 })
+    let weather: Option<mcanvil.WeatherData> = s.load_kind(0, names, mut lines)
+    out.push((weather ?? mcanvil.WeatherData {}).rain_time.to_i64())
+    out.push(if s.folder.has_level() {
+        match s.folder.load_level(std.time.utc(std.sys.Clock.wall()), mut lines) { .Some(d) => mcanvil.LevelData.parse(d).time, .None => -1 }
+    } else { 0 })
+    out
+}
+
+fn power_cuts(format: Format, part: u64, parts: u64) needs { std.sys.Host } fails { TestFailed, std.sys.IoError, std.Malformed } {
+    let g = game()?
+    let names = names_for(g, format)?
+    let kinds = mcanvil.SavedNames.of(g.d) ?? fail std.Malformed { at: 7 }
+    let result: Result<(), str> = .Ok(())
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        result = match (try cuts_on_disk(g, names, kinds, format, part, parts)) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.why.clone()) }
+    }
+    if result is .Err(why) { fail bad(why.clone()) }
+}
+
+fn sim(op: std.sim.SimOp) -> std.sim.SimOut needs { std.sim.Disk } fails { TestFailed } {
+    std.sim.Disk.run(op) catch { _ => fail bad("the simulated disk failed") }
+}
+
+fn cuts_on_disk(g: Game, names: Names, kinds: mcanvil.SavedNames, format: Format, part: u64, parts: u64) needs { std.sys.Fs, std.sys.Clock, std.sim.Disk } fails { TestFailed } {
+    let options = StoreOptions { format, sync: true }
+    let edges: u64 = 0
+    let k: u64 = 0
+    let tried: u64 = 0
+    let between: u64 = 0
+    while k <= edges {
+        for side in 0..(if k == 0 { 1u64 } else { 2 }) {
+            let _ = sim(std.sim.SimOp.Reset)?
+            std.sys.Fs.make_dir_all("/u") catch { _ => fail bad("no folder") }
+            let done: i64 = 0
+            let _ = sim(std.sim.SimOp.Cut { at: k, before: side == 0 })?
+            match move sim_store(names, options) {
+                .Ok(s) => {
+                    save_states(s, kinds, 0, mut done)
+                    close_quietly(move s)
+                },
+                .Err(_) => {},
+            }
+            if k == 0 {
+                // The cut that never comes: this run counts the steps.
+                if done != LAST { fail bad("nothing was cut, and only $done is safe") }
+                edges = match sim(std.sim.SimOp.CutState)? { .Cut { edges: n, .. } => n, _ => 0 }
+                continue
+            }
+            let _ = sim(std.sim.SimOp.CutCrash { seed: k * 31 + side })?
+            match move sim_store(names, options) {
+                .Ok(s) => {
+                    let left = stamps_left(g, s, kinds)
+                    let fine = true
+                    for stamp in left {
+                        fine = fine && stamp >= done && stamp <= done + 1
+                        if stamp == done + 1 { between += 1 }
+                    }
+                    // And it goes on from there.
+                    let end = done
+                    if fine && k % 5 == 0 { save_states(s, kinds, done, mut end) } else { end = LAST }
+                    close_quietly(move s)
+                    if !fine { fail bad("cut $k of $edges, side $side: $done was safe, and there is $left") }
+                    if end != LAST { fail bad("cut $k, side $side: the world can't be saved any more") }
+                },
+                .Err(why) => fail bad("cut $k, side $side: $why"),
+            }
+            tried += 1
+        }
+        k += if k == 0 { part + 1 } else { parts }
+    }
+    dbg("mcsave power cuts, ${if format == .Vanilla { "vanilla's" } else { "compact" }} format, part $part: $tried crashes in $edges steps, $between things already new")
+    assert tried > 20 && between > 0
+}
+
+fn close_quietly(move s: Store) needs { std.sys.Fs } {
+    let lines: Vec<mcanvil.LogLine> = []
+    s.close(mut lines)
+}
+
+test "power cuts, vanilla's format 1" { provide { std.sys.Host } { power_cuts(.Vanilla, 0, 4)? } }
+test "power cuts, vanilla's format 2" { provide { std.sys.Host } { power_cuts(.Vanilla, 1, 4)? } }
+test "power cuts, vanilla's format 3" { provide { std.sys.Host } { power_cuts(.Vanilla, 2, 4)? } }
+test "power cuts, vanilla's format 4" { provide { std.sys.Host } { power_cuts(.Vanilla, 3, 4)? } }
+test "power cuts, compact format 1" { provide { std.sys.Host } { power_cuts(.Compact, 0, 4)? } }
+test "power cuts, compact format 2" { provide { std.sys.Host } { power_cuts(.Compact, 1, 4)? } }
+test "power cuts, compact format 3" { provide { std.sys.Host } { power_cuts(.Compact, 2, 4)? } }
+test "power cuts, compact format 4" { provide { std.sys.Host } { power_cuts(.Compact, 3, 4)? } }

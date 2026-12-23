@@ -1,0 +1,257 @@
+namespace mcslot
+
+/// A validated network-NBT payload kept as its raw bytes.
+pub struct RawNbt {
+    bytes: Vec<u8>
+    /// The strings too long for NBT, which the bytes only have marks for: one entry, or none.
+    long: Vec<LongTexts>
+    /// Whether the bytes have marks that are not written out (`TWICE`, `MARK_JSON`).
+    twice: bool
+    /// The JSON form of a text that its bytes do not say everything about: one entry, or none.
+    json: Vec<mctext.Json>
+}
+
+/// Wraps already validated network-NBT bytes.
+pub fn RawNbt.from_bytes(move bytes: Vec<u8>) -> RawNbt {
+    RawNbt { bytes, long: [], twice: false, json: [] }
+}
+
+/// The raw network-NBT bytes. A string over 65,535 bytes, which only values from commands and data
+/// packs can have, is a mark here: `tag` has it in full.
+pub fn RawNbt.bytes(n: RawNbt) -> [u8] {
+    n.bytes.view_of()
+}
+
+/// Whether two hold the same.
+fn RawNbt.same(a: RawNbt, b: RawNbt) -> bool {
+    if !std.bytes.eq(a.bytes(), b.bytes()) { return false }
+    if a.long.len() != b.long.len() { return false }
+    if a.json.len() > 0 && b.json.len() > 0 {
+        let x = ""
+        let y = ""
+        json_push(mut x, a.json[0])
+        json_push(mut y, b.json[0])
+        if x != y { return false }
+    }
+    a.long.len() == 0 || a.long[0].texts == b.long[0].texts
+}
+
+/// Number of raw bytes.
+pub fn RawNbt.len(n: RawNbt) -> u64 {
+    n.bytes.len()
+}
+
+/// The empty compound `{}` in network NBT form (tag 10, end tag).
+pub fn RawNbt.empty_compound() -> RawNbt {
+    let bytes: Vec<u8> = [10, 0]
+    RawNbt { bytes, long: [], twice: false, json: [] }
+}
+
+/// Appends the raw bytes. NBT with a string over 65,535 bytes cannot be sent.
+pub fn RawNbt.encode(n: RawNbt, mut out: std.bytes.Bytes, mut ctx: Ctx) fails { Error } {
+    if n.long.len() == 0 && !n.twice {
+        out.push_bytes(n.bytes.view_of())
+        return
+    }
+    if n.long.len() > 0 {
+        if ctx.explain {
+            out.clear()
+            out.push_str(n.long[0].write_error())
+        }
+        fail Error.NbtTextTooLong
+    }
+    if raw_of(without_marks(n.tag())) is .Some(x) { out.push_bytes(x.bytes()) }
+}
+
+/// Vanilla's `NbtAccounter`: what a tag would weigh in memory, and how much it may.
+priv struct Scale {
+    used: u64
+    limit: u64
+    /// Whether the bytes are already what vanilla would write for the tag it reads.
+    plain: bool
+    /// Where empty lists name a type for their entries, which vanilla forgets.
+    typed_empty: Vec<u64>
+    /// Whether to notice keys that come twice, which weigh less.
+    exact: bool
+}
+
+priv fn Scale.add(mut s: Scale, size: u64) -> () fails { Error } {
+    if s.used + size > s.limit { fail Error.NbtTooLarge { used: s.used, size } }
+    s.used += size
+}
+
+/// Adds `n` entries of `size` bytes, a count straight from the input.
+priv fn Scale.add_array(mut s: Scale, n: i32, size: i64) -> u64 fails { Error } {
+    if n < 0 { fail Error.NbtNegativeArray(n.to_i64() * size) }
+    let bytes = (n.to_i64() * size).to_u64()
+    s.add(bytes)?
+    bytes
+}
+
+/// Checks Java's modified UTF-8 as `readUTF` does, counting UTF-16 units. `plain` turns false for
+/// forms that Java reads but never writes.
+priv fn count_mutf8(b: [u8], mut plain: bool) -> u64 fails { Error } {
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            if c == 0 { plain = false }
+            i += 1
+        } else if c >= 0xC0 && c <= 0xDF {
+            if i + 1 >= b.len() || (b[i + 1] & 0xC0) != 0x80 { fail Error.BadNbt }
+            if c < 0xC2 && !(c == 0xC0 && b[i + 1] == 0x80) { plain = false }
+            i += 2
+        } else if c >= 0xE0 && c <= 0xEF {
+            if i + 2 >= b.len() || (b[i + 1] & 0xC0) != 0x80 || (b[i + 2] & 0xC0) != 0x80 { fail Error.BadNbt }
+            if c == 0xE0 && b[i + 1] < 0xA0 { plain = false }
+            i += 3
+        } else {
+            fail Error.BadNbt
+        }
+        units += 1
+    }
+    units
+}
+
+priv fn nbt_take(mut r: mcwire.Reader, n: u64) -> [u8] fails { Error } {
+    try { r.take(n)? } catch { _ => fail Error.BadNbt }
+}
+
+priv fn nbt_byte(mut r: mcwire.Reader) -> u8 fails { Error } {
+    try { r.u8()? } catch { _ => fail Error.BadNbt }
+}
+
+priv fn nbt_int(mut r: mcwire.Reader) -> i32 fails { Error } {
+    try { r.i32()? } catch { _ => fail Error.BadNbt }
+}
+
+priv fn nbt_text(mut r: mcwire.Reader) -> [u8] fails { Error } {
+    let n = try { r.u16()? } catch { _ => fail Error.BadNbt }
+    nbt_take(mut r, n.to_u64())?
+}
+
+/// Walks one tag's payload in the order vanilla reads and weighs it.
+priv fn scan_nbt(mut r: mcwire.Reader, typ: u8, depth: u32, mut s: Scale) -> () fails { Error } {
+    match typ {
+        1 => { s.add(9)?; let _ = nbt_take(mut r, 1)? },
+        2 => { s.add(10)?; let _ = nbt_take(mut r, 2)? },
+        3 | 5 => { s.add(12)?; let _ = nbt_take(mut r, 4)? },
+        4 | 6 => { s.add(16)?; let _ = nbt_take(mut r, 8)? },
+        7 | 11 | 12 => {
+            s.add(24)?
+            let n = nbt_int(mut r)?
+            let bytes = s.add_array(n, if typ == 7 { 1 } else if typ == 11 { 4 } else { 8 })?
+            let _ = nbt_take(mut r, bytes)?
+        },
+        8 => {
+            s.add(36)?
+            let units = count_mutf8(nbt_text(mut r)?, mut s.plain)?
+            s.add(units * 2)?
+        },
+        9 => {
+            if depth >= MAX_NBT_DEPTH { fail Error.NbtTooDeep }
+            s.add(36)?
+            let elem = nbt_byte(mut r)?
+            let n = nbt_int(mut r)?
+            if n < 0 { fail Error.NbtNegativeList(n) }
+            if elem == 0 && n > 0 { fail Error.NbtNoListType }
+            if elem != 0 && n == 0 {
+                s.plain = false
+                s.typed_empty.push(r.pos() - 5)
+            }
+            s.add(n.to_u64() * 4)?
+            for _ in 0..n { scan_nbt(mut r, elem, depth + 1, mut s)? }
+        },
+        10 => {
+            if depth >= MAX_NBT_DEPTH { fail Error.NbtTooDeep }
+            s.add(48)?
+            let count: u64 = 0
+            let seen: std.BTreeSet<Vec<u8>> = std.BTreeSet.new()
+            loop {
+                let t = nbt_byte(mut r)?
+                if t == 0 { break }
+                let name = nbt_text(mut r)?
+                s.add(28)?
+                let units = count_mutf8(name, mut s.plain)?
+                s.add(units * 2)?
+                let new_key = !s.exact || seen.insert(name.to_vec())
+                scan_nbt(mut r, t, depth + 1, mut s)?
+                count += 1
+                // Entries go back out in the order of Java's map, and a list of wrapped values
+                // (`{"": x}`) may be unwrapped.
+                if count > 1 || units == 0 { s.plain = false }
+                if new_key { s.add(36)? }
+            }
+        },
+        _ => fail Error.BadNbt,
+    }
+}
+
+/// A tag's payload as `measure` found it.
+priv struct Measured {
+    size: u64
+    plain: bool
+    typed_empty: Vec<u64>
+}
+
+priv fn measure(r: mcwire.Reader, typ: u8, exact: bool, limit: u64) -> Measured fails { Error } {
+    let c = r
+    let s = Scale { used: 0, limit, plain: true, typed_empty: [], exact }
+    scan_nbt(mut c, typ, 0, mut s)?
+    Measured { size: c.pos() - r.pos(), plain: s.plain, typed_empty: s.typed_empty }
+}
+
+/// Reads and checks one network-NBT tag. The bytes answered are what vanilla would write for it.
+pub fn RawNbt.read(mut r: mcwire.Reader, mut ctx: Ctx) -> RawNbt fails { Error } {
+    RawNbt.read_within(mut r, mut ctx, MAX_NBT_BYTES)?
+}
+
+/// `RawNbt.read` for a tag that may weigh up to `limit`.
+fn RawNbt.read_within(mut r: mcwire.Reader, mut ctx: Ctx, limit: u64) -> RawNbt fails { Error } {
+    let start = r.pos()
+    let typ = try { r.u8()? } catch { _ => fail Error.NbtMissing }
+    if typ == 0 { fail Error.NbtEnd }
+    let m = try { measure(r, typ, false, limit)? } catch {
+        Error.NbtTooLarge { .. } => measure(r, typ, true, limit)?,
+        e => fail e,
+    }
+    ctx.charge(m.size / 16 + 1)?
+    let out = std.bytes.Bytes.with_capacity(m.size + 1)
+    write_u8(mut out, typ)
+    out.push_bytes(read_take(mut r, m.size)?)
+    let kept = RawNbt { bytes: std.bytes.Bytes.into_vec(move out), long: [], twice: false, json: [] }
+    if m.plain { return kept }
+    for at in m.typed_empty { kept.bytes[at - start] = 0 }
+    let tag = try { mcnbt.read_unnamed(kept.bytes(), u64.MAX)? } catch { _ => fail Error.BadNbt }
+    match raw_of(tag) { .Some(x) => x, .None => fail Error.BadNbt }
+}
+
+/// Reads a tag that has to be a compound.
+fn RawNbt.read_compound(mut r: mcwire.Reader, mut ctx: Ctx) -> RawNbt fails { Error } {
+    let at = at32(r)
+    let n = RawNbt.read(mut r, mut ctx)?
+    if n.bytes[0] != 10 { fail Error.NotCompound { at } }
+    n
+}
+
+priv fn raw_nbt_error(data: [u8]) -> Option<Error> {
+    let r = mcwire.Reader.new(data)
+    let ctx = Ctx.new()
+    try {
+        let _ = RawNbt.read(mut r, mut ctx)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "raw nbt reads empty compound and rejects truncation" {
+    let r = mcwire.Reader.new(b"\x0a\x00")
+    let ctx = Ctx.new()
+    let tag = RawNbt.read(mut r, mut ctx)?
+    assert tag.len() == 2 && r.is_empty()
+    assert raw_nbt_error(b"\x0a\x08\x00\x01a") is .Some(_)
+    assert raw_nbt_error(b"\x0a") is .Some(_)
+    assert raw_nbt_error(b"\x00") is .Some(_)
+}

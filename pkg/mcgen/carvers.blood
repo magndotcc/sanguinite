@@ -1,0 +1,453 @@
+// `NoiseBasedChunkGenerator.generateCarvingMask` with the cave and canyon carvers: what the carvers
+// of the chunks around cut out of one chunk.
+namespace mcgen
+
+const PI_F: f32 = 3.1415927
+const TWO_PI_F: f32 = 6.2831855
+const HALF_PI_F: f32 = 1.5707964
+/// `WorldCarver.getRange() * 2 - 1` chunks, in blocks.
+const MAX_CARVE_DISTANCE: i32 = 112
+/// The chunks to each side whose carvers may reach.
+const CARVE_REACH: i32 = 8
+
+/// `Mth.SIN`.
+struct SineTable {
+    values: Vec<f32>
+}
+
+fn SineTable.new() -> SineTable {
+    let t = SineTable { values: [] }
+    for i in 0i64..65536 { t.values.push(sin_entry(i)) }
+    t
+}
+
+@inline
+fn SineTable.sin(t: SineTable, angle: f32) -> f32 {
+    let a = angle.to_f64()
+    if a >= 0.0 { return t.values[((a * SIN_SCALE + 0.5).to_i64() & 65535).to_u64()] }
+    -t.values[((-a * SIN_SCALE + 0.5).to_i64() & 65535).to_u64()]
+}
+
+@inline
+fn SineTable.cos(t: SineTable, angle: f32) -> f32 {
+    t.values[((angle.to_f64().abs() * SIN_SCALE + 16384.0 + 0.5).to_i64() & 65535).to_u64()]
+}
+
+/// What carving into one chunk needs.
+struct CarveTarget {
+    mask: CarvingMask
+    /// The chunk's lowest block and its middle.
+    min_x: i32
+    min_z: i32
+    middle_x: f64
+    middle_z: f64
+    /// A canyon's `widthFactorPerHeight`, from the generator's lowest y.
+    widths: Vec<f32>
+    widths_min_y: i32
+    /// Whether nothing is cut, only noted in `surveyed`.
+    surveys: bool
+    surveyed: Bounds
+}
+
+fn CarveTarget.new() -> CarveTarget {
+    CarveTarget { mask: CarvingMask.new(), min_x: 0, min_z: 0, middle_x: 0.0, middle_z: 0.0, widths: [], widths_min_y: 0, surveys: false, surveyed: NO_BOUNDS }
+}
+
+/// `setLargeFeatureSeed`'s two factors for each place in a carver list: they depend on the world's
+/// seed alone.
+@derive(Copy)
+struct CarverSeed {
+    seed: u64
+    x: u64
+    z: u64
+}
+
+@overflow(wrap)
+fn carver_seeds(seed: u64, count: u64) -> Vec<CarverSeed> {
+    let out: Vec<CarverSeed> = []
+    for i in 0..count {
+        let r = LegacyRand.from_seed(seed + i)
+        let x = r.next_i64().to_u64()
+        out.push(CarverSeed { seed: seed + i, x: x, z: r.next_i64().to_u64() })
+    }
+    out
+}
+
+/// A worker's memory of the biomes whose carvers chunks have, by the chunk's place.
+@derive(Copy)
+struct CarverBiome {
+    x: i32
+    z: i32
+    biome: u16
+}
+
+const BIOME_WINDOW: i32 = 64
+
+/// `generateCarvingMask`: fills in the worker's mask for a chunk.
+@overflow(wrap)
+fn WorldGen.carve_chunk(g: WorldGen, mut w: GenWorker, c: GenChunk) fails { Thrown } {
+    let own = c.generated()
+    let h = g.settings.heights()
+    let protected = if c.upgrading { 0 } else { 7 }
+    let min_y = (if h.min_y > own.0 { h.min_y } else { own.0 }) + 1
+    let top = h.min_y + h.height - 1
+    let own_top = own.0 + own.1 - 1
+    w.carve.mask.reset(min_y, (if top < own_top { top } else { own_top }) - protected)
+    w.carve.min_x = c.x << 4
+    w.carve.min_z = c.z << 4
+    w.carve.middle_x = (w.carve.min_x + 8).to_f64()
+    w.carve.middle_z = (w.carve.min_z + 8).to_f64()
+    // `WorldgenRandom` keeps its second normal value when it's given another seed.
+    let r = LegacyRand.from_seed(0)
+    for dx in -CARVE_REACH..CARVE_REACH + 1 {
+        for dz in -CARVE_REACH..CARVE_REACH + 1 {
+            let x = c.x + dx
+            let z = c.z + dz
+            if g.carvers.every is .Some(list) {
+                g.carve_from(mut w.carve, mut w.caves, mut r, list, h, x, z)?
+            } else {
+                let biome = g.carver_biome(mut w, x, z)?
+                g.carve_from(mut w.carve, mut w.caves, mut r, g.carvers.by_biome[biome.to_u64()], h, x, z)?
+            }
+        }
+    }
+}
+
+/// The biome whose carvers a chunk has: the one at y 0 of its lowest corner.
+@overflow(wrap)
+fn WorldGen.carver_biome(g: WorldGen, mut w: GenWorker, x: i32, z: i32) -> u16 fails { Thrown } {
+    let slot = ((x & (BIOME_WINDOW - 1)) * BIOME_WINDOW + (z & (BIOME_WINDOW - 1))).to_u64()
+    let known = w.carver_biomes[slot]
+    if known.biome != NO_BIOME && known.x == x && known.z == z { return known.biome }
+    let biome = g.source.at(g.climate, g.program, mut w.cx, mut w.last, (x << 4) >> 2, 0, (z << 4) >> 2)?
+    w.carver_biomes[slot] = CarverBiome { x: x, z: z, biome: biome }
+    biome
+}
+
+/// Runs the carvers one chunk around has. Where its caves go is the same for each of the 289 chunks they
+/// may reach, so how far they get is worked out once: a chunk digs only those that come near.
+@overflow(wrap)
+fn WorldGen.carve_from(g: WorldGen, mut t: CarveTarget, mut caves: Vec<ChunkCaves>, mut r: LegacyRand, list: Vec<u32>, h: Heights, x: i32, z: i32) fails { Thrown } {
+    if !g.skips_caves {
+        g.run_carvers(mut t, mut r, list, h, x, z, true)?
+        return
+    }
+    let slot = ((x & (CAVE_WINDOW - 1)) * CAVE_WINDOW + (z & (CAVE_WINDOW - 1))).to_u64()
+    let known = caves[slot].x == x && caves[slot].z == z
+    if !known {
+        t.surveys = true
+        t.surveyed = NO_BOUNDS
+        caves[slot].x = NOWHERE
+        g.run_carvers(mut t, mut r, list, h, x, z, true)?
+        t.surveys = false
+        caves[slot] = ChunkCaves { x: x, z: z, bounds: t.surveyed.from_corner(x, z) }
+    }
+    g.run_carvers(mut t, mut r, list, h, x, z, caves[slot].bounds.meets(t, x, z))?
+}
+
+/// Runs a chunk's carvers, those that make caves only if `caves`. A target that surveys has no canyons cut.
+@overflow(wrap)
+fn WorldGen.run_carvers(g: WorldGen, mut t: CarveTarget, mut r: LegacyRand, list: Vec<u32>, h: Heights, x: i32, z: i32, caves: bool) fails { Thrown } {
+    for i in 0..list.len() {
+        let carver: view Carver = g.carvers.all[list[i].to_u64()]
+        if carver.is_cave() { if !caves { continue } } else if t.surveys { continue }
+        let s = g.carver_seeds[i]
+        let seed = (x.to_i64().to_u64() * s.x) ^ (z.to_i64().to_u64() * s.z) ^ s.seed
+        r.seed = LegacyRand.from_seed(seed).seed
+        if !(r.next_f32() <= carver.probability()) { continue }
+        match carver {
+            .Cave(one) => one.carve(g.sines, mut t, mut r, h, x, z)?
+            .Canyon(one) => one.carve(g.sines, mut t, mut r, h, x, z)?
+        }
+    }
+}
+
+/// Whether a carver makes caves.
+fn Carver.is_cave(c: Carver) -> bool {
+    match c {
+        .Cave(_) => true
+        .Canyon(_) => false
+    }
+}
+
+/// Chunks a side whose caves a worker knows: more than a player sees, as chunks are made in rings.
+const CAVE_WINDOW: i32 = 128
+
+/// How far the caves get that begin in one chunk.
+@derive(Copy)
+struct ChunkCaves {
+    x: i32
+    z: i32
+    bounds: ShortBounds
+}
+
+const NO_CAVES: ChunkCaves = ChunkCaves { x: NOWHERE, z: NOWHERE, bounds: ShortBounds { low_x: 0, high_x: 0, low_z: 0, high_z: 0 } }
+
+/// Whole blocks from a chunk's lowest corner, no less than what's cut.
+@derive(Copy)
+struct ShortBounds {
+    low_x: i16
+    high_x: i16
+    low_z: i16
+    high_z: i16
+}
+
+/// What something may cut, seen from above.
+@derive(Copy)
+struct Bounds {
+    low_x: f64
+    high_x: f64
+    low_z: f64
+    high_z: f64
+}
+
+const NO_BOUNDS: Bounds = Bounds { low_x: f64.INFINITY, high_x: f64.NEG_INFINITY, low_z: f64.INFINITY, high_z: f64.NEG_INFINITY }
+
+fn Bounds.add(mut b: Bounds, x: f64, z: f64, reach: f64) {
+    if x - reach < b.low_x { b.low_x = x - reach }
+    if x + reach > b.high_x { b.high_x = x + reach }
+    if z - reach < b.low_z { b.low_z = z - reach }
+    if z + reach > b.high_z { b.high_z = z + reach }
+}
+
+/// In blocks from the corner of the chunk at `x`, `z`; what is further than such a number goes on for ever.
+@overflow(wrap)
+fn Bounds.from_corner(b: Bounds, x: i32, z: i32) -> ShortBounds {
+    let from_x = (x << 4).to_f64()
+    let from_z = (z << 4).to_f64()
+    ShortBounds {
+        low_x: short_of((b.low_x - from_x).floor()), high_x: short_of((b.high_x - from_x).ceil()), low_z: short_of((b.low_z - from_z).floor()),
+        high_z: short_of((b.high_z - from_z).ceil()),
+    }
+}
+
+fn short_of(v: f64) -> i16 { if v > 32767.0 { i16.MAX } else if v < -32768.0 { i16.MIN } else { v.to_i32().to_i16() } }
+
+/// Whether what begins in the chunk at `x`, `z` may cut the target's. A block is cut by its middle, so a
+/// block more is enough.
+@inline
+@overflow(wrap)
+fn ShortBounds.meets(b: ShortBounds, t: CarveTarget, x: i32, z: i32) -> bool {
+    let at_x = t.min_x - (x << 4)
+    let at_z = t.min_z - (z << 4)
+    b.high_x.to_i32() >= at_x - 1 && b.low_x.to_i32() <= at_x + 17 && b.high_z.to_i32() >= at_z - 1 && b.low_z.to_i32() <= at_z + 17
+}
+
+/// `CaveWorldCarver.carve`.
+@overflow(wrap)
+fn CaveCarver.carve(c: CaveCarver, sines: SineTable, mut t: CarveTarget, mut r: LegacyRand, h: Heights, chunk_x: i32, chunk_z: i32) fails { Thrown } {
+    let count = c.count.sample(mut r)?
+    for _ in 0..count {
+        let x = ((chunk_x << 4) + r.next_bounded_i32(16)).to_f64()
+        let y = c.y.sample(mut r, h)?.to_f64()
+        let z = ((chunk_z << 4) + r.next_bounded_i32(16)).to_f64()
+        let horizontal = c.horizontal.sample(mut r).to_f64()
+        let vertical = c.vertical.sample(mut r).to_f64()
+        let start_vertical = c.start_vertical.sample(mut r).to_f64()
+        let floor = c.floor_level.sample(mut r).to_f64()
+        let tunnels: i32 = 1
+        if r.next_bounded_i32(4) == 0 {
+            let y_scale = c.room_vertical.sample(mut r).to_f64()
+            let thickness = 1.0 + r.next_f32() * 6.0
+            let radius = 1.5 + (sines.sin(HALF_PI_F) * thickness).to_f64()
+            if t.surveys { t.surveyed.add(x + 1.0, z, radius) } else { t.carve_ellipsoid(x + 1.0, y, z, radius, radius * y_scale, .Above(floor)) }
+            tunnels += r.next_bounded_i32(4)
+        }
+        for _ in 0..tunnels {
+            let turn = r.next_f32() * TWO_PI_F
+            let tilt = (r.next_f32() - 0.5) / 4.0
+            let thickness = c.thickness.sample(mut r)
+            if c.weird_bias && r.next_bounded_i32(10) == 0 {
+                let one = r.next_f32()
+                thickness *= one * r.next_f32() * 3.0 + 1.0
+            }
+            let length = MAX_CARVE_DISTANCE - r.next_bounded_i32(MAX_CARVE_DISTANCE / 4)
+            let seed = r.next_i64().to_u64()
+            let tunnel = Tunnel {
+                x: x, y: y, z: z, horizontal: horizontal, vertical: vertical, thickness: thickness, turn: turn, tilt: tilt, step: 0,
+                length: length, y_scale: start_vertical, floor: floor,
+            }
+            t.carve_tunnel(sines, seed, tunnel)
+        }
+    }
+}
+
+/// `createTunnel`'s arguments.
+@derive(Copy)
+struct Tunnel {
+    x: f64
+    y: f64
+    z: f64
+    horizontal: f64
+    vertical: f64
+    thickness: f32
+    turn: f32
+    tilt: f32
+    step: i32
+    length: i32
+    y_scale: f64
+    floor: f64
+}
+
+/// `createTunnel`. While the target only surveys, it notes what might be cut for any chunk.
+fn CarveTarget.carve_tunnel(mut t: CarveTarget, sines: SineTable, seed: u64, tunnel: Tunnel) {
+    let r = LegacyRand.from_seed(seed)
+    let at = tunnel
+    let split = r.next_bounded_i32(at.length / 2) + at.length / 4
+    let steep = r.next_bounded_i32(6) == 0
+    let turning: f32 = 0.0
+    let tilting: f32 = 0.0
+    for step in tunnel.step..at.length {
+        let horizontal = 1.5 + (sines.sin(PI_F * step.to_f32() / at.length.to_f32()) * at.thickness).to_f64()
+        let vertical = horizontal * at.y_scale
+        let flat = sines.cos(at.tilt)
+        at.x += (sines.cos(at.turn) * flat).to_f64()
+        at.y += sines.sin(at.tilt).to_f64()
+        at.z += (sines.sin(at.turn) * flat).to_f64()
+        at.tilt *= if steep { 0.92 } else { 0.7 }
+        at.tilt += tilting * 0.1
+        at.turn += turning * 0.1
+        tilting *= 0.9
+        turning *= 0.75
+        tilting += r.next_wobble() * 2.0
+        turning += r.next_wobble() * 4.0
+        if step == split && at.thickness > 1.0 {
+            let turns: [f32; 2] = [at.turn - HALF_PI_F, at.turn + HALF_PI_F]
+            for i in 0..2 {
+                let branch_seed = r.next_i64().to_u64()
+                let branch = at
+                branch.thickness = r.next_f32() * 0.5 + 0.5
+                branch.turn = turns[i]
+                branch.tilt = at.tilt / 3.0
+                branch.step = step
+                branch.y_scale = 1.0
+                t.carve_tunnel(sines, branch_seed, branch)
+            }
+            return
+        }
+        if r.next_bounded_i32(4) != 0 {
+            if t.surveys {
+                t.surveyed.add(at.x, at.z, horizontal * at.horizontal)
+                continue
+            }
+            if !t.can_reach(at.x, at.z, at.length - step, at.thickness) { return }
+            t.carve_ellipsoid(at.x, at.y, at.z, horizontal * at.horizontal, vertical * at.vertical, .Above(at.floor))
+        }
+    }
+}
+
+/// `(nextFloat() - nextFloat()) * nextFloat()`.
+@inline
+fn LegacyRand.next_wobble(mut r: LegacyRand) -> f32 {
+    let a = r.next_f32()
+    let b = r.next_f32()
+    (a - b) * r.next_f32()
+}
+
+/// `CanyonWorldCarver.carve`.
+@overflow(wrap)
+fn CanyonCarver.carve(c: CanyonCarver, sines: SineTable, mut t: CarveTarget, mut r: LegacyRand, h: Heights, chunk_x: i32, chunk_z: i32) fails { Thrown } {
+    let x = ((chunk_x << 4) + r.next_bounded_i32(16)).to_f64()
+    let y = c.y.sample(mut r, h)?.to_f64()
+    let z = ((chunk_z << 4) + r.next_bounded_i32(16)).to_f64()
+    let turn = r.next_f32() * TWO_PI_F
+    let tilt = c.vertical_rotation.sample(mut r)
+    let y_scale = c.y_scale.sample(mut r).to_f64()
+    let thickness = c.thickness.sample(mut r)
+    let length = (MAX_CARVE_DISTANCE.to_f32() * c.distance_factor.sample(mut r)).to_i32()
+    // `doCarve`.
+    let own = LegacyRand.from_seed(r.next_i64().to_u64())
+    c.widen(mut t, mut own, h)
+    let turning: f32 = 0.0
+    let tilting: f32 = 0.0
+    for step in 0..length {
+        let horizontal = 1.5 + (sines.sin(step.to_f32() * PI_F / length.to_f32()) * thickness).to_f64()
+        let vertical = horizontal * y_scale
+        horizontal *= c.horizontal_factor.sample(mut own).to_f64()
+        let middle = 1.0 - (0.5 - step.to_f32() / length.to_f32()).abs() * 2.0
+        let factor = c.vertical_default + c.vertical_center * middle
+        vertical = factor.to_f64() * vertical * (own.next_f32() * (1.0 - 0.75) + 0.75).to_f64()
+        let flat = sines.cos(tilt)
+        let rise = sines.sin(tilt)
+        x += (sines.cos(turn) * flat).to_f64()
+        y += rise.to_f64()
+        z += (sines.sin(turn) * flat).to_f64()
+        tilt *= 0.7
+        tilt += tilting * 0.05
+        turn += turning * 0.05
+        tilting *= 0.8
+        turning *= 0.5
+        tilting += own.next_wobble() * 2.0
+        turning += own.next_wobble() * 4.0
+        if own.next_bounded_i32(4) != 0 {
+            if !t.can_reach(x, z, length - step, thickness) { return }
+            t.carve_ellipsoid(x, y, z, horizontal, vertical, .Widths)
+        }
+    }
+}
+
+/// `initWidthFactors`.
+fn CanyonCarver.widen(c: CanyonCarver, mut t: CarveTarget, mut r: LegacyRand, h: Heights) {
+    t.widths.clear()
+    t.widths_min_y = h.min_y
+    let width: f32 = 1.0
+    for i in 0..h.height {
+        if i == 0 || r.next_bounded_i32(c.width_smoothness) == 0 {
+            let one = r.next_f32()
+            width = 1.0 + one * r.next_f32()
+        }
+        t.widths.push(width * width)
+    }
+}
+
+/// `WorldCarver.canReach`.
+fn CarveTarget.can_reach(t: CarveTarget, x: f64, z: f64, steps_left: i32, thickness: f32) -> bool {
+    let dx = x - t.middle_x
+    let dz = z - t.middle_z
+    let left = steps_left.to_f64()
+    let radius = (thickness + 2.0 + 16.0).to_f64()
+    dx * dx + dz * dz - left * left <= radius * radius
+}
+
+/// `CarveSkipChecker`: which blocks of an ellipsoid stay.
+@derive(Copy)
+enum CarveShape {
+    /// A cave: those at or below its floor, given as a part of the radius.
+    Above(f64)
+    /// A canyon: by the target's widths.
+    Widths
+}
+
+/// `WorldCarver.carveEllipsoid`.
+@overflow(wrap)
+fn CarveTarget.carve_ellipsoid(mut t: CarveTarget, x: f64, y: f64, z: f64, horizontal: f64, vertical: f64, shape: CarveShape) {
+    let most = 16.0 + horizontal * 2.0
+    if (x - t.middle_x).abs() > most || (z - t.middle_z).abs() > most { return }
+    let min_x = at_least((x - horizontal).floor().to_i32() - t.min_x - 1, 0)
+    let max_x = least((x + horizontal).floor().to_i32() - t.min_x, 15)
+    let min_y = at_least((y - vertical).floor().to_i32() - 1, t.mask.min_y)
+    let max_y = least((y + vertical).floor().to_i32() + 1, t.mask.min_y + t.mask.height - 1)
+    let min_z = at_least((z - horizontal).floor().to_i32() - t.min_z - 1, 0)
+    let max_z = least((z + horizontal).floor().to_i32() - t.min_z, 15)
+    for ix in min_x..max_x + 1 {
+        let dx = ((t.min_x + ix).to_f64() + 0.5 - x) / horizontal
+        for iz in min_z..max_z + 1 {
+            let dz = ((t.min_z + iz).to_f64() + 0.5 - z) / horizontal
+            let flat = dx * dx + dz * dz
+            if flat >= 1.0 { continue }
+            let block_y = max_y
+            while block_y > min_y {
+                let dy = (block_y.to_f64() - 0.5 - y) / vertical
+                let skip = match shape {
+                    .Above(floor) => dy <= floor || dx * dx + dy * dy + dz * dz >= 1.0
+                    .Widths => flat * t.widths[(block_y - t.widths_min_y - 1).to_u64()].to_f64() + dy * dy / 6.0 >= 1.0
+                }
+                if !skip { t.mask.carve(ix, block_y, iz) }
+                block_y -= 1
+            }
+        }
+    }
+}
+
+@inline
+fn at_least(a: i32, b: i32) -> i32 { if a > b { a } else { b } }

@@ -1,0 +1,210 @@
+// Ported from Calcite (MIT) world/environment.calx: a level's attributes, layer over layer, vanilla's
+// `EnvironmentAttributeSystem`. The order is the dimension type, the biome, each timeline, the weather.
+namespace mcenv
+
+/// What one biome does to one attribute.
+@derive(Copy)
+struct BiomeLayer {
+    op: Op
+    argument: Value
+    // The value over the dimension type's: all there is where nothing else changes the attribute.
+    still: Value
+}
+
+/// What rain or thunder does.
+@derive(Copy)
+struct Change {
+    op: Op
+    argument: Value
+}
+
+/// One attribute's layers.
+struct Sampler {
+    /// The default with the dimension type's layer, and that within the attribute's range.
+    base: Value
+    still: Value
+    tracks: Vec<Track>
+    rain: Option<Change> = .None
+    thunder: Option<Change> = .None
+    /// 1 more than where the attribute's row in `slots` starts, or 0 where no biome sets it.
+    row: u32 = 0
+    // The dimension's value this tick, once asked.
+    now: Value
+    known: bool = false
+}
+
+/// A level's environment attributes. Reads take `mut` as they keep what they worked out for the
+/// rest of the tick.
+pub struct Environment {
+    priv samplers: Vec<Sampler>
+    // For each attribute any biome sets, 1 more than each biome's place in `layers`, or 0.
+    priv slots: Vec<u16>
+    priv layers: Vec<BiomeLayer>
+    priv biomes: u64
+    priv pool: Pool
+    priv clocks: Vec<i64>
+    priv rain: f32 = 0.0
+    priv thunder: f32 = 0.0
+}
+
+/// A level's attributes: its dimension type's place in `EnvData.types`, and whether it has weather,
+/// `DimensionType.has_weather`.
+pub fn Environment.new(data: EnvData, kind: u32, weather: bool) -> Environment {
+    let k = kind.to_u64()
+    let e = Environment.over(data, data.types[k].attributes, weather)
+    for at in data.types[k].timelines { e.add_timeline(data.timelines[at.to_u64()]) }
+    e.add_biomes(data)
+    e
+}
+
+/// The attributes over a dimension type's `attributes`, with no timelines and no biomes yet.
+fn Environment.over(data: EnvData, attributes: Vec<Entry>, weather: bool) -> Environment {
+    let e = Environment { samplers: Vec.with_capacity(ATTRIBUTES), slots: [], layers: [], biomes: 0, pool: data.pool.clone(), clocks: [] }
+    for _ in data.clocks { e.clocks.push(0) }
+    for v in data.defaults { e.samplers.push(Sampler { base: v, still: v, tracks: [], now: v }) }
+    for a in attributes {
+        let at = a.at.to_u64()
+        let base = e.pool.apply(KINDS[at], a.op, e.samplers[at].base, a.argument)
+        e.samplers[at].base = base
+        e.samplers[at].still = sanitize(at, base)
+    }
+    if weather {
+        for a in data.rain { e.samplers[a.at.to_u64()].rain = .Some(Change { op: a.op, argument: a.argument }) }
+        for a in data.thunder { e.samplers[a.at.to_u64()].thunder = .Some(Change { op: a.op, argument: a.argument }) }
+    }
+    e
+}
+
+fn Environment.add_timeline(mut e: Environment, t: Timeline) {
+    for track in t.tracks { e.samplers[track.at.to_u64()].tracks.push(track.clone()) }
+}
+
+fn Environment.add_biomes(mut e: Environment, data: EnvData) {
+    e.biomes = data.biomes.len()
+    for b in 0..data.biomes.len() {
+        for a in data.biomes[b] {
+            let at = a.at.to_u64()
+            if e.samplers[at].row == 0 {
+                e.samplers[at].row = (e.slots.len() + 1).to_u32()
+                for _ in 0..e.biomes { e.slots.push(0) }
+            }
+            let v = e.pool.apply(KINDS[at], a.op, e.samplers[at].base, a.argument)
+            e.layers.push(BiomeLayer { op: a.op, argument: a.argument, still: sanitize(at, v) })
+            e.slots[e.samplers[at].row.to_u64() - 1 + b] = e.layers.len().to_u16()
+        }
+    }
+}
+
+/// `invalidateTickCache`: every attribute is worked out again when it's next asked for.
+pub fn Environment.begin_tick(mut e: Environment) {
+    for s in mut e.samplers {
+        s.known = false
+        for t in mut s.tracks { t.known = false }
+    }
+}
+
+/// The clocks' ticks from now on. What was asked for this tick stays until `begin_tick`.
+pub fn Environment.set_clocks(mut e: Environment, c: Clocks) {
+    for i in 0..e.clocks.len() { e.clocks[i] = c.all[i].total_ticks }
+}
+
+/// The weather from now on, `WeatherLevels.rain_level` and `thunder_level`. What was asked for this
+/// tick stays until `begin_tick`.
+pub fn Environment.set_weather(mut e: Environment, rain: f32, thunder: f32) {
+    e.rain = rain
+    e.thunder = thunder
+}
+
+fn Environment.compute(mut e: Environment, at: u64, biome: Option<BiomeLayer>) -> Value {
+    let kind = KINDS[at]
+    let v = e.samplers[at].base
+    if biome is .Some(b) { v = e.pool.apply(kind, b.op, v, b.argument) }
+    for i in 0..e.samplers[at].tracks.len() {
+        if !e.samplers[at].tracks[i].known {
+            let now = e.samplers[at].tracks[i].sample(e.clocks[e.samplers[at].tracks[i].clock.to_u64()])
+            e.samplers[at].tracks[i].now = now
+            e.samplers[at].tracks[i].known = true
+        }
+        v = e.pool.apply(kind, e.samplers[at].tracks[i].op, v, e.samplers[at].tracks[i].now)
+    }
+    // The rain by how much it rains without thunder, then the thunder.
+    let rain_only = e.rain - e.thunder
+    if e.samplers[at].rain is .Some(c) {
+        if rain_only > 0.0 { v = state_lerp(kind, rain_only, v, change(kind, c.op, v, c.argument)) }
+    }
+    if e.samplers[at].thunder is .Some(c) {
+        if e.thunder > 0.0 { v = state_lerp(kind, e.thunder, v, change(kind, c.op, v, c.argument)) }
+    }
+    sanitize(at, v)
+}
+
+/// An attribute of the whole dimension, `getDimensionValue`: one of the constants such as
+/// `MONSTERS_BURN`. It's worked out once a tick.
+pub fn Environment.value(mut e: Environment, at: u8) -> Value {
+    let i = at.to_u64()
+    if e.samplers[i].known { return e.samplers[i].now }
+    let v = e.compute(i, .None)
+    e.samplers[i].now = v
+    e.samplers[i].known = true
+    v
+}
+
+/// An attribute in a biome, by its ID in `minecraft:worldgen/biome`: `getValue` at a position.
+pub fn Environment.value_at(mut e: Environment, at: u8, biome: u32) -> Value {
+    let i = at.to_u64()
+    let row = e.samplers[i].row
+    if row == 0 { return e.value(at) }
+    let slot = if biome.to_u64() < e.biomes { e.slots[row.to_u64() - 1 + biome.to_u64()] } else { 0 }
+    let weather = e.samplers[i].rain is .Some(_) || e.samplers[i].thunder is .Some(_)
+    // Vanilla keeps no value read at a position, so it sees weather that has just changed.
+    if slot == 0 { return if weather { e.compute(i, .None) } else { e.value(at) } }
+    let layer = e.layers[slot.to_u64() - 1]
+    if !weather && e.samplers[i].tracks.is_empty() { return layer.still }
+    e.compute(i, .Some(layer))
+}
+
+/// An attribute in a biome by the dimension type and the biome alone, `addStaticLayers`, as chunks
+/// being generated read it. It needs no `mut`, so threads can share the environment.
+pub fn Environment.still_at(e: Environment, at: u8, biome: u32) -> Value {
+    let i = at.to_u64()
+    let row = e.samplers[i].row
+    let slot = if row != 0 && biome.to_u64() < e.biomes { e.slots[row.to_u64() - 1 + biome.to_u64()] } else { 0 }
+    if slot == 0 { e.samplers[i].still } else { e.layers[slot.to_u64() - 1].still }
+}
+
+/// A float or an angle of the whole dimension.
+pub fn Environment.number(mut e: Environment, at: u8) -> f32 { e.value(at).x }
+/// A float or an angle in a biome.
+pub fn Environment.number_at(mut e: Environment, at: u8, biome: u32) -> f32 { e.value_at(at, biome).x }
+/// A flag of the whole dimension.
+pub fn Environment.flag(mut e: Environment, at: u8) -> bool { e.value(at).id != 0 }
+/// A flag in a biome.
+pub fn Environment.flag_at(mut e: Environment, at: u8, biome: u32) -> bool { e.value_at(at, biome).id != 0 }
+
+/// `EYEBLOSSOM_OPEN` in a biome.
+pub fn Environment.tri_state_at(mut e: Environment, at: u8, biome: u32) -> TriState {
+    match e.value_at(at, biome).id {
+        1 => .True,
+        2 => .False,
+        _ => .Default,
+    }
+}
+
+/// `BED_RULE` or `STRAW_BED_RULE` in a biome.
+pub fn Environment.bed_rule_at(mut e: Environment, at: u8, biome: u32) -> BedRule {
+    let id = e.value_at(at, biome).id.to_u64()
+    e.pool.rules[if id < e.pool.rules.len() { id } else { 0 }].clone()
+}
+
+/// The mobs a biome spawns now, `NATURAL_MOB_SPAWNS`, by a number for `spawns`.
+pub fn Environment.spawns_at(mut e: Environment, biome: u32) -> u32 { e.value_at(NATURAL_MOB_SPAWNS, biome).id }
+
+/// The mobs a biome spawns as its chunks are generated, by a number for `spawns`.
+pub fn Environment.still_spawns_at(e: Environment, biome: u32) -> u32 { e.still_at(NATURAL_MOB_SPAWNS, biome).id }
+
+/// The settings that `spawns_at` or `still_spawns_at` gave the number of.
+pub fn Environment.spawns(e: Environment, id: u32) -> view SpawnSettings from { e } { e.pool.spawns[id.to_u64()] }
+
+/// `Level.updateSkyBrightness`: how much less light the sky gives than at noon, 0 to 15. Vanilla
+/// works it out once a tick, after the weather, and keeps it.
+pub fn Environment.sky_darken(mut e: Environment) -> i32 { (15.0 - e.number(SKY_LIGHT_LEVEL)).to_i32_sat() }

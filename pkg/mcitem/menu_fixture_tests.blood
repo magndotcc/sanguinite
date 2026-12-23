@@ -1,0 +1,717 @@
+// Replays the sessions `fixtures/Menus.java` recorded from vanilla's packet handlers and compares
+// every packet, drop, cost and slot after every step.
+namespace mcitem
+
+struct MenuPlay {
+    kind: str
+    stacks: Vec<mcslot.ItemStack>
+    player: PlayerItems
+    inv: Menu
+    open: Option<Menu>
+    /// Vanilla's view, as stack numbers: cells, slots, carried.
+    cells: Vec<i32>
+    slots: Vec<i32>
+    carried: i32
+    levels: i32
+    seed: i32
+    state: i32
+    steps: u64
+    maps: Vec<u8>
+    shelves: i32
+}
+
+priv fn num(s: str) -> i32 { std.num.parse_i32(s) ?? 0 }
+
+priv fn csv(s: str) -> Vec<i32> {
+    let v: Vec<i32> = Vec.new()
+    for x in s.split(",") { if !x.is_empty() { v.push(num(x)) } }
+    v
+}
+
+fn joined(v: Vec<str>) -> str {
+    let s: str = ""
+    for x in v {
+        if !s.is_empty() { s.push(" ") }
+        s.push(x)
+    }
+    s
+}
+
+priv fn text_of(bytes: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in bytes { b.push_byte(x) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Where the recorded answers are: `BMC_FIXTURES`, else the shared folder.
+fn fixture_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "${home}/.cache/bmc-ref/fixtures"
+}
+
+/// Reads a file of recorded answers. A missing one reads as empty, and since every test asserts exactly how many
+/// answers it compared, that test then fails.
+fn read_fixture(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    read_recorded("${fixture_root()}/mcitem/${name}", "record it with the programs in pkg/mcitem/fixtures")
+}
+
+fn read_recorded(path: str, advice: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("MISSING ${path}: ${advice}")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("NOT TEXT ${path}: ${advice}")
+            ""
+        },
+    }
+}
+
+/// The rules with vanilla's English texts, which anvils need; without them the caller compares nothing and fails.
+fn named_rules(d: mcdata.Dataset) -> Option<ItemRules> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = "${fixture_root()}/mcdata/en_us.dat"
+    let texts = mcdata.load_texts_file(path) ?? {
+        std.sys.Stdio.eprintln("MISSING ${path} (vanilla's English texts): write it with tools/datagen/all")
+        return .None
+    }
+    let g = stored_rules(d)
+    g.use_names(move texts)
+    .Some(g)
+}
+
+fn hex_stack(hex: str) -> mcslot.ItemStack fails { mcslot.Error } {
+    let bytes = std.enc.hex_decode_vec(hex) ?? Vec.new()
+    let r = mcwire.Reader.new(bytes.view_of())
+    let ctx = mcslot.Ctx.new()
+    mcslot.ItemStack.decode(mut r, mut ctx)?
+}
+
+fn kind_named(s: str, cols: i32) -> MenuKind {
+    if s.starts_with("chest") { return .Chest(num(tail(s, 5))) }
+    if s == "dispenser" { return .Dispenser }
+    if s == "crafter" { return .Crafter }
+    if s == "jukebox" { return .Jukebox }
+    if s == "anvil" { return .Anvil }
+    if s == "beacon" { return .Beacon }
+    if s == "blast_furnace" { return .BlastFurnace }
+    if s == "brewing_stand" { return .BrewingStand }
+    if s == "crafting" { return .Crafting }
+    if s == "enchantment" { return .Enchantment }
+    if s == "furnace" { return .Furnace }
+    if s == "grindstone" { return .Grindstone }
+    if s == "hopper" { return .Hopper }
+    if s == "lectern" { return .Lectern }
+    if s == "loom" { return .Loom }
+    if s == "merchant" { return .Merchant }
+    if s == "shulker_box" { return .ShulkerBox }
+    if s == "smithing" { return .Smithing }
+    if s == "smoker" { return .Smoker }
+    if s == "cartography" { return .Cartography }
+    if s == "stonecutter" { return .Stonecutter }
+    if s == "nautilus" { return .Nautilus(cols) }
+    if s == "horse" || s == "llama" || s == "donkey" { return .Horse(cols) }
+    .Inventory
+}
+
+fn MenuPlay.stack(p: MenuPlay, i: i32) -> mcslot.ItemStack { p.stacks[i.to_u64()].clone() }
+
+fn MenuPlay.is(p: MenuPlay, i: i32, s: mcslot.ItemStack) -> bool {
+    i >= 0 && i.to_u64() < p.stacks.len() && stacks_match(p.stacks[i.to_u64()], s)
+}
+
+fn show_stack(d: mcdata.Dataset, s: mcslot.ItemStack) -> str {
+    if s.is_empty() { return "empty" }
+    let t: str = "${s.count}x${mcdata.item_name(d, s.item_id.to_u32())}"
+    for e in s.patch_ref().entries() { t.push(if e.value is .Some(_) { "+${e.id}" } else { "-${e.id}" }) }
+    t
+}
+
+fn slot_label(s: mcslot.EquipmentSlot) -> str {
+    match s {
+        .MainHand => "mainhand", .OffHand => "offhand", .Feet => "feet", .Legs => "legs", .Chest => "chest"
+        .Head => "head", .Body => "body", .Saddle => "saddle"
+    }
+}
+
+/// Whether what bmc sent is the line vanilla wrote.
+fn MenuPlay.same_event(p: MenuPlay, g: ItemRules, id: i32, e: MenuOut, f: Vec<str>) -> bool {
+    let n = f.len()
+    let a = if n > 1 { num(f[1]) } else { 0 }
+    let b = if n > 2 { num(f[2]) } else { 0 }
+    let c = if n > 3 { num(f[3]) } else { 0 }
+    let k = f[0].clone()
+    match e {
+        .Slot { state_id, slot, stack } => k == "S" && a == id && b == state_id && c == slot && p.is(num(f[4]), stack),
+        .Content { state_id, items, carried } => {
+            if k != "F" || a != id || b != state_id || !p.is(c, carried) { return false }
+            let want = csv(f[4])
+            if want.len() != items.len() { return false }
+            for i in 0..want.len() { if !p.is(want[i], items[i]) { return false } }
+            true
+        },
+        .Cursor { stack } => k == "K" && p.is(a, stack),
+        .Data { id: which, value } => k == "D" && a == id && b == which && c == value,
+        .PlayerSlot { cell, stack } => k == "P" && a == cell && p.is(b, stack),
+        .GhostRecipe { .. } => k == "O",
+        .Drop { stack, thrown } => k == "X" && p.is(a, stack) && (b == 1) == thrown,
+        .InventoryChanged { cell } => k == "I" && a == cell,
+        .Crafted { item_id, count } => k == "C" && a == item_id && b == count,
+        .RecipeUsed { recipe } => k == "R" && g.recipes.find_name(f[1]) == .Some(recipe),
+        .FurnaceTaken => k == "Y",
+        .Equip { slot, from, to, mount } => k == "Q" && f[1] == slot_label(slot) && p.is(b, from) && p.is(c, to) && (f[4] == "1") == mount,
+        .Levels { by } => k == "L" && a == by,
+        .Enchanted { cost, .. } => k == "E" && a == cost,
+        .AnvilUsed { damage } => k == "V" && (a == 1) == damage,
+        .SmithingUsed => k == "H",
+        .GrindstoneUsed { experience } => k == "G" && grind_orbs(experience) == a,
+        .ResultTaken => k == "Z",
+        .Bundle { sound } => k == "U" && a == (match sound { .Insert => 0, .InsertFail => 1, .RemoveOne => 2 }),
+        .Traded { index } => k == "T" && a == index,
+        .TradeUpdated => k == "W",
+        .TradeSound => k == "N",
+        .MapMade { to, .. } => k == "A" && a == to,
+        .PotionTaken { .. } => k == "B",
+        .Invalid => k == "KICK",
+        _ => false,
+    }
+}
+
+/// What the fixture's fixed level random makes of a grindstone's experience.
+priv fn grind_orbs(total: i32) -> i32 {
+    // Its `nextInt` always answers 0.
+    total / 2 + total % 2
+}
+
+fn silent_event(e: MenuOut) -> bool {
+    match e { .CookingReset | .PageTurned { .. } | .BookTaken | .BeaconSet { .. } => true, _ => false }
+}
+
+fn event_name(d: mcdata.Dataset, e: MenuOut) -> str {
+    match e {
+        .Slot { state_id, slot, stack } => "Slot st=${state_id} ${slot} ${show_stack(d, stack)}",
+        .Content { state_id, .. } => "Content st=${state_id}",
+        .Cursor { stack } => "Cursor ${show_stack(d, stack)}",
+        .Data { id, value } => "Data ${id}=${value}",
+        .PlayerSlot { cell, stack } => "PlayerSlot ${cell} ${show_stack(d, stack)}",
+        .GhostRecipe { recipe } => "Ghost ${recipe}",
+        .Drop { stack, thrown } => "Drop ${show_stack(d, stack)} ${thrown}",
+        .InventoryChanged { cell } => "InventoryChanged ${cell}",
+        .Crafted { item_id, count } => "Crafted ${item_id} ${count}",
+        .RecipeUsed { recipe } => "RecipeUsed ${recipe}",
+        .FurnaceTaken => "FurnaceTaken",
+        .Equip { slot, from, to, .. } => "Equip ${slot_label(slot)} ${show_stack(d, from)} ${show_stack(d, to)}",
+        .Levels { by } => "Levels ${by}",
+        .Enchanted { cost, .. } => "Enchanted ${cost}",
+        .AnvilUsed { damage } => "AnvilUsed ${damage}",
+        .SmithingUsed => "SmithingUsed",
+        .GrindstoneUsed { experience } => "Grindstone ${experience}",
+        .ResultTaken => "ResultTaken",
+        .Bundle { sound } => "Bundle ${sound == .Insert} ${sound == .RemoveOne}",
+        .Traded { index } => "Traded ${index}",
+        .TradeUpdated => "TradeUpdated",
+        .TradeSound => "TradeSound",
+        .MapMade { from, to, lock } => "MapMade ${from} ${to} ${lock}",
+        .PotionTaken { .. } => "PotionTaken",
+        .Invalid => "Invalid",
+        _ => "other",
+    }
+}
+
+fn hashed(s: mcslot.ItemStack) -> mcslot.HashedStack { s.hashed() }
+
+/// Does one recorded action.
+fn play_step(d: mcdata.Dataset, g: ItemRules, mut p: MenuPlay, f: Vec<str>) {
+    let what = f[1].clone()
+    let in_menu = p.open is .Some(_)
+    if what == "login" {
+        p.inv.open(d, g, mut p.player)
+        return
+    }
+    if what == "open" {
+        let extra = if f.len() > 5 { f[5].clone() } else { "" }
+        let mount = f.len() > 7
+        let m = Menu.new(kind_named(p.kind, if mount { num(extra) } else { 0 }), num(f[2]))
+        let own = csv(f[3])
+        for i in 0..own.len() { m.own[i] = p.stack(own[i]) }
+        let data = csv(f[4])
+        for i in 0..data.len() { m.data[i] = data[i] }
+        if mount {
+            m.mount_type = num(f[6])
+            m.mount_saddle = f[7] == "1"
+            m.mount_body = f[8] == "1"
+        } else if !extra.is_empty() {
+            for o in extra.split(",") {
+                if o.is_empty() { continue }
+                let v = o.split(":")
+                let ca = p.stack(num(v[0]))
+                let cb: Option<Cost> = .None
+                if num(v[1]) > 0 {
+                    let s = p.stack(num(v[1]))
+                    cb = .Some(Cost { item_id: s.item_id, count: s.count, components: s.patch_ref().to_owned() })
+                }
+                m.offers.push(Offer {
+                    cost_a: Cost { item_id: ca.item_id, count: ca.count, components: ca.patch_ref().to_owned() }
+                    cost_b: cb, result: p.stack(num(v[2])), uses: num(v[3]), max_uses: num(v[4]), reward_exp: true
+                    special_price: num(v[6]), demand: num(v[7]), price_multiplier: std.f32.from_bits(num(v[8]).to_u32()), xp: num(v[5])
+                })
+            }
+        }
+        m.maps = p.maps.clone()
+        m.bookcases = p.shelves
+        m.open(d, g, mut p.player)
+        p.open = .Some(m)
+        return
+    }
+    if what == "close" {
+        if in_menu {
+            if std.mem.replace(mut p.open, .None) is .Some(m) {
+                m.close(g, mut p.player, false)
+                p.inv.adopt(m)
+                p.inv.maps = m.maps.clone()
+                p.inv.out = std.mem.replace(mut m.out, Vec.new())
+            }
+        } else {
+            p.inv.close(g, mut p.player, false)
+        }
+        return
+    }
+    if what == "creative" {
+        let s = p.stack(num(f[3]))
+        p.inv.set_creative(d, g, mut p.player, num(f[2]), s)
+        return
+    }
+    let m = std.mem.replace(mut p.open, .None) ?? std.mem.replace(mut p.inv, Menu.new(.Inventory, 0))
+    if what == "click" {
+        let changed: Vec<ChangedSlot> = Vec.new()
+        for c in f[6].split(",") {
+            if c.is_empty() { continue }
+            let kv = c.split(":")
+            changed.push(ChangedSlot { slot: num(kv[0]), hash: hashed(p.stacks[num(kv[1]).to_u64()]) })
+        }
+        let carried = hashed(p.stacks[num(f[7]).to_u64()])
+        m.click(d, g, mut p.player, num(f[2]), num(f[3]), num(f[4]), ClickMode.from_id(num(f[5])), changed, carried)
+    } else if what == "sync" {
+        m.sync(d, g, mut p.player)
+    } else if what == "resend" {
+        m.resend(mut p.player)
+    } else if what == "poke" {
+        p.player.cells[num(f[2]).to_u64()] = p.stack(num(f[3]))
+        m.sync(d, g, mut p.player)
+    } else if what == "pokeown" {
+        let at = num(f[2]).to_u64()
+        let s = p.stack(num(f[3]))
+        m.container_set(d, g, at.to_i32(), s)
+        m.sync(d, g, mut p.player)
+    } else if what == "fill" {
+        m.lend(mut p.player)
+        m.slot_set(d, g, num(f[2]), p.stack(num(f[3])))
+        m.lend(mut p.player)
+        m.sync(d, g, mut p.player)
+    } else if what == "levels" {
+        p.player.levels = num(f[2])
+    } else if what == "data" {
+        m.data[num(f[2]).to_u64()] = num(f[3])
+        m.sync(d, g, mut p.player)
+    } else if what == "bundle" {
+        m.select_in_bundle(mut p.player, num(f[2]), num(f[3]))
+    } else if what == "button" {
+        m.press(d, g, mut p.player, num(f[2]))
+    } else if what == "rename" {
+        let bytes = std.enc.hex_decode_vec(f[2]) ?? Vec.new()
+        m.set_name(d, g, mut p.player, text_of(bytes))
+    } else if what == "trade" {
+        m.select_trade(d, g, mut p.player, num(f[2]))
+    } else if what == "beacon" {
+        if !m.set_beacon(d, mut p.player, num(f[2]), num(f[3])) { m.out.push(.Invalid) }
+    } else if what == "cslot" {
+        m.set_crafter_slot(num(f[2]), f[3] == "1")
+    } else if what == "place" {
+        if g.recipes.find_name(f[2]) is .Some(r) {
+            if !p.player.limited_crafting || p.player.book.knows(r) { m.place_recipe(d, g, mut p.player, r, f[4] == "1") }
+        }
+    }
+    if in_menu { p.open = .Some(m) } else { p.inv = m }
+}
+
+/// Runs one recorded file. Returns sessions that agree, all sessions, and steps compared.
+fn play_file(name: str) -> (u64, u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { mcslot.Error, mcdata.Error } {
+    let text = read_fixture("menu_${name}.tsv")
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let g = named_rules(d) ?? return (0, 0, 0)
+    let p = MenuPlay {
+        kind: name.clone(), stacks: empty_cells(1), player: PlayerItems.new(), inv: Menu.new(.Inventory, 0), open: .None
+        cells: Vec.new(), slots: Vec.new(), carried: 0, levels: 0, seed: 0, state: 0, steps: 0, maps: Vec.new(), shelves: 0
+    }
+    let sessions: u64 = 0
+    let bad: u64 = 0
+    let failed = false
+    let events: Vec<Vec<str>> = Vec.new()
+    let action: Vec<str> = Vec.new()
+    let trail: Vec<str> = Vec.new()
+    let no: str = ""
+    let step: i32 = 0
+    for line in text.lines() {
+        let f = line.split("\t")
+        let k = f[0].clone()
+        if k == "S" && f.len() == 3 {
+            p.stacks.push(hex_stack(f[2])?)
+            continue
+        }
+        if k == "M" {
+            sessions += 1
+            failed = false
+            no = f[2].clone()
+            step = 0
+            trail.clear()
+            p.player = PlayerItems.new()
+            p.player.creative = f[3] == "1"
+            p.player.may_build = f[4] == "1"
+            p.player.levels = num(f[5])
+            p.player.enchant_seed = num(f[6])
+            p.player.rand = Rand.legacy(num(f[7]).to_i64())
+            p.shelves = num(f[8])
+            p.player.limited_crafting = f[9] == "1"
+            p.player.selected = num(f[10])
+            p.inv = Menu.new(.Inventory, 0)
+            p.open = .None
+            p.slots.clear()
+            continue
+        }
+        if failed { continue }
+        if k == "G" && action.is_empty() {
+            p.maps.clear()
+            for v in csv(f[1]) { p.maps.push(v.to_u8()) }
+            p.inv.maps = p.maps.clone()
+            continue
+        }
+        if k == "KNOWN" {
+            for n in f[1].split(",") { if g.recipes.find_name(n) is .Some(r) { p.player.book.known.add(r.to_i32()) } }
+            continue
+        }
+        if k == "I" && action.is_empty() {
+            p.cells = csv(f[1])
+            for i in 0..p.cells.len() { p.player.cells[i] = p.stack(p.cells[i]) }
+            continue
+        }
+        if k == ">" {
+            action = f
+            events.clear()
+            continue
+        }
+        if k != "=" && k != "BOOM" {
+            events.push(f)
+            continue
+        }
+        // The end of a step: do it here too, then compare.
+        step += 1
+        p.steps += 1
+        trail.push("${step}: ${joined(action)}")
+        play_step(d, g, mut p, action)
+        let fault: str = ""
+        let m = std.mem.replace(mut p.open, .None)
+        let in_menu = m is .Some(_)
+        let cur = m ?? std.mem.replace(mut p.inv, Menu.new(.Inventory, 0))
+        let out = std.mem.replace(mut cur.out, Vec.new())
+        let from = cur.id
+        if in_menu && !p.inv.out.is_empty() {
+            from = 0
+            out = std.mem.replace(mut p.inv.out, Vec.new()) }
+        if k == "BOOM" {
+            let told = false
+            for e in out { if e is .Invalid { told = true } }
+            if !told { fault = "vanilla threw, bmc went on" }
+        } else {
+            let at: u64 = 0
+            for e in out {
+                if silent_event(e) { continue }
+                if at >= events.len() {
+                    fault = "extra event ${event_name(d, e)}"
+                    break
+                }
+                if !p.same_event(g, from, e, events[at]) {
+                    fault = "event ${at}: vanilla ${joined(events[at])}, bmc ${event_name(d, e)}"
+                    if events[at][0] == "S" { fault.push(" want ${show_stack(d, p.stacks[num(events[at][4]).to_u64()])}") }
+                    if events[at][0] == "K" { fault.push(" want ${show_stack(d, p.stacks[num(events[at][1]).to_u64()])}") }
+                    break
+                }
+                at += 1
+            }
+            if fault.is_empty() && at < events.len() { fault = "missing event ${joined(events[at])}" }
+            for i in 1..f.len() {
+                let kv = f[i].split(":")
+                let key = kv[0]
+                let v = num(kv[1])
+                if key == "l" { p.levels = v }
+                else if key == "e" { p.seed = v }
+                else if key == "t" { p.state = v }
+                else if key == "k" { p.carried = v }
+                else {
+                    let at = num(tail(key, 1)).to_u64()
+                    if key.starts_with("c") { p.cells[at] = v }
+                    else {
+                        while p.slots.len() <= at { p.slots.push(0) }
+                        p.slots[at] = v
+                    }
+                }
+            }
+            if p.player.levels != p.levels { fault.push(" levels ${p.player.levels} want ${p.levels}") }
+            if p.player.enchant_seed != p.seed { fault.push(" seed") }
+            if cur.current_state() != p.state { fault.push(" state ${cur.current_state()} want ${p.state}") }
+            if !p.is(p.carried, cur.carried) { fault.push(" carried ${show_stack(d, cur.carried)} want ${show_stack(d, p.stacks[p.carried.to_u64()])}") }
+            for i in 0..43 {
+                if !p.is(p.cells[i], p.player.cells[i]) {
+                    fault.push(" cell ${i}: ${show_stack(d, p.player.cells[i])} want ${show_stack(d, p.stacks[p.cells[i].to_u64()])}")
+                }
+            }
+            cur.lend(mut p.player)
+            for i in 0..cur.slots.len() {
+                if !p.is(p.slots[i], cur.cell(i.to_i32())) {
+                    fault.push(" slot ${i}: ${show_stack(d, cur.cell(i.to_i32()))} want ${show_stack(d, p.stacks[p.slots[i].to_u64()])}")
+                }
+            }
+            cur.lend(mut p.player)
+        }
+        if in_menu { p.open = .Some(cur) } else { p.inv = cur }
+        action.clear()
+        if !fault.is_empty() {
+            failed = true
+            bad += 1
+            if bad <= 3 {
+                std.sys.Stdio.eprintln("${name} session ${no}: ${fault}")
+                let first: u64 = if trail.len() > 5 { trail.len() - 5 } else { 0 }
+                for i in first..trail.len() { std.sys.Stdio.eprintln("    ${trail[i]}") }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("${name}: ${sessions - bad} / ${sessions} sessions, ${p.steps} steps")
+    (sessions - bad, sessions, p.steps)
+}
+
+test "vanilla menu sessions: inventory" {
+    provide { std.sys.Host } {
+        let r = play_file("inventory")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: chest1" {
+    provide { std.sys.Host } {
+        let r = play_file("chest1")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: chest2" {
+    provide { std.sys.Host } {
+        let r = play_file("chest2")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: chest3" {
+    provide { std.sys.Host } {
+        let r = play_file("chest3")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: chest4" {
+    provide { std.sys.Host } {
+        let r = play_file("chest4")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: chest5" {
+    provide { std.sys.Host } {
+        let r = play_file("chest5")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: chest6" {
+    provide { std.sys.Host } {
+        let r = play_file("chest6")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: dispenser" {
+    provide { std.sys.Host } {
+        let r = play_file("dispenser")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: crafter" {
+    provide { std.sys.Host } {
+        let r = play_file("crafter")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: jukebox" {
+    provide { std.sys.Host } {
+        let r = play_file("jukebox")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: anvil" {
+    provide { std.sys.Host } {
+        let r = play_file("anvil")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: beacon" {
+    provide { std.sys.Host } {
+        let r = play_file("beacon")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: blast_furnace" {
+    provide { std.sys.Host } {
+        let r = play_file("blast_furnace")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: brewing_stand" {
+    provide { std.sys.Host } {
+        let r = play_file("brewing_stand")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: crafting" {
+    provide { std.sys.Host } {
+        let r = play_file("crafting")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: enchantment" {
+    provide { std.sys.Host } {
+        let r = play_file("enchantment")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: furnace" {
+    provide { std.sys.Host } {
+        let r = play_file("furnace")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: grindstone" {
+    provide { std.sys.Host } {
+        let r = play_file("grindstone")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: hopper" {
+    provide { std.sys.Host } {
+        let r = play_file("hopper")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: lectern" {
+    provide { std.sys.Host } {
+        let r = play_file("lectern")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: loom" {
+    provide { std.sys.Host } {
+        let r = play_file("loom")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: merchant" {
+    provide { std.sys.Host } {
+        let r = play_file("merchant")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: shulker_box" {
+    provide { std.sys.Host } {
+        let r = play_file("shulker_box")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: smithing" {
+    provide { std.sys.Host } {
+        let r = play_file("smithing")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: smoker" {
+    provide { std.sys.Host } {
+        let r = play_file("smoker")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: cartography" {
+    provide { std.sys.Host } {
+        let r = play_file("cartography")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: stonecutter" {
+    provide { std.sys.Host } {
+        let r = play_file("stonecutter")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: horse" {
+    provide { std.sys.Host } {
+        let r = play_file("horse")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: llama" {
+    provide { std.sys.Host } {
+        let r = play_file("llama")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: donkey" {
+    provide { std.sys.Host } {
+        let r = play_file("donkey")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+test "vanilla menu sessions: nautilus" {
+    provide { std.sys.Host } {
+        let r = play_file("nautilus")?
+        assert r.0 == 40 && r.1 == 40
+    }
+}
+
+/// The text after its first `n` bytes.
+fn tail(s: str, n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= n { out.push(std.text.from_scalar(c)) }
+        i += 1
+    }
+    out
+}

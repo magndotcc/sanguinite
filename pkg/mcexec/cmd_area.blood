@@ -1,0 +1,304 @@
+// Regions of the world: `clone`, `fillbiome`, `forceload` and `spreadplayers`.
+namespace mcexec
+
+/// A region of blocks, both corners inside.
+@derive(Copy)
+struct Region {
+    low: BlockPos
+    high: BlockPos
+}
+
+fn Region.of(a: BlockPos, b: BlockPos) -> Region {
+    Region {
+        low: BlockPos { x: if a.x < b.x { a.x } else { b.x }, y: if a.y < b.y { a.y } else { b.y }, z: if a.z < b.z { a.z } else { b.z } },
+        high: BlockPos { x: if a.x > b.x { a.x } else { b.x }, y: if a.y > b.y { a.y } else { b.y }, z: if a.z > b.z { a.z } else { b.z } },
+    }
+}
+fn Region.volume(r: Region) -> i64 { (r.high.x - r.low.x + 1).to_i64() * (r.high.y - r.low.y + 1).to_i64() * (r.high.z - r.low.z + 1).to_i64() }
+fn Region.meets(a: Region, b: Region) -> bool {
+    a.high.x >= b.low.x && a.low.x <= b.high.x && a.high.z >= b.low.z && a.low.z <= b.high.z && a.high.y >= b.low.y && a.low.y <= b.high.y
+}
+
+/// `hasChunksAt`: whether every chunk under a region is there, and some of it between bottom and top.
+fn all_loaded<W: World + Reading>(w: W, dim: u8, r: Region) -> bool {
+    let bottom = World.lowest_y(w, dim)
+    if r.high.y < bottom || r.low.y >= bottom + World.height(w, dim) { return false }
+    for cx in (r.low.x >> 4)..(r.high.x >> 4) + 1 {
+        for cz in (r.low.z >> 4)..(r.high.z >> 4) + 1 { if !World.has_chunk(w, dim, cx << 4, cz << 4) { return false } }
+    }
+    true
+}
+
+/// `getLoadedBlockPos` in a dimension that may be another one than the source's.
+fn loaded_block_in<W: World + Reading>(w: W, src: Source, dim: u8, c: Stage, i: u64) -> BlockPos fails { Fail } {
+    let p = block_of(w, src, c, i)
+    if !World.has_chunk(w, dim, p.x, p.z) { fail failed("argument.pos.unloaded") }
+    if !in_world(w, dim, p) { fail failed("argument.pos.outofworld") }
+    p
+}
+
+fn dimension_argument<W: World + Reading>(w: W, src: Source, c: Stage, name: str) -> u8 fails { Fail } {
+    let i = c.place(name)
+    if !c.has(i) { return src.dim }
+    let .Some(d) = World.dimension_named(w, c.text(i)) else { fail failed_with("argument.dimension.invalid", [c.shown(i)]) }
+    d
+}
+
+// --- clone ---
+
+/// A block to put down.
+struct Copied {
+    to: BlockPos
+    state: i32
+    /// What its block entity has, without its place and type.
+    data: Option<(mcnbt.Tag, mcnbt.Tag)>
+    /// The block that was there.
+    before: i32
+}
+
+/// What a block entity saves itself, `saveCustomOnly`, and its components.
+priv fn tile_parts(t: mcnbt.Tag) -> (mcnbt.Tag, mcnbt.Tag) {
+    let .Compound(all) = t else { return (.Compound(mcnbt.Compound.new()), .Compound(mcnbt.Compound.new())) }
+    let own = all.clone()
+    for k in ["id", "x", "y", "z", "components"] { let _ = own.remove(k) }
+    let parts: mcnbt.Tag = .Compound(mcnbt.Compound.new())
+    if all.get("components") is .Some(c) { parts = c.to_owned() }
+    (.Compound(move own), move parts)
+}
+
+priv const CLONE_QUIET: i32 = 816
+
+fn cmd_clone<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let from_dim = dimension_argument(w, src, c, "sourceDimension")?
+    let a = loaded_block_in(w, src, from_dim, c, c.place("begin"))?
+    let b = loaded_block_in(w, src, from_dim, c, c.place("end"))?
+    let to_dim = dimension_argument(w, src, c, "targetDimension")?
+    let d = loaded_block_in(w, src, to_dim, c, c.place("destination"))?
+    let from = Region.of(a, b)
+    let to = Region { low: d, high: BlockPos { x: d.x + from.high.x - from.low.x, y: d.y + from.high.y - from.low.y, z: d.z + from.high.z - from.low.z } }
+    let move_it = c.path.ends_with("move")
+    let strict = c.path.contains("strict")
+    let masked = c.path.contains("masked")
+    if !move_it && !c.path.ends_with("force") && from_dim == to_dim && to.meets(from) { fail failed("commands.clone.overlap") }
+    let area = from.volume()
+    let limit = World.rule_number(w, "minecraft:max_block_modifications")
+    if area > limit.to_i64() { fail failed_with("commands.clone.toobig", [arg_int(limit), arg_long(area)]) }
+    if !all_loaded(w, from_dim, from) || !all_loaded(w, to_dim, to) { fail failed("argument.pos.unloaded") }
+    let offset = BlockPos { x: to.low.x - from.low.x, y: to.low.y - from.low.y, z: to.low.z - from.low.z }
+    let filter = c.place("filter")
+    let solid: Vec<Copied> = []
+    let tiles: Vec<Copied> = []
+    let others: Vec<Copied> = []
+    // The other blocks are cleared first, the last of them before all.
+    let clear_first: Vec<BlockPos> = []
+    let clear: Vec<BlockPos> = []
+    for z in from.low.z..from.high.z + 1 {
+        for y in from.low.y..from.high.y + 1 {
+            for x in from.low.x..from.high.x + 1 {
+                let p = BlockPos { x: x, y: y, z: z }
+                let state = World.state_at(w, from_dim, x, y, z)
+                if masked && is_air(w, state) { continue }
+                if c.has(filter) { if c.args[filter].value is .BlockTest(t) { if !t.fits(w, from_dim, p) { continue } } }
+                let there = BlockPos { x: x + offset.x, y: y + offset.y, z: z + offset.z }
+                let before = World.state_at(w, to_dim, there.x, there.y, there.z)
+                if World.tile_data(w, from_dim, x, y, z) is .Some(t) {
+                    tiles.push(Copied { to: there, state: state, data: .Some(tile_parts(t)), before: before })
+                    clear.push(p)
+                } else if !mcdata.state_is_solid_render(Reading.data(w), state.to_u32()) && !mcdata.state_is_full_cube(Reading.data(w), state.to_u32()) {
+                    others.push(Copied { to: there, state: state, data: .None, before: before })
+                    clear_first.push(p)
+                } else {
+                    solid.push(Copied { to: there, state: state, data: .None, before: before })
+                    clear.push(p)
+                }
+            }
+        }
+    }
+    let barrier = if BlockInput.read(Reading.data(w), "minecraft:barrier") is .Some(b) { b.state } else { 0 }
+    let flags: i32 = if strict { 2 | CLONE_QUIET } else { 2 }
+    if move_it {
+        let i = clear_first.len()
+        while i > 0 { i -= 1; World.place_block(mut w, from_dim, clear_first[i], barrier, flags | CLONE_QUIET) }
+        for p in clear { World.place_block(mut w, from_dim, p, barrier, flags | CLONE_QUIET) }
+        let gone = if strict { flags } else { 3 }
+        i = clear_first.len()
+        while i > 0 { i -= 1; World.place_block(mut w, from_dim, clear_first[i], 0, gone) }
+        for p in clear { World.place_block(mut w, from_dim, p, 0, gone) }
+    }
+    barriers(mut w, to_dim, others, barrier, flags | CLONE_QUIET)
+    barriers(mut w, to_dim, tiles, barrier, flags | CLONE_QUIET)
+    barriers(mut w, to_dim, solid, barrier, flags | CLONE_QUIET)
+    let n = put_down(mut w, to_dim, solid, flags) + put_down(mut w, to_dim, tiles, flags) + put_down(mut w, to_dim, others, flags)
+    for t in tiles {
+        if t.data is .Some(d) { if World.tile_data(w, to_dim, t.to.x, t.to.y, t.to.z).is_some() { World.paste_tile(mut w, to_dim, t.to, d.0, d.1) } }
+        World.place_block(mut w, to_dim, t.to, t.state, flags)
+    }
+    if !strict {
+        told_backwards(mut w, to_dim, others)
+        told_backwards(mut w, to_dim, tiles)
+        told_backwards(mut w, to_dim, solid)
+    }
+    World.copy_ticks(mut w, from_dim, from.low, from.high, to_dim, offset)
+    if n == 0 { fail failed("commands.clone.failed") }
+    if heard(w, src, true) { succeed(mut w, st.scores, src, tr("commands.clone.success", [arg_int(n)]), true) }
+    n
+}
+priv fn barriers<W: World + Reading>(mut w: W, dim: u8, all: Vec<Copied>, barrier: i32, flags: i32) {
+    let i = all.len()
+    while i > 0 { i -= 1; World.place_block(mut w, dim, all[i].to, barrier, flags) }
+}
+priv fn put_down<W: World + Reading>(mut w: W, dim: u8, all: Vec<Copied>, flags: i32) -> i32 {
+    let n = 0
+    for x in all { if World.place_block(mut w, dim, x.to, x.state, flags) { n += 1 } }
+    n
+}
+priv fn told_backwards<W: World + Reading>(mut w: W, dim: u8, all: Vec<Copied>) {
+    let i = all.len()
+    while i > 0 { i -= 1; World.neighbours_changed(mut w, dim, all[i].to, all[i].before) }
+}
+
+// --- fillbiome ---
+
+fn cmd_fillbiome<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let a = loaded_block(w, src, c, 0)?
+    let b = loaded_block(w, src, c, 1)?
+    let dim = src.dim
+    let new = Reading.id_of(w, "minecraft:worldgen/biome", c.text(2)) ?? -1
+    let r = Region.of(a, b)
+    let limit = World.rule_number(w, "minecraft:max_block_modifications")
+    if r.volume() > limit.to_i64() { fail failed_with("commands.fillbiome.toobig", [arg_int(limit), arg_long(r.volume())]) }
+    if !all_loaded(w, dim, r) { fail failed("argument.pos.unloaded") }
+    // Only those of this number, -1 for any, or with this tag.
+    let only: i32 = -1
+    let tag = ""
+    if c.has(3) {
+        if c.args[3].value is .Id(id, tagged) { if tagged { tag = id.clone() } else { only = Reading.id_of(w, "minecraft:worldgen/biome", id) ?? -2 } }
+    }
+    let chunks: Vec<(i32, i32)> = []
+    let n = 0
+    for cz in (r.low.z >> 4)..(r.high.z >> 4) + 1 {
+        for cx in (r.low.x >> 4)..(r.high.x >> 4) + 1 {
+            let (x0, z0) = (if r.low.x > cx << 4 { r.low.x } else { cx << 4 }, if r.low.z > cz << 4 { r.low.z } else { cz << 4 })
+            let (x1, z1) = (if r.high.x < (cx << 4) + 15 { r.high.x } else { (cx << 4) + 15 }, if r.high.z < (cz << 4) + 15 { r.high.z } else { (cz << 4) + 15 })
+            let before = n
+            for y in r.low.y..r.high.y + 1 {
+                for z in z0..z1 + 1 {
+                    for x in x0..x1 + 1 {
+                        let old = World.biome(w, dim, x, y, z)
+                        if old == new || (only != -1 && old != only) || (!tag.is_empty() && !Reading.in_tag(w, "minecraft:worldgen/biome", tag, old)) { continue }
+                        World.set_biome(mut w, dim, BlockPos { x: x, y: y, z: z }, new)
+                        n += 1
+                    }
+                }
+            }
+            if n != before { chunks.push((cx, cz)) }
+        }
+    }
+    if n == 0 { fail failed("commands.fillbiome.no_changes") }
+    World.biomes_changed(mut w, dim, chunks)
+    if heard(w, src, true) {
+        succeed(mut w, st.scores, src, tr("commands.fillbiome.success.count", [arg_int(n), arg_int(r.low.x), arg_int(r.low.y), arg_int(r.low.z), arg_int(r.high.x), arg_int(r.high.y), arg_int(r.high.z)]), true)
+    }
+    n
+}
+
+// --- forceload ---
+
+priv fn chunk_text(x: i32, z: i32) -> str { "[$x, $z]" }
+
+/// The chunks of a dimension that are forced, in the order of their packed numbers.
+priv fn forced<W: World + Reading>(w: W, dim: u8) -> Vec<(i32, i32)> {
+    let all: Vec<(i32, i32)> = []
+    World.forced_chunks(w, dim, mut all)
+    all.sort_by_key({ c => (c.1.to_i64() << 32) | (c.0.to_i64() & 0xFFFF_FFFF) })
+    all
+}
+
+fn cmd_forceload<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let dim = src.dim
+    let name = World.dimension_name(w, dim)
+    if c.path == "query" {
+        let all = forced(w, dim)
+        if c.has(0) {
+            let p = block_of(w, src, c, 0)
+            let text = chunk_text(p.x >> 4, p.z >> 4)
+            for x in all {
+                if x.0 == p.x >> 4 && x.1 == p.z >> 4 {
+                    succeed(mut w, st.scores, src, tr("commands.forceload.query.success", [arg_str(text), arg_str(name)]), false)
+                    return 1
+                }
+            }
+            fail failed_with("commands.forceload.query.failure", [arg_str(text), arg_str(name)])
+        }
+        let n = all.len().to_i32()
+        if n == 0 {
+            tell_failure(mut w, src, tr("commands.forceload.added.none", [arg_str(name)]))
+            return 0
+        }
+        let texts: Vec<str> = []
+        for x in all { texts.push(chunk_text(x.0, x.1)) }
+        let list = arg_str(std.text.join(texts, ", "))
+        succeed(mut w, st.scores, src, if n == 1 { tr("commands.forceload.list.single", [arg_str(name), move list]) } else { tr("commands.forceload.list.multiple", [arg_int(n), arg_str(name), move list]) }, false)
+        return n
+    }
+    if c.path == "remove all" {
+        for x in forced(w, dim) { World.force_chunk(mut w, dim, x.0, x.1, false) }
+        succeed(mut w, st.scores, src, tr("commands.forceload.removed.all", [arg_str(name)]), true)
+        return 0
+    }
+    let a = block_of(w, src, c, 0)
+    let b = if c.has(1) { block_of(w, src, c, 1) } else { a }
+    let r = Region.of(a, b)
+    if !in_reach(r.low) || !in_reach(r.high) { fail failed("argument.pos.outofworld") }
+    let (x0, z0, x1, z1) = (r.low.x >> 4, r.low.z >> 4, r.high.x >> 4, r.high.z >> 4)
+    let count = (x1 - x0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
+    if count > 256 { fail failed_with("commands.forceload.toobig", [arg_int(256), arg_long(count)]) }
+    let add = c.path == "add"
+    let n: i32 = 0
+    let last = ""
+    for x in x0..x1 + 1 {
+        for z in z0..z1 + 1 {
+            if World.force_chunk(mut w, dim, x, z, add) {
+                n += 1
+                last = chunk_text(x, z)
+            }
+        }
+    }
+    let key = if add { "commands.forceload.added" } else { "commands.forceload.removed" }
+    if n == 0 { fail failed("$key.failure") }
+    if heard(w, src, true) {
+        succeed(mut w, st.scores, src, if n == 1 { tr("$key.single", [arg_str(last), arg_str(name)]) } else { tr("$key.multiple", [arg_int(n), arg_str(name), arg_str(chunk_text(x0, z0)), arg_str(chunk_text(x1, z1))]) }, true)
+    }
+    n
+}
+
+// --- spreadplayers ---
+
+fn cmd_spreadplayers<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let (cx, _, cz) = src.point(w, c.coords(0))
+    let under = c.place("maxHeight")
+    let teams = c.bool(c.place("respectTeams"))
+    st.pick(mut w, src, c, c.place("targets"))?
+    let bottom = World.lowest_y(w, src.dim)
+    let top = if c.has(under) { c.int(under) } else { bottom + World.height(w, src.dim) }
+    if top < bottom { fail failed_with("commands.spreadplayers.failed.invalid.height", [arg_int(top), arg_int(bottom)]) }
+    // Who goes where: with teams a place for each, and one for all that are in none or no players.
+    let groups: Vec<u32> = []
+    let known: Vec<Option<u32>> = []
+    for i in 0..st.picked.len() {
+        if !teams { groups.push(i.to_u32()); continue }
+        let own: Option<u32> = if World.is_player(w, st.picked[i]) { st.scores.team_of_entity(w, st.picked[i]) } else { .None }
+        let at: u64 = 0
+        while at < known.len() && known[at] != own { at += 1 }
+        if at == known.len() { known.push(own) }
+        groups.push(at.to_u32())
+    }
+    let count = if teams { known.len() } else { st.picked.len() }
+    let how = Spreading { dim: src.dim, x: cx.to_f32(), z: cz.to_f32(), apart: c.float(1).to_f32(), range: c.float(2).to_f32(), max_height: top, count: count.to_u32() }
+    let kind = if teams { "teams" } else { "entities" }
+    match World.spread(mut w, how, st.picked, groups) {
+        .Spread(d) => succeed(mut w, st.scores, src, tr("commands.spreadplayers.success.$kind", [arg_int(count.to_i32()), arg_float(how.x), arg_float(how.z), arg_str(java_fixed(d, 2))]), true),
+        .TooClose(d) => fail failed_with("commands.spreadplayers.failed.$kind", [arg_int(count.to_i32()), arg_float(how.x), arg_float(how.z), arg_str(java_fixed(d, 2))]),
+    }
+    count.to_i32()
+}

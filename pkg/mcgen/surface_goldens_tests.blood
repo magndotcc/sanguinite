@@ -1,0 +1,135 @@
+// Vanilla's recorded surfaces: whole chunks from the noise through the material rules, with their
+// heightmaps and the blocks marked for later.
+namespace mcgen
+
+/// What a case came to: a chunk's bytes, or the part of it vanilla doesn't read.
+enum GroundAnswer {
+    Made(std.bytes.Bytes)
+    Invalid(str)
+}
+
+/// Runs a `surface` case, or a `carvers` one if `carved`.
+fn surface_case(carved: bool, row: std.json.DocNode, pack: PackFiles, blocks: GenBlocks, biomes: Biomes) -> GroundAnswer fails { Thrown, Unreadable } {
+    let input = field_of(row, "input")?
+    let seed = std.num.parse_i64(read_str(field_of(input, "seed")?)?) catch { _ => fail Unreadable { why: "seed" } }
+    let text = read_registered(pack, "worldgen/noise_settings", read_id(field_of(input, "settings")?)?)?
+    let doc = parse_doc(text)?
+    let graph = DfGraph.new()
+    let settings = read_noise_settings(mut graph, pack, blocks, doc.root())?
+    let source = read_biome_source(biomes, pack, field_of(input, "source")?) catch { Unreadable { .. } => return .Invalid("source") }
+    let given = input.get("rule") ?? field_of(doc.root(), "material_rule")?
+    let rules = read_rules(pack, blocks, biomes, mut graph, settings.heights(), given) catch { Unreadable { .. } => return .Invalid("rule") }
+    let carvers = Carvers.read(pack, biomes)?
+    if input.get("carvers") is .Some(list) {
+        let every = carvers.read_list(pack, list) catch { Unreadable { .. } => return .Invalid("carvers") }
+        carvers.every = .Some(every)
+    }
+    let parts = GenParts { graph: graph, settings: settings, source: source, rules: rules, carvers: carvers }
+    let g = WorldGen.build(pack, blocks.clone(), biomes.clone(), move parts, seed.to_u64())?
+    let level = field_of(input, "level")?
+    let min_y = node_i32(level.at(0) ?? level)
+    let height = node_i32(level.at(1) ?? level)
+    let w = GenWorker.new()
+    let c = GenChunk.new(0, 0, min_y, height)
+    let out = std.bytes.Bytes.new()
+    let ops = field_of(input, "ops")?
+    for i in 0..ops.len() {
+        let op = ops.at(i) ?? continue
+        c.reset(node_i32(op.at(1) ?? op), node_i32(op.at(2) ?? op), min_y, height)
+        g.fill_biomes(mut w, mut c)?
+        if input.get("retrogen") is .Some(retro) {
+            c.upgrading = true
+            put_old_blocks(mut c, blocks, retro)?
+            g.fill_below_zero(mut w, mut c, missing_bedrock(retro)?)?
+        } else if carved {
+            g.fill_terrain(mut w, mut c)?
+        } else {
+            g.fill_surface(mut w, mut c)?
+        }
+        put_chunk(mut out, c, g.blocks)
+    }
+    .Made(move out)
+}
+
+/// The blocks a case's old chunk was saved with: layers, then single blocks.
+fn put_old_blocks(mut c: GenChunk, blocks: GenBlocks, retro: std.json.DocNode) fails { Unreadable } {
+    let layers = field_of(retro, "layers")?
+    for i in 0..layers.len() {
+        let layer = layers.at(i) ?? continue
+        let state = blocks.read_state(layer.at(2) ?? layer)?
+        for y in node_i32(layer.at(0) ?? layer)..node_i32(layer.at(1) ?? layer) + 1 {
+            for column in 0i32..256 { c.set(column & 15, y, column >> 4, state) }
+        }
+    }
+    let singles = field_of(retro, "blocks")?
+    for i in 0..singles.len() {
+        let one = singles.at(i) ?? continue
+        c.set(node_i32(one.at(0) ?? one) & 15, node_i32(one.at(1) ?? one), node_i32(one.at(2) ?? one) & 15, blocks.read_state(one.at(3) ?? one)?)
+    }
+}
+
+fn missing_bedrock(retro: std.json.DocNode) -> [u64; 4] fails { Unreadable } {
+    let words: [u64; 4] = [0, 0, 0, 0]
+    let list = field_of(retro, "missing_bedrock")?
+    for i in 0..list.len() {
+        let one = list.at(i) ?? continue
+        let bit = ((node_i32(one.at(1) ?? one) & 15) * 16 + (node_i32(one.at(0) ?? one) & 15)).to_u64()
+        words[bit / 64] |= 1u64 << (bit % 64)
+    }
+    words
+}
+
+/// How a case's answer differs from vanilla's, or nothing.
+fn ground_problem(row: std.json.DocNode, answer: Result<GroundAnswer, str>) -> str {
+    let output = row.get("output") ?? return "no output"
+    let want = wanted_exception(output)
+    let invalid = if output.get("invalid") is .Some(v) { v.as_str() ?? "" } else { "" }
+    match answer {
+        .Err(got) => if got == want && want != "" { "" } else { "threw $got, vanilla `$want$invalid`" }
+        .Ok(.Invalid(part)) => if part == invalid { "" } else { "does not read its $part, vanilla `$want$invalid`" }
+        .Ok(.Made(bytes)) => {
+            if want != "" || invalid != "" { return "made a chunk, vanilla `$want$invalid`" }
+            blob_difference(bytes.view_of(), blob_hex(row, "out"))
+        }
+    }
+}
+
+fn surface_share(probe: str, share: u64, of: u64) needs { std.sys.Fs, std.sys.Env } fails { BadPacked, std.sys.IoError, std.json.Bad, mcdata.Error, Unreadable } {
+    let lines = gold_load(probe) ?? return
+    let pack = fixture_pack()?
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let blocks = GenBlocks.new(d)?
+    let biomes = Biomes.new(d)?
+    let report = Report.new()
+    let passed: u64 = 0
+    let total: u64 = 0
+    for i in 0..lines.len() {
+        if i % of != share || lines[i].is_empty() { continue }
+        total += 1
+        let doc = std.json.Doc.parse(lines[i])?
+        let row = doc.root()
+        let problem = surface_problem(probe == "carvers", row, pack, blocks, biomes)
+        if problem == "" { passed += 1 } else { report.mismatch((row.get("id") ?? row).as_str() ?? "", problem) }
+    }
+    report.print()
+    dbg("$probe goldens, part ${share + 1} of $of: $passed/$total passed")
+    assert total == recorded_cases(probe, share, of)
+    assert passed == total
+}
+
+fn surface_problem(carved: bool, row: std.json.DocNode, pack: PackFiles, blocks: GenBlocks, biomes: Biomes) -> str {
+    let made = surface_case(carved, row, pack, blocks, biomes) catch {
+        Thrown { exception, message } => return ground_problem(row, .Err("$exception: $message"))
+        Unreadable { why } => return "unreadable: $why"
+    }
+    ground_problem(row, .Ok(move made))
+}
+
+test "recorded vanilla surfaces, part 1" { provide { std.sys.Host } { surface_share("surface", 0, 4)? } }
+test "recorded vanilla surfaces, part 2" { provide { std.sys.Host } { surface_share("surface", 1, 4)? } }
+test "recorded vanilla surfaces, part 3" { provide { std.sys.Host } { surface_share("surface", 2, 4)? } }
+test "recorded vanilla surfaces, part 4" { provide { std.sys.Host } { surface_share("surface", 3, 4)? } }
+test "recorded vanilla carvers, part 1" { provide { std.sys.Host } { surface_share("carvers", 0, 4)? } }
+test "recorded vanilla carvers, part 2" { provide { std.sys.Host } { surface_share("carvers", 1, 4)? } }
+test "recorded vanilla carvers, part 3" { provide { std.sys.Host } { surface_share("carvers", 2, 4)? } }
+test "recorded vanilla carvers, part 4" { provide { std.sys.Host } { surface_share("carvers", 3, 4)? } }

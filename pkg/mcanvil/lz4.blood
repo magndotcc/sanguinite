@@ -1,0 +1,181 @@
+// LZ4 blocks and the XXH32 checksum, from their public descriptions (lz4_Block_format.md and
+// xxhash_spec.md).
+namespace mcanvil
+
+priv const XXH_1: u32 = 2654435761
+priv const XXH_2: u32 = 2246822519
+priv const XXH_3: u32 = 3266489917
+priv const XXH_4: u32 = 668265263
+priv const XXH_5: u32 = 374761393
+
+@inline
+priv fn rotl32(x: u32, r: u32) -> u32 { (x << r) | (x >> (32 - r)) }
+
+@overflow(wrap)
+@inline
+priv fn xxh_round(v: u32, lane: u32) -> u32 { rotl32(v + lane * XXH_2, 13) * XXH_1 }
+
+/// XXH32 of `data`.
+@overflow(wrap)
+pub fn xxh32(data: [u8], seed: u32) -> u32 {
+    let n = data.len()
+    let at: u64 = 0
+    let h: u32 = seed + XXH_5
+    if n >= 16 {
+        let a = seed + XXH_1 + XXH_2
+        let b = seed + XXH_2
+        let c = seed
+        let d = seed - XXH_1
+        while n - at >= 16 {
+            a = xxh_round(a, std.bytes.load_u32_le(data, at))
+            b = xxh_round(b, std.bytes.load_u32_le(data, at + 4))
+            c = xxh_round(c, std.bytes.load_u32_le(data, at + 8))
+            d = xxh_round(d, std.bytes.load_u32_le(data, at + 12))
+            at += 16
+        }
+        h = rotl32(a, 1) + rotl32(b, 7) + rotl32(c, 12) + rotl32(d, 18)
+    }
+    h = h + n.to_u32()
+    while n - at >= 4 {
+        h = rotl32(h + std.bytes.load_u32_le(data, at) * XXH_3, 17) * XXH_4
+        at += 4
+    }
+    while at < n {
+        h = rotl32(h + data[at].to_u32() * XXH_5, 11) * XXH_1
+        at += 1
+    }
+    h = (h ^ (h >> 15)) * XXH_2
+    h = (h ^ (h >> 13)) * XXH_3
+    h ^ (h >> 16)
+}
+
+/// Unpacks one block that must give exactly `original` bytes, appending them to `out`. False if
+/// it doesn't; `out` may then hold part of it.
+priv fn unpack_lz4_block(src: [u8], original: u64, mut out: Vec<u8>) -> bool {
+    let n = src.len()
+    let base = out.len()
+    let end = base + original
+    let at: u64 = 0
+    loop {
+        if at >= n { return false }
+        let token = src[at]
+        at += 1
+        let literals = (token >> 4).to_u64()
+        if literals == 15 {
+            loop {
+                if at >= n { return false }
+                let more = src[at]
+                at += 1
+                literals += more.to_u64()
+                if more != 255 { break }
+            }
+        }
+        if literals > n - at || literals > end - out.len() { return false }
+        out.push_bytes(src[at..at + literals])
+        at += literals
+        // The last sequence has only literals.
+        if at == n { return out.len() == end }
+        if n - at < 2 { return false }
+        let offset = std.bytes.load_u16_le(src, at).to_u64()
+        at += 2
+        let length = (token & 15).to_u64() + 4
+        if length == 19 {
+            loop {
+                if at >= n { return false }
+                let more = src[at]
+                at += 1
+                length += more.to_u64()
+                if more != 255 { break }
+            }
+        }
+        if offset == 0 || offset > out.len() - base || length > end - out.len() { return false }
+        let from = out.len() - offset
+        let start = out.len()
+        out.resize_u8(start + length, 0)
+        // The match may run into what it makes itself: all from `from` on repeats, so each piece
+        // can be as long as what is there already.
+        let made: u64 = 0
+        while made < length {
+            let piece = std.num.min(length - made, offset + made)
+            out.copy_within(start + made, from, piece)
+            made += piece
+        }
+    }
+}
+
+priv const LZ4_HASH_BITS: u32 = 13
+/// The format's own rules: a match is at least 4 bytes, starts 12 or more before the block's end
+/// and leaves its last 5 bytes alone.
+priv const LZ4_MATCH_START: u64 = 12
+priv const LZ4_LAST_LITERALS: u64 = 5
+
+/// Working memory for [`pack_lz4_block`].
+priv struct Lz4Table {
+    /// Where in the block each hash was last seen, plus 1.
+    seen: Vec<u32>,
+}
+
+priv fn new_lz4_table() -> Lz4Table { Lz4Table { seen: Vec.filled(1u64 << LZ4_HASH_BITS.to_u64(), 0u32) } }
+
+@overflow(wrap)
+@inline
+priv fn lz4_hash(four: u32) -> u64 { ((four * 2654435761u32) >> (32 - LZ4_HASH_BITS)).to_u64() }
+
+/// Packs a block of at most 64 KiB, appending it to `out`.
+priv fn pack_lz4_block(src: [u8], mut table: Lz4Table, mut out: Vec<u8>) {
+    let n = src.len()
+    for i in 0..table.seen.len() { table.seen[i] = 0 }
+    let anchor: u64 = 0
+    let at: u64 = 0
+    // Data that doesn't repeat is stepped over faster and faster.
+    let misses: u64 = 0
+    while n >= LZ4_MATCH_START && at <= n - LZ4_MATCH_START {
+        let four = std.bytes.load_u32_le(src, at)
+        let slot = lz4_hash(four)
+        let from = table.seen[slot].to_u64()
+        table.seen[slot] = (at + 1).to_u32()
+        if from == 0 || at + 1 - from > 65535 || std.bytes.load_u32_le(src, from - 1) != four {
+            misses += 1
+            at += 1 + (misses >> 6)
+            continue
+        }
+        misses = 0
+        let match_at = from - 1
+        while at > anchor && match_at > 0 && src[at - 1] == src[match_at - 1] {
+            at -= 1
+            match_at -= 1
+        }
+        let length: u64 = 4
+        let most = n - LZ4_LAST_LITERALS - at
+        while length + 8 <= most && std.bytes.load_u64_le(src, at + length) == std.bytes.load_u64_le(src, match_at + length) { length += 8 }
+        while length < most && src[at + length] == src[match_at + length] { length += 1 }
+        put_lz4_sequence(src[anchor..at], at - match_at, length, mut out)
+        at += length
+        anchor = at
+    }
+    let rest = src[anchor..]
+    out.push(lz4_nibble(rest.len()) << 4)
+    put_lz4_length(rest.len(), mut out)
+    out.push_bytes(rest)
+}
+
+priv fn put_lz4_sequence(literals: [u8], offset: u64, length: u64, mut out: Vec<u8>) {
+    out.push((lz4_nibble(literals.len()) << 4) | lz4_nibble(length - 4))
+    put_lz4_length(literals.len(), mut out)
+    out.push_bytes(literals)
+    out.push_u16_le(offset.to_u16())
+    put_lz4_length(length - 4, mut out)
+}
+
+priv fn lz4_nibble(n: u64) -> u8 { std.num.min(n, 15).to_u8() }
+
+/// The bytes a length of 15 or more goes on in.
+priv fn put_lz4_length(n: u64, mut out: Vec<u8>) {
+    if n < 15 { return }
+    let left = n - 15
+    while left >= 255 {
+        out.push(255)
+        left -= 255
+    }
+    out.push(left.to_u8())
+}

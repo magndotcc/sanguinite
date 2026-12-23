@@ -1,0 +1,825 @@
+// Cave features: dripstone, icicles and sulfur spikes, geodes, crevasses, root systems and dungeons.
+namespace mcfeat
+
+/// The blocks a speleothem is made of.
+pub struct SpikeBlocks {
+    base: u32,
+    /// The block of its points, `NO_BLOCK` for the large ones.
+    point: u32,
+    replace: BlockSet,
+}
+
+fn read_spike_blocks(mut c: Reader, node: std.json.DocNode, pointed: bool) -> SpikeBlocks fails { mcgen.Unreadable } {
+    let base = c.b.block(read_state(c, mcgen.field_of(node, "base_block")?)?)
+    let point = if pointed { c.b.block(read_state(c, mcgen.field_of(node, "pointed_block")?)?) } else { mcblock.NO_BLOCK }
+    SpikeBlocks { base, point, replace: read_block_set(mut c, mcgen.field_of(node, "replaceable_blocks")?)? }
+}
+
+/// `SpeleothemUtils.isBase`.
+fn SpikeBlocks.roots(q: SpikeBlocks, b: mcblock.Blocks, state: u32) -> bool { b.of(state, q.base) || q.replace.has(b.block(state)) }
+
+/// `placeBaseBlockIfPossible`.
+fn put_spike_base(mut d: Decorator, q: SpikeBlocks, p: mcblock.Pos) -> bool {
+    if !q.replace.has(d.l.b.block(d.at(p))) { return false }
+    d.put2(p, d.l.b.dflt(q.base))
+    true
+}
+
+// `SpeleothemThickness` by index.
+const SPIKE_TIP_MERGE: u32 = 0
+const SPIKE_TIP: u32 = 1
+const SPIKE_FRUSTUM: u32 = 2
+const SPIKE_MIDDLE: u32 = 3
+const SPIKE_BASE: u32 = 4
+
+/// `growSpeleothem`: a spike from its base to its tip. `attached` marks the base of an icicle.
+priv fn grow_spike(mut d: Decorator, q: SpikeBlocks, start: mcblock.Pos, dir: u8, height: i32, merged: bool, attached: bool) {
+    if !q.roots(d.l.b, d.at(start.at(mcblock.opposite(dir)))) { return }
+    let p = start
+    let left = height
+    while left > 0 {
+        let thick = if left == 2 {
+            SPIKE_FRUSTUM
+        } else if left == 1 {
+            if merged { SPIKE_TIP_MERGE } else { SPIKE_TIP }
+        } else if left == height {
+            SPIKE_BASE
+        } else {
+            SPIKE_MIDDLE
+        }
+        let state = d.l.b.with_dir(d.l.b.dflt(q.point), mcblock.P_VERTICAL_DIRECTION, dir)
+        state = d.l.b.with_ix(state, mcblock.P_THICKNESS, thick)
+        if attached && left == height { state = d.l.b.with(state, mcblock.P_ATTACHED, true) }
+        state = d.wet_as(p, state)
+        d.put2(p, state)
+        p = p.at(dir)
+        left -= 1
+    }
+}
+
+/// `speleothem`.
+pub struct Speleothem {
+    blocks: SpikeBlocks,
+    taller: f32,
+    spread: f32,
+    spread2: f32,
+    spread3: f32,
+}
+
+fn chance_or(node: std.json.DocNode, key: str, other: f32) -> f32 fails { mcgen.Unreadable } {
+    if node.get(key) is .Some(v) { mcgen.read_f32_in(v, 0.0, 1.0)? } else { other }
+}
+
+fn read_speleothem(mut c: Reader, node: std.json.DocNode) -> Speleothem fails { mcgen.Unreadable } {
+    Speleothem {
+        blocks: read_spike_blocks(mut c, node, true)?, taller: chance_or(node, "chance_of_taller_generation", 0.2)?,
+        spread: chance_or(node, "chance_of_directional_spread", 0.7)?, spread2: chance_or(node, "chance_of_spread_radius2", 0.5)?,
+        spread3: chance_or(node, "chance_of_spread_radius3", 0.5)?,
+    }
+}
+
+fn place_speleothem(mut d: Decorator, q: Speleothem, p: mcblock.Pos) -> bool {
+    let above = q.blocks.roots(d.l.b, d.at(p.above()))
+    let below = q.blocks.roots(d.l.b, d.at(p.below()))
+    if !above && !below { return false }
+    let tip = if above && below { if d.r.next_bool() { mcblock.DOWN } else { mcblock.UP } } else if above { mcblock.DOWN } else { mcblock.UP }
+    let root = p.at(mcblock.opposite(tip))
+    let _ = put_spike_base(mut d, q.blocks, root)
+    for dir in mcblock.HORIZONTAL {
+        if d.float() > q.spread { continue }
+        let one = root.at(dir)
+        let _ = put_spike_base(mut d, q.blocks, one)
+        if d.float() > q.spread2 { continue }
+        let two = one.at(draw_dir(mut d.r))
+        let _ = put_spike_base(mut d, q.blocks, two)
+        if d.float() > q.spread3 { continue }
+        let three = two.at(draw_dir(mut d.r))
+        let _ = put_spike_base(mut d, q.blocks, three)
+    }
+    let tall = d.float() < q.taller && is_air_or_water(d.l.b, d.at(p.at(tip)))
+    grow_spike(mut d, q.blocks, p, tip, if tall { 2 } else { 1 }, false, false)
+    true
+}
+
+/// `speleothem_cluster`.
+pub struct SpikeCluster {
+    blocks: SpikeBlocks,
+    search: i32,
+    height: mcgen.IntProvider,
+    radius: mcgen.IntProvider,
+    /// How much a stalagmite may differ from its stalactite.
+    differ: i32,
+    deviation: i32,
+    thickness: mcgen.IntProvider,
+    density: mcgen.FloatProvider,
+    wetness: mcgen.FloatProvider,
+    far_chance: f32,
+    edge: i32,
+    bias: i32,
+    /// `floor_and_ceiling`, `floor_only`, `ceiling_only`.
+    mode: u8,
+    attached: bool,
+    in_water: bool,
+}
+
+const CLUSTER_MODES: [str; 3] = ["floor_and_ceiling", "floor_only", "ceiling_only"]
+const BASE_TRANSFORMS: [str; 2] = ["none", "set_attached"]
+
+fn read_spike_cluster(mut c: Reader, node: std.json.DocNode) -> SpikeCluster fails { mcgen.Unreadable } {
+    let mode: u8 = 0
+    let attached = false
+    let in_water = true
+    if node.get("placement_options") is .Some(v) {
+        mode = mcgen.read_name(mcgen.field_of(v, "placement_mode")?, CLUSTER_MODES)?
+        attached = mcgen.read_name(mcgen.field_of(v, "base_block_transformer")?, BASE_TRANSFORMS)? == 1
+        in_water = mcgen.read_bool(mcgen.field_of(v, "allow_water_placement")?)?
+    }
+    SpikeCluster {
+        blocks: read_spike_blocks(mut c, node, true)?, search: mcgen.read_i32_in(mcgen.field_of(node, "floor_to_ceiling_search_range")?, 1, 512)?,
+        height: mcgen.read_int_provider_in(mcgen.field_of(node, "height")?, 1, 128)?, radius: mcgen.read_int_provider_in(mcgen.field_of(node, "radius")?, 1, 128)?,
+        differ: mcgen.read_i32_in(mcgen.field_of(node, "max_stalagmite_stalactite_height_diff")?, 0, 64)?,
+        deviation: mcgen.read_i32_in(mcgen.field_of(node, "height_deviation")?, 1, 64)?,
+        thickness: mcgen.read_int_provider_in(mcgen.field_of(node, "speleothem_block_layer_thickness")?, 0, 128)?,
+        density: mcgen.read_float_provider_in(mcgen.field_of(node, "density")?, 0.0, 2.0)?, wetness: mcgen.read_float_provider_in(mcgen.field_of(node, "wetness")?, 0.0, 2.0)?,
+        far_chance: read_chance(node, "chance_of_speleothem_at_max_distance_from_center")?,
+        edge: mcgen.read_i32_in(mcgen.field_of(node, "max_distance_from_edge_affecting_chance_of_speleothem")?, 1, 64)?,
+        bias: mcgen.read_i32_in(mcgen.field_of(node, "max_distance_from_center_affecting_height_bias")?, 1, 64)?, mode, attached, in_water,
+    }
+}
+
+fn place_spike_cluster(mut d: Decorator, q: SpikeCluster, p: mcblock.Pos) -> bool {
+    if !is_air_or_water(d.l.b, d.at(p)) { return false }
+    let height = draw_int(q.height, mut d.r)
+    let wetness = draw_float(q.wetness, mut d.r)
+    let density = draw_float(q.density, mut d.r)
+    let rx = draw_int(q.radius, mut d.r)
+    let rz = draw_int(q.radius, mut d.r)
+    for dx in 0 - rx..rx + 1 {
+        for dz in 0 - rz..rz + 1 {
+            let edge = min_i32(rx - abs_i32(dx), rz - abs_i32(dz)).to_f32() / q.edge.to_f32()
+            let chance = if edge < 0.0 { q.far_chance } else if edge > 1.0 { 1.0f32 } else { q.far_chance + edge * (1.0f32 - q.far_chance) }
+            cluster_column(mut d, q, p.off(dx, 0, dz), abs_i32(dx) + abs_i32(dz), wetness, chance.to_f64(), height, density)
+        }
+    }
+    true
+}
+
+/// How tall a spike of a cluster wants to be.
+fn cluster_height(mut d: Decorator, q: SpikeCluster, far: i32, density: f32, most: i32) -> i32 {
+    if d.float() > density { return 0 }
+    let part = far.to_f64() / q.bias.to_f64()
+    let top = most.to_f64() / 2.0
+    let mean = if part < 0.0 { top } else if part > 1.0 { 0.0 } else { top + part * (0.0 - top) }
+    draw_normal(mut d.r, mean.to_f32(), q.deviation.to_f32(), 0.0, most.to_f32()).to_i32()
+}
+
+fn put_base_layer(mut d: Decorator, q: SpikeBlocks, start: mcblock.Pos, count: i32, dir: u8) {
+    let p = start
+    for _ in 0..count {
+        if !put_spike_base(mut d, q, p) { return }
+        p = p.at(dir)
+    }
+}
+
+/// `getAvailableSpeleothemHeight`.
+fn free_height(d: Decorator, q: SpikeCluster, start: mcblock.Pos, dir: u8, most: i32) -> i32 {
+    let p = start
+    let n: i32 = 0
+    while n < most && cluster_opens(q, d.l.b, d.at(p)) {
+        n += 1
+        p = p.at(dir)
+    }
+    n
+}
+
+fn cluster_opens(q: SpikeCluster, b: mcblock.Blocks, state: u32) -> bool { if q.in_water { is_air_or_water(b, state) } else { b.air(state) } }
+
+fn at_y(p: mcblock.Pos, y: i32) -> mcblock.Pos { mcblock.pos(p.x, y, p.z) }
+
+fn cluster_column(mut d: Decorator, q: SpikeCluster, p: mcblock.Pos, far: i32, wetness: f32, chance: f64, cluster: i32, density: f32) {
+    let scanned = scan_column(d, p, q.search, if q.in_water { .Empty } else { .Air }, .NotEmpty) ?? return
+    let ceiling: Option<i32> = if q.mode == 1 { .None } else { scanned.ceiling }
+    let floor: Option<i32> = if q.mode == 2 { .None } else { scanned.floor }
+    if ceiling.is_none() && floor.is_none() { return }
+    let pool = d.float() < wetness
+    if pool && floor is .Some(y) {
+        if pool_fits(d, q, at_y(p, y)) {
+            floor = .Some(y - 1)
+            d.put2(at_y(p, y), d.l.b.dflt(mcblock.B_WATER))
+        }
+    }
+    // `getMaxHeightForThisColumn`.
+    let most = cluster
+    if q.mode != 0 {
+        if scanned.height() is .Some(h) { most = min_i32(cluster, h) }
+    }
+    let down = d.r.next_f64() < chance
+    let hanging: i32 = 0
+    if down && ceiling is .Some(y) {
+        if !d.has(at_y(p, y), mcblock.B_LAVA) {
+            let thick = draw_int(q.thickness, mut d.r)
+            put_base_layer(mut d, q.blocks, at_y(p, y), thick, mcblock.UP)
+            let limit = most
+            if q.mode == 0 && floor is .Some(f) { limit = min_i32(cluster, y - f) }
+            hanging = cluster_height(mut d, q, far, density, limit)
+        }
+    }
+    let up = d.r.next_f64() < chance
+    let standing: i32 = 0
+    if up && floor is .Some(y) {
+        if !d.has(at_y(p, y), mcblock.B_LAVA) {
+            let thick = draw_int(q.thickness, mut d.r)
+            put_base_layer(mut d, q.blocks, at_y(p, y), thick, mcblock.DOWN)
+            if ceiling.is_some() {
+                standing = max_i32(0, hanging + draw_between(mut d.r, 0 - q.differ, q.differ))
+            } else {
+                standing = cluster_height(mut d, q, far, density, most)
+            }
+        }
+    }
+    let gap: i32 = -1
+    if ceiling is .Some(c) {
+        if floor is .Some(f) {
+            gap = c - f - 1
+            if c - hanging <= f + standing {
+                let lowest = max_i32(c - hanging, f + 1)
+                let highest = min_i32(f + standing, c - 1)
+                let bottom = draw_between(mut d.r, lowest, highest + 1)
+                hanging = c - bottom
+                standing = bottom - 1 - f
+            }
+        }
+        hanging = free_height(d, q, at_y(p, c - 1), mcblock.DOWN, hanging)
+    }
+    if floor is .Some(f) { standing = free_height(d, q, at_y(p, f + 1), mcblock.UP, standing) }
+    let merge = d.r.next_bool() && hanging > 0 && standing > 0 && hanging + standing == gap
+    if ceiling is .Some(c) { grow_spike(mut d, q.blocks, at_y(p, c - 1), mcblock.DOWN, hanging, merge, q.attached) }
+    if floor is .Some(f) { grow_spike(mut d, q.blocks, at_y(p, f + 1), mcblock.UP, standing, merge, q.attached) }
+}
+
+/// `canPlacePool`.
+fn pool_fits(d: Decorator, q: SpikeCluster, p: mcblock.Pos) -> bool {
+    let block = d.l.b.block(d.at(p))
+    if block == mcblock.B_WATER || block == q.blocks.base || block == q.blocks.point { return false }
+    if mcblock.is_water(d.l.b.fluid(d.at(p.above()))) { return false }
+    for dir in mcblock.HORIZONTAL {
+        if !holds_water(d, p.at(dir)) { return false }
+    }
+    holds_water(d, p.below())
+}
+
+fn holds_water(d: Decorator, p: mcblock.Pos) -> bool {
+    let state = d.at(p)
+    d.l.b.tag(state, mcblock.T_BASE_STONE_OVERWORLD) || mcblock.is_water(d.l.b.fluid(state))
+}
+
+/// `large_speleothem`.
+pub struct LargeSpeleothem {
+    blocks: SpikeBlocks,
+    search: i32,
+    radius: mcgen.IntProvider,
+    scale: mcgen.FloatProvider,
+    ratio: f32,
+    down_bluntness: mcgen.FloatProvider,
+    up_bluntness: mcgen.FloatProvider,
+    wind: mcgen.FloatProvider,
+    wind_radius: i32,
+    wind_bluntness: f32,
+}
+
+fn read_large_speleothem(mut c: Reader, node: std.json.DocNode) -> LargeSpeleothem fails { mcgen.Unreadable } {
+    LargeSpeleothem {
+        blocks: read_spike_blocks(mut c, node, false)?,
+        search: if node.get("floor_to_ceiling_search_range") is .Some(v) { mcgen.read_i32_in(v, 1, 512)? } else { 30 },
+        radius: mcgen.read_int_provider_in(mcgen.field_of(node, "column_radius")?, 1, 16)?, scale: mcgen.read_float_provider_in(mcgen.field_of(node, "height_scale")?, 0.0, 20.0)?,
+        ratio: mcgen.read_f32_in(mcgen.field_of(node, "max_column_radius_to_cave_height_ratio")?, 0.1, 1.0)?,
+        down_bluntness: mcgen.read_float_provider_in(mcgen.field_of(node, "stalactite_bluntness")?, 0.1, 10.0)?,
+        up_bluntness: mcgen.read_float_provider_in(mcgen.field_of(node, "stalagmite_bluntness")?, 0.1, 10.0)?,
+        wind: mcgen.read_float_provider_in(mcgen.field_of(node, "wind_speed")?, 0.0, 2.0)?,
+        wind_radius: mcgen.read_i32_in(mcgen.field_of(node, "min_radius_for_wind")?, 0, 100)?,
+        wind_bluntness: mcgen.read_f32_in(mcgen.field_of(node, "min_bluntness_for_wind")?, 0.0, 5.0)?,
+    }
+}
+
+/// One half of a large column.
+@derive(Copy)
+struct LargeSpike {
+    root: mcblock.Pos,
+    up: bool,
+    radius: i32,
+    bluntness: f64,
+    scale: f64,
+}
+
+/// `WindOffsetter`: how far columns bend.
+@derive(Copy)
+struct Wind {
+    y: i32 = 0,
+    x: f64 = 0.0,
+    z: f64 = 0.0,
+    most: i32 = 0,
+}
+
+fn Wind.bend(w: Wind, p: mcblock.Pos) -> mcblock.Pos {
+    if w.most == 0 { return p }
+    let dy = (w.y - p.y).to_f64()
+    p.off(clamp_i32((w.x * dy).floor().to_i32(), 0 - w.most, w.most), 0, clamp_i32((w.z * dy).floor().to_i32(), 0 - w.most, w.most))
+}
+
+/// `LargeSpeleothem.getHeightAtRadius`.
+fn LargeSpike.height_at(s: LargeSpike, far: f32) -> i32 { speleothem_height(far.to_f64(), s.radius.to_f64(), s.scale, s.bluntness).to_i32() }
+
+/// `moveBackUntilBaseIsInsideStoneAndShrinkRadiusIfNecessary`.
+fn LargeSpike.settle(mut s: LargeSpike, d: Decorator, wind: Wind) -> bool {
+    while s.radius > 1 {
+        let root = s.root
+        let tries = min_i32(10, s.height_at(0.0))
+        for _ in 0..tries {
+            if d.has(root, mcblock.B_LAVA) { return false }
+            if in_stone(d, wind.bend(root), s.radius) {
+                s.root = root
+                return true
+            }
+            root = if s.up { root.below() } else { root.above() }
+        }
+        s.radius = s.radius / 2
+    }
+    false
+}
+
+fn is_open(d: Decorator, p: mcblock.Pos) -> bool {
+    let state = d.at(p)
+    is_air_or_water(d.l.b, state) || d.l.b.of(state, mcblock.B_LAVA)
+}
+
+/// `isCircleMostlyEmbeddedInStone`.
+fn in_stone(d: Decorator, p: mcblock.Pos, radius: i32) -> bool {
+    if is_open(d, p) { return false }
+    let r = radius.to_f32()
+    let step = 6.0f32 / r
+    let angle: f32 = 0.0
+    while angle < 6.2831855f32 {
+        let dx = (mcgen.mth_cos(angle.to_f64()) * r).to_i32()
+        let dz = (mcgen.mth_sin(angle.to_f64()) * r).to_i32()
+        if is_open(d, p.off(dx, 0, dz)) { return false }
+        angle += step
+    }
+    true
+}
+
+fn place_large_spike(mut d: Decorator, s: LargeSpike, base: u32, wind: Wind) {
+    let r = s.radius
+    for dx in 0 - r..r + 1 {
+        for dz in 0 - r..r + 1 {
+            let far = (dx * dx + dz * dz).to_f64().sqrt().to_f32()
+            if far > r.to_f32() { continue }
+            let height = s.height_at(far)
+            if height <= 0 { continue }
+            if d.float().to_f64() < 0.2 { height = (height.to_f32() * draw_f32_between(mut d.r, 0.8, 1.0)).to_i32() }
+            let p = s.root.off(dx, 0, dz)
+            let left_stone = false
+            let top = if s.up { d.l.w.height_at(WORLD_SURFACE_WG, p.x, p.z) } else { i32.MAX }
+            let i: i32 = 0
+            while i < height && p.y < top {
+                let bent = wind.bend(p)
+                if is_open(d, bent) {
+                    left_stone = true
+                    d.put2(bent, d.l.b.dflt(base))
+                } else if left_stone && d.tagged(bent, mcblock.T_BASE_STONE_OVERWORLD) {
+                    break
+                }
+                p = if s.up { p.above() } else { p.below() }
+                i += 1
+            }
+        }
+    }
+}
+
+fn place_large_speleothem(mut d: Decorator, q: LargeSpeleothem, p: mcblock.Pos) -> bool {
+    if !is_air_or_water(d.l.b, d.at(p)) { return false }
+    let floor = spike_edge(d, q, p, mcblock.DOWN) ?? return false
+    let ceiling = spike_edge(d, q, p, mcblock.UP) ?? return false
+    let gap = ceiling - floor - 1
+    if gap < 4 { return false }
+    let bounds = q.radius.bounds()
+    let most = clamp_i32((gap.to_f32() * q.ratio).to_i32(), bounds.min, bounds.max)
+    let radius = draw_between(mut d.r, bounds.min, most)
+    let down_blunt = draw_float(q.down_bluntness, mut d.r).to_f64()
+    let hanging = LargeSpike { root: at_y(p, ceiling - 1), up: false, radius, bluntness: down_blunt, scale: draw_float(q.scale, mut d.r).to_f64() }
+    let up_blunt = draw_float(q.up_bluntness, mut d.r).to_f64()
+    let standing = LargeSpike { root: at_y(p, floor + 1), up: true, radius, bluntness: up_blunt, scale: draw_float(q.scale, mut d.r).to_f64() }
+    let wind = Wind {}
+    let least = q.wind_bluntness.to_f64()
+    if radius >= q.wind_radius && down_blunt >= least && up_blunt >= least {
+        let speed = draw_float(q.wind, mut d.r)
+        let angle = draw_f32_between(mut d.r, 0.0, FLOAT_PI).to_f64()
+        wind = Wind { y: p.y, x: (mcgen.mth_cos(angle) * speed).to_f64(), z: (mcgen.mth_sin(angle) * speed).to_f64(), most: 16 - radius }
+    }
+    let hangs = hanging.settle(d, wind)
+    let stands = standing.settle(d, wind)
+    if hangs { place_large_spike(mut d, hanging, q.blocks.base, wind) }
+    if stands { place_large_spike(mut d, standing, q.blocks.base, wind) }
+    true
+}
+
+/// `Column.scan` for a large column: the first stone or lava one way.
+fn spike_edge(d: Decorator, q: LargeSpeleothem, p: mcblock.Pos, dir: u8) -> Option<i32> {
+    let here = p
+    let i: i32 = 1
+    while i < q.search && is_air_or_water(d.l.b, d.at(here)) {
+        here = here.at(dir)
+        i += 1
+    }
+    let state = d.at(here)
+    if q.blocks.roots(d.l.b, state) || d.l.b.of(state, mcblock.B_LAVA) { .Some(here.y) } else { .None }
+}
+
+/// `geode`.
+pub struct Geode {
+    /// Filling, inner, other inner, middle and outer layer.
+    layers: Vec<Provider>,
+    crystals: Vec<u32>,
+    keep: BlockSet,
+    invalid: BlockSet,
+    /// `1 / sqrt` sizes: filling, inner, middle, outer.
+    sizes: [f64; 4],
+    crack_chance: f64,
+    crack_size: f64,
+    crack_offset: i32,
+    crystal_chance: f64,
+    other_chance: f64,
+    only_other: bool,
+    wall: mcgen.IntProvider,
+    points: mcgen.IntProvider,
+    point_offset: mcgen.IntProvider,
+    low: i32,
+    high: i32,
+    noise: f64,
+    most_invalid: i32,
+}
+
+fn f64_or(node: std.json.DocNode, key: str, other: f64, low: f64, high: f64) -> f64 fails { mcgen.Unreadable } {
+    let v = if node.get(key) is .Some(n) { mcgen.read_f64(n)? } else { other }
+    if !(v >= low && v <= high) { return unread("`$key` is outside of $low to $high")? }
+    v
+}
+
+const GEODE_LAYERS: [str; 5] = ["filling_provider", "inner_layer_provider", "alternate_inner_layer_provider", "middle_layer_provider", "outer_layer_provider"]
+
+fn read_geode(mut c: Reader, node: std.json.DocNode) -> Geode fails { mcgen.Unreadable } {
+    let blocks = mcgen.field_of(node, "blocks")?
+    let sizes = mcgen.field_of(node, "layers")?
+    let crack = mcgen.field_of(node, "crack")?
+    let layers: Vec<Provider> = []
+    for name in GEODE_LAYERS { layers.push(read_provider(mut c, mcgen.field_of(blocks, name)?)?) }
+    Geode {
+        layers, crystals: read_states(c, blocks, "inner_placements")?, keep: read_block_set(mut c, mcgen.field_of(blocks, "cannot_replace")?)?,
+        invalid: read_block_set(mut c, mcgen.field_of(blocks, "invalid_blocks")?)?,
+        sizes: [
+            f64_or(sizes, "filling", 1.7, 0.01, 50.0)?, f64_or(sizes, "inner_layer", 2.2, 0.01, 50.0)?, f64_or(sizes, "middle_layer", 3.2, 0.01, 50.0)?,
+            f64_or(sizes, "outer_layer", 4.2, 0.01, 50.0)?,
+        ],
+        crack_chance: f64_or(crack, "generate_crack_chance", 1.0, 0.0, 1.0)?, crack_size: f64_or(crack, "base_crack_size", 2.0, 0.0, 5.0)?,
+        crack_offset: if crack.get("crack_point_offset") is .Some(v) { mcgen.read_i32_in(v, 0, 10)? } else { 2 },
+        crystal_chance: f64_or(node, "use_potential_placements_chance", 0.35, 0.0, 1.0)?, other_chance: f64_or(node, "use_alternate_layer0_chance", 0.0, 0.0, 1.0)?,
+        only_other: bool_or(node, "placements_require_layer0_alternate", true)?,
+        wall: if node.get("outer_wall_distance") is .Some(v) { mcgen.read_int_provider_in(v, 1, 20)? } else { .Uniform(4, 5) },
+        points: if node.get("distribution_points") is .Some(v) { mcgen.read_int_provider_in(v, 1, 20)? } else { .Uniform(3, 4) },
+        point_offset: if node.get("point_offset") is .Some(v) { mcgen.read_int_provider_in(v, 0, 10)? } else { .Uniform(1, 2) },
+        low: int_or(node, "min_gen_offset", -16)?, high: int_or(node, "max_gen_offset", 16)?, noise: f64_or(node, "noise_multiplier", 0.05, 0.0, 1.0)?,
+        most_invalid: mcgen.read_i32(mcgen.field_of(node, "invalid_blocks_threshold")?)?,
+    }
+}
+
+/// The noise of geodes, which depends on the world's seed only.
+fn geode_noise(seed: u64) -> mcgen.Stack {
+    let random = mcgen.AnyRandom.of(true, seed)
+    // `NormalNoise.createParity(-4, 1.0)`: the amplitude that undoes the new way of normalising for one octave.
+    let third: f64 = 0.3333333333333333
+    let layer: f64 = 0.2702247831245211
+    let new = third / ((layer * layer).sqrt() * 1.4142135623730951)
+    let old = 0.5 * third / (0.1 * (1.0 + 1.0))
+    let parameters = mcgen.NoiseParameters { base_amplitude: old / new, base_octave: -4, octave_count: 1, normalize: .Enabled, modifiers: [] }
+    mcgen.NormalNoise.new(parameters).create(mut random)
+}
+
+/// `safeSetBlock`, for a geode's blocks.
+fn put_geode(mut d: Decorator, q: Geode, p: mcblock.Pos, state: u32) {
+    if !q.keep.has(d.l.b.block(d.at(p))) { d.put2(p, state) }
+}
+
+fn put_layer(mut d: Decorator, q: Geode, layer: u64, p: mcblock.Pos) {
+    let state = pick(q.layers[layer], mut d, p)
+    put_geode(mut d, q, p, state)
+}
+
+fn place_geode(mut d: Decorator, q: Geode, p: mcblock.Pos) -> bool {
+    let points: [mcblock.Pos; 20] = [mcblock.pos(0, 0, 0); 20]
+    let extra: [f64; 20] = [0.0; 20]
+    let count = draw_int(q.points, mut d.r)
+    let n = count.to_u64()
+    let adjust = count.to_f64() / q.wall.bounds().max.to_f64()
+    let inner_air = 1.0 / q.sizes[0].sqrt()
+    let inner = 1.0 / (q.sizes[1] + adjust).sqrt()
+    let middle = 1.0 / (q.sizes[2] + adjust).sqrt()
+    let outer = 1.0 / (q.sizes[3] + adjust).sqrt()
+    let crack = 1.0 / (q.crack_size + d.r.next_f64() / 2.0 + (if count > 3 { adjust } else { 0.0 })).sqrt()
+    let cracked = d.float().to_f64() < q.crack_chance
+    let invalid: i32 = 0
+    for i in 0..n {
+        let x = draw_int(q.wall, mut d.r)
+        let y = draw_int(q.wall, mut d.r)
+        let here = p.off(x, y, draw_int(q.wall, mut d.r))
+        let state = d.at(here)
+        if d.l.b.air(state) || q.invalid.has(d.l.b.block(state)) {
+            invalid += 1
+            if invalid > q.most_invalid { return false }
+        }
+        points[i] = here
+        extra[i] = draw_int(q.point_offset, mut d.r).to_f64()
+    }
+    let cx = p.x
+    let cz = p.z
+    if cracked {
+        let way = d.int(4)
+        let far = count * 2 + 1
+        if way == 0 || way == 2 { cx += far }
+        if way == 1 || way == 2 { cz += far }
+    }
+    let crystals: Vec<mcblock.Pos> = []
+    let air = d.l.b.dflt(mcblock.B_AIR)
+    let noise = std.mem.replace(mut d.geode_noise, .None) ?? geode_noise(d.l.w.seed)
+    for z in p.z + q.low..p.z + q.high + 1 {
+        for y in p.y + q.low..p.y + q.high + 1 {
+            for x in p.x + q.low..p.x + q.high + 1 {
+                let wave = noise.get(x.to_f64(), y.to_f64(), z.to_f64()).to_f64() * q.noise
+                let here = mcblock.pos(x, y, z)
+                let shell = 0.0
+                for i in 0..n { shell += 1.0 / (distance_squared(here, points[i]) + extra[i]).sqrt() + wave }
+                if shell < outer { continue }
+                if shell >= inner_air {
+                    put_layer(mut d, q, 0, here)
+                    continue
+                }
+                if cracked {
+                    let near = 0.0
+                    for dy in [7i32, 5, 1] { near += 1.0 / (distance_squared(here, mcblock.pos(cx, p.y + dy, cz)) + q.crack_offset.to_f64()).sqrt() + wave }
+                    if near >= crack {
+                        put_geode(mut d, q, here, air)
+                        for dir in 0u8..6 {
+                            let beside = here.at(dir)
+                            d.l.w.tick_fluid(beside, fluid_registry_id(d.l.b.fluid(d.at(beside))))
+                        }
+                        continue
+                    }
+                }
+                if shell >= inner {
+                    let other = d.float().to_f64() < q.other_chance
+                    put_layer(mut d, q, if other { 2 } else { 1 }, here)
+                    if (!q.only_other || other) && d.float().to_f64() < q.crystal_chance { crystals.push(here) }
+                } else {
+                    put_layer(mut d, q, if shell >= middle { 3 } else { 4 }, here)
+                }
+            }
+        }
+    }
+    d.geode_noise = .Some(noise)
+    for here in crystals {
+        let state = q.crystals[d.int(q.crystals.len().to_i32()).to_u64()]
+        for dir in 0u8..6 {
+            state = d.l.b.with_dir(state, mcblock.P_FACING, dir)
+            let beside = here.at(dir)
+            let old = d.at(beside)
+            let fluid = d.l.b.fluid(old)
+            state = d.l.b.with(state, mcblock.P_WATERLOGGED, mcblock.fluid_id(fluid) != 0 && mcblock.fluid_is_source(fluid))
+            if d.l.b.air(old) || d.l.b.of(old, mcblock.B_WATER) && mcblock.fluid_amount(fluid) == 8 {
+                put_geode(mut d, q, beside, state)
+                break
+            }
+        }
+    }
+    true
+}
+
+/// `root_system`.
+pub struct RootSystem {
+    tree: Vec<Placed>,
+    space: i32,
+    level_far: i32,
+    level_differ: i32,
+    radius: i32,
+    replace: BlockSet,
+    root: Provider,
+    attempts: i32,
+    height: i32,
+    hang_radius: i32,
+    hang_span: i32,
+    hanging: Provider,
+    hang_attempts: i32,
+    water: i32,
+    allowed: Predicate,
+}
+
+fn read_bounded(node: std.json.DocNode, key: str, low: i32, high: i32) -> i32 fails { mcgen.Unreadable } { mcgen.read_i32_in(mcgen.field_of(node, key)?, low, high)? }
+
+fn read_root_system(mut c: Reader, node: std.json.DocNode) -> RootSystem fails { mcgen.Unreadable } {
+    RootSystem {
+        tree: [read_placed(mut c, mcgen.field_of(node, "feature")?)?], space: read_bounded(node, "required_vertical_space_for_tree", 1, 64)?,
+        level_far: read_bounded(node, "level_test_distance", 0, 16)?, level_differ: read_bounded(node, "max_level_deviation", 0, 64)?,
+        radius: read_bounded(node, "root_radius", 1, 64)?, replace: read_block_set(mut c, mcgen.field_of(node, "root_replaceable")?)?,
+        root: read_provider(mut c, mcgen.field_of(node, "root_state_provider")?)?, attempts: read_bounded(node, "root_placement_attempts", 1, 256)?,
+        height: read_bounded(node, "root_column_max_height", 1, 4096)?, hang_radius: read_bounded(node, "hanging_root_radius", 1, 64)?,
+        hang_span: read_bounded(node, "hanging_roots_vertical_span", 1, 16)?, hanging: read_provider(mut c, mcgen.field_of(node, "hanging_root_state_provider")?)?,
+        hang_attempts: read_bounded(node, "hanging_root_placement_attempts", 1, 256)?, water: read_bounded(node, "allowed_vertical_water_for_tree", 1, 64)?,
+        allowed: read_predicate(mut c, mcgen.field_of(node, "allowed_tree_position")?)?,
+    }
+}
+
+/// `nextInt(n) - nextInt(n)`.
+fn draw_off(mut d: Decorator, n: i32) -> i32 {
+    let a = d.int(n)
+    a - d.int(n)
+}
+
+const LEVEL_DIRS: [u8; 4] = [mcblock.SOUTH, mcblock.WEST, mcblock.NORTH, mcblock.EAST]
+
+/// `spaceForTree`.
+fn tree_has_space(d: Decorator, q: RootSystem, p: mcblock.Pos) -> bool {
+    for i in 1..q.space + 1 {
+        let state = d.at(p.off(0, i, 0))
+        if !d.l.b.air(state) && !(i + 1 <= q.water && mcblock.is_water(d.l.b.fluid(state))) { return false }
+    }
+    if q.level_far > 0 {
+        for dir in LEVEL_DIRS {
+            let corner = p.far(dir, q.level_far)
+            if d.empty(corner.off(0, 0 - q.level_differ, 0)) || !d.empty(corner.off(0, q.level_differ, 0)) { return false }
+        }
+    }
+    true
+}
+
+fn place_root_system(f: Features, mut d: Decorator, q: RootSystem, p: mcblock.Pos) -> bool {
+    if !d.empty(p) { return false }
+    let here = p
+    let grown = false
+    for y in 0..q.height {
+        here = here.above()
+        if d.l.w.height_at(WORLD_SURFACE, here.x, here.z) < here.y { break }
+        if !holds(q.allowed, d, here) || !tree_has_space(d, q, here) { continue }
+        let below = d.at(here.below())
+        if mcblock.is_lava(d.l.b.fluid(below)) || !d.l.b.is(below, mcblock.F_SOLID) { break }
+        if place_inner(f, mut d, q.tree[0], here) {
+            for dy in 0..y {
+                for _ in 0..q.attempts {
+                    let x = draw_off(mut d, q.radius)
+                    let root = p.off(x, dy, draw_off(mut d, q.radius))
+                    if q.replace.has(d.l.b.block(d.at(root))) {
+                        let state = pick(q.root, mut d, root)
+                        d.put2(root, state)
+                    }
+                }
+            }
+            grown = true
+            break
+        }
+    }
+    if !grown { return true }
+    for _ in 0..q.hang_attempts {
+        let x = draw_off(mut d, q.hang_radius)
+        let y = draw_off(mut d, q.hang_span)
+        let root = p.off(x, y, draw_off(mut d, q.hang_radius))
+        if !d.empty(root) { continue }
+        let state = pick(q.hanging, mut d, root)
+        if d.survives(state, root) && d.sturdy(root.above(), mcblock.DOWN) { d.put2(root, state) }
+    }
+    true
+}
+
+/// The start of a block entity's data: what every saved one has.
+pub fn block_entity_at_start(id: str, p: mcblock.Pos) -> mcnbt.Compound {
+    let tag = mcnbt.Compound.new()
+    tag.put_string("id", id)
+    tag.put_int("x", p.x)
+    tag.put_int("y", p.y)
+    tag.put_int("z", p.z)
+    tag.put_compound("components", mcnbt.Compound.new())
+    tag
+}
+
+/// `RandomizableContainer.setBlockEntityLootTable` for a chest just placed: draws the seed only where the block is there.
+fn put_chest_loot(mut d: Decorator, p: mcblock.Pos, table: str) {
+    if !d.l.w.has_block_entity(p) { return }
+    let tag = block_entity_at_start("minecraft:chest", p)
+    tag.put_string("LootTable", table)
+    let seed = d.r.next_i64()
+    if seed != 0 { tag.put_long("LootTableSeed", seed) }
+    d.l.w.set_block_entity(p, tag)
+}
+
+/// `StructurePiece.reorient` for a chest: its back to the wall.
+pub fn reorient_chest(d: Decorator, p: mcblock.Pos, state: u32) -> u32 {
+    let wall = mcblock.NO_DIR
+    for dir in mcblock.HORIZONTAL {
+        let near = d.at(p.at(dir))
+        if d.l.b.of(near, mcblock.B_CHEST) { return state }
+        if d.l.b.is(near, mcblock.F_SOLID_RENDER) {
+            if wall != mcblock.NO_DIR {
+                wall = mcblock.NO_DIR
+                break
+            }
+            wall = dir
+        }
+    }
+    if wall != mcblock.NO_DIR { return d.l.b.with_dir(state, mcblock.P_FACING, mcblock.opposite(wall)) }
+    let dir = d.l.b.facing(state)
+    if d.l.b.is(d.at(p.at(dir)), mcblock.F_SOLID_RENDER) { dir = mcblock.opposite(dir) }
+    if d.l.b.is(d.at(p.at(dir)), mcblock.F_SOLID_RENDER) { dir = mcblock.clockwise(dir) }
+    if d.l.b.is(d.at(p.at(dir)), mcblock.F_SOLID_RENDER) { dir = mcblock.opposite(dir) }
+    d.l.b.with_dir(state, mcblock.P_FACING, dir)
+}
+
+const DUNGEON_MOBS: [str; 4] = ["minecraft:skeleton", "minecraft:zombie", "minecraft:zombie", "minecraft:spider"]
+
+fn put_dungeon(mut d: Decorator, p: mcblock.Pos, block: u32) {
+    if !d.tagged(p, mcblock.T_FEATURES_CANNOT_REPLACE) { d.put2(p, d.l.b.dflt(block)) }
+}
+
+fn is_solid(d: Decorator, p: mcblock.Pos) -> bool { d.l.b.is(d.at(p), mcblock.F_SOLID) }
+
+fn place_monster_room(mut d: Decorator, p: mcblock.Pos) -> bool {
+    let rx = d.int(2) + 2
+    let rz = d.int(2) + 2
+    let max_x = rx + 1
+    let max_z = rz + 1
+    let holes: i32 = 0
+    for dx in 0 - max_x..max_x + 1 {
+        for dy in -1i32..5 {
+            for dz in 0 - max_z..max_z + 1 {
+                let here = p.off(dx, dy, dz)
+                if (dy == -1 || dy == 4) && !is_solid(d, here) { return false }
+                if dy == 0 && (abs_i32(dx) == max_x || abs_i32(dz) == max_z) && d.empty(here) && d.empty(here.above()) { holes += 1 }
+            }
+        }
+    }
+    if holes < 1 || holes > 5 { return false }
+    for dx in 0 - max_x..max_x + 1 {
+        for up in 0i32..5 {
+            let dy = 3 - up
+            for dz in 0 - max_z..max_z + 1 {
+                let here = p.off(dx, dy, dz)
+                let state = d.at(here)
+                if abs_i32(dx) == max_x || abs_i32(dz) == max_z || dy == -1 {
+                    if here.y >= d.l.w.min_y && !is_solid(d, here.below()) {
+                        d.put2(here, d.l.b.dflt(mcblock.B_CAVE_AIR))
+                    } else if d.l.b.is(state, mcblock.F_SOLID) && !d.l.b.of(state, mcblock.B_CHEST) {
+                        let mossy = dy == -1 && d.int(4) != 0
+                        put_dungeon(mut d, here, if mossy { mcblock.B_MOSSY_COBBLESTONE } else { mcblock.B_COBBLESTONE })
+                    }
+                } else if !d.l.b.of(state, mcblock.B_CHEST) && !d.l.b.of(state, mcblock.B_SPAWNER) {
+                    put_dungeon(mut d, here, mcblock.B_CAVE_AIR)
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let x = d.int(rx * 2 + 1) - rx
+            let here = p.off(x, 0, d.int(rz * 2 + 1) - rz)
+            if !d.empty(here) { continue }
+            let walls: i32 = 0
+            for dir in mcblock.HORIZONTAL {
+                if is_solid(d, here.at(dir)) { walls += 1 }
+            }
+            if walls != 1 { continue }
+            let chest = reorient_chest(d, here, d.l.b.dflt(mcblock.B_CHEST))
+            if !d.tagged(here, mcblock.T_FEATURES_CANNOT_REPLACE) { d.put2(here, chest) }
+            put_chest_loot(mut d, here, "minecraft:chests/simple_dungeon")
+            break
+        }
+    }
+    put_dungeon(mut d, p, mcblock.B_SPAWNER)
+    if d.has(p, mcblock.B_SPAWNER) {
+        let mob = DUNGEON_MOBS[d.int(4).to_u64()]
+        d.l.w.set_block_entity(p, spawner_data(p, mob))
+    }
+    true
+}
+
+/// A new spawner's data for one kind of mob.
+pub fn spawner_data(p: mcblock.Pos, mob: str) -> mcnbt.Compound {
+    let entity = mcnbt.Compound.new()
+    entity.put_string("id", mob)
+    let spawn = mcnbt.Compound.new()
+    spawn.put_compound("entity", entity)
+    let tag = block_entity_at_start("minecraft:mob_spawner", p)
+    tag.put_short("Delay", 20)
+    tag.put_short("MinSpawnDelay", 200)
+    tag.put_short("MaxSpawnDelay", 800)
+    tag.put_short("SpawnCount", 4)
+    tag.put_short("MaxNearbyEntities", 6)
+    tag.put_short("RequiredPlayerRange", 16)
+    tag.put_short("SpawnRange", 4)
+    tag.put_compound("SpawnData", spawn)
+    tag.put_list("SpawnPotentials", [])
+    tag
+}

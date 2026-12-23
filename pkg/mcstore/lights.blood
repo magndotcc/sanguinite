@@ -1,0 +1,129 @@
+// Block and sky light. FORMAT.md, "Light".
+namespace mcstore
+
+/// Tag of a light section whose bytes are stored less its gradient prediction. 0..15: uniform.
+const LIGHT_GRADIENT: u8 = 253
+/// Tag of a light section whose bytes are stored as they are.
+const LIGHT_PLAIN: u8 = 254
+/// Tag of a light section vanilla's save does not hold.
+const LIGHT_ABSENT: u8 = 255
+/// Bytes of one light section.
+const LIGHT_BYTES: u64 = 2048
+/// Bytes of light a prediction looks back: a layer and a row.
+const LIGHT_CONTEXT: u64 = 136
+
+/// Buffers for the light of one chunk.
+struct Lights {
+    /// One section, two cells a byte, after `LIGHT_CONTEXT` zeros.
+    cells: Vec<u8>,
+    /// 2048 bytes for every section that needs them.
+    bytes: Vec<u8>,
+    n: u64,
+    at: u64,
+}
+
+fn Lights.new() -> Lights {
+    Lights { cells: Vec.filled(LIGHT_CONTEXT + LIGHT_BYTES, 0u8), bytes: Vec.new(), n: 0, at: 0 }
+}
+
+fn Lights.begin(mut t: Lights, sections: u64) {
+    if t.bytes.len() < sections * LIGHT_BYTES + 64 {
+        t.bytes.resize_u8(sections * LIGHT_BYTES + 64, 0)
+    }
+    t.n = 0
+    t.at = 0
+}
+
+@overflow(wrap)
+fn nonzero_bytes(v: [u8]) -> u64 {
+    let zero = std.simd.u8x32.splat(0)
+    let n: u64 = 0
+    for i in 0..LIGHT_BYTES / 32 {
+        n += (std.simd.u8x32.load_slice(v, i * 32) == zero).bitmask().popcount().to_u64()
+    }
+    LIGHT_BYTES - n
+}
+
+/// `n + d - nd`, kept between 0 and `top`.
+@inline(always)
+fn slope(n: simd<u8, 32>, d: simd<u8, 32>, nd: simd<u8, 32>, top: simd<u8, 32>) -> simd<u8, 32> {
+    let up = std.simd.u8x32.sat_sub(d, nd)
+    let down = std.simd.u8x32.sat_sub(nd, d)
+    std.simd.u8x32.sat_sub(std.simd.u8x32.min(top, std.simd.u8x32.sat_add(n, up)), down)
+}
+
+/// The low half of each byte.
+const NIBBLES: u64 = 0x0f0f_0f0f_0f0f_0f0f
+
+/// `r` plus the same prediction, for eight cells of a byte each.
+@inline(always)
+@overflow(wrap)
+fn undo_slope(r: u64, n: u64, d: u64, nd: u64) -> u64 {
+    let tops = 0x8080_8080_8080_8080
+    // 0x80 + n + d - nd: no byte borrows from the next.
+    let t = ((n + d) | tops) - nd
+    let positive = t & tops
+    let v = t & (positive - (positive >> 7))
+    let over = (v + 0x7070_7070_7070_7070) & tops
+    (r + ((v | (over - (over >> 7))) & NIBBLES)) & NIBBLES
+}
+
+/// Adds one section and returns its tag. Light falls off by one a block, so a cell is most often
+/// what the slope of its neighbours in the row and the layer before says.
+@overflow(wrap)
+fn Lights.add(mut t: Lights, s: mcworld.LightSection) -> u8 {
+    let .Some(data) = s.bytes_view() else {
+        return s.uniform_level() ?? 0
+    }
+    // Two cells a byte: the cell a row back is 8 bytes back, the layer before 128.
+    t.cells.items.copy_from_slice(LIGHT_CONTEXT, data, 0, LIGHT_BYTES)
+    let to = t.n * LIGHT_BYTES
+    let low = std.simd.u8x32.splat(15)
+    let high = std.simd.u8x32.splat(240)
+    let rest: [u8; 32] = [0u8; 32]
+    for k in 0..64u64 {
+        let i = LIGHT_CONTEXT + k * 32
+        let c = std.simd.u8x32.load_slice(t.cells, i)
+        let n = std.simd.u8x32.load_slice(t.cells, i - 8)
+        let d = std.simd.u8x32.load_slice(t.cells, i - 128)
+        let nd = std.simd.u8x32.load_slice(t.cells, i - 136)
+        // n + d - nd kept in range, for the low cell of each byte and for the high one, which
+        // stays 16 times as large.
+        let p = slope(n & low, d & low, nd & low, low)
+        let q = slope(n & high, d & high, nd & high, high)
+        let r = (std.simd.u8x32.wrapping_sub(c & low, p) & low) | (std.simd.u8x32.wrapping_sub(c & high, q) & high)
+        std.simd.u8x32.store_slice(r, mut rest, 0)
+        t.bytes.items.copy_from_slice(to + k * 32, rest, 0, 32)
+    }
+    t.n += 1
+    if nonzero_bytes(t.bytes.view_of()[to..to + LIGHT_BYTES]) < nonzero_bytes(data) {
+        return LIGHT_GRADIENT
+    }
+    t.bytes.items.copy_from_slice(to, data, 0, LIGHT_BYTES)
+    LIGHT_PLAIN
+}
+
+/// The next section stored with `tag`, plain or gradient.
+@overflow(wrap)
+fn Lights.next(mut t: Lights, tag: u8) -> Option<mcworld.LightSection> {
+    let from = t.at * LIGHT_BYTES
+    t.at += 1
+    let out: Vec<u8> = Vec.filled(LIGHT_BYTES, 0u8)
+    if tag == LIGHT_PLAIN {
+        out.items.copy_from_slice(0, t.bytes, from, LIGHT_BYTES)
+        return mcworld.LightSection.from_bytes(move out)
+    }
+    let n: u64 = 0
+    for k in 0..256u64 {
+        let i = LIGHT_CONTEXT + k * 8
+        let r = std.bytes.load_u64_le(t.bytes, from + k * 8)
+        let d = std.bytes.load_u64_le(t.cells, i - 128)
+        let nd = std.bytes.load_u64_le(t.cells, i - 136)
+        let lo = undo_slope(r & NIBBLES, n & NIBBLES, d & NIBBLES, nd & NIBBLES)
+        let hi = undo_slope((r >> 4) & NIBBLES, (n >> 4) & NIBBLES, (d >> 4) & NIBBLES, (nd >> 4) & NIBBLES)
+        n = lo | (hi << 4)
+        std.bytes.store_u64_le(mut t.cells.items, i, n)
+        std.bytes.store_u64_le(mut out.items, k * 8, n)
+    }
+    mcworld.LightSection.from_bytes(move out)
+}

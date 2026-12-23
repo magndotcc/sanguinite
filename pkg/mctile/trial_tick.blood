@@ -1,0 +1,384 @@
+// Ported from Calcite (MIT)
+// Trial spawners: they find players, send mobs one after another, and reward who beats them.
+namespace mctile
+
+const TRIAL_INACTIVE: u8 = 0
+const TRIAL_WAITING: u8 = 1
+const TRIAL_BEATEN: u8 = 3
+const TRIAL_EJECTING: u8 = 4
+const TRIAL_COOLDOWN: u8 = 5
+
+/// A trial spawner while it ticks: its data is here and not in its cell.
+struct TrialAtWork {
+    i: u32
+    p: Pos
+    state: u8
+    ominous: bool
+    x: Box<Trial>
+}
+
+fn Tiles.lend_trial(mut t: Tiles, i: u32) -> Box<Trial> {
+    if move std.mem.take(mut t.cells[i.to_u64()].e.data) is .Trial(x) { return move x }
+    Box.new(Trial {})
+}
+
+/// Whether the cell is still a trial spawner that lent its data.
+fn Tiles.is_trial(t: Tiles, i: u32, p: Pos) -> bool { t.holds(i, p) && t.cells[i.to_u64()].e.kind == .TrialSpawner }
+
+/// Puts the data back around a call that may look at it.
+fn trial_state<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, mut w: TrialAtWork, property: str, value: str) {
+    if !t.is_trial(w.i, w.p) { return }
+    let state = with_value(d, t.cells[w.i.to_u64()].e.state, property, value)
+    t.cells[w.i.to_u64()].e.data = .Trial(std.mem.replace(mut w.x, Box.new(Trial {})))
+    let _ = tell_state(mut l, mut t, w.p, state, 3)
+    if t.is_trial(w.i, w.p) { w.x = t.lend_trial(w.i) }
+}
+
+fn trial_changed<L: Level>(mut l: L, mut t: Tiles, mut w: TrialAtWork) {
+    if !t.is_trial(w.i, w.p) { return }
+    t.cells[w.i.to_u64()].e.data = .Trial(std.mem.replace(mut w.x, Box.new(Trial {})))
+    changed_one(mut l, mut t, w.i)
+    if t.is_trial(w.i, w.p) { w.x = t.lend_trial(w.i) }
+}
+
+/// `markUpdated`.
+fn trial_updated<L: Level>(mut l: L, mut t: Tiles, mut w: TrialAtWork) {
+    trial_changed(mut l, mut t, mut w)
+    Level.send(mut l, w.p)
+}
+
+/// The configuration it works by now, made once and kept while it is ominous, or is not.
+fn Trial.lend_active(mut x: Trial, ominous: bool) -> Box<TrialConfig> {
+    if move std.mem.take(mut x.active) is .Some(c) { if x.active_ominous == ominous { return move c } }
+    x.active_ominous = ominous
+    Box.new(if ominous { x.ominous.config() } else { x.normal.config() })
+}
+
+/// `TrialSpawner.tickServer`.
+@overflow(wrap)
+fn tick_trial<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let p = t.cells[i.to_u64()].e.pos
+    let bits = t.facts.bits_of(t.cells[i.to_u64()].e.state)
+    let w = TrialAtWork { i, p, state: (bits >> 8).to_u8(), ominous: (bits & ON) != 0, x: t.lend_trial(i) }
+    let now = Level.time(l)
+    let config = w.x.slot[0].lend_active(w.ominous)
+    if w.x.view().mobs.len() > 0 && untrack_lost(mut l, mut w) { w.x.slot[0].next_mob_at = now + config.view().pause.to_i64() }
+    let (next, rests) = next_trial_state(mut l, d, mut t, mut w, config.view(), now)
+    if w.x.view().active is .None && w.x.view().active_ominous == w.ominous { w.x.slot[0].active = .Some(move config) }
+    if next != w.state {
+        trial_changed(mut l, mut t, mut w)
+        trial_state(mut l, d, mut t, mut w, "trial_spawner_state", TRIAL_STATES[next.to_u64()])
+        rests = false
+    }
+    let mobs = w.x.view().mobs.len()
+    if t.is_trial(i, p) { t.cells[i.to_u64()].e.data = .Trial(std.mem.replace(mut w.x, Box.new(Trial {}))) }
+    if !rests || mobs > 0 { return false }
+    if w.state == TRIAL_INACTIVE { return true }
+    // Until it looks for players again nothing happens to it.
+    let wait = 20 - floor_rem(p.packed().wrapping_add(now), 20)
+    t.alarm(i, now + wait)
+    true
+}
+
+@overflow(wrap)
+fn floor_rem(a: i64, b: i64) -> i64 { ((a % b) + b) % b }
+
+/// Forgets the mobs that died or strayed. Whether there were any.
+fn untrack_lost<L: Level>(mut l: L, mut w: TrialAtWork) -> bool {
+    let any = false
+    for id in set_list(w.x.view().mobs) {
+        if Level.body(mut l, id) is .Some(b) { if b.alive && b.block().square_to(w.p) <= 2209.0 { continue } }
+        any = true
+        let _ = w.x.slot[0].mobs.remove(id)
+    }
+    any
+}
+
+fn Trial.forget_numbers(mut x: Trial) {
+    x.players.clear()
+    x.spawned = 0
+    x.next_mob_at = 0
+    x.cooldown_ends = 0
+}
+
+/// `TrialSpawner.canSpawnInLevel`.
+fn trials_work<L: Level>(l: L, p: Pos) -> bool { Level.asks(l, p, .SpawnersWork) && !Level.asks(l, p, .Peaceful) && Level.asks(l, p, .MobsSpawn) }
+
+/// `getOrCreateNextSpawnData`.
+fn need_next<L: Level>(mut l: L, mut t: Tiles, mut w: TrialAtWork, config: TrialConfig) {
+    if w.x.view().next is .Some(_) { return }
+    w.x.slot[0].next = .Some(if pick(mut l, config.spawns) is .Some(k) { config.spawns[k].value.clone() } else { SpawnData {} })
+    trial_updated(mut l, mut t, mut w)
+}
+
+fn Trial.next_named(x: Trial) -> bool { if x.next is .Some(s) { has_id(s.entity) } else { false } }
+
+/// `TrialSpawnerState.tickAndGetNext`: the next state, and whether nothing else can happen before it looks for players again.
+@overflow(wrap)
+fn next_trial_state<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, mut w: TrialAtWork, config: TrialConfig, now: i64) -> (u8, bool) {
+    let p = w.p
+    match w.state {
+        TRIAL_INACTIVE => {
+            if w.x.view().shown { return (TRIAL_WAITING, false) }
+            need_next(mut l, mut t, mut w, config)
+            if !w.x.view().next_named() { return (TRIAL_INACTIVE, true) }
+            let made: Option<Newborn> = if w.x.view().next is .Some(s) { Level.make_entity(mut l, s.entity, .Shown, .None, false) } else { .None }
+            let new = made ?? return (TRIAL_INACTIVE, true)
+            Level.forget_entity(mut l, new.id)
+            w.x.slot[0].shown = true
+            (TRIAL_WAITING, false)
+        },
+        TRIAL_WAITING => {
+            if !trials_work(l, p) {
+                w.x.slot[0].forget_numbers()
+                return (TRIAL_WAITING, true)
+            }
+            need_next(mut l, mut t, mut w, config)
+            if !w.x.view().next_named() && config.spawns.is_empty() { return (TRIAL_INACTIVE, false) }
+            find_players(mut l, d, mut t, mut w, now)
+            (if w.x.view().players.is_empty() { TRIAL_WAITING } else { TRIAL_ACTIVE }, true)
+        },
+        TRIAL_ACTIVE => {
+            if !trials_work(l, p) {
+                w.x.slot[0].forget_numbers()
+                return (TRIAL_WAITING, false)
+            }
+            need_next(mut l, mut t, mut w, config)
+            if !w.x.view().next_named() && config.spawns.is_empty() { return (TRIAL_INACTIVE, false) }
+            (fight(mut l, d, mut t, mut w, config, now), false)
+        },
+        TRIAL_BEATEN => {
+            let began = w.x.view().cooldown_ends.wrapping_sub(w.x.view().cooldown.to_i64())
+            if now.to_f32() < began.to_f32() + 40.0f32 { return (TRIAL_BEATEN, false) }
+            sound_at(mut l, p, "block.trial_spawner.open_shutter")
+            (TRIAL_EJECTING, false)
+        },
+        TRIAL_EJECTING => {
+            let began = w.x.view().cooldown_ends.wrapping_sub(w.x.view().cooldown.to_i64())
+            if now.wrapping_sub(began).to_f32() % 30.0f32 != 0.0f32 { return (TRIAL_EJECTING, false) }
+            let players = set_list(w.x.view().players)
+            if players.is_empty() {
+                sound_at(mut l, p, "block.trial_spawner.close_shutter")
+                w.x.slot[0].ejecting = .None
+                return (TRIAL_COOLDOWN, false)
+            }
+            if w.x.view().ejecting is .None { if pick(mut l, config.rewards) is .Some(k) { w.x.slot[0].ejecting = .Some(config.rewards[k].value.clone()) } }
+            if w.x.view().ejecting.clone() is .Some(table) {
+                let drops = Level.loot(mut l, table, .None, .None, .None, .Own)
+                for s in drops { throw_up(mut l, p, s) }
+                if drops.len() > 0 { Level.level_event(mut l, 3014, p, 0) }
+            }
+            let _ = w.x.slot[0].players.remove(players[0])
+            (TRIAL_EJECTING, false)
+        },
+        _ => {
+            find_players(mut l, d, mut t, mut w, now)
+            if !w.x.view().players.is_empty() {
+                w.x.slot[0].spawned = 0
+                w.x.slot[0].next_mob_at = 0
+                return (TRIAL_ACTIVE, false)
+            }
+            if now < w.x.view().cooldown_ends { return (TRIAL_COOLDOWN, w.x.view().cooldown_ends - now > 20) }
+            trial_state(mut l, d, mut t, mut w, "ominous", "false")
+            w.ominous = false
+            w.x.slot[0].mobs.clear()
+            w.x.slot[0].next = .None
+            w.x.slot[0].forget_numbers()
+            (TRIAL_WAITING, false)
+        },
+    }
+}
+
+/// How many mobs there are in all, or at once, with so many more players.
+fn mob_count(base: f32, more: f32, players: i32) -> i32 { (base + more * players.to_f32()).to_f64().floor().to_i32() }
+
+@overflow(wrap)
+fn fight<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, mut w: TrialAtWork, config: TrialConfig, now: i64) -> u8 {
+    let count = w.x.view().players.len().to_i32()
+    let more = if count > 1 { count - 1 } else { 0 }
+    find_players(mut l, d, mut t, mut w, now)
+    if w.ominous { drop_ominous_item(mut l, mut w, now) }
+    if w.x.view().spawned >= mob_count(config.total, config.total_more, more) {
+        if w.x.view().mobs.is_empty() {
+            w.x.slot[0].cooldown_ends = now + w.x.view().cooldown.to_i64()
+            w.x.slot[0].spawned = 0
+            w.x.slot[0].next_mob_at = 0
+            return TRIAL_BEATEN
+        }
+    } else if now >= w.x.view().next_mob_at && w.x.view().mobs.len().to_i32() < mob_count(config.at_once, config.at_once_more, more) {
+        if spawn_trial_mob(mut l, mut t, mut w) is .Some(id) {
+            let _ = w.x.slot[0].mobs.insert(id)
+            w.x.slot[0].spawned += 1
+            w.x.slot[0].next_mob_at = now + config.pause.to_i64()
+            if pick(mut l, config.spawns) is .Some(k) {
+                w.x.slot[0].next = .Some(config.spawns[k].value.clone())
+                trial_updated(mut l, mut t, mut w)
+            }
+        }
+    }
+    TRIAL_ACTIVE
+}
+
+/// `TrialSpawner.inLineOfSight`.
+fn in_sight<L: Level>(l: L, from: Vec3, to: Vec3) -> bool {
+    let (at, hit) = Level.clip(l, to, from, true)
+    !hit || at == block_of(from)
+}
+
+/// The players near a block, spectators never (`PlayerDetector`).
+@overflow(wrap)
+fn players_near<L: Level>(mut l: L, p: Pos, range: f64, creative: bool) -> Vec<Body> {
+    let (low, high) = around(p, range + 2.0)
+    let all: Vec<Body> = []
+    Level.find(mut l, .Player, low, high, mut all)
+    let out: Vec<Body> = []
+    for b in all { if b.block().square_to(p) < range * range && !b.spectator && (creative || !b.creative) { out.push(b) } }
+    out
+}
+
+/// `tryDetectPlayers`.
+@overflow(wrap)
+fn find_players<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, mut w: TrialAtWork, now: i64) {
+    let p = w.p
+    if p.packed().wrapping_add(now) % 20 != 0 || w.state == TRIAL_COOLDOWN && w.ominous { return }
+    let near = players_near(mut l, p, w.x.view().player_range.to_f64(), false)
+    let seen: Vec<Body> = []
+    for b in near { if in_sight(l, p.middle(), b.eyes) { seen.push(b) } }
+    let became = false
+    if !w.ominous { became = take_omen(mut l, d, mut t, mut w, seen, now) }
+    if w.state == TRIAL_COOLDOWN && !became { return }
+    let any = false
+    let first = w.x.view().players.is_empty()
+    for b in if first { seen } else { near } { if w.x.slot[0].players.insert(b.uid) { any = true } }
+    if !any { return }
+    if now + 40 > w.x.view().next_mob_at { w.x.slot[0].next_mob_at = now + 40 }
+    if !became { Level.level_event(mut l, if w.ominous { 3019 } else { 3013 }, p, w.x.view().players.len().to_i32()) }
+}
+
+/// A player with an omen makes it ominous.
+@overflow(wrap)
+fn take_omen<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, mut w: TrialAtWork, seen: [Body], now: i64) -> bool {
+    let bad: Option<(Body, i32)> = .None
+    let who: Option<Body> = .None
+    for b in seen {
+        if Level.effect_of(l, b.id, "minecraft:trial_omen") is .Some(_) {
+            who = .Some(b)
+            break
+        }
+        if Level.effect_of(l, b.id, "minecraft:bad_omen") is .Some(amplifier) { bad = .Some((b, amplifier)) }
+    }
+    if who is .None {
+        let (b, amplifier) = bad ?? return false
+        Level.remove_effect(mut l, b.id, "minecraft:bad_omen")
+        Level.give_effect(mut l, b.id, "minecraft:trial_omen", 18000 * (amplifier + 1), 0, false)
+        who = .Some(b)
+    }
+    if who is .Some(b) { Level.level_event(mut l, 3020, block_of(b.eyes), 0) }
+    trial_state(mut l, d, mut t, mut w, "ominous", "true")
+    Level.level_event(mut l, 3020, w.p, 1)
+    w.ominous = true
+    // `resetAfterBecomingOminous`.
+    for id in set_list(w.x.view().mobs) {
+        let .Some(b) = Level.body(mut l, id) else { continue }
+        Level.level_event(mut l, 3012, b.block(), 0)
+        Level.discard_mob(mut l, b.id)
+    }
+    let config = w.x.slot[0].lend_active(true)
+    if !config.view().spawns.is_empty() { w.x.slot[0].next = .None }
+    w.x.slot[0].spawned = 0
+    w.x.slot[0].mobs.clear()
+    w.x.slot[0].next_mob_at = now + config.view().pause.to_i64()
+    w.x.slot[0].active = .Some(move config)
+    trial_updated(mut l, mut t, mut w)
+    w.x.slot[0].cooldown_ends = now + 160
+    true
+}
+
+/// `TrialSpawner.spawnMob`.
+fn spawn_trial_mob<L: Level>(mut l: L, mut t: Tiles, mut w: TrialAtWork) -> Option<Uid> {
+    let p = w.p
+    let config = w.x.slot[0].lend_active(w.ominous)
+    let range = config.view().range
+    need_next(mut l, mut t, mut w, config.view())
+    w.x.slot[0].active = .Some(move config)
+    let next = match w.x.view().next { .Some(s) => s.clone(), .None => return .None }
+    let kind = entity_kind(next.entity) ?? return .None
+    let at = spawn_place(mut l, next.entity, p, range)
+    if !Level.has_room(mut l, kind, at) || !in_sight(l, p.middle(), at) { return .None }
+    let there = block_of(at)
+    if !Level.spawn_rules(mut l, kind, .TrialSpawner, there) { return .None }
+    if next.rules is .Some(rules) { if !rules.allow(l, there) { return .None } }
+    let new = Level.make_entity(mut l, next.entity, .TrialSpawner, .Some(at), true) ?? return .None
+    if new.mob {
+        if !Level.may_spawn(mut l, new.id, false) {
+            Level.forget_entity(mut l, new.id)
+            return .None
+        }
+        Level.ready_mob(mut l, new.id, only_names(next.entity), true, match next.equipment { .Some(e) => .Some(e), .None => .None })
+    }
+    if !Level.add_entity(mut l, new.id) { return .None }
+    let flame = if w.ominous { 1 } else { 0 }
+    Level.level_event(mut l, 3011, p, flame)
+    Level.level_event(mut l, 3012, there, flame)
+    Level.entity_event(mut l, new.id, there, "entity_place", .None)
+    .Some(new.uid)
+}
+
+/// `lowResolutionPosition`: spawners near each other drop the same items.
+fn drops_seed(seed: i64, p: Pos) -> i64 {
+    let low = Pos {
+        x: (p.x.to_f32() / 30.0f32).floor().to_i32(), y: (p.y.to_f32() / 20.0f32).floor().to_i32(), z: (p.z.to_f32() / 30.0f32).floor().to_i32(),
+    }
+    seed.wrapping_add(low.packed())
+}
+
+/// `spawnOminousOminousItemSpawner`.
+@overflow(wrap)
+fn drop_ominous_item<L: Level>(mut l: L, mut w: TrialAtWork, now: i64) {
+    let p = w.p
+    if w.x.view().drops.is_empty() {
+        let config = w.x.slot[0].lend_active(true)
+        for s in Level.loot(mut l, config.view().ominous_items, .None, .None, .None, .Seed(drops_seed(Level.seed(l), p))) {
+            let one = s.clone()
+            one.count = 1
+            w.x.slot[0].drops.push(Weighted { value: move one, weight: s.count })
+        }
+        w.x.slot[0].active = .Some(move config)
+    }
+    let k = pick(mut l, w.x.view().drops) ?? return
+    if now < w.x.view().cooldown_ends { return }
+    let at = above_somebody(mut l, w) ?? return
+    Level.add_item_spawner(mut l, w.x.view().drops[k].value, at, 60 + next_int(mut l, 61))
+    let a = next_float(mut l)
+    let b = next_float(mut l)
+    Level.sound(mut l, block_of(at).middle(), "block.trial_spawner.spawn_item_begin", 1.0f32, (a - b) * 0.2f32 + 1.0f32)
+    w.x.slot[0].cooldown_ends = now + 160
+}
+
+/// `calculatePositionToSpawnSpawner`.
+@overflow(wrap)
+fn above_somebody<L: Level>(mut l: L, w: TrialAtWork) -> Option<Vec3> {
+    let reach = (w.x.view().player_range * w.x.view().player_range).to_f64()
+    let mid = w.p.middle()
+    let players: Vec<Body> = []
+    for id in set_list(w.x.view().players) {
+        let .Some(b) = Level.body(mut l, id) else { continue }
+        if b.player && !b.creative && !b.spectator && b.alive && b.at.square_to(mid) <= reach { players.push(b) }
+    }
+    if players.is_empty() { return .None }
+    if next_bool(mut l) {
+        players.clear()
+        for id in set_list(w.x.view().mobs) {
+            let .Some(b) = Level.body(mut l, id) else { continue }
+            if b.alive && b.at.square_to(mid) <= reach { players.push(b) }
+        }
+    }
+    if players.is_empty() { return .None }
+    let who = players[if players.len() == 1 { 0 } else { next_int(mut l, players.len().to_i32()).to_u64() }]
+    let up = (who.height + 2.0f32 + next_int(mut l, 4).to_f32()).to_f64()
+    let (hit, _) = Level.clip(l, who.at, Vec3 { y: who.at.y + up, ..who.at }, true)
+    let below = hit.middle()
+    below.y -= 1.0
+    let down = block_of(below)
+    if Level.passable(l, down, Level.state(l, down)) { .Some(below) } else { .None }
+}

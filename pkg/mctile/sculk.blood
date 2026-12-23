@@ -1,0 +1,176 @@
+// Ported from Calcite (MIT)
+// The data of sculk: what sensors and shriekers hear, and the charge that spreads from catalysts.
+namespace mctile
+
+/// A vibration on its way, or one heard this tick.
+@derive(Copy)
+pub struct Vibration {
+    /// The game event, its registry id.
+    pub event: u8
+    /// How far it came.
+    pub distance: f32
+    /// Where it was made.
+    pub at: Vec3
+    /// The entity that made it.
+    pub source: Option<Uid> = .None
+    /// Who shot it, if that is a projectile.
+    pub owner: Option<Uid> = .None
+}
+
+/// What a sculk sensor or shrieker hears (`VibrationSystem.Data`).
+@derive(Copy)
+pub struct Listener {
+    /// The vibration on its way.
+    pub current: Option<Vibration> = .None
+    /// Ticks until it is there.
+    pub delay: i32 = 0
+    /// The best vibration of the tick `heard_at`, not yet on its way.
+    pub candidate: Option<Vibration> = .None
+    /// The game time the candidate was heard at.
+    pub heard_at: i64 = -1
+    /// Whether the particle of `current` must be shown again after loading.
+    pub reload: bool = false
+}
+
+/// A sculk sensor, calibrated sculk sensor or sculk shrieker.
+@derive(Copy)
+pub struct Sensor {
+    /// The frequency a sensor last heard, or a shrieker's warning level.
+    pub value: i32 = 0
+    /// What it hears.
+    pub listener: Listener = Listener {}
+}
+
+/// The frequency of a game event, 0 for one that is no vibration.
+pub fn event_frequency(event: u8) -> i32 {
+    if event.to_u64() < GAME_EVENTS.len() { GAME_EVENTS[event.to_u64()].1 } else { 0 }
+}
+
+/// The registry id of a game event by its full name.
+pub fn event_id(name: str) -> Option<u8> {
+    for i in 0..GAME_EVENTS.len() { if GAME_EVENTS[i].0 == name { return .Some(i.to_u8()) } }
+    .None
+}
+
+fn dec_event(d: view mcnbt.Tag, mut e: Errs) -> Option<u8> {
+    let name = dec_id(d, mut e) ?? return .None
+    let id = event_id(name)
+    if id is .None { e.raise({ => "Unknown registry key in ResourceKey[minecraft:root / minecraft:game_event]: $name" }) }
+    id
+}
+
+/// `Vec3.CODEC`.
+fn dec_vec3(d: view mcnbt.Tag, mut e: Errs) -> Option<Vec3> {
+    let v = list_of(d, mut e, NO_MAX, dec_f64) ?? return .None
+    if v.len() != 3 { e.raise({ => "Input is not a list of 3 elements" }) }
+    if v.len() < 3 { return .None }
+    .Some(Vec3 { x: v[0], y: v[1], z: v[2] })
+}
+
+fn dec_vibration(d: view mcnbt.Tag, mut e: Errs) -> Option<Vibration> {
+    if !expect_map(d, mut e) { return .None }
+    let event = field(d, "game_event", mut e, dec_event)
+    let distance = field(d, "distance", mut e, dec_f32_positive)
+    let at = field(d, "pos", mut e, dec_vec3)
+    let source = field_lenient(d, "source", dec_uuid)
+    let owner = field_lenient(d, "projectile_owner", dec_uuid)
+    .Some(Vibration { event: event ?? return .None, distance: distance ?? return .None, at: at ?? return .None, source, owner })
+}
+
+/// The best candidate and when it was heard (`VibrationSelector.CODEC`).
+fn dec_selector(d: view mcnbt.Tag, mut e: Errs) -> Option<(Option<Vibration>, i64)> {
+    if !expect_map(d, mut e) { return .None }
+    let event = field_lenient(d, "event", dec_vibration)
+    let tick = field(d, "tick", mut e, dec_long) ?? return .None
+    .Some((event, tick))
+}
+
+/// `VibrationSystem.Data.CODEC`.
+fn dec_listener(d: view mcnbt.Tag, mut e: Errs) -> Option<Listener> {
+    if !expect_map(d, mut e) { return .None }
+    let current = field_lenient(d, "event", dec_vibration)
+    let selector = field(d, "selector", mut e, dec_selector)
+    let delay = field_opt(d, "event_delay", mut e, dec_count) ?? 0
+    let (candidate, tick) = selector ?? return .None
+    .Some(Listener { current, delay, candidate, heard_at: if candidate is .Some(_) { tick } else { -1 }, reload: true })
+}
+
+fn Vibration.save(v: Vibration) -> mcnbt.Compound {
+    let out = mcnbt.Compound.new()
+    out.put_string("game_event", GAME_EVENTS[v.event.to_u64()].0)
+    out.put_float("distance", v.distance)
+    out.put("pos", .List([.Double(v.at.x), .Double(v.at.y), .Double(v.at.z)]))
+    if v.source is .Some(id) { out.put_int_array("source", uuid_ints(id)) }
+    if v.owner is .Some(id) { out.put_int_array("projectile_owner", uuid_ints(id)) }
+    out
+}
+
+fn Listener.save(x: Listener) -> mcnbt.Compound {
+    let out = mcnbt.Compound.new()
+    if x.current is .Some(v) { out.put_compound("event", v.save()) }
+    let selector = mcnbt.Compound.new()
+    if x.candidate is .Some(v) {
+        selector.put_compound("event", v.save())
+        selector.put_long("tick", x.heard_at)
+    } else {
+        selector.put_long("tick", -1)
+    }
+    out.put_compound("selector", move selector)
+    out.put_int("event_delay", x.delay)
+    out
+}
+
+/// A charge of sculk that wanders over blocks.
+@derive(Copy)
+pub struct Cursor {
+    /// Where it is.
+    pub pos: Pos
+    /// How much it has left.
+    pub charge: i32 = 0
+    /// Ticks until it moves.
+    pub update_delay: i32 = 0
+    /// 1 while it does not decay yet.
+    pub decay_delay: i32 = 1
+    /// The sides the vein it sits in grows on, as bits by direction; none for not in a vein.
+    pub facings: Option<u8> = .None
+}
+
+/// The most charges one catalyst has.
+const MAX_CURSORS: u64 = 32
+
+const DIRECTIONS: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+fn dec_facings(d: view mcnbt.Tag, mut e: Errs) -> Option<u8> {
+    let list = list_of(d, mut e, NO_MAX, { v, s => dec_name(v, mut s, DIRECTIONS) }) ?? return .None
+    let bits: u8 = 0
+    for f in list { bits |= 1u8 << f }
+    .Some(bits)
+}
+
+fn dec_cursor(d: view mcnbt.Tag, mut e: Errs) -> Option<Cursor> {
+    if !expect_map(d, mut e) { return .None }
+    let pos = field(d, "pos", mut e, dec_pos)
+    let charge = field_opt(d, "charge", mut e, { v, s => dec_int_in(v, mut s, 0, 1000) }) ?? 0
+    let decay_delay = field_opt(d, "decay_delay", mut e, { v, s => dec_int_in(v, mut s, 0, 1) }) ?? 1
+    let update_delay = field_opt(d, "update_delay", mut e, { v, s => dec_int_in(v, mut s, 0, 2147483647) }) ?? 0
+    let facings = field_lenient(d, "facings", dec_facings)
+    .Some(Cursor { pos: pos ?? return .None, charge, update_delay, decay_delay, facings })
+}
+
+fn save_cursors(cursors: [Cursor], mut out: mcnbt.Compound) {
+    let list: Vec<mcnbt.Tag> = []
+    for x in cursors {
+        let c = mcnbt.Compound.new()
+        put_pos(mut c, "pos", x.pos)
+        if x.charge != 0 { c.put_int("charge", x.charge) }
+        if x.decay_delay != 1 { c.put_int("decay_delay", x.decay_delay) }
+        if x.update_delay != 0 { c.put_int("update_delay", x.update_delay) }
+        if x.facings is .Some(bits) {
+            let names: Vec<mcnbt.Tag> = []
+            for i in 0..DIRECTIONS.len() { if (bits >> i.to_u8()) & 1 == 1 { names.push(.String(DIRECTIONS[i])) } }
+            c.put_list("facings", move names)
+        }
+        list.push(.Compound(move c))
+    }
+    out.put_list("cursors", move list)
+}

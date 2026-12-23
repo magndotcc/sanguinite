@@ -1,0 +1,241 @@
+// Converts a whole world between vanilla's region files and mcstore's. FORMAT.md, "Converting".
+namespace mcstore
+
+/// Everything in the source world.
+priv struct Plan {
+    items: Vec<ConvertItem>
+    folders: Vec<str>
+    /// `.mcc` files beside Anvil regions.
+    external: u64
+    left_out: u64
+}
+
+/// Converts the world folder `source` into the new folder `target`: every chunk in a folder named
+/// `region`, in the other format, and all other files (entities, POI, players, level.dat, data) as
+/// they are. `names` are the game's; what it does not know is kept.
+///
+/// It only reads `source`, which no server may be using. `target` must be missing, empty, or left
+/// by an interrupted conversion of the same source: that one is continued. Until everything is
+/// there and on the disk, `target` holds the file `CONVERT_MARKER`; `level.dat` comes last.
+///
+/// `progress` is called on the caller's thread after every few files; returning false stops the
+/// conversion. A chunk that cannot be converted does not stop it; look at `failed` in the report.
+pub fn convert_world<N: NameLookup + std.Clone + std.Shareable>(
+    source: str,
+    target: str,
+    options: ConvertOptions,
+    names: N,
+    progress: ConvertProgress -> bool,
+) -> ConvertReport needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError } {
+    let from: WorldFormat = if options.to is .Anvil { .Mcstore } else { .Anvil }
+    check_folders(source, target)?
+    let plan = make_plan(source, from)?
+    let journal = Journal.open(source, target, options.to)?
+    let report = ConvertReport { left_out: plan.left_out }
+    let at = ConvertProgress { files: 0, files_total: plan.items.len(), bytes: 0, bytes_total: 0, chunks: 0 }
+    let used: u64 = 0
+
+    // What an earlier run finished counts if its source is still the same.
+    let todo: Vec<ConvertItem> = Vec.new()
+    let planned: Map<str, u64> = Map.new()
+    for item in plan.items {
+        at.bytes_total += item.size
+        planned.insert(item.rel.clone(), 0)
+        let before = journal.find(item)
+        if before is .Some(r) {
+            report.resumed += 1
+            used += r.external
+            add_result(mut report, mut at, r)
+        } else {
+            todo.push(item.clone())
+        }
+    }
+    for r in journal.done {
+        // The source lost this file since; the target must not keep it.
+        if !planned.contains(r.rel) { forget(target, r, options.to)? }
+    }
+    for f in plan.folders { ensure_dirs(below(target, f))? }
+    for f in plan.folders {
+        mcanvil.sync_folders(below(target, f), target) catch { std.sys.IoError { .. } => fail io_error("cannot sync $target") }
+    }
+
+    let width = if options.at_once != 0 { options.at_once } else { std.num.max(std.tasks.Tasks.width(), 1) }
+    let next: u64 = 0
+    while next < todo.len() {
+        if !progress(at) { return report }
+        // Files that are not regions are small; `level.dat` waits for all others.
+        let batch: Vec<ConvertItem> = Vec.new()
+        let most = if todo[next].at.is_some() { width } else { width * 8 }
+        while next < todo.len() && batch.len() < most {
+            if is_last(todo[next].rel) && !batch.is_empty() { break }
+            batch.push(todo[next].clone())
+            next += 1
+        }
+        let made = std.tasks.par_map_dynamic(batch, 1, { item => try convert_item(source, target, item, options, names) })
+        // Those that worked are done, whatever happened to the others.
+        let problem: Option<StoreError> = .None
+        for m in made {
+            match m {
+                .Ok(r) => {
+                    journal.add(r)
+                    used += r.external
+                    add_result(mut report, mut at, r)
+                },
+                .Err(e) => if problem is .None { problem = .Some(e.clone()) },
+            }
+        }
+        journal.save()?
+        if problem is .Some(e) { fail e.clone() }
+    }
+    let _ = progress(at)
+
+    // Nothing may have come or changed since the plan was made.
+    let after = make_plan(source, from)?
+    if after.items.len() != plan.items.len() { fail StoreError.new(.SourceChanged, "files came or went in $source; is a server using the world?") }
+    for item in plan.items { check_unchanged(source, item)? }
+    report.left_out += if plan.external > used { plan.external - used } else { 0 }
+    journal.finish()?
+    report.finished = true
+    report
+}
+
+priv fn convert_item<N: NameLookup + std.Clone>(source: str, target: str, item: ConvertItem, options: ConvertOptions, names: N) -> ItemResult needs { std.sys.Fs } fails { StoreError } {
+    if item.at is .Some(_) { return convert_region(source, target, item, options, names)? }
+    let result = ItemResult.of(item)
+    let to = below(target, item.rel)
+    // A link in the target would send the bytes somewhere else.
+    remove_all(to)?
+    result.written = copy_synced(below(source, item.rel), to)?
+    sync_parent_dir(to)?
+    check_unchanged(source, item)?
+    result
+}
+
+priv fn add_result(mut report: ConvertReport, mut at: ConvertProgress, r: ItemResult) {
+    at.files += 1
+    at.bytes += r.size
+    at.chunks += r.chunks
+    if !r.is_region {
+        report.copied += 1
+        return
+    }
+    report.regions += 1
+    report.chunks += r.chunks
+    report.other_version += r.other_version
+    report.partial += r.partial
+    report.failed += r.failed
+    report.region_bytes += r.size
+    report.written_bytes += r.written
+    for p in r.problems { if report.problems.len() < MAX_PROBLEMS { report.problems.push(p.clone()) } }
+    for n in r.names { if !report.unknown_names.contains(n) { report.unknown_names.push(n.clone()) } }
+}
+
+/// Removes what a file that is no longer in the source became.
+priv fn forget(target: str, r: ItemResult, to: WorldFormat) needs { std.sys.Fs } fails { StoreError } {
+    if r.is_region {
+        remove_all("$target/${r.rel[0..r.rel.len() - 4]}${to.suffix()}")?
+    } else {
+        remove_all(below(target, r.rel))?
+    }
+}
+
+/// `level.dat` makes a folder a world, so it is copied when the rest is there.
+priv fn is_last(rel: str) -> bool { rel == "level.dat" }
+
+/// Neither folder may be inside the other.
+priv fn check_folders(source: str, target: str) needs { std.sys.Fs } fails { StoreError } {
+    if !mcanvil.fs_is_dir(source) { fail StoreError.new(.BadFolder, "$source is not a folder") }
+    let from = real_path(source)?
+    let there = mcanvil.fs_exists(target)
+    if there && !mcanvil.fs_is_dir(target) { fail StoreError.new(.BadFolder, "$target is not a folder") }
+    let to = real_path(mcanvil.existing_folder(mcanvil.absolute_path(target)))?
+    if is_within(to, from) || (there && is_within(from, to)) {
+        fail StoreError.new(.BadFolder, "$source and $target must not be inside each other")
+    }
+    if std.sys.Fs.exists("$source/$CONVERT_MARKER") catch { std.sys.IoError { .. } => false } {
+        fail StoreError.new(.BadFolder, "$source is itself the target of an unfinished conversion")
+    }
+}
+
+priv fn real_path(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail StoreError.new(.BadFolder, "cannot find $path") }
+}
+
+priv fn is_within(path: str, folder: str) -> bool {
+    path == folder || folder == "/" || path.starts_with("$folder/")
+}
+
+priv const MAX_DEPTH: u64 = 64
+
+/// Lists the source: regions first, then other files, then `level.dat`, each in order of names.
+priv fn make_plan(source: str, from: WorldFormat) -> Plan needs { std.sys.Fs } fails { StoreError } {
+    let to: WorldFormat = if from is .Anvil { .Mcstore } else { .Anvil }
+    let plan = Plan { items: Vec.new(), folders: Vec.new(), external: 0, left_out: 0 }
+    let regions: Vec<ConvertItem> = Vec.new()
+    let files: Vec<ConvertItem> = Vec.new()
+    let last: Vec<ConvertItem> = Vec.new()
+    let open: Vec<(str, u64)> = Vec.new()
+    open.push(("", 0))
+    let next: u64 = 0
+    while next < open.len() {
+        let (folder, depth) = open[next].clone()
+        next += 1
+        if depth > MAX_DEPTH { fail StoreError.new(.BadFolder, "$source/$folder is $MAX_DEPTH folders deep; a link that leads back?") }
+        plan.folders.push(folder.clone())
+        let listing = std.sys.Fs.list_lossless(below(source, folder)) catch {
+            std.sys.IoError { .. } => fail io_error("cannot list ${below(source, folder)}")
+        }
+        if !listing.invalid.is_empty() { fail StoreError.new(.BadFolder, "a file name in ${below(source, folder)} is not UTF-8") }
+        let names: Vec<str> = [e.name.clone() for e in listing.entries]
+        names.sort()
+        for name in names {
+            let rel = if folder == "" { name.clone() } else { "$folder/$name" }
+            let .Some(st) = stat_of(below(source, rel)) else { fail StoreError.new(.BadFolder, "$source/$rel leads nowhere") }
+            match st.kind {
+                .Dir => {
+                    open.push((rel, depth + 1))
+                    continue
+                },
+                .File => {},
+                _ => fail StoreError.new(.BadFolder, "$source/$rel is neither a file nor a folder"),
+            }
+            if rel == "session.lock" {
+                plan.left_out += 1
+                continue
+            }
+            let item = ConvertItem { rel: rel.clone(), size: st.len, modified: st.modified.ns, at: .None }
+            // What an earlier conversion could not read is kept as it is.
+            if file_of(folder) == "region" && !is_within(folder, UNCONVERTED) {
+                if region_of_name(name, to) is .Some(_) { fail StoreError.new(.BadFolder, "$source/$rel is already in the format to convert to") }
+                if from is .Anvil && name.starts_with("c.") && name.ends_with(".mcc") {
+                    plan.external += 1
+                    continue
+                }
+                if region_of_name(name, from) is .Some(at) {
+                    item.at = .Some(at)
+                    regions.push(move item)
+                    continue
+                }
+            }
+            if is_last(rel) { last.push(move item) } else { files.push(move item) }
+        }
+    }
+    for i in regions { plan.items.push(i.clone()) }
+    for i in files { plan.items.push(i.clone()) }
+    for i in last { plan.items.push(i.clone()) }
+    plan
+}
+
+/// The region a file name of format `f` is for.
+fn region_of_name(name: str, f: WorldFormat) -> Option<(i32, i32)> {
+    let end = f.suffix()
+    if !name.starts_with("r.") || !name.ends_with(end) || name.len() < 7 { return .None }
+    let parts = name.split(".")
+    if parts.len() != 4 { return .None }
+    let x = parts[1].parse_i64() ?? 1 << 40
+    let z = parts[2].parse_i64() ?? 1 << 40
+    let far: i64 = 1 << 26
+    // The same text back: vanilla writes no "+1", "-0" or "01".
+    if x < -far || x >= far || z < -far || z >= far || name != "r.$x.$z$end" { return .None }
+    .Some((x.to_i32(), z.to_i32()))
+}

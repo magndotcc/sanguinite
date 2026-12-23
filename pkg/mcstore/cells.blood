@@ -1,0 +1,256 @@
+// Word-at-a-time packing between mcworld's packed containers and one byte per cell.
+namespace mcstore
+
+/// Cells in one section.
+pub const CELLS: u64 = 4096
+/// Cells below a section that its prediction looks at: one layer.
+pub const CONTEXT: u64 = 256
+/// Bytes one section takes in a cell buffer: its context, then its cells.
+pub const STRIDE: u64 = 4352
+
+/// Spreads eight `bits`-wide entries (1 to 7) from the low bits of `x` to eight bytes.
+@inline(always)
+@overflow(wrap)
+fn spread8(x: u64, bits: u64) -> u64 {
+    let four = (1u64 << (4 * bits)) - 1
+    let two = 0x0000_0001_0000_0001 * ((1u64 << (2 * bits)) - 1)
+    let one = 0x0001_0001_0001_0001 * ((1u64 << bits) - 1)
+    let a = (x & four) | ((x & ~four) << (32 - 4 * bits))
+    let b = (a & two) | ((a & ~two) << (16 - 2 * bits))
+    (b & one) | ((b & ~one) << (8 - bits))
+}
+
+/// Gathers eight bytes below `1 << bits` into `8 * bits` low bits; the reverse of `spread8`.
+@inline(always)
+@overflow(wrap)
+fn gather8(x: u64, bits: u64) -> u64 {
+    let one = 0x00ff_00ff_00ff_00ff
+    let two = 0x0000_ffff_0000_ffff
+    let a = (x & one) | ((x & ~one) >> (8 - bits))
+    let b = (a & two) | ((a & ~two) >> (16 - 2 * bits))
+    (b & 0xffff_ffff) | ((b >> 32) << (4 * bits))
+}
+
+/// Writes the 4096 entries of a packed container (`bits` 1..8, no entry spans words) to `out`,
+/// a byte each. The caller checks the word count.
+@overflow(wrap)
+fn unpack_cells(words: [u64], bits: u64, mut out: [u8]) {
+    if bits == 8 {
+        for i in 0..512u64 {
+            std.bytes.store_u64_le_slice(mut out, i * 8, words[i])
+        }
+        return
+    }
+    if bits == 1 || bits == 2 || bits == 4 {
+        let step = 8 * bits
+        let per = 64 / step
+        let mask = (1u64 << step) - 1
+        let at: u64 = 0
+        for word in words {
+            let w: u64 = word
+            for _ in 0..per {
+                std.bytes.store_u64_le_slice(mut out, at, spread8(w & mask, bits))
+                w >>= step
+                at += 8
+            }
+        }
+        return
+    }
+    // 21, 12, 10 or 9 entries a word: eight at a time, the last store running over into the
+    // cells of the next word, which are written after it.
+    let per = 64 / bits
+    let used = per * bits
+    let clean = if used == 64 { ~0u64 } else { (1u64 << used) - 1 }
+    let whole = CELLS / per
+    let step = 8 * bits
+    let low = (1u64 << step) - 1
+    for i in 0..whole {
+        let w = words[i] & clean
+        let at = i * per
+        let end = at + per
+        while at < end && at + 8 <= CELLS {
+            std.bytes.store_u64_le_slice(mut out, at, spread8(w & low, bits))
+            w >>= step
+            at += 8
+        }
+        // The last few cells of the section.
+        while at < end {
+            out[at] = (w & ((1u64 << bits) - 1)).to_u8()
+            w >>= bits
+            at += 1
+        }
+    }
+    for i in whole * per..CELLS {
+        out[i] = ((words[whole] >> ((i - whole * per) * bits)) & ((1u64 << bits) - 1)).to_u8()
+    }
+}
+
+/// Packs 4096 byte cells, each below `1 << bits`, into words of `64 / bits` entries.
+@overflow(wrap)
+fn pack_cells(cells: [u8], bits: u64) -> Vec<u64> {
+    let per = 64 / bits
+    let count = (CELLS + per - 1) / per
+    let words: Vec<u64> = Vec.with_capacity(count)
+    if bits == 8 {
+        for i in 0..512u64 {
+            words.push(std.bytes.load_u64_le(cells, i * 8))
+        }
+        return words
+    }
+    if bits == 4 {
+        for i in 0..256u64 {
+            let lo = gather8(std.bytes.load_u64_le(cells, i * 16), 4)
+            let hi = gather8(std.bytes.load_u64_le(cells, i * 16 + 8), 4)
+            words.push(lo | (hi << 32))
+        }
+        return words
+    }
+    if bits == 1 {
+        for i in 0..64u64 {
+            let at = i * 64
+            let zero = std.simd.u8x32.splat(0)
+            let lo = (std.simd.u8x32.load_slice(cells, at) == zero).bitmask().to_u64()
+            let hi = (std.simd.u8x32.load_slice(cells, at + 32) == zero).bitmask().to_u64()
+            words.push(~(lo | (hi << 32)))
+        }
+        return words
+    }
+    if bits == 2 {
+        for i in 0..128u64 {
+            let w: u64 = 0
+            for j in 0..4u64 {
+                w |= gather8(std.bytes.load_u64_le(cells, i * 32 + j * 8), 2) << (j * 16)
+            }
+            words.push(w)
+        }
+        return words
+    }
+    let at: u64 = 0
+    while at + 24 <= CELLS {
+        let w = gather8(std.bytes.load_u64_le(cells, at), bits)
+        let j: u64 = 8
+        while j < per {
+            let left = per - j
+            let more = std.bytes.load_u64_le(cells, at + j)
+            if left < 8 {
+                more &= (1u64 << (left * 8)) - 1
+            }
+            w |= gather8(more, bits) << (j * bits)
+            j += 8
+        }
+        words.push(w)
+        at += per
+    }
+    while at < CELLS {
+        let n = if CELLS - at < per { CELLS - at } else { per }
+        let w: u64 = 0
+        for j in 0..n {
+            w |= cells[at + j].to_u64() << (j * bits)
+        }
+        words.push(w)
+        at += n
+    }
+    words
+}
+
+/// Whether any of 4096 cells holds `v`.
+fn cells_contain(cells: [u8], v: u8) -> bool {
+    let want = std.simd.u8x32.splat(v)
+    for i in 0..128u64 {
+        if (std.simd.u8x32.load_slice(cells, i * 32) == want).bitmask() != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// How many of 4096 cells hold `v`.
+@overflow(wrap)
+fn cells_count(cells: [u8], v: u8) -> u64 {
+    let want = std.simd.u8x32.splat(v)
+    let n: u64 = 0
+    for i in 0..128u64 {
+        n += (std.simd.u8x32.load_slice(cells, i * 32) == want).bitmask().popcount().to_u64()
+    }
+    n
+}
+
+/// Whether every one of 4096 cells is below `limit` (1..255).
+fn cells_below(cells: [u8], limit: u64) -> bool {
+    let top = std.simd.u8x32.splat(0)
+    for i in 0..128u64 {
+        top = std.simd.u8x32.max(top, std.simd.u8x32.load_slice(cells, i * 32))
+    }
+    let last = std.simd.u8x32.splat((limit - 1).to_u8())
+    (std.simd.u8x32.max(top, last) == last).bitmask() == 0xffff_ffff
+}
+
+/// Fewest bits that index `count` entries; 0 for one entry.
+pub fn bits_for_count(count: u64) -> u64 {
+    let bits: u64 = 0
+    while (1u64 << bits) < count {
+        bits += 1
+    }
+    bits
+}
+
+/// Whether two layers of 256 cells, at `a` and `b`, are the same.
+@inline
+@overflow(wrap)
+fn same_layer(cells: [u8], a: u64, b: u64) -> bool {
+    for i in 0..8u64 {
+        let p = std.simd.u8x32.load_slice(cells, a + i * 32)
+        let q = std.simd.u8x32.load_slice(cells, b + i * 32)
+        if (p == q).bitmask() != 0xffff_ffff {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes `map[from[i]]` for the 256 cells of a layer to `out`. Layers are mostly runs.
+@overflow(wrap)
+fn map_layer(from: [u8], map: [u8], mut out: [u8]) {
+    let last: u64 = 0
+    let mapped: u64 = map[0].to_u64() * 0x0101_0101_0101_0101
+    for k in 0..32u64 {
+        let w = std.bytes.load_u64_le(from, k * 8)
+        if w != last {
+            let one = w & 255
+            if w == one * 0x0101_0101_0101_0101 {
+                last = w
+                mapped = map[one].to_u64() * 0x0101_0101_0101_0101
+            } else {
+                let m: u64 = 0
+                for j in 0..8u64 {
+                    m |= map[(w >> (j * 8)) & 255].to_u64() << (j * 8)
+                }
+                std.bytes.store_u64_le_slice(mut out, k * 8, m)
+                continue
+            }
+        }
+        std.bytes.store_u64_le_slice(mut out, k * 8, mapped)
+    }
+}
+
+/// The distinct values of a layer in order of first use, in `out`; returns how many.
+@overflow(wrap)
+fn layer_values(from: [u8], mut out: [u8]) -> u64 {
+    let seen: [bool; 256] = [false; 256]
+    let n: u64 = 0
+    let last: u64 = ~(from[0].to_u64() * 0x0101_0101_0101_0101)
+    for k in 0..32u64 {
+        let w = std.bytes.load_u64_le(from, k * 8)
+        if w == last { continue }
+        last = w
+        for j in 0..8u64 {
+            let v = (w >> (j * 8)) & 255
+            if !seen[v] {
+                seen[v] = true
+                out[n] = v.to_u8()
+                n += 1
+            }
+        }
+    }
+    n
+}

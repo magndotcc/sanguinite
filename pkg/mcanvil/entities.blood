@@ -1,0 +1,280 @@
+// Ported from Calcite (MIT) storage/entities.calx and vanilla EntityStorage.
+namespace mcanvil
+
+/// The logger name entity-chunk lines come from, quoted in `ScopedCollector` warnings.
+pub const ENTITY_LOGGER: str = "net.minecraft.world.level.chunk.storage.EntityStorage"
+
+/// What a chunk's `Position` says of where it is.
+@derive(Copy, Eq)
+pub enum Placed {
+    /// Where it's read from.
+    Right
+    /// Elsewhere; vanilla logs it and reports the chunk misplaced.
+    Misplaced { x: i32, z: i32 }
+    /// Nothing that can be read.
+    Unreadable
+}
+
+/// An entity chunk read before its entities are made.
+pub struct EntityChunk {
+    /// Where the chunk's `Position` says it is.
+    pub placed: Placed
+    /// The saved entities' compounds.
+    pub entities: Vec<mcnbt.Compound>,
+    /// Problems logged on the entity storage logger when reading finishes.
+    pub problems: Problems,
+    /// Whether its fixes threw.
+    pub failed: bool,
+}
+
+/// Reads the entity chunk at `x, z` from `root`, logging vanilla's lines into `lines`.
+/// `root` must be owned; it is consumed. The input compounds are assumed to be in Java HashMap
+/// order already when byte-identical entity NBT is needed (use [`java_order_compound`]).
+pub fn read_entity_chunk(
+    x: i32,
+    z: i32,
+    move root: mcnbt.Compound,
+    mut lines: Vec<LogLine>,
+) -> EntityChunk {
+    let placed = entity_position(x, z, root, mut lines)
+    let version = data_version_or(root, -1)
+    if version < DATA_VERSION {
+        // The only fix between 26.3's data version 5023 and 26.4.1's 5141 that touches entity
+        // data is 51250 (item component sound defaults). No entity case carries those
+        // components; DataVersion is still advanced as vanilla's fixer does.
+        root.put_int("DataVersion", DATA_VERSION)
+    }
+    let problems = Problems.chunk(x, z)
+    let entity_tags = root.remove("Entities")
+    let rewrite = version < DATA_VERSION
+    let entities = Vec.new()
+    match entity_tags {
+        .None => {},
+        .Some(t) => match move t {
+            .List(items) => {
+                // The fixer only walks entities when every element is a compound with a string id;
+                // otherwise it marks the list's entities unread and rewrites none of them.
+                let readable = true
+                for item in items {
+                    match item {
+                        .Compound(f) => {
+                            match f.get("id") {
+                                .Some(idt) => if !(idt is .String(_)) {
+                                    readable = false
+                                },
+                                .None => readable = false,
+                            }
+                        },
+                        _ => readable = false,
+                    }
+                }
+                let i: i32 = 0
+                for item in move items {
+                    match move item {
+                        .Compound(fields) => {
+                            if rewrite && readable {
+                                entities.push(written_entity_compound(fields))
+                            } else {
+                                entities.push(move fields)
+                            }
+                        },
+                        other => problems.report(
+                            "Expected list 'Entities' to contain at index ${i} value of type COMPOUND, but got ${tag_type_name(other)}"
+                        ),
+                    }
+                    i += 1
+                }
+            },
+            other => problems.report(
+                "Expected field 'Entities' to contain value of type LIST, but got ${tag_type_name(other)}"
+            ),
+        },
+    }
+    EntityChunk { placed, entities, problems, failed: false }
+}
+
+/// The compound vanilla's `storeEntities` writes for the chunk at `x, z` with `entities`, or
+/// none when the chunk's tag has no `Entities`.
+pub fn write_entities(x: i32, z: i32, given: mcnbt.Compound) -> Option<mcnbt.Tag> {
+    if !given.contains("Entities") {
+        return .None
+    }
+    let entities: Vec<mcnbt.Tag> = Vec.new()
+    match given.get("Entities") {
+        .Some(t) => match t {
+            .List(items) => {
+                for item in items {
+                    entities.push(item.clone())
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let keys = Vec.with_capacity(3)
+    keys.push("DataVersion")
+    keys.push("Entities")
+    keys.push("Position")
+    let ordered = java_hash_order(keys.view_of(), false)
+    let root = mcnbt.Compound.new()
+    for key in ordered {
+        if key == "DataVersion" {
+            root.put_int("DataVersion", DATA_VERSION)
+        } else if key == "Entities" {
+            root.put_list("Entities", entities.clone())
+        } else if key == "Position" {
+            let pos: Vec<i32> = Vec.with_capacity(2)
+            pos.push(x)
+            pos.push(z)
+            root.put_int_array("Position", move pos)
+        }
+    }
+    .Some(.Compound(root))
+}
+
+// Ported from Calcite (MIT) datafix/fixes.calx written_entity: the last fix in 26.4.1
+// (51250) re-writes each entity into a fresh HashMap; when it has CustomName, equipment or
+// Passengers, the codec copies that map into one sized for its keys.
+priv fn written_entity_compound(c: mcnbt.Compound) -> mcnbt.Compound {
+    let keys = Vec.new()
+    for e in mcnbt.Compound.entries(c) {
+        keys.push(e.key.clone())
+    }
+    let has_field = c.contains("CustomName") || c.contains("equipment") || c.contains("Passengers")
+    let ordered = if has_field {
+        java_hash_order_sized(keys.view_of(), keys.len())
+    } else {
+        keys
+    }
+    let out = mcnbt.Compound.with_capacity(ordered.len())
+    for key in ordered {
+        match c.get(key) {
+            .Some(v) => {
+                let owned = v.to_owned()
+                let value = if key == "Passengers" {
+                    match move owned {
+                        .List(items) => {
+                            let list_tag: Vec<mcnbt.Tag> = Vec.new()
+                            for item in move items {
+                                match move item {
+                                    .Compound(child) => list_tag.push(.Compound(written_entity_compound(child))),
+                                    other => list_tag.push(move other),
+                                }
+                            }
+                            mcnbt.Tag.List(move list_tag)
+                        },
+                        other => other,
+                    }
+                } else {
+                    owned
+                }
+                out.put_owned(key.clone(), move value)
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn entity_position(
+    x: i32,
+    z: i32,
+    root: mcnbt.Compound,
+    mut lines: Vec<LogLine>,
+) -> Placed {
+    let stored: Option<(i32, i32)> = .None
+    match root.get("Position") {
+        .Some(pos_tag) => {
+            let (ints, error) = fixed_ints(pos_tag.clone(), 2)
+            if error is .Some(message) {
+                lines.push(LogLine.error(field_error("Position", pos_tag.clone(), message)))
+            }
+            if ints is .Some(xz) {
+                stored = .Some((xz[0], xz[1]))
+            }
+        },
+        .None => {},
+    }
+    match stored {
+        .None => {
+            lines.push(LogLine.warn("Failed to parse chunk [${x}, ${z}] position info"))
+            .Unreadable
+        },
+        .Some(at) => {
+            if at.0 == x && at.1 == z {
+                .Right
+            } else {
+                lines.push(LogLine.error(
+                    "Chunk file at [${x}, ${z}] is in the wrong location. (Expected [${x}, ${z}], got [${at.0}, ${at.1}])"
+                ))
+                .Misplaced { x: at.0, z: at.1 }
+            }
+        },
+    }
+}
+
+/// Reads a tag with `Util.fixedSize(Codec.INT_STREAM, n)`: returns the ints (possibly the first
+/// `n` when there are more) and the error message codec produced, if any.
+pub fn fixed_ints(tag: mcnbt.Tag, n: u64) -> (Option<Vec<i32>>, Option<str>) {
+    let bad: Option<str> = .None
+    let ints: Option<Vec<i32>> = .None
+    match tag {
+        .ByteArray(values) => {
+            let v = Vec.with_capacity(values.len())
+            for x in values {
+                v.push(x.to_i32())
+            }
+            ints = .Some(v)
+        },
+        .IntArray(values) => {
+            let v = Vec.with_capacity(values.len())
+            for x in values {
+                v.push(x)
+            }
+            ints = .Some(v)
+        },
+        .LongArray(values) => {
+            let v = Vec.with_capacity(values.len())
+            for x in values {
+                v.push(x.to_i32())
+            }
+            ints = .Some(v)
+        },
+        .List(items) => {
+            let v = Vec.with_capacity(items.len())
+            let ok = true
+            for item in items {
+                match tag_number_int(item) {
+                    .Some(x) => v.push(x),
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if ok {
+                ints = .Some(v)
+            } else {
+                bad = .Some("Some elements are not ints: ${tag.to_snbt()}")
+            }
+        },
+        _ => bad = .Some("Not a list"),
+    }
+    match ints {
+        .None => (.None, bad),
+        .Some(v) => {
+            if v.len() == n {
+                return (.Some(v), bad)
+            }
+            let message = "Input is not a list of ${n} ints"
+            if v.len() < n {
+                return (.None, .Some(message))
+            }
+            let first = Vec.with_capacity(n)
+            for i in 0..n {
+                first.push(v[i])
+            }
+            (.Some(first), .Some(message))
+        },
+    }
+}

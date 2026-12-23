@@ -1,0 +1,1073 @@
+namespace mctext
+
+// A compact port of vanilla's EntitySelectorParser, as text components validate selectors.
+
+@derive(Copy)
+priv struct SelReader {
+    src: view str
+    pos: u64
+}
+
+priv struct SelSet {
+    lim: u8 // 0 Open, 1 Single, 2 Multiple
+    tags: Vec<str>
+}
+
+priv struct SelState {
+    names: SelSet
+    modes: SelSet
+    teams: SelSet
+    types: SelSet
+    current: bool
+    has_distance: bool
+    has_level: bool
+    has_x: bool
+    has_y: bool
+    has_z: bool
+    has_dx: bool
+    has_dy: bool
+    has_dz: bool
+    has_x_rot: bool
+    has_y_rot: bool
+    limited: bool
+    sorted: bool
+    scored: bool
+    advanced: bool
+}
+
+priv struct SelRangeText {
+    min: str
+    max: str
+    start: u64
+}
+
+priv fn sel_new_state() -> SelState {
+    SelState {
+        names: SelSet { lim: 0, tags: [] }
+        modes: SelSet { lim: 0, tags: [] }
+        teams: SelSet { lim: 0, tags: [] }
+        types: SelSet { lim: 0, tags: [] }
+        current: false
+        has_distance: false
+        has_level: false
+        has_x: false
+        has_y: false
+        has_z: false
+        has_dx: false
+        has_dy: false
+        has_dz: false
+        has_x_rot: false
+        has_y_rot: false
+        limited: false
+        sorted: false
+        scored: false
+        advanced: false
+    }
+}
+
+priv fn sel_utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 }
+    else if b < 0xE0 { 2 }
+    else if b < 0xF0 { 3 }
+    else { 4 }
+}
+
+priv fn sel_can_read(r: SelReader) -> bool {
+    r.pos < r.src.len()
+}
+
+priv fn sel_peek(r: SelReader) -> u8 {
+    r.src.byte(r.pos)
+}
+
+priv fn sel_skip(mut r: SelReader) {
+    if r.pos < r.src.len() {
+        r.pos += sel_utf8_len(r.src.byte(r.pos))
+    }
+}
+
+/// Skips what Java's `Character.isWhitespace` takes: space characters that may break a line, and
+/// a few control characters.
+priv fn sel_skip_ws(mut r: SelReader) {
+    while r.pos < r.src.len() {
+        let len = sel_utf8_len(r.src.byte(r.pos))
+        let c = first_character(r.src[r.pos..r.pos + len])
+        let space = c == ' ' || (c >= 9 && c <= 13) || (c >= 0x1C && c <= 0x1F) ||
+            (is_java_space(c) && c != 0xA0 && c != 0x2007 && c != 0x202F)
+        if !space { break }
+        r.pos += len
+    }
+}
+
+priv fn sel_units(src: str, upto: u64) -> u64 {
+    let units: u64 = 0
+    for i in 0..upto {
+        let b = src.byte(i)
+        if (b & 0xC0) != 0x80 {
+            // A character starts here; outside the BMP it's two UTF-16 units, a held half one.
+            let half = b == 0xF4 && src.byte(i + 1) == 0x8F && src.byte(i + 2) >= 0xA0
+            units += if b >= 0xF0 && !half { 2 } else { 1 }
+        }
+    }
+    units
+}
+
+/// What stands before `at`, cut to its last 10 UTF-16 units.
+priv fn sel_context(src: str, at: u64) -> str {
+    let units = sel_units(src, at)
+    if units <= 10 { return src[0..at].clone() }
+    let out = "..."
+    let skip = units - 10
+    for c in src[0..at].chars() {
+        let n = held_units(c)
+        if skip >= n { skip -= n; continue }
+        // The cut may fall inside a pair.
+        if skip == 1 { push_half(mut out, 0xDC00 + ((c - 0x10000) & 0x3FF)) } else { out.push_scalar(c) }
+        skip = 0
+    }
+    out
+}
+
+priv fn sel_err_at(src: str, at: u64, msg: str) -> str {
+    let pos = sel_units(src, at)
+    let ctx = sel_context(src, at)
+    "${msg} at position ${pos}: ${ctx}<--[HERE]"
+}
+
+priv fn sel_err(r: SelReader, msg: str) -> str {
+    sel_err_at(r.src, r.pos, msg)
+}
+
+priv fn sel_quoted_char(b: u8) -> str {
+    std.text.from_scalar(b.to_u32())
+}
+
+priv fn sel_read_unquoted(mut r: SelReader) -> str {
+    let start = r.pos
+    while r.pos < r.src.len() {
+        let b = r.src.byte(r.pos)
+        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+            b == '_' || b == '-' || b == '.' || b == '+' {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+    r.src[start..r.pos].clone()
+}
+
+priv fn sel_read_until(mut r: SelReader, end: u8) -> Result<str, str> {
+    let out = ""
+    let escaped = false
+    while r.pos < r.src.len() {
+        let b = r.src.byte(r.pos)
+        let at = r.pos
+        sel_skip(mut r)
+        if escaped {
+            if b == end || b == '\\' {
+                out.push_scalar(b.to_u32())
+                escaped = false
+            } else {
+                let arg = "\\${r.src[at..r.pos]}"
+                return .Err(sel_err_at(r.src, at, "Invalid escape sequence '$arg' in quoted string"))
+            }
+        } else if b == '\\' {
+            escaped = true
+        } else if b == end {
+            return .Ok(out)
+        } else {
+            out.push(r.src[at..r.pos])
+        }
+    }
+    .Err(sel_err(r, "Unclosed quoted string"))
+}
+
+priv fn sel_read_string(mut r: SelReader) -> Result<str, str> {
+    if r.pos >= r.src.len() { return .Ok("") }
+    let q = r.src.byte(r.pos)
+    if q != '"' && q != '\'' {
+        return .Ok(sel_read_unquoted(mut r))
+    }
+    sel_skip(mut r)
+    sel_read_until(mut r, q)
+}
+
+priv fn sel_expect(mut r: SelReader, c: u8) -> Result<(), str> {
+    if r.pos >= r.src.len() || r.src.byte(r.pos) != c {
+        let shown = sel_quoted_char(c)
+        return .Err(sel_err(r, "Expected '$shown'"))
+    }
+    r.pos += 1
+    .Ok(())
+}
+
+priv fn sel_peek_at(r: SelReader, n: u64) -> Option<u8> {
+    if r.pos + n < r.src.len() {
+        return .Some(r.src.byte(r.pos + n))
+    }
+    .None
+}
+
+priv fn sel_java_decimal(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let digits: u64 = 0
+    let points: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' {
+            if i != 0 { return .None }
+        } else if b == '.' {
+            points += 1
+        } else if b >= '0' && b <= '9' {
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 || points > 1 { return .None }
+    let full = ""
+    let i: u64 = 0
+    if text.byte(0) == '-' {
+        full.push_scalar(45)
+        i = 1
+    }
+    if i < text.len() && text.byte(i) == '.' {
+        full.push_scalar(48)
+    }
+    full.push(text[i..])
+    if text.ends_with(".") {
+        full.push_scalar(48)
+    }
+    .Some(full)
+}
+
+priv fn sel_parse_double(text: str) -> Option<f64> {
+    let .Some(full) = sel_java_decimal(text) else { return .None }
+    let parsed = try { Option.Some(std.num.parse_f64(full)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn sel_parse_float(text: str) -> Option<f32> {
+    let .Some(full) = sel_java_decimal(text) else { return .None }
+    let parsed = try { Option.Some(std.num.parse_f32(full)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn sel_parse_i32(text: str) -> Option<i32> {
+    let .Some(v) = parse_i64_opt(text) else { return .None }
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v.to_i32())
+}
+
+priv fn sel_read_double(mut r: SelReader) -> Result<f64, str> {
+    let start = r.pos
+    while r.pos < r.src.len() {
+        let b = r.src.byte(r.pos)
+        if (b >= '0' && b <= '9') || b == '.' || b == '-' {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+    let token = r.src[start..r.pos].clone()
+    if token.is_empty() {
+        return .Err(sel_err(r, "Expected double"))
+    }
+    match sel_parse_double(token) {
+        .Some(v) => .Ok(v),
+        .None => {
+            r.pos = start
+            .Err(sel_err(r, "Invalid double '$token'"))
+        },
+    }
+}
+
+priv fn sel_read_int(mut r: SelReader) -> Result<i32, str> {
+    let start = r.pos
+    while r.pos < r.src.len() {
+        let b = r.src.byte(r.pos)
+        if (b >= '0' && b <= '9') || b == '.' || b == '-' {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+    let token = r.src[start..r.pos].clone()
+    if token.is_empty() {
+        return .Err(sel_err(r, "Expected integer"))
+    }
+    match sel_parse_i32(token) {
+        .Some(v) => .Ok(v),
+        .None => {
+            r.pos = start
+            .Err(sel_err(r, "Invalid integer '$token'"))
+        },
+    }
+}
+
+priv fn sel_read_boolean(mut r: SelReader) -> Result<bool, str> {
+    let start = r.pos
+    let value = sel_read_string(mut r)?
+    if value.is_empty() {
+        return .Err(sel_err(r, "Expected boolean"))
+    }
+    if value == "true" { return .Ok(true) }
+    if value == "false" { return .Ok(false) }
+    r.pos = start
+    .Err(sel_err(r, "Invalid boolean: expected 'true' or 'false' but found '$value'"))
+}
+
+priv fn sel_identifier_ok(raw: str) -> bool {
+    if raw.is_empty() { return true }
+    let colons: u64 = 0
+    let colon_at: i64 = -1
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ':' {
+            colons += 1
+            if colon_at < 0 { colon_at = i.to_i64() }
+        }
+    }
+    if colons > 1 { return false }
+    let ns = if colon_at >= 0 { raw[0..colon_at.to_u64()] } else { "minecraft" }
+    for i in 0..ns.len() {
+        let b = ns.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sel_canonical_id(raw: str) -> str {
+    if raw.is_empty() { return "minecraft:" }
+    let colon_at: i64 = -1
+    for i in 0..raw.len() {
+        if raw.byte(i) == ':' {
+            colon_at = i.to_i64()
+            break
+        }
+    }
+    if colon_at == 0 {
+        "minecraft$raw"
+    } else if colon_at > 0 {
+        raw.clone()
+    } else {
+        "minecraft:${raw}"
+    }
+}
+
+priv fn sel_read_identifier(mut r: SelReader) -> Result<str, str> {
+    let start = r.pos
+    while r.pos < r.src.len() {
+        let b = r.src.byte(r.pos)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '_' || b == ':' ||
+            b == '/' || b == '.' || b == '-' {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+    let raw = r.src[start..r.pos].clone()
+    if !sel_identifier_ok(raw) {
+        r.pos = start
+        return .Err(sel_err(r, "Invalid ID"))
+    }
+    .Ok(sel_canonical_id(raw))
+}
+
+priv fn sel_read_range_number(mut r: SelReader) -> str {
+    let start = r.pos
+    while r.pos < r.src.len() {
+        let b = r.src.byte(r.pos)
+        let dot_ok = b == '.' && sel_peek_at(r, 1) != .Some('.')
+        if (b >= '0' && b <= '9') || b == '-' || dot_ok {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+    r.src[start..r.pos].clone()
+}
+
+priv fn sel_range_text(mut r: SelReader) -> Result<SelRangeText, str> {
+    if r.pos >= r.src.len() {
+        return .Err(sel_err(r, "Expected value or range of values"))
+    }
+    let start = r.pos
+    let min = sel_read_range_number(mut r)
+    let max = min.clone()
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '.' && sel_peek_at(r, 1) == .Some('.') {
+        r.pos += 2
+        max = sel_read_range_number(mut r)
+    }
+    .Ok(SelRangeText { min: min, max: max, start: start })
+}
+
+priv fn sel_range_err(src: str, at: u64, msg: str) -> str {
+    sel_err_at(src, at, msg)
+}
+
+priv fn sel_parse_doubles(mut r: SelReader) -> Result<(Option<f64>, Option<f64>), str> {
+    let t = sel_range_text(mut r)?
+    let min: Option<f64> = .None
+    let max: Option<f64> = .None
+    if !t.min.is_empty() {
+        match sel_parse_double(t.min) {
+            .Some(v) => min = .Some(v),
+            .None => return .Err(sel_range_err(r.src, t.start, "Invalid double '${t.min}'")),
+        }
+    }
+    if !t.max.is_empty() {
+        match sel_parse_double(t.max) {
+            .Some(v) => max = .Some(v),
+            .None => return .Err(sel_range_err(r.src, t.start, "Invalid double '${t.max}'")),
+        }
+    }
+    if min is .None && max is .None {
+        return .Err(sel_range_err(r.src, t.start, "Expected value or range of values"))
+    }
+    if min is .Some(a) && max is .Some(b) {
+        let swapped = a > b || (a == 0.0 && b == 0.0 && std.f64.to_bits(a) == 0 && std.f64.to_bits(b) != 0)
+        if swapped {
+            return .Err(sel_range_err(r.src, t.start, "Min cannot be bigger than max"))
+        }
+    }
+    .Ok((min, max))
+}
+
+priv fn sel_parse_ints(mut r: SelReader) -> Result<(Option<i32>, Option<i32>), str> {
+    let t = sel_range_text(mut r)?
+    let min: Option<i32> = .None
+    let max: Option<i32> = .None
+    if !t.min.is_empty() {
+        match sel_parse_i32(t.min) {
+            .Some(v) => min = .Some(v),
+            .None => return .Err(sel_range_err(r.src, t.start, "Invalid integer '${t.min}'")),
+        }
+    }
+    if !t.max.is_empty() {
+        match sel_parse_i32(t.max) {
+            .Some(v) => max = .Some(v),
+            .None => return .Err(sel_range_err(r.src, t.start, "Invalid integer '${t.max}'")),
+        }
+    }
+    if min is .None && max is .None {
+        return .Err(sel_range_err(r.src, t.start, "Expected value or range of values"))
+    }
+    if min is .Some(a) && max is .Some(b) {
+        if a > b {
+            return .Err(sel_range_err(r.src, t.start, "Min cannot be bigger than max"))
+        }
+    }
+    .Ok((min, max))
+}
+
+priv fn sel_parse_degrees(mut r: SelReader) -> Result<(Option<f32>, Option<f32>), str> {
+    let t = sel_range_text(mut r)?
+    let min: Option<f32> = .None
+    let max: Option<f32> = .None
+    if !t.min.is_empty() {
+        match sel_parse_float(t.min) {
+            .Some(v) => min = .Some(v),
+            .None => return .Err(sel_range_err(r.src, t.start, "Invalid float '${t.min}'")),
+        }
+    }
+    if !t.max.is_empty() {
+        match sel_parse_float(t.max) {
+            .Some(v) => max = .Some(v),
+            .None => return .Err(sel_range_err(r.src, t.start, "Invalid float '${t.max}'")),
+        }
+    }
+    if min is .None && max is .None {
+        return .Err(sel_range_err(r.src, t.start, "Expected value or range of values"))
+    }
+    .Ok((min, max))
+}
+
+priv fn sel_invert(mut r: SelReader) -> bool {
+    sel_skip_ws(mut r)
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '!' {
+        sel_skip(mut r)
+        sel_skip_ws(mut r)
+        return true
+    }
+    false
+}
+
+priv fn sel_starts_tag(mut r: SelReader) -> bool {
+    sel_skip_ws(mut r)
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '#' {
+        sel_skip(mut r)
+        sel_skip_ws(mut r)
+        return true
+    }
+    false
+}
+
+priv fn sel_set_can_any(s: SelSet) -> bool {
+    s.lim != 1
+}
+
+priv fn sel_set_can_element(s: SelSet, inverted: bool) -> bool {
+    if inverted { return s.lim != 1 }
+    s.lim == 0
+}
+
+priv fn sel_set_can_tag(s: SelSet, tag: str) -> bool {
+    if !sel_set_can_any(s) { return false }
+    for t in s.tags {
+        if t == tag { return false }
+    }
+    true
+}
+
+priv fn sel_set_mark_element(mut s: SelSet, inverted: bool) {
+    s.lim = if inverted { 2 } else { 1 }
+}
+
+priv fn sel_set_mark_tag(mut s: SelSet, tag: str) {
+    s.lim = 2
+    s.tags.push(tag.clone())
+}
+
+priv fn sel_usable(p: SelState, key: str) -> Option<bool> {
+    if key == "name" { return .Some(sel_set_can_any(p.names)) }
+    if key == "distance" { return .Some(!p.has_distance) }
+    if key == "level" { return .Some(!p.has_level) }
+    if key == "x" { return .Some(!p.has_x) }
+    if key == "y" { return .Some(!p.has_y) }
+    if key == "z" { return .Some(!p.has_z) }
+    if key == "dx" { return .Some(!p.has_dx) }
+    if key == "dy" { return .Some(!p.has_dy) }
+    if key == "dz" { return .Some(!p.has_dz) }
+    if key == "x_rotation" { return .Some(!p.has_x_rot) }
+    if key == "y_rotation" { return .Some(!p.has_y_rot) }
+    if key == "limit" { return .Some(!p.current && !p.limited) }
+    if key == "sort" { return .Some(!p.current && !p.sorted) }
+    if key == "gamemode" { return .Some(sel_set_can_any(p.modes)) }
+    if key == "team" { return .Some(sel_set_can_any(p.teams)) }
+    if key == "type" { return .Some(sel_set_can_any(p.types)) }
+    if key == "scores" { return .Some(!p.scored) }
+    if key == "advancements" { return .Some(!p.advanced) }
+    if key == "tag" || key == "nbt" || key == "predicate" { return .Some(true) }
+    .None
+}
+
+priv fn sel_player_gamemode(name: str) -> bool {
+    name == "survival" || name == "creative" || name == "adventure" || name == "spectator"
+}
+
+priv fn sel_entity_type_exists(id: str) -> bool {
+    let at = 0
+    let found = for i in 0..id.len() {
+        if id.byte(i) == ':' {
+            at = i
+            break true
+        }
+    } else { false }
+    if !found { return false }
+    let ns = id[0..at]
+    let path = id[at + 1..]
+    ns == "minecraft" && known_entity_type(path)
+}
+
+priv fn sel_nbt_value(mut r: SelReader) -> Result<(), str> {
+    sel_skip_ws(mut r)
+    if r.pos >= r.src.len() {
+        return .Err(sel_err(r, "Expected a valid unquoted string"))
+    }
+    let b = r.src.byte(r.pos)
+    if b == '{' || b == '[' {
+        let close: u8 = if b == '{' { '}' } else { ']' }
+        let open = b
+        let depth: u64 = 0
+        let quote: u8 = 0
+        let escaped = false
+        while r.pos < r.src.len() {
+            let c = r.src.byte(r.pos)
+            if quote != 0 {
+                r.pos += 1
+                if escaped { escaped = false }
+                else if c == '\\' { escaped = true }
+                else if c == quote { quote = 0 }
+                continue
+            }
+            if c == '"' || c == '\'' {
+                quote = c
+                r.pos += 1
+                continue
+            }
+            if c == open {
+                depth += 1
+                r.pos += 1
+                continue
+            }
+            if c == close {
+                depth -= 1
+                r.pos += 1
+                if depth == 0 { return .Ok(()) }
+                continue
+            }
+            if open == '{' && depth == 1 {
+                // Check values after a colon.
+                if c == ':' {
+                    r.pos += 1
+                    sel_skip_ws(mut r)
+                    if r.pos >= r.src.len() {
+                        return .Err(sel_err(r, "Expected a valid unquoted string"))
+                    }
+                    let vb = r.src.byte(r.pos)
+                    if vb == ']' || vb == '}' {
+                        return .Err(sel_err(r, "Expected a valid unquoted string"))
+                    }
+                    if vb == '{' || vb == '[' {
+                        sel_nbt_value(mut r)?
+                        // The recursive value consumed its braces; continue this compound.
+                        continue
+                    }
+                    if vb == '"' || vb == '\'' {
+                        let q = vb
+                        r.pos += 1
+                        let esc = false
+                        while r.pos < r.src.len() {
+                            let qc = r.src.byte(r.pos)
+                            r.pos += 1
+                            if esc { esc = false }
+                            else if qc == '\\' { esc = true }
+                            else if qc == q { break }
+                        }
+                        continue
+                    }
+                    // Unquoted value token.
+                    let vs = r.pos
+                    while r.pos < r.src.len() {
+                        let vc = r.src.byte(r.pos)
+                        if vc == ',' || vc == '}' || vc == ']' || vc == ' ' || vc == '\t' || vc == '\r' || vc == '\n' {
+                            break
+                        }
+                        r.pos += 1
+                    }
+                    if r.pos == vs {
+                        return .Err(sel_err(r, "Expected a valid unquoted string"))
+                    }
+                    continue
+                }
+            }
+            r.pos += 1
+        }
+        if depth != 0 {
+            return .Err(sel_err(r, "Expected a valid unquoted string"))
+        }
+        return .Ok(())
+    }
+    if b == '"' || b == '\'' {
+        let q = b
+        r.pos += 1
+        let esc = false
+        while r.pos < r.src.len() {
+            let c = r.src.byte(r.pos)
+            r.pos += 1
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == q { return .Ok(()) }
+        }
+        return .Err(sel_err(r, "Unclosed quoted string"))
+    }
+    let start = r.pos
+    while r.pos < r.src.len() {
+        let c = r.src.byte(r.pos)
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            break
+        }
+        r.pos += 1
+    }
+    if r.pos == start {
+        return .Err(sel_err(r, "Expected a valid unquoted string"))
+    }
+    .Ok(())
+}
+
+priv fn sel_nbt_option(mut r: SelReader) -> Result<(), str> {
+    let _ = sel_invert(mut r)
+    sel_skip_ws(mut r)
+    if r.pos >= r.src.len() {
+        return .Err(sel_err(r, "Expected a valid unquoted string"))
+    }
+    let b = r.src.byte(r.pos)
+    if b == '{' {
+        return sel_nbt_value(mut r)
+    }
+    if b == '[' {
+        // A valid SNBT list tag, but not a compound.
+        sel_nbt_value(mut r)?
+        return .Err(sel_err(r, "Expected compound tag"))
+    }
+    // Parse any other SNBT tag, then reject it as not a compound.
+    sel_nbt_value(mut r)?
+    .Err(sel_err(r, "Expected compound tag"))
+}
+
+priv fn sel_parse_scores(mut r: SelReader) -> Result<(), str> {
+    sel_expect(mut r, '{')?
+    sel_skip_ws(mut r)
+    let have = false
+    while r.pos < r.src.len() && r.src.byte(r.pos) != '}' {
+        sel_skip_ws(mut r)
+        let _name = sel_read_unquoted(mut r)
+        sel_skip_ws(mut r)
+        sel_expect(mut r, '=')?
+        sel_skip_ws(mut r)
+        let _range = sel_parse_ints(mut r)?
+        have = true
+        sel_skip_ws(mut r)
+        if r.pos < r.src.len() && r.src.byte(r.pos) == ',' {
+            r.pos += 1
+        }
+    }
+    sel_expect(mut r, '}')?
+    let _ = have
+    .Ok(())
+}
+
+priv fn sel_parse_criteria(mut r: SelReader) -> Result<(), str> {
+    sel_skip_ws(mut r)
+    sel_expect(mut r, '{')?
+    sel_skip_ws(mut r)
+    while r.pos < r.src.len() && r.src.byte(r.pos) != '}' {
+        sel_skip_ws(mut r)
+        let _name = sel_read_unquoted(mut r)
+        sel_skip_ws(mut r)
+        sel_expect(mut r, '=')?
+        sel_skip_ws(mut r)
+        let _done = sel_read_boolean(mut r)?
+        sel_skip_ws(mut r)
+        if r.pos < r.src.len() && r.src.byte(r.pos) == ',' {
+            r.pos += 1
+        }
+    }
+    sel_skip_ws(mut r)
+    sel_expect(mut r, '}')?
+    sel_skip_ws(mut r)
+    .Ok(())
+}
+
+priv fn sel_parse_advancements(mut r: SelReader) -> Result<(), str> {
+    sel_expect(mut r, '{')?
+    sel_skip_ws(mut r)
+    let have = false
+    while r.pos < r.src.len() && r.src.byte(r.pos) != '}' {
+        sel_skip_ws(mut r)
+        let _id = sel_read_identifier(mut r)?
+        sel_skip_ws(mut r)
+        sel_expect(mut r, '=')?
+        sel_skip_ws(mut r)
+        if r.pos < r.src.len() && r.src.byte(r.pos) == '{' {
+            sel_parse_criteria(mut r)?
+        } else {
+            let _done = sel_read_boolean(mut r)?
+        }
+        have = true
+        sel_skip_ws(mut r)
+        if r.pos < r.src.len() && r.src.byte(r.pos) == ',' {
+            r.pos += 1
+        }
+    }
+    sel_expect(mut r, '}')?
+    let _ = have
+    .Ok(())
+}
+
+priv fn sel_parse_entity_type(mut r: SelReader, mut p: SelState) -> Result<(), str> {
+    let start = r.pos
+    let inverted = sel_invert(mut r)
+    if sel_starts_tag(mut r) {
+        if !sel_set_can_any(p.types) {
+            return .Err(sel_err_at(r.src, start, "Option 'type' isn't applicable here"))
+        }
+        let tag = sel_read_identifier(mut r)?
+        if !sel_set_can_tag(p.types, tag) {
+            return .Err(sel_err_at(r.src, start, "Option 'type' isn't applicable here"))
+        }
+        sel_set_mark_tag(mut p.types, tag)
+        return .Ok(())
+    }
+    if !sel_set_can_element(p.types, inverted) {
+        return .Err(sel_err_at(r.src, start, "Option 'type' isn't applicable here"))
+    }
+    let id = sel_read_identifier(mut r)?
+    if !sel_entity_type_exists(id) {
+        return .Err(sel_err_at(r.src, start, "Invalid or unknown entity type '$id'"))
+    }
+    sel_set_mark_element(mut p.types, inverted)
+    .Ok(())
+}
+
+priv fn sel_parse_option_value(mut r: SelReader, mut p: SelState, key: str) -> Result<(), str> {
+    if key == "name" {
+        let start = r.pos
+        let inverted = sel_invert(mut r)
+        let _name = sel_read_string(mut r)?
+        if !sel_set_can_element(p.names, inverted) {
+            return .Err(sel_err_at(r.src, start, "Option 'name' isn't applicable here"))
+        }
+        sel_set_mark_element(mut p.names, inverted)
+        return .Ok(())
+    }
+    if key == "distance" {
+        let start = r.pos
+        let (min, max) = sel_parse_doubles(mut r)?
+        let low_bad = if min is .Some(v) { v < 0.0 } else { false }
+        let high_bad = if max is .Some(v) { v < 0.0 } else { false }
+        if low_bad || high_bad {
+            return .Err(sel_err_at(r.src, start, "Distance cannot be negative"))
+        }
+        p.has_distance = true
+        return .Ok(())
+    }
+    if key == "level" {
+        let start = r.pos
+        let (min, max) = sel_parse_ints(mut r)?
+        let low_bad = if min is .Some(v) { v < 0 } else { false }
+        let high_bad = if max is .Some(v) { v < 0 } else { false }
+        if low_bad || high_bad {
+            return .Err(sel_err_at(r.src, start, "Level shouldn't be negative"))
+        }
+        p.has_level = true
+        return .Ok(())
+    }
+    if key == "x" || key == "y" || key == "z" || key == "dx" || key == "dy" || key == "dz" {
+        let _v = sel_read_double(mut r)?
+        if key == "x" { p.has_x = true }
+        else if key == "y" { p.has_y = true }
+        else if key == "z" { p.has_z = true }
+        else if key == "dx" { p.has_dx = true }
+        else if key == "dy" { p.has_dy = true }
+        else { p.has_dz = true }
+        return .Ok(())
+    }
+    if key == "x_rotation" {
+        let _d = sel_parse_degrees(mut r)?
+        p.has_x_rot = true
+        return .Ok(())
+    }
+    if key == "y_rotation" {
+        let _d = sel_parse_degrees(mut r)?
+        p.has_y_rot = true
+        return .Ok(())
+    }
+    if key == "limit" {
+        let start = r.pos
+        let count = sel_read_int(mut r)?
+        if count < 1 {
+            return .Err(sel_err_at(r.src, start, "Limit must be at least 1"))
+        }
+        p.limited = true
+        return .Ok(())
+    }
+    if key == "sort" {
+        let start = r.pos
+        let name = sel_read_unquoted(mut r)
+        if name != "nearest" && name != "furthest" && name != "random" && name != "arbitrary" {
+            return .Err(sel_err_at(r.src, start, "Invalid or unknown sort type '$name'"))
+        }
+        p.sorted = true
+        return .Ok(())
+    }
+    if key == "gamemode" {
+        let start = r.pos
+        let inverted = sel_invert(mut r)
+        if !sel_set_can_element(p.modes, inverted) {
+            return .Err(sel_err_at(r.src, start, "Option 'gamemode' isn't applicable here"))
+        }
+        let name = sel_read_unquoted(mut r)
+        if !sel_player_gamemode(name) {
+            return .Err(sel_err_at(r.src, start, "Invalid or unknown game mode '$name'"))
+        }
+        sel_set_mark_element(mut p.modes, inverted)
+        return .Ok(())
+    }
+    if key == "team" {
+        let start = r.pos
+        let inverted = sel_invert(mut r)
+        let _team = sel_read_unquoted(mut r)
+        if !sel_set_can_element(p.teams, inverted) {
+            return .Err(sel_err_at(r.src, start, "Option 'team' isn't applicable here"))
+        }
+        sel_set_mark_element(mut p.teams, inverted)
+        return .Ok(())
+    }
+    if key == "type" {
+        return sel_parse_entity_type(mut r, mut p)
+    }
+    if key == "tag" {
+        let _inv = sel_invert(mut r)
+        let _tag = sel_read_unquoted(mut r)
+        return .Ok(())
+    }
+    if key == "nbt" {
+        return sel_nbt_option(mut r)
+    }
+    if key == "scores" {
+        sel_parse_scores(mut r)?
+        p.scored = true
+        return .Ok(())
+    }
+    if key == "advancements" {
+        sel_parse_advancements(mut r)?
+        p.advanced = true
+        return .Ok(())
+    }
+    // predicate
+    let _inv = sel_invert(mut r)
+    let _id = sel_read_identifier(mut r)?
+    .Ok(())
+}
+
+priv fn sel_parse_options(mut r: SelReader, mut p: SelState) -> Result<(), str> {
+    sel_skip_ws(mut r)
+    while r.pos < r.src.len() && r.src.byte(r.pos) != ']' {
+        sel_skip_ws(mut r)
+        let start = r.pos
+        let key = sel_read_string(mut r)?
+        let can = sel_usable(p, key)
+        if can is .None {
+            return .Err(sel_err_at(r.src, start, "Unknown option '$key'"))
+        }
+        if can is .Some(false) {
+            return .Err(sel_err_at(r.src, start, "Option '$key' isn't applicable here"))
+        }
+        sel_skip_ws(mut r)
+        if r.pos >= r.src.len() || r.src.byte(r.pos) != '=' {
+            return .Err(sel_err_at(r.src, start, "Expected value for option '$key'"))
+        }
+        r.pos += 1
+        sel_skip_ws(mut r)
+        sel_parse_option_value(mut r, mut p, key)?
+        sel_skip_ws(mut r)
+        if r.pos < r.src.len() {
+            if r.src.byte(r.pos) != ',' {
+                if r.src.byte(r.pos) != ']' {
+                    return .Err(sel_err(r, "Expected end of options"))
+                }
+                break
+            }
+            r.pos += 1
+        }
+    }
+    if r.pos >= r.src.len() {
+        return .Err(sel_err(r, "Expected end of options"))
+    }
+    r.pos += 1
+    .Ok(())
+}
+
+priv fn sel_uuid_valid(text: str) -> bool {
+    // Java UUID.fromString: five dash-separated signed hex groups, 32/16/16/16/48 bits.
+    if text.len() > 36 { return false }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '-' {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(text[start..].clone())
+    if parts.len() != 5 { return false }
+    let limits: [u64; 5] = [0xffffffff, 0xffff, 0xffff, 0xffff, 0xffffffffffff]
+    for k in 0..5 {
+        let p = parts[k]
+        if p.is_empty() { return false }
+        let neg = p.byte(0) == '-'
+        let plus = p.byte(0) == '+'
+        let s = if neg || plus { 1 } else { 0 }
+        if s >= p.len() { return false }
+        let val: u64 = 0
+        for i in s..p.len() {
+            let b = p.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+                else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+                else { return false }
+            val = val * 16 + d
+        }
+        if neg { return false }
+        if val > limits[k] { return false }
+    }
+    true
+}
+
+priv fn sel_name_or_uuid(mut r: SelReader) -> Result<(), str> {
+    let start = r.pos
+    let name = sel_read_string(mut r)?
+    if sel_uuid_valid(name) {
+        return .Ok(())
+    }
+    let mut_units: u64 = 0
+    for c in name.chars() {
+        mut_units += held_units(c)
+    }
+    if name.is_empty() || mut_units > 16 {
+        return .Err(sel_err_at(r.src, start, "Invalid name or UUID"))
+    }
+    .Ok(())
+}
+
+priv fn sel_parse_selector(mut r: SelReader, mut p: SelState) -> Result<(), str> {
+    if !sel_can_read(r) {
+        return .Err(sel_err(r, "Missing selector type"))
+    }
+    let start = r.pos
+    let kind = r.src.byte(r.pos)
+    sel_skip(mut r)
+    if kind == 'a' {
+        // players
+    } else if kind == 'e' || kind == 'n' || kind == 's' {
+        // entities
+    } else if kind == 'p' || kind == 'r' {
+        // nearest/random player
+    } else {
+        r.pos = start
+        // The argument is one scalar starting at `start`.
+        // Java looks at one UTF-16 unit, so at half of a character outside the BMP.
+        let len = sel_utf8_len(r.src.byte(start))
+        let ch = r.src[start..start + len].clone()
+        for c in r.src[start..start + len].chars() {
+            if held_units(c) == 2 {
+                ch.clear()
+                push_half(mut ch, 0xD800 + ((c - 0x10000) >> 10))
+            }
+        }
+        return .Err(sel_err(r, "Unknown selector type '@$ch'"))
+    }
+    if kind == 's' { p.current = true }
+    if r.pos < r.src.len() && r.src.byte(r.pos) == '[' {
+        r.pos += 1
+        sel_parse_options(mut r, mut p)?
+    }
+    .Ok(())
+}
+
+/// Validates a selector string as the text component codec does, returning the failure message
+/// after "Invalid selector component: <text>: ".
+pub fn validate_selector(text: str) -> Result<(), str> {
+    let r = SelReader { src: text, pos: 0 }
+    let p = sel_new_state()
+    let res: Result<(), str> = if text.len() > 0 && text.byte(0) == '@' {
+        r.pos = 1
+        sel_parse_selector(mut r, mut p)
+    } else {
+        sel_name_or_uuid(mut r)
+    }
+    if res is .Err(e) { return .Err(e) }
+    if r.pos < text.len() {
+        let shown = "${text[0..r.pos]}[${text[r.pos..]}]"
+        return .Err("Trailing data found '$shown'")
+    }
+    .Ok(())
+}

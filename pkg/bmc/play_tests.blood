@@ -1,0 +1,503 @@
+// Digging, building and inventories on a whole game, tick by tick and without sockets.
+namespace bmc
+
+struct Heard {
+    conn: u64
+    id: i32
+    body: Vec<u8>
+}
+
+/// A running game with everything it said since `clear`.
+struct Stage {
+    g: Game
+    now: u64
+    heard: Vec<Heard>
+    /// Ticks a chunk's frame stays with its worker, and the frames that do.
+    slow: u64 = 0
+    framing: Vec<(u64, u64)> = []
+}
+
+fn Stage.new(mode: mcconf.GameMode, view: i32) -> Stage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SetupFailed } {
+    let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
+    let props = mcconf.ServerProperties.defaults()
+    props.gamemode = mode
+    props.view_distance = view
+    props.level_type = "minecraft:flat"
+    let rules = WorldRules.load(props, d, [])?
+    let environment = mcenv.EnvData.load(d) catch { mcenv.BadData { .. } => fail SetupFailed { message: "environment" } }
+    let sky = Sky.new(environment, 1)?
+    let (level, source) = open_world(d, sky.environment, true)?
+    let items = mcitem.ItemRules.load(d)
+    let ids = KnownIds.load(d, items)?
+    let access = AccessData { ops: mcconf.OpsList.new(), whitelist: mcconf.Whitelist.new(), bans: mcconf.PlayerBans.new(), ip_bans: mcconf.IpBans.new() }
+    let g = Game.new(rules, sky, access, level, source, d, items, ids, mctext.Language.empty(), load_engine()?)
+    // Everybody appears in the middle.
+    g.spawn = mcblock.Pos { x: 0, y: -60, z: 0 }
+    g.spawn_radius = 0
+    Stage { g, now: 1000, heard: [] }
+}
+
+/// One tick; chunk frames are ready in the next one.
+fn Stage.step(mut s: Stage, w: Wires) needs { std.sys.Clock } {
+    s.now += 50
+    s.g.tick(w, s.now)
+    s.listen(w)
+}
+
+/// Takes in what the game said.
+fn Stage.listen(mut s: Stage, w: Wires) {
+    while w.jobs.try_recv() is .Ok(.Frame { key, .. }) { s.framing.push((s.now + s.slow * 50, key)) }
+    let late: Vec<(u64, u64)> = []
+    for (due, key) in s.framing { if due <= s.now { let _ = w.done.send(.Framed { key }) } else { late.push((due, key)) } }
+    s.framing = late
+    while w.lines.try_recv() is .Ok(_) {}
+    while w.commands.try_recv() is .Ok(c) {
+        match c {
+            .Batch { conn, packets } => {
+                let b = packets.view_of()
+                let at: u64 = 0
+                while record_at(b, at) is .Some(r) {
+                    s.heard.push(Heard { conn, id: r.id, body: b[r.from..r.to].to_vec() })
+                    at = r.to
+                }
+            },
+            .Kick { conn, .. } => s.heard.push(Heard { conn, id: -2, body: [] }),
+            _ => {},
+        }
+    }
+}
+
+fn Stage.steps(mut s: Stage, w: Wires, n: u64) needs { std.sys.Clock } { for _ in 0..n { s.step(w) } }
+
+/// A player in play, loaded and standing on the ground.
+fn Stage.enter(mut s: Stage, w: Wires, conn: u64) needs { std.sys.Clock } {
+    let info = mcproto.ClientInformation {
+        language: "en_us", view_distance: 10, chat_visibility: .Full, chat_colors: true, model_customisation: 0, main_hand: .Right,
+        text_filtering_enabled: false, allows_listing: true, particle_status: .All,
+    }
+    let profile = mcproto.GameProfile { id: mcwire.Uuid { high: 5, low: conn }, name: "Player${conn}", properties: [] }
+    let _ = w.events.send(.Joined(JoinInfo { conn, profile, info, latency_ms: 0, transferred: false, ip: "" }))
+    s.step(w)
+    let i = s.at(conn)
+    s.g.players[i].motion.load_timer = 0
+    s.g.players[i].motion.awaiting = .None
+    s.g.players[i].at.on_ground = true
+    s.steps(w, 8)
+}
+
+fn Stage.at(s: Stage, conn: u64) -> u64 { s.g.find(conn) ?? 0 }
+fn Stage.say(mut s: Stage, w: Wires, conn: u64, move p: mcproto.PlayServerbound) { let _ = w.events.send(.Packet(PlayDelivery { conn, at_ms: s.now, packet: p })) }
+fn Stage.count(s: Stage, conn: u64, id: i32) -> u64 {
+    let n: u64 = 0
+    for h in s.heard { if h.conn == conn && h.id == id { n += 1 } }
+    n
+}
+/// The packets `conn` was sent, those of `ids` only, in order.
+fn Stage.order(s: Stage, conn: u64, ids: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for h in s.heard { if h.conn == conn && ids.to_vec().contains(h.id) { out.push(h.id) } }
+    out
+}
+fn Stage.block(s: Stage, x: i32, y: i32, z: i32) -> str { mcdata.block_name(s.g.data, s.g.level.b.block(mcblock.at(s.g.level, mcblock.Pos { x, y, z }))).to_owned() }
+fn Stage.hold(mut s: Stage, conn: u64, cell: u64, name: str, count: i32) {
+    // Nothing is called item 0 but air: a wrong name fails the test.
+    let id = mcdata.item_find(s.g.data, name) ?? 0
+    let i = s.at(conn)
+    s.g.players[i].items.cells[cell] = mcslot.ItemStack.new(id.to_i32(), count)
+}
+
+fn action(kind: i32, x: i32, y: i32, z: i32, sequence: i32) -> mcproto.PlayServerbound {
+    .PlayerAction(mcproto.ServerboundPlayerAction { action: kind, pos: mcwire.BlockPos { x, y, z }, direction: 1, sequence })
+}
+fn use_on(x: i32, y: i32, z: i32, face: i32, sequence: i32) -> mcproto.PlayServerbound {
+    .UseItemOn(mcproto.ServerboundUseItemOn { hand: 0, pos: mcwire.BlockPos { x, y, z }, direction: face, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence })
+}
+
+/// Runs `play` on a new game and lets go of the channels afterwards.
+fn on_stage(mode: mcconf.GameMode, play: |mut Stage, Wires| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { SetupFailed, std.sys.IoError } { on_wide_stage(mode, 3, play)? }
+
+fn on_wide_stage(mode: mcconf.GameMode, view: i32, play: |mut Stage, Wires| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { SetupFailed, std.sys.IoError } {
+    let s = Stage.new(mode, view)?
+    let poll = std.sys.Poll.open()?
+    let w = Wires.new(poll.waker(std.sys.Token { raw: 1 })?, 1)
+    play(mut s, w)
+    w.release()
+    std.sys.Poll.close(mut poll)?
+}
+
+/// Ticks from the start of digging until the block at -61 is gone; 200 when it stays. In the air a client says so in every tick.
+fn Stage.dig_time(mut s: Stage, w: Wires, x: i32, z: i32, in_air: bool = false) -> u64 needs { std.sys.Clock } {
+    s.say(w, 1, action(0, x, -61, z, 1))
+    s.step(w)
+    // Done far too early: the server breaks it when its time has come.
+    s.say(w, 1, action(3, x, -61, z, 2))
+    for n in 1u64..200 {
+        if in_air { s.say(w, 1, .MovePlayerStatusOnly(mcproto.ServerboundMovePlayerStatusOnly { flags: 0 })) }
+        s.step(w)
+        if s.block(x, -61, z) == "minecraft:air" { return n + 1 }
+    }
+    200
+}
+
+test "blocks take as long to dig as in vanilla" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            // Worked out apart from this code with Java's floats: 1 / 0.6 / 30 of it in a tick, and one more in the first.
+            assert s.dig_time(w, 1, 1) == 17
+            let i = s.at(1)
+            s.g.players[i].at.on_ground = false
+            assert s.dig_time(w, 2, 1, true) == 90
+            s.g.players[i].at.on_ground = true
+            // An iron shovel is six times as fast, and wears.
+            s.hold(1, 0, "minecraft:iron_shovel", 1)
+            assert s.dig_time(w, 1, 2) == 2
+            assert mcitem.damage_value(s.g.item_rules.items, s.g.players[i].items.cells[0]) == 1
+        })?
+    }
+}
+
+test "seven tenths are enough when the client says it is done" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.enter(w, 2)
+            s.heard.clear()
+            s.say(w, 1, action(0, 1, -61, 1, 7))
+            s.steps(w, 12)
+            assert s.block(1, -61, 1) == "minecraft:grass_block"
+            assert s.order(1, [mcplay.ID_BLOCK_CHANGED_ACK]).len() == 1
+            // The one who digs sees the cracks by himself, the other is told of every new stage.
+            assert s.count(1, mcplay.ID_BLOCK_DESTRUCTION) == 0 && s.count(2, mcplay.ID_BLOCK_DESTRUCTION) == 8
+            s.heard.clear()
+            s.say(w, 1, action(3, 1, -61, 1, 8))
+            s.step(w)
+            assert s.block(1, -61, 1) == "minecraft:air"
+            // The block first, then the word that it counts.
+            assert s.order(1, [mcplay.ID_BLOCK_UPDATE, mcplay.ID_BLOCK_CHANGED_ACK]).eq([mcplay.ID_BLOCK_UPDATE, mcplay.ID_BLOCK_CHANGED_ACK])
+            assert s.count(2, mcplay.ID_BLOCK_UPDATE) == 1
+            // Only the other hears and sees it break.
+            assert s.count(1, mcplay.ID_LEVEL_EVENT) == 0 && s.count(2, mcplay.ID_LEVEL_EVENT) == 1
+        })?
+    }
+}
+
+test "blocks out of reach stay, and a wrong sequence ends the connection" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            s.say(w, 1, action(0, 6, -61, 0, 1))
+            s.say(w, 1, action(0, 7, -61, 0, 2))
+            s.step(w)
+            // The eyes are at 0.5, -58.38: 5.5 and 6.7 blocks to the near edges.
+            assert s.block(6, -61, 0) == "minecraft:air" && s.block(7, -61, 0) == "minecraft:grass_block"
+            s.hold(1, 0, "minecraft:diamond_sword", 1)
+            s.say(w, 1, action(0, 1, -61, 0, 3))
+            s.step(w)
+            assert s.block(1, -61, 0) == "minecraft:grass_block"
+            assert s.count(1, -2) == 0
+            s.say(w, 1, action(0, 1, -61, 0, -1))
+            s.step(w)
+            assert s.count(1, -2) == 1
+        })?
+    }
+}
+
+test "placing uses the stack up, except in creative mode, and never goes into a player" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            let i = s.at(1)
+            s.hold(1, 0, "minecraft:stone", 2)
+            s.heard.clear()
+            s.say(w, 1, use_on(2, -61, 2, 1, 1))
+            s.step(w)
+            assert s.block(2, -60, 2) == "minecraft:stone" && s.g.players[i].items.cells[0].count == 1
+            let order = s.order(1, [mcplay.ID_BLOCK_UPDATE, mcplay.ID_BLOCK_CHANGED_ACK])
+            assert order.len() == 4 && order[3] == mcplay.ID_BLOCK_CHANGED_ACK
+            // Where they stand themselves.
+            s.say(w, 1, use_on(0, -61, 0, 1, 2))
+            s.step(w)
+            assert s.block(0, -60, 0) == "minecraft:air" && s.g.players[i].items.cells[0].count == 1
+            s.say(w, 1, use_on(2, -60, 2, 1, 3))
+            s.step(w)
+            assert s.block(2, -59, 2) == "minecraft:stone" && s.g.players[i].items.cells[0].is_empty()
+        })?
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            s.hold(1, 0, "minecraft:stone", 1)
+            s.say(w, 1, use_on(2, -61, 2, 1, 1))
+            s.step(w)
+            assert s.block(2, -60, 2) == "minecraft:stone" && s.g.players[s.at(1)].items.cells[0].count == 1
+        })?
+    }
+}
+
+test "a lever lights a lamp, unless the player sneaks to build on it" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            s.hold(1, 0, "minecraft:redstone_lamp", 1)
+            s.say(w, 1, use_on(2, -61, 0, 1, 1))
+            s.step(w)
+            s.hold(1, 0, "minecraft:lever", 1)
+            s.say(w, 1, use_on(2, -60, 0, 1, 2))
+            s.step(w)
+            assert s.block(2, -59, 0) == "minecraft:lever"
+            s.say(w, 1, use_on(2, -59, 0, 1, 3))
+            s.steps(w, 2)
+            let lamp = mcblock.Pos { x: 2, y: -60, z: 0 }
+            assert mcdata.state_light(s.g.data, mcblock.at(s.g.level, lamp)) == 15
+            assert mcblock.World.env(s.g.level.w, mcblock.Pos { x: 2, y: -60, z: 1 }, .BlockLight) == 14
+            // Sneaking with something in the hand does not pull the lever.
+            s.hold(1, 0, "minecraft:stone", 1)
+            s.say(w, 1, .PlayerInput(mcproto.ServerboundPlayerInput { flags: 32 }))
+            s.say(w, 1, use_on(2, -59, 0, 1, 4))
+            s.steps(w, 6)
+            assert mcdata.state_light(s.g.data, mcblock.at(s.g.level, lamp)) == 15 && s.block(2, -58, 0) == "minecraft:stone"
+            s.say(w, 1, .PlayerInput(mcproto.ServerboundPlayerInput { flags: 0 }))
+            s.say(w, 1, use_on(2, -59, 0, 1, 5))
+            s.steps(w, 6)
+            assert mcdata.state_light(s.g.data, mcblock.at(s.g.level, lamp)) == 0
+            assert mcblock.World.env(s.g.level.w, mcblock.Pos { x: 2, y: -60, z: 1 }, .BlockLight) == 0
+        })?
+    }
+}
+
+test "who comes later is sent the blocks as they are now" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            // Growing grass would be a change of its own.
+            s.g.level.w.rules.set(GR_RANDOM_TICK_SPEED, 0)
+            s.enter(w, 1)
+            // The chunk's packet was made before this.
+            s.say(w, 1, action(0, 3, -61, 3, 1))
+            s.enter(w, 2)
+            let chunk: bool = false
+            let told: bool = false
+            for h in s.heard {
+                if h.conn != 2 { continue }
+                if h.id == STORED && std.bytes.load_u64_le(h.body, 0) == chunk_frame_key(OVERWORLD, 0) { chunk = true }
+                // x 3, z 3, y -61 as `BlockPos.asLong`, then air.
+                if chunk && h.id == mcplay.ID_BLOCK_UPDATE && std.bytes.load_u64_be(h.body, 0) == pos_key(mcblock.Pos { x: 3, y: -61, z: 3 }) && h.body[8] == 0 { told = true }
+            }
+            assert chunk && told
+            // In the end the packet is made anew, and needs no correction.
+            s.steps(w, REFRAME_LATER.to_u64() + 10)
+            let cell = s.g.level.w.cells.find(0) ?? 9999
+            assert s.g.level.w.cells.all[cell].since_frame.is_empty()
+        })?
+    }
+}
+
+test "tools change blocks and wear, buckets pour and scoop where the player looks" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            let i = s.at(1)
+            s.hold(1, 0, "minecraft:iron_shovel", 1)
+            s.say(w, 1, use_on(2, -61, 2, 1, 1))
+            s.hold(1, 1, "minecraft:water_bucket", 1)
+            s.step(w)
+            assert s.block(2, -61, 2) == "minecraft:dirt_path"
+            assert mcitem.damage_value(s.g.item_rules.items, s.g.players[i].items.cells[0]) == 1
+            // Straight down at the block they stand on, and the water goes on top of it.
+            s.say(w, 1, .SetCarriedItem(mcproto.ServerboundSetCarriedItem { slot: 1 }))
+            s.say(w, 1, .UseItem(mcproto.ServerboundUseItem { hand: 0, sequence: 2, y_rot: 0.0f32, x_rot: 90.0f32 }))
+            s.step(w)
+            assert s.block(0, -60, 0) == "minecraft:water"
+            assert mcdata.item_name(s.g.data, s.g.players[i].items.cells[1].item_id.to_u32()) == "minecraft:bucket"
+            // It flows on after five ticks.
+            s.steps(w, 6)
+            assert s.block(1, -60, 0) == "minecraft:water" && s.block(3, -60, 0) == "minecraft:air"
+            s.say(w, 1, .UseItem(mcproto.ServerboundUseItem { hand: 0, sequence: 3, y_rot: 0.0f32, x_rot: 90.0f32 }))
+            s.step(w)
+            assert mcdata.item_name(s.g.data, s.g.players[i].items.cells[1].item_id.to_u32()) == "minecraft:water_bucket"
+            // Without its source the water dries up.
+            s.steps(w, 60)
+            assert s.block(0, -60, 0) == "minecraft:air" && s.block(1, -60, 0) == "minecraft:air"
+        })?
+    }
+}
+
+test "the others see what a player holds, and a swap of the hands as one event" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.enter(w, 2)
+            s.heard.clear()
+            s.hold(1, 0, "minecraft:stone", 3)
+            s.step(w)
+            assert s.count(2, mcplay.ID_SET_EQUIPMENT) == 1 && s.count(1, mcplay.ID_SET_EQUIPMENT) == 0
+            // The player's own client learns the slot.
+            assert s.count(1, mcplay.ID_CONTAINER_SET_SLOT) == 1
+            s.say(w, 1, action(8, 0, 0, 0, 0))
+            s.step(w)
+            assert s.count(2, mcplay.ID_SET_EQUIPMENT) == 1 && s.count(2, mcplay.ID_ENTITY_EVENT) == 1
+            assert s.g.players[s.at(1)].items.cells[0].is_empty() && s.g.players[s.at(1)].items.cells[40].count == 3
+            // Whoever comes later is told at once.
+            s.enter(w, 3)
+            assert s.count(3, mcplay.ID_SET_EQUIPMENT) == 1
+        })?
+    }
+}
+
+test "only operators change blocks near the spawn, once there are operators" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            s.enter(w, 2)
+            s.g.access.ops.add(mcconf.OpEntry { id: std.Uuid { hi: 5, lo: 2 }, name: "Player2", level: 4, bypass_player_limit: false })
+            s.heard.clear()
+            s.say(w, 1, action(0, 1, -61, 0, 1))
+            s.step(w)
+            assert s.block(1, -61, 0) == "minecraft:grass_block" && s.count(1, mcplay.ID_SYSTEM_CHAT) == 1
+            s.say(w, 2, action(0, 1, -61, 0, 1))
+            s.step(w)
+            assert s.block(1, -61, 0) == "minecraft:air"
+        })?
+    }
+}
+
+test "picking a block finds it in the inventory or, in creative mode, makes it" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            let i = s.at(1)
+            s.hold(1, 0, "minecraft:stone", 1)
+            s.say(w, 1, .PickItemFromBlock(mcproto.ServerboundPickItemFromBlock { pos: mcwire.BlockPos { x: 1, y: -61, z: 0 }, include_data: false }))
+            s.step(w)
+            // The first free slot of the hotbar.
+            assert s.g.players[i].items.selected == 1 && mcdata.item_name(s.g.data, s.g.players[i].items.cells[1].item_id.to_u32()) == "minecraft:grass_block"
+            s.hold(1, 20, "minecraft:dirt", 5)
+            s.say(w, 1, .PickItemFromBlock(mcproto.ServerboundPickItemFromBlock { pos: mcwire.BlockPos { x: 1, y: -62, z: 0 }, include_data: false }))
+            s.step(w)
+            assert s.g.players[i].items.selected == 2 && s.g.players[i].items.cells[2].count == 5 && s.g.players[i].items.cells[20].is_empty()
+        })?
+    }
+}
+
+test "blocks without an item of their own give the one they stand for" {
+    provide { std.sys.Host } {
+        let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
+        for (block, item) in [("wheat", "wheat_seeds"), ("kelp_plant", "kelp"), ("potted_poppy", "poppy"), ("red_candle_cake", "cake"), ("wall_torch", "torch"), ("tall_seagrass", "seagrass"), ("attached_melon_stem", "melon_seeds"), ("nether_portal", "")] {
+            let .Some(id) = mcdata.block_find(d, "minecraft:${block}") else { fail std.NotFound {} }
+            let got = item_of_block(d, id)
+            let name = if got > 0 { mcdata.item_name(d, got.to_u32()).to_owned() } else { "minecraft:" }
+            assert name == "minecraft:${item}"
+        }
+    }
+}
+
+test "a view of ten chunks is sent as fast as the client takes it" {
+    provide { std.sys.Host } {
+        on_wide_stage(.Survival, 10, { mut s, w =>
+            s.enter(w, 1)
+            let ticks: u64 = 8
+            let batches: u64 = 0
+            while s.count(1, STORED) < 473 && ticks < 200 {
+                // The client asks for as many as it may get.
+                let done = s.count(1, mcplay.ID_CHUNK_BATCH_FINISHED)
+                while batches < done {
+                    s.say(w, 1, .ChunkBatchReceived(mcproto.ServerboundChunkBatchReceived { desired_chunks_per_tick: 64.0f32 }))
+                    batches += 1
+                }
+                s.step(w)
+                ticks += 1
+            }
+            assert s.count(1, STORED) == 473
+            assert ticks <= 20
+        })?
+    }
+}
+
+test "a block and its light come back with the chunk, and so do its ticks" {
+    provide { std.sys.Host } {
+        on_stage(.Creative, { mut s, w =>
+            s.enter(w, 1)
+            let lamp = mcblock.Pos { x: 15, y: -60, z: 8 }
+            let torch = mcdata.block_default_state(s.g.data, mcdata.block_find(s.g.data, "minecraft:torch") ?? 0)
+            let _ = mcblock.set_block(mut s.g.level, lamp, torch, 3)
+            mcblock.World.schedule_block(mut s.g.level.w, mcblock.Pos { x: 3, y: -61, z: 3 }, s.g.level.b.block(torch), 100000, 0)
+            s.steps(w, 3)
+            let near = s.g.level.w.light.level(false, 17, -60, 8)
+            assert near == 12
+            // Far away: every chunk around the middle leaves the world and is made anew, but the changed one.
+            let there = Place { x: 4000.5, y: -60.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true }
+            s.g.teleport_player(0, there)
+            s.g.players[0].motion.awaiting = .None
+            s.steps(w, 40)
+            assert s.g.level.w.cells.find(mcticket.pack_chunk(0, 0)) is .None
+            assert s.g.level.w.cells.find(mcticket.pack_chunk(250, 0)) is .Some(_)
+            let back = Place { x: 0.5, y: -60.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true }
+            s.g.teleport_player(0, back)
+            s.g.players[0].motion.awaiting = .None
+            s.steps(w, 40)
+            assert s.block(15, -60, 8) == "minecraft:torch"
+            assert s.g.level.w.light.level(false, 15, -60, 8) == 14
+            // The neighbour chunk came without this light.
+            assert s.g.level.w.light.level(false, 17, -60, 8) == 12
+            assert s.g.level.w.block_ticks.count() == 1
+        })?
+    }
+}
+
+test "chunks keep coming when a worker is slow to frame them" {
+    // For so many ticks a frame stays with its worker.
+    for slow in [0u64, 1, 2, 3, 7] {
+        provide { std.sys.Host } {
+            on_wide_stage(.Survival, 10, { mut s, w =>
+                s.slow = slow
+                s.enter(w, 1)
+                let batches: u64 = 0
+                for _ in 0..400 {
+                    if s.count(1, STORED) == 473 { break }
+                    let done = s.count(1, mcplay.ID_CHUNK_BATCH_FINISHED)
+                    while batches < done {
+                        s.say(w, 1, .ChunkBatchReceived(mcproto.ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0f32 }))
+                        batches += 1
+                    }
+                    s.step(w)
+                }
+                if s.count(1, STORED) != 473 { let _ = dbg("a frame takes $slow more ticks: ${s.count(1, STORED)} of 473 chunks came") }
+                assert s.count(1, STORED) == 473
+            })?
+        }
+    }
+}
+
+test "no player waits for ever while workers dawdle and players come, walk off and leave" {
+    provide { std.sys.Host } {
+        on_wide_stage(.Survival, 10, { mut s, w =>
+            // The same delays in every run.
+            let seed: u64 = 20261223
+            let acked: Vec<u64> = Vec.filled(9, 0)
+            for tick in 0u64..700 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                s.slow = if tick < 500 { (seed >> 40) % 6 } else { 0 }
+                if tick % 20 == 0 && tick < 160 { s.enter(w, tick / 20 + 1) }
+                for conn in 1u64..9 {
+                    let .Some(i) = s.g.find(conn) else { continue }
+                    let done = s.count(conn, mcplay.ID_CHUNK_BATCH_FINISHED)
+                    // Clients answer late, too.
+                    if (seed >> (conn * 3)) % 4 != 0 {
+                        while acked[conn] < done {
+                            s.say(w, conn, .ChunkBatchReceived(mcproto.ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0f32 }))
+                            acked[conn] += 1
+                        }
+                    }
+                    // Off by a few chunks, or far away.
+                    if tick < 450 && (seed >> 20) % 97 == conn {
+                        let far = if (seed >> 33) % 3 == 0 { 3000.0 } else { 50.0 }
+                        s.g.teleport_player(i, Place { x: s.g.players[i].at.x + far, y: -60.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true })
+                        s.g.players[i].motion.awaiting = .None
+                    }
+                }
+                if tick == 300 { let _ = w.events.send(.Left { conn: 3, reason: "" }) }
+                s.step(w)
+            }
+            for p in s.g.players { assert p.sender.pending.is_empty() }
+            assert s.g.players.len() == 7
+        })?
+    }
+}

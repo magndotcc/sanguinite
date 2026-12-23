@@ -1,0 +1,429 @@
+namespace mcslot
+
+/// Every decoding or encoding failure in this package.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A primitive reader or writer failed.
+    Wire(mcwire.Error)
+    /// The buffer ended before the value was complete.
+    Truncated
+    /// An item or component id was out of range or unknown.
+    BadId(i32)
+    /// A component value exceeded its vanilla range or shape.
+    InvalidComponent
+    /// A registry identifier string was malformed.
+    InvalidIdentifier
+    /// A list or container exceeded its cap.
+    LengthTooLarge
+    /// Nesting exceeded 64 item-component levels.
+    DepthTooLarge
+    /// The total element or byte work budget was exhausted.
+    WorkExceeded
+    /// An NBT payload was malformed, truncated, or too deep/large.
+    BadNbt
+    /// An item stack template was empty or air.
+    EmptyTemplate
+    /// A value was not a valid UTF-16 or UTF-8 field.
+    BadText
+    /// The input ended inside a value of this many bytes.
+    Short(u8)
+    /// A string's length was negative.
+    StringNegative
+    /// A string declared more bytes than its limit allows.
+    StringBytes { got: i32, max: u64 }
+    /// A string was longer than its limit, in UTF-16 units.
+    StringUnits { got: u64, max: u64 }
+    /// A string declared more bytes than are left.
+    StringMissing { want: i32, left: u64 }
+    /// The string starting at this offset is not an identifier.
+    BadIdentifier { at: u32 }
+    /// A list has more entries than its codec allows.
+    TooMany { got: i32, max: u64 }
+    /// A negative number of list entries.
+    NegativeList(i32)
+    /// A negative number of set or map entries.
+    NegativeSet
+    /// A patch whose two counts add up to a negative number.
+    NegativePatch(i32)
+    /// A tag no registry has.
+    NoValue
+    /// The end of the input where NBT should start.
+    NbtMissing
+    /// An end tag where NBT needs a value.
+    NbtEnd
+    /// NBT over vanilla's quota: what was counted so far, and what came on top.
+    NbtTooLarge { used: u64, size: u64 }
+    /// NBT nested deeper than 512 levels.
+    NbtTooDeep
+    /// An NBT array with a negative length, as the size it would add.
+    NbtNegativeArray(i64)
+    /// An NBT list with a negative length.
+    NbtNegativeList(i32)
+    /// An NBT list of end tags that is not empty.
+    NbtNoListType
+    /// The NBT at this offset should have been a compound.
+    NotCompound { at: u32 }
+    /// The NBT at this offset does not hold what the codec with this number reads.
+    BadValue { codec: i32, at: u32 }
+    /// A written book's generation was outside 0 to 3.
+    BadGeneration(i32)
+    /// An enchantability below 1.
+    BadEnchantable(i32)
+    /// An enchantment level outside 0 to 255.
+    BadLevel { enchantment: i32, level: i32 }
+    /// A value in a length-prefixed stack with a negative size.
+    NegativeSize(i32)
+    /// A value in a length-prefixed stack that is larger than what is left.
+    SizeTooLarge(i32)
+    /// A string to send was longer than its limit, in UTF-16 units.
+    StringTooBig { got: u64, max: u64 }
+    /// NBT to send has a string over 65,535 bytes.
+    NbtTextTooLong
+}
+
+/// Maximum component entries in one data component patch.
+pub const MAX_PATCH_ENTRIES: u64 = 256
+
+/// Deepest nesting of items in items (bundles, containers, remainders), of items in text in items,
+/// and of hidden effects that is read from the network. Vanilla has no such limit and reads until its stack overflows, so this
+/// refuses packets it would take: on purpose, since every level costs the reader stack and a client
+/// decides how many there are. Saved items are not affected: NBT itself stops at 512.
+pub const MAX_NESTING: u32 = 64
+
+/// Default work budget for one component or stack: more than the largest packet, 8 MiB, can ask
+/// for, since every entry takes at least a byte.
+pub const DEFAULT_WORK: u64 = 16_777_216
+
+/// The limit of lists whose vanilla codec sets none (Integer.MAX_VALUE).
+pub const MAX_LIST: u64 = 2_147_483_647
+
+/// How much one NBT value from the network may weigh in memory: vanilla's `DEFAULT_NBT_QUOTA`.
+/// Vanilla sets no such limit to what it reads from disk, SNBT or JSON, and neither do we.
+pub const MAX_NBT_BYTES: u64 = 2 * 1024 * 1024
+
+/// The same for the few values vanilla reads without a limit (`TRUSTED_STREAM_CODEC`): in items,
+/// the title and author of a painting written out in full. Vanilla leaves them to the size of the
+/// packet, 8 MiB; this also bounds the memory that many tiny tags would take, at the
+/// weight vanilla allows a level file (`UNCOMPRESSED_NBT_QUOTA`).
+pub const MAX_TRUSTED_NBT_BYTES: u64 = 100 * 1024 * 1024
+
+/// Maximum nesting depth for network NBT tags.
+pub const MAX_NBT_DEPTH: u32 = 512
+
+/// How deep tags can be that are held: SNBT, unlike NBT that is read, goes to 1024.
+const MAX_HELD_DEPTH: u32 = 1100
+
+/// What reading and writing a value carries along.
+@derive(Copy)
+pub struct Ctx {
+    pub depth: u32
+    pub work: u64
+    names: Names
+    /// Leave the message of a failed write in the output, in place of what was written.
+    explain: bool
+}
+
+/// A fresh context with vanilla's registries.
+pub fn Ctx.new() -> Ctx {
+    Ctx { depth: 0, work: DEFAULT_WORK, names: Names.vanilla(), explain: false }
+}
+
+/// A fresh context with the entries and tags of a server that has data packs.
+pub fn Ctx.with(regs: Registries) -> Ctx from { regs } {
+    Ctx { depth: 0, work: DEFAULT_WORK, names: regs.names(), explain: false }
+}
+
+/// Charges `n` units of work, failing when the budget is spent.
+pub fn Ctx.charge(mut c: Ctx, n: u64) -> () fails { Error } {
+    if n > c.work { fail Error.WorkExceeded }
+    c.work -= n
+}
+
+/// Enters one level of item-component nesting.
+pub fn Ctx.enter(mut c: Ctx) -> () fails { Error } {
+    if c.depth >= MAX_NESTING { fail Error.DepthTooLarge }
+    c.depth += 1
+    c.charge(1)?
+}
+
+/// Leaves one level of item-component nesting.
+pub fn Ctx.leave(mut c: Ctx) {
+    if c.depth > 0 { c.depth -= 1 }
+}
+
+fn at32(r: mcwire.Reader) -> u32 { std.num.min(r.pos(), 0xFFFF_FFFF).to_u32() }
+
+/// `Truncated` with the size that was asked for.
+priv fn short(e: mcwire.Error, size: u8) -> Error {
+    if e == mcwire.Error.Truncated { Error.Short(size) } else { Error.Wire(e) }
+}
+
+/// Reads a byte.
+pub fn read_u8(mut r: mcwire.Reader) -> u8 fails { Error } {
+    try { r.u8()? } catch { e => fail short(e, 1) }
+}
+
+/// Reads a signed byte.
+pub fn read_i8(mut r: mcwire.Reader) -> i8 fails { Error } {
+    try { r.i8()? } catch { e => fail short(e, 1) }
+}
+
+/// Reads a big-endian u16.
+pub fn read_u16_be(mut r: mcwire.Reader) -> u16 fails { Error } {
+    try { r.u16()? } catch { e => fail short(e, 2) }
+}
+
+/// Reads a big-endian i32.
+pub fn read_i32(mut r: mcwire.Reader) -> i32 fails { Error } {
+    try { r.i32()? } catch { e => fail short(e, 4) }
+}
+
+/// Reads a big-endian u32.
+pub fn read_u32_be(mut r: mcwire.Reader) -> u32 fails { Error } {
+    try { r.u32()? } catch { e => fail short(e, 4) }
+}
+
+/// Reads a big-endian i64.
+pub fn read_i64(mut r: mcwire.Reader) -> i64 fails { Error } {
+    try { r.i64()? } catch { e => fail short(e, 8) }
+}
+
+/// Reads a big-endian u64.
+pub fn read_u64_be(mut r: mcwire.Reader) -> u64 fails { Error } {
+    try { r.u64()? } catch { e => fail short(e, 8) }
+}
+
+/// Reads a big-endian f32.
+pub fn read_f32(mut r: mcwire.Reader) -> f32 fails { Error } {
+    try { r.f32()? } catch { e => fail short(e, 4) }
+}
+
+/// Reads a big-endian f64.
+pub fn read_f64(mut r: mcwire.Reader) -> f64 fails { Error } {
+    try { r.f64()? } catch { e => fail short(e, 8) }
+}
+
+/// Reads a boolean byte.
+pub fn read_bool(mut r: mcwire.Reader) -> bool fails { Error } {
+    try { r.bool()? } catch { e => fail short(e, 1) }
+}
+
+/// Reads a VarInt. Like Java it drops the bits that don't fit; only a sixth byte is too long.
+pub fn read_var_int(mut r: mcwire.Reader) -> i32 fails { Error } {
+    let v: u32 = 0
+    for i in 0..5 {
+        let b = read_u8(mut r)?
+        v |= (b & 0x7F).to_u32() << (i * 7).to_u32()
+        if (b & 0x80) == 0 { return v.to_i32() }
+    }
+    fail Error.Wire(mcwire.Error.VarIntTooLong)
+}
+
+/// Reads a VarLong.
+pub fn read_var_long(mut r: mcwire.Reader) -> i64 fails { Error } {
+    try { r.var_long()? } catch { e => fail short(e, 1) }
+}
+
+/// Decodes bytes that are not UTF-8 as Java does: U+FFFD for each bad part, but one for a whole
+/// encoded surrogate.
+priv fn java_text_of(raw: [u8]) -> str {
+    let b = raw.to_vec()
+    for i in 0..b.len() {
+        if b[i] == 0xED && i + 2 < b.len() && b[i + 1] >= 0xA0 && b[i + 1] <= 0xBF && (b[i + 2] & 0xC0) == 0x80 {
+            b[i] = 0xEF
+            b[i + 1] = 0xBF
+            b[i + 2] = 0xBD
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Reads a string of at most `max_utf16` UTF-16 units, with vanilla's checks in their order.
+/// Bytes that are not UTF-8 become U+FFFD, as in Java.
+pub fn read_string(mut r: mcwire.Reader, max_utf16: u64) -> str fails { Error } {
+    let n = read_var_int(mut r)?
+    let max_bytes = max_utf16 * 3
+    if n < 0 { fail Error.StringNegative }
+    let len = n.to_u64()
+    if len > max_bytes { fail Error.StringBytes { got: n, max: max_bytes } }
+    if len > r.remaining() { fail Error.StringMissing { want: n, left: r.remaining() } }
+    let raw = read_take(mut r, len)?
+    let text = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => java_text_of(raw) }
+    if mcnbt.has_reserved(text) { text = mcnbt.from_utf8(text) }
+    // A UTF-16 unit takes at least a byte, U+FFFD for a bad byte apart.
+    if text.len() > max_utf16 {
+        let units: u64 = 0
+        for c in text.chars() { units += mcnbt.held_units(c) }
+        if units > max_utf16 { fail Error.StringUnits { got: units, max: max_utf16 } }
+    }
+    text
+}
+
+/// Reads a UUID.
+pub fn read_uuid(mut r: mcwire.Reader) -> mcwire.Uuid fails { Error } {
+    let high = read_u64_be(mut r)?
+    let low = read_u64_be(mut r)?
+    mcwire.Uuid { high, low }
+}
+
+/// Takes exactly `n` bytes.
+pub fn read_take(mut r: mcwire.Reader, n: u64) -> [u8] fails { Error } {
+    try { r.take(n)? } catch { e => fail Error.Wire(e) }
+}
+
+/// Bytes left in the reader.
+pub fn read_remaining(r: mcwire.Reader) -> u64 {
+    r.remaining()
+}
+
+/// Writes a boolean byte.
+pub fn write_bool(mut out: std.bytes.Bytes, v: bool) {
+    mcwire.write_bool(mut out, v)
+}
+
+/// Writes a u8.
+pub fn write_u8(mut out: std.bytes.Bytes, v: u8) {
+    mcwire.write_u8(mut out, v)
+}
+
+/// Writes an i32 in four bytes big-endian.
+pub fn write_i32(mut out: std.bytes.Bytes, v: i32) {
+    mcwire.write_i32(mut out, v)
+}
+
+/// Writes a u32 in four bytes big-endian.
+pub fn write_u32(mut out: std.bytes.Bytes, v: u32) {
+    mcwire.write_u32(mut out, v)
+}
+
+/// Writes an i64 in eight bytes big-endian.
+pub fn write_i64(mut out: std.bytes.Bytes, v: i64) {
+    mcwire.write_i64(mut out, v)
+}
+
+/// Writes an f32 in four bytes big-endian.
+pub fn write_f32(mut out: std.bytes.Bytes, v: f32) {
+    mcwire.write_f32(mut out, v)
+}
+
+/// Writes an f64 in eight bytes big-endian.
+pub fn write_f64(mut out: std.bytes.Bytes, v: f64) {
+    mcwire.write_f64(mut out, v)
+}
+
+/// Writes a VarInt.
+pub fn write_var_int(mut out: std.bytes.Bytes, v: i32) {
+    mcwire.write_var_int(mut out, v)
+}
+
+/// Writes two VarInts, small ones in one go.
+fn write_two_var_ints(mut out: std.bytes.Bytes, a: i32, b: i32) {
+    let x = a.to_u32()
+    let y = b.to_u32()
+    if (x | y) < 0x80 {
+        out.push_u16_be((x.to_u16() << 8) | y.to_u16())
+    } else {
+        mcwire.write_var_int(mut out, a)
+        mcwire.write_var_int(mut out, b)
+    }
+}
+
+/// Writes a UTF-8 string, failing if it exceeds `max_utf16` code units.
+pub fn write_string(mut out: std.bytes.Bytes, s: str, max_utf16: u64) fails { Error } {
+    let sent = if mcnbt.has_reserved(s) { mcnbt.to_utf8(s) } else { s.clone() }
+    try { mcwire.write_string(mut out, sent, max_utf16)? } catch {
+        mcwire.Error.StringTooLong => fail Error.StringTooBig { got: mcnbt.utf16_units_before(s, s.len()), max: max_utf16 },
+        e => fail Error.Wire(e),
+    }
+}
+
+/// Writes a UUID.
+pub fn write_uuid(mut out: std.bytes.Bytes, v: mcwire.Uuid) {
+    mcwire.write_uuid(mut out, v)
+}
+
+/// Writes a packed block position.
+pub fn write_block_pos(mut out: std.bytes.Bytes, p: mcwire.BlockPos) {
+    mcwire.write_block_pos(mut out, p)
+}
+
+/// Reads a packed block position.
+pub fn read_block_pos(mut r: mcwire.Reader) -> mcwire.BlockPos fails { Error } {
+    try { r.block_pos()? } catch { e => fail short(e, 8) }
+}
+
+/// Whether `s` is an identifier as `Identifier.parse` takes it, with or without a namespace.
+pub fn identifier_ok(s: str) -> bool {
+    let n = s.len()
+    let colon = n
+    for i in 0..n {
+        if s.byte(i) == ':' {
+            colon = i
+            break
+        }
+    }
+    let path = if colon == n { 0 } else { colon + 1 }
+    if colon == 2 && s.byte(0) == '.' && s.byte(1) == '.' { return false }
+    for i in 0..n {
+        if i != colon && !name_char_ok(s.byte(i)) && !(i >= path && s.byte(i) == '/') { return false }
+    }
+    true
+}
+
+/// Reads an identifier, answering it with its namespace.
+pub fn read_id(mut r: mcwire.Reader) -> str fails { Error } {
+    let at = at32(r)
+    let s = read_string(mut r, 32767)?
+    if !identifier_ok(s) { fail Error.BadIdentifier { at } }
+    if s.len() > 0 && s.byte(0) != ':' && s.contains(":") { return s }
+    match parse_ident(s) { .Ok(id) => id, .Err(_) => fail Error.BadIdentifier { at } }
+}
+
+/// Writes an Identifier string.
+pub fn write_id(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    if !identifier_ok(s) { fail Error.InvalidIdentifier }
+    write_string(mut out, s, 32767)?
+}
+
+/// Reads the length of a list of at most `max` entries.
+pub fn read_count(mut r: mcwire.Reader, max: u64, mut ctx: Ctx) -> u64 fails { Error } {
+    let n = read_var_int(mut r)?
+    if n < 0 { fail Error.NegativeList(n) }
+    checked_count(r, n, max, mut ctx)?
+}
+
+/// `read_count` for sets and maps, whose Java constructors refuse a negative size differently.
+fn read_set_count(mut r: mcwire.Reader, max: u64, mut ctx: Ctx) -> u64 fails { Error } {
+    let n = read_var_int(mut r)?
+    if n < 0 { fail Error.NegativeSet }
+    checked_count(r, n, max, mut ctx)?
+}
+
+/// `read_count` where vanilla only loops, so that a negative count means none.
+fn read_loop_count(mut r: mcwire.Reader, max: u64, mut ctx: Ctx) -> u64 fails { Error } {
+    let n = read_var_int(mut r)?
+    if n < 0 { return 0 }
+    checked_count(r, n, max, mut ctx)?
+}
+
+/// Nothing may be reserved for the answer: it can be far more than the input holds.
+priv fn checked_count(r: mcwire.Reader, n: i32, max: u64, mut ctx: Ctx) -> u64 fails { Error } {
+    let count = n.to_u64()
+    if count > max { fail Error.TooMany { got: n, max } }
+    ctx.charge(std.num.min(count, r.remaining()))?
+    count
+}
+
+test "core identifier validation" {
+    assert identifier_ok("minecraft:stone")
+    assert identifier_ok("stone")
+    assert !identifier_ok("Minecraft:Stone")
+    // Vanilla's parser takes an empty path, and an empty namespace for its own.
+    assert identifier_ok("minecraft:")
+    assert identifier_ok(":stone")
+    assert identifier_ok("block/stone")
+    assert identifier_ok("a:block/stone")
+    assert !identifier_ok("a/b:stone")
+    assert !identifier_ok("a:b:c")
+    assert !identifier_ok("..:stone")
+}

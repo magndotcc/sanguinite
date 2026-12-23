@@ -1,0 +1,586 @@
+// Text components as vanilla's `ComponentSerialization.CODEC` reads them, from JSON or NBT.
+//
+// The rules of vanilla's codec library (DataFixerUpper) that decide which error is reported:
+// - fields and list elements are all read; their errors are joined newest first;
+// - a value read with errors may still have a partial result, and a later step that refuses it adds
+//   its own error behind;
+// - of two alternatives the first good one wins, else the first with a partial result, alone.
+namespace mctext
+
+/// What one codec made of a value. With an error, `value` is the partial result, if any.
+priv struct Read<T> {
+    value: Option<T>
+    error: Option<str>
+}
+
+priv fn good<T>(move v: T) -> Read<T> { Read { value: .Some(v), error: .None } }
+
+priv fn refused<T>(move error: str) -> Read<T> { Read { value: .None, error: .Some(error) } }
+
+priv fn from_result<T>(move r: Result<T, str>) -> Read<T> {
+    match move r {
+        .Ok(v) => good(move v),
+        .Err(e) => refused(move e),
+    }
+}
+
+/// Adds the error of a neighbour read later.
+priv fn beside(mut errors: Option<str>, move newer: Option<str>) {
+    let .Some(n) = move newer else { return }
+    if is_thrown(errors) { return }
+    if n.starts_with(THROWN) {
+        errors = .Some(n)
+        return
+    }
+    errors = match errors {
+        .Some(e) => .Some("$n; $e"),
+        .None => .Some(n),
+    }
+}
+
+/// Adds the error of a later step on the same value.
+priv fn behind(errors: Option<str>, last: str) -> str {
+    match errors {
+        .Some(e) => if e.starts_with(THROWN) { e.clone() } else { "$e; $last" },
+        .None => last.clone(),
+    }
+}
+
+priv fn either_error(first: str, second: str) -> str {
+    if first.starts_with(THROWN) { return first.clone() }
+    if second.starts_with(THROWN) { return second.clone() }
+    "Failed to parse either. First: $first; Second: $second"
+}
+
+priv fn missing<S: Source>(from: S, key: str) -> str {
+    "No key $key in MapLike[${from.shown()}]"
+}
+
+/// Takes a value out of `r`, keeping its error.
+priv fn take<T>(mut errors: Option<str>, move r: Read<T>) -> Option<T> {
+    let Read { value, error } = move r
+    beside(mut errors, move error)
+    move value
+}
+
+// Readers of one field: the value if there is one, its error added to `errors`.
+
+priv fn text_field<S: Source>(from: S, key: str) -> Result<str, str> {
+    match from.field(key) {
+        .Some(v) => S.text(v),
+        .None => .Err(missing(from, key)),
+    }
+}
+
+priv fn id_field<S: Source>(from: S, key: str) -> Result<str, str> {
+    parse_identifier_result(text_field(from, key)?)
+}
+
+priv fn optional_text<S: Source>(from: S, key: str, mut errors: Option<str>) -> Option<str> {
+    let .Some(v) = from.field(key) else { return .None }
+    take(mut errors, from_result(S.text(v)))
+}
+
+priv fn optional_id<S: Source>(from: S, key: str, mut errors: Option<str>) -> Option<str> {
+    if from.field(key) is .None { return .None }
+    take(mut errors, from_result(id_field(from, key)))
+}
+
+priv fn optional_flag<S: Source>(from: S, key: str, mut errors: Option<str>) -> Option<bool> {
+    let .Some(v) = from.field(key) else { return .None }
+    take(mut errors, from_result(S.flag(v)))
+}
+
+priv fn optional_component<S: Source, L: Lookup + ?Discard>(from: S, look: L, key: str, mut errors: Option<str>) -> Option<Box<Component>> {
+    let .Some(v) = from.field(key) else { return .None }
+    match take(mut errors, read_component<S, L>(v, look)) {
+        .Some(c) => .Some(Box.new(c)),
+        .None => .None,
+    }
+}
+
+// ---------- components ----------
+
+/// What vanilla's component codec made of a value (`DataResult`). Without an error, `value` is the
+/// component. With one, `value` is what could still be read (`resultOrPartial`), if anything: vanilla
+/// keeps that where it only reports the error, such as in a chest's `CustomName`.
+pub struct ComponentRead {
+    /// The component, or the part of it that was kept.
+    pub value: Option<Component>
+    /// Vanilla's error, or the whole exception if it threw one.
+    pub error: Option<str>
+    /// Whether vanilla throws a Java exception here. Then there is no value: `error` is what
+    /// `Throwable.toString` gives, such as `java.lang.NullPointerException: Cannot invoke ...`.
+    pub thrown: bool = false
+}
+
+priv fn component_read<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> ComponentRead {
+    let Read { value, error } = read_component(from, look)
+    if is_thrown(error) { return ComponentRead { value: .None, error: .Some(unmarked(error ?? "")), thrown: true } }
+    ComponentRead { value, error }
+}
+
+/// Reads a component, or fails with vanilla's message.
+priv fn decode_component<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Component fails { Error } {
+    let Read { value, error } = read_component(from, look)
+    if move error is .Some(e) { fail Error.new(unmarked(e)) }
+    let .Some(c) = move value else { fail Error.new("No matching codec found") }
+    c
+}
+
+priv fn read_component<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Component> {
+    if from.text() is .Ok(t) { return good(Component.literal(t)) }
+    if from.is_map() {
+        let full = read_full(from, look)
+        if full.error is .None || full.value is .Some(_) { return full }
+        let special = either_error(no_text(from), no_items(from))
+        return refused(either_error(special, full.error ?? ""))
+    }
+    let list = read_components(from, look)
+    let Read { value, error } = move list
+    if move value is .Some(parts) {
+        // The others hang from the first.
+        let whole = parts[0].clone()
+        for i in 1..parts.len() { whole.extra.push(parts[i].clone()) }
+        return Read { value: .Some(whole), error: error }
+    }
+    refused(either_error(either_error(no_text(from), error ?? ""), from.no_map()))
+}
+
+priv fn no_text<S: Source>(from: S) -> str {
+    match from.text() { .Err(e) => e, .Ok(_) => "" }
+}
+
+priv fn no_items<S: Source>(from: S) -> str {
+    match from.items() { .Err(e) => e, .Ok(_) => "" }
+}
+
+/// A list of components with at least one in it.
+priv fn read_components<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Vec<Component>> {
+    let items = match from.items() {
+        .Ok(v) => v,
+        .Err(e) => return refused(e),
+    }
+    let errors: Option<str> = .None
+    let out: Vec<Component> = []
+    for item in items {
+        if take(mut errors, read_component(item, look)) is .Some(c) { out.push(c) }
+    }
+    if out.is_empty() { return refused(behind(errors, "List must have contents")) }
+    Read { value: .Some(out), error: errors }
+}
+
+priv fn read_full<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Component> {
+    let errors: Option<str> = .None
+    let contents = take(mut errors, read_contents(from, look))
+    let extra: Vec<Component> = []
+    if from.field("extra") is .Some(v) {
+        extra = take(mut errors, read_components<S, L>(v, look)) ?? []
+    }
+    let style = take(mut errors, read_style(from, look)) ?? Style {}
+    match move contents {
+        .Some(c) => Read { value: .Some(Component { contents: c, style: style, extra: extra }), error: errors },
+        .None => Read { value: .None, error: errors },
+    }
+}
+
+// ---------- contents ----------
+
+/// The kinds of contents, each with the field it can't do without, in the order they are tried.
+priv const CONTENT_KINDS: [(str, str); 7] = [
+    ("text", "text"), ("translatable", "translate"), ("keybind", "keybind"), ("score", "score"),
+    ("selector", "selector"), ("nbt", "nbt"), ("object", ""),
+]
+
+priv fn read_contents<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Contents> {
+    if from.field("type") is .Some(v) {
+        let kind = match S.text(v) {
+            .Ok(k) => k,
+            .Err(e) => return refused(e),
+        }
+        for known in CONTENT_KINDS {
+            if known.0 == kind { return read_contents_of(from, look, kind) }
+        }
+        return refused("Unknown element id: $kind")
+    }
+    for known in CONTENT_KINDS {
+        // Skipped here only to spare the error text nobody would see; vanilla reads the other fields,
+        // and `with` and `separator` are where that can throw.
+        if known.1.len() > 0 && from.field(known.1) is .None && from.field("with") is .None && from.field("separator") is .None { continue }
+        let tried = read_contents_of(from, look, known.0)
+        if is_thrown(tried.error) { return tried }
+        if tried.error is .None { return tried }
+    }
+    refused("No matching codec found")
+}
+
+priv fn read_contents_of<S: Source, L: Lookup + ?Discard>(from: S, look: L, kind: str) -> Read<Contents> {
+    if kind == "text" { return plain_contents(text_field(from, "text"), { move t => Contents.Text(t) }) }
+    if kind == "keybind" { return plain_contents(text_field(from, "keybind"), { move t => Contents.Keybind(t) }) }
+    if kind == "translatable" { return read_translation(from, look) }
+    if kind == "score" { return read_score(from) }
+    if kind == "selector" { return read_selector(from, look) }
+    if kind == "nbt" { return read_nbt_text(from, look) }
+    read_object(from, look)
+}
+
+priv fn plain_contents(move r: Result<str, str>, make: (move str) -> Contents) -> Read<Contents> {
+    match move r {
+        .Ok(t) => good(make(move t)),
+        .Err(e) => refused(e),
+    }
+}
+
+priv fn read_translation<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Contents> {
+    let errors: Option<str> = .None
+    let key = take(mut errors, from_result(text_field(from, "translate")))
+    let fallback: Option<str> = .None
+    if from.field("fallback") is .Some(v) {
+        if S.text(v) is .Ok(t) { fallback = .Some(t) }
+    }
+    let args: Vec<Argument> = []
+    if from.field("with") is .Some(v) {
+        args = take(mut errors, read_arguments<S, L>(v, look)) ?? []
+    }
+    match move key {
+        .Some(k) => Read {
+            value: .Some(Contents.Translatable(Translation { key: k, fallback: fallback, args: args }))
+            error: errors
+        },
+        .None => Read { value: .None, error: errors },
+    }
+}
+
+priv fn read_arguments<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Vec<Argument>> {
+    let items = match from.items() {
+        .Ok(v) => v,
+        .Err(e) => return refused(e),
+    }
+    let errors: Option<str> = .None
+    let out: Vec<Argument> = []
+    for item in items {
+        // Tried as a plain value first, for which all of it is turned into Java's own objects.
+        if item.null_inside() {
+            beside(mut errors, .Some(thrown_at_null()))
+            break
+        }
+        if item.plain_argument() is .Some(a) {
+            out.push(a)
+            continue
+        }
+        let Read { value, error } = read_component(item, look)
+        if value is .None {
+            beside(mut errors, .Some(either_error("This value needs to be parsed as component", error ?? "")))
+            continue
+        }
+        beside(mut errors, move error)
+        if move value is .Some(c) { out.push(Argument.Text(c)) }
+    }
+    Read { value: .Some(out), error: errors }
+}
+
+priv fn read_score<S: Source>(from: S) -> Read<Contents> {
+    let .Some(inner) = from.field("score") else { return refused(missing(from, "score")) }
+    if !S.is_map(inner) { return refused(S.no_map(inner)) }
+    let errors: Option<str> = .None
+    // A name is a selector, or any other string.
+    let name = take(mut errors, from_result(match S.field(inner, "name") {
+        .None => .Err(missing<S>(inner, "name")),
+        .Some(v) => match S.text(v) {
+            .Ok(t) => Result<str, str>.Ok(t),
+            .Err(e) => .Err(either_error(e, e)),
+        },
+    }))
+    let objective = take(mut errors, from_result(text_field<S>(inner, "objective")))
+    let .Some(n) = move name else { return Read { value: .None, error: errors } }
+    let .Some(o) = move objective else { return Read { value: .None, error: errors } }
+    good(Contents.Score(Score { name: n, objective: o }))
+}
+
+/// An entity selector in the field `key`.
+priv fn selector_field<S: Source>(from: S, key: str) -> Result<str, str> {
+    let text = text_field(from, key)?
+    if validate_selector(text) is .Err(said) { return .Err("Invalid selector component: $text: $said") }
+    .Ok(text)
+}
+
+priv fn read_selector<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Contents> {
+    let errors: Option<str> = .None
+    let pattern = take(mut errors, from_result(selector_field(from, "selector")))
+    let separator = optional_component(from, look, "separator", mut errors)
+    match move pattern {
+        .Some(p) => Read { value: .Some(Contents.Selector(Selector { pattern: p, separator: separator })), error: errors },
+        .None => Read { value: .None, error: errors },
+    }
+}
+
+/// A field that counts as missing when it can't be read.
+priv fn lenient_flag<S: Source>(from: S, key: str) -> bool {
+    match from.field(key) {
+        .Some(v) => match S.flag(v) { .Ok(b) => b, .Err(_) => false },
+        .None => false,
+    }
+}
+
+priv fn path_field<S: Source>(from: S) -> Result<str, str> {
+    let text = text_field(from, "nbt")?
+    if check_path(text) is .Err(said) {
+        if said.starts_with(THROWN) { return .Err(said) }
+        return .Err("Invalid NBT path: $text: $said")
+    }
+    .Ok(text)
+}
+
+priv fn read_nbt_text<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Contents> {
+    let errors: Option<str> = .None
+    let path = take(mut errors, from_result(path_field(from)))
+    let separator: Option<Box<Component>> = .None
+    if from.field("separator") is .Some(v) {
+        let r = read_component<S, L>(v, look)
+        if is_thrown(r.error) { beside(mut errors, r.error.clone()) }
+        if r.error is .None {
+            let ignored: Option<str> = .None
+            if take(mut ignored, move r) is .Some(c) { separator = .Some(Box.new(c)) }
+        }
+    }
+    let source = take(mut errors, from_result(read_data_source(from)))
+    let .Some(p) = move path else { return Read { value: .None, error: errors } }
+    let .Some(s) = move source else { return Read { value: .None, error: errors } }
+    if is_thrown(errors) { return Read { value: .None, error: errors } }
+    let interpret = lenient_flag(from, "interpret")
+    let plain = lenient_flag(from, "plain")
+    if interpret && plain { return refused("'interpret' and 'plain' flags can't be both on") }
+    good(Contents.Nbt(NbtText { path: p, interpret: interpret, plain: plain, separator: separator, source: s }))
+}
+
+priv fn read_data_source<S: Source>(from: S) -> Result<DataSource, str> {
+    if from.field("source") is .Some(v) {
+        let kind = S.text(v)?
+        if kind == "entity" || kind == "block" || kind == "storage" { return data_source_of(from, kind) }
+        return .Err("Unknown element id: $kind")
+    }
+    let kinds: [str; 3] = ["entity", "block", "storage"]
+    for kind in kinds {
+        if from.field(kind) is .None { continue }
+        if data_source_of(from, kind) is .Ok(s) { return .Ok(s) }
+    }
+    .Err("No matching codec found")
+}
+
+priv fn data_source_of<S: Source>(from: S, kind: str) -> Result<DataSource, str> {
+    if kind == "entity" { return .Ok(DataSource.Entity(selector_field(from, "entity")?)) }
+    if kind == "storage" { return .Ok(DataSource.Storage(id_field(from, "storage")?)) }
+    let text = text_field(from, "block")?
+    if validate_block_pos(text) is .Err(said) { return .Err("Invalid coordinates path: $text: $said") }
+    .Ok(DataSource.Block(text))
+}
+
+priv fn read_object<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Contents> {
+    let errors: Option<str> = .None
+    let info = take(mut errors, read_object_info(from))
+    let fallback = optional_component(from, look, "fallback", mut errors)
+    match move info {
+        .Some(i) => Read { value: .Some(Contents.Object(ObjectText { info: i, fallback: fallback })), error: errors },
+        .None => Read { value: .None, error: errors },
+    }
+}
+
+priv fn read_object_info<S: Source>(from: S) -> Read<ObjectInfo> {
+    if from.field("object") is .Some(v) {
+        return match S.text(v) {
+            .Err(e) => refused(e),
+            .Ok(kind) => if kind == "atlas" { read_atlas(from) }
+                else if kind == "player" { read_player(from) }
+                else { refused("Unknown element id: $kind") },
+        }
+    }
+    if from.field("sprite") is .Some(_) {
+        let r = read_atlas(from)
+        if r.error is .None { return r }
+    }
+    if from.field("player") is .Some(_) {
+        let r = read_player(from)
+        if r.error is .None { return r }
+    }
+    refused("No matching codec found")
+}
+
+priv fn read_atlas<S: Source>(from: S) -> Read<ObjectInfo> {
+    let errors: Option<str> = .None
+    let atlas = optional_id(from, "atlas", mut errors) ?? "minecraft:blocks"
+    let sprite = take(mut errors, from_result(id_field(from, "sprite")))
+    match move sprite {
+        .Some(s) => Read { value: .Some(ObjectInfo.Atlas(atlas, s)), error: errors },
+        .None => Read { value: .None, error: errors },
+    }
+}
+
+priv fn read_player<S: Source>(from: S) -> Read<ObjectInfo> {
+    let errors: Option<str> = .None
+    let profile = take(mut errors, match from.field("player") {
+        .Some(v) => read_profile<S>(v),
+        .None => refused(missing(from, "player")),
+    })
+    let hat = optional_flag(from, "hat", mut errors) ?? true
+    match move profile {
+        .Some(p) => Read { value: .Some(ObjectInfo.Player(p, hat)), error: errors },
+        .None => Read { value: .None, error: errors },
+    }
+}
+
+// ---------- style ----------
+
+priv fn read_style<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<Style> {
+    let errors: Option<str> = .None
+    let s = Style {}
+    if from.field("color") is .Some(v) {
+        s.color = take(mut errors, from_result(match S.text(v) {
+            .Ok(t) => parse_color_result(t),
+            .Err(e) => .Err(e),
+        }))
+    }
+    if from.field("shadow_color") is .Some(v) { s.shadow_color = take(mut errors, read_argb<S>(v)) }
+    s.bold = optional_flag(from, "bold", mut errors)
+    s.italic = optional_flag(from, "italic", mut errors)
+    s.underlined = optional_flag(from, "underlined", mut errors)
+    s.strikethrough = optional_flag(from, "strikethrough", mut errors)
+    s.obfuscated = optional_flag(from, "obfuscated", mut errors)
+    if from.field("click_event") is .Some(v) { s.click_event = take(mut errors, read_click<S, L>(v, look)) }
+    if from.field("hover_event") is .Some(v) { s.hover_event = take(mut errors, read_hover<S, L>(v, look)) }
+    s.insertion = optional_text(from, "insertion", mut errors)
+    s.font = optional_id(from, "font", mut errors)
+    Read { value: .Some(s), error: errors }
+}
+
+/// A colour with alpha: an int, or a list of red, green, blue and alpha as floats.
+priv fn read_argb<S: Source>(from: S) -> Read<i32> {
+    let first = match from.int() {
+        .Ok(v) => return good(v),
+        .Err(e) => e,
+    }
+    let items = match from.items() {
+        .Ok(v) => v,
+        .Err(e) => return refused(either_error(first, e)),
+    }
+    let errors: Option<str> = .None
+    let floats: Vec<f32> = []
+    for item in items {
+        if take(mut errors, from_result(item.float())) is .Some(f) { floats.push(f) }
+    }
+    if floats.len() != 4 {
+        let said = behind(errors, "Input is not a list of 4 elements")
+        if floats.len() < 4 { return refused(either_error(first, said)) }
+        errors = .Some(said)
+    }
+    let channels = [as_8bit_channel(floats[3]), as_8bit_channel(floats[0]), as_8bit_channel(floats[1]), as_8bit_channel(floats[2])]
+    Read { value: .Some((channels[0] << 24) | (channels[1] << 16) | (channels[2] << 8) | channels[3]), error: errors }
+}
+
+/// The `action` of a click or hover event.
+priv fn read_action<S: Source>(from: S) -> Result<str, str> {
+    if !from.is_map() { return .Err(from.no_map()) }
+    text_field(from, "action")
+}
+
+priv fn read_click<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<ClickEvent> {
+    let action = match read_action(from) {
+        .Ok(a) => a,
+        .Err(e) => return refused(e),
+    }
+    if action == "custom" { return read_custom_click(from) }
+    read_simple_click(from, look, action)
+}
+
+priv fn read_custom_click<S: Source>(from: S) -> Read<ClickEvent> {
+    if from.field("payload") is .Some(v) { if S.null_inside(v) { return refused(thrown_at_null()) } }
+    match id_field(from, "id") {
+        .Err(e) => refused(e),
+        .Ok(id) => good(ClickEvent.Custom(id, match from.field("payload") {
+            .Some(v) => .Some(S.to_tag(v)),
+            .None => .None,
+        })),
+    }
+}
+
+priv fn read_simple_click<S: Source, L: Lookup + ?Discard>(from: S, look: L, action: str) -> Read<ClickEvent> {
+    if action != "show_dialog" { return from_result(plain_click(from, action)) }
+    let .Some(v) = from.field("dialog") else { return refused(missing(from, "dialog")) }
+    let Read { value, error } = read_dialog<S, L>(v, look)
+    match move value {
+        .Some(d) => Read { value: .Some(ClickEvent.ShowDialog(d)), error: error },
+        .None => Read { value: .None, error: error },
+    }
+}
+
+priv fn plain_click<S: Source>(from: S, action: str) -> Result<ClickEvent, str> {
+    if action == "open_url" {
+        let url = text_field(from, "url")?
+        validate_link(url)?
+        return .Ok(ClickEvent.OpenUrl(url))
+    }
+    if action == "run_command" { return .Ok(ClickEvent.RunCommand(chat_field(from, "command")?)) }
+    if action == "suggest_command" { return .Ok(ClickEvent.SuggestCommand(chat_field(from, "command")?)) }
+    if action == "change_page" {
+        let .Some(v) = from.field("page") else { return .Err(missing(from, "page")) }
+        let page = S.int(v)?
+        if page < 1 { return .Err("Value must be positive: $page") }
+        return .Ok(ClickEvent.ChangePage(page))
+    }
+    if action == "copy_to_clipboard" { return .Ok(ClickEvent.CopyToClipboard(text_field(from, "value")?)) }
+    if action == "open_file" { return .Err("Click event type not allowed: OPEN_FILE") }
+    .Err("Unknown element name: $action")
+}
+
+/// Text a player could have typed.
+priv fn chat_field<S: Source>(from: S, key: str) -> Result<str, str> {
+    let text = text_field(from, key)?
+    for c in text.chars() {
+        if c == 167 || c < 32 || c == 127 {
+            return .Err("Disallowed chat character: '${std.text.from_scalar(c)}'")
+        }
+    }
+    .Ok(text)
+}
+
+priv fn read_hover<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<HoverEvent> {
+    let action = match read_action(from) {
+        .Ok(a) => a,
+        .Err(e) => return refused(e),
+    }
+    if action == "show_text" {
+        let .Some(v) = from.field("value") else { return refused(missing(from, "value")) }
+        let Read { value, error } = read_component<S, L>(v, look)
+        return match move value {
+            .Some(c) => Read { value: .Some(HoverEvent.ShowText(Box.new(c))), error: error },
+            .None => Read { value: .None, error: error },
+        }
+    }
+    if action == "show_entity" { return read_entity_tooltip(from, look) }
+    if action == "show_item" { return read_item_tooltip(from, look) }
+    refused("Unknown element name: $action")
+}
+
+priv fn read_entity_tooltip<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<HoverEvent> {
+    let errors: Option<str> = .None
+    let kind = take(mut errors, from_result(match text_field(from, "id") {
+        .Ok(t) => check_entity_type_result(t),
+        .Err(e) => .Err(e),
+    }))
+    let uuid = take(mut errors, match from.field("uuid") {
+        .Some(v) => read_lenient_uuid<S>(v),
+        .None => refused(missing(from, "uuid")),
+    })
+    let name = optional_component(from, look, "name", mut errors)
+    let .Some(k) = move kind else { return Read { value: .None, error: errors } }
+    let .Some(u) = move uuid else { return Read { value: .None, error: errors } }
+    Read { value: .Some(HoverEvent.ShowEntity(EntityTooltip { kind: k, uuid: u, name: name })), error: errors }
+}
+
+/// An item with its count and components.
+priv fn read_item_tooltip<S: Source, L: Lookup + ?Discard>(from: S, look: L) -> Read<HoverEvent> {
+    let Read { value, error } = read_item(from, look)
+    match move value {
+        .Some(i) => Read { value: .Some(HoverEvent.ShowItem(i.to_tag())), error: error },
+        .None => Read { value: .None, error: error },
+    }
+}

@@ -1,0 +1,125 @@
+// Packed worlds: a whole world in one compressed file.
+namespace mcstore
+
+priv fn small_world() -> PackedWorld {
+    let w = PackedWorld.new()
+    w.add(random_chunk(501, 0, 0, .Overworld))
+    w.add(marked_chunk(-3, 4, 55, 20))
+    w.add(random_chunk(502, 1, 2, .End))
+    w.extra.push_bytes(b"world-extra\x00\xff")
+    w
+}
+
+priv fn packed_problem(bytes: [u8]) -> str {
+    try {
+        let _ = decode_packed(bytes, FakeNames.new())?
+        ""
+    } catch {
+        e => word(e.kind),
+    }
+}
+
+test "packed world: chunks and extra come back, also through a file" {
+    provide { std.sys.MemFs } {
+        let names = FakeNames.new()
+        let w = small_world()
+        let size = w.save("/world.mcp", names)?
+        assert size == load_file("/world.mcp")?.len()
+        let back = PackedWorld.load("/world.mcp", names)?
+        assert back.chunks.len() == 3 && back.extra == w.extra
+        for i in 0..3u64 { assert difference(back.chunks[i], w.chunks[i]) == "" && back.chunks[i].saved_at == w.chunks[i].saved_at }
+        let none = decode_packed(encode_packed(PackedWorld.new(), names)?, names)?
+        assert none.chunks.is_empty() && none.extra.is_empty()
+        let missing = try { let _ = PackedWorld.load("/none", names)?; "" } catch { e => word(e.kind) }
+        assert missing == "Io"
+    }
+}
+
+test "packed world: every changed byte and every cut is refused" {
+    let names = FakeNames.new()
+    let w = PackedWorld.new()
+    for i in 0..4i32 { w.add(marked_chunk(i, 0, i.to_i64(), 30)) }
+    let good = encode_packed(w, names)?
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ (1u8 << (i % 8).to_u8())
+        assert packed_problem(bad) != ""
+        assert packed_problem(good[0..i]) == "Truncated"
+    }
+    let longer = good.clone()
+    longer.push(0)
+    assert packed_problem(longer) == "Truncated"
+    let newer = good.clone()
+    newer[8] = 2
+    assert packed_problem(newer) == "NewerVersion"
+    newer[8] = 0
+    assert packed_problem(newer) == "InvalidHeader"
+    let last = good.clone()
+    last[good.len() - 1] = last[good.len() - 1] ^ 1
+    assert packed_problem(last) == "ChecksumMismatch"
+}
+
+/// Wraps `stream` as a packed world of `chunks` chunks with right lengths and checksum.
+priv fn wrap(stream: [u8], chunks: u64) -> Vec<u8> {
+    let body = std.compress.zstd.compress_with_dict_options(stream, std.compress.zstd.Dict.raw_content([]), packed_zstd_opts())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(PACKED_MAGIC)
+    out.push_u32_le(PACKED_VERSION.to_u32())
+    out.push_u32_le(chunks.to_u32())
+    out.push_u32_le(stream.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u64_le(packed_sum(body.view_of(), chunks, stream.len()))
+    out.push_u32_le(0)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+test "packed world: hostile contents with a right checksum fail" {
+    let names = FakeNames.new()
+    let good = encode_packed(small_world(), names)?
+    let stream = std.compress.zstd.decompress(good[36..], 64 << 20) catch { _ => fail StoreError.new(.Compression, "own file") }
+    assert packed_problem(wrap(stream, 3)) == ""
+    assert packed_problem(wrap(stream, 2)) == "CorruptPayload"
+    assert packed_problem(wrap(stream, 4)) == "Truncated"
+    assert packed_problem(wrap(stream, 60_000)) == "Truncated"
+    assert packed_problem(wrap(stream, 4_000_000_000)) == "TooLarge"
+    let r = Rng { s: 9 }
+    let refused: u64 = 0
+    for _ in 0..150 { if packed_problem(wrap(stream[0..r.below(stream.len())], 3)) != "" { refused += 1 } }
+    assert refused == 150
+    // The table's length, then the extra's, claim everything.
+    let bad = stream.clone()
+    for i in 0..4u64 { bad[i] = 255 }
+    assert packed_problem(wrap(bad, 3)) == "TooLarge"
+    bad[3] = 0
+    assert packed_problem(wrap(bad, 3)) == "Truncated"
+}
+
+test "packed world: a file this game cannot read is not replaced" {
+    provide { std.sys.MemFs } {
+        let game = FakeNames.new()
+        let richer = KeepNames.new(game)
+        let id = richer.learn(.Biome, "pack:swamp") ?? 0
+        let w = small_world()
+        w.chunks[1].chunk.sections[2].biomes = mcworld.BiomePalette.new_with_registry(id.to_u16(), richer.name_count(.Biome))
+        let _ = w.save("/world.mcp", richer)?
+        let bytes = load_file("/world.mcp")?
+        for damaged in [false, true] {
+            if damaged { flip("/world.mcp", bytes.len() - 3, 1)? }
+            let kept = load_file("/world.mcp")?
+            let read = try { let _ = PackedWorld.load("/world.mcp", game)?; "" } catch { e => word(e.kind) }
+            assert read == (if damaged { "ChecksumMismatch" } else { "UnknownBiome" })
+            let other = small_world()
+            let saved = try { let _ = other.save("/world.mcp", game)?; "" } catch { e => word(e.kind) }
+            assert saved == "Unreadable" && load_file("/world.mcp")? == kept
+        }
+        save_file("/world.mcp", bytes)?
+        // The game that can read it replaces it, and then goes on saving.
+        let mine = small_world()
+        for _ in 0..2 { assert mine.save("/world.mcp", richer)? > 0 }
+        let back = PackedWorld.load("/world.mcp", game)?
+        back.extra.push(1)
+        let _ = back.save("/world.mcp", game)?
+        assert PackedWorld.load("/world.mcp", game)?.extra.len() == back.extra.len()
+    }
+}

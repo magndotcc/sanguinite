@@ -1,0 +1,132 @@
+// What a conversion has done so far, so that it can go on after an interruption.
+namespace mcstore
+
+/// The file `CONVERT_MARKER`: a first line that says what is converted, then for each finished file
+/// its notes, its unknown names and a line `done`. Fields are separated by tabs.
+struct Journal {
+    path: str
+    head: str
+    done: Vec<ItemResult>
+    /// Places in `done`, by path.
+    places: Map<str, u64>
+    /// How much of the file is written, and what is to be added.
+    len: u64
+    added: str
+}
+
+/// Text without the characters that separate fields.
+priv fn quoted(text: str) -> str {
+    let out = ""
+    for part in text.split("%") { out.push("$part%25") }
+    let whole = out[0..out.len() - 3].clone()
+    whole.replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D")
+}
+
+priv fn unquoted(text: str) -> str {
+    text.replace("%0D", "\r").replace("%0A", "\n").replace("%09", "\t").replace("%25", "%")
+}
+
+/// Opens the target's journal. A target without one must be empty.
+fn Journal.open(source: str, target: str, to: WorldFormat) -> Journal needs { std.sys.Fs } fails { StoreError } {
+    let top = mcanvil.existing_folder(mcanvil.absolute_path(target))
+    ensure_dirs(target)?
+    let path = "$target/$CONVERT_MARKER"
+    let real = std.sys.Fs.resolve(source) catch { std.sys.IoError { .. } => fail io_error("cannot find $source") }
+    let head = "mcstore conversion 1\t${if to is .Anvil { "anvil" } else { "mcstore" }}\t${quoted(real)}"
+    let j = Journal { path: path.clone(), head, done: Vec.new(), places: Map.new(), len: 0, added: "" }
+    // A crash while the journal was first written, or written anew, leaves such a file.
+    let entries = std.sys.Fs.list(target) catch { std.sys.IoError { .. } => fail io_error("cannot list $target") }
+    let others: u64 = 0
+    for e in entries {
+        if e.name.starts_with(".$CONVERT_MARKER.") { remove_all("$target/${e.name}")? } else { others += 1 }
+    }
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail io_error("cannot look for $path") }
+    if there {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail io_error("cannot read $path") }
+        j.read(text)?
+    } else {
+        if others != 0 { fail StoreError.new(.BadFolder, "$target is not empty, and no conversion was interrupted there") }
+    }
+    // Written whole again, without what a crash cut off.
+    let text = "${j.head}\n"
+    for r in j.done { push_result(mut text, r) }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text).view_of(), std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail io_error("cannot write $path") }
+    mcanvil.sync_folders(mcanvil.absolute_path(target), top) catch { std.sys.IoError { .. } => fail io_error("cannot sync $target") }
+    j.len = text.len()
+    j
+}
+
+priv fn push_result(mut out: str, r: ItemResult) {
+    for p in r.problems { out.push("note\t${quoted(p)}\n") }
+    for n in r.names { out.push("name\t${quoted(n)}\n") }
+    out.push("done\t${quoted(r.rel)}\t${r.size}\t${r.modified}\t${if r.is_region { "1" } else { "0" }}")
+    for n in [r.chunks, r.other_version, r.partial, r.failed, r.external, r.written] { out.push("\t$n") }
+    out.push("\n")
+}
+
+/// Takes in every finished file. An unfinished last line is what a crash left.
+priv fn Journal.read(mut j: Journal, text: str) fails { StoreError } {
+    let lines = text.split("\n")
+    if lines[0] != j.head {
+        fail StoreError.new(.BadFolder, "${j.path} belongs to another conversion: ${lines[0]}")
+    }
+    let problems: Vec<str> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    for i in 1..lines.len() - 1 {
+        let parts = lines[i].split("\t")
+        if parts[0] == "note" && parts.len() == 2 { problems.push(unquoted(parts[1])) }
+        if parts[0] == "name" && parts.len() == 2 { names.push(unquoted(parts[1])) }
+        if parts[0] != "done" { continue }
+        let numbers: Vec<i64> = Vec.new()
+        for k in 2..parts.len() {
+            let n = parts[k].parse_i64() catch { _ => fail StoreError.new(.BadFolder, "${j.path} is damaged at line ${i + 1}") }
+            numbers.push(n)
+        }
+        if numbers.len() != 9 { fail StoreError.new(.BadFolder, "${j.path} is damaged at line ${i + 1}") }
+        let count: Vec<u64> = [std.num.max(n, 0).to_u64() for n in numbers]
+        j.keep(ItemResult {
+            rel: unquoted(parts[1]), size: count[0], modified: numbers[1], is_region: numbers[2] == 1,
+            chunks: count[3], other_version: count[4], partial: count[5], failed: count[6], external: count[7], written: count[8],
+            problems: std.mem.replace(mut problems, Vec.new()), names: std.mem.replace(mut names, Vec.new()),
+        })
+    }
+}
+
+priv fn Journal.keep(mut j: Journal, move r: ItemResult) {
+    // A file converted twice counts once.
+    if j.places.get_view(r.rel) is .Some(at) {
+        let i = at.to_owned()
+        j.done[i] = r
+        return
+    }
+    j.places.insert(r.rel.clone(), j.done.len())
+    j.done.push(r)
+}
+
+/// The result for `item`, if it is done and has not changed since.
+fn Journal.find(j: Journal, item: ConvertItem) -> Option<ItemResult> {
+    let .Some(at) = j.places.get_view(item.rel) else { return .None }
+    let r: view ItemResult = j.done[at.to_owned()]
+    if r.size == item.size && r.modified == item.modified { .Some(r.to_owned()) } else { .None }
+}
+
+fn Journal.add(mut j: Journal, r: ItemResult) {
+    push_result(mut j.added, r)
+    j.keep(r.clone())
+}
+
+/// Puts what was added on the disk.
+fn Journal.save(mut j: Journal) needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(j.path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    write_at_all(fd, j.len, std.bytes.of_str(j.added).view_of())?
+    fs_sync(fd, std.os.SyncMode.Stable)?
+    j.len += j.added.len()
+    j.added = ""
+}
+
+/// Removes the journal: the world is complete.
+fn Journal.finish(move j: Journal) needs { std.sys.Fs } fails { StoreError } {
+    remove_all(j.path)?
+    sync_parent_dir(j.path)?
+}

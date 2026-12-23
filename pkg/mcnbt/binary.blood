@@ -1,0 +1,542 @@
+namespace mcnbt
+
+/// Binary NBT decoding cursor with bounds and decoded-byte budget accounting.
+@derive(Copy)
+priv struct Cursor {
+    data: [u8]
+    pos: u64
+    used: u64
+    budget: u64
+}
+
+priv fn Cursor.remaining(c: Cursor) -> u64 {
+    c.data.len() - c.pos
+}
+
+priv fn Cursor.need(c: Cursor, n: u64) -> () fails { Error } {
+    if n > c.data.len() - c.pos {
+        fail .Truncated
+    }
+}
+
+priv fn Cursor.charge(mut c: Cursor, n: u64) -> () fails { Error } {
+    if c.used > c.budget || n > c.budget - c.used {
+        fail .BudgetExceeded
+    }
+    c.used += n
+}
+
+priv fn Cursor.u8(mut c: Cursor) -> u8 fails { Error } {
+    c.need(1)?
+    let b = c.data[c.pos]
+    c.pos += 1
+    b
+}
+
+priv fn Cursor.i8(mut c: Cursor) -> i8 fails { Error } {
+    c.u8()?.to_i8()
+}
+
+priv fn Cursor.u16(mut c: Cursor) -> u16 fails { Error } {
+    c.need(2)?
+    let v = std.bytes.load_u16_be(c.data, c.pos)
+    c.pos += 2
+    v
+}
+
+priv fn Cursor.i16(mut c: Cursor) -> i16 fails { Error } {
+    c.u16()?.to_i16()
+}
+
+priv fn Cursor.u32(mut c: Cursor) -> u32 fails { Error } {
+    c.need(4)?
+    let v = std.bytes.load_u32_be(c.data, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn Cursor.i32(mut c: Cursor) -> i32 fails { Error } {
+    c.u32()?.to_i32()
+}
+
+priv fn Cursor.u64(mut c: Cursor) -> u64 fails { Error } {
+    c.need(8)?
+    let v = std.bytes.load_u64_be(c.data, c.pos)
+    c.pos += 8
+    v
+}
+
+priv fn Cursor.i64(mut c: Cursor) -> i64 fails { Error } {
+    c.u64()?.to_i64()
+}
+
+priv fn Cursor.f32(mut c: Cursor) -> f32 fails { Error } {
+    let bits = c.u32()?
+    let abs = bits & 0x7FFF_FFFF
+    let canon = if abs == 0 {
+        0
+    } else if (bits & 0x7F80_0000) == 0x7F80_0000 && (bits & 0x007F_FFFF) != 0 {
+        0x7FC0_0000
+    } else {
+        bits
+    }
+    std.f32.from_bits(canon)
+}
+
+priv fn Cursor.f64(mut c: Cursor) -> f64 fails { Error } {
+    let bits = c.u64()?
+    let abs = bits & 0x7FFF_FFFF_FFFF_FFFF
+    let canon = if abs == 0 {
+        0
+    } else if (bits & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 &&
+        (bits & 0x000F_FFFF_FFFF_FFFF) != 0 {
+        0x7FF8_0000_0000_0000
+    } else {
+        bits
+    }
+    std.f64.from_bits(canon)
+}
+
+/// Reads a length-prefixed Java Modified UTF-8 string, charging its decoded budget.
+priv fn Cursor.string(mut c: Cursor) -> str fails { Error } {
+    let len_u = c.u16()?
+    let len = len_u.to_u64()
+    c.need(len)?
+    let start = c.pos
+    // UTF-16 code units are one per non-continuation byte in modified UTF-8.
+    let units: u64 = 0
+    for i in 0..len {
+        if (c.data[start + i] & 0xC0) != 0x80 {
+            units += 1
+        }
+    }
+    c.charge(36 + 2 * units)?
+    c.pos = start + len
+    let raw = c.data[start..start + len]
+    decode_mutf8(raw)?
+}
+
+/// Minimum possible encoded byte length of one list element of type `id`.
+/// Used to reject absurd list counts before allocating.
+priv fn min_element_bytes(id: u8) -> u64 {
+    match id {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 => 4,
+        6 => 8,
+        7 => 4,
+        8 => 2,
+        9 => 5,
+        10 => 1,
+        11 => 4,
+        12 => 4,
+        _ => 0,
+    }
+}
+
+
+/// Vanilla `ListTag.addAndUnwrap`: a compound element holding solely the empty key is unwrapped.
+priv fn unwrap_list_element(move t: Tag) -> Tag {
+    match move t {
+        .Compound(comp) => {
+            if comp.len() == 1 && comp.contains("") {
+                let inner = comp.remove("")
+                if inner is .Some(v) {
+                    return v
+                }
+            }
+            .Compound(move comp)
+        },
+        other => other,
+    }
+}
+
+/// Reads one tag payload (without its type byte) at the given nesting depth.
+priv fn Cursor.read_data(mut c: Cursor, type_id: u8, depth: u64) -> Tag fails { Error } {
+    match type_id {
+        BYTE_ID => {
+            c.need(1)?
+            c.charge(9)?
+            .Byte(c.i8()?)
+        },
+        SHORT_ID => {
+            c.need(2)?
+            c.charge(10)?
+            .Short(c.i16()?)
+        },
+        INT_ID => {
+            c.need(4)?
+            c.charge(12)?
+            .Int(c.i32()?)
+        },
+        LONG_ID => {
+            c.need(8)?
+            c.charge(16)?
+            .Long(c.i64()?)
+        },
+        FLOAT_ID => {
+            c.need(4)?
+            c.charge(12)?
+            .Float(c.f32()?)
+        },
+        DOUBLE_ID => {
+            c.need(8)?
+            c.charge(16)?
+            .Double(c.f64()?)
+        },
+        BYTE_ARRAY_ID => {
+            let len_i = c.i32()?
+            if len_i < 0 {
+                fail .NegativeLength
+            }
+            let len = len_i.to_u64()
+            if len > c.remaining() {
+                fail .Truncated
+            }
+            c.charge(24 + len)?
+            let v = Vec.with_capacity(len)
+            for _ in 0..len {
+                v.push(c.i8()?)
+            }
+            .ByteArray(move v)
+        },
+        STRING_ID => .String(c.string()?),
+        LIST_ID => {
+            if depth >= MAX_DEPTH {
+                fail .DepthExceeded
+            }
+            let elem_type = c.u8()?
+            if elem_type > LONG_ARRAY_ID {
+                fail .UnknownTagId(elem_type)
+            }
+            let len_i = c.i32()?
+            if len_i < 0 {
+                fail .NegativeLength
+            }
+            if elem_type == END_ID && len_i > 0 {
+                fail .InvalidListType(elem_type)
+            }
+            let len = len_i.to_u64()
+            let min = min_element_bytes(elem_type)
+            if min > 0 && len > c.remaining() / min {
+                fail .Truncated
+            }
+            if len > 0x3FFF_FFFF_FFFF_FFFF {
+                fail .LengthTooLarge
+            }
+            c.charge(36 + 4 * len)?
+            let cap = std.num.min(len, 4096)
+            let v = Vec.with_capacity(cap)
+            for _ in 0..len {
+                let t = c.read_data(elem_type, depth + 1)?
+                let u = unwrap_list_element(move t)
+                v.push(move u)
+            }
+            .List(move v)
+        },
+        COMPOUND_ID => {
+            if depth >= MAX_DEPTH {
+                fail .DepthExceeded
+            }
+            c.charge(48)?
+            let comp = Compound.new()
+            loop {
+                let id = c.u8()?
+                if id == END_ID {
+                    break
+                }
+                if id > LONG_ARRAY_ID {
+                    fail .UnknownTagId(id)
+                }
+                let name = c.string()?
+                c.charge(36)?
+                let val = c.read_data(id, depth + 1)?
+                comp.put_owned(move name, move val)
+            }
+            .Compound(move comp)
+        },
+        INT_ARRAY_ID => {
+            let len_i = c.i32()?
+            if len_i < 0 {
+                fail .NegativeLength
+            }
+            let len = len_i.to_u64()
+            if len > c.remaining() / 4 {
+                fail .Truncated
+            }
+            c.charge(24 + len * 4)?
+            let v = Vec.with_capacity(len)
+            for _ in 0..len {
+                v.push(c.i32()?)
+            }
+            .IntArray(move v)
+        },
+        LONG_ARRAY_ID => {
+            let len_i = c.i32()?
+            if len_i < 0 {
+                fail .NegativeLength
+            }
+            let len = len_i.to_u64()
+            if len > c.remaining() / 8 {
+                fail .Truncated
+            }
+            c.charge(24 + len * 8)?
+            let v = Vec.with_capacity(len)
+            for _ in 0..len {
+                v.push(c.i64()?)
+            }
+            .LongArray(move v)
+        },
+        _ => fail .UnknownTagId(type_id),
+    }
+}
+
+/// Reads a nameless root (network NBT, protocol 764+) using an explicit byte budget.
+pub fn read_unnamed(data: [u8], budget: u64) -> Tag fails { Error } {
+    let c = Cursor { data: data, pos: 0, used: 0, budget: budget }
+    c.need(1)?
+    let id = c.u8()?
+    if id > LONG_ARRAY_ID {
+        fail .UnknownTagId(id)
+    }
+    if id == END_ID {
+        return .End
+    }
+    c.read_data(id, 0)?
+}
+
+/// Reads a nameless network root with the default 2 MiB budget.
+pub fn read_network(data: [u8]) -> Tag fails { Error } {
+    read_unnamed(data, DEFAULT_BUDGET)?
+}
+
+/// Reads a named root (NBT file) using an explicit byte budget.
+pub fn read_named(data: [u8], budget: u64) -> NamedRoot fails { Error } {
+    let c = Cursor { data: data, pos: 0, used: 0, budget: budget }
+    c.need(1)?
+    let id = c.u8()?
+    if id > LONG_ARRAY_ID {
+        fail .UnknownTagId(id)
+    }
+    if id == END_ID {
+        return NamedRoot { name: "", tag: .End }
+    }
+    let name = c.string()?
+    let tag = c.read_data(id, 0)?
+    NamedRoot { name: move name, tag: move tag }
+}
+
+
+/// Canonical float bits as vanilla `FloatTag` stores them: no -0.0, one NaN.
+priv fn canonical_f32_bits(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0x7FC0_0000
+    }
+    if v == 0.0 {
+        return 0
+    }
+    std.f32.to_bits(v)
+}
+
+/// Canonical double bits as vanilla `DoubleTag` stores them.
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if std.f64.is_nan(v) {
+        return 0x7FF8_0000_0000_0000
+    }
+    if v == 0.0 {
+        return 0
+    }
+    std.f64.to_bits(v)
+}
+
+priv fn is_plain_compound(t: Tag) -> bool {
+    match t {
+        .Compound(c) => !(c.len() == 1 && c.contains("")),
+        _ => false,
+    }
+}
+
+/// How deep a tag may nest to be written. Vanilla has no limit: this only guards the stack, and
+/// allows all that `parse_snbt` can read.
+priv const WRITE_MAX_DEPTH: u64 = 1100
+
+/// How binary NBT is written.
+@derive(Copy)
+pub struct WriteOptions {
+    /// Writes a string over 65,535 bytes as `""` rather than failing.
+    pub empty_long_strings: bool = false
+    /// Writes a compound's entries in the order Java's `HashMap` walks them, as vanilla does, for
+    /// comparing bytes with vanilla's. Readers don't care, and it costs a sort.
+    pub java_order: bool = false
+}
+
+priv fn write_string(s: str, how: WriteOptions, mut out: std.bytes.Bytes) fails { Error } {
+    if how.empty_long_strings && mutf8_len(s) > 65535 {
+        out.push_u16_be(0)
+    } else {
+        push_mutf8_string(mut out, s)?
+    }
+}
+
+priv fn write_entry(e: CompoundEntry, how: WriteOptions, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    let id = e.value.type_id()
+    out.push_byte(id)
+    if id != END_ID {
+        write_string(e.key, how, mut out)?
+        write_payload(e.value, how, mut out, depth + 1)?
+    }
+}
+
+/// Writes one element of a list whose element type id is `kind`, wrapping heterogeneous
+/// elements in a `{"": tag}` compound when the list uses compound elements.
+priv fn write_list_item(t: Tag, kind: u8, how: WriteOptions, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    if kind == COMPOUND_ID {
+        if is_plain_compound(t) {
+            write_payload(t, how, mut out, depth + 1)?
+        } else {
+            if depth + 1 >= WRITE_MAX_DEPTH {
+                fail .DepthExceeded
+            }
+            let id = t.type_id()
+            out.push_byte(id)
+            if id != END_ID {
+                push_mutf8_string(mut out, "")?
+                write_payload(t, how, mut out, depth + 2)?
+            }
+            out.push_byte(END_ID)
+        }
+    } else {
+        write_payload(t, how, mut out, depth + 1)?
+    }
+}
+
+/// Writes one tag payload (no leading type byte) to `out`.
+priv fn write_payload(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    match tag {
+        .End => {},
+        .Byte(v) => out.push_byte(v.to_u8()),
+        .Short(v) => out.push_u16_be(v.to_u16()),
+        .Int(v) => out.push_u32_be(v.to_u32()),
+        .Long(v) => out.push_u64_be(v.to_u64()),
+        .Float(v) => out.push_u32_be(canonical_f32_bits(v)),
+        .Double(v) => out.push_u64_be(canonical_f64_bits(v)),
+        .String(s) => write_string(s, how, mut out)?,
+        .ByteArray(values) => {
+            if values.len() > 0x7FFF_FFFF {
+                fail .LengthTooLarge
+            }
+            out.push_u32_be(values.len().to_u32())
+            for v in values {
+                out.push_byte(v.to_u8())
+            }
+        },
+        .IntArray(values) => {
+            if values.len() > 0x7FFF_FFFF {
+                fail .LengthTooLarge
+            }
+            out.push_u32_be(values.len().to_u32())
+            for v in values {
+                out.push_u32_be(v.to_u32())
+            }
+        },
+        .LongArray(values) => {
+            if values.len() > 0x7FFF_FFFF {
+                fail .LengthTooLarge
+            }
+            out.push_u32_be(values.len().to_u32())
+            for v in values {
+                out.push_u64_be(v.to_u64())
+            }
+        },
+        .List(items) => {
+            if depth >= WRITE_MAX_DEPTH {
+                fail .DepthExceeded
+            }
+            let n = items.len()
+            if n > 0x7FFF_FFFF {
+                fail .LengthTooLarge
+            }
+            let elem_type: u8 = 0
+            for t in items {
+                let id = t.type_id()
+                if elem_type == 0 {
+                    elem_type = id
+                } else if elem_type != id {
+                    elem_type = COMPOUND_ID
+                    break
+                }
+            }
+            out.push_byte(elem_type)
+            out.push_u32_be(n.to_u32())
+            for t in items {
+                write_list_item(t, elem_type, how, mut out, depth)?
+            }
+        },
+        .Compound(comp) => {
+            if depth >= WRITE_MAX_DEPTH {
+                fail .DepthExceeded
+            }
+            if how.java_order {
+                for i in comp.java_order() {
+                    write_entry(comp.entries()[i], how, mut out, depth)?
+                }
+            } else {
+                for e in comp.entries() {
+                    write_entry(e, how, mut out, depth)?
+                }
+            }
+            out.push_byte(END_ID)
+        },
+    }
+}
+
+/// Appends a nameless root (network NBT) to `out`.
+pub fn write_unnamed(tag: Tag, mut out: std.bytes.Bytes) fails { Error } {
+    write_unnamed_with(tag, WriteOptions {}, mut out)?
+}
+
+/// `write_unnamed` with options.
+pub fn write_unnamed_with(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes) fails { Error } {
+    let id = tag.type_id()
+    out.push_byte(id)
+    if id != END_ID {
+        write_payload(tag, how, mut out, 0)?
+    }
+}
+
+/// Appends a tag as vanilla writes save files (`NbtIo.write`): a type byte, an empty name and the
+/// payload, with any string too long for its 16-bit length written as `""`.
+pub fn write_file(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes) fails { Error } {
+    let id = tag.type_id()
+    out.push_byte(id)
+    if id != END_ID {
+        out.push_u16_be(0)
+        write_payload(tag, WriteOptions { empty_long_strings: true, ..how }, mut out, 0)?
+    }
+}
+
+/// Appends a named root (NBT file format) to `out`.
+pub fn write_named(root: NamedRoot, mut out: std.bytes.Bytes) fails { Error } {
+    let id = root.tag.type_id()
+    out.push_byte(id)
+    if id != END_ID {
+        push_mutf8_string(mut out, root.name)?
+        write_payload(root.tag, WriteOptions {}, mut out, 0)?
+    }
+}
+
+/// Encodes a nameless network root into a new byte buffer.
+pub fn encode_unnamed(tag: Tag) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_unnamed(tag, mut out)?
+    out
+}
+
+/// Encodes a named file root into a new byte buffer.
+pub fn encode_named(root: NamedRoot) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_named(root, mut out)?
+    out
+}

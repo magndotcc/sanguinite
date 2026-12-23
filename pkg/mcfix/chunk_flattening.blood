@@ -1,0 +1,440 @@
+// Ported from Calcite (MIT) datafix/chunk_flattening.calx
+// `ChunkPalettedStorageFix` (1451.1), which flattens a section's legacy block IDs into a palette
+// and packed states, with the blocks its block entities and neighbours decide.
+namespace mcfix
+
+// A state is `BlockStateData`'s, by the first legacy `id << 4 | data` that has it, or one the fix
+// has of its own, from here on, by its place in `Flattened.made`.
+const MADE: i32 = 4096
+// The fix's own air, the first of those.
+const AIR: i32 = 4096
+// Marks a legacy state no section has yet, and a section's state its palette hasn't.
+const NONE: u16 = 0xFFFF
+
+/// The legacy IDs of blocks whose looks their neighbours decide.
+priv const VIRTUAL: [i32; 42] = [
+    25, 26, 51, 53, 54, 55, 67, 85, 93, 94, 101, 102, 106, 107, 108, 109, 113, 114, 128, 132, 134, 135, 136, 139, 146, 156, 160, 163,
+    164, 180, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 199, 203
+]
+/// The legacy IDs `fix_block` has something to do for.
+priv const FIXED: [i32; 18] = [2, 3, 25, 26, 64, 71, 86, 110, 140, 144, 175, 176, 177, 193, 194, 195, 196, 197]
+
+priv const FACINGS: [str; 4] = ["east", "north", "south", "west"]
+
+/// The chunk as `UpgradeChunk` holds it.
+priv struct Flattened {
+    /// The sections by height, and whether each is there and has blocks.
+    sections: Vec<Option<Tag>>
+    has_data: Vec<bool>
+    palettes: Vec<Vec<i32>>
+    /// Where a section's palette has each legacy state.
+    slots: Vec<u16>
+    /// Each block's place in its section's palette, and its legacy ID, -1 without one.
+    blocks: Vec<u16>
+    ids: Vec<i16>
+    /// The states met so far, and where in them each legacy state is.
+    flats: Vec<FlatState>
+    known: Vec<u16>
+    made: Vec<FlatState>
+    /// The block entities in the order they came, and where the one at each position is.
+    entities: Vec<Option<Tag>>
+    places: Map<i32, u64>
+}
+
+/// `state`'s name and properties; one that isn't in a palette yet isn't known.
+@overflow(wrap)
+priv fn flat_of(c: Flattened, state: i32) -> view FlatState {
+    if state >= MADE { return c.made[(state - MADE).to_u64()] }
+    c.flats[c.known[state.to_u64()].to_u64()]
+}
+
+/// `getBlock`: the state at a chunk position, air outside the chunk or where there's no section.
+priv fn block_at(c: Flattened, pos: i32) -> i32 {
+    if pos < 0 || pos > 65535 { return AIR }
+    let sy = (pos >> 12).to_u64()
+    let id = c.blocks[pos.to_u64()].to_u64()
+    if id < c.palettes[sy].len() { c.palettes[sy][id] } else { AIR }
+}
+
+/// `setBlock`: the state put at a chunk position, added to its section's palette if it's new.
+@overflow(wrap)
+priv fn set_block(mut c: Flattened, pos: i32, state: i32) {
+    if pos < 0 || pos > 65535 { return }
+    let sy = (pos >> 12).to_u64()
+    if c.sections[sy].is_none() { return }
+    let id: u64 = c.palettes[sy].len()
+    if state < MADE {
+        let slot = sy * 4096 + state.to_u64()
+        if c.slots[slot] != NONE {
+            id = c.slots[slot].to_u64()
+        } else {
+            c.slots[slot] = id.to_u16()
+            if c.known[state.to_u64()] == NONE {
+                c.known[state.to_u64()] = c.flats.len().to_u16()
+                c.flats.push(flat_state(state))
+            }
+        }
+    } else {
+        for i in 0..id { if c.palettes[sy][i] == state { id = i } }
+    }
+    if id == c.palettes[sy].len() { c.palettes[sy].push(state) }
+    c.blocks[pos.to_u64()] = id.to_u16()
+}
+
+/// Puts one of the fix's own states at `pos`.
+@overflow(wrap)
+priv fn set_made(mut c: Flattened, pos: i32, name: str, properties: str) {
+    let i: u64 = 0
+    while i < c.made.len() && !(c.made[i].name == name && c.made[i].properties == properties) { i += 1 }
+    if i == c.made.len() { c.made.push(FlatState { name: name.clone(), properties: properties.clone() }) }
+    set_block(mut c, pos, MADE + i.to_i32())
+}
+
+/// The position next to `pos` up (1) or down (-1), -1 past the chunk's height.
+@overflow(wrap)
+priv fn vertical(pos: i32, step: i32) -> i32 {
+    let y = (pos >> 8) + step
+    if y >= 0 && y <= 255 { (pos & 255) | (y << 8) } else { -1 }
+}
+
+/// `Dynamic.get(key).asInt(0)` of a block entity, which may not be a compound.
+pub fn entity_int(t: Tag, key: str) -> i32 {
+    match t.fields() {
+        .Some(m) => int_or(m, key, 0),
+        _ => 0,
+    }
+}
+
+/// The block entity at `pos`, taken out where `take`.
+priv fn entity_at(mut c: Flattened, pos: i32, take: bool) -> Option<Tag> {
+    let i = c.places.get_view(pos)?.to_owned()
+    if !take { return c.entities[i].clone() }
+    let _ = c.places.remove(pos)
+    c.entities[i].take()
+}
+
+/// `getSideMask`.
+pub fn side_mask(west: bool, east: bool, north: bool, south: bool) -> i32 {
+    if north { return if east { 2 } else if west { 128 } else { 1 } }
+    if south { return if west { 32 } else if east { 8 } else { 16 } }
+    if east { 4 } else if west { 64 } else { 0 }
+}
+
+/// A tag's bytes as `Dynamic.asByteBufferOpt` reads them: a byte array's, or each number of a list
+/// or another array as a byte; none for anything else.
+pub fn byte_buffer(t: Tag) -> Option<Vec<i8>> {
+    if t is .ByteArray(v) { return .Some(v.clone()) }
+    let out: Vec<i8> = []
+    match t {
+        .IntArray(v) => for n in v { out.push(n.to_i8()) },
+        .LongArray(v) => for n in v { out.push(n.to_i8()) },
+        .List(v) => for e in v { out.push(e.number_long()?.to_i8()) },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// A section's nibble array, `DataLayer`: none where it isn't 2048 bytes, which throws, and empty
+/// where there isn't one, read as zeros.
+priv fn nibbles(m: Fields, key: str) -> Option<Vec<i8>> {
+    if !m.contains(key) { return .Some([]) }
+    let bytes = byte_buffer(m.at(key)) ?? return .Some([])
+    if bytes.len() == 2048 { .Some(bytes) } else { .None }
+}
+
+priv fn nibble(layer: [i8], index: u64) -> i32 {
+    if layer.is_empty() { return 0 }
+    let b = layer[index / 2].to_i32()
+    if index % 2 == 0 { b & 15 } else { (b >> 4) & 15 }
+}
+
+/// Whether the block at `i` in a section is at an edge, and which.
+priv fn edge(i: i32) -> i32 { side_mask((i & 15) == 0, (i & 15) == 15, ((i >> 4) & 15) == 0, ((i >> 4) & 15) == 15) }
+
+/// `Section.upgrade`: a section's legacy blocks read into the chunk, with the sides its blocks
+/// that need their neighbours touch put in `sides`. False where vanilla throws: blocks it can't
+/// read or too few of them, nibbles that aren't 2048 bytes, or a height outside the chunk.
+@overflow(wrap)
+priv fn upgrade_section(mut c: Flattened, section: Tag, mut sides: i32) -> bool {
+    let y: i32 = 0
+    let ids: Vec<i32> = []
+    let has_data = false
+    if section is .Compound(m) {
+        y = int_or(m, "Y", 0)
+        has_data = m.contains("Blocks")
+        if has_data {
+            let blocks = byte_buffer(m.at("Blocks")) ?? return false
+            let data = nibbles(m, "Data") ?? return false
+            let add = nibbles(m, "Add") ?? return false
+            if blocks.len() < 4096 { return false }
+            ids = Vec.with_capacity(4096)
+            for i in 0u64..4096 {
+                let id = (nibble(add, i) << 12) | ((blocks[i].to_i32() & 255) << 4) | nibble(data, i)
+                ids.push(id)
+                if VIRTUAL.any(|x| x == id >> 4) { sides |= edge(i.to_i32()) }
+            }
+        }
+    }
+    if y < 0 || y > 15 { return false }
+    // A later section of the same height takes the earlier's place.
+    let sy = y.to_u64()
+    if c.palettes[sy].len() > 0 {
+        c.palettes[sy].clear()
+        for i in sy * 4096..sy * 4096 + 4096 {
+            c.slots[i] = NONE
+            c.blocks[i] = 0
+            c.ids[i] = -1
+        }
+    }
+    c.sections[sy] = .Some(section.clone())
+    c.has_data[sy] = has_data
+    if !has_data { return true }
+    set_block(mut c, y << 12, AIR)
+    for i in 0u64..4096 {
+        c.ids[sy * 4096 + i] = (ids[i] >> 4).to_i16()
+        // Air is the first section's most common block by far, and any other comes in runs.
+        let state = if i > 0 && ids[i] == ids[i - 1] { c.palettes[sy][c.blocks[sy * 4096 + i - 1].to_u64()] } else { state_identity(ids[i]) }
+        set_block(mut c, (y << 12) | i.to_i32(), state)
+    }
+    true
+}
+
+/// The fix for the legacy block `id` at chunk position `pos`, from its block entity or the blocks
+/// around it. False where vanilla throws, at a door whose state it hasn't.
+@overflow(wrap)
+priv fn fix_block(mut c: Flattened, id: i32, pos: i32, alpha: bool) -> bool {
+    let here: FlatState = flat_of(c, block_at(c, pos)).to_owned()
+    match id {
+        2 | 3 | 110 => {
+            let wanted = if id == 2 { "minecraft:grass_block" } else if id == 3 { "minecraft:podzol" } else { "minecraft:mycelium" }
+            if here.name == wanted {
+                let above = block_at(c, vertical(pos, 1))
+                let snow = flat_of(c, above).name == "minecraft:snow" || flat_of(c, above).name == "minecraft:snow_layer"
+                if snow { set_made(mut c, pos, wanted, "snowy=true") }
+            }
+        },
+        25 => {
+            if entity_at(mut c, pos, true) is .Some(e) {
+                let powered = if e is .Compound(m) { bool_or(m, "powered", false) } else { false }
+                let note = std.num.min(std.num.max(entity_int(e, "note"), 0), 24)
+                set_made(mut c, pos, "minecraft:note_block", "note=$note,powered=$powered")
+            }
+        },
+        26 => {
+            let .Some(e) = entity_at(mut c, pos, false) else { return true }
+            let color = entity_int(e, "color")
+            let (facing, occupied, part) = (here.property("facing"), here.property("occupied"), here.property("part"))
+            // Vanilla has none for a red bed, which it is already, nor for a foot that's slept in.
+            if color == 14 || color < 0 || color > 15 || !has(FACINGS, facing) || (occupied == "true" && part == "foot") { return true }
+            set_made(mut c, pos, "minecraft:${dye_color(color)}_bed", "facing=$facing,occupied=$occupied,part=$part")
+        },
+        64 | 71 | 193 | 194 | 195 | 196 | 197 => {
+            if !here.name.ends_with("_door") || here.property("half") != "lower" { return true }
+            let above = vertical(pos, 1)
+            let upper = flat_of(c, block_at(c, above)).clone()
+            if upper.name != here.name { return true }
+            let (facing, open) = (here.property("facing"), here.property("open"))
+            let hinge = if alpha { "left" } else { upper.property("hinge") }
+            let powered = if alpha { "false" } else { upper.property("powered") }
+            if !has(FACINGS, facing) || open.is_empty() || hinge.is_empty() || powered.is_empty() { return false }
+            set_made(mut c, pos, here.name, "facing=$facing,half=lower,hinge=$hinge,open=$open,powered=$powered")
+            set_made(mut c, above, here.name, "facing=$facing,half=upper,hinge=$hinge,open=$open,powered=$powered")
+        },
+        86 => {
+            if here.name == "minecraft:carved_pumpkin" {
+                let below = flat_of(c, block_at(c, vertical(pos, -1))).name.clone()
+                if below == "minecraft:grass_block" || below == "minecraft:dirt" { set_made(mut c, pos, "minecraft:pumpkin", "") }
+            }
+        },
+        140 => {
+            let e = entity_at(mut c, pos, true) ?? return true
+            let item = if e is .Compound(m) { string_at(m, "Item") ?? "" } else { "" }
+            set_made(mut c, pos, find_in(FLOWER_POTS, "$item${entity_int(e, "Data")}") ?? "minecraft:flower_pot", "")
+        },
+        144 => {
+            let .Some(e) = entity_at(mut c, pos, false) else { return true }
+            let kinds: [(str, str); 6] = [
+                ("skeleton", "skull"), ("wither_skeleton", "skull"), ("zombie", "head"), ("player", "head"), ("creeper", "head"), ("dragon", "head")
+            ]
+            let kind = entity_int(e, "SkullType")
+            let rot = entity_int(e, "Rot")
+            let facing = here.property("facing")
+            let wall = facing != "up" && facing != "down"
+            if kind < 0 || kind > 5 || (wall && !has(FACINGS, facing)) || (!wall && (rot < 0 || rot > 15)) {
+                set_made(mut c, pos, "minecraft:skeleton_wall_skull", "facing=north")
+                return true
+            }
+            let (mob, part) = kinds[kind.to_u64()].clone()
+            if wall { set_made(mut c, pos, "minecraft:${mob}_wall_$part", "facing=$facing") } else { set_made(mut c, pos, "minecraft:${mob}_$part", "rotation=$rot") }
+        },
+        175 => {
+            if here.property("half") != "upper" { return true }
+            let below = flat_of(c, block_at(c, vertical(pos, -1))).name.clone()
+            let plants = ["minecraft:sunflower", "minecraft:lilac", "minecraft:tall_grass", "minecraft:large_fern", "minecraft:rose_bush", "minecraft:peony"]
+            if has(plants, below) { set_made(mut c, pos, below, "half=upper") }
+        },
+        176 | 177 => {
+            let .Some(e) = entity_at(mut c, pos, false) else { return true }
+            let color = entity_int(e, "Base")
+            // A white banner is what it is already.
+            if color < 0 || color > 14 { return true }
+            let name = dye_color(15 - color)
+            if id == 176 {
+                let rotation = here.property("rotation")
+                if !rotation.is_empty() { set_made(mut c, pos, "minecraft:${name}_banner", "rotation=$rotation") }
+            } else if has(FACINGS, here.property("facing")) {
+                set_made(mut c, pos, "minecraft:${name}_wall_banner", "facing=${here.property("facing")}")
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+/// The bits that hold values below `n`, at least 4.
+@overflow(wrap)
+pub fn palette_bits(n: u64) -> i32 {
+    let bits: i32 = 4
+    while (1u64 << bits.to_u64()) < n { bits += 1 }
+    bits
+}
+
+/// How many longs hold 4096 values of `bits` packed across longs.
+pub fn packed_longs(bits: i32) -> u64 { 64 * bits.to_u64() }
+
+/// `PackedBitStorage.set`: `value` put at `index` of `data`, values of `bits` each packed across longs.
+@overflow(wrap)
+pub fn packed_set(mut data: Vec<i64>, bits: i32, index: i32, value: i32) {
+    let b = bits.to_u64()
+    let mask: u64 = (1u64 << b) - 1
+    let position = index.to_u64() * b
+    let at = position / 64
+    let shift = position % 64
+    let v = value.to_u64() & mask
+    data[at] = ((data[at].to_u64() & ~(mask << shift)) | (v << shift)).to_i64()
+    if shift + b > 64 {
+        let done = 64 - shift
+        data[at + 1] = ((data[at + 1].to_u64() & ~(mask >> done)) | (v >> done)).to_i64()
+    }
+}
+
+/// `PackedBitStorage.get`.
+@overflow(wrap)
+pub fn packed_at(data: [i64], bits: i32, index: i32) -> i32 {
+    let b = bits.to_u64()
+    let position = index.to_u64() * b
+    let shift = position % 64
+    let v = data[position / 64].to_u64() >> shift
+    if shift + b > 64 { v |= data[position / 64 + 1].to_u64() << (64 - shift) }
+    (v & ((1u64 << b) - 1)).to_i32()
+}
+
+/// `Section.write`: a section with blocks as its palette, `%%FILTER_ME%%` written as air, and its
+/// states packed, its legacy arrays taken out.
+@overflow(wrap)
+priv fn write_section(c: Flattened, sy: u64, move section: Tag) -> Tag {
+    if !c.has_data[sy] { return section }
+    match move section {
+        .Compound(m) => {
+            let out = m
+            let palette: Vec<Tag> = []
+            for state in c.palettes[sy] {
+                let f = flat_of(c, state)
+                palette.push(Tag.Compound(if f.name == "%%FILTER_ME%%" { flat_state(0).compound() } else { f.compound() }))
+            }
+            let bits = palette_bits(palette.len())
+            let data: Vec<i64> = Vec.filled(packed_longs(bits), 0i64)
+            for i in 0i32..4096 { packed_set(mut data, bits, i, c.blocks[sy * 4096 + i.to_u64()].to_i32()) }
+            out.put("Palette", Tag.List(palette))
+            out.put("BlockStates", Tag.LongArray(data))
+            for key in ["Blocks", "Data", "Add"] { out.drop(key) }
+            return Tag.Compound(out)
+        },
+        other => return other,
+    }
+}
+
+/// `ChunkPalettedStorageFix` (1451.1) on a chunk's `Level` whose `Sections` are a list: each
+/// section's legacy blocks as a palette of flattened states and their packed indices; grass,
+/// podzol and mycelium under snow made snowy, a pumpkin on grass or dirt left uncarved, each
+/// door's halves and each tall flower's upper half made whole, and note blocks, flower pots,
+/// beds, banners and skulls made the states their block entities say, the note blocks' and flower
+/// pots' block entities taken out; and `UpgradeData` with the sides and the blocks whose shapes
+/// their neighbours decide, for when the chunk loads. False where vanilla throws.
+@overflow(wrap)
+pub fn palette_chunk(mut l: Fields) -> bool {
+    if !l.contains("Sections") { return true }
+    let sections = stream_of(l.at("Sections").to_owned()) ?? return true
+    let c = Flattened {
+        sections: Vec.filled(16, Option<Tag>.None),
+        has_data: Vec.filled(16, false),
+        palettes: Vec.filled(16, []),
+        slots: Vec.filled(65536, NONE),
+        blocks: Vec.filled(65536, 0u16),
+        ids: Vec.filled(65536, -1i16),
+        flats: [],
+        known: Vec.filled(4096, NONE),
+        made: [FlatState { name: "minecraft:air", properties: "" }],
+        entities: [],
+        places: Map.new(),
+    }
+    let cx = int_or(l, "xPos", 0) << 4
+    let cz = int_or(l, "zPos", 0) << 4
+    if l.contains("TileEntities") {
+        if stream_of(l.at("TileEntities").to_owned()) is .Some(entities) {
+            for e in entities {
+                let x = entity_int(e, "x").wrapping_sub(cx) & 15
+                let z = entity_int(e, "z").wrapping_sub(cz) & 15
+                let key = (entity_int(e, "y") << 8) | (z << 4) | x
+                // A second at one place takes the first's value, in the first's place.
+                if c.places.get_view(key) is .Some(at) {
+                    let i = at.to_owned()
+                    c.entities[i] = .Some(e.clone())
+                } else {
+                    c.places.insert(key, c.entities.len())
+                    c.entities.push(.Some(e.clone()))
+                }
+            }
+        }
+    }
+    let alpha = bool_or(l, "convertedFromAlphaFormat", false)
+    let sides: i32 = 0
+    for s in sections {
+        if !upgrade_section(mut c, s, mut sides) { return false }
+    }
+    for sy in 0u64..16 {
+        if !c.has_data[sy] { continue }
+        // The fixes by legacy ID, in the order each ID first comes in the section.
+        let order: Vec<i32> = []
+        for i in sy * 4096..sy * 4096 + 4096 {
+            let id = c.ids[i].to_i32()
+            if FIXED.any(|x| x == id) && !order.contains(id) { order.push(id) }
+        }
+        for id in order {
+            for i in sy * 4096..sy * 4096 + 4096 {
+                if c.ids[i].to_i32() == id && !fix_block(mut c, id, i.to_i32(), alpha) { return false }
+            }
+        }
+    }
+    let left: Vec<Tag> = []
+    for e in c.entities { if e is .Some(t) { left.push(t.clone()) } }
+    if left.is_empty() { l.drop("TileEntities") } else { l.put("TileEntities", Tag.List(left)) }
+    let indices = Fields.new()
+    let written: Vec<Tag> = []
+    for sy in 0u64..16 {
+        let section = c.sections[sy].take() ?? continue
+        written.push(write_section(c, sy, move section))
+        let update: Vec<i32> = []
+        for i in 0i32..4096 {
+            let id = c.ids[sy * 4096 + i.to_u64()].to_i32()
+            if VIRTUAL.any(|x| x == id) && edge(i) == 0 { update.push(i) }
+        }
+        indices.put("$sy", Tag.IntArray(update))
+    }
+    let upgrade = Fields.new()
+    upgrade.put("Sides", Tag.Byte(sides.to_i8()))
+    upgrade.put("Indices", Tag.Compound(indices))
+    l.put("UpgradeData", Tag.Compound(upgrade))
+    l.put("Sections", Tag.List(written))
+    true
+}

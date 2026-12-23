@@ -1,0 +1,423 @@
+// What workers load: from what waits to be written if it's there, else from the disk.
+namespace mcsave
+
+/// What became of a chunk that was asked for.
+pub enum ChunkLoad {
+    /// It was never saved.
+    Missing
+    Found(LoadedChunk)
+    /// Its bytes are broken: a copy of them is kept and it's logged; make it anew, as vanilla does.
+    Damaged { why: str }
+    /// The disk failed, or a newer version saved it: it must be neither made nor saved, or it
+    /// would be lost. Ask again later.
+    Refused { why: str }
+}
+
+/// A chunk as its save says, not made ready yet.
+enum Got {
+    Missing
+    Found(mcanvil.SavedChunk)
+    Damaged { why: str }
+    Refused { why: str }
+}
+
+/// Loads a chunk. `d` and `tables` are the running game's.
+pub fn Store.load_chunk(s: Store, mut w: Worker, d: mcdata.Dataset, tables: mcworld.BlockTables, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> ChunkLoad needs { std.sys.Fs, std.sys.Clock } {
+    match move s.peek_chunk(dim, x, z) {
+        .Some(c) => return .Found(LoadedChunk.of(move c, d, tables, mut lines)),
+        .None => {},
+    }
+    match move s.levels[dim.to_u64()].recent.with({ mut r => r.take(x, z) }) {
+        .Some(c) => return .Found(LoadedChunk.of(move c, d, tables, mut lines)),
+        .None => {},
+    }
+    match move s.read_disk(mut w, dim, x, z, mut lines) {
+        .Missing => .Missing,
+        .Found(c) => .Found(LoadedChunk.of(move c, d, tables, mut lines)),
+        .Damaged { why } => .Damaged { why },
+        .Refused { why } => .Refused { why },
+    }
+}
+
+/// A copy of a chunk that waits to be written.
+fn Store.peek_chunk(s: Store, dim: u8, x: i32, z: i32) -> Option<mcanvil.SavedChunk> {
+    if s.waiting() == 0 { return .None }
+    match move s.queue.with({ mut q => q.peek(Key { kind: .Chunk, dim, a: x.to_i64(), b: z.to_i64() }) }) {
+        .Some(held) => {
+            let copy: Option<mcanvil.SavedChunk> = held.with({ p => match p {
+                .Chunk(c) => .Some(mcanvil.SavedChunk { chunk: c.chunk.clone(), rest: c.rest.clone(), to_prime: [] }),
+                _ => .None,
+            } })
+            std.sync.Shared.release(move held)
+            copy
+        },
+        .None => .None,
+    }
+}
+
+/// A copy of what waits to be written.
+fn Store.peek(s: Store, key: Key) -> Option<Payload> {
+    // Nothing waits most of the time.
+    if s.waiting() == 0 { return .None }
+    match move s.queue.with({ mut q => q.peek(key) }) {
+        .Some(held) => {
+            let copy = held.with({ p => p.clone() })
+            std.sync.Shared.release(move held)
+            .Some(copy)
+        },
+        .None => .None,
+    }
+}
+
+fn Store.read_disk(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs, std.sys.Clock } {
+    let level: view Level = s.levels[dim.to_u64()]
+    let got = match s.options.format {
+        .Vanilla => s.read_vanilla(mut w, level, x, z, mut lines),
+        .Compact => s.read_compact(level, x, z, mut lines),
+    }
+    let got: Got = match move got {
+        .Found(c) => .Found(if level.spec.sky_light { with_sky(move c) } else { move c }),
+        other => other,
+    }
+    let what: u8 = match got {
+        .Found(c) => c.rest.status.to_u8() + 1,
+        .Missing | .Damaged { .. } => 1,
+        .Refused { .. } => REFUSED,
+    }
+    let at = mcticket.pack_chunk(x, z)
+    level.known.with({ mut k =>
+        // A full one may have been written since this was read.
+        let newer = what > 1 && what <= FULL.to_u8() && k.chunks.get_cloned(at) == .Some(FULL.to_u8() + 1)
+        if !newer { k.chunks.insert(at, what) }
+    })
+    got
+}
+
+fn with_sky(move c: mcanvil.SavedChunk) -> mcanvil.SavedChunk {
+    let c = c
+    c.fill_sky()
+    c
+}
+
+/// Whether something was logged that means part of the chunk is lost when it's saved again.
+fn lost_part(lines: Vec<mcanvil.LogLine>, from: u64) -> bool {
+    for i in from..lines.len() {
+        if lines[i].level is .Error && !lines[i].message.contains("in the wrong location") { return true }
+    }
+    false
+}
+
+/// The error vanilla logs for a chunk it can't load.
+fn failed_load(mut lines: Vec<mcanvil.LogLine>, x: i32, z: i32, why: str) { say(mut lines, "Failed to load chunk $x,$z: $why") }
+
+/// A region file's bytes of a chunk, uncompressed. `raw` are those on the disk.
+struct Bytes { raw: Vec<u8>, nbt: Result<Vec<u8>, str> }
+
+/// Reads a chunk's bytes; an error is the disk's.
+fn read_bytes(files: std.sync.Mutex<mcanvil.RegionStore>, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<Bytes>, str> needs { std.sys.Fs } {
+    match move files.with({ mut r => (try r.read_stored(x, z, mut lines)) }) {
+        .Ok(.Some(stored)) => .Ok(.Some(uncompressed(stored, x, z, mut lines))),
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err("${e.exception}: ${e.message}"),
+    }
+}
+
+fn uncompressed(move stored: mcanvil.Stored, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Bytes {
+    let raw = stored.sectors.clone()
+    if stored.external is .Bytes(more) { raw.push_bytes(more.view_of()) }
+    match move (try mcanvil.unpack_chunk(x, z, stored, mut lines)) {
+        .Ok(.Some(bytes)) => Bytes { raw, nbt: .Ok(bytes) },
+        .Ok(.None) => Bytes { raw, nbt: .Err("there is no chunk where the region file says") },
+        .Err(e) => {
+            lines.push(mcanvil.LogLine.warn("Failed to read chunk [$x, $z]"))
+            Bytes { raw, nbt: .Err("${e.exception}: ${e.message}") }
+        },
+    }
+}
+
+/// Keeps a copy of a chunk's bytes, or gives why that didn't work.
+fn keep(level: Level, name: str, raw: [u8], mut lines: Vec<mcanvil.LogLine>) -> Option<str> needs { std.sys.Fs } {
+    match mcanvil.keep_damaged(level.damaged, name, raw) {
+        .Ok(path) => {
+            lines.push(mcanvil.LogLine.warn("A copy of the damaged chunk is kept as $path"))
+            .None
+        },
+        .Err(why) => .Some(why),
+    }
+}
+
+/// A chunk that can't be read: made anew only once a copy is safe.
+fn broken(level: Level, x: i32, z: i32, why: str, raw: [u8], mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
+    failed_load(mut lines, x, z, why)
+    match keep(level, "c.$x.$z.chunk", raw, mut lines) {
+        .None => .Damaged { why: why.clone() },
+        .Some(cant) => .Refused { why: "$why, and no copy of it can be kept: $cant" },
+    }
+}
+
+fn Store.read_vanilla(s: Store, mut w: Worker, level: Level, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
+    let before = lines.len()
+    let stored = level.chunks.with({ mut f => (try f.vanilla.read_stored(x, z, mut lines)) })
+    let bytes = match move stored {
+        .Ok(.Some(found)) => uncompressed(move found, x, z, mut lines),
+        .Ok(.None) => return .Missing,
+        .Err(e) => {
+            failed_load(mut lines, x, z, e.message)
+            return .Refused { why: e.message.clone() }
+        },
+    }
+    let Bytes { raw, nbt } = move bytes
+    let nbt = match move nbt {
+        .Ok(n) => n,
+        .Err(why) => return broken(level, x, z, why, raw, mut lines),
+    }
+    let spec: view LevelSpec = level.spec
+    let parsed: Result<Option<mcanvil.SavedChunk>, mcanvil.ChunkError> = try {
+        match move w.reader.read(s.names.anvil, spec.min_section, spec.sections, nbt, mut lines)? {
+            .Some(c) => {
+                let c = move c
+                mcanvil.place_chunk(mut c, x, z, mut lines)
+                .Some(mcanvil.SavedChunk.from_nbt(c, spec.dimension, FULL, TERRAIN)?)
+            },
+            .None => .None,
+        }
+    }
+    let result = match move parsed {
+        .Err(e) if e.exception == "UnsupportedChunkVersion" => match s.upgraded(spec, nbt, x, z, mut lines) {
+            .Ok(r) => r,
+            .Err(why) => return .Refused { why },
+        },
+        // Before 1.18 all of a chunk was in a compound of its own, so an old one seems to have no status.
+        .Ok(.None) => match s.upgraded(spec, nbt, x, z, mut lines) {
+            .Ok(r) => r,
+            .Err(why) => return .Refused { why },
+        },
+        other => other,
+    }
+    match move result {
+        .Ok(.Some(c)) => {
+            if lost_part(lines, before) {
+                if keep(level, "c.$x.$z.chunk", raw, mut lines) is .Some(why) { return .Refused { why } }
+            }
+            .Found(c)
+        },
+        .Ok(.None) => {
+            say(mut lines, "Chunk file at [$x, $z] is missing level data, skipping")
+            match keep(level, "c.$x.$z.chunk", raw, mut lines) {
+                .None => .Damaged { why: "it has no status" },
+                .Some(why) => .Refused { why },
+            }
+        },
+        .Err(e) => broken(level, x, z, "${e.exception}: ${e.message}", raw, mut lines),
+    }
+}
+
+/// A chunk of another version. The outer error is for one a newer version saved.
+fn Store.upgraded(s: Store, spec: LevelSpec, nbt: [u8], x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Result<Option<mcanvil.SavedChunk>, mcanvil.ChunkError>, str> {
+    let root = compound_of(nbt) catch { e => return .Ok(.Err(e)) }
+    s.upgraded_tag(spec, root, x, z, mut lines)
+}
+
+fn Store.upgraded_tag(s: Store, spec: LevelSpec, root: mcnbt.Compound, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Result<Option<mcanvil.SavedChunk>, mcanvil.ChunkError>, str> {
+    let from = mcanvil.data_version(root)
+    if from > mcanvil.DATA_VERSION {
+        let why = "it was saved by a newer version (data version $from)"
+        failed_load(mut lines, x, z, why)
+        return .Err(why)
+    }
+    let context = mcfix.ChunkContext { dimension: "${spec.ns}:${spec.path}", generator: s.names.generator.clone() }
+    let new = if from == mcanvil.DATA_VERSION { root.clone() } else {
+        match mcfix.upgrade_chunk_nbt(root, from, context, mut lines) {
+            .Ok(c) => c,
+            .Err(why) => return .Ok(.Err(mcanvil.ChunkError { exception: "ReportedException", message: "Updated chunk: $why" })),
+        }
+    }
+    .Ok((try parsed(s.names, new, x, z, spec.dimension, spec.min_section, spec.sections, mut lines)))
+}
+
+fn Store.read_compact(s: Store, level: Level, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
+    if s.names.compact.is_empty() { return .Refused { why: "no names for mcstore" } }
+    level.chunks.with({ mut f => f.compact.read(s, level, s.names.compact[0], x, z, mut lines) })
+}
+
+fn CompactFolder.read(mut c: CompactFolder, s: Store, level: Level, names: mcstore.GameNames, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
+    let before = lines.len()
+    let at = match (try c.file(x, z, false)) {
+        .Ok(.Some(i)) => i,
+        .Ok(.None) => return .Missing,
+        .Err(e) => return c.bad_file(e, x, z, level.damaged, mut lines),
+    }
+    let problem = match move (try c.open[at].file.read_chunk(x, z, names)) {
+        .Ok(.None) => return .Missing,
+        .Ok(.Some(found)) => {
+            if found.chunk.min_y() >> 4 == level.spec.min_section && found.chunk.section_count().to_i32() == level.spec.sections {
+                let made: Result<Option<mcanvil.SavedChunk>, str> = try {
+                    .Ok(from_stored(s.names, names, move found, mut lines)?)
+                } catch {
+                    mcanvil.ChunkError { exception, message } => .Err("$exception: $message"),
+                    mcstore.StoreError { detail, .. } => .Err(detail.clone()),
+                }
+                match move made {
+                    .Ok(.Some(r)) => {
+                        if lost_part(lines, before) { if (try c.give_up(at, x, z, level.damaged, mut lines)) is .Err(e) { return .Refused { why: e.detail.clone() } } }
+                        return .Found(r)
+                    },
+                    .Ok(.None) => Trouble.Broken("it has no status"),
+                    .Err(why) => Trouble.Broken(why),
+                }
+            } else { Trouble.Broken("it is of a world of another height") }
+        },
+        .Err(e) => if e.kind is .OldVersion | .PartlyRead | .UnknownBlock | .UnknownBiome | .UnknownName {
+            // Whole, but not for this game as it is: read the way vanilla reads such a chunk.
+            let keep_names = mcstore.KeepNames.new(names.clone())
+            match (try c.open[at].file.read_nbt(x, z, mut keep_names)) {
+                .Ok(.Some((root, _))) => match move s.upgraded_tag(level.spec, root, x, z, mut lines) {
+                    .Ok(.Ok(.Some(r))) => {
+                        if (try c.give_up(at, x, z, level.damaged, mut lines)) is .Err(e) { return .Refused { why: e.detail.clone() } }
+                        return .Found(r)
+                    },
+                    .Ok(.Ok(.None)) => Trouble.Broken("it has no status"),
+                    .Ok(.Err(e)) => Trouble.Broken("${e.exception}: ${e.message}"),
+                    .Err(why) => Trouble.Unread(why),
+                },
+                .Ok(.None) => return .Missing,
+                .Err(e) => trouble(e),
+            }
+        } else { trouble(e) },
+    }
+    let why = problem.why()
+    failed_load(mut lines, x, z, why)
+    if problem is .Unread(_) { return .Refused { why } }
+    match (try c.give_up(at, x, z, level.damaged, mut lines)) {
+        .Ok(_) => .Damaged { why },
+        .Err(e) => .Refused { why: "$why, and no copy of it can be kept: ${e.detail}" },
+    }
+}
+
+/// A region file that can't be opened: if it's broken it is moved aside whole, never written over.
+fn CompactFolder.bad_file(mut f: CompactFolder, e: mcstore.StoreError, x: i32, z: i32, damaged: str, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
+    let problem = trouble(e)
+    let why = problem.why()
+    failed_load(mut lines, x, z, why)
+    if problem is .Unread(_) { return .Refused { why } }
+    let name = mcstore.region_file_name(x, z)
+    let path = mcanvil.path_join(f.folder, name)
+    let bytes = std.sys.Fs.read(path) catch { io => return .Refused { why: mcanvil.fs_exception(io, path) } }
+    match mcanvil.keep_damaged(damaged, name, bytes.view_of()) {
+        .Ok(copy) => {
+            std.sys.Fs.remove(path) catch { io => return .Refused { why: mcanvil.fs_exception(io, path) } }
+            lines.push(mcanvil.LogLine.warn("Region file $path is damaged; it is kept as $copy"))
+            .Damaged { why }
+        },
+        .Err(cant) => .Refused { why: "$why, and no copy of it can be kept: $cant" },
+    }
+}
+
+/// An `entities` or `poi` chunk: its tag, none if there is none or it's broken (which is logged,
+/// and a copy kept), or why it must not be written over.
+fn Store.read_region(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs } {
+    if s.peek(Key { kind, dim, a: x.to_i64(), b: z.to_i64() }) is .Some(p) {
+        return match p {
+            .Tag { tag: .Compound(c), .. } => .Ok(.Some(c.clone())),
+            _ => .Ok(.None),
+        }
+    }
+    let level: view Level = s.levels[dim.to_u64()]
+    let files: view std.sync.Mutex<mcanvil.RegionStore> = if kind == .Entities { level.entities } else { level.poi }
+    let bytes = match read_bytes(files, x, z, mut lines) {
+        .Ok(.Some(b)) => b.clone(),
+        .Ok(.None) => return .Ok(.None),
+        .Err(why) => {
+            failed_load(mut lines, x, z, why)
+            return .Err(why)
+        },
+    }
+    let what = if kind == .Entities { "entities" } else { "poi" }
+    let why = match bytes.nbt {
+        .Ok(nbt) => match (try compound_of(nbt)) {
+            .Ok(root) => {
+                let from = mcanvil.data_version_or(root, if kind == .Entities { -1 } else { 1945 })
+                if from > mcanvil.DATA_VERSION { return .Err("they were saved by a newer version (data version $from)") }
+                if from == mcanvil.DATA_VERSION { return .Ok(.Some(root.clone())) }
+                if kind == .Poi { return .Ok(.Some(mcfix.upgrade_poi_nbt(root, from))) }
+                match mcfix.upgrade_entities_nbt(root, from, mut lines) {
+                    .Ok(c) => return .Ok(.Some(c)),
+                    .Err(why) => why,
+                }
+            },
+            .Err(e) => "${e.exception}: ${e.message}",
+        },
+        .Err(why) => why.clone(),
+    }
+    failed_load(mut lines, x, z, why)
+    if keep(level, "c.$x.$z.$what", bytes.raw, mut lines) is .Some(cant) { return .Err("$why, and no copy of it can be kept: $cant") }
+    .Ok(.None)
+}
+
+/// The entities saved in a chunk, for `mcentity` to load. An error means they couldn't be got and
+/// may still be there: don't save the chunk's entities.
+pub fn Store.load_entities(s: Store, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Vec<mcnbt.Compound>, str> needs { std.sys.Fs } {
+    let root = s.read_region(dim, .Entities, x, z, mut lines)?
+    let level: view Level = s.levels[dim.to_u64()]
+    let c = root ?? {
+        level.known.with({ mut k => k.no_entities.insert(mcticket.pack_chunk(x, z), 1) })
+        return .Ok([])
+    }
+    let read = mcanvil.read_entity_chunk(x, z, c, mut lines)
+    if read.problems.close("EntityStorage") is .Some(line) { lines.push(line) }
+    .Ok(read.entities)
+}
+
+/// The points of interest saved in a chunk, or none. An error as for `load_entities`.
+pub fn Store.load_poi(s: Store, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcanvil.PoiChunk>, str> needs { std.sys.Fs } {
+    let c = s.read_region(dim, .Poi, x, z, mut lines)? ?? return .Ok(.None)
+    let spec: view LevelSpec = s.levels[dim.to_u64()].spec
+    .Ok(.Some(mcanvil.read_poi_chunk(mcanvil.PoiFormat.vanilla(), spec.min_section, spec.sections, c, mut lines)))
+}
+
+/// A player's data: none for one new to the world. An error is why vanilla refuses the join.
+pub fn Store.load_player(s: Store, id: mcanvil.PlayerId, name: str, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs, std.sys.Clock } {
+    if s.peek(player_key(.Player, id)) is .Some(.Tag { tag: .Compound(c), .. }) { return .Ok(.Some(c.clone())) }
+    let wall = std.sys.Clock.wall()
+    let now = std.time.local(wall) catch { std.sys.IoError { .. } => std.time.utc(wall) }
+    s.players.load(id, name, now, mcfix.Fixer.new(), mut lines)
+}
+
+/// A player's statistics as JSON, for `mcstats`; none if they have none.
+pub fn Store.load_stats(s: Store, id: mcanvil.PlayerId, name: str, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcanvil.Json>, str> needs { std.sys.Fs } {
+    s.load_progress(s.stats, player_key(.Stats, id), id, name, mut lines)
+}
+
+/// A player's advancements as JSON; none if they have none.
+pub fn Store.load_advancements(s: Store, id: mcanvil.PlayerId, name: str, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcanvil.Json>, str> needs { std.sys.Fs } {
+    s.load_progress(s.advancements, player_key(.Advancements, id), id, name, mut lines)
+}
+
+/// The files of a player's statistics and advancements, which `mcstats` and `mcadv` name in the log.
+pub fn Store.stats_path(s: Store, id: mcanvil.PlayerId) -> str { s.stats.file(id.to_string()) }
+pub fn Store.advancements_path(s: Store, id: mcanvil.PlayerId) -> str { s.advancements.file(id.to_string()) }
+
+fn Store.load_progress(s: Store, files: mcanvil.ProgressFiles, key: Key, id: mcanvil.PlayerId, name: str, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcanvil.Json>, str> needs { std.sys.Fs } {
+    if s.peek(key) is .Some(.Json { members, .. }) {
+        let text = mcanvil.text_of(files, members)
+        return match mcanvil.parse_strict(std.bytes.of_str(text).view_of()) {
+            .Ok(json) => .Ok(.Some(json.clone())),
+            .Err(_) => .Ok(.None),
+        }
+    }
+    let path = files.locate(id.to_string(), name, mut lines)
+    files.load(path, mcfix.Fixer.new(), mut lines)
+}
+
+/// Saved data of a dimension or of the `WORLD`, or none where the world starts afresh with the
+/// type's default.
+pub fn Store.load_data<T: mcanvil.SavedData>(s: Store, dim: u8, id: mcanvil.SavedId, names: mcanvil.SavedNames, mut lines: Vec<mcanvil.LogLine>) -> Option<T> needs { std.sys.Fs } {
+    let name = id.to_string()
+    let number = s.queue.with({ mut q => q.data_number(name) })
+    if s.peek(Key { kind: .Data, dim, a: number, b: 0 }) is .Some(.Tag { tag, .. }) {
+        let found: mcanvil.Decoded<T> = T.from_saved(tag, names)
+        return found.value
+    }
+    let files: view mcanvil.SavedFiles = if dim == WORLD { s.saved } else { s.levels[dim.to_u64()].saved }
+    files.read_as(id, names, mcfix.Fixer.saved(id.ns, id.path), mut lines)
+}

@@ -1,0 +1,139 @@
+// A player's file, `players/advancements/<uuid>.json`, as `PlayerAdvancements` reads and writes it.
+namespace mcadv
+
+struct ReadEntry {
+    id: str
+    // Names with seconds since 1970, in the file's order.
+    criteria: Vec<(str, i64)>
+    first: Option<i64>
+}
+
+/// The entries of a file, or none if vanilla refuses the whole of it, as it does for any mistake.
+fn read_entries(json: mcanvil.Json) -> Option<Vec<ReadEntry>> {
+    let .Object(members) = json else { return .None }
+    let out: Vec<ReadEntry> = []
+    let seen: mccoll.HashSet<str> = mccoll.HashSet.new()
+    for m in members {
+        // `DataFixTypes.wrapCodec` takes it out.
+        if m.key == "DataVersion" { continue }
+        let id = match mcanvil.parse_identifier(m.key) { .Ok(x) => x.clone(), .Err(_) => return .None }
+        if !seen.insert(id.clone()) { return .None }
+        let .Object(parts) = m.value else { return .None }
+        let e = ReadEntry { id, criteria: [], first: .None }
+        for x in parts {
+            // `JsonOps` takes a `null` for nothing there.
+            if x.value is .Null { continue }
+            if x.key == "done" { if x.value is .Bool(_) { continue } else { return .None } }
+            if x.key != "criteria" { continue }
+            let .Object(names) = x.value else { return .None }
+            for n in names {
+                let .Str(text) = n.value else { return .None }
+                let t = parse_time(text)?
+                e.criteria.push((n.key.clone(), t))
+                e.first = match e.first { .Some(f) => .Some(if t < f { t } else { f }), .None => .Some(t) }
+            }
+        }
+        out.push(e)
+    }
+    .Some(out)
+}
+
+/// A player as their file has them. `json` is what `mcanvil.ProgressFiles.load` gave for `path`, none for a
+/// player without a file; what is wrong with it is logged in vanilla's words.
+pub fn PlayerAdvancements.from_json(s: Advancements, json: Option<mcanvil.Json>, path: str, mut logs: Vec<mcanvil.LogLine>) -> PlayerAdvancements {
+    let p = PlayerAdvancements.bare(s)
+    p.load(s, json, path, mut logs)
+    p
+}
+
+/// Reads the player again after the data packs were (`PlayerAdvancements.reload`): save the file first, then make
+/// `s` anew. The next `flush` starts the client over.
+pub fn PlayerAdvancements.reload(mut p: PlayerAdvancements, s: Advancements, json: Option<mcanvil.Json>, path: str, mut logs: Vec<mcanvil.LogLine>) {
+    let fresh = PlayerAdvancements.bare(s)
+    // Java's sets keep their length when they are cleared, which their order shows.
+    std.mem.swap(mut fresh.changed, mut p.changed)
+    std.mem.swap(mut fresh.roots, mut p.roots)
+    fresh.changed.clear()
+    fresh.roots.clear()
+    fresh.load(s, json, path, mut logs)
+    p = fresh
+}
+
+fn PlayerAdvancements.load(mut p: PlayerAdvancements, s: Advancements, json: Option<mcanvil.Json>, path: str, mut logs: Vec<mcanvil.LogLine>) {
+    let entries: Vec<ReadEntry> = []
+    if json is .Some(j) {
+        match read_entries(j) {
+            .Some(read) => entries = read.clone(),
+            .None => logs.push(mcanvil.LogLine.error("Couldn't parse player advancements in $path")),
+        }
+    }
+    // By the first criterion reached, those with none last; the file's order otherwise.
+    let order: Vec<u64> = []
+    for i in 0..entries.len() { order.push(i) }
+    order.sort_by { a, b =>
+        match entries[a].first {
+            .Some(x) => match entries[b].first { .Some(y) => x.cmp(y), .None => .Less },
+            .None => if entries[b].first is .Some(_) { .Greater } else { .Equal },
+        }
+    }
+    for i in order {
+        let e: view ReadEntry = entries[i]
+        let .Some(a) = s.find(e.id) else {
+            logs.push(mcanvil.LogLine.warn("Ignored advancement '${e.id}' in progress file $path - it doesn't exist anymore?"))
+            continue
+        }
+        p.loaded.push(a)
+        let names: Vec<LoadedName> = []
+        for c in e.criteria {
+            let found = s.criterion(a, c.0) ?? NONE
+            names.push(LoadedName { name: c.0.clone(), criterion: found })
+            if found != NONE { p.reach(found, c.1.saturating_mul(1000)) }
+        }
+        let order = s.criteria_order(a, names)
+        if order.view_of() != s.orders.at(a.to_u64()) { p.orders.push((a, order)) }
+        if p.meets(s, a) { p.finished.add(a) }
+        let _ = p.changed.insert(s.key(a))
+        p.look_again(s, a)
+    }
+    p.listen(s)
+}
+
+/// The members of the player's file for `mcanvil.ProgressFiles.save`. `zone` tells how many seconds the
+/// server's clocks are ahead of Greenwich at a time, in seconds since 1970 (`std.sys.Clock.zone_offset`).
+pub fn PlayerAdvancements.to_members(p: PlayerAdvancements, s: Advancements, zone: (i64) -> i64) -> Vec<mcanvil.JsonMember> {
+    let out: Vec<mcanvil.JsonMember> = []
+    let had = Bits.new(s.all.len())
+    for a in p.loaded {
+        had.add(a)
+        p.put_member(s, a, zone, mut out)
+    }
+    // The rest by their places: go through what is reached.
+    let last = NONE
+    for t in p.times {
+        let a = s.criteria[t.criterion].advancement
+        if a == last || had.has(a) { continue }
+        last = a
+        p.put_member(s, a, zone, mut out)
+    }
+    out
+}
+
+priv fn PlayerAdvancements.put_member(p: PlayerAdvancements, s: Advancements, a: u32, zone: (i64) -> i64, mut out: Vec<mcanvil.JsonMember>) {
+    // `Collectors.toMap`: another `HashMap` of those that are reached.
+    let map: mccoll.HashMap<str, i64> = mccoll.HashMap.new()
+    for c in p.order_of(s, a) { if p.time_of(c) is .Some(t) { let _ = map.insert(s.criteria[c].name.clone(), floor_div(t, 1000)) } }
+    if map.is_empty() { return }
+    let criteria: Vec<mcanvil.JsonMember> = []
+    let c = map.cursor()
+    while map.advance(mut c) {
+        let sec = map.entries[c.at].val
+        criteria.push(mcanvil.JsonMember { key: map.entries[c.at].key.clone(), value: .Str(time_text(sec, zone(sec))) })
+    }
+    out.push(mcanvil.JsonMember {
+        key: s.all[a].id.clone()
+        value: .Object([
+            mcanvil.JsonMember { key: "criteria", value: .Object(criteria) }
+            mcanvil.JsonMember { key: "done", value: .Bool(p.finished.has(a)) }
+        ])
+    })
+}

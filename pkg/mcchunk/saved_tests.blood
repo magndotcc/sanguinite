@@ -1,0 +1,327 @@
+// Going on from saved chunks: an area made in parts, with everything put away in between, is the same
+// as one made at once.
+namespace mcchunk
+
+/// Saved chunks in memory.
+struct Shelf {
+    chunks: Map<u64, SavedChunk>
+    /// How often a half-made chunk was saved, and read.
+    saves: u64
+    loads: u64
+}
+
+fn Shelf.new() -> Shelf { Shelf { chunks: Map.new(), saves: 0, loads: 0 } }
+
+fn clone_starts(from: [mcstruct.Start]) -> Vec<mcstruct.Start> {
+    let out: Vec<mcstruct.Start> = []
+    for i in 0..from.len() { out.push(from[i].clone()) }
+    out
+}
+
+fn clone_saved(c: SavedChunk) -> SavedChunk {
+    SavedChunk {
+        status: c.status, chunk: c.chunk.clone(), worldgen_heights: c.worldgen_heights.clone(), noise_biomes: c.noise_biomes.clone(),
+        rest: Rest { extras: clone_extras(c.rest.extras), starts: clone_starts(c.rest.starts), references: clone_references(c.rest.references) },
+    }
+}
+
+fn Shelf.hash_at(s: Shelf, x: i32, z: i32) -> u64 {
+    match s.chunks.get_view(place_key(x, z)) {
+        .Some(c) => full_hash(c.chunk, c.rest),
+        .None => 0,
+    }
+}
+
+fn Shelf.status(s: Shelf, x: i32, z: i32) -> u8 {
+    match s.chunks.get_view(place_key(x, z)) {
+        .Some(c) => c.status,
+        .None => 0,
+    }
+}
+
+fn Shelf.load(mut s: Shelf, x: i32, z: i32) -> Option<SavedChunk> {
+    s.loads += 1
+    match s.chunks.get_view(place_key(x, z)) {
+        .Some(c) => .Some(clone_saved(c)),
+        .None => .None,
+    }
+}
+
+fn Shelf.starts(s: Shelf, x: i32, z: i32) -> Option<Vec<mcstruct.Start>> {
+    match s.chunks.get_view(place_key(x, z)) {
+        .Some(c) => .Some(clone_starts(c.rest.starts)),
+        .None => .None,
+    }
+}
+
+fn Shelf.save(mut s: Shelf, move c: SavedChunk) {
+    let key = place_key(c.chunk.x, c.chunk.z)
+    if c.status == SAVED_FULL && s.chunks.contains(key) { return }
+    s.saves += 1
+    s.chunks.insert(key, move c)
+}
+
+/// A layer as a server has it: it is shared by the workers, and needs the system.
+layer SavedChunks.Shelved(shelf: view std.sync.Mutex<Shelf>): SavedChunks needs { std.sys.Fs, std.sys.Clock } {
+    fn status(_dim: u8, x: i32, z: i32) -> u8 { shelf.with { s => s.status(x, z) } }
+    fn load(_dim: u8, x: i32, z: i32) -> Option<SavedChunk> {
+        assert std.sys.Clock.now() != 0
+        shelf.with { s => s.load(x, z) }
+    }
+    fn starts(_dim: u8, x: i32, z: i32) -> Option<Vec<mcstruct.Start>> { shelf.with { s => s.starts(x, z) } }
+    fn save(_dim: u8, move c: SavedChunk) { shelf.with { s => s.save(move c) } }
+}
+
+/// Does everything a planner asks for in any order. Finished chunks are saved as a server would, and
+/// their hashes compared with `plain`, those of `side` by `side` chunks from `x`, `z`. Says how many came.
+fn drain_saving(mut p: Planner, m: Maker, mut w: Worker<Scribbler>, shelf: std.sync.Mutex<Shelf>, mut r: mcgen.SplitMix64, x: i32, z: i32, side: i32, plain: [u64]) -> u64 needs { SavedChunks } {
+    let jobs: Vec<Job> = []
+    let came: u64 = 0
+    loop {
+        while jobs.len() < 9 {
+            let .Some(j) = p.next() else { break }
+            jobs.push(move j)
+        }
+        while p.take() is .Some(made) {
+            let Made { dim: _, x: cx, z: cz, outcome } = move made
+            if move outcome is .Full { chunk, rest } {
+                came += 1
+                assert full_hash(chunk, rest) == plain[((cx - x) * side + cz - z).to_u64()]
+                let done = SavedChunk { status: SAVED_FULL, chunk: chunk, worldgen_heights: [], noise_biomes: [], rest: rest }
+                shelf.with { s => s.chunks.insert(place_key(cx, cz), move done) }
+            }
+        }
+        if jobs.len() == 0 {
+            if p.made.len() != 0 || p.changed || p.flushing { continue }
+            assert p.waiting() == 0
+            return came
+        }
+        let pick = mcgen.uniform_below(jobs.len(), mut r)
+        let job = try jobs.swap_remove(pick)
+        if job is .Ok(j) { p.done(w.run(m, move j)) }
+    }
+}
+
+fn wants_part(mut p: Planner, x: i32, z: i32, wide: i32, deep: i32) {
+    for cx in x..x + wide {
+        for cz in z..z + deep { assert p.want(0, cx, cz, .Full, (cx + cz * 3).to_u32() & 7) }
+    }
+}
+
+/// Makes 6 by 6 chunks from `x`, `z` in four parts, each with a planner of its own that saves all it holds at its end.
+fn in_parts(dim: u64, x: i32, z: i32, kept: u64, seed: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, mcgen.BadPacked, mcdata.Error, mcstruct.DataError, NotMade, mcgen.Thrown } {
+    let m = test_maker([dim], true, true)?
+    let scribe = Scribbler { done: 0 }
+    let plain = plain_hashes(m, mut scribe, 0, x, z, 6)?
+    let shelf = std.sync.Mutex.new(Shelf.new())
+    provide { SavedChunks.Shelved(shelf) } { put_together(m, plain, shelf, x, z, kept, seed) }
+    let shelved = std.sync.Mutex.into_inner(move shelf)
+    if dim != 1 { return }
+    // The nether fossil at 6, 4 is in the area, and each chunk saved there kept what starts in it.
+    let there: u64 = 0
+    if shelved.chunks.get_view(place_key(6, 4)) is .Some(c) { there = c.rest.starts.len() }
+    assert there == 1
+}
+
+fn put_together(m: Maker, plain: [u64], shelf: std.sync.Mutex<Shelf>, x: i32, z: i32, kept: u64, seed: u64) needs { SavedChunks } {
+    let w = Worker.new(Scribbler { done: 0 })
+    let r = mcgen.SplitMix64.new(seed)
+    let came: u64 = 0
+    let limits = Limits { raw: 40, kept: kept, untaken: 8, wants: 100, as_asked: false }
+    let parts: [[i32; 4]; 4] = [[0, 0, 3, 2], [3, 0, 3, 4], [0, 2, 3, 4], [3, 4, 3, 2]]
+    for part in parts {
+        let p = Planner.with_saves(m, limits, true)
+        wants_part(mut p, part[0] + x, part[1] + z, part[2], part[3])
+        came += drain_saving(mut p, m, mut w, shelf, mut r, x, z, 6, plain)
+        p.flush()
+        assert drain_saving(mut p, m, mut w, shelf, mut r, x, z, 6, plain) == 0
+        assert p.held() == (0, 0)
+    }
+    assert came == 36
+    let (saves, loads) = shelf.with { s => (s.saves, s.loads) }
+    assert saves > 100 && loads > 100
+    dbg("$kept kept: $saves saved, $loads read")
+    // Finished chunks aren't made again.
+    let p = Planner.with_saves(m, limits, true)
+    wants_part(mut p, x, z, 6, 6)
+    let before = w.decorator.done
+    assert drain_saving(mut p, m, mut w, shelf, mut r, x, z, 6, plain) == 0
+    assert w.decorator.done == before
+}
+
+test "an area made in parts, saved in between, is the one made at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { in_parts(2, -3, 2, 4000, 3)? }
+}
+
+test "so it is when there's little room and half-made chunks go and come all the time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { in_parts(2, -3, 2, 30, 4)? }
+}
+
+test "chunks made in parts come with their structure starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { in_parts(1, 3, 1, 4000, 5)? }
+}
+
+test "and with little room, structure starts are saved with half-made chunks too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { in_parts(1, 3, 1, 30, 6)? }
+}
+
+/// The nether fossil's chunk and all it needs to be finished, saved decorated: nothing that goes on from
+/// there makes terrain, which would ask for the starts.
+fn decorated_around(m: Maker, mut w: Worker<Scribbler>, shelf: std.sync.Mutex<Shelf>, plain: [u64]) needs { SavedChunks } {
+    let r = mcgen.SplitMix64.new(21)
+    let p = Planner.with_saves(m, Limits.of(1), true)
+    for x in 4i32..9 {
+        for z in 2i32..7 { assert p.want(0, x, z, .Features, 0) }
+    }
+    assert drain_saving(mut p, m, mut w, shelf, mut r, 6, 4, 1, plain) == 0
+    p.flush()
+    assert drain_saving(mut p, m, mut w, shelf, mut r, 6, 4, 1, plain) == 0
+    assert starts_kept(shelf) == (SAVED_FEATURES, 1)
+}
+
+/// How far the fossil's chunk is saved, and with how many starts.
+fn starts_kept(shelf: std.sync.Mutex<Shelf>) -> (u8, u64) {
+    shelf.with { s =>
+        match s.chunks.get_view(place_key(6, 4)) {
+            .Some(c) => (c.status, c.rest.starts.len()),
+            .None => (0u8, 0u64),
+        }
+    }
+}
+
+test "a chunk saved decorated is finished with its starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([1], true, true)?
+        let scribe = Scribbler { done: 0 }
+        let plain = plain_hashes(m, mut scribe, 0, 6, 4, 1)?
+        let w = Worker.new(Scribbler { done: 0 })
+        let r = mcgen.SplitMix64.new(22)
+        let shelf = std.sync.Mutex.new(Shelf.new())
+        provide { SavedChunks.Shelved(shelf) } {
+            decorated_around(m, mut w, shelf, plain)
+            let before = w.decorator.done
+            let p = Planner.with_saves(m, Limits.of(1), true)
+            assert p.want(0, 6, 4, .Full, 0)
+            assert drain_saving(mut p, m, mut w, shelf, mut r, 6, 4, 1, plain) == 1
+            assert w.decorator.done == before
+            assert starts_kept(shelf) == (SAVED_FULL, 1)
+        }
+        let _ = std.sync.Mutex.into_inner(move shelf)
+    }
+}
+
+test "a chunk saved with its terrain is decorated with the starts around it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([1], true, true)?
+        let scribe = Scribbler { done: 0 }
+        let plain = plain_hashes(m, mut scribe, 0, 6, 4, 1)?
+        let w = Worker.new(Scribbler { done: 0 })
+        let r = mcgen.SplitMix64.new(24)
+        let shelf = std.sync.Mutex.new(Shelf.new())
+        let limits = Limits { raw: 900, kept: 8192, untaken: 256, wants: 1000, as_asked: false }
+        provide { SavedChunks.Shelved(shelf) } {
+            // All the terrain that the decorations before the chunk's reach.
+            let p = Planner.with_saves(m, limits, true)
+            for x in 6 - PLAIN_EDGE..=6 + PLAIN_EDGE {
+                for z in 4 - PLAIN_EDGE..=4 + PLAIN_EDGE { assert p.want(0, x, z, .Terrain, 0) }
+            }
+            assert drain_saving(mut p, m, mut w, shelf, mut r, 6, 4, 1, plain) == 0
+            p.flush()
+            assert drain_saving(mut p, m, mut w, shelf, mut r, 6, 4, 1, plain) == 0
+            assert w.decorator.done == 0
+            assert starts_kept(shelf) == (SAVED_TERRAIN, 1)
+            // Decorated first, and only then finished: light asks for the chunk's own starts.
+            let d = Planner.with_saves(m, limits, true)
+            assert d.want(0, 6, 4, .Features, 0)
+            assert drain_saving(mut d, m, mut w, shelf, mut r, 6, 4, 1, plain) == 0
+            d.flush()
+            assert drain_saving(mut d, m, mut w, shelf, mut r, 6, 4, 1, plain) == 0
+            assert starts_kept(shelf) == (SAVED_FEATURES, 1)
+            let q = Planner.with_saves(m, limits, true)
+            assert q.want(0, 6, 4, .Full, 0)
+            assert drain_saving(mut q, m, mut w, shelf, mut r, 6, 4, 1, plain) == 1
+        }
+        let _ = std.sync.Mutex.into_inner(move shelf)
+    }
+}
+
+test "a chunk read and saved again before its starts are known keeps them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([1], true, true)?
+        let w = Worker.new(Scribbler { done: 0 })
+        let r = mcgen.SplitMix64.new(23)
+        let shelf = std.sync.Mutex.new(Shelf.new())
+        provide { SavedChunks.Shelved(shelf) } {
+            decorated_around(m, mut w, shelf, [])
+            let saves = shelf.with { s => s.saves }
+            let p = Planner.with_saves(m, Limits.of(1), true)
+            assert p.want(0, 6, 4, .Full, 0)
+            let read = false
+            while !read {
+                let .Some(j) = p.next() else { break }
+                assert !(j.work is .Starts { .. })
+                if j.work is .Load { x, z, .. } { read = x == 6 && z == 4 }
+                p.done(w.run(m, move j))
+            }
+            assert read
+            p.unwant(0, 6, 4)
+            p.flush()
+            assert drain_saving(mut p, m, mut w, shelf, mut r, 6, 4, 1, []) == 0
+            assert shelf.with { s => s.saves } > saves
+            assert starts_kept(shelf) == (SAVED_FEATURES, 1)
+        }
+        let _ = std.sync.Mutex.into_inner(move shelf)
+    }
+}
+
+test "a finished chunk is never written to, and one that can't be read fails those beside it alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([2], true, true)?
+        let scribe = Scribbler { done: 0 }
+        let plain = plain_hashes(m, mut scribe, 0, 10, 10, 1)?
+        let r = mcgen.SplitMix64.new(8)
+        let w = Worker.new(Scribbler { done: 0 })
+        let shelf = std.sync.Mutex.new(Shelf.new())
+        provide { SavedChunks.Shelved(shelf) } {
+            let p = Planner.with_saves(m, Limits.of(1), true)
+            assert p.want(0, 10, 10, .Full, 0)
+            assert drain_saving(mut p, m, mut w, shelf, mut r, 10, 10, 1, plain) == 1
+            // Only the finished chunk is saved, as if the half-made ones were lost: others go on beside it.
+            let before = 0u64
+            before = shelf.with { s => s.hash_at(10, 10) }
+            assert before == plain[0]
+            let q = Planner.with_saves(m, Limits.of(1), true)
+            assert q.want(0, 11, 10, .Full, 0) && q.want(0, 10, 10, .Full, 0)
+            let got: Vec<str> = []
+            while q.waiting() != 0 {
+                let .Some(j) = q.next() else { break }
+                q.done(w.run(m, move j))
+                while q.take() is .Some(made) { got.push(if made.outcome is .Full { .. } { "full ${made.x}" } else if made.outcome is .Saved { "saved ${made.x}" } else { "other" }) }
+            }
+            while q.take() is .Some(made) { got.push(if made.outcome is .Full { .. } { "full ${made.x}" } else { "other" }) }
+            assert got.len() == 2 && got.contains("full 11") && got.contains("saved 10")
+            let after = 0u64
+            after = shelf.with { s => s.hash_at(10, 10) }
+            assert after == before
+            // A chunk of another height can't be gone on with.
+            let bad = mcworld.Chunk.new_sized(20, 20, 0, 128, .Overworld)
+            let none = Extras { marks: [], block_entities: [], block_ticks: [], fluid_ticks: [], entities: [] }
+            let broken = SavedChunk { status: SAVED_TERRAIN, chunk: bad, worldgen_heights: [], noise_biomes: [], rest: Rest { extras: none, starts: [], references: [] } }
+            shelf.with { s => s.chunks.insert(place_key(20, 20), move broken) }
+            let s = Planner.with_saves(m, Limits.of(1), true)
+            assert s.want(0, 21, 20, .Full, 0) && s.want(0, 60, 20, .Full, 1)
+            let failed: u64 = 0
+            let fine: u64 = 0
+            while s.waiting() != 0 {
+                let .Some(j) = s.next() else { break }
+                s.done(w.run(m, move j))
+                while s.take() is .Some(made) {
+                    if made.outcome is .Failed { .. } { failed += made.x.to_u64() }
+                    if made.outcome is .Full { .. } { fine += made.x.to_u64() }
+                }
+            }
+            assert failed == 21 && fine == 60
+        }
+        let _ = std.sync.Mutex.into_inner(move shelf)
+    }
+}

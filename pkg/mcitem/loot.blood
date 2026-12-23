@@ -1,0 +1,251 @@
+// Rolls loot tables, drawing every random number where vanilla draws it (`LootTable.getRandomItems`).
+namespace mcitem
+
+/// One entry a pool may choose, and the modifiers of the groups around it.
+@derive(Copy)
+struct Candidate {
+    entry: i32
+    /// Which item or table of an expanded entry, -1 for the entry as a whole.
+    part: i32
+    weight: i32
+    /// Index into `LootScratch.links`, -1 for none.
+    link: i32
+}
+
+/// Working lists of a roll, kept between rolls so that rolling does not allocate.
+pub struct LootScratch {
+    /// Modifiers from the outermost table inwards.
+    chain: Vec<i32>
+    visiting: Vec<i32>
+    found: Vec<Candidate>
+    /// A group's modifier and the link around it.
+    links: Vec<(i32, i32)>
+}
+
+/// Empty lists; keep one per thread.
+pub fn LootScratch.new() -> LootScratch {
+    LootScratch { chain: Vec.new(), visiting: Vec.new(), found: Vec.new(), links: Vec.new() }
+}
+
+/// Rolls `table` and appends the stacks to `out`, none larger than its item allows. Draws come from
+/// `s.rand`, which is left where vanilla leaves it. Ask `s.threw()` afterwards.
+pub fn LootBook.roll<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, mut k: LootScratch, table: i32, mut out: Vec<mcslot.ItemStack>) {
+    let from = out.len()
+    b.roll_raw(d, g, mut w, mut s, mut k, table, mut out)
+    let kept = from
+    for i in from..out.len() {
+        if out[i].is_empty() { continue }
+        if kept != i { out.swap(kept, i) }
+        kept += 1
+    }
+    out.truncate(kept)
+}
+
+/// `roll`, with the empty stacks vanilla also hands on (`LootTable.getRandomItems`).
+fn LootBook.roll_raw<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, mut k: LootScratch, table: i32, mut out: Vec<mcslot.ItemStack>) {
+    if table < 0 || table.to_u64() >= b.tables.len() { return }
+    k.chain.clear()
+    k.visiting.clear()
+    k.found.clear()
+    k.links.clear()
+    s.stopped = .None
+    b.roll_table(d, g, mut w, mut s, mut k, table, mut out)
+    s.settle()
+}
+
+fn LootBook.roll_table<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, mut k: LootScratch, table: i32, mut out: Vec<mcslot.ItemStack>) {
+    if k.visiting.contains(table) { return }
+    k.visiting.push(table)
+    let depth = k.chain.len()
+    let t = b.tables[table.to_u64()]
+    if t.modifier >= 0 { k.chain.push(t.modifier) }
+    for p in t.pools {
+        if s.threw() { break }
+        if !b.rules.holds(d, g, w, mut s, p.cond) { continue }
+        let inner = k.chain.len()
+        if p.modifier >= 0 { k.chain.push(p.modifier) }
+        let n = b.rules.int(d, g, w, mut s, p.rolls)
+        if p.bonus_rolls >= 0 { n += (b.rules.float(d, g, w, mut s, p.bonus_rolls) * s.luck).floor().to_i32() }
+        for _ in 0..n {
+            if s.threw() { break }
+            b.roll_once(d, g, mut w, mut s, mut k, p.entries, mut out)
+        }
+        k.chain.truncate(inner)
+    }
+    k.chain.truncate(depth)
+    let _ = k.visiting.pop() ?? 0
+}
+
+/// `LootPool.addRandomItem`: picks one entry by weight.
+priv fn LootBook.roll_once<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, mut k: LootScratch, entries: Vec<i32>, mut out: Vec<mcslot.ItemStack>) {
+    let base = k.found.len()
+    let links = k.links.len()
+    for e in entries { let _ = b.expand(d, g, w, mut s, mut k, e, -1) }
+    let total: i32 = 0
+    for i in base..k.found.len() { total = total.wrapping_add(k.found[i].weight) }
+    let n = k.found.len() - base
+    if total != 0 && n > 0 {
+        let chosen = k.found[base]
+        if n > 1 {
+            let at = s.below(total)
+            if s.threw() { return }
+            for i in base..k.found.len() {
+                at -= k.found[i].weight
+                if at < 0 {
+                    chosen = k.found[i]
+                    break
+                }
+            }
+        }
+        b.make(d, g, mut w, mut s, mut k, chosen, mut out)
+    }
+    k.found.truncate(base)
+    k.links.truncate(links)
+}
+
+/// `LootPoolEntryContainer.expand`: lists what an entry offers; false when it offers nothing.
+priv fn LootBook.expand<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, w: W, mut s: Scene, mut k: LootScratch, entry: i32, link: i32) -> bool {
+    let e = b.entries[entry.to_u64()]
+    if !b.rules.holds(d, g, w, mut s, e.cond) { return false }
+    let weight = (e.weight.to_f32() + e.quality.to_f32() * s.luck).floor().to_i32()
+    match e.kind {
+        .Alternatives(list) => {
+            let at = k.inside(e.modifier, link)
+            for c in list { if b.expand(d, g, w, mut s, mut k, c, at) { return true } }
+            return false
+        },
+        .Group(list) => {
+            let at = k.inside(e.modifier, link)
+            for c in list { let _ = b.expand(d, g, w, mut s, mut k, c, at) }
+        },
+        .Sequence(list) => {
+            let at = k.inside(e.modifier, link)
+            for c in list { if !b.expand(d, g, w, mut s, mut k, c, at) { return false } }
+        },
+        .Tag(ids, apart) => { k.offer(entry, if apart { ids.len().to_i32() } else { -1 }, weight, link) },
+        .Tables(ids, apart) => { k.offer(entry, if apart { ids.len().to_i32() } else { -1 }, weight, link) },
+        _ => { k.offer(entry, -1, weight, link) },
+    }
+    true
+}
+
+priv fn LootScratch.inside(mut k: LootScratch, modifier: i32, link: i32) -> i32 {
+    if modifier < 0 { return link }
+    k.links.push((modifier, link))
+    k.links.len().to_i32() - 1
+}
+
+/// Adds an entry, or each of its `parts` when they stand alone.
+priv fn LootScratch.offer(mut k: LootScratch, entry: i32, parts: i32, weight: i32, link: i32) {
+    if weight <= 0 { return }
+    if parts < 0 {
+        k.found.push(Candidate { entry, part: -1, weight, link })
+        return
+    }
+    for part in 0..parts { k.found.push(Candidate { entry, part, weight, link }) }
+}
+
+/// `LootPoolEntry.createItemStack`.
+priv fn LootBook.make<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, mut k: LootScratch, c: Candidate, mut out: Vec<mcslot.ItemStack>) {
+    let depth = k.chain.len()
+    let e = b.entries[c.entry.to_u64()]
+    // The outermost group's modifier comes first in the chain and acts last.
+    let at = c.link
+    let count: u64 = 0
+    while at >= 0 {
+        k.chain.push(k.links[at.to_u64()].0)
+        at = k.links[at.to_u64()].1
+        count += 1
+    }
+    for i in 0..count / 2 {
+        let x = k.chain[depth + i]
+        k.chain[depth + i] = k.chain[depth + count - 1 - i]
+        k.chain[depth + count - 1 - i] = x
+    }
+    if e.modifier >= 0 { k.chain.push(e.modifier) }
+    match e.kind {
+        .Item(id) => { b.emit(d, g, mut w, mut s, k, mcslot.ItemStack.new(id, 1), mut out) },
+        .Tag(ids, _) => {
+            if c.part >= 0 { b.emit(d, g, mut w, mut s, k, mcslot.ItemStack.new(ids[c.part.to_u64()], 1), mut out) }
+            else { for id in ids { b.emit(d, g, mut w, mut s, k, mcslot.ItemStack.new(id, 1), mut out) } }
+        },
+        .Tables(ids, _) => {
+            if c.part >= 0 { b.roll_table(d, g, mut w, mut s, mut k, ids[c.part.to_u64()], mut out) }
+            else { for id in ids { b.roll_table(d, g, mut w, mut s, mut k, id, mut out) } }
+        },
+        .Dynamic(name) => {
+            let list: Vec<mcslot.ItemStack> = Vec.new()
+            for x in s.dynamic { if x.0 == name { list = x.1.clone() } }
+            for x in list { b.emit(d, g, mut w, mut s, k, x.clone(), mut out) }
+        },
+        _ => {},
+    }
+    k.chain.truncate(depth)
+}
+
+/// Runs a new stack through every modifier around it, then splits it into whole stacks.
+priv fn LootBook.emit<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, k: LootScratch, move x: mcslot.ItemStack, mut out: Vec<mcslot.ItemStack>) {
+    let i = k.chain.len()
+    while i > 0 {
+        i -= 1
+        b.modify(d, g, mut w, mut s, k.chain[i], mut x)
+    }
+    if s.threw() { return }
+    let count = if x.is_empty() { 0 } else { x.count }
+    let max = max_stack_size(g.items, x)
+    // Vanilla hands out empty stacks too, and `fill` spends draws on them.
+    if count <= max {
+        out.push(x)
+        return
+    }
+    while count > 0 && max > 0 {
+        let n = if count < max { count } else { max }
+        out.push(copy_with_count(x, n))
+        count -= n
+    }
+}
+
+/// `LootTable.fill`: rolls a chest's table and spreads the stacks over the empty places of `cells`.
+pub fn LootBook.fill<W: LootWorld>(b: LootBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, mut k: LootScratch, table: i32, mut cells: Vec<mcslot.ItemStack>) {
+    let rolled: Vec<mcslot.ItemStack> = Vec.new()
+    b.roll_raw(d, g, mut w, mut s, mut k, table, mut rolled)
+    if s.threw() { return }
+    let free: Vec<i32> = Vec.new()
+    for i in 0..cells.len() { if cells[i].is_empty() { free.push(i.to_i32()) } }
+    shuffle_ints(mut free, mut s.rand)
+    let whole: Vec<mcslot.ItemStack> = Vec.new()
+    let split: Vec<mcslot.ItemStack> = Vec.new()
+    for x in rolled { if x.count > 1 { split.push(x.clone()) } else { whole.push(x.clone()) } }
+    while free.len().to_i64() - whole.len().to_i64() - split.len().to_i64() > 0 && !split.is_empty() {
+        let at = s.rand.between(0, split.len().to_i32() - 1)
+        let x = split.remove(at.to_u64()) ?? break
+        let n = s.rand.between(1, x.count / 2)
+        let part = copy_with_count(x, n)
+        x.count -= n
+        if x.count > 1 && s.rand.next_bool() { split.push(x) } else { whole.push(x) }
+        if part.count > 1 && s.rand.next_bool() { split.push(part) } else { whole.push(part) }
+    }
+    for x in split { whole.push(x.clone()) }
+    let i = whole.len()
+    while i > 1 {
+        let to = s.rand.below(i.to_i32()).to_u64()
+        whole.swap(i - 1, to)
+        i -= 1
+    }
+    for x in whole {
+        let at = free.pop() ?? return
+        cells[at.to_u64()] = x.clone()
+    }
+}
+
+/// `Util.shuffle`.
+priv fn shuffle_ints(mut v: Vec<i32>, mut r: Rand) {
+    let i = v.len()
+    while i > 1 {
+        let to = r.below(i.to_i32()).to_u64()
+        let x = v[i - 1]
+        v[i - 1] = v[to]
+        v[to] = x
+        i -= 1
+    }
+}

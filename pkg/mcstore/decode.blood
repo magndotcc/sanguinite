@@ -1,0 +1,678 @@
+// Turns a payload back into a chunk. FORMAT.md, "Chunk payload". The payload may be hostile:
+// every count is checked against what is left before it is used, and nothing traps.
+namespace mcstore
+
+/// Decodes payloads. It caches what a file's string ids mean and owns all working memory. Use one
+/// per file and thread, always with the same `NameLookup`.
+pub struct Decoder {
+    /// Per string id: registry id plus one, 0 unknown yet; `ids[kind]`.
+    priv states: Vec<u32>
+    priv biomes: Vec<u32>
+    /// The table the caches belong to: how many names it had, and their hash.
+    priv seen_names: u64
+    priv seen_hash: u64
+    priv block_layer: LayerDec
+    priv biome_layer: LayerDec
+    priv heights: Heights
+    priv light: Lights
+    priv masks: Vec<u8>
+    priv entry_flags: Vec<u8>
+}
+
+/// A decoder with empty caches.
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        states: Vec.new(), biomes: Vec.new(), seen_names: 0, seen_hash: 0,
+        block_layer: LayerDec.new(), biome_layer: LayerDec.new(), heights: Heights.new(),
+        light: Lights.new(), masks: Vec.new(), entry_flags: Vec.new(),
+    }
+}
+
+/// Decodes one payload. `want` is the position the chunk must have; `.None` accepts any. Errors
+/// name the chunk.
+///
+/// It gives a chunk only when this game can read all of it. It fails for a name the game does not
+/// know, for a chunk of another data version, and for one that was imported from damaged NBT.
+pub fn Decoder.decode<N: NameLookup>(
+    mut d: Decoder,
+    payload: [u8],
+    names: N,
+    table: StringTable,
+    want: Option<(i32, i32)>,
+) -> StoredChunk fails { StoreError } {
+    let c = d.decode_any(payload, names, table, want)?
+    let x = c.chunk.x
+    let z = c.chunk.z
+    if c.data_version != mcanvil.DATA_VERSION {
+        let kind: ErrorKind = if c.data_version > mcanvil.DATA_VERSION { .NewerVersion } else { .OldVersion }
+        fail StoreError.at(kind, x, z, "the chunk has data version ${c.data_version}; this game has ${mcanvil.DATA_VERSION}")
+    }
+    if c.partial {
+        fail StoreError.at(.PartlyRead, x, z, "the chunk was imported from NBT the game cannot read")
+    }
+    check_extra_names(c.extra.view_of(), names, x, z)?
+    c
+}
+
+/// `decode` for tools: also gives chunks of other data versions and `partial` ones. The game must
+/// not use those as they are.
+pub fn Decoder.decode_any<N: NameLookup>(
+    mut d: Decoder,
+    payload: [u8],
+    names: N,
+    table: StringTable,
+    want: Option<(i32, i32)>,
+) -> StoredChunk fails { StoreError } {
+    let at = want ?? (0, 0)
+    check_payload_version(payload) catch { err => fail annotate_chunk(err, at.0, at.1) }
+    decode_body(mut d, payload, names, table, want) catch { err => fail annotate_chunk(err, at.0, at.1) }
+}
+
+/// Fails unless `payload` starts with the version this build reads.
+fn check_payload_version(payload: [u8]) fails { StoreError } {
+    if payload.len() == 0 {
+        fail StoreError.new(.Truncated, "chunk payload is empty")
+    }
+    let v = payload[0]
+    if v != PAYLOAD_VERSION {
+        let kind: ErrorKind = if v > PAYLOAD_VERSION { .NewerVersion } else { .CorruptPayload }
+        fail StoreError.new(kind, "chunk payload version $v; this build reads $PAYLOAD_VERSION")
+    }
+}
+
+priv fn corrupt(what: str) -> StoreError {
+    StoreError.new(.CorruptPayload, what)
+}
+
+/// The registry id of string `sid`, plus one.
+priv fn look_up<N: NameLookup>(names: N, table: StringTable, kind: NameKind, sid: u64) -> u32 fails { StoreError } {
+    let name = table.name(sid)?
+    match NameLookup.id_of(names, kind, name) {
+        .Some(id) => id + 1,
+        .None => {
+            fail StoreError.new(unknown_kind(kind), "this game has no ${kind.word()} called $name")
+        },
+    }
+}
+
+priv fn Decoder.use_table(mut d: Decoder, table: StringTable) {
+    let same = d.seen_names <= table.len() && table.prefix_hash(d.seen_names) == d.seen_hash
+    if !same {
+        d.states.clear()
+        d.biomes.clear()
+    }
+    while d.states.len() < table.len() {
+        d.states.push(0)
+        d.biomes.push(0)
+    }
+    d.seen_names = table.len()
+    d.seen_hash = table.prefix_hash(table.len())
+}
+
+/// Reads one layer's groups. The kinds and entries are complete after this; the cells are not.
+@overflow(wrap)
+priv fn read_groups<N: NameLookup>(
+    mut l: LayerDec,
+    mut cache: Vec<u32>,
+    data: [u8],
+    mut c: Cursor,
+    names: N,
+    table: StringTable,
+    kind: NameKind,
+    sections: u64,
+    registry: u32,
+    mut plain: Vec<u16>,
+) fails { StoreError } {
+    plain.clear()
+    while l.kind.len() < sections {
+        let count = c.varint(data)
+        let entries = c.byte(data)
+        if c.bad || count == 0 || count > sections - l.kind.len() {
+            fail corrupt("a palette group covers $count sections")
+        }
+        let is_plain = entries == 0
+        if is_plain {
+            entries = c.varint(data)
+            if count != 1 || entries == 0 || entries > CELLS {
+                fail corrupt("a plain section has $entries values")
+            }
+        } else if entries > GROUP_MAX {
+            fail corrupt("a palette group has $entries entries")
+        }
+        let first = l.entries.len()
+        let from = c.take(data, entries * 2)
+        if c.bad {
+            fail StoreError.new(.Truncated, "payload ends inside a palette")
+        }
+        for i in 0..entries {
+            let sid = data[from + i].to_u64() | (data[from + entries + i].to_u64() << 8)
+            if sid >= table.len() {
+                fail StoreError.new(.UnknownString, "palette names string $sid of ${table.len()}")
+            }
+            if cache[sid] == 0 {
+                let id = look_up(names, table, kind, sid)?
+                if id > registry || id > 65536 {
+                    fail StoreError.new(.UnknownName, "${table.name(sid)?} has id ${id - 1}, past the $registry of its registry")
+                }
+                cache[sid] = id
+            }
+            l.entries.push((cache[sid] - 1).to_u16())
+        }
+        l.groups.push(GroupIn { sections: count, entry: first, entries, plain: is_plain })
+        if is_plain {
+            let at = c.take(data, CELLS * 2)
+            if c.bad {
+                fail StoreError.new(.Truncated, "payload ends inside a plain section")
+            }
+            for i in 0..CELLS {
+                let v = data[at + i].to_u64() | (data[at + CELLS + i].to_u64() << 8)
+                if v >= entries {
+                    fail corrupt("plain index $v is past $entries values")
+                }
+                plain.push(l.entries[first + v])
+            }
+            l.kind.push(KIND_PLAIN)
+            l.group_at.push(first)
+            l.group_size.push(entries)
+            continue
+        }
+        for _ in 0..count {
+            let k = c.byte(data)
+            if c.bad || (k != KIND_CODED.to_u64() && k >= entries) {
+                fail corrupt("bad section kind $k")
+            }
+            let s = l.kind.len()
+            if k != KIND_CODED.to_u64() {
+                l.to_group[s * 256] = k.to_u8()
+            }
+            l.kind.push(if k == KIND_CODED.to_u64() { KIND_CODED } else { 0 })
+            l.group_at.push(first)
+            l.group_size.push(entries)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_body<N: NameLookup>(
+    mut d: Decoder,
+    data: [u8],
+    names: N,
+    table: StringTable,
+    want: Option<(i32, i32)>,
+) -> StoredChunk fails { StoreError } {
+    d.use_table(table)
+    let c = Cursor { at: 1, bad: false }
+    let flags = c.byte(data)
+    let dim_tag = c.byte(data)
+    let x = c.signed(data)
+    let z = c.signed(data)
+    let min_y = c.signed(data)
+    let n = c.varint(data)
+    let version = c.signed(data)
+    let last_update = c.signed(data)
+    let inhabited = c.signed(data)
+    let status_sid = c.varint(data)
+    if c.bad {
+        fail StoreError.new(.Truncated, "payload ends inside its header")
+    }
+    if flags > 7 || dim_tag > 2 {
+        fail corrupt("unknown flags $flags or dimension $dim_tag")
+    }
+    if x.to_i32().to_i64() != x || z.to_i32().to_i64() != z || version.to_i32().to_i64() != version {
+        fail corrupt("a header number does not fit 32 bits")
+    }
+    if want is .Some(w) && (x != w.0.to_i64() || z != w.1.to_i64()) {
+        fail corrupt("payload says it is chunk $x $z")
+    }
+    if n == 0 || n > MAX_SECTIONS || min_y < -1_000_000 || min_y > 1_000_000 {
+        fail StoreError.new(.InvalidChunk, "chunk of $n sections from y $min_y")
+    }
+    let status = table.name(status_sid)?
+    if NameLookup.id_of(names, .Status, status) is .None {
+        fail StoreError.new(.UnknownName, "this game has no chunk status called $status")
+    }
+
+    // Everything but the cells.
+    d.block_layer.begin(n)
+    d.biome_layer.begin(n)
+    let plain_blocks: Vec<u16> = Vec.new()
+    let plain_biomes: Vec<u16> = Vec.new()
+    read_groups(mut d.block_layer, mut d.states, data, mut c, names, table, .BlockState, n, NameLookup.name_count(names, .BlockState), mut plain_blocks)?
+    read_groups(mut d.biome_layer, mut d.biomes, data, mut c, names, table, .Biome, n, NameLookup.name_count(names, .Biome), mut plain_biomes)?
+    let dimension: mcworld.Dimension = if dim_tag == 0 { .Overworld } else if dim_tag == 1 { .Nether } else { .End }
+    let height = (n * 16).to_i32()
+    let chunk = mcworld.Chunk {
+        x: x.to_i32(), z: z.to_i32(), dimension, world_min_y: min_y.to_i32(), world_height: height,
+        sections: Vec.with_capacity(n), heightmaps: mcworld.Heightmaps.new_for_height(height),
+        block_light: Vec.with_capacity(n), sky_light: Vec.with_capacity(n),
+        block_entities: Vec.new(), block_ticks: Vec.new(), fluid_ticks: Vec.new(),
+    }
+    let kinds = c.byte(data).to_u8()
+    let learnt = c.byte(data).to_u8()
+    let entry_count = d.block_layer.entries.len()
+    if c.bad || kinds > 63 || learnt & ~kinds != 0 {
+        fail corrupt("bad heightmap kinds")
+    }
+    let counts_at: u64 = c.at
+    if learnt != 0 {
+        counts_at = c.take(data, entry_count)
+        for g in d.block_layer.groups {
+            if g.plain { c.bad = true }
+        }
+    }
+    let bits = mcworld.heightmap_bits_for(height).to_u64()
+    for k in 0..HEIGHT_KINDS {
+        let bit = 1u8 << k.to_u8()
+        if kinds & bit != 0 && learnt & bit == 0 {
+            let words = (256 + 64 / bits - 1) / (64 / bits)
+            let at = c.take(data, words * 8)
+            if c.bad { break }
+            let m = mcworld.Heightmap.new_with_bits(bits.to_u8())
+            for i in 0..words {
+                m.set_raw_word(i, std.bytes.load_u64_le(data, at + i * 8))
+            }
+            chunk.heightmaps.put_by_id(k.to_i32(), m)
+        }
+    }
+    if c.bad {
+        fail StoreError.new(.Truncated, "payload ends inside its heightmaps")
+    }
+    chunk.block_ticks = read_ticks(data, mut c, names, table, .Block)?
+    chunk.fluid_ticks = read_ticks(data, mut c, names, table, .Fluid)?
+    chunk.block_entities = read_block_entities(data, mut c, names, table)?
+    let lists = c.varint(data)
+    if c.bad || lists > data.len() - c.at {
+        fail corrupt("$lists post-processing lists")
+    }
+    let post: Vec<Vec<u16>> = Vec.with_capacity(lists)
+    for _ in 0..lists {
+        let count = c.varint(data)
+        if c.bad || count > data.len() - c.at {
+            fail corrupt("$count post-processing positions")
+        }
+        let list: Vec<u16> = Vec.with_capacity(count)
+        let last: i64 = 0
+        for _ in 0..count {
+            last += c.signed(data)
+            if last < 0 || last > 65535 { c.bad = true }
+            list.push(last.to_u16())
+        }
+        post.push(list)
+    }
+    let extra_code = c.varint(data)
+    let exact_len = c.varint(data)
+    if c.bad || extra_code > MAX_OPAQUE_BYTES + 1 || exact_len > MAX_OPAQUE_BYTES {
+        fail corrupt("bad post-processing or extra length")
+    }
+
+    // The streams.
+    let most = n * 512
+    d.block_layer.flat_n = c.varint(data)
+    d.block_layer.mixed_n = c.varint(data)
+    let block_unused = c.varint(data)
+    d.biome_layer.flat_n = c.varint(data)
+    d.biome_layer.mixed_n = c.varint(data)
+    let biome_unused = c.varint(data)
+    if d.block_layer.flat_n > most || d.block_layer.mixed_n > most || d.biome_layer.flat_n > most || d.biome_layer.mixed_n > most {
+        fail corrupt("more masks than cells")
+    }
+    if d.masks.len() < n * 512 + 1024 {
+        d.masks.resize_u8(n * 512 + 1024, 0)
+    }
+    let with_light = flags & FLAG_LIGHT.to_u64() != 0
+    let block_tags: u64 = 0
+    let sky_tags: u64 = 0
+    if with_light {
+        block_tags = c.take(data, n + 2)
+        sky_tags = c.take(data, n + 2)
+    }
+    if c.bad {
+        fail StoreError.new(.Truncated, "payload ends before its streams")
+    }
+    let block_ctx = Cursor { at: c.take(data, block_unused), bad: false }
+    let block_ctx_end = c.at
+    d.block_layer.read_streams(data, mut c, false, mut d.masks)
+    let biome_ctx = Cursor { at: c.take(data, biome_unused), bad: false }
+    let biome_ctx_end = c.at
+    d.biome_layer.read_streams(data, mut c, true, mut d.masks)
+    if c.bad {
+        fail StoreError.new(.Truncated, "payload ends inside its streams")
+    }
+
+    // Cells to containers.
+    d.entry_flags.clear()
+    for id in d.block_layer.entries {
+        d.entry_flags.push(NameLookup.state_flags(names, id.to_u32()))
+    }
+    build_sections(mut d.block_layer, mut d.biome_layer, d.entry_flags, plain_blocks, plain_biomes, data, mut block_ctx, mut biome_ctx, names, mut chunk)?
+    if block_ctx.bad || biome_ctx.bad || block_ctx.at != block_ctx_end || biome_ctx.at != biome_ctx_end ||
+        !d.block_layer.finished() || !d.biome_layer.finished() {
+        fail corrupt("cell streams do not match the sections")
+    }
+    if learnt != 0 {
+        d.heights.compute(d.block_layer, data[counts_at..counts_at + entry_count], learnt)
+        for k in 0..HEIGHT_KINDS {
+            if (learnt >> k.to_u8()) & 1 != 0 {
+                let m = mcworld.Heightmap.new_with_bits(bits.to_u8())
+                d.heights.pack(k, mut m, bits)
+                chunk.heightmaps.put_by_id(k.to_i32(), m)
+            }
+        }
+    }
+
+    // Light.
+    let absent: Vec<u8> = Vec.new()
+    let below: (Option<mcworld.LightSection>, Option<mcworld.LightSection>) = (.None, .None)
+    let above: (Option<mcworld.LightSection>, Option<mcworld.LightSection>) = (.None, .None)
+    if with_light {
+        absent = Vec.filled(n, 0u8)
+        read_light(mut d.light, data, mut c, block_tags, n, 1, mut chunk.block_light, mut absent, mut below.0, mut above.0, mut d.masks)?
+        read_light(mut d.light, data, mut c, sky_tags, n, 2, mut chunk.sky_light, mut absent, mut below.1, mut above.1, mut d.masks)?
+        let any: u8 = 0
+        for v in absent {
+            any |= v
+        }
+        if any == 0 {
+            absent.clear()
+        }
+        set_border(mut chunk, below, above)
+    } else {
+        for _ in 0..n {
+            chunk.block_light.push(mcworld.LightSection.zero().as_implied())
+            chunk.sky_light.push(mcworld.LightSection.zero().as_implied())
+        }
+    }
+
+    // The tail.
+    for b in mut chunk.block_entities {
+        let len = b.data.len()
+        let from = c.take(data, len)
+        if c.bad {
+            fail StoreError.new(.Truncated, "payload ends inside a block entity")
+        }
+        b.data.items.copy_from_slice(0, data, from, len)
+    }
+    let extra = if extra_code == 1 { std.slice.to_vec(PLAIN_EXTRA) } else { read_blob(data, mut c, if extra_code == 0 { 0 } else { extra_code - 1 })? }
+    let exact = read_blob(data, mut c, exact_len)?
+    if c.at != data.len() {
+        fail corrupt("${data.len() - c.at} bytes follow the payload")
+    }
+    StoredChunk {
+        chunk, status, data_version: version.to_i32(), last_update, inhabited_time: inhabited,
+        light_correct: flags & FLAG_LIGHT_CORRECT.to_u64() != 0, save_light: with_light,
+        heightmaps: kinds, light_absent: absent, light_below: below, light_above: above,
+        post_processing: post, extra, exact, partial: flags & FLAG_PARTIAL.to_u64() != 0, saved_at: 0,
+    }
+}
+
+priv fn read_blob(data: [u8], mut c: Cursor, len: u64) -> Vec<u8> fails { StoreError } {
+    let from = c.take(data, len)
+    if c.bad {
+        fail StoreError.new(.Truncated, "payload ends inside its extra NBT")
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(data[from..from + len])
+    out
+}
+
+fn LayerDec.finished(d: LayerDec) -> bool {
+    d.flat_at == d.flat_n && d.mixed_at == d.mixed_n && d.lits_at == d.lits_n
+}
+
+/// The registry ids of a decoded section's palette.
+priv fn section_palette(l: LayerDec, s: u64, count: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(count)
+    let first = l.group_at[s]
+    for p in 0..count {
+        out.push(l.entries[first + l.to_group[s * 256 + p].to_u64()])
+    }
+    out
+}
+
+/// Decodes section `s` of a layer: how many values it holds. 1 for a uniform one.
+priv fn next_section(mut l: LayerDec, s: u64, data: [u8], mut ctx: Cursor) -> u64 fails { StoreError } {
+    if l.kind[s] != KIND_CODED {
+        l.below.items.fill(l.to_group[s * 256])
+        return 1
+    }
+    let limit = l.group_size[s]
+    let count = l.section(s, limit, data, mut ctx)
+    if count == 0 {
+        fail corrupt("the cells of section $s make no sense")
+    }
+    count
+}
+
+priv fn build_sections<N: NameLookup>(
+    mut blocks: LayerDec,
+    mut biomes: LayerDec,
+    flags: Vec<u8>,
+    plain_blocks: Vec<u16>,
+    plain_biomes: Vec<u16>,
+    data: [u8],
+    mut block_ctx: Cursor,
+    mut biome_ctx: Cursor,
+    names: N,
+    mut chunk: mcworld.Chunk,
+) fails { StoreError } {
+    let states = NameLookup.name_count(names, .BlockState)
+    let biome_count = NameLookup.name_count(names, .Biome)
+    let next_plain_block: u64 = 0
+    let next_plain_biome: u64 = 0
+    for s in 0..blocks.kind.len() {
+        let counts = Counts { not_air: 0, fluid: 0, ticks: 0, fluid_ticks: 0 }
+        // A new group knows nothing of the section below.
+        if s > 0 && blocks.group_at[s] != blocks.group_at[s - 1] {
+            blocks.below.items.fill(OUTSIDE)
+        }
+        if s == 0 { blocks.below.items.fill(OUTSIDE) }
+        let block_palette = if blocks.kind[s] == KIND_PLAIN {
+            let from = next_plain_block * CELLS
+            next_plain_block += 1
+            for i in from..from + CELLS {
+                counts.add(NameLookup.state_flags(names, plain_blocks[i].to_u32()), 1)
+            }
+            mcworld.BlockPalette.from_values_with_registry(plain_blocks.view_of()[from..from + CELLS], states)
+        } else {
+            let count = next_section(mut blocks, s, data, mut block_ctx)?
+            let first = blocks.group_at[s]
+            if count == 1 {
+                let e = first + blocks.to_group[s * 256].to_u64()
+                counts.add(flags[e], CELLS)
+                mcworld.BlockPalette.new_with_registry(blocks.entries[e], states)
+            } else {
+                let base = s * STRIDE + CONTEXT
+                count_states(mut counts, blocks, s, count, flags)
+                let bits = std.num.max(bits_for_count(count), 4)
+                let words = pack_cells(blocks.cells.view_of()[base..base + CELLS], bits)
+                match mcworld.BlockPalette.from_packed(section_palette(blocks, s, count), words, bits.to_u8(), states) {
+                    .Some(p) => p,
+                    .None => fail corrupt("section $s has a block state this game does not have"),
+                }
+            }
+        }
+        if s == 0 || biomes.group_at[s] != biomes.group_at[s - 1] {
+            biomes.below.items.fill(OUTSIDE)
+        }
+        let biome_palette = if biomes.kind[s] == KIND_PLAIN {
+            let from = next_plain_biome * CELLS
+            next_plain_biome += 1
+            mcworld.BiomePalette.from_values_with_registry(plain_biomes.view_of()[from..from + CELLS], biome_count)
+        } else {
+            let count = next_section(mut biomes, s, data, mut biome_ctx)?
+            if count == 1 {
+                mcworld.BiomePalette.new_with_registry(biomes.entries[biomes.group_at[s] + biomes.to_group[s * 256].to_u64()], biome_count)
+            } else {
+                let base = s * STRIDE + CONTEXT
+                let bits = bits_for_count(count)
+                let words = pack_cells(biomes.cells.view_of()[base..base + CELLS], bits)
+                match mcworld.BiomePalette.from_packed(section_palette(biomes, s, count), words, bits.to_u8(), biome_count) {
+                    .Some(p) => p,
+                    .None => fail corrupt("section $s has a biome this game does not have"),
+                }
+            }
+        }
+        chunk.sections.push(mcworld.Section {
+            blocks: block_palette, biomes: biome_palette, non_air_count: counts.not_air.to_u16(),
+            fluid_count: counts.fluid.to_u16(), ticking_count: counts.ticks.to_u16(),
+            ticking_fluid_count: counts.fluid_ticks.to_u16(),
+        })
+    }
+}
+
+/// A section's four block counts.
+@derive(Copy)
+struct Counts {
+    not_air: u64,
+    fluid: u64,
+    ticks: u64,
+    fluid_ticks: u64,
+}
+
+@overflow(wrap)
+fn Counts.add(mut c: Counts, flags: u8, n: u64) {
+    if flags & STATE_NOT_AIR != 0 { c.not_air += n }
+    if flags & STATE_FLUID != 0 { c.fluid += n }
+    if flags & STATE_TICKS != 0 { c.ticks += n }
+    if flags & STATE_FLUID_TICKS != 0 { c.fluid_ticks += n }
+}
+
+/// Counts a coded section: everything is taken for an ordinary block, then each palette entry
+/// that is not one is counted and moved.
+@overflow(wrap)
+fn count_states(mut c: Counts, l: LayerDec, s: u64, count: u64, flags: Vec<u8>) {
+    let base = s * STRIDE + CONTEXT
+    let first = l.group_at[s]
+    let ordinary: u64 = CELLS
+    for p in 0..count {
+        let f = flags[first + l.to_group[s * 256 + p].to_u64()]
+        if f & STATE_COUNTS != STATE_NOT_AIR {
+            let n = cells_count(l.cells.view_of()[base..base + CELLS], p.to_u8())
+            ordinary -= n
+            c.add(f, n)
+        }
+    }
+    c.not_air += ordinary
+}
+
+/// Puts the light just outside the world where the light engine looks for it.
+fn set_border(mut c: mcworld.Chunk, below: (Option<mcworld.LightSection>, Option<mcworld.LightSection>), above: (Option<mcworld.LightSection>, Option<mcworld.LightSection>)) {
+    if below.0 is .Some(l) { c.border_light.block_below = l.clone() }
+    if below.1 is .Some(l) { c.border_light.sky_below = l.clone() }
+    if above.0 is .Some(l) { c.border_light.block_above = l.clone() }
+    if above.1 is .Some(l) { c.border_light.sky_above = l.clone() }
+}
+
+priv fn read_light(
+    mut t: Lights,
+    data: [u8],
+    mut c: Cursor,
+    tags: u64,
+    n: u64,
+    kind_bit: u8,
+    mut out: Vec<mcworld.LightSection>,
+    mut absent: Vec<u8>,
+    mut below: Option<mcworld.LightSection>,
+    mut above: Option<mcworld.LightSection>,
+    mut masks: Vec<u8>,
+) fails { StoreError } {
+    t.begin(n + 2)
+    for i in 0..n + 2 {
+        let tag = data[tags + i]
+        if tag == LIGHT_GRADIENT || tag == LIGHT_PLAIN {
+            t.n += 1
+        } else if tag > 15 && tag != LIGHT_ABSENT {
+            fail corrupt("unknown light tag $tag")
+        }
+    }
+    read_masks(data, mut c, t.n * LIGHT_BYTES, mut t.bytes, mut masks)
+    if c.bad {
+        fail StoreError.new(.Truncated, "payload ends inside its light")
+    }
+    for i in 0..n + 2 {
+        let tag = data[tags + i]
+        let s: Option<mcworld.LightSection> = if tag == LIGHT_ABSENT {
+            .None
+        } else if tag <= 15 {
+            .Some(mcworld.LightSection.new(tag))
+        } else {
+            t.next(tag)
+        }
+        if i == 0 {
+            below = s
+        } else if i == n + 1 {
+            above = s
+        } else {
+            if tag == LIGHT_ABSENT {
+                absent[i - 1] = absent[i - 1] | kind_bit
+            }
+            out.push(s ?? mcworld.LightSection.zero().as_implied())
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn read_ticks<N: NameLookup>(
+    data: [u8],
+    mut c: Cursor,
+    names: N,
+    table: StringTable,
+    kind: NameKind,
+) -> Vec<mcworld.ScheduledTick> fails { StoreError } {
+    let n = c.varint(data)
+    if c.bad || n > MAX_TICKS || n * 6 > data.len() - c.at {
+        fail corrupt("$n scheduled ticks")
+    }
+    let out: Vec<mcworld.ScheduledTick> = Vec.with_capacity(n)
+    let y: i64 = 0
+    for _ in 0..n {
+        y += c.signed(data)
+        out.push(mcworld.ScheduledTick { x: 0, y: y.to_i32(), z: 0, delay: 0, priority: 0, type_id: 0 })
+    }
+    for t in mut out { t.x = c.signed(data).to_i32() }
+    for t in mut out { t.z = c.signed(data).to_i32() }
+    for t in mut out { t.delay = c.signed(data).to_i32() }
+    for t in mut out { t.priority = c.signed(data).to_i32() }
+    let known: Option<(u64, u32)> = .None
+    for t in mut out {
+        let sid = c.varint(data)
+        if c.bad {
+            fail StoreError.new(.Truncated, "payload ends inside its scheduled ticks")
+        }
+        if known is .Some(k) && k.0 == sid {
+            t.type_id = k.1
+        } else {
+            t.type_id = look_up(names, table, kind, sid)? - 1
+            known = .Some((sid, t.type_id))
+        }
+    }
+    out
+}
+
+/// Reads the block entities; each `data` has its length and is filled from the payload's end.
+priv fn read_block_entities<N: NameLookup>(
+    data: [u8],
+    mut c: Cursor,
+    names: N,
+    table: StringTable,
+) -> Vec<mcworld.BlockEntity> fails { StoreError } {
+    let n = c.varint(data)
+    if c.bad || n > MAX_BLOCK_ENTITIES || n * 5 > data.len() - c.at {
+        fail corrupt("$n block entities")
+    }
+    let out: Vec<mcworld.BlockEntity> = Vec.with_capacity(n)
+    let total: u64 = 0
+    for _ in 0..n {
+        let sid = c.varint(data)
+        let x = c.signed(data).to_i32()
+        let y = c.signed(data).to_i32()
+        let z = c.signed(data).to_i32()
+        let len = c.varint(data)
+        if c.bad || len > data.len() - total {
+            fail corrupt("a block entity of $len bytes")
+        }
+        total += len
+        out.push(mcworld.BlockEntity { x, y, z, type_id: look_up(names, table, .BlockEntity, sid)? - 1, data: Vec.filled(len, 0u8) })
+    }
+    out
+}

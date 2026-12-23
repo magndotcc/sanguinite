@@ -1,0 +1,292 @@
+package mcexecfixtures;
+
+import java.io.PrintWriter;
+import java.lang.reflect.Field;
+import java.util.*;
+import net.minecraft.commands.arguments.EntityAnchorArgument;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.*;
+import net.minecraft.nbt.*;
+import net.minecraft.network.chat.*;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.*;
+import net.minecraft.server.players.*;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.effect.*;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.levelgen.LegacyRandomSource;
+import net.minecraft.world.level.storage.ValueInput;
+import net.minecraft.world.phys.*;
+
+/**
+ * Writes what a command does, in order. A line `name TAB arguments TAB = result` for everything it asks the server to do; after it, lines
+ * that begin with a small sign tell the state it left: `:` what that act changed, `~` what changed without one.
+ */
+public final class Watch {
+    public static PrintWriter out;
+    static boolean on;
+    static int depth;
+    static String line;
+    static String summoning;
+    static boolean fresh;
+    static CommandRig rig;
+
+    // --- Text ---
+
+    static String d(double v) { return Long.toHexString(Double.doubleToRawLongBits(v)); }
+    static String f(float v) { return Integer.toHexString(Float.floatToRawIntBits(v)); }
+    static String esc(String s) { return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r"); }
+    static String nbt(Tag t) { return esc(t.toString()); }
+    /** With the keys as the map has them, which `data get` shows. */
+    static String ordered(Tag t) { StringBuilder b = new StringBuilder(); order(t, b); return esc(b.toString()); }
+    private static void order(Tag t, StringBuilder b) {
+        if (t instanceof CompoundTag c) {
+            b.append('{');
+            for (String k : c.keySet()) {
+                String one = StringTag.valueOf(k).toString();
+                if (b.charAt(b.length() - 1) != '{') b.append(',');
+                b.append(one).append(':');
+                order(c.get(k), b);
+            }
+            b.append('}');
+        } else if (t instanceof ListTag l) {
+            b.append('[');
+            for (int i = 0; i < l.size(); i++) { if (i > 0) b.append(','); order(l.get(i), b); }
+            b.append(']');
+        } else b.append(t);
+    }
+    static String text(Component c) {
+        return nbt(ComponentSerialization.CODEC.encodeStart(rig.access.createSerializationContext(NbtOps.INSTANCE), c).getOrThrow());
+    }
+    static String pos(BlockPos p) { return p.getX() + "\t" + p.getY() + "\t" + p.getZ(); }
+    static String result(Object r) {
+        if (r == null) return "-";
+        if (r instanceof Boolean b) return b ? "1" : "0";
+        if (r instanceof Double v) return d(v);
+        return r instanceof Number || r instanceof Enum<?> ? r.toString() : "?";
+    }
+    static Object get(Class<?> c, String name, Object on) {
+        try { Field f = c.getDeclaredField(name); f.setAccessible(true); return f.get(on); }
+        catch (Exception e) { throw new IllegalStateException(name, e); }
+    }
+    static void put(Class<?> c, String name, Object on, Object v) {
+        try { Field f = c.getDeclaredField(name); f.setAccessible(true); f.set(on, v); }
+        catch (Exception e) { throw new IllegalStateException(name, e); }
+    }
+
+    // --- Randomness ---
+
+    static long next;
+    /** `RandomSource.create()`. */
+    public static RandomSource random() { return new LegacyRandomSource(next++); }
+
+    static boolean open() { return on && depth == 0 && summoning == null; }
+
+    /** The random source of a level, which commands draw from. */
+    static final class Drawn extends LegacyRandomSource {
+        Drawn(long seed) { super(seed); }
+        @Override public int nextInt(int bound) { int v = super.nextInt(bound); if (open()) act("rand\t" + bound, v); return v; }
+        @Override public long nextLong() { long v = super.nextLong(); if (open()) act("randlong", v); return v; }
+    }
+    /** What `Collections.shuffle` draws from. */
+    static final class Shuffled extends java.util.Random {
+        Shuffled(long seed) { super(seed); }
+        @Override public int nextInt(int bound) { int v = super.nextInt(bound); if (open()) act("rand\t" + bound, v); return v; }
+    }
+
+    // --- Acts ---
+
+    static void start() { on = true; depth = 0; line = null; summoning = null; fresh = false; }
+    static void stop() { summoning = null; depth = 0; changes('~'); on = false; }
+
+    /** Something done, with what came of it. */
+    static void act(String what, Object r) { due(); done(what, r); }
+    /** To be called before something is done that `done` tells. */
+    static void due() { if (open()) changes('~'); }
+    static void done(String what, Object r) {
+        out.println(what + "\t= " + result(r));
+        changes(':');
+    }
+
+    public static void before(String name, Object self, Object[] a) {
+        if (!on) return;
+        if (summoning != null) {
+            if (name.equals("sendSystemMessage")) summoning = null;
+            else { if (name.equals("finalizeSpawn")) fresh = true; depth++; return; }
+        }
+        // No places were found: that is told by an error.
+        if (name.equals("sendSystemMessage")) failedSpread();
+        // An act that threw never came to its end.
+        if (name.equals("sendSystemMessage") && ((Component) a[0]).toString().contains("command.failed")) { depth = 0; line = null; }
+        if (depth++ > 0) return;
+        if (name.equals("load") && self instanceof Entity e && !rig.seated(e)) {
+            summoning = nbt(input(a[0]));
+            fresh = false;
+            return;
+        }
+        changes('~');
+        line = describe(name, self, a);
+    }
+
+    public static void after(Object r) {
+        if (!on) return;
+        if (depth > 0) depth--;
+        if (depth > 0 || line == null) return;
+        out.println(line + "\t= " + result(r));
+        line = null;
+        changes(':');
+    }
+
+    static void failedSpread() {
+        if (line == null || !line.startsWith("spreadPositions")) return;
+        out.println(line + "\t= failed");
+        line = null;
+        depth = 0;
+    }
+
+    static Tag input(Object v) {
+        CompoundTag t = (CompoundTag) get(v.getClass(), "input", v);
+        return t.copy();
+    }
+
+    static String who(Entity e) { return e == null ? "-" : Integer.toString(rig.index(e)); }
+
+    @SuppressWarnings("unchecked") static String describe(String name, Object self, Object[] a) {
+        if (self instanceof Entity e) {
+            String w = name + "\t" + who(e);
+            switch (name) {
+                case "addTag", "removeTag": return w + "\t" + esc((String) a[0]);
+                case "load": return w + "\t" + nbt(input(a[0]));
+                case "kill": return w + "\t" + rig.dim((ServerLevel) a[0]);
+                case "lookAt":
+                    if (a.length == 3) return w + "\t" + a[0] + "\t" + who((Entity) a[1]) + "\t" + a[2];
+                    return w + "\t" + a[0] + "\t" + vec((Vec3) a[1]);
+                case "forceSetRotation": return w + "\t" + f((float) a[0]) + "\t" + a[1] + "\t" + f((float) a[2]) + "\t" + a[3];
+                case "startRiding": return w + "\t" + who((Entity) a[0]) + "\t" + a[1] + "\t" + a[2];
+                case "stopRiding", "removeAllEffects": return w;
+                case "hurtServer": {
+                    DamageSource s = (DamageSource) a[1];
+                    return w + "\t" + rig.dim((ServerLevel) a[0]) + "\t" + s.typeHolder().unwrapKey().get().identifier() + "\t" + f((float) a[2]) + "\t"
+                        + who(s.getDirectEntity()) + "\t" + who(s.getEntity()) + "\t" + (s.sourcePositionRaw() == null ? "-" : vec(s.sourcePositionRaw()));
+                }
+                case "addEffect": {
+                    MobEffectInstance i = (MobEffectInstance) a[0];
+                    return w + "\t" + BuiltInRegistries.MOB_EFFECT.getId(i.getEffect().value()) + "\t" + i.getDuration() + "\t" + i.getAmplifier() + "\t" + i.isAmbient() + "\t"
+                        + i.isVisible() + "\t" + i.showIcon() + "\t" + who(a.length > 1 ? (Entity) a[1] : null);
+                }
+                case "removeEffect": return w + "\t" + BuiltInRegistries.MOB_EFFECT.getId((MobEffect) ((Holder<?>) a[0]).value());
+                case "giveExperiencePoints", "giveExperienceLevels", "setExperiencePoints", "setExperienceLevels": return w + "\t" + a[0];
+                case "setRespawnPosition": {
+                    var c = (ServerPlayer.RespawnConfig) a[0];
+                    var r = c.respawnData();
+                    return w + "\t" + rig.dim(rig.server.getLevel(r.dimension())) + "\t" + pos(r.pos()) + "\t" + f(r.yaw()) + "\t" + f(r.pitch()) + "\t" + c.forced() + "\t" + a[1];
+                }
+                case "swing": {
+                    if (a.length != 3) return null;
+                    var i = (net.minecraft.world.item.component.SwingAnimation) a[1];
+                    return w + "\t" + ((net.minecraft.world.InteractionHand) a[0]).ordinal() + "\t" + i.type().getId() + "\t" + i.duration() + "\t" + a[2];
+                }
+                case "setCamera": return w + "\t" + who((Entity) a[0]);
+                case "addPostEffect", "removePostEffect": return w + "\t" + a[0];
+                case "clearPostEffects": return w;
+                case "openDialog": {
+                    var h = (Holder<net.minecraft.server.dialog.Dialog>) a[0];
+                    return w + "\t" + (h.unwrapKey().isPresent() ? h.unwrapKey().get().identifier() : nbt(net.minecraft.server.dialog.Dialog.DIRECT_CODEC.encodeStart(rig.access.createSerializationContext(NbtOps.INSTANCE), h.value()).getOrThrow()));
+                }
+                case "setGameMode": return w + "\t" + ((GameType) a[0]).getId();
+                case "sendSystemMessage": return "tell\t" + who(e) + "\t" + text((Component) a[0]) + (a.length > 1 && (boolean) a[1] ? "\toverlay" : "");
+                case "sendChatMessage": return "chat\t" + who(e) + "\t" + bound((ChatType.Bound) a[2]) + "\t" + said((OutgoingChatMessage) a[0]);
+                case "teleportTo":
+                    if (a.length != 8) return null;
+                    return w + "\t" + rig.dim((ServerLevel) a[0]) + "\t" + d((double) a[1]) + "\t" + d((double) a[2]) + "\t" + d((double) a[3]) + "\t" + relatives((Set<?>) a[4]) + "\t"
+                        + f((float) a[5]) + "\t" + f((float) a[6]) + "\t" + a[7];
+                default: return null;
+            }
+        }
+        if (self instanceof BlockEntity b && name.equals("setComponents"))
+            return name + "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos()) + "\t" + nbt(net.minecraft.core.component.DataComponentMap.CODEC.encodeStart(rig.access.createSerializationContext(NbtOps.INSTANCE), (net.minecraft.core.component.DataComponentMap) a[0]).getOrThrow());
+        if (self instanceof net.minecraft.server.waypoints.ServerWaypointManager m) {
+            var icon = ((net.minecraft.world.waypoints.WaypointTransmitter) a[0]).waypointIcon();
+            return "waypoint\t" + rig.dimOf(m) + "\t" + who((Entity) a[0]) + "\t" + icon.style.identifier() + "\t" + (icon.color.isPresent() ? icon.color.get() : "-");
+        }
+        if (name.equals("spreadPositions")) {
+            var c = (Vec2) a[0];
+            return name + "\t" + rig.dim((ServerLevel) a[2]) + "\t" + f(c.x) + "\t" + f(c.y) + "\t" + d((double) a[1]) + "\t" + d((double) a[4]) + "\t" + d((double) a[7]) + "\t" + a[8] + "\t" + ((Object[]) a[9]).length;
+        }
+        if (name.equals("setPlayerPositions")) {
+            // Whose place is whose, by the number of each place in the order of its first one.
+            StringBuilder s = new StringBuilder(name + "\t" + rig.dim((ServerLevel) a[1]) + "\t" + a[3] + "\t");
+            List<Object> teams = new ArrayList<>();
+            int i = 0;
+            for (Entity e : (Collection<Entity>) a[0]) {
+                Object team = (boolean) a[4] ? (e instanceof Player ? e.getTeam() : null) : e;
+                if (!teams.contains(team)) teams.add(team);
+                s.append(i++ > 0 ? "," : "").append(who(e)).append(':').append(teams.indexOf(team));
+            }
+            return s.toString();
+        }
+        if (self instanceof BlockEntity b) return name + "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos()) + "\t" + nbt(input(a[0]));
+        if (self instanceof Inventory i) { ItemStack s = (ItemStack) a[0]; return "give\t" + who(i.player) + "\t" + stack(s); }
+        if (self instanceof net.minecraft.world.level.border.WorldBorder b) {
+            StringBuilder s = new StringBuilder("border." + name + "\t" + rig.dimOf(b));
+            for (int i = 0; i < a.length - (name.equals("lerpSizeBetween") ? 1 : 0); i++) s.append('\t').append(a[i] instanceof Double v ? d(v) : a[i]);
+            return s.toString();
+        }
+        if (self instanceof net.minecraft.world.clock.ServerClockManager) {
+            String s = "clock." + name + "\t" + rig.clock((Holder<?>) a[0]);
+            return s + "\t" + (a[1] instanceof Float v ? f(v) : a[1] instanceof ResourceKey<?> k ? k.identifier() : a[1]);
+        }
+        if (self instanceof net.minecraft.server.rcon.RconConsoleSource) return "tell\trcon\t" + text((Component) a[0]);
+        if (self instanceof StoredUserList<?, ?> l) {
+            String list = l instanceof UserBanList ? "bans" : l instanceof IpBanList ? "ipbans" : l instanceof UserWhiteList ? "whitelist" : "ops";
+            Object entry = a[0], user = entry instanceof StoredUserEntry<?> e ? user(e) : entry;
+            String more = entry instanceof BanListEntry<?> b ? "\t" + esc(b.getSource()) + "\t" + (b.getReason() == null ? "-" : "=" + esc(b.getReason())) : "";
+            return list + "." + name + "\t" + (user instanceof NameAndId n ? esc(n.name()) : esc(user.toString())) + more;
+        }
+        if (self instanceof PlayerList) {
+            if (name.equals("broadcastChatMessage")) {
+                if (!(a[1] instanceof net.minecraft.commands.CommandSourceStack)) return null;
+                PlayerChatMessage m = (PlayerChatMessage) a[0];
+                return "chat\t*\t" + bound((ChatType.Bound) a[2]) + "\t" + esc(m.signedContent()) + "\t" + text(m.decoratedContent());
+            }
+            return name + (a.length > 0 ? "\t" + esc(((NameAndId) a[0]).name()) : "");
+        }
+        if (self instanceof net.minecraft.server.ServerTickRateManager) return "tick." + name + (a.length == 0 || name.equals("stopSprinting") ? "" : "\t" + (a[0] instanceof Float v ? f(v) : a[0]));
+        return null;
+    }
+    static Object user(StoredUserEntry<?> e) {
+        try { var m = StoredUserEntry.class.getDeclaredMethod("getUser"); m.setAccessible(true); return m.invoke(e); } catch (Exception x) { throw new IllegalStateException(x); }
+    }
+    static String vec(Vec3 v) { return d(v.x) + "\t" + d(v.y) + "\t" + d(v.z); }
+    static int relatives(Set<?> s) { int n = 0; for (Object o : s) n |= 1 << ((Relative) o).ordinal(); return n; }
+    static String stack(ItemStack s) {
+        return nbt(ItemStack.CODEC.encodeStart(rig.access.createSerializationContext(NbtOps.INSTANCE), s).getOrThrow());
+    }
+    static String bound(ChatType.Bound b) {
+        return b.chatType().unwrapKey().get().identifier() + "\t" + text(b.name()) + "\t" + (b.targetName().isPresent() ? text(b.targetName().get()) : "-");
+    }
+    static String said(OutgoingChatMessage m) {
+        return (m instanceof OutgoingChatMessage.Player p ? esc(p.message().signedContent()) : "-") + "\t" + text(m.content());
+    }
+
+    // --- State ---
+
+    static final Map<String, String> known = new LinkedHashMap<>();
+
+    /** Tells every piece of the world's state that is not what was last told. */
+    static void changes(char sign) {
+        int keep = depth;
+        boolean was = on;
+        on = false;
+        rig.state((key, now) -> { if (!now.equals(known.put(key, now))) out.println(sign + key + "\t" + now); });
+        on = was;
+        depth = keep;
+    }
+}

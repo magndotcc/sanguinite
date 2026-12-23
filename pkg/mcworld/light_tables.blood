@@ -1,0 +1,206 @@
+// Ported from Calcite (MIT): light classes follow its one-byte block codes.
+namespace mcworld
+
+/// Shape facts of block states, supplied by the caller and indexed by block-state id.
+@derive(Copy)
+pub struct ShapeTables {
+    /// Six 6-bit face-shape ids per state, in direction order (down, up, north, south, west, east).
+    /// All zero for a state that never occludes by shape.
+    pub faces: [u64]
+    /// Entry `i`, bit `j`: faces `i` and `j` together block light.
+    pub occludes: [u64]
+    /// Non-zero for states using their shape for light occlusion. When empty, states with any face.
+    pub uses_shape: [u8] = empty_block_table()
+}
+
+/// More than 4096 different kinds of block as light sees them, or 64 sets of faces: more than a
+/// working cell has room for. Vanilla 26.4.1 has 331 and 53.
+@derive(Copy, Eq)
+pub struct TooManyLightClasses {
+    pub classes: u64
+    pub face_sets: u64
+}
+
+/// Class of blocks with no effect on light (air).
+priv const LIGHT_CLASS_AIR: u16 = 0
+/// Class of plain opaque blocks, also read for chunks that are missing (vanilla: bedrock).
+priv const LIGHT_CLASS_OPAQUE: u16 = 1
+
+/// What light needs of every block state: a class per state and small tables per class.
+pub struct LightTables {
+    priv class_of: Vec<u16>
+    /// Light lost entering the class, at least 1.
+    priv cost: Vec<u8>
+    priv damp: Vec<u8>
+    priv emit: Vec<u8>
+    /// Whether the class uses its shape for light.
+    priv shaped: Vec<u8>
+    /// Which set of faces the class has; 0 is the empty one.
+    priv faces: Vec<u8>
+    /// `(from faces << 6) | to faces`: bit `d` set when they block light going in direction `d`.
+    priv pair: Vec<u8>
+}
+
+/// Builds the light tables for all states of `tables` and `shapes`.
+pub fn LightTables.new(tables: BlockTables, shapes: ShapeTables) -> LightTables fails { TooManyLightClasses } {
+    let states = tables.opacity.len()
+    let keys: Map<u64, u16> = Map.new()
+    let sets: Vec<u64> = [0]
+    let t = LightTables {
+        class_of: Vec.with_capacity(states),
+        cost: [],
+        damp: [],
+        emit: [],
+        shaped: [],
+        faces: [],
+        pair: Vec.filled(4096, 0u8),
+    }
+    let _ = light_class(mut t, mut keys, mut sets, 0, 0, 0, 0)
+    let _ = light_class(mut t, mut keys, mut sets, 15, 0, 0, 0)
+    for s in 0..states {
+        let face = if s < shapes.faces.len() { shapes.faces[s] } else { 0 }
+        let emission: u8 = if s < tables.emission.len() { tables.emission[s] & 15 } else { 0 }
+        let uses: u8 = if shapes.uses_shape.len() == 0 {
+            if face != 0 { 1 } else { 0 }
+        } else if s < shapes.uses_shape.len() && shapes.uses_shape[s] != 0 {
+            1
+        } else {
+            0
+        }
+        t.class_of.push(light_class(mut t, mut keys, mut sets, tables.opacity[s] & 15, emission, uses, face))
+    }
+    if t.cost.len() > 4096 || sets.len() > 64 {
+        fail TooManyLightClasses { classes: t.cost.len(), face_sets: sets.len() }
+    }
+    for from in 0..sets.len() {
+        for to in 0..sets.len() {
+            let bits: u8 = 0
+            for d in 0..6u64 {
+                let a = (sets[from] >> (6 * d)) & 63
+                let b = (sets[to] >> (6 * (d ^ 1))) & 63
+                if a < shapes.occludes.len() && ((shapes.occludes[a] >> b) & 1) != 0 { bits |= 1u8 << d.to_u8() }
+            }
+            t.pair[(from << 6) | to] = bits
+        }
+    }
+    t
+}
+
+priv fn light_class(
+    mut t: LightTables,
+    mut keys: Map<u64, u16>,
+    mut sets: Vec<u64>,
+    damp: u8,
+    emission: u8,
+    uses: u8,
+    face: u64,
+) -> u16 {
+    let key = face | (damp.to_u64() << 36) | (emission.to_u64() << 40) | (uses.to_u64() << 44)
+    if keys.lookup(key) is .Some(c) { return c }
+    let c = t.cost.len().to_u16()
+    keys.insert(key, c)
+    let set: u64 = 0
+    while set < sets.len() && sets[set] != face { set += 1 }
+    if set == sets.len() { sets.push(face) }
+    t.cost.push(if damp == 0 { 1 } else { damp })
+    t.damp.push(damp)
+    t.emit.push(emission)
+    t.shaped.push(uses)
+    t.faces.push(set.to_u8())
+    c
+}
+
+/// Number of different kinds of block as light sees them.
+pub fn LightTables.class_count(t: LightTables) -> u64 { t.cost.len() }
+
+/// Light class of `state`; unknown states count as opaque.
+@inline
+priv fn light_state_class(t: LightTables, state: u16) -> u16 {
+    let i = state.to_u64()
+    if i < t.class_of.len() { t.class_of[i] } else { LIGHT_CLASS_OPAQUE }
+}
+
+/// Whether swapping `old` for `new` can change light, as `LightEngine.hasDifferentLightProperties`.
+pub fn LightTables.differ(t: LightTables, old: u16, new: u16) -> bool {
+    if old == new { return false }
+    let a = light_state_class(t, old).to_u64()
+    let b = light_state_class(t, new).to_u64()
+    t.damp[a] != t.damp[b] || t.emit[a] != t.emit[b] || t.shaped[a] != 0 || t.shaped[b] != 0
+}
+
+/// Whether sky light stops falling unweakened between `top` and `bottom` classes.
+@inline
+priv fn light_edge_blocked(t: LightTables, top: u16, bottom: u16) -> bool {
+    let b = bottom.to_u64()
+    if t.damp[b] != 0 { return true }
+    (t.pair[(t.faces[top.to_u64()].to_u64() << 6) | t.faces[b].to_u64()] & 1) != 0
+}
+
+/// Writes the class of each of the 4096 blocks of `p` into the high 12 bits of `cells`, levels zero.
+@overflow(wrap)
+priv fn light_load_classes(t: LightTables, p: BlockPalette, mut cells: [u16]) {
+    if p.bits == 0 {
+        light_fill_cells(mut cells, light_state_class(t, p.single) << 4)
+        return
+    }
+    let bits = p.bits.to_u64()
+    let mask = palette_mask(p.bits)
+    let per = palette_entries_per_long(p.bits)
+    let words: [u64] = p.data
+    let i: u64 = 0
+    if p.direct {
+        for w0 in words {
+            let w = w0
+            let end = if i + per < 4096 { i + per } else { 4096 }
+            while i < end {
+                cells[i] = light_state_class(t, (w & mask).to_u16()) << 4
+                w = w >> bits
+                i += 1
+            }
+        }
+        return
+    }
+    let lut: [u16; 256] = [0; 256]
+    let same = true
+    let n = p.palette.len()
+    for k in 0..n {
+        let c = light_state_class(t, p.palette[k]) << 4
+        lut[k & 255] = c
+        if c != lut[0] { same = false }
+    }
+    if same {
+        light_fill_cells(mut cells, lut[0])
+        return
+    }
+    // One copy of the loop per width, so the compiler can unroll it.
+    if bits == 4 {
+        light_unpack(words, lut, mut cells, 4, 16)
+    } else if bits == 5 {
+        light_unpack(words, lut, mut cells, 5, 12)
+    } else if bits == 6 {
+        light_unpack(words, lut, mut cells, 6, 10)
+    } else {
+        light_unpack(words, lut, mut cells, bits, per)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn light_unpack(words: [u64], lut: [u16; 256], mut cells: [u16], bits: u64, per: u64) {
+    let mask = (1u64 << bits) - 1
+    let whole = 4096 / per
+    for k in 0..whole {
+        let w = words[k]
+        let out = k * per
+        for j in 0..per { cells[out + j] = lut[(w >> (j * bits)) & mask & 255] }
+    }
+    let i = whole * per
+    while i < 4096 {
+        cells[i] = lut[(words[whole] >> ((i - whole * per) * bits)) & mask & 255]
+        i += 1
+    }
+}
+
+priv fn light_fill_cells(mut cells: [u16], value: u16) {
+    for i in 0..cells.len() { cells[i] = value }
+}

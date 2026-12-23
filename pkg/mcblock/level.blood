@@ -1,0 +1,303 @@
+// `Level.setBlock` and vanilla's neighbour update queue (`CollectingNeighborUpdater`), in vanilla's exact order.
+namespace mcblock
+
+const JOB_SIMPLE: u8 = 0
+const JOB_FULL: u8 = 1
+const JOB_MULTI: u8 = 2
+const JOB_SHAPE: u8 = 3
+
+/// One waiting neighbour update.
+@derive(Copy)
+struct Job {
+    kind: u8,
+    dir: u8 = NO_DIR,
+    index: u8 = 0,
+    moved: bool = false,
+    pos: Pos,
+    from: Pos = Pos { x: 0, y: 0, z: 0 },
+    state: u32 = 0,
+    block: u32 = 0,
+    flags: u32 = 0,
+    limit: i32 = 0,
+    turn: Orientation = NO_ORIENTATION,
+}
+
+/// A redstone torch switching off (`RedstoneTorchBlock.Toggle`).
+@derive(Copy)
+struct Toggle {
+    pos: Pos,
+    time: i64,
+}
+
+/// What block behaviour itself remembers between calls, one per level.
+pub struct Sim {
+    stack: Vec<Job>,
+    added: Vec<Job>,
+    count: i32,
+    max_chained: i32,
+    toggles: Vec<Toggle>,
+    wires_silent: bool,
+    /// The wire last found to have the right power, and its state; 0 once any block changed since.
+    calm_at: Pos,
+    calm: u32,
+}
+
+/// A level: the blocks' facts, the world behind the trait and the update queue.
+pub struct Level<W> {
+    pub b: Blocks,
+    pub w: W,
+    pub sim: Sim,
+}
+
+/// Fresh update state; `max_chained` is `max-chained-neighbor-updates`, negative for no limit.
+pub fn Sim.new(max_chained: i32) -> Sim {
+    Sim { stack: Vec.with_capacity(64), added: Vec.with_capacity(64), count: 0, max_chained, toggles: [], wires_silent: false, calm_at: pos(0, 0, 0), calm: 0 }
+}
+
+/// A level on a world, with vanilla's default update limit.
+pub fn level_new<W: World>(move b: Blocks, move w: W) -> Level<W> {
+    Level { b: move b, w: move w, sim: Sim.new(MAX_CHAINED_UPDATES) }
+}
+
+/// The block state here, always a real one.
+@inline
+pub fn at<W: World>(l: Level<W>, p: Pos) -> u32 { l.b.known(World.state(l.w, p)) }
+
+/// Lowest block of the world. Named in full: other packages' traits have a `min_y` too.
+@inline
+fn floor_y<W: World>(l: Level<W>) -> i32 { World.min_y(l.w) }
+
+/// Highest block of the world.
+@inline
+fn roof_y<W: World>(l: Level<W>) -> i32 { World.max_y(l.w) }
+
+/// `Level.setBlock(pos, state, flags)`.
+pub fn set_block<W: World>(mut l: Level<W>, p: Pos, state: u32, flags: u32) -> bool {
+    set_block_limited(mut l, p, state, flags, UPDATE_LIMIT)
+}
+
+/// `Level.setBlockAndUpdate`.
+pub fn set_now<W: World>(mut l: Level<W>, p: Pos, state: u32) -> bool {
+    set_block_limited(mut l, p, state, UPDATE_ALL, UPDATE_LIMIT)
+}
+
+/// `Level.setBlock(pos, state, flags, limit)`.
+pub fn set_block_limited<W: World>(mut l: Level<W>, p: Pos, state: u32, flags: u32, limit: i32) -> bool {
+    if state >= l.b.states || p.y < floor_y(l) || p.y > roof_y(l) { return false }
+    let old = at(l, p)
+    if old == state || !l.w.write(p, state, flags) { return false }
+    l.sim.calm = 0
+    let old_block = l.b.block(old)
+    let block = l.b.block(state)
+    let changed = old_block != block
+    let moved = (flags & UPDATE_MOVE_BY_PISTON) != 0
+    if changed && l.b.is(old, F_BLOCK_ENTITY) && !keeps_block_entity(l.b, state, old) {
+        l.w.remove_entity(p, (flags & UPDATE_SKIP_BLOCK_ENTITY) == 0)
+    }
+    if (changed || is_rail(l.b.kind(state))) && ((flags & UPDATE_NEIGHBORS) != 0 || moved) {
+        after_removal(mut l, old, p, moved)
+    }
+    if l.b.block(at(l, p)) != block { return false }
+    if (flags & UPDATE_SKIP_ON_PLACE) == 0 { on_place(mut l, state, p, old, moved) }
+    if l.b.is(state, F_BLOCK_ENTITY) && block != B_MOVING_PISTON && l.b.block(at(l, p)) == block { l.w.create_entity(p, state) }
+
+    if at(l, p) != state { return true }
+    if (flags & UPDATE_NEIGHBORS) != 0 {
+        update_neighbors(mut l, p, old_block)
+        if l.b.is(state, F_ANALOG) { update_comparators(mut l, p, block) }
+    }
+    if (flags & UPDATE_KNOWN_SHAPE) == 0 && limit > 0 {
+        let next = flags & ~33u32
+        update_indirect_shapes(mut l, old, p, next, limit - 1)
+        update_shapes_around(mut l, state, p, next, limit - 1)
+        update_indirect_shapes(mut l, state, p, next, limit - 1)
+    }
+    true
+}
+
+/// The state left when a block with this fluid goes (`FluidState.createLegacyBlock`).
+pub fn fluid_block(b: Blocks, f: u8) -> u32 {
+    if fluid_id(f) == 0 { return 0 }
+    let level = if fluid_is_source(f) { 0u32 } else { 8 - fluid_amount(f) + if fluid_falling(f) { 8 } else { 0 } }
+    b.with_num(b.dflt(if is_water(f) { B_WATER } else { B_LAVA }), P_LEVEL, level)
+}
+
+/// `Level.removeBlock`.
+pub fn remove_block<W: World>(mut l: Level<W>, p: Pos, moved: bool) -> bool {
+    let left = fluid_block(l.b, l.b.fluid(at(l, p)))
+    set_block(mut l, p, left, UPDATE_ALL | if moved { UPDATE_MOVE_BY_PISTON } else { 0 })
+}
+
+/// `Block.spawnDestroyParticles`.
+fn destroy_particles<W: World>(mut l: Level<W>, s: u32, p: Pos) {
+    World.level_event(mut l.w, if l.b.kind(s) == K_STRAW_BED { 2014 } else { 2001 }, p, s.to_i32())
+}
+
+/// `Level.destroyBlock`.
+pub fn destroy_block<W: World>(mut l: Level<W>, p: Pos, drops: bool, limit: i32) -> bool {
+    let s = at(l, p)
+    if l.b.air(s) { return false }
+    destroy_particles(mut l, s, p)
+    if drops { drop_resources(mut l, s, p) }
+    let left = fluid_block(l.b, l.b.fluid(at(l, p)))
+    let done = set_block_limited(mut l, p, left, UPDATE_ALL, limit)
+    if done { World.game_event(mut l.w, p, "block_destroy") }
+    done
+}
+
+/// `Block.dropResources`: loot and what the block does after breaking.
+pub fn drop_resources<W: World>(mut l: Level<W>, s: u32, p: Pos) {
+    l.w.drop_loot(p, s)
+    after_break(mut l, s, p, true, false)
+}
+
+/// `Block.popResource`.
+pub fn pop_item<W: World>(mut l: Level<W>, p: Pos, item: u32, count: i32) {
+    let x = p.x.to_f64() + 0.5f64 + next_double_in(mut l.w, -0.25f64, 0.25f64)
+    let y = p.y.to_f64() + 0.5f64 + next_double_in(mut l.w, -0.25f64, 0.25f64) - 0.125f64
+    let z = p.z.to_f64() + 0.5f64 + next_double_in(mut l.w, -0.25f64, 0.25f64)
+    if count > 0 && World.rule(l.w, .BlockDrops) { World.spawn_item(mut l.w, x, y, z, item, count) }
+}
+
+/// `Block.updateOrDestroy`.
+pub fn update_or_destroy<W: World>(mut l: Level<W>, old: u32, new: u32, p: Pos, flags: u32, limit: i32) {
+    if new == old { return }
+    if l.b.air(new) {
+        let _ = destroy_block(mut l, p, (flags & UPDATE_SUPPRESS_DROPS) == 0, limit)
+    } else {
+        let _ = set_block_limited(mut l, p, new, flags & ~UPDATE_SUPPRESS_DROPS, limit)
+    }
+}
+
+/// `BlockState.updateNeighbourShapes`.
+pub fn update_shapes_around<W: World>(mut l: Level<W>, s: u32, p: Pos, flags: u32, limit: i32) {
+    for d in SHAPE_ORDER { shape_changed(mut l, opposite(d), p.at(d), p, s, flags, limit) }
+}
+
+/// `Level.neighborShapeChanged`: the block at `p` looks again at its neighbour `from` in direction `d`.
+pub fn shape_changed<W: World>(mut l: Level<W>, d: u8, p: Pos, from: Pos, state: u32, flags: u32, limit: i32) {
+    queue_job(mut l, Job { kind: JOB_SHAPE, dir: d, pos: p, from, state, flags, limit })
+}
+
+/// `Level.updateNeighborsAt(pos, block)`.
+pub fn update_neighbors<W: World>(mut l: Level<W>, p: Pos, block: u32) {
+    let turn = first_orientation(mut l, NO_DIR, NO_DIR)
+    update_neighbors_turned(mut l, p, block, NO_DIR, turn)
+}
+
+/// `Level.updateNeighborsAtExceptFromFacing`; `skip` may be `NO_DIR`.
+pub fn update_neighbors_turned<W: World>(mut l: Level<W>, p: Pos, block: u32, skip: u8, turn: Orientation) {
+    queue_job(mut l, Job { kind: JOB_MULTI, pos: p, block, dir: skip, turn, index: if skip == WEST { 1 } else { 0 } })
+}
+
+/// `Level.neighborChanged(pos, block, orientation)`.
+pub fn neighbor_changed_at<W: World>(mut l: Level<W>, p: Pos, block: u32, turn: Orientation) {
+    queue_job(mut l, Job { kind: JOB_SIMPLE, pos: p, block, turn })
+}
+
+/// `Level.neighborChanged(state, pos, block, orientation, moved)`.
+pub fn neighbor_changed_known<W: World>(mut l: Level<W>, s: u32, p: Pos, block: u32, turn: Orientation, moved: bool) {
+    queue_job(mut l, Job { kind: JOB_FULL, pos: p, block, turn, state: s, moved })
+}
+
+/// `Level.updateNeighbourForOutputSignal`.
+pub fn update_comparators<W: World>(mut l: Level<W>, p: Pos, block: u32) {
+    for d in HORIZONTAL {
+        let q = p.at(d)
+        if World.loaded(l.w, q) {
+            let s = at(l, q)
+            if l.b.kind(s) == K_COMPARATOR {
+                neighbor_changed_known(mut l, s, q, block, NO_ORIENTATION, false)
+            } else if l.b.conducts(s) {
+                let far = q.at(d)
+                let t = at(l, far)
+                if l.b.kind(t) == K_COMPARATOR { neighbor_changed_known(mut l, t, far, block, NO_ORIENTATION, false) }
+            }
+        }
+    }
+}
+
+/// `ExperimentalRedstoneUtils.initialOrientation`: null unless the experiment is on; `NO_DIR` leaves front or up alone.
+pub fn first_orientation<W: World>(mut l: Level<W>, front: u8, up: u8) -> Orientation {
+    if !l.w.experiments() { return NO_ORIENTATION }
+    let o = orientation_at(next_int(mut l.w, 48))
+    o.left = true
+    if up != NO_DIR { o = o.with_up(up) }
+    if front != NO_DIR { o = o.with_front(front) }
+    o
+}
+
+fn queue_job<W: World>(mut l: Level<W>, job: Job) {
+    let running = l.sim.count > 0
+    let refused = l.sim.max_chained >= 0 && l.sim.count >= l.sim.max_chained
+    if l.sim.count < 2_000_000_000 { l.sim.count += 1 }
+    if !refused {
+        if running { l.sim.added.push(job) } else { l.sim.stack.push(job) }
+    }
+    if !running {
+        l.sim.calm = 0
+        run_jobs(mut l)
+    }
+}
+
+fn run_jobs<W: World>(mut l: Level<W>) {
+    while l.sim.stack.len() > 0 || l.sim.added.len() > 0 {
+        let i = l.sim.added.len()
+        while i > 0 {
+            i -= 1
+            let job = l.sim.added[i]
+            l.sim.stack.push(job)
+        }
+        l.sim.added.clear()
+        // Nothing but this loop touches the stack while a job runs: new jobs go to `added`.
+        let top = l.sim.stack.len() - 1
+        while l.sim.added.len() == 0 {
+            let job = l.sim.stack[top]
+            if job.kind == JOB_MULTI && job.index < 5 && !(job.index == 4 && job.dir == SOUTH) {
+                let more = run_multi(mut l, job)
+                l.sim.stack[top] = more
+            } else {
+                run_job(mut l, job)
+                l.sim.stack.truncate(top)
+                break
+            }
+        }
+    }
+    l.sim.count = 0
+}
+
+fn run_multi<W: World>(mut l: Level<W>, job: Job) -> Job {
+    let next = job
+    let d = UPDATE_ORDER[job.index.to_u64()]
+    next.index += 1
+    let q = job.pos.at(d)
+    let s = at(l, q)
+    let turn = NO_ORIENTATION
+    if l.w.experiments() {
+        if !next.turn.some() { next.turn = first_orientation(mut l, opposite(job.dir), NO_DIR) }
+        turn = next.turn.with_front(d)
+    }
+    if next.index < 6 && UPDATE_ORDER[next.index.to_u64()] == job.dir { next.index += 1 }
+    neighbor_changed(mut l, s, q, job.block, turn, false)
+    next
+}
+
+fn run_job<W: World>(mut l: Level<W>, job: Job) {
+    if job.kind == JOB_SIMPLE {
+        let s = at(l, job.pos)
+        neighbor_changed(mut l, s, job.pos, job.block, job.turn, false)
+    } else if job.kind == JOB_FULL {
+        neighbor_changed(mut l, job.state, job.pos, job.block, job.turn, job.moved)
+    } else if job.kind == JOB_MULTI {
+        if job.index < 6 { let _ = run_multi(mut l, job) }
+    } else {
+        let s = at(l, job.pos)
+        if (job.flags & UPDATE_SKIP_WIRE) == 0 || l.b.kind(s) != K_REDSTONE_WIRE {
+            let new = update_shape(mut l, s, job.pos, job.dir, job.from, job.state)
+            update_or_destroy(mut l, s, new, job.pos, job.flags, job.limit)
+        }
+    }
+}
+
+/// Whether a kind is a rail (`BaseRailBlock`).
+pub fn is_rail(k: u16) -> bool { k == K_RAIL || k == K_POWERED_RAIL || k == K_DETECTOR_RAIL }

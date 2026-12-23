@@ -1,0 +1,240 @@
+// Ported from Calcite (MIT) storage/world.calx: NBT files as `NbtIo` reads and writes them.
+namespace mcanvil
+
+// The first piece of a gzipped file that is inflated before its root tag is read.
+const GZIP_PIECE: u64 = 65536
+
+// How inflating a gzip file ended.
+@derive(Copy, Eq)
+priv enum GunzipEnd {
+    // All of it is out.
+    Whole
+    // As much is out as was asked for.
+    Limit
+    // It ends too soon.
+    Cut
+    // It isn't gzip, or is damaged, after what is out.
+    Broken
+}
+
+// Inflates up to `limit` bytes of the gzip file `bytes` into `raw`, as `GZIPInputStream` reads
+// one: member after member, and what follows a member but isn't one is let be.
+priv fn gunzip_into(bytes: [u8], limit: u64, mut raw: Vec<u8>) -> GunzipEnd {
+    let at: u64 = 0
+    loop {
+        match gzip_body(bytes[at..]) {
+            .Ok(n) => at += n,
+            .Err(_) => return if at == 0 { .Broken } else { .Whole },
+        }
+        let before = raw.len()
+        let opts = std.compress.deflate.Options { max_out: limit - before, max_blocks: 1_000_000_000, size_hint: 0 }
+        let took: u64 = 0
+        try {
+            match std.compress.deflate.inflate_prefix_into(bytes[at..], opts, 32768, mut raw)? {
+                .Complete { consumed, .. } => took = consumed,
+                .PrefixReached { .. } => return .Limit,
+                .NeedInput { .. } => return .Cut,
+            }
+        } catch {
+            std.compress.deflate.Error.OutputTooLarge => return .Limit,
+            std.compress.deflate.Error.Malformed => return .Broken,
+            std.compress.deflate.Error.Truncated => return .Broken,
+            std.compress.deflate.Error.ChecksumMismatch => return .Broken,
+            std.compress.deflate.Error.BlockLimit => return .Broken,
+            std.compress.deflate.Error.UnsupportedDictionary => return .Broken,
+        }
+        at += took
+        // The trailer: the member's CRC and length.
+        if at + 8 > bytes.len() {
+            return .Cut
+        }
+        let crc = std.hash.crc32(raw.view_of()[before..])
+        let size = raw.len() - before
+        for k in 0..4u64 {
+            let shift = (k * 8).to_u32()
+            if bytes[at + k] != ((crc.to_u64() >> shift) & 255).to_u8() || bytes[at + 4 + k] != ((size >> shift) & 255).to_u8() {
+                return .Broken
+            }
+        }
+        at += 8
+        if at == bytes.len() {
+            return .Whole
+        }
+    }
+}
+
+/// All that a gzip file holds, as `GZIPInputStream.readAllBytes` gives it, or none if it isn't
+/// one, is damaged, or holds more than `limit`.
+pub fn gunzip(bytes: [u8], limit: u64) -> Option<Vec<u8>> {
+    let raw: Vec<u8> = Vec.new()
+    if gunzip_into(bytes, limit, mut raw) is .Whole { .Some(raw) } else { .None }
+}
+
+/// Reads a gzipped NBT file's root compound, as `NbtIo.readCompressed` does. Java checks a
+/// stream's length and CRC only at its end, and vanilla stops at the end of the NBT, so a stream
+/// whose end is cut off or wrong is read as far as the root goes. `quota` is what the root may
+/// take by vanilla's accounting, and the most that is inflated.
+pub fn read_gzipped(bytes: [u8], quota: u64) -> Result<mcnbt.Compound, str> {
+    let _ = gzip_body(bytes)?
+    let limit = std.num.min(GZIP_PIECE, quota)
+    let raw: Vec<u8> = Vec.new()
+    loop {
+        raw.clear()
+        let end = gunzip_into(bytes, limit, mut raw)
+        let read: Result<mcnbt.NamedRoot, mcnbt.Error> = try mcnbt.read_named(raw.view_of(), quota)
+        match read {
+            .Ok(root) => return root_compound(root),
+            .Err(e) => {
+                let short = e is .Truncated || e is .LengthTooLarge
+                // The piece ended inside the root: inflate a larger one.
+                if short && end is .Limit && limit < quota {
+                    limit = std.num.min(limit * 4, quota)
+                    continue
+                }
+                if short && end is .Broken {
+                    return .Err("java.util.zip.ZipException: the file isn't gzip, or is corrupt")
+                }
+                return .Err(nbt_error_string(e))
+            },
+        }
+    }
+}
+
+priv fn root_compound(root: mcnbt.NamedRoot) -> Result<mcnbt.Compound, str> {
+    match root.tag {
+        .Compound(c) => .Ok(c.clone()),
+        _ => .Err("java.io.IOException: Root tag must be a named compound tag"),
+    }
+}
+
+/// Reads an NBT file that may be gzipped, as its first two bytes say, or plain, as
+/// `SavedDataStorage.readTagFromDisk` does.
+pub fn read_maybe_gzipped(bytes: [u8], quota: u64) -> Result<mcnbt.Compound, str> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return read_gzipped(bytes, quota)
+    }
+    if bytes.len() == 0 {
+        // Java's `PushbackInputStream`, given back the -1 an empty file reads.
+        return .Err("java.lang.ArrayIndexOutOfBoundsException")
+    }
+    let root = mcnbt.read_named(bytes, quota) catch { e => return .Err(nbt_error_string(e)) }
+    root_compound(root)
+}
+
+/// Where the deflate stream starts in a gzip member, its header checked as `GZIPInputStream`
+/// checks it.
+pub fn gzip_body(bytes: [u8]) -> Result<u64, str> {
+    if bytes.len() < 2 {
+        return .Err("java.io.EOFException")
+    }
+    if bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return .Err("java.util.zip.ZipException: Not in GZIP format")
+    }
+    if bytes.len() < 10 {
+        return .Err("java.io.EOFException")
+    }
+    if bytes[2] != 8 {
+        return .Err("java.util.zip.ZipException: Not in GZIP format")
+    }
+    let flags = bytes[3]
+    let at: u64 = 10
+    if (flags & 0x04) != 0 {
+        if at + 2 > bytes.len() {
+            return .Err("java.io.EOFException")
+        }
+        let n = (bytes[at].to_u64()) | (bytes[at + 1].to_u64() << 8)
+        at += 2 + n
+        if at > bytes.len() {
+            return .Err("java.io.EOFException")
+        }
+    }
+    if (flags & 0x08) != 0 {
+        at = skip_cstring(bytes, at)?
+    }
+    if (flags & 0x10) != 0 {
+        at = skip_cstring(bytes, at)?
+    }
+    if (flags & 0x02) != 0 {
+        if at + 2 > bytes.len() {
+            return .Err("java.io.EOFException")
+        }
+        let want = (bytes[at].to_u64()) | (bytes[at + 1].to_u64() << 8)
+        let got = std.hash.crc32(bytes[..at]).to_u64() & 0xffff
+        if want != got {
+            return .Err("java.util.zip.ZipException: Corrupt GZIP header")
+        }
+        at += 2
+    }
+    .Ok(at)
+}
+
+priv fn skip_cstring(bytes: [u8], at: u64) -> Result<u64, str> {
+    let i = at
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return .Ok(i + 1)
+        }
+        i += 1
+    }
+    .Err("java.io.EOFException")
+}
+
+/// A readable exception string for an NBT decode error.
+pub fn nbt_error_string(e: mcnbt.Error) -> str {
+    match e {
+        .Truncated => "java.io.EOFException",
+        .LengthTooLarge => "java.io.IOException: string/array too large",
+        .BudgetExceeded => "net.minecraft.nbt.NbtAccounterException: NBT file too large",
+        .DepthExceeded => "net.minecraft.nbt.NbtFormatException: Too deep",
+        .InvalidModifiedUtf8 => "java.io.UTFDataFormatException: malformed input",
+        .UnknownTagId(_) => "java.io.IOException: Invalid tag id",
+        _ => "java.io.IOException: NBT read failed",
+    }
+}
+
+// `t` with each string over the 65535 bytes NBT can say the length of made empty.
+priv fn without_long_strings(t: mcnbt.Tag) -> mcnbt.Tag {
+    match t {
+        .String(s) => {
+            let n: u64 = 0
+            for c in s.chars() {
+                n += if c == 0 { 2 } else if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 6 }
+            }
+            if n > 65535 { .String("") } else { t.clone() }
+        },
+        .List(items) => {
+            let out: Vec<mcnbt.Tag> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(without_long_strings(item))
+            }
+            .List(out)
+        },
+        .Compound(c) => {
+            let out = mcnbt.Compound.with_capacity(c.len())
+            for e in c.entries() {
+                out.put(e.key, without_long_strings(e.value))
+            }
+            .Compound(out)
+        },
+        _ => t.clone(),
+    }
+}
+
+/// `root` gzipped as `NbtIo.writeCompressed` writes a file, unnamed, at level 6. A string too
+/// long for NBT is written empty, as vanilla writes it.
+pub fn gzipped(root: mcnbt.Tag) -> Vec<u8> fails { mcnbt.Error } {
+    let body = std.bytes.Bytes.new()
+    mcnbt.write_unnamed(root, mut body) catch {
+        mcnbt.Error.StringTooLong => {
+            body.clear()
+            mcnbt.write_unnamed(without_long_strings(root), mut body)?
+        },
+        e => fail e,
+    }
+    // A file's root has a name, an empty one, between its type and its payload.
+    let raw = std.bytes.Bytes.with_capacity(body.len() + 2)
+    raw.push_byte(root.type_id())
+    raw.push_u16_be(0)
+    raw.push_bytes(body.view_of()[1..])
+    std.compress.gzip.compress_level(raw.view_of(), 6)
+}

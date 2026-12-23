@@ -1,0 +1,181 @@
+// Ported from Advanced Slime Paper (GPL-3.0)
+// Slime versions 10 to 13: chunks of 1.18 and later, whose sections are vanilla's NBT.
+namespace mcstore
+
+/// 1.18, the first version with these sections.
+priv const FIRST_NEW_DATA: i32 = 2860
+/// Since when a chunk's status has a namespace, and since when its key is lower case.
+priv const NAMED_STATUS: i32 = 3441
+priv const LOWER_STATUS: i32 = 5116
+/// Version 13's `parts`.
+priv const PART_POI: u8 = 1
+priv const PART_BLOCK_TICKS: u8 = 2
+priv const PART_FLUID_TICKS: u8 = 4
+
+fn read_new_file(mut f: SlimeFile, mut c: SlimeCursor, data: [u8]) fails { StoreError } {
+    let left = MAX_SLIME_BYTES
+    f.data_version = c.i32(data)?
+    if f.data_version < FIRST_NEW_DATA { fail slime_error(.OldVersion, "version ${f.version} with chunks of data version ${f.data_version}, older than 1.18") }
+    if f.version >= 13 { f.parts = c.u8(data)? }
+    f.body = c.unpack(data, mut left)?
+    if f.version == 10 {
+        let tiles = c.unpack(data, mut left)?
+        f.tiles = list_of(read_part(tiles, Span { to: tiles.len() })?, "tiles")?
+        let entities = c.unpack(data, mut left)?
+        f.entities = list_of(read_part(entities, Span { to: entities.len() })?, "entities")?
+    }
+    let extra = c.unpack(data, mut left)?
+    f.extra = read_part(extra, Span { to: extra.len() })?
+    if c.at != c.end { fail slime_error(.CorruptPayload, "${c.end - c.at} bytes too many") }
+
+    let b = SlimeCursor { at: 0, end: f.body.len() }
+    for _ in 0..b.count(f.body, MAX_SLIME_BYTES, "chunks")? {
+        let from = b.at
+        let p = NewChunk.walk(f, mut b, mut left, mut Vec.new())?
+        f.add(SlimeSpot { x: p.x, z: p.z, at: Span { from, to: b.at }, sections: p.sections })?
+    }
+    f.unused_bytes = b.end - b.at
+}
+
+/// Where the parts of a chunk are.
+struct NewChunk {
+    x: i32
+    z: i32
+    sections: u64 = 0
+    heights: Span = Span {}
+    tiles: Span = Span {}
+    entities: Span = Span {}
+    extra: Span = Span {}
+    /// Of version 13, by bit.
+    parts: Vec<Span> = Vec.new()
+}
+
+/// One section: block light, sky light, blocks, biomes.
+@derive(Copy)
+struct NewSection {
+    lights: (Span, Span)
+    blocks: Span
+    biomes: Span
+}
+
+/// Reads one chunk's layout. `left` pays for the packed parts of version 11.
+fn NewChunk.walk(f: SlimeFile, mut c: SlimeCursor, mut left: u64, mut sections: Vec<NewSection>) -> NewChunk fails { StoreError } {
+    let p = NewChunk { x: c.i32(f.body)?, z: c.i32(f.body)? }
+    if f.version == 10 { p.heights = c.sized(f.body)? }
+    p.sections = c.count(f.body, MAX_SECTIONS, "sections in chunk ${p.x} ${p.z}")?
+    for _ in 0..p.sections {
+        let s = NewSection { lights: (Span {}, Span {}), blocks: Span {}, biomes: Span {} }
+        if f.version >= 13 {
+            let has = c.u8(f.body)?
+            if has > 3 { fail slime_error(.CorruptPayload, "a section with the unknown flags $has") }
+            if has & 1 != 0 { s.lights.0 = c.take(LIGHT_BYTES)? }
+            if has & 2 != 0 { s.lights.1 = c.take(LIGHT_BYTES)? }
+        } else {
+            if c.flag(f.body)? { s.lights.0 = c.take(LIGHT_BYTES)? }
+            if c.flag(f.body)? { s.lights.1 = c.take(LIGHT_BYTES)? }
+        }
+        s.blocks = c.sized(f.body)?
+        s.biomes = c.sized(f.body)?
+        sections.push(s)
+    }
+    if f.version == 10 { return p }
+    p.heights = c.sized(f.body)?
+    if f.version == 11 {
+        p.tiles = c.skip_packed(f.body, mut left)?
+        p.entities = c.skip_packed(f.body, mut left)?
+        return p
+    }
+    for bit in 0..8u8 { p.parts.push(if f.parts & (1 << bit) != 0 { c.sized(f.body)? } else { Span {} }) }
+    p.tiles = c.sized(f.body)?
+    p.entities = c.sized(f.body)?
+    p.extra = c.sized(f.body)?
+    p
+}
+
+/// A packed part with its two lengths, not unpacked yet.
+priv fn SlimeCursor.skip_packed(mut c: SlimeCursor, data: [u8], mut left: u64) -> Span fails { StoreError } {
+    let from = c.at
+    let packed = c.count(data, MAX_SLIME_BYTES, "bytes")?
+    left -= c.count(data, left, "unpacked bytes")?
+    let _ = c.take(packed)?
+    Span { from, to: c.at }
+}
+
+priv fn read_maybe_packed(f: SlimeFile, p: Span) -> mcnbt.Compound fails { StoreError } {
+    if f.version != 11 || p.from == p.to { return read_part(f.body, p)? }
+    let c = SlimeCursor { at: p.from, end: p.to }
+    let left = MAX_SLIME_BYTES
+    let bytes = c.unpack(f.body, mut left)?
+    read_part(bytes, Span { to: bytes.len() })?
+}
+
+/// What a chunk becomes: its NBT and that of the files beside it.
+struct SlimeChunk {
+    root: mcnbt.Compound
+    tiles: u64 = 0
+    entities: Vec<mcnbt.Tag> = Vec.new()
+    poi: mcnbt.Compound = mcnbt.Compound.new()
+}
+
+/// Vanilla's NBT for a chunk whose lowest section is `low`. `tiles` are those a version 10 file
+/// keeps apart.
+fn new_chunk_nbt(f: SlimeFile, spot: SlimeSpot, low: i32, tiles: Vec<mcnbt.Tag>) -> SlimeChunk fails { StoreError } {
+    let c = SlimeCursor { at: spot.at.from, end: spot.at.to }
+    let sections: Vec<NewSection> = Vec.new()
+    let left = MAX_SLIME_BYTES
+    let p = NewChunk.walk(f, mut c, mut left, mut sections)?
+    let root = mcnbt.Compound.new()
+    root.put_int("DataVersion", f.data_version)
+    root.put_int("xPos", p.x)
+    root.put_int("yPos", low)
+    root.put_int("zPos", p.z)
+    let status = if f.data_version >= NAMED_STATUS { "minecraft:full" } else { "full" }
+    root.put_string(if f.data_version >= LOWER_STATUS { "status" } else { "Status" }, status)
+    let list: Vec<mcnbt.Tag> = Vec.with_capacity(sections.len())
+    let lit = false
+    for i in 0..sections.len() {
+        let s = mcnbt.Compound.new()
+        s.put_byte("Y", (low + i.to_i32()).to_i8())
+        for (key, at) in [("block_states", sections[i].blocks), ("biomes", sections[i].biomes)] {
+            let part = read_part(f.body, at)?
+            if !part.is_empty() { s.put_compound(key, part) }
+        }
+        for (key, at) in [("BlockLight", sections[i].lights.0), ("SkyLight", sections[i].lights.1)] {
+            if at.from == at.to { continue }
+            s.put(key, byte_tag(f.body, at))
+            lit = true
+        }
+        list.push(.Compound(s))
+    }
+    root.put_list("sections", list)
+    root.put_compound("Heightmaps", read_part(f.body, p.heights)?)
+    let made = SlimeChunk { root }
+    let own = read_maybe_packed(f, p.tiles)?
+    let all = tiles.clone()
+    // For a day version 11 used the name of version 10.
+    for key in ["tileEntities", "tiles"] { for t in list_of(own, key)? { all.push(t.clone()) } }
+    made.tiles = all.len()
+    made.root.put_list("block_entities", all)
+    made.entities = list_of(read_maybe_packed(f, p.entities)?, "entities")?
+    if lit { made.root.put_byte("isLightOn", 1) }
+    let extra = read_part(f.body, p.extra)?
+    for i in 0..p.parts.len() {
+        let bit = i.to_u8()
+        let at = p.parts[i]
+        if f.parts & (1u8 << bit) == 0 { continue }
+        match 1u8 << bit {
+            PART_POI => made.poi = read_part(f.body, at)?,
+            PART_BLOCK_TICKS => made.root.put_list("block_ticks", list_of(read_part(f.body, at)?, "block_ticks")?),
+            PART_FLUID_TICKS => made.root.put_list("fluid_ticks", list_of(read_part(f.body, at)?, "fluid_ticks")?),
+            // A part of a later writer: kept, unread.
+            _ => made.root.put("slime:part_$bit", byte_tag(f.body, at)),
+        }
+    }
+    // What plugins kept in the chunk. It cannot take the place of the chunk's own data.
+    let clash = mcnbt.Compound.new()
+    for e in extra.entries() {
+        if made.root.contains(e.key) || is_modelled(e.key) { clash.put(e.key, e.value.clone()) } else { made.root.put(e.key, e.value.clone()) }
+    }
+    if !clash.is_empty() { made.root.put_compound("slime:extra", clash) }
+    made
+}

@@ -1,0 +1,489 @@
+// The tick thread's side of a player, and the three places the game plugs in: `on_join`,
+// `on_packet` and `on_leave`.
+namespace bmc
+
+/// One player in play.
+pub struct Player {
+    pub trip: Trip
+    /// The number of the level they are in.
+    pub dim: u8
+    pub conn: u64
+    pub profile: mcproto.GameProfile
+    pub info: mcproto.ClientInformation
+    pub latency_ms: i32
+    /// Packets for this player, sent when the tick ends.
+    pub out: Outbox
+    alive_ms: u64
+    alive_pending: bool
+    pub transferred: bool
+    pub ip: str
+    /// The display name as network NBT.
+    pub name_nbt: Vec<u8>
+    pub chat: PlayerChat
+    /// Kicked, but the net thread has not said so yet.
+    pub dropped: bool
+    /// The entity's network id, never 0, and its body in `EntityStore`.
+    pub entity: i32
+    pub body: mcentity.Handle
+    pub at: Place
+    pub motion: Listener
+    /// What movement is worked out on, see movement.blood.
+    pub mover: mcphys.Body
+    pub sender: mcticket.ChunkSender
+    pub view: mcticket.ChunkTracking
+    /// The chunk the tickets know this player in.
+    pub chunk: i64
+    /// 0 survival, 1 creative, 2 adventure, 3 spectator.
+    pub mode: i32
+    pub sneaking: bool
+    pub flying: bool
+    pub items: mcitem.PlayerItems
+    pub menu: mcitem.Menu
+    /// What the others were told of the hands and armour, by `WORN_CELLS`.
+    pub worn: Vec<mcslot.ItemStack>
+    pub dig: Dig
+    pub swing: Swing
+    /// The highest block change to acknowledge in this tick, -1 for none.
+    pub ack: i32
+    /// The last completion they asked for in this tick.
+    asked: Option<mcproto.ServerboundCommandSuggestion>
+    /// Where they stood and in which mode when they were last shown the entities around them.
+    looked_from: (f64, f64, i32)
+    /// Chunks came or went since.
+    look_again: bool
+}
+
+/// All state of the running game, owned by the tick thread.
+pub struct Game {
+    pub players: Vec<Player>
+    /// Connection id to its place in `players`.
+    index: Map<u64, u64>
+    pub now_ms: u64
+    /// Milliseconds since 1970.
+    pub wall_ms: i64
+    /// Operators, bans and the whitelist.
+    pub access: AccessData
+    /// Mojang's keys, which vouch for players' chat keys; none until they are fetched.
+    pub service_keys: Vec<mccrypt.RsaPublicKey>
+    pub rules: WorldRules
+    pub chunks: ChunkService
+    /// The blocks of the level at hand, see levels.blood.
+    pub level: mcblock.Level<LiveWorld>
+    /// The number of the level at hand, the others, and where in `parked` each is by its number.
+    pub dim: u8
+    parked: Vec<Parked>
+    seats: Vec<u8>
+    /// The game data, and what items and enchantments do.
+    pub data: mcdata.Dataset
+    pub item_rules: mcitem.ItemRules
+    pub effects: mcitem.EffectBook
+    pub ids: KnownIds
+    pub commands: Commands
+    /// Runs commands and keeps scores, teams, boss bars and storage; none while it is at work.
+    pub engine: Option<mcexec.Commands>
+    /// The named random sequences of the world.
+    pub sequences: mcexec.Sequences
+    /// The messages of the running command that are the player's own.
+    signed: Vec<SignedArgument>
+    after: Aftermath
+    /// Every game rule there is; `level.w.rules` has their values.
+    pub rule_list: Vec<mcanvil.GameRule>
+    /// What items refer to.
+    pub registries: mcslot.Registries
+    /// Vanilla's English, for the console.
+    pub texts: mctext.Language
+    rcon_text: str
+    /// The world's spawn point.
+    pub spawn: mcblock.Pos
+    pub spawn_look: (f32, f32)
+    pub spawn_radius: i32
+    /// The level it is in.
+    pub spawn_dim: u8
+    arrivals: Vec<Arrival>
+    /// Chooses places near the spawn point.
+    places: mcitem.Rand
+    /// `Mth.sin`, by table.
+    pub sines: mcphys.SinTable
+    /// Room for working out collisions.
+    touch: mcphys.CollisionScratch
+    /// The world's age in ticks, vanilla's game time.
+    pub time: i64
+    /// Ticks since the server started, and those in a row without players.
+    ticks: u64
+    empty_ticks: i64
+    /// Clocks, weather and daylight.
+    pub sky: Sky
+    /// What stands in the store while an entity ticks, see `Game.lend`.
+    spare: Option<mcentity.Entities>
+    track_kinds: TrackKinds
+    scratch: std.bytes.Bytes
+}
+
+pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game {
+    level.sim = mcblock.Sim.new(rules.max_chained)
+    level.w.climate.zoom_seed = mcgen.biome_zoom_seed(rules.seed.cast_unsigned())
+    level.w.climate.sea_level = rules.sea_level
+    level.w.work.world_seed = rules.seed
+    level.w.flat = rules.flat
+    Game {
+        players: [],
+        index: Map.new(),
+        now_ms: 0,
+        wall_ms: 0,
+        access: access.clone(),
+        service_keys: [],
+        chunks: ChunkService.new(rules.view_distance, rules.simulation_distance, source),
+        level,
+        dim: OVERWORLD,
+        parked: [],
+        seats: [0],
+        effects: mcitem.EffectBook.load(data, item_rules),
+        data,
+        item_rules,
+        ids,
+        commands: Commands.new(),
+        engine: .Some(engine.commands),
+        sequences: engine.sequences,
+        signed: [],
+        after: Aftermath.new(),
+        rule_list: mcanvil.game_rules(),
+        registries: mcslot.Registries.new(),
+        texts,
+        rcon_text: "",
+        spawn: mcblock.Pos { x: 0, y: 64, z: 0 },
+        spawn_look: (0.0, 0.0),
+        spawn_radius: RESPAWN_RADIUS,
+        spawn_dim: OVERWORLD,
+        arrivals: [],
+        places: mcitem.Rand.legacy(rules.seed),
+        sines: mcphys.SinTable.new(),
+        touch: mcphys.CollisionScratch.new(),
+        rules: rules.clone(),
+        time: 0,
+        ticks: 0,
+        empty_ticks: 0,
+        sky: sky.clone(),
+        spare: .None,
+        track_kinds: TrackKinds.load(data),
+        scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// Where the player of connection `conn` is in `players`.
+pub fn Game.find(g: Game, conn: u64) -> Option<u64> {
+    g.index.get_cloned(conn)
+}
+
+/// PLUG POINT: a player finished configuration. `g.players[i]` is new and has received nothing.
+pub fn Game.on_join(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    g.place(w, i)
+}
+
+/// PLUG POINT: a play packet from `g.players[i]`. Keep-alives are handled already.
+pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerbound) needs { std.sys.Clock } {
+    if g.players[i].dropped || (g.players[i].trip.away && !for_the_absent(packet)) { return }
+    match packet {
+        .ChatCommand(c) => g.take_command(w, i, c.command),
+        .ChatCommandSigned(c) => g.take_signed_command(w, i, c),
+        .CommandSuggestion(s) => g.take_suggestion_request(i, s.clone()),
+        .Chat(c) => g.take_chat(w, i, c),
+        .ChatAck(a) => g.take_chat_ack(w, i, a.offset),
+        .ChatSessionUpdate(s) => g.take_chat_session(w, i, s.session),
+        .ClientInformation(info) => g.take_client_information(i, info),
+        .MovePlayerPos(m) => g.move_player(w, i, .Some((m.x, m.y, m.z)), .None, m.flags),
+        .MovePlayerPosRot(m) => g.move_player(w, i, .Some((m.x, m.y, m.z)), .Some((m.y_rot, m.x_rot)), m.flags),
+        .MovePlayerRot(m) => g.move_player(w, i, .None, .Some((m.y_rot, m.x_rot)), m.flags),
+        .MovePlayerStatusOnly(m) => g.move_player(w, i, .None, .None, m.flags),
+        .AcceptTeleportation(a) => g.accept_teleport(w, i, a),
+        .ClientTickEnd(_) => g.players[i].motion.had_position = false,
+        .PlayerAction(a) => g.take_player_action(w, i, a),
+        .UseItemOn(u) => g.take_use_item_on(w, i, u),
+        .UseItem(u) => g.take_use_item(w, i, u),
+        .Punch(_) => g.take_punch(i),
+        .SetCarriedItem(s) => g.take_carried_slot(w, i, s.slot),
+        .SetCreativeModeSlot(s) => g.take_creative_slot(w, i, s),
+        .ContainerClick(c) => g.take_container_click(i, c),
+        .ContainerClose(_) => g.take_container_close(i),
+        .PlaceRecipe(p) => g.take_place_recipe(i, p),
+        .RecipeBookChangeSettings(s) => g.take_book_settings(i, s),
+        .RecipeBookSeenRecipe(s) => g.take_seen_recipe(i, s.recipe),
+        .PickItemFromBlock(a) => g.take_pick_block(i, a),
+        .PlayerInput(p) => if g.players[i].is_loaded() { g.players[i].sneaking = (p.flags & 32) != 0 },
+        .PlayerAbilities(a) => g.players[i].flying = (a.flags & mcplay.ABILITY_FLYING) != 0 && (g.players[i].is_creative() || g.players[i].is_spectator()),
+        .PlayerLoaded(_) => g.players[i].motion.load_timer = 0,
+        .ChunkBatchReceived(b) => g.players[i].sender.acknowledge_batch(b.desired_chunks_per_tick),
+        .ClientCommand(c) => if c.action == 0 { g.respawn(i) },
+        .PingRequest(p) => {
+            g.players[i].out.begin(mcplay.ID_PONG_RESPONSE)
+            mcwire.write_i64(mut g.players[i].out.bytes, p.time)
+            g.players[i].out.finish()
+        },
+        _ => {},
+    }
+}
+
+/// PLUG POINT: `g.players[i]` is gone and is removed right after. What it still had to receive is lost.
+pub fn Game.on_leave(mut g: Game, w: Wires, i: u64, reason: str) needs { std.sys.Clock } {
+    g.leave_world(w, i)
+}
+
+/// One tick: what the network brought, keep-alives, then every player's packets to the net thread.
+pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
+    g.now_ms = now_ms
+    g.wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    if w.keys.try_recv() is .Ok(keys) {
+        g.service_keys = keys
+        let _ = w.tell_net(.SecureChat { enforced: g.enforces_secure_chat() })
+    }
+    for _ in 0..EVENT_QUEUE {
+        let .Ok(ev) = w.events.try_recv() else { break }
+        g.take(w, ev)
+    }
+    if g.is_paused(w) {
+        g.flush(w)
+        return
+    }
+    // `tickChildren`: the clocks, the time for the players, then the level.
+    g.ticks += 1
+    let _ = g.visit(OVERWORLD)
+    g.tick_functions(w)
+    g.sky.advance_time = g.level.w.rules.on(GR_ADVANCE_TIME)
+    g.sky.advance_weather = g.level.w.rules.on(GR_ADVANCE_WEATHER)
+    g.sky.clocks.tick(g.sky.advance_time)
+    if g.ticks % 20 == 0 { g.sync_time() }
+    g.time += 1
+    g.run_scheduled_functions(w)
+    g.sort_answers(w)
+    // Asks for the chunks new players may stand in, so that those that need no making are there at once.
+    let _ = g.visit(g.spawn_dim)
+    g.let_in(w)
+    for dim in 0u8..g.level_count() {
+        if g.sleeps(dim) { continue }
+        let _ = g.visit(dim)
+        let change = g.sky.tick()
+        for p in mut g.players { if p.dim == dim { p.out.weather_change(g.sky.weather, change) } }
+        g.chunks.centers.clear()
+        for p in g.players { if p.is_in(dim) { g.chunks.centers.push(p.chunk) } }
+        g.tick_level(w)
+        if dim == g.spawn_dim { g.let_in(w) }
+        g.log_faults(w)
+        g.send_chunks()
+        for i in 0..g.players.len() { if g.players[i].dim == dim { g.tick_hands(i) } }
+        g.track_entities()
+    }
+    g.travel()
+    for i in 0..g.players.len() { g.tick_movement(w, i) }
+    for i in 0..g.players.len() { g.keep_alive(w, i) }
+    for p in mut g.players {
+        p.chat.messages.tick()
+        p.chat.commands.tick()
+    }
+    g.flush(w)
+}
+
+/// `ServerLevel.tick`, in vanilla's order; the lines `HOOK` are where parts that are still to come go.
+priv fn Game.tick_level(mut g: Game, w: Wires) {
+    g.level.w.time = g.time
+    let _ = g.level.w.border.tick()
+    g.level.w.darken = g.sky.darken
+    g.level.w.raining = g.sky.weather.is_raining()
+    g.level.w.difficulty = g.rules.difficulty
+    g.level.w.climate.begin(g.sky.clocks, g.sky.weather)
+    g.level.w.people.clear()
+    for p in g.players { if p.is_in(g.dim) && !p.is_spectator() { g.level.w.people.push((p.at.x, p.at.y, p.at.z)) } }
+    g.look_around()
+    // `handlingTick`: until the block events are over.
+    g.level.w.ticking = true
+    run_scheduled(mut g.level, g.data, g.chunks.simulated)
+    // HOOK: raids.
+    g.send_effects()
+    // `ServerChunkCache.tick`: tickets and chunks, mobs that spawn (HOOK), then random ticks.
+    g.chunks.update(w, mut g.level)
+    for i in 0..g.level.w.cells.all.len() {
+        if g.chunks.simulated.contains(g.level.w.cells.all[i].key) { run_random(mut g.level, i) }
+    }
+    g.send_effects()
+    g.send_changes()
+    // What these change is told in the next tick.
+    run_events(mut g.level, g.data, g.chunks.simulated)
+    g.level.w.ticking = false
+    g.send_effects()
+    if g.goes_on() {
+        // `entityTickList.forEach`; players tick with their connections.
+        g.tick_entities()
+        run_tiles(mut g.level, g.data, mut g.chunks.simulated)
+    }
+    g.pay_out()
+    g.send_effects()
+}
+
+/// The part of `ServerPlayer.tick` about blocks and items; then the listener acknowledges block changes.
+priv fn Game.tick_hands(mut g: Game, i: u64) {
+    if g.players[i].dropped { return }
+    g.answer_suggestions(i)
+    g.tick_digging(i)
+    g.send_effects()
+    g.sync_menu(i)
+    g.players[i].swing.tick()
+    g.show_equipment(i)
+    let ack = g.players[i].ack
+    if ack < 0 { return }
+    g.players[i].ack = -1
+    g.players[i].out.begin(mcplay.ID_BLOCK_CHANGED_ACK)
+    mcplay.encode_block_changed_ack(mut g.players[i].out.bytes, ack)
+    g.players[i].out.finish()
+}
+
+fn new_items(mode: i32) -> mcitem.PlayerItems {
+    let items = mcitem.PlayerItems.new()
+    items.creative = mode == 1
+    items.may_build = mode < 2
+    items
+}
+
+/// `pause-when-empty-seconds`: whether nobody has been here for so long that the world stands still.
+priv fn Game.is_paused(mut g: Game, w: Wires) -> bool needs { std.sys.Clock } {
+    if g.rules.pause_ticks <= 0 { return false }
+    if !g.players.is_empty() || !g.arrivals.is_empty() {
+        g.empty_ticks = 0
+        return false
+    }
+    g.empty_ticks += 1
+    if g.empty_ticks == g.rules.pause_ticks { w.log("Server empty for ${g.rules.pause_ticks / 20} seconds, pausing") }
+    g.empty_ticks >= g.rules.pause_ticks
+}
+
+/// Puts a player into the world at `at`.
+pub fn Game.enter(mut g: Game, w: Wires, move info: JoinInfo, at: Place) needs { std.sys.Clock } {
+    let i = g.players.len()
+    g.index.insert(info.conn, i)
+    let body = g.level.w.life.join(info.profile.id, at, .None)
+    g.players.push(Player {
+        trip: Trip {},
+        dim: g.dim,
+        conn: info.conn,
+        profile: info.profile,
+        info: info.info,
+        latency_ms: info.latency_ms,
+        out: Outbox.new(),
+        alive_ms: g.now_ms,
+        alive_pending: false,
+        transferred: info.transferred,
+        ip: info.ip,
+        name_nbt: display_name(info.profile).to_nbt_bytes() catch { mctext.Error { .. } => Vec.new() },
+        chat: PlayerChat.new(g.rules),
+        dropped: false,
+        entity: g.level.w.life.number(body),
+        body,
+        at,
+        motion: Listener.new(),
+        mover: new_mover(at, g.rules.game_mode == 3),
+        sender: mcticket.ChunkSender.new(false),
+        view: mcticket.ChunkTracking.new(),
+        chunk: 0,
+        mode: g.rules.game_mode,
+        sneaking: false,
+        flying: g.rules.game_mode == 3,
+        items: new_items(g.rules.game_mode),
+        menu: mcitem.Menu.new(.Inventory, 0),
+        worn: Vec.filled(WORN_CELLS.len(), mcslot.ItemStack.empty()),
+        dig: Dig.new(),
+        swing: Swing.new(),
+        ack: -1,
+        asked: .None,
+        looked_from: (at.x, at.z, -1),
+        look_again: true,
+    })
+    g.on_join(w, i)
+}
+
+fn Game.take(mut g: Game, w: Wires, move ev: NetEvent) needs { std.sys.Clock } {
+    match move ev {
+        .Joined(info) => g.arrive(info),
+        .Packet(d) => {
+            let .Some(i) = g.find(d.conn) else {
+                g.take_early(w, d)
+                return
+            }
+            if d.packet is .KeepAlive(k) {
+                g.alive(w, i, k.challenge, d.at_ms)
+            } else {
+                let _ = g.visit(g.players[i].dim)
+                g.on_packet(w, i, d.packet)
+                g.send_effects()
+            }
+        },
+        .Left { conn, reason } => {
+            let _ = g.visit(g.spawn_dim)
+            if g.give_up_arrival(conn) { return }
+            let .Some(i) = g.find(conn) else { return }
+            let _ = g.visit(g.players[i].dim)
+            g.on_leave(w, i, reason)
+            let _ = g.index.remove(conn)
+            let _ = g.players.swap_remove(i) catch { std.NotFound => return }
+            if i < g.players.len() { g.index.insert(g.players[i].conn, i) }
+        },
+        .Console { line } => {
+            let _ = g.visit(OVERWORLD)
+            g.console_command(w, line)
+        },
+        .Rcon { client, request, line } => {
+            let _ = g.visit(OVERWORLD)
+            g.rcon_command(w, client, request, line)
+        },
+        .WhitelistRead(list) => g.take_whitelist(w, list),
+    }
+}
+
+/// `ServerCommonPacketListenerImpl.keepConnectionAlive`.
+priv fn Game.keep_alive(mut g: Game, w: Wires, i: u64) {
+    if g.players[i].dropped { return }
+    if g.now_ms < g.players[i].alive_ms + KEEPALIVE_MS { return }
+    if g.players[i].alive_pending {
+        g.drop_player(w, i, "disconnect.timeout")
+        return
+    }
+    g.players[i].alive_pending = true
+    g.players[i].alive_ms = g.now_ms
+    g.players[i].out.begin(mcdata.PACKET_PLAY_CLIENTBOUND_KEEP_ALIVE.to_i32())
+    mcwire.write_i64(mut g.players[i].out.bytes, g.now_ms.to_i64())
+    g.players[i].out.finish()
+}
+
+/// `handleKeepAlive`: an answer nobody asked for, or a wrong one, ends the connection.
+priv fn Game.alive(mut g: Game, w: Wires, i: u64, challenge: i64, at_ms: u64) {
+    if g.players[i].alive_pending && challenge == g.players[i].alive_ms.to_i64() {
+        g.players[i].alive_pending = false
+        g.players[i].latency_ms = average_latency(g.players[i].latency_ms, at_ms.saturating_sub(g.players[i].alive_ms))
+    } else {
+        g.drop_player(w, i, "disconnect.timeout")
+    }
+}
+
+/// Disconnects `g.players[i]` with a translated message and ignores what still arrives from them.
+pub fn Game.drop_player(mut g: Game, w: Wires, i: u64, key: str) {
+    g.drop_with(w, i, mctext.Component.translatable(key, []))
+}
+
+/// The same with any message. What was sent to the player before still reaches them.
+pub fn Game.drop_with(mut g: Game, w: Wires, i: u64, move message: mctext.Component) {
+    if g.players[i].dropped { return }
+    g.players[i].dropped = true
+    let packets = std.mem.take(mut g.players[i].out.bytes)
+    // A closed queue means the server stops, which disconnects everybody anyway.
+    let _ = w.tell_net(.Batch { conn: g.players[i].conn, packets })
+    let _ = w.tell_net(.Kick { conn: g.players[i].conn, message })
+}
+
+/// Hands every player's packets to the net thread, which is woken once.
+priv fn Game.flush(mut g: Game, w: Wires) {
+    let any: bool = false
+    for p in mut g.players {
+        if p.dropped { p.out.bytes.clear() }
+        if p.out.bytes.is_empty() { continue }
+        any = true
+        let packets = std.mem.take(mut p.out.bytes)
+        let _ = w.tell_net(.Batch { conn: p.conn, packets })
+    }
+    if any || w.commands.len() > 0 { w.waker.wake() }
+}

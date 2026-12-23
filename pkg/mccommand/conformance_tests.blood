@@ -1,0 +1,583 @@
+// Conformance against vanilla 26.4.1 recorded answers (BMC_GOLDENS/command_parse.jsonl,
+// pre-sharded by fixtures/gen_conformance.py into $BMC_FIXTURES/mccommand).
+namespace mccommand
+
+fn esc_tsv(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\t' { out = "${out}\\t" }
+        else if b == '\n' { out = "${out}\\n" }
+        else if b == '\r' { out = "${out}\\r" }
+        else if b == '\\' { out = "${out}\\\\" }
+        else { out = "${out}${s[i..i + 1]}" }
+    }
+    out
+}
+
+fn tsv_unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) != '\\' { i += 1; continue }
+        out.push(s[from..i])
+        let n = s.byte(i + 1)
+        out.push(if n == 't' { "\t" } else if n == 'n' { "\n" } else if n == 'r' { "\r" } else { "\\" })
+        i += 2
+        from = i
+    }
+    out.push(s[from..])
+    out
+}
+
+fn parse_u(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+fn parse_i(s: str) -> i64 {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+fn parse_f(s: str) -> f64 {
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => 0.0,
+    }
+}
+
+fn load_tree(dir: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let t = Tree.new()
+    let text = std.sys.Fs.read_text("${dir}/tree.tsv")?
+    let first = true
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        let id = parse_u(cols[0]).to_u32()
+        let parent = parse_i(cols[1])
+        let kind = parse_u(cols[2])
+        let name = tsv_unescape(cols[3])
+        if first {
+            first = false
+            if id == 0 {
+                t.nodes[0].name = name
+                t.nodes[0].executable = parse_u(cols[4]) != 0
+                t.nodes[0].permission = parse_u(cols[5]).to_u8()
+                continue
+            }
+        }
+        let n = if kind == 1 {
+            t.literal(parent.to_u32(), name)
+        } else {
+            let pid = parse_u(cols[7]).to_u32()
+            let spec = arg_spec(.Bool)
+            match arg_kind_from_id(pid) {
+                .Some(k) => { spec = arg_spec(k) }
+                .None => {}
+            }
+            spec.has_min = parse_u(cols[8]) != 0
+            spec.has_max = parse_u(cols[9]) != 0
+            spec.min_i = parse_i(cols[10])
+            spec.max_i = parse_i(cols[11])
+            spec.min_f = parse_f(cols[12])
+            spec.max_f = parse_f(cols[13])
+            spec.tmin = parse_i(cols[14]).to_i32()
+            spec.tmax = parse_i(cols[15]).to_i32()
+            spec.entity_flags = parse_u(cols[16]).to_u8()
+            spec.score_flags = parse_u(cols[17]).to_u8()
+            spec.registry = tsv_unescape(cols[18])
+            spec.context = parse_i(cols[19]).to_i32()
+            spec.pattern = tsv_unescape(cols[20])
+            spec.center = parse_u(cols[21]) != 0
+            spec.suggestion = parse_i(cols[22]).to_i8()
+            let node = t.argument(parent.to_u32(), name, spec)
+            if cols[23].len() > 0 {
+                let lits = cols[23].split(",")
+                t.nodes[node].suggestion_literals = lits
+            }
+            node
+        }
+        t.nodes[n].executable = parse_u(cols[4]) != 0
+        t.nodes[n].permission = parse_u(cols[5]).to_u8()
+        t.nodes[n].redirect = parse_i(cols[6]).to_i32()
+    }
+    t
+}
+
+fn contexts_text(t: Tree, r: ParseResult) -> str {
+    let out = ""
+    for i in 0..r.contexts.len() {
+        let c = r.contexts[i]
+        if i > 0 { out.push(";") }
+        out.push(if c.command { "1|" } else { "0|" })
+        // Every node read, then the arguments among them.
+        for only_args in [false, true] {
+            if only_args { out.push("|") }
+            let first = true
+            for j in c.first_step..c.first_step + c.step_count {
+                let st = r.steps[j]
+                if only_args && !st.has_arg { continue }
+                if !first { out.push("~") }
+                first = false
+                out.push("${t.nodes[st.node].name},${st.start},${st.end}")
+            }
+        }
+    }
+    out
+}
+
+priv struct TestLookup {
+    resources: std.Map<str, bool>,
+    tags: std.Map<str, bool>,
+    props: std.Map<str, bool>,
+    propvals: std.Map<str, bool>,
+}
+
+fn TestLookup.empty() -> TestLookup {
+    TestLookup {
+        resources: std.Map.new<str, bool>()
+        tags: std.Map.new<str, bool>()
+        props: std.Map.new<str, bool>()
+        propvals: std.Map.new<str, bool>()
+    }
+}
+
+fn load_lookup(dir: str) -> TestLookup needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lk = TestLookup.empty()
+    let rtext = std.sys.Fs.read_text("${dir}/resources.tsv")?
+    for line in rtext.lines() {
+        if line.is_empty() { continue }
+        let c = line.split("\t")
+        lk.resources.put("${c[0]}\t${c[2]}", true)
+    }
+    let ttext = std.sys.Fs.read_text("${dir}/tags.tsv")?
+    for line in ttext.lines() {
+        if line.is_empty() { continue }
+        let c = line.split("\t")
+        lk.tags.put("${c[0]}\t${c[2]}", true)
+    }
+    let ptext = std.sys.Fs.read_text("${dir}/blockprops.tsv")?
+    for line in ptext.lines() {
+        if line.is_empty() { continue }
+        let c = line.split("\t")
+        lk.props.put("${c[0]}\t${c[1]}", true)
+        lk.propvals.put("${c[0]}\t${c[1]}\t${c[2]}", true)
+    }
+    lk
+}
+
+impl RegistryLookup for TestLookup {
+    fn has_resource(s: TestLookup, registry: str, id: str) -> bool {
+        s.resources.contains_str("${registry}\t${id}")
+    }
+    fn has_tag(s: TestLookup, registry: str, id: str) -> bool {
+        // Vanilla's command validation context treats every tag as present (Calcite read_resource_or_tag).
+        true
+    }
+    fn has_property(s: TestLookup, registry: str, id: str, property: str) -> bool {
+        s.props.contains_str("${id}\t${property}")
+    }
+    fn property_valid(s: TestLookup, registry: str, id: str, property: str, value: str) -> bool {
+        s.propvals.contains_str("${id}\t${property}\t${value}")
+    }
+    fn component_problem(s: TestLookup, component: str, value: mcnbt.Tag) -> Option<str> {
+        let .Some(id) = mcslot.component_id(component) else { return .Some("mcslot has no $component") }
+        match mcslot.Component.from_nbt_with(id, value, { registry, tag => s.has_tag(registry, tag) }) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+    }
+    fn component_patch_problem(s: TestLookup, patch: mcnbt.Tag) -> Option<str> {
+        match mcslot.ComponentPatch.from_nbt_with(patch, { registry, tag => s.has_tag(registry, tag) }) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+    }
+    fn text_components(s: TestLookup, given: mctext.Given) -> mctext.PatchRead { slot_components(given, { registry, tag => s.has_tag(registry, tag) }) }
+}
+
+/// An item's components in text, by the item package.
+fn slot_components(given: mctext.Given, has_tag: (str, str) -> bool) -> mctext.PatchRead {
+    let read = match given {
+        .Json(v) => mcslot.ComponentPatch.from_json_with(v, has_tag),
+        .Nbt(t) => mcslot.ComponentPatch.from_nbt_with(mctext.tag_to_mcnbt(t), has_tag),
+    }
+    match move read {
+        .Ok(patch) => mctext.PatchRead { value: patch_tag(patch), error: .None },
+        .Err(e) => mctext.PatchRead { value: if e.partial is .Some(p) { patch_tag(p) } else { .None }, error: .Some(e.message.clone()) },
+    }
+}
+
+priv fn patch_tag(p: mcslot.ComponentPatch) -> Option<mctext.Tag> {
+    match p.to_nbt() { .Ok(t) => .Some(mctext.Tag.from_mcnbt(t)), .Err(_) => .None }
+}
+
+/// The world of the generator: every tag exists, and items are the item package's.
+@derive(Copy)
+struct ItemText {}
+
+impl mctext.Lookup for ItemText {
+    fn dialog_tag(l: ItemText, id: str) -> bool { true }
+    fn item_components(l: ItemText, given: mctext.Given) -> mctext.PatchRead { slot_components(given, { _, _ => true }) }
+    fn item_components_json(l: ItemText, components: mctext.Tag) -> mctext.Json {
+        match mcslot.ComponentPatch.from_nbt_with(mctext.tag_to_mcnbt(components), { _, _ => true }) {
+            .Ok(p) => match p.to_json() { .Ok(j) => j, .Err(_) => mctext.Json.Null },
+            .Err(_) => mctext.Json.Null,
+        }
+    }
+}
+
+priv struct ConformanceStats {
+    fixed: u64,
+    unlisted: u64,
+    cats: Vec<str>,
+    passed: Vec<u64>,
+    total: Vec<u64>,
+    failed: Vec<u64>,
+}
+
+fn stat_record(mut st: ConformanceStats, cat: str, ok: bool) {
+    let idx: i64 = -1
+    for i in 0..st.cats.len() {
+        if st.cats[i] == cat {
+            idx = i.to_i64()
+        }
+    }
+    if idx < 0 {
+        st.cats.push(cat.clone())
+        st.passed.push(0)
+        st.total.push(0)
+        st.failed.push(0)
+        idx = (st.cats.len() - 1).to_i64()
+    }
+    let k = idx.to_u64()
+    st.total[k] = st.total[k] + 1
+    if ok {
+        st.passed[k] = st.passed[k] + 1
+    } else {
+        st.failed[k] = st.failed[k] + 1
+    }
+}
+
+fn compare_case(t: Tree, r: ParseResult, input: str, success: bool, cursor: u64,
+    ecursor: i64, key: str, argc: u64, pargs: Vec<str>, contexts: str) -> str {
+    if r.ok != success {
+        return "ok got=${r.ok} want=$success "
+    }
+    if r.cursor != cursor {
+        return "cursor got=${r.cursor} want=$cursor "
+    }
+    if !success {
+        if r.error.key != key {
+            return "key got=${r.error.key} want=$key "
+        }
+        let want_cur: u64 = if ecursor < 0 { CURSOR_NOWHERE } else { ecursor.to_u64() }
+        if r.error.cursor != want_cur {
+            return "ecursor got=${r.error.cursor} want=$want_cur "
+        }
+        if r.error.argc.to_u64() != argc {
+            return "argc got=${r.error.argc} want=$argc "
+        }
+        let got_args: Vec<str> = [r.error.arg0.clone(), r.error.arg1.clone(), r.error.arg2.clone(), r.error.arg3.clone()]
+        for i in 0..4 {
+            if got_args[i] != pargs[i] {
+                return "arg$i got='${got_args[i]}' want='${pargs[i]}' "
+            }
+        }
+    }
+    let got_ctx = contexts_text(t, r)
+    if got_ctx != contexts {
+        return "contexts got='$got_ctx' want='$contexts' "
+    }
+    ""
+}
+
+/// The cases that may still fail, by id, with the reason: `id TAB category TAB reason`, `#` comments.
+priv const KNOWN_FAILURES: str = "pkg/mccommand/fixtures/known_failures.txt"
+
+/// How many cases vanilla's recorded answers hold, and over how many files they are spread.
+priv const RECORDED_CASES: u64 = 74813
+priv const SHARDS: u64 = 16
+
+fn known_failures() -> std.Map<str, bool> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let known: std.Map<str, bool> = std.Map.new<str, bool>()
+    let text = std.sys.Fs.read_text(KNOWN_FAILURES)?
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split("\t")
+        // Every entry says which case it is and what it waits for.
+        assert parts.len() == 3 && parts[2].len() > 0
+        assert !known.contains_str("${parts[0]}\t${parts[1]}")
+        known.put("${parts[0]}\t${parts[1]}", true)
+    }
+    known
+}
+
+/// The directory of the tree, the tables and the shards.
+fn conformance_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if fixture_path("shards")? is .None { return .None }
+    .Some("${recorded_dir("BMC_FIXTURES", "fixtures")}/mccommand")
+}
+
+fn run_shard(shard: u64, show: bool) -> ConformanceStats needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = ConformanceStats { fixed: 0, unlisted: 0, cats: [], passed: [], total: [], failed: [] }
+    let .Some(dir) = conformance_dir()? else { return st }
+    let t = load_tree(dir)?
+    let lookup = load_lookup(dir)?
+    let known = known_failures()?
+    let text = std.sys.Fs.read_text("${dir}/shards/shard_${shard}.tsv")?
+    let dump = ""
+    let dump_dir = std.sys.Env.var_non_empty("MCCOMMAND_CONFORMANCE_DUMP") ?? ""
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        let cat = tsv_unescape(cols[0])
+        let id = tsv_unescape(cols[1])
+        let level = parse_u(cols[2]).to_u8()
+        let input = tsv_unescape(cols[3])
+        let cursor = parse_u(cols[4])
+        let ecursor = parse_i(cols[5])
+        let success = parse_u(cols[6]) != 0
+        let key = tsv_unescape(cols[7])
+        let argc = parse_u(cols[8])
+        let pargs: Vec<str> = [
+            tsv_unescape(cols[9]), tsv_unescape(cols[10]),
+            tsv_unescape(cols[11]), tsv_unescape(cols[12])
+        ]
+        let contexts = cols[13]
+        let r = t.parse_for_with_lookup(input, level, lookup)
+        let diff = compare_case(t, r, input, success, cursor, ecursor, key, argc, pargs, contexts)
+        let ok = diff == ""
+        stat_record(mut st, cat, ok)
+        if ok && known.contains_str("${id}\t${cat}") {
+            st.fixed += 1
+            if st.fixed <= 20 {
+                let _ = dbg("KNOWN FIXED $id ($cat) now passes: remove it from known_failures.txt")
+            }
+        }
+        if !ok && !known.contains_str("${id}\t${cat}") {
+            st.unlisted += 1
+        }
+        if !ok && show {
+            if st.failed[st.failed.len() - 1] <= 25 {
+                dbg("MISMATCH $id input='$input' lvl=$level: $diff")
+            }
+        }
+        if !ok && dump_dir.len() > 0 {
+            dump = "${dump}${id}\t${esc_tsv(input)}\t${esc_tsv(diff)}\t${cat}\n"
+        }
+    }
+    if dump_dir.len() > 0 {
+        let _ = std.sys.Fs.write_atomic("${dump_dir}/shard_${shard}.tsv", dump)?
+    }
+    st
+}
+
+fn run_shard_report(shard: u64) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = run_shard(shard, true)?
+    if conformance_dir()? is .None { return }
+    let total: u64 = 0
+    let passed: u64 = 0
+    for i in 0..st.cats.len() {
+        total += st.total[i]
+        passed += st.passed[i]
+        let rule = if st.failed[i] == 0 { "pass" } else { "FAIL" }
+        dbg("shard $shard category ${st.cats[i]}: ${st.passed[i]}/${st.total[i]} $rule")
+    }
+    dbg("shard $shard total: $passed/$total")
+    // Every recorded case ran: they are dealt out in turn.
+    assert total == (RECORDED_CASES + SHARDS - 1 - shard) / SHARDS
+    // The gate: a mismatch that is not listed fails, and so does a listed case that passes.
+    if st.unlisted > 0 {
+        let n = st.unlisted
+        let _ = dbg("shard $shard: ${n} unlisted mismatch(es); not in $KNOWN_FAILURES")
+        assert n == 0
+    }
+    if st.fixed > 0 {
+        let n = st.fixed
+        let _ = dbg("shard $shard: ${n} listed case(s) now pass; shrink known_failures.txt")
+        assert n == 0
+    }
+}
+
+test "every known failure is a recorded case" {
+    provide { std.sys.Host } {
+        let .Some(dir) = conformance_dir()? else { return }
+        let known = known_failures()?
+        let found: u64 = 0
+        for shard in 0..SHARDS {
+            let text = std.sys.Fs.read_text("$dir/shards/shard_${shard}.tsv")?
+            for line in text.lines() {
+                let cols = line.splitn("\t", 3)
+                if cols.len() == 3 && known.contains_str("${tsv_unescape(cols[1])}\t${tsv_unescape(cols[0])}") { found += 1 }
+            }
+        }
+        assert found == known.len()
+    }
+}
+
+test "conformance shard 0" {
+    provide { std.sys.Host } { run_shard_report(0)? }
+}
+test "conformance shard 1" {
+    provide { std.sys.Host } { run_shard_report(1)? }
+}
+test "conformance shard 2" {
+    provide { std.sys.Host } { run_shard_report(2)? }
+}
+test "conformance shard 3" {
+    provide { std.sys.Host } { run_shard_report(3)? }
+}
+test "conformance shard 4" {
+    provide { std.sys.Host } { run_shard_report(4)? }
+}
+test "conformance shard 5" {
+    provide { std.sys.Host } { run_shard_report(5)? }
+}
+test "conformance shard 6" {
+    provide { std.sys.Host } { run_shard_report(6)? }
+}
+test "conformance shard 7" {
+    provide { std.sys.Host } { run_shard_report(7)? }
+}
+test "conformance shard 8" {
+    provide { std.sys.Host } { run_shard_report(8)? }
+}
+test "conformance shard 9" {
+    provide { std.sys.Host } { run_shard_report(9)? }
+}
+test "conformance shard 10" {
+    provide { std.sys.Host } { run_shard_report(10)? }
+}
+test "conformance shard 11" {
+    provide { std.sys.Host } { run_shard_report(11)? }
+}
+test "conformance shard 12" {
+    provide { std.sys.Host } { run_shard_report(12)? }
+}
+test "conformance shard 13" {
+    provide { std.sys.Host } { run_shard_report(13)? }
+}
+test "conformance shard 14" {
+    provide { std.sys.Host } { run_shard_report(14)? }
+}
+test "conformance shard 15" {
+    provide { std.sys.Host } { run_shard_report(15)? }
+}
+
+test "utf16 cursors, errors and suggestions" {
+    // 'é' is one UTF-16 unit, the emoji two: positions are in UTF-16 code units, not bytes.
+    let t = Tree.new()
+    let say = t.literal(0, "say")
+    let msg = t.argument(say, "message", quoted_string_spec())
+    t.executable(msg, 1)
+    let ok = t.parse("say \"héllo😀\"")
+    assert ok.ok && ok.cursor == 13
+    assert ok.steps[1].start == 4 && ok.steps[1].end == 13
+    let err = t.parse("say \"héllo😀\" x")
+    assert !err.ok && err.error.key == "command.unknown.argument"
+    assert err.cursor == 14 && err.error.cursor == 14
+
+    // Greedy argument after an accented word keeps UTF-16 offsets.
+    let t2 = Tree.new()
+    let lit = t2.literal(0, "msg")
+    let body = t2.argument(lit, "body", greedy_string_spec())
+    t2.executable(body, 2)
+    let r2 = t2.parse("msg 😀 é ok")
+    assert r2.ok && r2.cursor == 11
+    assert r2.steps[1].start == 4 && r2.steps[1].end == 11
+
+    // Errors after a multibyte argument report the UTF-16 unit position.
+    let t3 = Tree.new()
+    let go = t3.literal(0, "go")
+    let name = t3.argument(go, "name", word_spec())
+    let num = t3.argument(name, "n", arg_spec(.Integer))
+    t3.executable(num, 3)
+    let r3 = t3.parse("go é x")
+    assert !r3.ok && r3.error.key == "command.expected.separator"
+    assert r3.error.cursor == 3
+    let t4 = Tree.new()
+    let go4 = t4.literal(0, "go")
+    let i4 = t4.argument(go4, "i", arg_spec(.Integer))
+    t4.executable(i4, 4)
+    let r4 = t4.parse("go 1é")
+    assert !r4.ok && r4.error.key == "command.expected.separator"
+    assert r4.error.cursor == 4
+    let t5 = Tree.new()
+    let say5 = t5.literal(0, "say")
+    let n5 = t5.argument(say5, "n", arg_spec(.Integer))
+    t5.executable(n5, 5)
+    let r5 = t5.parse("say é😀 12x")
+    assert !r5.ok && r5.error.key == "parsing.int.expected"
+    assert r5.error.cursor == 4
+    let t6 = Tree.new()
+    let say6 = t6.literal(0, "say")
+    let g6 = t6.argument(say6, "g", greedy_string_spec())
+    t6.executable(g6, 6)
+    let r6 = t6.parse("say é😀 12")
+    assert r6.ok && r6.steps[1].end == 10
+
+    // Suggestion ranges are UTF-16 units too.
+    let t7 = Tree.new()
+    let go7 = t7.literal(0, "go")
+    let s7 = t7.argument(go7, "s", arg_spec(.QuotedString))
+    let d7 = t7.literal(s7, "dzen")
+    t7.executable(d7, 7)
+    let sg = t7.suggest("go \"😀é\" dz", 11)
+    assert sg.items.len() == 1 && sg.start == 9 && sg.end == 11
+    // Brigadier's `Suggestions.EMPTY`.
+    let sg2 = t2.suggest("msg 😀é", 7)
+    assert sg2.items.is_empty() && sg2.start == 0 && sg2.end == 0
+}
+
+test "snbt errors carry vanilla keys and positions" {
+    // Unknown compound key at an invalid start: `literal.incorrect` at the quote position.
+    assert_err(arg_spec(.NbtCompoundTag), "{NoAI:1b,exp\"osion:6}", "argument.literal.incorrect")
+    match parse_single(arg_spec(.NbtCompoundTag), "{NoAI:1b,exp\"osion:6}") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.cursor == 12,
+    }
+    // A bare word as a tag is an unquoted string, not a failure.
+    let bare = assert_ok(arg_spec(.NbtTag), "hello")
+    assert bare is .Raw("hello")
+    // Typed arrays do not take decimals; the message names the fraction sign.
+    match parse_single(arg_spec(.NbtTag), "[I;1,2.5]") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == "argument.literal.incorrect"
+            assert e.cursor == 6
+        },
+    }
+    // A float with a byte suffix: vanilla reports the literal where the suffix starts.
+    match parse_single(arg_spec(.NbtTag), "[1.5b]") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == "argument.literal.incorrect"
+            assert e.cursor == 4
+        },
+    }
+    // Unterminated compounds report the closing literal and the end position.
+    match parse_single(arg_spec(.NbtCompoundTag), "{a:") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == "snbt.parser.expected_unquoted_string"
+            assert e.cursor == 3
+        },
+    }
+    // A selector whose options are not closed is unterminated once its NBT reads.
+    let sel = assert_ok(entity_spec(.Entities), "@e[nbt={Tags:[\"b\"]}]")
+    match sel {
+        .Entity(x) => assert x.has_nbt && x.nbt.value == "{Tags:[\"b\"]}",
+        _ => assert false,
+    }
+    // Non-compound input to a compound argument is rejected with vanilla's key.
+    assert_err(arg_spec(.NbtCompoundTag), "1b", "argument.nbt.expected.compound")
+    let quoted = assert_ok(arg_spec(.NbtCompoundTag), "{a:1} ")
+    assert quoted is .Raw("{a:1}")
+}

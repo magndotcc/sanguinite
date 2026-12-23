@@ -1,0 +1,180 @@
+// Vanilla's terrain, features and structures made in parts: the server stops in between, everything
+// goes to the disk, and the next one goes on. The chunks are those of a server that never stopped.
+namespace mcsave
+
+struct Finished { x: i32, z: i32, nbt: mcnbt.Compound }
+
+fn vanilla_maker(g: Game, dimension: str) -> Option<mcchunk.Maker> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let got: Option<mcchunk.Maker> = try {
+        let pack = mcgen.PackFiles.read_packed(std.sys.Fs.read(fixture("mcgen/mcgen.dat"))?.view_of())?
+        let m = mcchunk.Maker.new(g.d, .Some(mcstruct.load(std.sys.Fs.read(fixture("mcstruct/structures.dat"))?.view_of(), g.d)?))?
+        m.load_features(pack, g.d)?
+        let _ = m.add(pack, g.d, dimension, 20261223)?
+        m
+    }
+    got
+}
+
+fn structures_for(g: Game) -> Structures needs { std.sys.Fs, std.sys.Env } fails { TestFailed } {
+    let bytes = std.sys.Fs.read(fixture("mcstruct/structures.dat")) catch { _ => fail bad("no structures.dat") }
+    let library = mcstruct.load(bytes.view_of(), g.d) catch { _ => fail bad("a bad structures.dat") }
+    Structures.new(library, g.d, 68, 20261223) ?? fail bad("a bad library")
+}
+
+fn generating_worker(ports: mcchunk.Ports, m: mcchunk.Maker, store: view Store, st: Structures, desk: std.sync.Mutex<Desk>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(library) = held_in(m.library) else { return }
+    provide { GeneratorSaves(store, library, st, desk) } { mcchunk.go_on_with_chunks(ports, m, mcchunk.FeatureDecorator.new()) }
+}
+
+/// Makes some columns of chunks, saves the finished ones and what is half-made, and gives the
+/// finished ones as they are saved.
+fn columns(g: Game, m: mcchunk.Maker, store: view Store, st: Structures, dim: u8, from: i32, to: i32, at: i32, side: i32) -> Vec<Finished> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let library: view mcstruct.Library = held_in(m.library) ?? fail bad("no structures")
+    let ports = mcchunk.Ports.new(4)
+    ports.saves = true
+    // As asked, which of two neighbours is decorated first depends on when they were asked for, so a
+    // stop may change it, as it may in vanilla. By rank, a stop must change nothing.
+    ports.limits.as_asked = false
+    let out: Vec<Finished> = []
+    let wrong: str = ""
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { mcchunk.plan_chunks(ports, m) })
+        for _ in 0..4 { tasks.push_linear(fork { own_desk(ports, m, store, st) }) }
+        for x in from..to { for z in at..at + side { if !ports.want(0, x, z, .Full, z.to_u32() & 7) { wrong = "a wish was lost" } } }
+        let w = Worker.new()
+        let lines: Vec<mcanvil.LogLine> = []
+        for _ in 0..(to - from) * side {
+            let .Some(made) = ports.wait() else { break }
+            let mcchunk.Made { x, z, outcome, .. } = move made
+            match move outcome {
+                .Full { chunk, rest } => match move store.made_chunk(library, st, g.d, g.facts.tables(), dim, move chunk, move rest, mut lines) {
+                    .Ok(c) => {
+                        let save = again(g, c)
+                        match (try nbt_of(store.names, mut w, save)) { .Ok(n) => out.push(Finished { x, z, nbt: n.clone() }), .Err(e) => wrong = e.why.clone() }
+                        store.put_chunk(dim, move save)
+                    },
+                    .Err(why) => wrong = why.clone(),
+                },
+                .Failed { why } => wrong = "$x $z: $why",
+                _ => wrong = "$x $z came as saved",
+            }
+        }
+        if !lines.is_empty() { wrong = lines[0].message.clone() }
+        let _ = ports.flush()
+        let _ = ports.wait()
+        ports.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    ports.release()
+    if wrong != "" { fail bad(wrong) }
+    out
+}
+
+fn own_desk(ports: mcchunk.Ports, m: mcchunk.Maker, store: view Store, st: Structures) needs { std.sys.Fs, std.sys.Clock } {
+    let desk = std.sync.Mutex.new(Desk.new())
+    generating_worker(ports, m, store, st, desk)
+    show(std.sync.Mutex.into_inner(move desk).lines, 5)
+}
+
+/// `level` is the dimension's place in `vanilla_levels`; the maker and the store have only that one.
+fn stops_between(format: Format, level: u64, dimension: str, at: i32) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    let m = vanilla_maker(g, dimension) ?? fail bad("no maker: are the fixtures mcgen/mcgen.dat and mcstruct/structures.dat there?")
+    let st = structures_for(g)?
+    let library: view mcstruct.Library = held_in(m.library) ?? fail bad("no structures")
+    let dim: u8 = 0
+    let levels: Vec<LevelSpec> = [vanilla_levels()[level].clone()]
+    let whole = std.r#test.with_temp_dir("mcsave-gen", { dir => with_levels(g, dir, SMALL, levels, { s => columns(g, m, s, st, dim, at, at + 4, at, 4)? })? })?
+    let options = StoreOptions { format, sync: false }
+    let halves: u64 = 0
+    let parts: Vec<Finished> = []
+    std.r#test.with_temp_dir("mcsave-gen", { dir =>
+        for step in 0..4i32 {
+            with_levels(g, dir, options, levels, { s =>
+                for f in columns(g, m, s, st, dim, at + step, at + step + 1, at, 4)? { parts.push(f.clone()) }
+                if step == 0 { halves = s.waiting() - 4 }
+                write_all(s)?
+            })?
+        }
+        // What is finished is as it was, whatever was done beside it.
+        with_levels(g, dir, options, levels, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            for f in parts {
+                match move s.load_chunk(mut w, g.d, g.facts.tables(), dim, f.x, f.z, mut lines) {
+                    .Found(c) => {
+                        let diff = difference(.Compound(f.nbt.clone()), .Compound(nbt_of(s.names, mut w, again(g, c))?), "")
+                        if diff != "" { fail bad("saved chunk ${f.x} ${f.z}: $diff") }
+                    },
+                    _ => fail bad("saved chunk ${f.x} ${f.z} is gone"),
+                }
+            }
+        })?
+    })?
+    assert whole.len() == 16 && parts.len() == 16 && halves > 20
+    let kinds: Vec<u64> = [0, 0, 0]
+    let differ: u64 = 0
+    for a in whole {
+        // What structures save of themselves is what they're made from again.
+        if a.nbt.get("structures") is .Some(.Compound(c)) {
+            let starts = mcstruct.load_starts(library, st.names, c, st.seed)
+            match (try mcstruct.structures_tag(library, starts, mcstruct.load_references(st.names, c, a.x, a.z), a.x, a.z)) {
+                .Ok(t) => {
+                    let diff = difference(.Compound(c.clone()), .Compound(t.clone()), "")
+                    if diff != "" { dbg("structures of ${a.x} ${a.z}: $diff: ${mcnbt.Tag.Compound(c.clone()).to_snbt()}") }
+                },
+                .Err(_) => fail bad("no tag"),
+            }
+        }
+        let found = false
+        for b in parts {
+            if a.x != b.x || a.z != b.z { continue }
+            found = true
+            let diff = difference(.Compound(in_order(a.nbt)), .Compound(in_order(b.nbt)), "")
+            if diff != "" {
+                differ += 1
+                dbg(block_differences(g, a.nbt, b.nbt))
+                dbg("chunk ${a.x} ${a.z}: $diff; sky light:${light_differences(a.nbt, b.nbt)}")
+            }
+        }
+        assert found
+        if a.nbt.get("block_entities") is .Some(.List(l)) { kinds[0] += l.len() }
+        if a.nbt.get("structures") is .Some(.Compound(c)) {
+            if c.get("starts") is .Some(.Compound(x)) { kinds[1] += x.len() }
+            if c.get("References") is .Some(.Compound(x)) { kinds[2] += x.len() }
+        }
+    }
+    if differ != 0 { fail bad("$differ of 16 chunks differ") }
+    let _ = dbg("mcsave generator, $dimension: 16 chunks in 4 runs of the server are those of one, with $halves half-made ones saved after the first; ${kinds[0]} block entities, ${kinds[1]} starts, ${kinds[2]} references")
+}
+
+test "generation goes on after a stop: overworld, vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_between(.Vanilla, 0, "minecraft:overworld", 30)? } }
+test "generation goes on after a stop: overworld, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_between(.Compact, 0, "minecraft:overworld", 30)? } }
+test "generation goes on after a stop: nether, vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_between(.Vanilla, 1, "minecraft:the_nether", 4)? } }
+test "generation goes on after a stop: nether, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_between(.Compact, 1, "minecraft:the_nether", 4)? } }
+
+/// Which blocks two chunks have different, for a person to read.
+fn block_differences(g: Game, a: mcnbt.Compound, b: mcnbt.Compound) -> str {
+    let names = mcanvil.vanilla_names(g.d) ?? return "no names"
+    let lines: Vec<mcanvil.LogLine> = []
+    let sections = (match a.get("sections") { .Some(.List(l)) => l.len(), _ => 0 }).to_i32()
+    let out: str = ""
+    let made: Result<Vec<Option<mcanvil.ChunkNbt>>, mcanvil.ChunkError> = try {
+        [mcanvil.parse_chunk_any_version(names.blocks, names.biomes, names.statuses, names.fluids, mcanvil.int_or(a, "yPos", 0), sections, a, mut lines)?,
+            mcanvil.parse_chunk_any_version(names.blocks, names.biomes, names.statuses, names.fluids, mcanvil.int_or(b, "yPos", 0), sections, b, mut lines)?]
+    }
+    let .Ok(two) = made else { return "unreadable" }
+    let (.Some(p), .Some(q)) = (two[0].clone(), two[1].clone()) else { return "unreadable" }
+    let c = mcanvil.to_mcworld_chunk(p)
+    let e = mcanvil.to_mcworld_chunk(q)
+    let count: u64 = 0
+    for y in c.min_y()..c.min_y() + c.height() { for z in 0..16i32 { for x in 0..16i32 {
+        let u = c.get_block(x, y, z)
+        let v = e.get_block(x, y, z)
+        if u == v { continue }
+        count += 1
+        if count < 9 { out.push(" $x $y $z: ${mcdata.block_name(g.d, mcdata.state_block_id(g.d, u.to_u32()))} and ${mcdata.block_name(g.d, mcdata.state_block_id(g.d, v.to_u32()))};") }
+    } } }
+    "$count blocks:$out"
+}

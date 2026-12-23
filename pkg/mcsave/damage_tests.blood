@@ -1,0 +1,159 @@
+// Broken files: nothing traps, whole chunks stay, and broken bytes are kept before anything is
+// written over them.
+namespace mcsave
+
+const DAMAGE_CHUNKS: i32 = 12
+
+/// Whether some file below `dir` holds `piece`.
+fn kept_somewhere(dir: str, piece: [u8]) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    for e in entries {
+        let path = mcanvil.path_join(dir, e.name)
+        if e.kind is .Dir {
+            if kept_somewhere(path, piece) { return true }
+        } else {
+            let bytes = std.sys.Fs.read(path) catch { _ => continue }
+            if holds(bytes, piece) { return true }
+        }
+    }
+    false
+}
+
+fn holds(bytes: [u8], piece: [u8]) -> bool {
+    if piece.len() > bytes.len() { return false }
+    for i in 0..=bytes.len() - piece.len() {
+        if bytes[i] == piece[0] && std.bytes.eq(bytes[i..i + piece.len()], piece) { return true }
+    }
+    false
+}
+
+struct DamageCount { found: u64, damaged: u64, missing: u64, refused: u64, wrong: u64 }
+
+/// One world: saved, damaged in a random place, read, every chunk saved anew, and read again.
+fn damaged_world(g: Game, format: Format, dir: str, mut seed: u64, mut n: DamageCount) needs { std.sys.Fs, std.sys.Clock } fails { TestFailed, std.sys.IoError } {
+    let options = StoreOptions { format, sync: false }
+    with_store(g, dir, options, { s =>
+        for i in 0..DAMAGE_CHUNKS { s.put_chunk(0, made_up(i, i % 3, 50, FULL)) }
+        write_all(s)?
+    })?
+    let file = "$dir/w/dimensions/minecraft/overworld/region/r.0.0.${if format == .Vanilla { "mca" } else { "mcs" }}"
+    let bytes = std.sys.Fs.read(file)?
+    let whole = bytes.len()
+    // Where the damage is: the tables at the front, or anywhere.
+    let from = if next_random(mut seed) % 3 == 0 { next_random(mut seed) % 9000 } else { next_random(mut seed) % whole }
+    let from = std.num.min(from, whole - 1)
+    match next_random(mut seed) % 4 {
+        0 => bytes.truncate(from),
+        1 => bytes[from] = bytes[from] ^ (1u8 << (next_random(mut seed) % 8).to_u8()),
+        2 => for i in from..std.num.min(from + 1 + next_random(mut seed) % 600, whole) { bytes[i] = next_random(mut seed).to_u8() },
+        _ => for i in from..std.num.min(from + 1 + next_random(mut seed) % 5000, whole) { bytes[i] = 0 },
+    }
+    std.sys.Fs.write(file, bytes)?
+    let lost: Vec<bool> = Vec.filled(DAMAGE_CHUNKS.to_u64(), false)
+    with_store(g, dir, options, { s =>
+        let w = Worker.new()
+        let lines: Vec<mcanvil.LogLine> = []
+        for i in 0..DAMAGE_CHUNKS {
+            let before = lines.len()
+            match move s.load_chunk(mut w, g.d, g.facts.tables(), 0, i, i % 3, mut lines) {
+                .Found(c) => {
+                    // What is found is what was saved, or something was said.
+                    let same = difference(.Compound(nbt_of(s.names, mut w, made_up(i, i % 3, 50, FULL))?), .Compound(nbt_of(s.names, mut w, again(g, c))?), "") == ""
+                    if same { n.found += 1 } else { n.wrong += 1 }
+                    if !same && format == .Compact { fail bad("a changed chunk was found, though mcstore has checksums") }
+                },
+                .Missing => {
+                    n.missing += 1
+                    lost[i.to_u64()] = true
+                },
+                .Damaged { why } => {
+                    n.damaged += 1
+                    lost[i.to_u64()] = true
+                    if why == "" || lines.len() == before { fail bad("nothing was said") }
+                    if !mcanvil.fs_is_dir("$dir/w/dimensions/minecraft/overworld/damaged") { fail bad("no copy of $i: $why") }
+                },
+                .Refused { .. } => n.refused += 1,
+            }
+        }
+        // The world goes on: the lost ones are made anew, and all are saved.
+        for i in 0..DAMAGE_CHUNKS { s.put_chunk(0, made_up(i, i % 3, if lost[i.to_u64()] { 60 } else { 70 }, FULL)) }
+        let _ = s.flush(mut w, mut lines)
+        if s.waiting() != 0 {
+            show(lines, 9)
+            fail bad("${s.waiting()} chunks can't be saved any more")
+        }
+    })?
+    with_store(g, dir, options, { s =>
+        let lines: Vec<mcanvil.LogLine> = []
+        for i in 0..DAMAGE_CHUNKS {
+            if stamp_of(g, s, i, i % 3, mut lines)? != (if lost[i.to_u64()] { 60 } else { 70 }) { fail bad("chunk $i has an old state") }
+        }
+        if !lines.is_empty() {
+            show(lines, 5)
+            fail bad("still something to say")
+        }
+    })?
+}
+
+fn many_damaged(format: Format, first: u64, worlds: u64) needs { std.sys.Host } fails { TestFailed, std.sys.IoError, std.Malformed } {
+    let g = game()?
+    let n = DamageCount { found: 0, damaged: 0, missing: 0, refused: 0, wrong: 0 }
+    for k in first..first + worlds {
+        let seed = k * 1_000_003
+        let done = try std.r#test.with_temp_dir("mcsave-damage", { dir => damaged_world(g, format, dir, mut seed, mut n)? })
+        if done is .Err(_) {
+            dbg("world $k")
+            let _ = done?
+        }
+    }
+    dbg("mcsave damage, ${if format == .Vanilla { "vanilla's" } else { "compact" }} format, $worlds worlds: ${n.found} chunks whole, ${n.damaged} damaged, ${n.missing} missing, ${n.refused} refused, ${n.wrong} read otherwise")
+    assert n.found + n.damaged + n.missing + n.refused + n.wrong == worlds * DAMAGE_CHUNKS.to_u64() && n.damaged > worlds / 4 && n.found > worlds
+}
+
+test "damaged worlds in vanilla's format 1" { provide { std.sys.Host } { many_damaged(.Vanilla, 1, 60)? } }
+test "damaged worlds in vanilla's format 2" { provide { std.sys.Host } { many_damaged(.Vanilla, 1001, 60)? } }
+test "damaged worlds in the compact format 1" { provide { std.sys.Host } { many_damaged(.Compact, 1, 16)? } }
+test "damaged worlds in the compact format 2" { provide { std.sys.Host } { many_damaged(.Compact, 1001, 16)? } }
+test "damaged worlds in the compact format 3" { provide { std.sys.Host } { many_damaged(.Compact, 2001, 16)? } }
+test "damaged worlds in the compact format 4" { provide { std.sys.Host } { many_damaged(.Compact, 3001, 16)? } }
+test "damaged worlds in the compact format 5" { provide { std.sys.Host } { many_damaged(.Compact, 4001, 16)? } }
+
+/// The bytes a damaged chunk had are still there after a new one took its place.
+test "broken bytes are kept word for word" {
+    provide { std.sys.Host } {
+        let g = game()?
+        for format in [Format.Vanilla, .Compact] {
+            std.r#test.with_temp_dir("mcsave-kept", { dir => broken_kept(g, format, dir)? })?
+        }
+    }
+}
+
+fn broken_kept(g: Game, format: Format, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { TestFailed, std.sys.IoError } {
+    let options = StoreOptions { format, sync: false }
+    with_store(g, dir, options, { s =>
+        s.put_chunk(0, made_up(0, 0, 50, FULL))
+        write_all(s)?
+    })?
+    let file = "$dir/w/dimensions/minecraft/overworld/region/r.0.0.${if format == .Vanilla { "mca" } else { "mcs" }}"
+    let bytes = std.sys.Fs.read(file)?
+    // The middle of the only chunk.
+    let at = if format == .Vanilla { 8192 + 3000 } else { bytes.len() - 3000 }
+    for i in at..at + 40 { bytes[i] = bytes[i] ^ 0x5a }
+    std.sys.Fs.write(file, bytes)?
+    let piece = bytes[at - 20..at + 60].to_vec()
+    with_store(g, dir, options, { s =>
+        let w = Worker.new()
+        let lines: Vec<mcanvil.LogLine> = []
+        match move s.load_chunk(mut w, g.d, g.facts.tables(), 0, 0, 0, mut lines) {
+            .Damaged { .. } => {},
+            _ => fail bad("the damage wasn't noticed"),
+        }
+        if !lines[0].message.contains("0, 0") && !lines[0].message.contains("0,0") { fail bad("the log doesn't say which chunk") }
+        for stamp in 61..64i64 {
+            s.put_chunk(0, made_up(0, 0, stamp, FULL))
+            write_all(s)?
+        }
+    })?
+    if holds(std.sys.Fs.read(file)?, piece) && format == .Vanilla { fail bad("the broken chunk is still in the region") }
+    if !kept_somewhere("$dir/w/dimensions/minecraft/overworld/damaged", piece) { fail bad("the broken bytes are gone") }
+}

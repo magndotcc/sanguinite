@@ -1,0 +1,560 @@
+namespace mcslot
+
+// The input side of the persistent item codecs: one view over an NBT tag or a JSON value, and the
+// rules by which vanilla's codec library (DataFixerUpper) joins error messages. A decoder answers
+// `.None` when it has no value at all; with an error noted and a value given, that value is what
+// vanilla calls the partial result.
+
+/// The value itself.
+@derive(Copy)
+enum Node {
+    /// An NBT tag, read with the rules of vanilla's `NbtOps`.
+    Nbt(view mcnbt.Tag)
+    /// A JSON value, read with the rules of vanilla's `JsonOps`.
+    Json(view mctext.Json)
+}
+
+/// A value to decode, and where the names in it are looked up.
+@derive(Copy)
+struct Dyn {
+    node: Node
+    names: Names
+}
+
+fn Dyn.from_nbt(t: mcnbt.Tag, names: Names) -> Dyn from { t, names } { Dyn { node: Node.Nbt(t), names } }
+
+fn Dyn.from_json(v: mctext.Json, names: Names) -> Dyn from { v, names } { Dyn { node: Node.Json(v), names } }
+
+/// The same value, to be written into a value that is kept as NBT.
+fn Dyn.keep(d: Dyn) -> Dyn from { d } {
+    let names = d.names
+    names.keeping = true
+    Dyn { node: d.node, names }
+}
+
+/// A tag that belongs to this value.
+fn Dyn.nbt(d: Dyn, t: mcnbt.Tag) -> Dyn from { d, t } { Dyn { node: Node.Nbt(t), names: d.names } }
+
+/// A JSON value that belongs to this value.
+fn Dyn.json(d: Dyn, v: mctext.Json) -> Dyn from { d, v } { Dyn { node: Node.Json(v), names: d.names } }
+
+/// What went wrong while decoding or encoding. A quiet one only notes that something did, and
+/// builds no text.
+pub struct Errs {
+    bad: bool
+    loud: bool
+    msg: str
+    /// What a value being loaded named that does not exist yet.
+    wanted: Vec<Wanted>
+    /// Whether a test was kept twice (`put_test`).
+    twice: bool
+}
+
+/// No errors yet; a quiet one never builds message text.
+pub fn Errs.new(loud: bool) -> Errs { Errs { bad: false, loud, msg: "", wanted: [], twice: false } }
+
+/// An empty collector for one part of what `e` collects for.
+fn Errs.fresh(e: Errs) -> Errs { Errs { bad: false, loud: e.loud, msg: "", wanted: [], twice: false } }
+
+/// Notes an entry or tag that does not exist yet.
+fn Errs.want(mut e: Errs, reg: u8, name: str, tag: bool) { e.wanted.push(Wanted { reg, name: name.clone(), tag }) }
+
+/// Keeps what `s` noted beside its errors, whatever becomes of those.
+fn Errs.keep_notes(mut e: Errs, s: Errs) {
+    if s.twice { e.twice = true }
+    if s.wanted.len() == 0 { return }
+    for w in s.wanted { e.wanted.push(w.clone()) }
+}
+
+/// Whether an error was noted.
+pub fn Errs.failed(e: Errs) -> bool { e.bad }
+
+/// The joined message, as vanilla words it; empty when quiet or without errors.
+pub fn Errs.message(e: Errs) -> str { e.msg.clone() }
+
+/// Notes an error found after the ones before it (`flatMap`, `validate`).
+fn Errs.raise(mut e: Errs, text: () -> str) {
+    if e.loud {
+        let t = text()
+        if e.bad { e.msg.push("; ") }
+        e.msg.push(t)
+    }
+    e.bad = true
+}
+
+/// Notes an error beside the ones before it (fields, elements, entries): the newest comes first.
+fn Errs.raise_beside(mut e: Errs, text: () -> str) {
+    let s = e.fresh()
+    s.raise(text)
+    e.join(move s)
+}
+
+/// Adds a neighbour's errors: the newest comes first.
+fn Errs.join(mut e: Errs, move s: Errs) {
+    e.keep_notes(s)
+    if !s.bad { return }
+    if e.loud {
+        if e.bad {
+            s.msg.push("; ")
+            s.msg.push(e.msg)
+        }
+        e.msg = s.msg
+    }
+    e.bad = true
+}
+
+// ---------- looking at a value ----------
+
+fn json_push(mut out: str, v: mctext.Json) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Number(t) => out.push(t),
+        .Str(s) => mctext.push_json_quoted(mut out, s),
+        .Array(xs) => {
+            out.push("[")
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                json_push(mut out, xs[i])
+            }
+            out.push("]")
+        },
+        .Object(ms) => {
+            out.push("{")
+            let n: u64 = 0
+            for i in json_order(ms) {
+                if n > 0 { out.push(",") }
+                n += 1
+                mctext.push_json_quoted(mut out, ms[i.0].key)
+                out.push(":")
+                json_push(mut out, ms[i.1].value)
+            }
+            out.push("}")
+        },
+    }
+}
+
+/// The members of an object as Java's map keeps them: (where the key stands, where its value
+/// stands). A repeated key keeps its first place and takes its last value.
+fn json_order(ms: [mctext.JsonMember]) -> Vec<(u64, u64)> {
+    let n = ms.len()
+    let out: Vec<(u64, u64)> = Vec.with_capacity(n)
+    // Sorted by name, the members of one name stand together in their order.
+    let by_name: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { by_name.push(i) }
+    if n > 1 { by_name.sort_by({ a, b => ms[a].key.cmp(ms[b].key).then(a.cmp(b)) }) }
+    for i in 0..n {
+        let at = by_name[i]
+        if i > 0 && ms[by_name[i - 1]].key == ms[at].key {
+            let last = out.len() - 1
+            out[last].1 = at
+        } else {
+            out.push((at, at))
+        }
+    }
+    if n > 1 { out.sort_by({ a, b => a.0.cmp(b.0) }) }
+    out
+}
+
+/// The value as vanilla prints it in a message: SNBT or compact JSON.
+fn Dyn.show(d: Dyn) -> str {
+    match d.node {
+        .Nbt(t) => t.to_snbt(),
+        .Json(v) => {
+            let out = ""
+            json_push(mut out, v)
+            out
+        },
+    }
+}
+
+/// The entry `key` of a compound.
+fn tag_member(t: mcnbt.Tag, key: str) -> Option<view mcnbt.Tag> from { t } {
+    let .Some(c) = t.as_compound() else { return .None }
+    c.get(key)
+}
+
+/// The last member `key` of an object, unless it is null.
+fn json_member(v: mctext.Json, key: str) -> Option<view mctext.Json> from { v } {
+    let .Object(ms) = v else { return .None }
+    let i = ms.len()
+    while i > 0 {
+        i -= 1
+        if ms[i].key == key {
+            if ms[i].value is .Null { return .None }
+            return .Some(ms[i].value)
+        }
+    }
+    .None
+}
+
+/// The member `key` of a map; JSON null and a value that is no map have none.
+fn Dyn.member(d: Dyn, key: str) -> Option<Dyn> from { d } {
+    match d.node {
+        .Nbt(t) => {
+            if tag_member(t, key) is .Some(v) { return .Some(d.nbt(v)) }
+        },
+        .Json(v) => {
+            if json_member(v, key) is .Some(x) { return .Some(d.json(x)) }
+        },
+    }
+    .None
+}
+
+/// Whether this is a map, noting vanilla's error when not.
+fn Dyn.expect_map(d: Dyn, mut e: Errs) -> bool {
+    match d.node {
+        .Nbt(t) => {
+            if t is .Compound(_) { return true }
+            e.raise({ => "Not a map: ${d.show()}" })
+        },
+        .Json(v) => {
+            if v is .Object(_) { return true }
+            e.raise({ => "Not a JSON object: ${d.show()}" })
+        },
+    }
+    false
+}
+
+/// The text of a string value, without an error when it is none.
+fn Dyn.text(d: Dyn) -> Option<view str> {
+    if d.node is .Nbt(t) { return t.as_string() }
+    if d.node is .Json(j) { return json_text(j) }
+    .None
+}
+
+fn json_text(j: mctext.Json) -> Option<view str> {
+    match j {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Calls `f` for every element of a list or an array tag.
+fn Dyn.each(d: Dyn, f: (Dyn) -> ()) {
+    match d.node {
+        .Nbt(t) => match t {
+            .List(xs) => { for i in 0..xs.len() { f(d.nbt(xs[i])) } },
+            .ByteArray(xs) => { for x in xs { let tmp = mcnbt.Tag.Byte(x); f(d.nbt(tmp)) } },
+            .IntArray(xs) => { for x in xs { let tmp = mcnbt.Tag.Int(x); f(d.nbt(tmp)) } },
+            .LongArray(xs) => { for x in xs { let tmp = mcnbt.Tag.Long(x); f(d.nbt(tmp)) } },
+            _ => {},
+        },
+        .Json(v) => if v is .Array(xs) { for i in 0..xs.len() { f(d.json(xs[i])) } },
+    }
+}
+
+fn Dyn.is_list(d: Dyn) -> bool {
+    match d.node {
+        .Nbt(t) => match t { .List(_) => true, .ByteArray(_) => true, .IntArray(_) => true, .LongArray(_) => true, _ => false },
+        .Json(v) => v is .Array(_),
+    }
+}
+
+/// Whether this is a list, noting vanilla's error when not.
+fn Dyn.expect_list(d: Dyn, mut e: Errs) -> bool {
+    if d.is_list() { return true }
+    match d.node {
+        .Nbt(_) => e.raise({ => "Not a list: ${d.show()}" }),
+        .Json(_) => e.raise({ => "Not a json array: ${d.show()}" }),
+    }
+    false
+}
+
+/// Calls `f` for every entry of a map, in the order Java's maps give them.
+fn Dyn.each_entry(d: Dyn, f: (str, Dyn) -> ()) {
+    match d.node {
+        .Nbt(t) => if t is .Compound(c) {
+            let es = c.entries()
+            if es.len() < 2 {
+                for i in 0..es.len() { f(es[i].key, d.nbt(es[i].value)) }
+            } else {
+                for i in c.java_order() { f(es[i].key, d.nbt(es[i].value)) }
+            }
+        },
+        .Json(v) => if v is .Object(ms) {
+            for i in json_order(ms) { f(ms[i.0].key, d.json(ms[i.1].value)) }
+        },
+    }
+}
+
+// ---------- fields, lists, maps ----------
+
+/// A field that must be there.
+fn field<U>(d: Dyn, key: str, mut e: Errs, dec: (Dyn, mut Errs) -> Option<U>) -> Option<U> {
+    let s = e.fresh()
+    let r: Option<U> = .None
+    if d.member(key) is .Some(v) {
+        r = dec(v, mut s)
+    } else {
+        s.raise({ => "No key $key in MapLike[${d.show()}]" })
+    }
+    e.join(move s)
+    r
+}
+
+/// A field that may be missing. A bad one is an error, and counts as missing for the partial result.
+fn field_opt<U>(d: Dyn, key: str, mut e: Errs, dec: (Dyn, mut Errs) -> Option<U>) -> Option<U> {
+    let .Some(v) = d.member(key) else { return .None }
+    let s = e.fresh()
+    let r = dec(v, mut s)
+    e.join(move s)
+    r
+}
+
+/// A field that may be missing; a bad one is treated as missing, without an error.
+fn field_lenient<U>(d: Dyn, key: str, dec: (Dyn, mut Errs) -> Option<U>) -> Option<U> {
+    let .Some(v) = d.member(key) else { return .None }
+    let s = Errs.new(false)
+    let r = dec(v, mut s)
+    if s.bad { .None } else { r }
+}
+
+/// The first of two readings that works; failing both, the first that has a partial result.
+fn either<U>(
+    d: Dyn, mut e: Errs,
+    first: (Dyn, mut Errs) -> Option<U>,
+    second: (Dyn, mut Errs) -> Option<U>,
+) -> Option<U> {
+    let a = e.fresh()
+    let ra = first(d, mut a)
+    e.keep_notes(a)
+    if !a.bad { return ra }
+    let b = e.fresh()
+    let rb = second(d, mut b)
+    e.keep_notes(b)
+    if !b.bad { return rb }
+    settle(mut e, ra, a, rb, b)
+}
+
+/// The answer of two readings that both failed.
+fn settle<U>(mut e: Errs, move ra: Option<U>, move a: Errs, move rb: Option<U>, move b: Errs) -> Option<U> {
+    if ra is .Some(_) {
+        e.join(move a)
+        return ra
+    }
+    if rb is .Some(_) {
+        e.join(move b)
+        return rb
+    }
+    e.raise({ => "Failed to parse either. First: ${a.msg}; Second: ${b.msg}" })
+    .None
+}
+
+/// The largest list size vanilla allows when it names none.
+const NO_MAX: u64 = 2147483647
+
+/// A list whose length must be within `min..=max`. Elements that have no value are left out of the
+/// partial result.
+fn list_of<U>(d: Dyn, mut e: Errs, min: u64, max: u64, dec: (Dyn, mut Errs) -> Option<U>) -> Option<Vec<U>> {
+    if !d.expect_list(mut e) { return .None }
+    let out: Vec<U> = []
+    let total: u64 = 0
+    d.each({ x =>
+        total += 1
+        if out.len() < max {
+            let s = e.fresh()
+            if move dec(x, mut s) is .Some(v) { out.push(v) }
+            e.join(move s)
+        }
+    })
+    if out.len() < min {
+        e.clear()
+        let n = out.len()
+        e.raise({ => "List is too short: $n, expected range [$min-$max]" })
+        return .None
+    }
+    if total > max {
+        e.clear()
+        e.raise({ => "List is too long: $total, expected range [$min-$max]" })
+    }
+    .Some(out)
+}
+
+fn Errs.clear(mut e: Errs) {
+    e.bad = false
+    e.msg = ""
+}
+
+/// A list of any length.
+fn list_any<U>(d: Dyn, mut e: Errs, dec: (Dyn, mut Errs) -> Option<U>) -> Option<Vec<U>> {
+    list_of(d, mut e, 0, NO_MAX, dec)
+}
+
+/// The entries of a map that failed, for the end of its message.
+struct Failed {
+    nbt: mcnbt.Compound
+    json: str
+}
+
+fn Failed.new() -> Failed { Failed { nbt: mcnbt.Compound.new(), json: "" } }
+
+/// Ends a map's message with the entries that failed.
+fn Errs.missed(mut e: Errs, f: Failed) {
+    if !e.bad || !e.loud { return }
+    e.msg.push(" missed input: ")
+    e.msg.push(f.show())
+}
+
+fn Failed.add(mut f: Failed, key: str, v: Dyn) {
+    match v.node {
+        .Nbt(t) => f.nbt.put(key, t.to_owned()),
+        .Json(j) => {
+            if f.json.len() > 0 { f.json.push(",") }
+            mctext.push_json_quoted(mut f.json, key)
+            f.json.push(":")
+            json_push(mut f.json, j)
+        },
+    }
+}
+
+fn Failed.show(f: Failed) -> str {
+    if f.nbt.is_empty() { "{${f.json}}" } else { f.nbt.to_snbt() }
+}
+
+/// Decodes a map entry by entry. `entry` keeps what it can and answers whether it had no error.
+/// The map itself always has a value once it is a map at all.
+fn map_entries(d: Dyn, mut e: Errs, entry: (str, Dyn, mut Errs) -> ()) -> bool {
+    if !d.expect_map(mut e) { return false }
+    let failed = Failed.new()
+    d.each_entry({ k, v =>
+        let s = e.fresh()
+        entry(k, v, mut s)
+        if s.bad {
+            if e.loud { failed.add(k, v) }
+            e.join(move s)
+        } else {
+            e.keep_notes(s)
+        }
+    })
+    e.missed(failed)
+    true
+}
+
+/// A map from strings to values.
+fn map_of_str<V>(d: Dyn, mut e: Errs, val: (Dyn, mut Errs) -> Option<V>) -> Option<Vec<(str, V)>> {
+    let out: Vec<(str, V)> = []
+    let ok = map_entries(d, mut e, { k, v, s =>
+        if move val(v, mut s) is .Some(x) { out.push((k.clone(), x)) }
+    })
+    if ok { .Some(out) } else { .None }
+}
+
+/// What the keys of a map name, for the message about a repeated one.
+@derive(Copy)
+enum KeyNames {
+    /// Entries of a registry.
+    Entry(u8)
+    /// Component types.
+    ComponentType
+    /// Predicate types, and component types past `ANY_VALUE`.
+    Predicate
+    /// Keys of a component patch.
+    Patch
+}
+
+/// The key as Java prints it.
+fn KeyNames.text(k: KeyNames, id: i32, names: Names) -> str {
+    match k {
+        .Entry(reg) => names.shown(reg, id),
+        .ComponentType => holder_name(10, id),
+        // This class has no text of its own; see `Names.title`.
+        .Predicate => "net.minecraft.core.component.predicates.DataComponentPredicate$$ConcreteType@0",
+        .Patch => {
+            let away = id >= TAKEN_AWAY
+            "PatchKey[type=${holder_name(10, if away { id - TAKEN_AWAY } else { id })}, removed=$away]"
+        },
+    }
+}
+
+/// The entry a key names when nothing is wrong with it and it is written in full.
+fn KeyNames.quick(k: KeyNames, key: str, names: Names) -> Option<i32> {
+    let reg = match k { .Entry(r) => r, .ComponentType => 10, .Patch => 10, .Predicate => { return .None } }
+    let id = names.find(reg, key)?
+    if reg == 10 && is_transient(id) { .None } else { .Some(id) }
+}
+
+/// Whether a key that comes twice is the same to Java. A component type that stands for a test of
+/// its own is a new object each time, so both are kept.
+fn KeyNames.compares(k: KeyNames, id: i32) -> bool { !(k is .Predicate) || id < ANY_VALUE }
+
+/// A map from registry ids to values. `on_key` says the value codec depends on the key
+/// (`dispatchedMap`), so that a bad key counts for the value too.
+fn map_of_id<V>(
+    d: Dyn, mut e: Errs, on_key: bool,
+    key: (Dyn, mut Errs) -> Option<i32>,
+    val: (i32, Dyn, mut Errs) -> Option<V>,
+    kinds: KeyNames,
+) -> Option<Vec<(i32, V)>> {
+    if !d.expect_map(mut e) { return .None }
+    let out: Vec<(i32, V)> = []
+    let failed = Failed.new()
+    match d.node {
+        .Nbt(t) => if t is .Compound(c) {
+            let es = c.entries()
+            if es.len() < 2 {
+                for i in 0..es.len() { id_entry(es[i].key, d.nbt(es[i].value), mut out, mut failed, mut e, on_key, key, val, kinds) }
+            } else {
+                for i in c.java_order() { id_entry(es[i].key, d.nbt(es[i].value), mut out, mut failed, mut e, on_key, key, val, kinds) }
+            }
+        },
+        .Json(j) => if j is .Object(ms) {
+            for i in json_order(ms) { id_entry(ms[i.0].key, d.json(ms[i.1].value), mut out, mut failed, mut e, on_key, key, val, kinds) }
+        },
+    }
+    e.missed(failed)
+    .Some(out)
+}
+
+/// One entry of `map_of_id`.
+fn id_entry<V>(
+    k: str, v: Dyn, mut out: Vec<(i32, V)>, mut failed: Failed, mut e: Errs, on_key: bool,
+    key: (Dyn, mut Errs) -> Option<i32>,
+    val: (i32, Dyn, mut Errs) -> Option<V>,
+    kinds: KeyNames,
+) {
+    let s = e.fresh()
+    let id = kinds.quick(k, v.names)
+    if id is .None { id = key_of(k, v, mut s, key) }
+    let vs = s.fresh()
+    let r: Option<V> = .None
+    if id is .Some(i) {
+        r = val(i, v, mut vs)
+    } else if on_key {
+        let again = s.msg.clone()
+        vs.raise({ => again.clone() })
+    } else {
+        r = val(-1, v, mut vs)
+    }
+    s.join(move vs)
+    if id is .Some(i) {
+        let dup = false
+        for o in out { if o.0 == i { dup = true } }
+        if dup && r is .Some(_) {
+            let name = kinds.text(i, v.names)
+            s.raise_beside({ => "Duplicate entry for key: '$name'" })
+        } else if move r is .Some(x) {
+            out.push((i, x))
+        }
+    }
+    if s.bad {
+        if e.loud { failed.add(k, v) }
+        e.join(move s)
+    } else {
+        e.keep_notes(s)
+    }
+}
+
+/// Reads a map key as a string value of the same kind as the map's values.
+fn key_of(k: str, like: Dyn, mut e: Errs, key: (Dyn, mut Errs) -> Option<i32>) -> Option<i32> {
+    match like.node {
+        .Nbt(_) => {
+            let t = mcnbt.Tag.String(k.clone())
+            key(like.nbt(t), mut e)
+        },
+        .Json(_) => {
+            let t = mctext.Json.Str(k.clone())
+            key(like.json(t), mut e)
+        },
+    }
+}

@@ -1,0 +1,852 @@
+// SNBT parser for Minecraft 26.4.1: vanilla's `SnbtGrammar`, rule for rule.
+//
+// Vanilla runs a packrat grammar that keeps only the errors at the furthest place any rule
+// reached, and reports the first of those. Which value is read and which error is reported both
+// depend on the order rules are tried in, so each function here follows one rule and tries its
+// alternatives in vanilla's order. A rule that fails may leave the cursor anywhere: whoever tried
+// it puts it back. No rule is tried twice on a nested value, so no memo table is needed.
+namespace mcnbt
+
+/// How deep lists, compounds and operation arguments may nest in SNBT. Vanilla has no limit here:
+/// it overflows its stack somewhere beyond 512, which its own tags allow.
+pub const SNBT_MAX_DEPTH: u64 = 1024
+
+/// A value read from the start of a longer text, and the byte offset after it.
+pub struct SnbtRead {
+    /// The value.
+    pub tag: Tag
+    /// The byte offset just past it.
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Byte
+    Short
+    Int
+    Long
+}
+
+/// Byte offsets of a run of digits; empty where there is none.
+@derive(Copy)
+priv struct Run {
+    from: u64
+    to: u64
+}
+
+priv fn Run.has(r: Run) -> bool { r.to > r.from }
+
+@derive(Copy)
+priv struct IntLit {
+    negative: bool
+    radix: u8
+    digits: Run
+    signed: Option<bool>
+    kind: Option<Kind>
+}
+
+priv struct Parser {
+    s: view str
+    b: [u8]
+    pos: u64
+    depth: u64
+    err: Why
+    err_at: u64
+    /// The accepted characters of a `Literal` error, or a fixed argument.
+    err_lit: view str
+    /// An argument built for this error.
+    err_arg: str
+}
+
+/// Keeps an error if it is the first one at the furthest place so far.
+@inline
+priv fn note(mut p: Parser, why: Why, lit: view str) {
+    if p.err == .Nothing || p.pos > p.err_at {
+        p.err = why
+        p.err_at = p.pos
+        p.err_lit = lit
+    }
+}
+
+priv fn note_arg(mut p: Parser, why: Why, move arg: str) {
+    if p.err == .Nothing || p.pos > p.err_at {
+        p.err = why
+        p.err_at = p.pos
+        p.err_lit = ""
+        p.err_arg = arg
+    }
+}
+
+@inline
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.b.len() {
+        let c = p.b[p.pos]
+        if c == ' ' || (c >= 9 && c <= 13) || (c >= 0x1C && c <= 0x1F) {
+            p.pos += 1
+        } else if c < 0x80 {
+            return
+        } else {
+            let (cp, len) = utf8_at(p.s, p.pos)
+            if !is_java_ws(cp) { return }
+            p.pos += len
+        }
+    }
+}
+
+/// `StringReaderTerms.characters`: whitespace, then `x` or `y`; `lit` names both in the error.
+@inline
+priv fn term(mut p: Parser, x: u8, y: u8, lit: view str) -> bool {
+    skip_ws(mut p)
+    if p.pos < p.b.len() && (p.b[p.pos] == x || p.b[p.pos] == y) {
+        p.pos += 1
+        return true
+    }
+    note(mut p, .Literal, lit)
+    false
+}
+
+/// `Term.optional` or an alternative around one terminal: the cursor stays put on a miss.
+@inline
+priv fn try_term(mut p: Parser, x: u8, y: u8, lit: view str) -> bool {
+    let mark = p.pos
+    if term(mut p, x, y, lit) { return true }
+    p.pos = mark
+    false
+}
+
+priv fn starts_number(c: u8) -> bool {
+    c == '+' || c == '-' || c == '.' || (c >= '0' && c <= '9')
+}
+
+priv fn is_unquoted_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+        b == '_' || b == '-' || b == '.' || b == '+'
+}
+
+priv fn is_numeral_byte(b: u8, radix: u8) -> bool {
+    if b == '_' { return true }
+    if radix == 2 { return b == '0' || b == '1' }
+    (b >= '0' && b <= '9') ||
+        (radix == 16 && ((b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')))
+}
+
+/// `binary_numeral`, `decimal_numeral` and `hex_numeral`: an empty run is a miss.
+priv fn numeral(mut p: Parser, radix: u8) -> Run {
+    skip_ws(mut p)
+    let from = p.pos
+    let to = from
+    while to < p.b.len() && is_numeral_byte(p.b[to], radix) {
+        to += 1
+    }
+    if to == from {
+        note(mut p, if radix == 10 { .Decimal } else if radix == 16 { .Hex } else { .Binary }, "")
+        return Run { from: from, to: from }
+    }
+    if p.b[from] == '_' || p.b[to - 1] == '_' {
+        note(mut p, .Underscore, "")
+        return Run { from: from, to: from }
+    }
+    p.pos = to
+    Run { from: from, to: to }
+}
+
+/// `optional(sign)`: whether a `-` was read.
+priv fn sign(mut p: Parser) -> bool {
+    if try_term(mut p, '+', '+', "+") { return false }
+    try_term(mut p, '-', '-', "-")
+}
+
+priv fn digits_into(p: Parser, r: Run, mut out: std.bytes.Bytes) {
+    for i in r.from..r.to {
+        if p.b[i] != '_' { out.push_byte(p.b[i]) }
+    }
+}
+
+@derive(Copy)
+priv struct Exponent {
+    negative: bool
+    digits: Run
+}
+
+/// `float_exponent_part`; empty digits are a miss.
+priv fn exponent(mut p: Parser) -> Exponent {
+    let mark = p.pos
+    if term(mut p, 'e', 'E', "e|E") {
+        let negative = sign(mut p)
+        let digits = numeral(mut p, 10)
+        if digits.has() { return Exponent { negative: negative, digits: digits } }
+    }
+    p.pos = mark
+    Exponent { negative: false, digits: Run { from: mark, to: mark } }
+}
+
+/// `float_type_suffix`: whether the value is single precision, or none on a miss.
+priv fn float_suffix(mut p: Parser) -> Option<bool> {
+    if try_term(mut p, 'f', 'F', "f|F") { return .Some(true) }
+    if try_term(mut p, 'd', 'D', "d|D") { return .Some(false) }
+    .None
+}
+
+/// `float_literal`.
+priv fn float_literal(mut p: Parser) -> Option<Tag> {
+    let negative = sign(mut p)
+    let body = p.pos
+    let none = Run { from: 0, to: 0 }
+    // 1: digits, `.`, then anything optional. The `.` commits to it.
+    let whole = numeral(mut p, 10)
+    if whole.has() {
+        if term(mut p, '.', '.', ".") {
+            let mark = p.pos
+            let fraction = numeral(mut p, 10)
+            if !fraction.has() { p.pos = mark }
+            let exp = exponent(mut p)
+            let single = float_suffix(mut p) ?? false
+            return make_float(mut p, negative, whole, fraction, exp, single)
+        }
+    }
+    p.pos = body
+    // 2: `.`, digits. Committed as well, so a miss ends the rule.
+    if term(mut p, '.', '.', ".") {
+        let fraction = numeral(mut p, 10)
+        if !fraction.has() { return .None }
+        let exp = exponent(mut p)
+        let single = float_suffix(mut p) ?? false
+        return make_float(mut p, negative, none, fraction, exp, single)
+    }
+    p.pos = body
+    // 3 and 4: digits with an exponent, a suffix, or both.
+    let whole2 = numeral(mut p, 10)
+    if !whole2.has() { return .None }
+    let exp = exponent(mut p)
+    let suffix = float_suffix(mut p)
+    if !exp.digits.has() && suffix is .None { return .None }
+    make_float(mut p, negative, whole2, none, exp, suffix ?? false)
+}
+
+priv fn make_float(mut p: Parser, negative: bool, whole: Run, fraction: Run, exp: Exponent,
+    single: bool) -> Option<Tag> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    if negative { out.push_byte('-') }
+    // Blood wants a digit on both sides of the point; Java does not.
+    if whole.has() { digits_into(p, whole, mut out) } else { out.push_byte('0') }
+    if fraction.has() {
+        out.push_byte('.')
+        digits_into(p, fraction, mut out)
+    }
+    if exp.digits.has() {
+        out.push_byte('e')
+        if exp.negative { out.push_byte('-') }
+        // Java reads an exponent of any length; six digits already decide the result.
+        let from = exp.digits.from
+        let kept: u64 = 0
+        for i in from..exp.digits.to {
+            let c = p.b[i]
+            if c != '_' && (c != '0' || kept > 0) { kept += 1 }
+        }
+        if kept > 6 { out.push_str("999999") } else { digits_into(p, exp.digits, mut out) }
+    }
+    if single {
+        let v = try { std.num.parse_f32_bytes(out.view_of())? } catch { std.Malformed { .. } => std.f32.INFINITY }
+        if std.f32.is_infinite(v) {
+            note(mut p, .Infinity, "")
+            return .None
+        }
+        return .Some(.Float(if v == 0.0 { 0.0 } else { v }))
+    }
+    let v = try { std.num.parse_f64_bytes(out.view_of())? } catch { std.Malformed { .. } => std.f64.INFINITY }
+    if std.f64.is_infinite(v) {
+        note(mut p, .Infinity, "")
+        return .None
+    }
+    .Some(.Double(if v == 0.0 { 0.0 } else { v }))
+}
+
+priv fn kind_letter(mut p: Parser) -> Option<Kind> {
+    if try_term(mut p, 'b', 'B', "b|B") { return .Some(.Byte) }
+    if try_term(mut p, 's', 'S', "s|S") { return .Some(.Short) }
+    if try_term(mut p, 'i', 'I', "i|I") { return .Some(.Int) }
+    if try_term(mut p, 'l', 'L', "l|L") { return .Some(.Long) }
+    .None
+}
+
+/// `integer_literal`.
+priv fn integer_literal(mut p: Parser) -> Option<IntLit> {
+    let lit = IntLit { negative: sign(mut p), radix: 10, digits: Run { from: 0, to: 0 }, signed: .None, kind: .None }
+    if try_term(mut p, '0', '0', "0") {
+        let after = p.pos
+        let zero = after - 1
+        if try_term(mut p, 'x', 'X', "x|X") {
+            lit.radix = 16
+            lit.digits = numeral(mut p, 16)
+            if !lit.digits.has() { return .None }
+        } else {
+            if term(mut p, 'b', 'B', "b|B") { lit.digits = numeral(mut p, 2) }
+            if lit.digits.has() {
+                lit.radix = 2
+            } else {
+                p.pos = after
+                if numeral(mut p, 10).has() {
+                    note(mut p, .LeadingZero, "")
+                    return .None
+                }
+                p.pos = after
+                lit.digits = Run { from: zero, to: after }
+            }
+        }
+    } else {
+        lit.digits = numeral(mut p, 10)
+        if !lit.digits.has() { return .None }
+    }
+    let mark = p.pos
+    if try_term(mut p, 'u', 'U', "u|U") {
+        lit.kind = kind_letter(mut p)
+        if lit.kind is .Some(_) {
+            lit.signed = .Some(false)
+            return .Some(lit)
+        }
+        p.pos = mark
+    }
+    if try_term(mut p, 's', 'S', "s|S") {
+        lit.kind = kind_letter(mut p)
+        if lit.kind is .Some(_) {
+            lit.signed = .Some(true)
+            return .Some(lit)
+        }
+        p.pos = mark
+    }
+    lit.kind = kind_letter(mut p)
+    .Some(lit)
+}
+
+/// The digits as a number, or none past 64 bits.
+priv fn magnitude(p: Parser, r: Run, radix: u64) -> Option<u64> {
+    let mag: u64 = 0
+    for i in r.from..r.to {
+        let c = p.b[i]
+        if c == '_' { continue }
+        let d = (hex_value(c) ?? 0).to_u64()
+        if mag > (0xFFFF_FFFF_FFFF_FFFF - d) / radix { return .None }
+        mag = mag * radix + d
+    }
+    .Some(mag)
+}
+
+/// The literal as a value of `kind`, sign-extended. On a miss the error, worded as the Java method
+/// that vanilla reads it with words it, is noted.
+priv fn integer_value(mut p: Parser, lit: IntLit, kind: Kind) -> Option<i64> {
+    let signed = lit.signed ?? (lit.radix == 10)
+    if !signed && lit.negative {
+        note(mut p, .NonNegative, "")
+        return .None
+    }
+    let mag = magnitude(p, lit.digits, lit.radix.to_u64())
+    let extra: u64 = if lit.negative { 1 } else { 0 }
+    let limit: u64 = if signed {
+        extra + match kind { .Byte => 0x7F, .Short => 0x7FFF, .Int => 0x7FFF_FFFF, .Long => 0x7FFF_FFFF_FFFF_FFFF }
+    } else {
+        match kind { .Byte => 0xFF, .Short => 0xFFFF, .Int => 0xFFFF_FFFF, .Long => 0xFFFF_FFFF_FFFF_FFFF }
+    }
+    if mag is .Some(m) && m <= limit {
+        let v = if lit.negative { 0u64.wrapping_sub(m) } else { m }
+        return .Some(match kind {
+            .Byte => v.to_u8().to_i8().to_i64(),
+            .Short => v.to_u16().to_i16().to_i64(),
+            .Int => v.to_u32().to_i32().to_i64(),
+            .Long => v.to_i64(),
+        })
+    }
+    let digits = std.bytes.Bytes.with_capacity(24)
+    if lit.negative { digits.push_byte('-') }
+    digits_into(p, lit.digits, mut digits)
+    let text = std.text.from_utf8_lossy(digits.view_of())
+    let small = kind == .Byte || kind == .Short
+    let as_int = mag is .Some(m) && m <= 0x7FFF_FFFF + extra
+    let message = if signed && small && as_int {
+        "Value out of range. Value:\"$text\" Radix:${lit.radix}"
+    } else if !signed && small && as_int {
+        "out of range: ${mag ?? 0}"
+    } else if !signed && kind == .Long {
+        "String value $text exceeds range of unsigned long."
+    } else if !signed && kind == .Int {
+        "String value $text exceeds range of unsigned int."
+    } else if lit.radix == 10 {
+        "For input string: \"$text\""
+    } else {
+        "For input string: \"$text\" under radix ${lit.radix}"
+    }
+    note_arg(mut p, .Number, message)
+    .None
+}
+
+priv fn integer_tag(mut p: Parser, lit: IntLit) -> Option<Tag> {
+    let kind = lit.kind ?? .Int
+    let .Some(v) = integer_value(mut p, lit, kind) else { return .None }
+    .Some(match kind {
+        .Byte => .Byte(v.to_i8()),
+        .Short => .Short(v.to_i16()),
+        .Int => .Int(v.to_i32()),
+        .Long => .Long(v),
+    })
+}
+
+/// `string_hex_2`, `_4` and `_8`: exactly `n` digits, with no whitespace before them.
+priv fn hex_escape(mut p: Parser, n: u64, name: view str) -> Option<u32> {
+    let v: u32 = 0
+    let at = p.pos
+    while at < p.b.len() && at - p.pos < n {
+        let .Some(d) = hex_value(p.b[at]) else { break }
+        v = (v << 4) | d
+        at += 1
+    }
+    if at - p.pos < n {
+        note(mut p, .HexEscape, name)
+        return .None
+    }
+    p.pos = at
+    .Some(v)
+}
+
+/// `string_escape_sequence`, after its backslash.
+priv fn escape(mut p: Parser, mut out: UnitText) -> bool {
+    let mark = p.pos
+    if try_term(mut p, 'b', 'b', "b") { u16_unit(mut out, 8); return true }
+    if try_term(mut p, 's', 's', "s") { u16_unit(mut out, 32); return true }
+    if try_term(mut p, 't', 't', "t") { u16_unit(mut out, 9); return true }
+    if try_term(mut p, 'n', 'n', "n") { u16_unit(mut out, 10); return true }
+    if try_term(mut p, 'f', 'f', "f") { u16_unit(mut out, 12); return true }
+    if try_term(mut p, 'r', 'r', "r") { u16_unit(mut out, 13); return true }
+    if try_term(mut p, '\\', '\\', "\\") { u16_unit(mut out, 92); return true }
+    if try_term(mut p, '\'', '\'', "'") { u16_unit(mut out, 39); return true }
+    if try_term(mut p, '"', '"', "\"") { u16_unit(mut out, 34); return true }
+    let code: Option<u32> = .None
+    if term(mut p, 'x', 'x', "x") { code = hex_escape(mut p, 2, "2") }
+    if code is .None {
+        p.pos = mark
+        if term(mut p, 'u', 'u', "u") { code = hex_escape(mut p, 4, "4") }
+    }
+    if code is .None {
+        p.pos = mark
+        if term(mut p, 'U', 'U', "U") { code = hex_escape(mut p, 8, "8") }
+    }
+    if code is .Some(cp) {
+        if cp > 0x10FFFF {
+            note_arg(mut p, .Codepoint, "U+${hex8(cp)}")
+            return false
+        }
+        u16_code_point(mut out, cp)
+        return true
+    }
+    p.pos = mark
+    if !term(mut p, 'N', 'N', "N") || !term(mut p, '{', '{', "{") { return false }
+    let from = p.pos
+    while p.pos < p.b.len() && is_name_byte(p.b[p.pos]) { p.pos += 1 }
+    if p.pos == from {
+        note(mut p, .CharacterName, "")
+        return false
+    }
+    let to = p.pos
+    if !term(mut p, '}', '}', "}") { return false }
+    let .Some(cp) = unicode_code_point_of(p.s[from..to]) else {
+        note(mut p, .CharacterName, "")
+        return false
+    }
+    u16_code_point(mut out, cp)
+    true
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    b == ' ' || b == '-' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn hex8(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..8 {
+        let d = ((v >> (28 - 4 * i).to_u32()) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// The chunks between two quotes; `other` is the quote that needs no escape inside.
+priv fn string_contents(mut p: Parser, other: u8, lit: view str, mut out: UnitText) {
+    loop {
+        let from = p.pos
+        while p.pos < p.b.len() && p.b[p.pos] != '"' && p.b[p.pos] != '\'' && p.b[p.pos] != '\\' {
+            p.pos += 1
+        }
+        if p.pos > from {
+            let plain: view str = p.s[from..p.pos]
+            u16_text(mut out, plain)
+            continue
+        }
+        note(mut p, .StringContents, "")
+        if term(mut p, '\\', '\\', "\\") && escape(mut p, mut out) { continue }
+        p.pos = from
+        if try_term(mut p, other, other, lit) {
+            u16_unit(mut out, other.to_u32())
+            continue
+        }
+        return
+    }
+}
+
+/// `quoted_string_literal`.
+priv fn quoted(mut p: Parser) -> Option<str> {
+    let start = p.pos
+    if term(mut p, '"', '"', "\"") {
+        let out = u16_new()
+        string_contents(mut p, '\'', "'", mut out)
+        if !term(mut p, '"', '"', "\"") { return .None }
+        return .Some(u16_finish(mut out))
+    }
+    p.pos = start
+    if !term(mut p, '\'', '\'', "'") { return .None }
+    let out = u16_new()
+    string_contents(mut p, '"', "\"", mut out)
+    if !term(mut p, '\'', '\'', "'") { return .None }
+    .Some(u16_finish(mut out))
+}
+
+/// `unquoted_string`: an empty run is a miss.
+priv fn unquoted(mut p: Parser) -> Run {
+    skip_ws(mut p)
+    let from = p.pos
+    while p.pos < p.b.len() && is_unquoted_byte(p.b[p.pos]) { p.pos += 1 }
+    if p.pos == from { note(mut p, .UnquotedString, "") }
+    Run { from: from, to: p.pos }
+}
+
+/// Goes one level deeper, or fails for good.
+priv fn enter(mut p: Parser) -> bool {
+    if p.depth >= SNBT_MAX_DEPTH {
+        p.err = .TooDeep
+        p.err_at = 0xFFFF_FFFF_FFFF_FFFF
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+/// `list_entries` and `arguments`: literals between commas, a trailing comma allowed.
+priv fn literals(mut p: Parser) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    if !enter(mut p) { return out }
+    loop {
+        if out.len() > 0 && !try_term(mut p, ',', ',', ",") { break }
+        let mark = p.pos
+        let item = literal(mut p)
+        match move item {
+            .Some(t) => out.push(move t),
+            .None => {
+                p.pos = mark
+                break
+            }
+        }
+    }
+    p.depth -= 1
+    out
+}
+
+/// `unquoted_string_or_builtin`.
+priv fn unquoted_or_builtin(mut p: Parser) -> Option<Tag> {
+    let name = unquoted(mut p)
+    if !name.has() { return .None }
+    let after = p.pos
+    // Vanilla keeps the arguments even where the `)` is missing.
+    let called = false
+    let args: Vec<Tag> = []
+    if try_term(mut p, '(', '(', "(") {
+        called = true
+        args = literals(mut p)
+        if !term(mut p, ')', ')', ")") { p.pos = after }
+    }
+    if starts_number(p.b[name.from]) {
+        note(mut p, .UnquotedStart, "")
+        return .None
+    }
+    let word: view str = p.s[name.from..name.to]
+    if called {
+        if args.len() == 1 && word == "bool" {
+            let .Some(v) = truth_of(args[0]) else {
+                note(mut p, .NumberOrBoolean, "")
+                return .None
+            }
+            return .Some(.Byte(if v { 1 } else { 0 }))
+        }
+        if args.len() == 1 && word == "uuid" {
+            let parsed = match args[0] { .String(s) => uuid_ints(s), _ => Option<Vec<i32>>.None }
+            match move parsed {
+                .Some(ints) => return .Some(.IntArray(move ints)),
+                .None => {
+                    note(mut p, .StringUuid, "")
+                    return .None
+                }
+            }
+        }
+        note_arg(mut p, .Operation, "$word/${args.len()}")
+        return .None
+    }
+    if eq_ci_ascii(word, "true") { return .Some(.Byte(1)) }
+    if eq_ci_ascii(word, "false") { return .Some(.Byte(0)) }
+    .Some(.String(word.to_owned()))
+}
+
+/// `NbtOps.getBooleanValue`: any number, true unless it is zero.
+priv fn truth_of(t: Tag) -> Option<bool> {
+    match t {
+        .Byte(v) => .Some(v != 0),
+        .Short(v) => .Some(v != 0),
+        .Int(v) => .Some(v != 0),
+        .Long(v) => .Some(v != 0),
+        .Float(v) => .Some(v != 0.0),
+        .Double(v) => .Some(v != 0.0),
+        _ => .None,
+    }
+}
+
+/// Java's `UUID.fromString` as four ints: five hex numbers of any length, cut to their fields.
+priv fn uuid_ints(s: str) -> Option<Vec<i32>> {
+    if s.len() > 36 { return .None }
+    let part: [i64; 5] = [0; 5]
+    let n: u64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && s.byte(i) != '-' { continue }
+        if n == 5 { return .None }
+        let .Some(v) = parse_hex_long_range(s, from, i) else { return .None }
+        part[n] = v
+        n += 1
+        from = i + 1
+    }
+    if n != 5 { return .None }
+    let most = ((part[0].to_u64() & 0xFFFF_FFFF) << 32) | ((part[1].to_u64() & 0xFFFF) << 16) |
+        (part[2].to_u64() & 0xFFFF)
+    let least = ((part[3].to_u64() & 0xFFFF) << 48) | (part[4].to_u64() & 0xFFFF_FFFF_FFFF)
+    .Some([(most >> 32).to_u32().to_i32(), most.to_u32().to_i32(),
+        (least >> 32).to_u32().to_i32(), least.to_u32().to_i32()])
+}
+
+/// `map_entry`.
+priv fn map_entry(mut p: Parser, mut into: Compound) -> bool {
+    let start = p.pos
+    let key = quoted(mut p)
+    if key is .None {
+        p.pos = start
+        let run = unquoted(mut p)
+        if !run.has() { return false }
+        let word: view str = p.s[run.from..run.to]
+        key = .Some(word.to_owned())
+    }
+    if !term(mut p, ':', ':', ":") { return false }
+    let value = literal(mut p)
+    let name = key.unwrap_or("")
+    match move value {
+        .Some(v) => {
+            if name.is_empty() {
+                note(mut p, .EmptyKey, "")
+                return false
+            }
+            into.put_owned(move name, move v)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// `map_literal`.
+priv fn map_literal(mut p: Parser) -> Option<Tag> {
+    if !term(mut p, '{', '{', "{") || !enter(mut p) { return .None }
+    let out = Compound.new()
+    let first = true
+    loop {
+        if !first && !try_term(mut p, ',', ',', ",") { break }
+        let mark = p.pos
+        if !map_entry(mut p, mut out) {
+            p.pos = mark
+            break
+        }
+        first = false
+    }
+    p.depth -= 1
+    if !term(mut p, '}', '}', "}") { return .None }
+    .Some(.Compound(move out))
+}
+
+/// `list_literal`: `[B;`, `[L;`, `[I;` or a list.
+priv fn list_literal(mut p: Parser) -> Option<Tag> {
+    if !term(mut p, '[', '[', "[") { return .None }
+    let mark = p.pos
+    let kind: Option<Kind> = if try_term(mut p, 'B', 'B', "B") { .Some(.Byte) }
+        else if try_term(mut p, 'L', 'L', "L") { .Some(.Long) }
+        else if try_term(mut p, 'I', 'I', "I") { .Some(.Int) }
+        else { .None }
+    if kind is .Some(k) && term(mut p, ';', ';', ";") {
+        let ints: Vec<IntLit> = []
+        loop {
+            if ints.len() > 0 && !try_term(mut p, ',', ',', ",") { break }
+            let before = p.pos
+            let .Some(lit) = integer_literal(mut p) else {
+                p.pos = before
+                break
+            }
+            ints.push(lit)
+        }
+        if !term(mut p, ']', ']', "]") { return .None }
+        return typed_array(mut p, k, ints)
+    }
+    p.pos = mark
+    let items = literals(mut p)
+    if !term(mut p, ']', ']', "]") { return .None }
+    .Some(.List(move items))
+}
+
+/// One element of a typed array: its suffix may be narrower than the array's type, not wider.
+priv fn array_element(mut p: Parser, array: Kind, lit: IntLit) -> Option<i64> {
+    let kind = lit.kind ?? array
+    let allowed = kind == array || match array {
+        .Byte => false,
+        .Int => kind != .Long,
+        _ => true,
+    }
+    if !allowed {
+        note(mut p, .ArrayElement, "")
+        return .None
+    }
+    integer_value(mut p, lit, kind)
+}
+
+priv fn typed_array(mut p: Parser, kind: Kind, ints: Vec<IntLit>) -> Option<Tag> {
+    if kind == .Byte {
+        let out: Vec<i8> = Vec.with_capacity(ints.len())
+        for lit in ints {
+            let .Some(v) = array_element(mut p, kind, lit) else { return .None }
+            out.push(v.to_i8())
+        }
+        return .Some(.ByteArray(move out))
+    }
+    if kind == .Int {
+        let out: Vec<i32> = Vec.with_capacity(ints.len())
+        for lit in ints {
+            let .Some(v) = array_element(mut p, kind, lit) else { return .None }
+            out.push(v.to_i32())
+        }
+        return .Some(.IntArray(move out))
+    }
+    let out: Vec<i64> = Vec.with_capacity(ints.len())
+    for lit in ints {
+        let .Some(v) = array_element(mut p, kind, lit) else { return .None }
+        out.push(v)
+    }
+    .Some(.LongArray(move out))
+}
+
+/// `literal`: one value of any type.
+priv fn literal(mut p: Parser) -> Option<Tag> {
+    let mark = p.pos
+    skip_ws(mut p)
+    let next: u8 = if p.pos < p.b.len() { p.b[p.pos] } else { 0 }
+    p.pos = mark
+    if next == '"' || next == '\'' {
+        return match move quoted(mut p) { .Some(s) => .Some(.String(move s)), .None => .None }
+    }
+    if next == '{' { return map_literal(mut p) }
+    if next == '[' { return list_literal(mut p) }
+    if starts_number(next) {
+        let float = float_literal(mut p)
+        if float is .Some(_) { return float }
+        p.pos = mark
+        if integer_literal(mut p) is .Some(lit) { return integer_tag(mut p, lit) }
+        // Not committed: `-abc` goes on to be refused as an unquoted string.
+        p.pos = mark
+    }
+    unquoted_or_builtin(mut p)
+}
+
+priv fn parser_at(s: view str, at: u64) -> Parser {
+    Parser { s: s, b: s, pos: at, depth: 0, err: .Nothing, err_at: 0, err_lit: "", err_arg: "" }
+}
+
+priv fn refused(p: Parser, s: str) -> SnbtError {
+    if p.err == .TooDeep { return snbt_error(s, .TooDeep, "", p.pos) }
+    let arg = if !why_has_arg(p.err) { "" }
+        else if p.err_lit.len() > 0 { p.err_lit.to_owned() }
+        else { p.err_arg.clone() }
+    snbt_error(s, p.err, arg, p.err_at)
+}
+
+/// Reads the one SNBT value that starts at byte `at` of `s` and stops after it, as vanilla's
+/// `TagParser.parseAsArgument` does for commands.
+pub fn read_snbt(s: str, at: u64) -> Result<SnbtRead, SnbtError> {
+    let p = parser_at(s, at)
+    let v = literal(mut p)
+    match move v {
+        .Some(t) => {
+            // Past the depth limit a rule may still have ended well; the text is refused all the same.
+            if p.err == .TooDeep { return .Err(refused(p, s)) }
+            .Ok(SnbtRead { tag: move t, end: p.pos })
+        },
+        .None => .Err(refused(p, s)),
+    }
+}
+
+/// Reads `s` as one SNBT value of any type, refusing anything after it: `TagParser.parseFully`.
+pub fn read_snbt_fully(s: str) -> Result<Tag, SnbtError> {
+    let p = parser_at(s, 0)
+    let v = literal(mut p)
+    match move v {
+        .Some(t) => {
+            if p.err == .TooDeep { return .Err(refused(p, s)) }
+            skip_ws(mut p)
+            if p.pos < p.b.len() { return .Err(snbt_error_key(s, "argument.nbt.trailing", p.pos)) }
+            .Ok(move t)
+        },
+        .None => .Err(refused(p, s)),
+    }
+}
+
+/// Reads `s` as one compound: `TagParser.parseCompoundFully`.
+pub fn read_compound_fully(s: str) -> Result<Compound, SnbtError> {
+    match move read_snbt_fully(s) {
+        .Ok(t) => match move t {
+            .Compound(c) => .Ok(move c),
+            _ => .Err(snbt_error_key(s, "argument.nbt.expected.compound", s.len())),
+        },
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn error_of(e: SnbtError) -> Error {
+    if e.key == "argument.nbt.trailing" { .TrailingData }
+    else if e.key == "command.failed" { .DepthExceeded }
+    else { .SnbtSyntax }
+}
+
+/// Parses one SNBT value (not only a compound) with an explicit byte budget.
+/// Trailing input after the value is rejected.
+pub fn parse_snbt_budget(s: str, budget: u64) -> Tag fails { Error } {
+    if s.len() > budget { fail .BudgetExceeded }
+    match move read_snbt_fully(s) {
+        .Ok(t) => t,
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// Parses one SNBT value with the default 2 MiB budget.
+pub fn parse_snbt(s: str) -> Tag fails { Error } {
+    parse_snbt_budget(s, DEFAULT_BUDGET)?
+}
+
+/// Parses a root compound exactly like vanilla `TagParser.parseCompoundFully`.
+pub fn parse_compound_budget(s: str, budget: u64) -> Compound fails { Error } {
+    if s.len() > budget { fail .BudgetExceeded }
+    match move read_compound_fully(s) {
+        .Ok(c) => c,
+        .Err(e) => fail error_of(e),
+    }
+}
+
+/// Parses a root compound with the default 2 MiB budget.
+pub fn parse_compound(s: str) -> Compound fails { Error } {
+    parse_compound_budget(s, DEFAULT_BUDGET)?
+}

@@ -1,0 +1,167 @@
+// What the threads tell each other (docs/ARCHITECTURE.md, "Threads"). Every value is owned by one
+// side at a time.
+//   net -> tick   `NetEvent`. The net thread never waits: with the queue full it stops reading
+//                 players' sockets and keeps joins and leaves in a list of its own, in order.
+//   tick -> net   `NetCommand`, then one wake-up. The tick may wait for room, because the net
+//                 thread never waits for the tick.
+namespace bmc
+
+/// Events the queue to the tick holds.
+pub const EVENT_QUEUE: u64 = 16_384
+/// Commands the queue to the net thread holds.
+pub const COMMAND_QUEUE: u64 = 4_096
+
+/// Everything the tick needs to place a player.
+pub struct JoinInfo {
+    pub conn: u64
+    pub profile: mcproto.GameProfile
+    pub info: mcproto.ClientInformation
+    pub latency_ms: i32
+    /// They came through a transfer packet.
+    pub transferred: bool
+    pub ip: str
+}
+
+/// One decoded serverbound play packet and the net thread's `now_ms` when it arrived.
+pub struct PlayDelivery {
+    pub conn: u64
+    pub packet: mcproto.PlayServerbound
+    pub at_ms: u64
+}
+
+/// What the net thread tells the tick.
+pub enum NetEvent {
+    Joined(JoinInfo)
+    Packet(PlayDelivery)
+    /// Exactly one per `Joined`, after its last packet.
+    Left { conn: u64, reason: str }
+    /// A console line.
+    Console { line: str }
+    /// A command from an RCON client; its answer is an `RconReply`.
+    Rcon { client: u64, request: i32, line: str }
+    /// whitelist.json, read again.
+    WhitelistRead(mcconf.Whitelist)
+}
+
+/// What the tick tells the net thread.
+pub enum NetCommand {
+    /// The packets of an `Outbox`, for one connection.
+    Batch { conn: u64, packets: std.bytes.Bytes }
+    /// One packet for many connections, framed and compressed once.
+    Broadcast { targets: Vec<u64>, id: i32, body: std.bytes.Bytes }
+    /// Bytes already framed and compressed for the server's threshold, for many connections.
+    BroadcastFrame { targets: Vec<u64>, frame: std.bytes.Bytes }
+    /// Keep a ready frame under `key`; `Outbox.put_stored` sends it without another copy crossing
+    /// threads.
+    Store { key: u64, frame: std.bytes.Bytes }
+    Forget { key: u64 }
+    /// Whether the status says that chat must be signed.
+    SecureChat { enforced: bool }
+    /// Disconnect one player with a message.
+    Kick { conn: u64, message: mctext.Component }
+    RconReply { client: u64, request: i32, text: str }
+    /// The player lists as commands changed them.
+    Access { lists: AccessData, whitelist_on: bool }
+    /// Stop the server.
+    Stop
+}
+
+/// Marks a stored frame in an `Outbox`; no packet has a negative id.
+const STORED: i32 = -1
+
+/// Packets for one player in sending order, written without allocating per packet.
+///
+/// Each record is an id, a length and the body. `begin` leaves four bytes for the length and
+/// `finish` fills them in, so an `mcplay.encode_*` call can write straight into the buffer.
+pub struct Outbox {
+    pub bytes: std.bytes.Bytes
+    open_at: u64
+}
+
+/// An empty outbox.
+pub fn Outbox.new() -> Outbox {
+    Outbox { bytes: std.bytes.Bytes.new(), open_at: 0 }
+}
+
+/// Starts packet `id`: write its body to `o.bytes`, then call `finish`.
+pub fn Outbox.begin(mut o: Outbox, id: i32) {
+    o.bytes.push_u32_le(id.to_u32())
+    o.bytes.push_u32_le(0)
+    o.open_at = o.bytes.len()
+}
+
+/// Ends the packet `begin` started.
+pub fn Outbox.finish(mut o: Outbox) {
+    let n = (o.bytes.len() - o.open_at).to_u32()
+    let at = o.open_at - 4
+    let field = o.bytes.slice_mut(at, at + 4)
+    std.bytes.store_u32_le_slice(mut field, 0, n)
+}
+
+/// Drops the packet `begin` started, for a body that failed to encode.
+pub fn Outbox.cancel(mut o: Outbox) {
+    o.bytes.truncate(o.open_at - 8)
+}
+
+/// Finishes a packet whose encoder said whether it worked; a failed one is dropped.
+pub fn Outbox.finish_if(mut o: Outbox, encoded: bool) {
+    if encoded { o.finish() } else { o.cancel() }
+}
+
+/// Appends a packet whose body exists already.
+pub fn Outbox.put(mut o: Outbox, id: i32, body: [u8]) {
+    o.begin(id)
+    o.bytes.push_bytes(body)
+    o.finish()
+}
+
+/// Appends the frame kept under `key` (`NetCommand.Store`).
+pub fn Outbox.put_stored(mut o: Outbox, key: u64) {
+    o.begin(STORED)
+    o.bytes.push_u64_le(key)
+    o.finish()
+}
+
+/// One record of an outbox: its body is `bytes[from..to]`, and the next record starts at `to`.
+@derive(Copy)
+pub struct Record {
+    pub id: i32
+    pub from: u64
+    pub to: u64
+}
+
+/// The record at `at`, or none at the end.
+pub fn record_at(bytes: [u8], at: u64) -> Option<Record> {
+    if at + 8 > bytes.len() { return .None }
+    let id = std.bytes.load_u32_le(bytes, at).to_i32()
+    let from = at + 8
+    let to = from + std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    if to > bytes.len() { return .None }
+    .Some(Record { id, from, to })
+}
+
+/// The key of a stored-frame record.
+pub fn Record.stored_key(r: Record, bytes: [u8]) -> Option<u64> {
+    if r.id != STORED || r.to - r.from != 8 { return .None }
+    .Some(std.bytes.load_u64_le(bytes, r.from))
+}
+
+test "an outbox reads back in order, cancelled packets left out" {
+    let o = Outbox.new()
+    o.put(5, b"xy")
+    o.begin(6)
+    o.bytes.push_bytes(b"half")
+    o.cancel()
+    o.put_stored(77)
+    o.put(7, b"")
+    let b = o.bytes.view_of()
+    let .Some(first) = record_at(b, 0) else { fail std.NotFound {} }
+    assert first.id == 5 && b[first.from..first.to].eq(b"xy")
+    assert first.stored_key(b) is .None
+    let .Some(second) = record_at(b, first.to) else { fail std.NotFound {} }
+    assert second.stored_key(b) == Option.Some(77)
+    let .Some(third) = record_at(b, second.to) else { fail std.NotFound {} }
+    assert third.id == 7 && third.from == third.to && third.to == b.len()
+    assert record_at(b, third.to) is .None
+    assert record_at(b[..b.len() - 1], second.to) is .None
+}

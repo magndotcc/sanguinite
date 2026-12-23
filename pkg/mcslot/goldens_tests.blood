@@ -1,0 +1,531 @@
+namespace mcslot
+
+// Every case of vanilla's `items` probe (`items.jsonl` in $BMC_GOLDENS): a stack read from the wire,
+// JSON or SNBT, and written to the wire, NBT, or its hashed patch. Each answer is compared in full:
+// the bytes, `empty`, `left`, the hash of every component, and the text of every error.
+
+struct GoldenCase {
+    from: str
+    to: str
+    value: str
+    blob: Vec<u8>
+}
+
+/// What one case answers, in the shape of the probe's `output` and `out`.
+struct GoldenAnswer {
+    error: Option<str>
+    partial: Option<bool>
+    empty: Option<bool>
+    left: Option<i64>
+    write_error: Option<str>
+    /// The bytes as hex, or their number and CRC-32C.
+    out: Option<str>
+    /// The stack as JSON, its names in order.
+    json: Option<str>
+    hash: Option<str>
+}
+
+fn golden_nothing() -> GoldenAnswer {
+    GoldenAnswer { error: .None, partial: .None, empty: .None, left: .None, write_error: .None, out: .None, json: .None, hash: .None }
+}
+
+fn golden_text(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+fn golden_flag(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) { .Some(x) => x.as_bool(), .None => .None }
+}
+
+fn golden_int(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) { .Some(x) => x.as_i64(), .None => .None }
+}
+
+fn golden_blob(v: std.json.Value, key: str) -> Option<Vec<u8>> {
+    match v.get_view(key) {
+        .Some(list) => match list.at_view(0) {
+            .Some(x) => .Some(hex_decode(x.as_str() ?? "")),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// A hashed patch as text, sorted, so that two can be compared and read.
+fn golden_hash_text(item: str, count: i64, move added: Vec<str>, move removed: Vec<str>) -> str {
+    added.sort()
+    removed.sort()
+    let out = "$item x$count"
+    for a in added { out.push(" $a") }
+    for r in removed { out.push(" !$r") }
+    out
+}
+
+fn golden_hash_expected(h: std.json.Value) -> str {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    if h.get_view("added") is .Some(m) {
+        if m is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let v = std.buf.slice(values, 0, values.len())[i]
+                let k = std.buf.slice(keys, 0, keys.len())[i]
+                if v.as_str() is .Some(s) { added.push("$k=$s") } else { added.push("$k=${v.as_i64() ?? -1}") }
+            }
+        }
+    }
+    if h.get_view("removed") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) { removed.push(x.as_str() ?? "?") }
+        }
+    }
+    golden_hash_text(golden_text(h, "item") ?? "?", golden_int(h, "count") ?? -1, added, removed)
+}
+
+fn golden_hash_of(s: ItemStack, regs: Registries) -> str {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for x in s.patch_ref().entries() {
+        let name = component_name(x.id) ?? "?"
+        if x.value is .Some(c) {
+            match c.hash_value_in(regs) {
+                .Hash(h) => added.push("$name=$h"),
+                .Error(why) => added.push("$name=error: $why"),
+            }
+        } else {
+            removed.push(name)
+        }
+    }
+    golden_hash_text(reg_item_name(s.item_id) ?? "?", s.count.to_i64(), added, removed)
+}
+
+/// From how many bytes on `items_text` has only a checksum.
+const GOLDEN_LONG: u64 = 200_000
+
+fn golden_bytes(b: [u8], short: bool) -> str {
+    if short && b.len() >= GOLDEN_LONG { "crc32c:${b.len()}:${crc32c(b)}" } else { std.text.to_hex(b.to_vec()) }
+}
+
+fn golden_sorted(v: mctext.Json) -> mctext.Json {
+    match v {
+        .Array(xs) => {
+            let out: Vec<mctext.Json> = []
+            for x in xs { out.push(golden_sorted(x)) }
+            mctext.Json.Array(out)
+        },
+        .Object(ms) => {
+            let out: Vec<mctext.JsonMember> = []
+            for m in ms { out.push(mctext.JsonMember { key: m.key.clone(), value: golden_sorted(m.value) }) }
+            out.sort_by({ a, b => a.key.cmp(b.key) })
+            mctext.Json.Object(out)
+        },
+        other => other.clone(),
+    }
+}
+
+/// Fills in `{{WIDTH*COUNT}}`: COUNT strings of WIDTH letters.
+fn golden_filled(s: str) -> str {
+    let halves = s.split("{{")
+    if halves.len() != 2 { return s.clone() }
+    let rest = halves[1].split("}}")
+    let size = rest[0].split("*")
+    if size.len() != 2 { return s.clone() }
+    let one = std.text.repeat("a", std.num.parse_u64(size[0]) ?? 0)
+    let out = halves[0].clone()
+    for i in 0..std.num.parse_u64(size[1]) ?? 0 {
+        out.push(if i > 0 { ",\"" } else { "\"" })
+        out.push(one)
+        out.push("\"")
+    }
+    for i in 1..rest.len() {
+        if i > 1 { out.push("}}") }
+        out.push(rest[i])
+    }
+    out
+}
+
+/// The same in JSON, where a list has the placeholder as its only string: `mctext.parse_json` takes
+/// no more than 4 MiB.
+fn golden_filled_json(v: mctext.Json) -> mctext.Json {
+    match v {
+        .Array(xs) => {
+            if xs.len() == 1 { if xs[0] is .Str(s) { if s.starts_with("{{") {
+                let inner = s[2..s.len() - 2].clone()
+                let size = inner.split("*")
+                let one = std.text.repeat("a", std.num.parse_u64(size[0]) ?? 0)
+                let out: Vec<mctext.Json> = []
+                for _ in 0..std.num.parse_u64(size[1]) ?? 0 { out.push(mctext.Json.Str(one.clone())) }
+                return mctext.Json.Array(out)
+            } } }
+            let out: Vec<mctext.Json> = []
+            for x in xs { out.push(golden_filled_json(x)) }
+            mctext.Json.Array(out)
+        },
+        .Object(ms) => {
+            let out: Vec<mctext.JsonMember> = []
+            for m in ms { out.push(mctext.JsonMember { key: m.key.clone(), value: golden_filled_json(m.value) }) }
+            mctext.Json.Object(out)
+        },
+        other => other.clone(),
+    }
+}
+
+fn golden_write(s: ItemStack, to: str, regs: Registries, short: bool, mut a: GoldenAnswer) {
+    a.empty = .Some(s.is_empty())
+    if to == "wire" || to == "creative" {
+        let out = std.bytes.Bytes.new()
+        let ctx = Ctx.with(regs)
+        let ok = try {
+            if to == "wire" { s.encode(mut out, mut ctx)? } else { s.encode_untrusted(mut out, mut ctx)? }
+            true
+        } catch { e => {
+            let why = s.write_error_text()
+            a.write_error = .Some(if why.is_empty() { "$e" } else { why })
+            false
+        } }
+        if ok { a.out = .Some(golden_bytes(out.view_of(), short)) }
+        return
+    }
+    if s.is_empty() { return }
+    if to == "hash" {
+        a.hash = .Some(golden_hash_of(s, regs))
+        return
+    }
+    if to == "json" {
+        match s.to_json_in(regs) {
+            .Ok(v) => {
+                let text = ""
+                json_push(mut text, golden_sorted(v))
+                a.json = .Some(text)
+            },
+            .Err(why) => a.write_error = .Some(why),
+        }
+        return
+    }
+    match s.to_nbt_in(regs) {
+        .Ok(tag) => {
+            // As vanilla writes files.
+            let how = mcnbt.WriteOptions { empty_long_strings: true, java_order: true }
+            let out = std.bytes.Bytes.new()
+            let ok = write_tag(tag, how, mut out) is .None
+            if ok { a.out = .Some(golden_bytes(out.view_of(), short)) } else { a.write_error = .Some("NBT writer failed") }
+        },
+        .Err(why) => a.write_error = .Some(why),
+    }
+}
+
+fn golden_answer(c: GoldenCase, regs: Registries, short: bool) -> GoldenAnswer {
+    let a = golden_nothing()
+    if c.from == "wire" || c.from == "creative" {
+        let r = mcwire.Reader.new(c.blob)
+        let ctx = Ctx.with(regs)
+        let got: Result<ItemStack, Error> = try {
+            Result.Ok(if c.from == "wire" { ItemStack.decode(mut r, mut ctx)? } else { ItemStack.decode_untrusted(mut r, mut ctx)? })
+        } catch { why => Result.Err(why) }
+        match got {
+            .Ok(s) => {
+                if r.remaining() > 0 { a.left = .Some(r.remaining().to_i64()) }
+                golden_write(s, c.to, regs, short, mut a)
+            },
+            .Err(why) => a.error = .Some(if c.from == "wire" {
+                why.java_text(c.blob, r.pos, Ctx.with(regs))
+            } else {
+                untrusted_java_text(c.blob, Ctx.with(regs))
+            }),
+        }
+        return a
+    }
+    let got: Result<ItemStack, CodecError<ItemStack>> = if c.from == "json" {
+        let value: Option<mctext.Json> = try {
+            if c.value.contains("[{{") {
+                .Some(golden_filled_json(mctext.parse_json(c.value.replace("[{{", "[\"{{").replace("}}]", "}}\"]"))?))
+            } else {
+                .Some(mctext.parse_json(c.value)?)
+            }
+        } catch { mctext.Error { .. } => .None }
+        let .Some(v) = value else {
+            a.error = .Some("JSON parser failed")
+            return a
+        }
+        ItemStack.from_json_in(v, regs)
+    } else {
+        ItemStack.from_snbt_in(golden_filled(c.value), regs)
+    }
+    match got {
+        .Ok(s) => golden_write(s, c.to, regs, short, mut a),
+        .Err(why) => {
+            a.partial = .Some(why.partial is .Some(_))
+            let CodecError { message, partial } = move why
+            a.error = .Some(message)
+            if c.to == "kept" { if partial is .Some(s) { golden_write(s, c.to, regs, short, mut a) } }
+        },
+    }
+    a
+}
+
+fn golden_show(a: GoldenAnswer) -> str {
+    let out = ""
+    if a.error is .Some(x) { out.push(" error=$x") }
+    if a.partial is .Some(x) { out.push(" partial=$x") }
+    if a.empty is .Some(x) { out.push(" empty=$x") }
+    if a.left is .Some(x) { out.push(" left=$x") }
+    if a.write_error is .Some(x) { out.push(" write_error=$x") }
+    if a.hash is .Some(x) { out.push(" hash=$x") }
+    if a.json is .Some(x) { out.push(" json=$x") }
+    if a.out is .Some(x) { out.push(" out=$x") }
+    out
+}
+
+fn golden_expected(row: std.json.Value) -> Option<GoldenAnswer> {
+    let a = golden_nothing()
+    let .Some(o) = row.get_view("output") else { return .None }
+    a.error = golden_text(o, "error")
+    a.partial = golden_flag(o, "partial")
+    a.empty = golden_flag(o, "empty")
+    a.left = golden_int(o, "left")
+    a.write_error = golden_text(o, "write_error")
+    if o.get_view("hash") is .Some(h) { a.hash = .Some(golden_hash_expected(h)) }
+    a.json = golden_text(o, "json")
+    if row.get_view("out") is .Some(list) { if list.at_view(0) is .Some(x) { a.out = x.as_str() } }
+    .Some(a)
+}
+
+fn golden_case(row: std.json.Value) -> Option<GoldenCase> {
+    let .Some(i) = row.get_view("input") else { return .None }
+    .Some(GoldenCase {
+        from: golden_text(i, "from")?, to: golden_text(i, "to")?, value: golden_text(i, "value") ?? "",
+        blob: golden_blob(row, "blobs") ?? [],
+    })
+}
+
+/// How many cases of one pair of forms there were, and how many were right.
+struct Tally {
+    pair: str
+    seen: u64
+    passed: u64
+}
+
+struct GoldenRun {
+    tallies: Vec<Tally>
+    wrong: str
+    failures: u64
+}
+
+priv fn GoldenRun.count(mut run: GoldenRun, pair: str, right: bool) {
+    let at: u64 = 0
+    while at < run.tallies.len() && run.tallies[at].pair != pair { at += 1 }
+    if at == run.tallies.len() { run.tallies.push(Tally { pair: pair.clone(), seen: 0, passed: 0 }) }
+    run.tallies[at].seen += 1
+    if right { run.tallies[at].passed += 1 }
+}
+
+priv fn cut(s: str) -> str {
+    if s.len() < 1500 { s.clone() } else { "${s[0..std.text.floor_char_boundary(s, 700)]} … (${s.len()} bytes)" }
+}
+
+/// Answers the cases of a goldens file that `wanted` picks and compares all of each answer.
+fn golden_run(text: str, regs: Registries, wanted: (GoldenCase) -> bool) -> GoldenRun fails { std.json.Bad } {
+    let run = GoldenRun { tallies: [], wrong: "", failures: 0 }
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.Value.parse(line)?
+        let id = golden_text(row, "id") ?? "?"
+        let .Some(c) = golden_case(row) else { run.wrong.push("$id cannot be read\n"); continue }
+        let .Some(want) = golden_expected(row) else { run.wrong.push("$id has no answer\n"); continue }
+        if !wanted(c) { continue }
+        let pair = "${c.from}->${c.to}"
+        let want_text = golden_show(want)
+        let got_text = golden_show(golden_answer(c, regs, (want.out ?? "").starts_with("crc32c:")))
+        run.count(pair, got_text == want_text)
+        if got_text != want_text {
+            run.failures += 1
+            if run.failures <= 400 { run.wrong.push("$id ($pair)\n  want${cut(want_text)}\n  got ${cut(got_text)}\n") }
+        }
+    }
+    run
+}
+
+/// Prints and checks a run: every case right, and exactly these many of each pair.
+priv fn GoldenRun.check(run: GoldenRun, name: str, totals: [(str, u64)]) -> bool needs { std.sys.Stdio } {
+    let ok = run.wrong.is_empty() && run.tallies.len() == totals.len()
+    let sum: u64 = 0
+    let right: u64 = 0
+    for t in run.tallies {
+        let want: u64 = 0
+        for x in totals { if x.0 == t.pair { want = x.1 } }
+        let _ = dbg("$name ${t.pair}: ${t.passed}/$want")
+        if t.seen != want || t.passed != want { ok = false }
+        sum += t.seen
+        right += t.passed
+    }
+    let _ = dbg("$name: $right/$sum, ${run.failures} wrong")
+    if !run.wrong.is_empty() { std.sys.Stdio.eprintln(run.wrong) }
+    ok
+}
+
+/// How many cases each goldens file has.
+const GOLDEN_FILES: [(str, u64); 6] = [
+    ("items.jsonl", 1155), ("items_extra.jsonl", 1905), ("items_pack.jsonl", 1264), ("items_pack_names.jsonl", 150),
+    ("items_text.jsonl", 9827), ("packs.jsonl", 225),
+]
+
+/// The text of a goldens file, or none with a note when it is not here. One that is empty or cut
+/// short comes back as nothing, which no test's totals allow.
+fn golden_file(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.sys.Env.var_non_empty("BMC_GOLDENS") ?? ""
+    let path = std.path.join(dir, name)
+    if dir.is_empty() || !std.sys.Fs.exists(path)? {
+        let _ = dbg("mcslot goldens $name skipped: set BMC_GOLDENS; fixtures/items_extra/record.sh records the extra ones")
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let lines: u64 = 0
+    for line in text.lines() { if !line.is_empty() { lines += 1 } }
+    for f in GOLDEN_FILES {
+        if f.0 == name && f.1 != lines {
+            let _ = dbg("mcslot goldens $name has $lines cases, not ${f.1}")
+            return .Some("")
+        }
+    }
+    .Some(text)
+}
+
+const ITEMS: [(str, u64); 8] = [
+    ("wire->wire", 128), ("wire->hash", 128), ("wire->nbt", 128), ("json->nbt", 123), ("json->wire", 123),
+    ("json->hash", 123), ("snbt->nbt", 201), ("snbt->hash", 201),
+]
+
+const EXTRA: [(str, u64); 9] = [
+    ("wire->wire", 492), ("wire->nbt", 445), ("wire->hash", 445), ("json->nbt", 174), ("json->hash", 173), ("json->wire", 66), ("json->creative", 48), ("creative->creative", 31), ("creative->nbt", 31),
+]
+
+const PACK: [(str, u64); 8] = [
+    ("wire->wire", 245), ("wire->nbt", 245), ("wire->hash", 245), ("json->nbt", 219), ("json->wire", 215), ("json->hash", 93), ("creative->creative", 1), ("creative->nbt", 1),
+]
+
+/// Each test takes one group, told by how the case's name starts; together they are the whole file.
+const TEXT_TEXT: [(str, u64); 8] = [("json->kept", 720), ("json->hash", 720), ("json->wire", 45), ("json->json", 45), ("snbt->kept", 720), ("snbt->hash", 720), ("snbt->wire", 45), ("snbt->json", 45)]
+const TEXT_HOVER: [(str, u64); 8] = [("json->kept", 125), ("json->hash", 125), ("json->wire", 75), ("json->json", 75), ("snbt->kept", 125), ("snbt->hash", 125), ("snbt->wire", 75), ("snbt->json", 75)]
+const TEXT_RANDOM: [(str, u64); 8] = [("json->kept", 700), ("json->hash", 700), ("json->wire", 700), ("json->json", 700), ("snbt->kept", 700), ("snbt->hash", 700), ("snbt->wire", 700), ("snbt->json", 700)]
+const TEXT_LARGE: [(str, u64); 11] = [("json->kept", 90), ("snbt->kept", 90), ("wire->wire", 25), ("wire->nbt", 25), ("wire->hash", 25), ("json->nbt", 11), ("json->hash", 10), ("json->wire", 11), ("snbt->nbt", 27), ("snbt->hash", 26), ("snbt->wire", 27)]
+
+const MOVED_TEXT: [(str, u64); 6] = [
+    ("json->kept", 1635), ("json->hash", 1555), ("json->nbt", 11), ("snbt->kept", 1635), ("snbt->hash", 1571), ("snbt->nbt", 27),
+]
+
+const MOVED: [(str, u64); 4] = [
+    ("json->nbt", 123), ("snbt->nbt", 201), ("json->hash", 123), ("snbt->hash", 201),
+]
+
+const MOVED_EXTRA: [(str, u64); 2] = [
+    ("json->nbt", 174), ("json->hash", 173),
+]
+
+test "items probe goldens: all 1155 cases" {
+    provide { std.sys.Host } {
+        let .Some(text) = golden_file("items.jsonl")? else { return }
+        assert golden_run(text, Registries.new(), { _ => true })?.check("items", ITEMS)
+    }
+}
+
+/// What Calcite's cases leave out: recorded by `fixtures/items_extra/record.sh`.
+test "items probe goldens: our own extra cases" {
+    provide { std.sys.Host } {
+        let .Some(text) = golden_file("items_extra.jsonl")? else { return }
+        assert golden_run(text, Registries.new(), { _ => true })?.check("extra", EXTRA)
+    }
+}
+
+/// Text in every place items hold it, items inside text, and values of more than 2 MiB: recorded by
+/// `fixtures/items_extra/record.sh text`.
+priv fn golden_texts_run(start: str, totals: [(str, u64)]) -> bool needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(text) = golden_file("items_text.jsonl")? else { return true }
+    // Reading only the lines of one group; "" is what no other group takes.
+    let mine = ""
+    for line in text.lines() {
+        let group = if line.starts_with("{\"id\":\"text-") { "text-" } else if line.starts_with("{\"id\":\"hover-") { "hover-" }
+            else if line.starts_with("{\"id\":\"random-") { "random-" } else { "" }
+        if group == start { mine.push(line); mine.push("\n") }
+    }
+    golden_run(mine, Registries.new(), { _ => true })?.check("texts $start", totals)
+}
+
+test "items probe goldens: text wherever items hold it" {
+    provide { std.sys.Host } { assert golden_texts_run("text-", TEXT_TEXT)? }
+}
+
+test "items probe goldens: items inside text" {
+    provide { std.sys.Host } { assert golden_texts_run("hover-", TEXT_HOVER)? }
+}
+
+test "items probe goldens: random text" {
+    provide { std.sys.Host } { assert golden_texts_run("random-", TEXT_RANDOM)? }
+}
+
+test "items probe goldens: text on the wire, large and deep values, bad names" {
+    provide { std.sys.Host } { assert golden_texts_run("", TEXT_LARGE)? }
+}
+
+/// Registries filled with what vanilla said it had after loading our data pack.
+priv fn pack_registries(names: str) -> Registries fails { std.json.Bad } {
+    let regs = Registries.new()
+    for line in names.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.Value.parse(line)?
+        let registry = golden_text(row, "registry") ?? "?"
+        let entries = golden_texts(row, "entries")
+        let titles = golden_texts(row, "titles")
+        for i in 0..titles.len() { let _ = regs.set_title(registry, entries[i], titles[i]) }
+        let _ = regs.set_entries(registry, entries)
+        let _ = regs.set_tags(registry, golden_texts(row, "tags"))
+    }
+    regs
+}
+
+priv fn golden_texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.as_str() ?? "?") } }
+    }
+    out
+}
+
+test "items probe goldens: with a data pack's entries and tags" {
+    provide { std.sys.Host } {
+        let .Some(text) = golden_file("items_pack.jsonl")? else { return }
+        let .Some(names) = golden_file("items_pack_names.jsonl")? else { return }
+        assert golden_run(text, pack_registries(names)?, { _ => true })?.check("pack", PACK)
+    }
+}
+
+/// Vanilla's entries with every network id moved. What is saved, and its hash, must not change.
+priv fn backwards() -> Registries {
+    let regs = Registries.new()
+    for reg in FIRST_DATA_DRIVEN..REGISTRY_COUNT {
+        if !data_driven(reg) { continue }
+        let all: Vec<str> = []
+        let i = vanilla_size(reg)
+        while i > 0 { i -= 1; all.push(vanilla_name(reg, i.to_i32()) ?? "?") }
+        let _ = regs.set_entries("minecraft:${path_of(reg)}", all)
+    }
+    regs
+}
+
+test "items probe goldens: saved forms and hashes do not depend on network ids" {
+    provide { std.sys.Host } {
+        let regs = backwards()
+        assert regs.find("minecraft:enchantment", "minecraft:wind_burst") == .Some(0)
+        for name in ["items.jsonl", "items_extra.jsonl"] {
+            let .Some(text) = golden_file(name)? else { continue }
+            let run = golden_run(text, regs, { c => (c.from == "json" || c.from == "snbt") && (c.to == "nbt" || c.to == "hash") })?
+            assert if name == "items.jsonl" { run.check("backwards", MOVED) } else { run.check("backwards extra", MOVED_EXTRA) }
+        }
+    }
+}
+
+test "items probe goldens: names in text do not depend on network ids" {
+    provide { std.sys.Host } {
+        let .Some(text) = golden_file("items_text.jsonl")? else { return }
+        let run = golden_run(text, backwards(), { c => (c.from == "json" || c.from == "snbt") && (c.to == "nbt" || c.to == "hash" || c.to == "kept") })?
+        assert run.check("backwards text", MOVED_TEXT)
+    }
+}

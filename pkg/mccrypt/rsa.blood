@@ -1,0 +1,509 @@
+// Ported from Minecraft 26.4.1 SigningCryptoUtils / SignatureValidator callers.
+namespace mccrypt
+
+/// Signature length of the 2048-bit player profile key used by signed chat.
+pub const RSA_SIGNATURE_BYTES: u64 = 256
+
+const RSA_MAX_DER_BYTES: u64 = 1024
+
+const RSA_MAX_LIMBS: u64 = 64
+
+const RSA_MAX_MODULUS_BYTES: u64 = 512
+
+const RSA_OID: [u8; 9] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+
+const SHA1_DIGEST_INFO_PREFIX: [u8; 15] = b"\x30\x21\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x04\x14"
+
+const SHA256_DIGEST_INFO_PREFIX: [u8; 19] = b"\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"
+
+/// Hash choice for RSA PKCS#1 v1.5 signature verification.
+@derive(Copy, Eq)
+pub enum RsaHash {
+    Sha1
+    Sha256
+}
+
+/// A parsed X.509 SubjectPublicKeyInfo RSA public key, ready for repeated verification.
+pub struct RsaPublicKey {
+    priv n_bytes: u64
+    priv e: u64
+    priv e_bits: u64
+    priv mont: Mont
+}
+
+/// Parses an X.509 SubjectPublicKeyInfo DER RSA public key (modulus up to 4096 bits, exponent
+/// up to 64 bits). Returns `.None` on any malformed or unsupported key.
+pub fn RsaPublicKey.from_der(der: [u8]) -> Option<RsaPublicKey> {
+    if der.len() == 0 || der.len() > RSA_MAX_DER_BYTES {
+        return .None
+    }
+    let outer = der_next(der, 0, der.len())?
+    if outer.tag != 0x30 || outer.next != der.len() {
+        return .None
+    }
+    let alg = der_next(der, outer.start, outer.next)?
+    if alg.tag != 0x30 {
+        return .None
+    }
+    let oid = der_next(der, alg.start, alg.next)?
+    if oid.tag != 0x06 || oid.len != 9 {
+        return .None
+    }
+    for i in 0..9 {
+        if der[oid.start + i] != RSA_OID[i] {
+            return .None
+        }
+    }
+    if oid.next == alg.next {
+        // Parameters omitted.
+    } else {
+        let params = der_next(der, oid.next, alg.next)?
+        if params.tag != 0x05 || params.len != 0 || params.next != alg.next {
+            return .None
+        }
+    }
+    let bits = der_next(der, alg.next, outer.next)?
+    if bits.tag != 0x03 || bits.next != outer.next || bits.len < 2 {
+        return .None
+    }
+    if der[bits.start] != 0 {
+        return .None
+    }
+    let bit_end = bits.next
+    let bit_start = bits.start + 1
+    let seq = der_next(der, bit_start, bit_end)?
+    if seq.tag != 0x30 || seq.next != bit_end {
+        return .None
+    }
+    let n_t = der_next(der, seq.start, seq.next)?
+    if n_t.tag != 0x02 || n_t.len == 0 {
+        return .None
+    }
+    let e_t = der_next(der, n_t.next, seq.next)?
+    if e_t.tag != 0x02 || e_t.len == 0 || e_t.next != seq.next {
+        return .None
+    }
+    if (der[n_t.start] & 0x80) != 0 || (der[e_t.start] & 0x80) != 0 {
+        return .None
+    }
+    let n_off = n_t.start
+    let n_len = n_t.len
+    while n_len > 1 && der[n_off] == 0 {
+        n_off += 1
+        n_len -= 1
+    }
+    if n_len == 0 || n_len > RSA_MAX_MODULUS_BYTES {
+        return .None
+    }
+    let e_off = e_t.start
+    let e_len = e_t.len
+    while e_len > 1 && der[e_off] == 0 {
+        e_off += 1
+        e_len -= 1
+    }
+    if e_len == 0 || e_len > 8 {
+        return .None
+    }
+    let e_val: u64 = 0
+    for i in 0..e_len {
+        e_val = (e_val << 8) | der[e_off + i].to_u64()
+    }
+    if e_val < 3 || (e_val & 1) == 0 {
+        return .None
+    }
+    let n_limbs_arr = limbs_from_be_slice(der, n_off, n_len)
+    let n_limb_count = (n_len + 7) / 8
+    if (n_limbs_arr[0] & 1) == 0 {
+        return .None
+    }
+    let m = mont_new(n_limbs_arr, n_limb_count)
+    let e_bits = 64 - e_val.leading_zeros()
+    .Some(RsaPublicKey {
+        n_bytes: n_len,
+        e: e_val,
+        e_bits: e_bits,
+        mont: m,
+    })
+}
+
+/// Modulus size of this key in bytes.
+pub fn RsaPublicKey.modulus_bytes(k: RsaPublicKey) -> u64 {
+    k.n_bytes
+}
+
+/// Verifies a PKCS#1 v1.5 RSA signature over `message` with the chosen hash.
+pub fn RsaPublicKey.verify(k: RsaPublicKey, hash: RsaHash, message: [u8], signature: [u8]) -> bool {
+    if signature.len() != k.n_bytes {
+        return false
+    }
+    let s = limbs_from_be_slice(signature, 0, signature.len())
+    if limbs_cmp(s, k.mont.n, k.mont.len) >= 0 {
+        return false
+    }
+    let m_std = mont_pow_public(k.mont, s, k.e, k.e_bits)
+    let em = limbs_to_be_vec(m_std, k.n_bytes)
+    match hash {
+        .Sha1 => emsa_pkcs1_ok(em, SHA1_DIGEST_INFO_PREFIX, std.crypto.sha1(message)),
+        .Sha256 => emsa_pkcs1_ok(em, SHA256_DIGEST_INFO_PREFIX, std.crypto.sha256(message)),
+    }
+}
+
+/// Verifies a `SHA1withRSA` (PKCS#1 v1.5) signature.
+pub fn RsaPublicKey.verify_sha1(k: RsaPublicKey, message: [u8], signature: [u8]) -> bool {
+    RsaPublicKey.verify(k, RsaHash.Sha1, message, signature)
+}
+
+/// Verifies a `SHA256withRSA` (PKCS#1 v1.5) signature.
+pub fn RsaPublicKey.verify_sha256(k: RsaPublicKey, message: [u8], signature: [u8]) -> bool {
+    RsaPublicKey.verify(k, RsaHash.Sha256, message, signature)
+}
+
+/// Parses `public_key_der` as an X.509 RSA key and verifies a `SHA1withRSA` signature.
+pub fn verify_sha1_with_rsa(public_key_der: [u8], message: [u8], signature: [u8]) -> bool {
+    let .Some(key) = RsaPublicKey.from_der(public_key_der) else {
+        return false
+    }
+    RsaPublicKey.verify_sha1(key, message, signature)
+}
+
+/// Parses `public_key_der` as an X.509 RSA key and verifies a `SHA256withRSA` signature.
+pub fn verify_sha256_with_rsa(public_key_der: [u8], message: [u8], signature: [u8]) -> bool {
+    let .Some(key) = RsaPublicKey.from_der(public_key_der) else {
+        return false
+    }
+    RsaPublicKey.verify_sha256(key, message, signature)
+}
+
+/// The signed payload of a profile public key: profile UUID, expiry milliseconds and key DER,
+/// matching `ProfilePublicKey.Data.signedPayload`.
+pub fn profile_key_payload(profile_id: std.Uuid, expires_at_ms: i64, profile_key_der: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(24 + profile_key_der.len())
+    out.push_u64_be(profile_id.hi)
+    out.push_u64_be(profile_id.lo)
+    out.push_u64_be(expires_at_ms.to_u64())
+    out.push_bytes(profile_key_der)
+    out
+}
+
+/// Verifies Mojang services' `SHA1withRSA` signature over a player profile public key.
+pub fn verify_profile_key_signature(
+    services_key_der: [u8],
+    profile_id: std.Uuid,
+    expires_at_ms: i64,
+    profile_key_der: [u8],
+    signature: [u8],
+) -> bool {
+    let payload = profile_key_payload(profile_id, expires_at_ms, profile_key_der)
+    verify_sha1_with_rsa(services_key_der, payload, signature)
+}
+
+/// Returns whether the RSA PKCS#1 v1.5 encoded message `em` is valid for `prefix` + `digest`.
+priv fn emsa_pkcs1_ok(em: [u8], prefix: [u8], digest: [u8]) -> bool {
+    let k = em.len()
+    let t = prefix.len() + digest.len()
+    if k < t + 11 {
+        return false
+    }
+    let sep = k - t - 1
+    let diff: u8 = 0
+    diff |= em[0] ^ 0
+    diff |= em[1] ^ 1
+    for i in 2..sep {
+        diff |= em[i] ^ 0xff
+    }
+    diff |= em[sep]
+    let start = sep + 1
+    for i in 0..prefix.len() {
+        diff |= em[start + i] ^ prefix[i]
+    }
+    for i in 0..digest.len() {
+        diff |= em[start + prefix.len() + i] ^ digest[i]
+    }
+    diff == 0
+}
+
+@derive(Copy)
+priv struct DerTlv {
+    tag: u8
+    start: u64
+    len: u64
+    next: u64
+}
+
+priv fn der_next(src: [u8], at: u64, limit: u64) -> Option<DerTlv> {
+    if at >= limit || limit > src.len() {
+        return .None
+    }
+    if at + 1 >= limit {
+        return .None
+    }
+    let tag = src[at]
+    if (tag & 0x1f) == 0x1f {
+        return .None
+    }
+    let b0 = src[at + 1]
+    let len: u64 = 0
+    let header: u64 = 0
+    if b0 < 0x80 {
+        len = b0.to_u64()
+        header = 2
+    } else {
+        if b0 == 0x80 || b0 == 0xff {
+            return .None
+        }
+        let n = (b0 & 0x7f).to_u64()
+        if n == 0 || n > 4 {
+            return .None
+        }
+        if at + 2 + n > limit {
+            return .None
+        }
+        let v: u64 = 0
+        for i in 0..n {
+            v = (v << 8) | src[at + 2 + i].to_u64()
+        }
+        if v < 128 {
+            return .None
+        }
+        if n > 1 {
+            let min_value: u64 = 1 << (8 * (n - 1))
+            if v < min_value {
+                return .None
+            }
+        }
+        len = v
+        header = 2 + n
+    }
+    let start = at + header
+    if start > limit {
+        return .None
+    }
+    if len > limit - start {
+        return .None
+    }
+    .Some(DerTlv {
+        tag: tag,
+        start: start,
+        len: len,
+        next: start + len,
+    })
+}
+
+/// Montgomery parameters for an odd modulus `n` with `len` used limbs.
+priv struct Mont {
+    n: [u64; 64]
+    len: u64
+    n0inv: u64
+    r2: [u64; 64]
+    one_m: [u64; 64]
+}
+
+@overflow(wrap)
+@inline
+priv fn mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+    let w = a.mul_wide(b)
+    let (lo1, c1) = w.lo.carrying_add(c, false)
+    let (lo2, c2) = lo1.carrying_add(carry, false)
+    let cd: u64 = (if c1 { 1 } else { 0 }) + (if c2 { 1 } else { 0 })
+    let hi = w.hi.wrapping_add(cd)
+    (lo2, hi)
+}
+
+@inline
+priv fn small_limb(v: u64) -> [u64; 64] {
+    let a: [u64; 64] = [0; 64]
+    a[0] = v
+    a
+}
+
+@overflow(wrap)
+priv fn limbs_cmp(a: [u64; 64], b: [u64; 64], len: u64) -> i64 {
+    for step in 0..len {
+        let i = len - 1 - step
+        if a[i] != b[i] {
+            if a[i] > b[i] {
+                return 1
+            } else {
+                return -1
+            }
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn limbs_from_be_slice(src: [u8], start: u64, len: u64) -> [u64; 64] {
+    let out: [u64; 64] = [0; 64]
+    for i in 0..len {
+        let byte = src[start + len - 1 - i].to_u64()
+        let limb = i >> 3
+        let shift = (i & 7) * 8
+        out[limb] |= byte << shift
+    }
+    out
+}
+
+priv fn limbs_to_be_vec(limbs: [u64; 64], nbytes: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(nbytes)
+    for k in 0..nbytes {
+        let byte_index = nbytes - 1 - k
+        let limb_index = byte_index >> 3
+        let shift = (byte_index & 7) * 8
+        out.push(((limbs[limb_index] >> shift) & 0xff).to_u8())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn limbs_sub_assign(mut a: [u64; 64], b: [u64; 64], len: u64) {
+    let borrow = false
+    for i in 0..len {
+        let (d, nb) = a[i].borrowing_sub(b[i], borrow)
+        a[i] = d
+        borrow = nb
+    }
+}
+
+@overflow(wrap)
+priv fn mod_double(n: [u64; 64], len: u64, mut x: [u64; 64]) {
+    let carry: u64 = 0
+    for i in 0..len {
+        let next = x[i] >> 63
+        x[i] = (x[i] << 1) | carry
+        carry = next
+    }
+    let ge = limbs_cmp(x, n, len) >= 0
+    if carry != 0 || ge {
+        limbs_sub_assign(mut x, n, len)
+    }
+}
+
+@overflow(wrap)
+priv fn mont_new(n: [u64; 64], len: u64) -> Mont {
+    let inv: u64 = 1
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2 - n[0].wrapping_mul(inv))
+    }
+    let m = Mont {
+        n: n,
+        len: len,
+        n0inv: 0 - inv,
+        r2: [0; 64],
+        one_m: [0; 64],
+    }
+    let cur: [u64; 64] = [0; 64]
+    cur[0] = 1
+    let steps = len * 128
+    for _ in 0..steps {
+        mod_double(n, len, mut cur)
+    }
+    m.r2 = cur
+    let one = small_limb(1)
+    let om: [u64; 64] = [0; 64]
+    mont_mul(m, one, cur, mut om)
+    m.one_m = om
+    m
+}
+
+@overflow(wrap)
+priv fn mont_mul(m: Mont, a: [u64; 64], b: [u64; 64], mut out: [u64; 64]) {
+    let k = m.len
+    let prod: [u64; 130] = [0; 130]
+    for i in 0..k {
+        let ai = a[i]
+        let carry: u64 = 0
+        for j in 0..k {
+            let (lo, hi) = mac(ai, b[j], prod[i + j], carry)
+            prod[i + j] = lo
+            carry = hi
+        }
+        let idx0 = i + k
+        let (lo0, c0) = prod[idx0].carrying_add(carry, false)
+        prod[idx0] = lo0
+        let c: u64 = if c0 { 1 } else { 0 }
+        let at = idx0 + 1
+        while c != 0 {
+            let (lo, cf) = prod[at].carrying_add(c, false)
+            prod[at] = lo
+            c = if cf { 1 } else { 0 }
+            at += 1
+        }
+    }
+    for i in 0..k {
+        let mv = prod[i].wrapping_mul(m.n0inv)
+        let carry: u64 = 0
+        for j in 0..k {
+            let (lo, hi) = mac(mv, m.n[j], prod[i + j], carry)
+            prod[i + j] = lo
+            carry = hi
+        }
+        let idx0 = i + k
+        let (lo0, c0) = prod[idx0].carrying_add(carry, false)
+        prod[idx0] = lo0
+        let c: u64 = if c0 { 1 } else { 0 }
+        let at = idx0 + 1
+        while c != 0 {
+            let (lo, cf) = prod[at].carrying_add(c, false)
+            prod[at] = lo
+            c = if cf { 1 } else { 0 }
+            at += 1
+        }
+    }
+    let res: [u64; 64] = [0; 64]
+    for i in 0..k {
+        res[i] = prod[k + i]
+    }
+    let high = prod[2 * k]
+    let tmp: [u64; 64] = [0; 64]
+    let borrow = false
+    for i in 0..k {
+        let (d, nb) = res[i].borrowing_sub(m.n[i], borrow)
+        tmp[i] = d
+        borrow = nb
+    }
+    let (_, b2) = high.borrowing_sub(0, borrow)
+    for i in 0..64 {
+        out[i] = 0
+    }
+    if !b2 {
+        for i in 0..k {
+            out[i] = tmp[i]
+        }
+    } else {
+        for i in 0..k {
+            out[i] = res[i]
+        }
+    }
+}
+
+priv fn mont_from(m: Mont, x: [u64; 64], mut out: [u64; 64]) {
+    mont_mul(m, x, m.r2, mut out)
+}
+
+@overflow(wrap)
+priv fn mont_to(m: Mont, x: [u64; 64], mut out: [u64; 64]) {
+    mont_mul(m, x, small_limb(1), mut out)
+}
+
+@overflow(wrap)
+priv fn mont_pow_public(m: Mont, base: [u64; 64], e: u64, e_bits: u64) -> [u64; 64] {
+    let bm: [u64; 64] = [0; 64]
+    mont_from(m, base, mut bm)
+    let acc: [u64; 64] = m.one_m
+    for step in 0..e_bits {
+        let bit_index = e_bits - 1 - step
+        let bit = (e >> bit_index) & 1
+        let sq: [u64; 64] = [0; 64]
+        mont_mul(m, acc, acc, mut sq)
+        if bit != 0 {
+            let pr: [u64; 64] = [0; 64]
+            mont_mul(m, sq, bm, mut pr)
+            acc = pr
+        } else {
+            acc = sq
+        }
+    }
+    let out: [u64; 64] = [0; 64]
+    mont_to(m, acc, mut out)
+    out
+}

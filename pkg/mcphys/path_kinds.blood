@@ -1,0 +1,293 @@
+// What ground a mob would find itself on at a position, vanilla 26.4.1's getPathType,
+// getPathTypeStatic and getPathTypeOfMob of each evaluator.
+namespace mcphys
+
+// Every slot remembers two path types of one position: the block's own and the evaluator's. A slot
+// another position takes over is only worked out again.
+// From the top: 11 bits the epoch, 38 bits the position, 3 times 5 bits, one of them unused.
+const KIND_SLOTS: u64 = 8192
+const KIND_TURNS: u64 = 2048
+const KIND_UNKNOWN: u8 = 31
+const KIND_BLOCK: u64 = 0
+const KIND_GROUND: u64 = 5
+
+@inline
+priv fn kind_slot(x: i32, y: i32, z: i32) -> u64 {
+    return ((x & 31) | (z & 31) << 5 | (y & 7) << 10).to_u64()
+}
+
+@inline
+priv fn PathFinder.kind_tag(f: PathFinder, x: i32, y: i32, z: i32) -> u64 {
+    return f.epoch << 38 | ((x & 8191).to_u64() << 25 | (z & 8191).to_u64() << 12 | (y & 4095).to_u64())
+}
+
+@inline
+priv fn PathFinder.recall(f: PathFinder, x: i32, y: i32, z: i32, which: u64) -> u8 {
+    let e = f.kinds[kind_slot(x, y, z)]
+    if e >> 15 != f.kind_tag(x, y, z) {
+        return KIND_UNKNOWN
+    }
+    return (e >> which & 31).to_u8()
+}
+
+@inline
+priv fn PathFinder.remember(mut f: PathFinder, x: i32, y: i32, z: i32, which: u64, kind: u8) {
+    if !f.kinds_on {
+        return
+    }
+    let i = kind_slot(x, y, z)
+    let tag = f.kind_tag(x, y, z)
+    let e = f.kinds[i]
+    if e >> 15 != tag {
+        e = tag << 15 | 0x7FFF
+    }
+    f.kinds[i] = e & ~(31u64 << which) | kind.to_u64() << which
+}
+
+// Forgets what `kinds` holds, and starts counting anew what the level's cache is asked for.
+fn PathFinder.next_epoch(mut f: PathFinder) {
+    f.epoch += 1
+    if f.epoch >= KIND_TURNS {
+        f.epoch = 1
+        for k in mut f.kinds { k = 0 }
+    }
+    if f.shared { f.types.next_epoch() }
+}
+
+// `getPathTypeFromState`.
+@inline
+fn PathFinder.block_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+    if f.shared {
+        return f.shared_kind(blocks, x, y, z)
+    }
+    let known = f.recall(x, y, z, KIND_BLOCK)
+    if known != KIND_UNKNOWN {
+        return known
+    }
+    let k = blocks.path_type(x, y, z)
+    f.remember(x, y, z, KIND_BLOCK, k)
+    return k
+}
+
+// `PathTypeCache.getOrCompute`. The evaluator's types may be remembered beside it only while all they were
+// worked out from is still in the cache; then asking again would find the same and change nothing.
+priv fn PathFinder.shared_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+    let key = path_key(x, y, z)
+    let i = path_slot(key)
+    let known = f.types.find(i, key)
+    if known != KIND_UNKNOWN {
+        return known
+    }
+    let k = blocks.path_type(x, y, z)
+    if f.types.in_use(i) {
+        f.next_epoch()
+    }
+    f.types.put(i, key, k)
+    return k
+}
+
+// `NodeEvaluator.getPathType`.
+fn PathFinder.ground_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, s: PathSeeker, x: i32, y: i32, z: i32) -> u8 {
+    let known = f.recall(x, y, z, KIND_GROUND)
+    if known != KIND_UNKNOWN {
+        return known
+    }
+    let began = f.epoch
+    let k = f.work_out_ground(blocks, s, x, y, z)
+    if f.epoch == began {
+        f.remember(x, y, z, KIND_GROUND, k)
+    }
+    return k
+}
+
+fn PathFinder.work_out_ground<B: BlockAccess>(mut f: PathFinder, blocks: B, s: PathSeeker, x: i32, y: i32, z: i32) -> u8 {
+    if s.flying {
+        return f.air_kind(blocks, x, y, z)
+    }
+    if s.frog && blocks.flags(x, y - 1, z) & BLOCK_FROG_JUMP != 0 {
+        return PATH_OPEN
+    }
+    if s.home is .Some(h) {
+        let far = distance_sqr(h.0, h.1, h.2, x, y, z)
+        if far > 1024.0 && far >= distance_sqr(h.0, h.1, h.2, f.bx, f.by, f.bz) {
+            return PATH_BLOCKED
+        }
+    }
+    if s.amphibious && f.block_kind(blocks, x, y, z) == PATH_WATER {
+        for d in 0i32..6 {
+            let (dx, dy, dz) = direction_step(d)
+            if f.block_kind(blocks, x + dx, y + dy, z + dz) == PATH_BLOCKED {
+                return PATH_WATER_BORDER
+            }
+        }
+        return PATH_WATER
+    }
+    return f.walk_kind(blocks, x, y, z)
+}
+
+priv fn distance_sqr(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f64 {
+    let x = ax.to_f64() - bx.to_f64()
+    let y = ay.to_f64() - by.to_f64()
+    let z = az.to_f64() - bz.to_f64()
+    return x * x + y * y + z * z
+}
+
+// `getPathTypeStatic`.
+fn PathFinder.walk_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+    let here = f.block_kind(blocks, x, y, z)
+    if here != PATH_OPEN || y < f.min_y + 1 {
+        return here
+    }
+    let below = f.block_kind(blocks, x, y - 1, z)
+    if below == PATH_OPEN || below == PATH_WATER || below == PATH_LAVA || below == PATH_WALKABLE {
+        return PATH_OPEN
+    }
+    if below == PATH_FIRE || below == PATH_DAMAGING || below == PATH_STICKY || below == PATH_DAMAGE_CAUTIOUS {
+        return below
+    }
+    if below == PATH_POWDER_SNOW { return PATH_ON_TOP_OF_POWDER_SNOW }
+    if below == PATH_DROP_DOWN { return PATH_ON_TOP_OF_DROP_DOWN }
+    return f.beside(blocks, x, y, z, PATH_WALKABLE)
+}
+
+// `checkNeighbourBlocks`.
+priv fn PathFinder.beside<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32, otherwise: u8) -> u8 {
+    for dx in -1i32..2 {
+        for dy in -1i32..2 {
+            for dz in -1i32..2 {
+                if dx == 0 && dz == 0 { continue }
+                let k = f.block_kind(blocks, x + dx, y + dy, z + dz)
+                // Most neighbours are air or plain ground.
+                if k <= PATH_OPEN { continue }
+                if k == PATH_DAMAGING { return PATH_DAMAGING_IN_NEIGHBOR }
+                if k == PATH_FIRE || k == PATH_LAVA { return PATH_FIRE_IN_NEIGHBOR }
+                if k == PATH_WATER { return PATH_WATER_BORDER }
+                if k == PATH_DAMAGE_CAUTIOUS { return PATH_DAMAGE_CAUTIOUS }
+            }
+        }
+    }
+    return otherwise
+}
+
+// `FlyNodeEvaluator.getPathType`.
+priv fn PathFinder.air_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+    let kind = f.block_kind(blocks, x, y, z)
+    if kind == PATH_OPEN && y >= f.min_y + 1 {
+        let below = f.block_kind(blocks, x, y - 1, z)
+        if below == PATH_FIRE || below == PATH_LAVA {
+            kind = PATH_FIRE
+        } else if below == PATH_DAMAGING || below == PATH_AVOID_IN_AIR {
+            kind = below
+        } else if below == PATH_FENCE {
+            if !(x == f.bx && y - 1 == f.by && z == f.bz) {
+                kind = PATH_FENCE
+            }
+        } else if below != PATH_WALKABLE && below != PATH_OPEN && below != PATH_WATER {
+            kind = PATH_WALKABLE
+        }
+    }
+    if kind == PATH_WALKABLE || kind == PATH_OPEN {
+        return f.beside(blocks, x, y, z, kind)
+    }
+    return kind
+}
+
+// The evaluator's cached type for the whole mob: `getCachedPathType` over `getPathTypeOfMob`.
+fn PathFinder.mob_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, s: PathSeeker, x: i32, y: i32, z: i32) -> u8 {
+    let key = path_key(x, y, z)
+    let turn = f.turn.to_u32()
+    let mask = f.mob_keys.len() - 1
+    let i = path_mix(key) >> 12 & mask
+    while f.mob_kinds[i] >> 8 == turn {
+        if f.mob_keys[i] == key {
+            return (f.mob_kinds[i] & 255).to_u8()
+        }
+        i = (i + 1) & mask
+    }
+    let k = if s.swimming { f.swim_kind(blocks, x, y, z) } else { f.work_out_mob(blocks, s, x, y, z) }
+    f.mob_keys[i] = key
+    f.mob_kinds[i] = turn << 8 | k.to_u32()
+    f.mob_count += 1
+    if f.mob_count * 2 > f.mob_keys.len() { f.grow_mob_kinds() }
+    return k
+}
+
+priv fn PathFinder.grow_mob_kinds(mut f: PathFinder) {
+    let keys = f.mob_keys.clone()
+    let kinds = f.mob_kinds.clone()
+    let size = keys.len() * 2
+    f.mob_keys = Vec.filled(size, 0u64)
+    f.mob_kinds = Vec.filled(size, 0u32)
+    for n in 0..keys.len() {
+        if kinds[n] >> 8 != f.turn.to_u32() { continue }
+        let i = path_mix(keys[n]) >> 12 & (size - 1)
+        while f.mob_kinds[i] != 0 { i = (i + 1) & (size - 1) }
+        f.mob_keys[i] = keys[n]
+        f.mob_kinds[i] = kinds[n]
+    }
+}
+
+priv fn PathFinder.work_out_mob<B: BlockAccess>(mut f: PathFinder, blocks: B, s: PathSeeker, x: i32, y: i32, z: i32) -> u8 {
+    // The types within the mob's box, a bit each.
+    let met: u32 = 0
+    for xx in x..x + f.wide {
+        for yy in y..y + f.tall {
+            for zz in z..z + f.wide {
+                let k = f.ground_kind(blocks, s, xx, yy, zz)
+                if k == PATH_DOOR_WOOD_CLOSED && s.can_open_doors && s.can_pass_doors {
+                    k = PATH_WALKABLE_DOOR
+                } else if k == PATH_DOOR_OPEN && !s.can_pass_doors {
+                    k = PATH_BLOCKED
+                } else if k == PATH_RAIL {
+                    if f.ground_kind(blocks, s, f.bx, f.by, f.bz) != PATH_RAIL && f.ground_kind(blocks, s, f.bx, f.by - 1, f.bz) != PATH_RAIL {
+                        k = PATH_UNPASSABLE_RAIL
+                    }
+                }
+                met |= 1u32 << k.to_u32()
+            }
+        }
+    }
+    if met != 0 && met & (met - 1) == 0 {
+        return met.trailing_zeros().to_u8()
+    }
+    if met >> PATH_FENCE.to_u32() & 1 != 0 { return PATH_FENCE }
+    if met >> PATH_UNPASSABLE_RAIL.to_u32() & 1 != 0 { return PATH_UNPASSABLE_RAIL }
+    let worst = PATH_BLOCKED
+    let most = f.maluses[PATH_BLOCKED.to_u64()]
+    for k in 0u8..27 {
+        if met >> k.to_u32() & 1 == 0 { continue }
+        let malus = f.maluses[k.to_u64()]
+        if malus < 0.0f32 {
+            return k
+        }
+        if malus >= most {
+            most = malus
+            worst = k
+        }
+    }
+    let here = f.ground_kind(blocks, s, x, y, z)
+    if f.wide > 1 {
+        let danger = f.maluses[PATH_BIG_MOBS_CLOSE_TO_DANGER.to_u64()]
+        return if f.maluses[here.to_u64()] < most && danger < most { PATH_BIG_MOBS_CLOSE_TO_DANGER } else { worst }
+    }
+    return if here == PATH_OPEN && worst != PATH_OPEN && most == 0.0f32 { PATH_OPEN } else { worst }
+}
+
+// `SwimNodeEvaluator.getPathTypeOfMob`.
+fn PathFinder.swim_kind<B: BlockAccess>(mut f: PathFinder, blocks: B, x: i32, y: i32, z: i32) -> u8 {
+    for xx in x..x + f.wide {
+        for yy in y..y + f.tall {
+            for zz in z..z + f.wide {
+                let at = blocks.block(xx, yy, zz)
+                if at.fluid is .None && at.flags & BLOCK_AIR != 0 && blocks.block(xx, yy - 1, zz).path_flags & PATH_FLAG_PATHFINDABLE_WATER != 0 {
+                    return PATH_BREACH
+                }
+                if !(at.fluid is .Water) {
+                    return PATH_BLOCKED
+                }
+            }
+        }
+    }
+    let last = blocks.block(x + f.wide - 1, y + f.tall - 1, z + f.wide - 1)
+    return if last.path_flags & PATH_FLAG_PATHFINDABLE_WATER != 0 { PATH_WATER } else { PATH_BLOCKED }
+}

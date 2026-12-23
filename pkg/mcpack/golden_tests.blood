@@ -1,0 +1,316 @@
+// The packs and allow_list probes against vanilla's recorded answers (rig/PacksProbe.java and
+// AllowListProbe.java in Calcite say what each case does).
+namespace mcpack
+
+struct BadCase { why: str }
+
+fn golden_rows(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = mcanvil.golden_dir() else {
+        dbg("mcpack $name goldens skipped: BMC_GOLDENS is not set")
+        return .None
+    }
+    let text = std.sys.Fs.read_text(mcanvil.path_join(dir, "$name.jsonl")) catch { _ => {
+        dbg("mcpack $name goldens skipped: no $name.jsonl")
+        return .None
+    } }
+    .Some(text)
+}
+
+fn row_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { out.push(mcanvil.elem(v, i).as_str() ?? "") }
+    out
+}
+
+fn member_strings(v: std.json.Value, key: str) -> Vec<str> {
+    match v.get_view(key) {
+        .Some(list) => row_strings(list),
+        .None => [],
+    }
+}
+
+test "allow_list golden cases" {
+    provide { std.sys.Host } {
+        let .Some(text) = golden_rows("allow_list") else { return }
+        let tmp = std.r#test.TempDir.with_prefix("mcpack-allow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let total: u64 = 0
+        let passed: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            total += 1
+            let row = std.json.Value.parse(line)?
+            let file = mcanvil.path_join(base, "$total.txt")
+            let blobs = mcanvil.row_blobs(row)?
+            if !blobs.is_empty() { std.sys.Fs.write(file, blobs[0])? }
+            let out = std.bytes.Bytes.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            let allow = mcanvil.read_allow_list(file, mut lines)
+            mcanvil.push_lines(mut out, lines.view_of())
+            for path in member_strings(row.get_view("input") ?? row, "paths") {
+                lines.clear()
+                let yes = allow.matches(path, mut lines)
+                mcanvil.push_lines(mut out, lines.view_of())
+                out.push_byte(if yes { 1 } else { 0 })
+            }
+            let want = mcanvil.row_expected(row)?
+            match mcanvil.first_diff(out.view_of(), want.view_of()) {
+                .None => { passed += 1 },
+                .Some(at) => dbg("ALLOW ${mcanvil.get_str(row, "id")} differs at $at"),
+            }
+        }
+        dbg("mcpack allow_list golden passed $passed of $total")
+        assert total == 379
+        assert passed == total
+    }
+}
+
+// The universe's folder taken out of a line, and `/` for every backslash, as the probe has it.
+fn plain_lines(lines: Vec<mcanvil.LogLine>, universe: str) -> Vec<mcanvil.LogLine> {
+    let out: Vec<mcanvil.LogLine> = []
+    for l in lines { out.push(mcanvil.LogLine { level: l.level, message: l.message.replace(universe, "").replace("\\", "/") }) }
+    out
+}
+
+fn push_names(mut out: std.bytes.Bytes, names: Vec<str>) {
+    out.push_u32_be(names.len().to_u32())
+    for n in names { mcanvil.push_message(mut out, n) }
+}
+
+fn feature_bits(names: Vec<str>) -> u32 {
+    let all = mcanvil.feature_names()
+    let bits: u32 = 0
+    for n in names { for i in 0..all.len() { if n == "minecraft:${all[i]}" { bits |= 1u32 << i.to_u32() } } }
+    bits
+}
+
+fn push_picked(mut out: std.bytes.Bytes, r: Repository, s: Selection) {
+    out.push_u32_be(r.packs.len().to_u32())
+    for p in r.packs {
+        mcanvil.push_message(mut out, p.id)
+        out.push_byte(match p.source { .BuiltIn => 0, .Feature => 1, .World => 2 })
+        out.push_byte(match p.meta.compatibility { .TooOld => 0, .TooNew => 1, .Unknown => 2, .Compatible => 3 })
+        push_names(mut out, mcanvil.feature_ids(p.meta.features))
+        mcanvil.push_message(mut out, mctext.Component.to_json(p.meta.description))
+    }
+    push_names(mut out, s.packs.enabled)
+    push_names(mut out, s.packs.disabled)
+    push_names(mut out, mcanvil.feature_ids(s.features))
+}
+
+// A case's state between its operations.
+struct Run {
+    universe: str
+    repo: Option<Repository>
+    picked: Option<Selection>
+    files: Option<Resources>
+}
+
+fn Run.open(mut run: Run, vanilla: Vec<u8>, mut lines: Vec<mcanvil.LogLine>) -> Resources needs { std.sys.Fs } fails { BadCase } {
+    if run.files.take() is .Some(f) { return f }
+    let repo = run.repo.take() ?? fail BadCase { why: "not picked" }
+    let picked = run.picked.take() ?? fail BadCase { why: "not picked" }
+    let pack = match VanillaPack.parse(vanilla.clone()) {
+        .Ok(v) => v,
+        .Err(why) => fail BadCase { why },
+    }
+    Resources.open(mut repo, picked, move pack, mut lines)
+}
+
+fn run_case(row: std.json.Value, universe: str, vanilla: Vec<u8>, d: mcdata.Dataset) -> std.bytes.Bytes needs { std.sys.Fs } fails { BadCase, std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let world = "${universe}world"
+    std.sys.Fs.make_dir_all(world)?
+    let blobs = mcanvil.row_blobs(row)?
+    let run = Run { universe: universe.clone(), repo: .None, picked: .None, files: .None }
+    let ops = (row.get_view("input") ?? row).get_view("ops") ?? row
+    for i in 0..ops.len() {
+        let op = mcanvil.elem(ops, i)
+        let name = mcanvil.elem(op, 0).as_str() ?? ""
+        let first = mcanvil.elem(op, 1).as_str() ?? ""
+        let place = mcanvil.path_join(world, first)
+        let lines: Vec<mcanvil.LogLine> = []
+        if name == "put" {
+            std.sys.Fs.make_dir_all(mcanvil.parent_path(place))?
+            std.sys.Fs.write(place, blobs[(mcanvil.elem(op, 2).as_i64() ?? 0).to_u64()])?
+        } else if name == "dir" {
+            std.sys.Fs.make_dir_all(place)?
+        } else if name == "link" {
+            std.sys.Fs.make_dir_all(mcanvil.parent_path(place))?
+            std.sys.Fs.symlink((mcanvil.elem(op, 2).as_str() ?? "").replace("<folder>", universe), place)?
+        } else if name == "allow" {
+            let text = std.text.from_utf8_lossy(blobs[(mcanvil.elem(op, 1).as_i64() ?? 0).to_u64()].view_of())
+            std.sys.Fs.write(mcanvil.path_join(universe, "allowed_symlinks.txt"), std.bytes.of_str(text.replace("<folder>", universe)))?
+        } else if name == "pick" {
+            let given = mcanvil.elem(op, 1)
+            let setup = Setup {
+                config: mcanvil.DataPacks { enabled: member_strings(given, "enabled"), disabled: member_strings(given, "disabled") },
+                features: feature_bits(member_strings(given, "features")),
+                init: (given.get_view("init") ?? given).as_bool() ?? false,
+                safe: (given.get_view("safe") ?? given).as_bool() ?? false,
+            }
+            let allow = mcanvil.read_allow_list(mcanvil.path_join(universe, "allowed_symlinks.txt"), mut lines)
+            let repo = Repository.find(mcanvil.path_join(world, "datapacks"), mut allow, mut lines)
+            let picked = repo.configure(setup, mut lines)
+            mcanvil.push_lines(mut out, plain_lines(lines, universe).view_of())
+            push_picked(mut out, repo, picked)
+            run.repo = .Some(repo)
+            run.picked = .Some(picked)
+            continue
+        } else if name == "list" {
+            let files = run.open(vanilla, mut lines)?
+            let found = match files.list(first, mcanvil.elem(op, 2).as_str() ?? "", mut lines) {
+                .Ok(f) => f,
+                .Err(why) => fail BadCase { why },
+            }
+            mcanvil.push_lines(mut out, plain_lines(lines, universe).view_of())
+            out.push_u32_be(found.len().to_u32())
+            for f in found {
+                mcanvil.push_message(mut out, f.id.text())
+                mcanvil.push_message(mut out, files.pack_id(f.file.pack.to_u64()))
+                let bytes = match files.read(f.file) {
+                    .Ok(b) => b,
+                    .Err(why) => fail BadCase { why },
+                }
+                out.push_u32_be(bytes.len().to_u32())
+                out.push_bytes(bytes.view_of())
+            }
+            run.files = .Some(files)
+            continue
+        } else if name == "load" {
+            let files = run.open(vanilla, mut lines)?
+            let loaded = Registries.load(mut files, d, mut lines)
+            push_loaded(mut out, loaded, plain_lines(lines, universe))?
+            continue
+        } else {
+            fail BadCase { why: "no operation $name" }
+        }
+        mcanvil.push_lines(mut out, plain_lines(lines, universe).view_of())
+    }
+    out
+}
+
+fn has_load(row: std.json.Value) -> bool {
+    let ops = (row.get_view("input") ?? row).get_view("ops") ?? row
+    for i in 0..ops.len() { if mcanvil.elem(ops, i).at_view(0) is .Some(n) { if (n.as_str() ?? "") == "load" { return true } } }
+    false
+}
+
+fn vanilla_bytes() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    // tools/pkgtest puts the fixtures beside the goldens.
+    let dir = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "${mcanvil.golden_dir() ?? "."}/../fixtures"
+    let bytes = std.sys.Fs.read("$dir/mcpack/vanilla.pack") catch { _ => {
+        dbg("mcpack goldens skipped: no mcpack/vanilla.pack in $dir")
+        return .None
+    } }
+    .Some(bytes)
+}
+
+// What stopped the registries, as the probe gives it: an exception of Gson's by its name alone.
+fn probe_text(text: str) -> str {
+    if !text.starts_with("Registry loading errors:") { return text.clone() }
+    let out: Vec<str> = []
+    let gson = false
+    for line in text.split("\n") {
+        if line.starts_with(">") || line.is_empty() {
+            gson = false
+        } else if gson {
+            continue
+        } else if line.starts_with("Caused by: com.google.gson.") {
+            gson = true
+            let end = line[11..].find(":") catch { std.NotFound { .. } => line.len() - 11 }
+            out.push(line[..11 + end].clone())
+            continue
+        }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+fn push_loaded(mut out: std.bytes.Bytes, loaded: Option<Registries>, lines: Vec<mcanvil.LogLine>) fails { BadCase } {
+    let sorted: Vec<mcanvil.LogLine> = []
+    for l in lines { sorted.push(mcanvil.LogLine { level: l.level, message: probe_text(l.message) }) }
+    sorted.sort_by { a, b => a.message.cmp(b.message) }
+    mcanvil.push_lines(mut out, sorted.view_of())
+    let .Some(all) = loaded else {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(1)
+    for reg in all.loaded {
+        if !reg.synced { continue }
+        mcanvil.push_message(mut out, reg.name)
+        out.push_u32_be(reg.ids.len().to_u32())
+        for i in 0..reg.ids.len() {
+            mcanvil.push_message(mut out, reg.ids[i].text())
+            match reg.network(i) {
+                .Ok(sent) => match sent {
+                    .Some(b) => {
+                        out.push_byte(1)
+                        out.push_u32_be(b.len().to_u32())
+                        out.push_bytes(b.view_of())
+                    },
+                    .None => out.push_byte(0),
+                },
+                .Err(why) => fail BadCase { why },
+            }
+        }
+    }
+}
+
+// Runs every `packs` case of one kind, those without `load` or a third of those with it: how many
+// passed, and of how many. None without the recorded answers.
+fn packs_cases(part: Option<u64>) -> Option<(u64, u64)> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, mcdata.Error, std.json.Bad } {
+    let .Some(text) = golden_rows("packs") else { return .None }
+    let .Some(vanilla) = vanilla_bytes() else { return .None }
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let tmp = std.r#test.TempDir.with_prefix("mcpack-packs")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let total: u64 = 0
+    let passed: u64 = 0
+    let shown: u64 = 0
+    let loads: u64 = 0
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.Value.parse(line)?
+        let load = has_load(row)
+        if load { loads += 1 }
+        if part is .Some(p) { if !load || loads % 3 != p { continue } } else if load { continue }
+        total += 1
+        let why: str = ""
+        let got = run_case(row, "${tmp.path()}/$total/", vanilla, d) catch {
+            BadCase { why: w } => {
+                why = w.clone()
+                std.bytes.Bytes.new()
+            },
+            std.sys.IoError { path, .. } => {
+                why = "a file error at $path"
+                std.bytes.Bytes.new()
+            },
+            std.Malformed { .. } => {
+                why = "a bad row"
+                std.bytes.Bytes.new()
+            },
+        }
+        let want = mcanvil.row_expected(row)?
+        let diff = mcanvil.first_diff(got.view_of(), want.view_of())
+        if why.is_empty() && diff is .None {
+            passed += 1
+        } else if shown < 12 {
+            shown += 1
+            let at = diff ?? 0
+            dbg("PACKS ${mcanvil.get_str(row, "id")}: $why at $at: ${mcanvil.shown_near(got.view_of(), at)} / ${mcanvil.shown_near(want.view_of(), at)}")
+        }
+    }
+    dbg("mcpack packs golden passed $passed of $total")
+    .Some((passed, total))
+}
+
+test "packs golden cases: finding, picking and listing" { provide { std.sys.Host } { if packs_cases(.None)? is .Some(n) { assert n == (90, 90) } } }
+
+test "packs golden cases: loading registries, first third" { provide { std.sys.Host } { if packs_cases(.Some(0))? is .Some(n) { assert n == (45, 45) } } }
+
+test "packs golden cases: loading registries, second third" { provide { std.sys.Host } { if packs_cases(.Some(1))? is .Some(n) { assert n == (45, 45) } } }
+
+test "packs golden cases: loading registries, last third" { provide { std.sys.Host } { if packs_cases(.Some(2))? is .Some(n) { assert n == (45, 45) } } }

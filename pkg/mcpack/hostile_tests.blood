@@ -1,0 +1,271 @@
+// Packs made to do harm: they have to fail with an error, or load without it, in little time.
+namespace mcpack
+
+struct ZipFile {
+    name: str
+    // What is stored, already deflated where `size` says how much it unpacks to.
+    bytes: Vec<u8>
+    size: Option<u64>
+}
+
+fn plain_file(name: str, text: str) -> ZipFile { ZipFile { name: name.clone(), bytes: std.bytes.of_str(text), size: .None } }
+
+fn zip_of(files: Vec<ZipFile>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for f in files {
+        let at = out.len().to_u32()
+        let name = std.bytes.of_str(f.name)
+        let method: u16 = if f.size.is_some() { 8 } else { 0 }
+        let size = (f.size ?? f.bytes.len()).to_u32()
+        out.push_u32_le(LOCAL_SIGNATURE)
+        out.push_u16_le(20)
+        out.push_u16_le(0)
+        out.push_u16_le(method)
+        out.push_u64_le(0)
+        out.push_u32_le(f.bytes.len().to_u32())
+        out.push_u32_le(size)
+        out.push_u16_le(f.name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_bytes(name.view_of())
+        out.push_bytes(f.bytes.view_of())
+        list.push_u32_le(ENTRY_SIGNATURE)
+        list.push_u32_le(20)
+        list.push_u16_le(0)
+        list.push_u16_le(method)
+        list.push_u64_le(0)
+        list.push_u32_le(f.bytes.len().to_u32())
+        list.push_u32_le(size)
+        list.push_u16_le(f.name.len().to_u16())
+        for _ in 0..6 { list.push_u16_le(0) }
+        list.push_u32_le(at)
+        list.push_bytes(name.view_of())
+    }
+    let at = out.len().to_u32()
+    let size = list.len().to_u32()
+    out.push_bytes(list.view_of())
+    out.push_u32_le(END_SIGNATURE)
+    out.push_u32_le(0)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(files.len().to_u16())
+    out.push_u32_le(size)
+    out.push_u32_le(at)
+    out.push_u16_le(0)
+    std.slice.to_vec(out.view_of())
+}
+
+const META: str = "{\"pack\":{\"description\":\"p\",\"min_format\":129,\"max_format\":129}}"
+
+// Loads a world that has `files` in a zip as its only pack.
+fn load_zip(move files: Vec<ZipFile>, mut logs: Vec<mcanvil.LogLine>) -> Option<Registries> needs { std.sys.Host } fails { std.sys.IoError, mcdata.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("mcpack-hostile")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    files.push(plain_file("pack.mcmeta", META))
+    std.sys.Fs.write("${tmp.path()}/p.zip", zip_of(files))?
+    load_folder(tmp.path(), mut logs)?
+}
+
+fn load_folder(datapacks: str, mut logs: Vec<mcanvil.LogLine>) -> Option<Registries> needs { std.sys.Host } fails { mcdata.Error } {
+    let .Some((r, d)) = open_world(datapacks, mut logs)? else { return .None }
+    Registries.load(mut r, d, mut logs)
+}
+
+// Every pack of the folder `datapacks`, turned on over vanilla's in the order of their names.
+fn open_world(datapacks: str, mut logs: Vec<mcanvil.LogLine>) -> Option<(Resources, mcdata.Dataset)> needs { std.sys.Host } fails { mcdata.Error } {
+    let .Some(bytes) = vanilla_bytes() else { return .None }
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let allow = mcanvil.read_allow_list("no/such/allowed_symlinks.txt", mut logs)
+    let repo = Repository.find(datapacks, mut allow, mut logs)
+    let on: Vec<str> = ["vanilla"]
+    for p in repo.packs { if p.source is .World { on.push(p.id.clone()) } }
+    let picked = repo.reselect(on)
+    let vanilla = match VanillaPack.parse(bytes) { .Ok(v) => v, .Err(_) => return .None }
+    .Some((Resources.open(mut repo, picked, move vanilla, mut logs), d))
+}
+
+fn logged(logs: Vec<mcanvil.LogLine>, text: str) -> bool {
+    for l in logs { if l.message.contains(text) { return true } }
+    for l in logs { let m: str = l.message.clone(); dbg(m) }
+    false
+}
+
+fn longest(logs: Vec<mcanvil.LogLine>) -> u64 {
+    let n: u64 = 0
+    for l in logs { n = std.num.max(n, l.message.len()) }
+    n
+}
+
+test "a zip that unpacks to more than it says is refused" {
+    let zeros: Vec<u8> = std.Vec.filled(33_554_432, 0u8)
+    let packed = std.compress.deflate.deflate(zeros.view_of())
+    assert packed.len() < 200_000
+    let z = match Zip.open(zip_of([ZipFile { name: "a", bytes: packed, size: .Some(1000) }])) { .Ok(z) => z, .Err(why) => return std.r#test.fail_msg(why) }
+    match z.read(0) { .Ok(b) => assert b.len() == 0, .Err(why) => assert why.starts_with("java.util.zip.ZipException") }
+}
+
+test "a zip whose entries share their bytes can't unpack without end" {
+    let files: Vec<ZipFile> = []
+    for i in 0..600 { files.push(ZipFile { name: "data/a/x$i.json", bytes: [3, 0], size: .Some(2_000_000) }) }
+    match Zip.open(zip_of(files)) { .Ok(_) => assert false, .Err(why) => assert why.contains("unpack to more than") }
+}
+
+test "a damaged zip never traps" {
+    let whole = zip_of([plain_file("pack.mcmeta", META), plain_file("data/a/tags/block/b.json", "{\"values\":[]}")])
+    let read: u64 = 0
+    for i in 0..whole.len() {
+        for change in [0u8, 1, 0x7f, 0xff] {
+            let b = whole.clone()
+            b[i] = b[i] ^ change
+            if Zip.open(b) is .Ok(z) { for k in 0..z.len() { if z.read(k) is .Ok(_) { read += 1 } } }
+        }
+        let short = std.slice.to_vec(whole.view_of()[..i])
+        if Zip.open(short) is .Ok(z) { for k in 0..z.len() { if z.read(k) is .Ok(_) { read += 1 } } }
+    }
+    // Most of the changes hit what isn't looked at.
+    assert read > 100
+}
+
+test "names in a zip can't leave the pack" {
+    provide { std.sys.Host } {
+        let logs: Vec<mcanvil.LogLine> = []
+        let bad = "{\"asset_id\":\"a:b\",\"translation_key\":\"k\"}"
+        let files = [
+            plain_file("../banner_pattern/up.json", bad), plain_file("/data/a/banner_pattern/root.json", bad),
+            plain_file("data/a/../b/banner_pattern/dots.json", bad), plain_file("data/a/banner_pattern/../../up2.json", bad),
+            plain_file("data/../a/banner_pattern/up3.json", bad), plain_file("data/a/banner_pattern/./here.json", bad),
+            plain_file("data/a/banner_pattern/good.json", bad), plain_file("data/a/banner_pattern//twice.json", bad),
+            plain_file("data/A/banner_pattern/upper.json", bad), plain_file("data/a/banner_pattern/back\\..\\x.json", bad),
+        ]
+        let all: Vec<ZipFile> = []
+        for f in files { all.push(ZipFile { name: f.name.clone(), bytes: f.bytes.clone(), size: .None }) }
+        let .Some(loaded) = load_zip(all, mut logs)? else { return std.r#test.fail_msg("not loaded") }
+        let .Some(reg) = loaded.find("minecraft:banner_pattern") else { return std.r#test.fail_msg("no banners") }
+        // In a zip a name is a key and nothing else, and vanilla's identifiers may have dots in their
+        // path: these four are what it finds, and no file outside is ever opened for them.
+        let found: Vec<str> = []
+        for id in reg.ids { if id.space != "minecraft" { found.push(id.text()) } }
+        found.sort()
+        assert found == ["a:../../up2", "a:./here", "a:/twice", "a:good"]
+    }
+}
+
+test "links out of the packs' folder are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcpack-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/packs/p/data/a")?
+        std.sys.Fs.make_dir_all("$root/secret/banner_pattern")?
+        std.sys.Fs.write("$root/secret/banner_pattern/s.json", std.bytes.of_str("{\"asset_id\":\"a:b\",\"translation_key\":\"secret\"}"))?
+        std.sys.Fs.write("$root/packs/p/pack.mcmeta", std.bytes.of_str(META))?
+        std.sys.Fs.symlink("$root/secret/banner_pattern", "$root/packs/p/data/a/banner_pattern")?
+        let logs: Vec<mcanvil.LogLine> = []
+        let loaded = load_folder("$root/packs", mut logs)?
+        if loaded is .Some(all) { if all.find("minecraft:banner_pattern") is .Some(reg) { assert reg.find(Id { space: "a", path: "s" }).is_none() } }
+        assert logged(logs, "symlink") || logged(logs, "link")
+    }
+}
+
+fn nested(open: str, middle: str, close: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(open) }
+    out.push(middle)
+    for _ in 0..n { out.push(close) }
+    out
+}
+
+test "deep, long and wide JSON fails or loads, and never traps" {
+    assert parse_json(std.bytes.of_str(nested("[", "1", "]", 200_000))).is_err()
+    assert parse_json(std.bytes.of_str(nested("{\"a\":", "1", "}", 200_000))).is_err()
+    let big: Vec<u8> = std.Vec.filled(MAX_JSON + 1, 0x20u8)
+    assert parse_json(big.view_of()).is_err()
+    let wide = "{"
+    // `Aa` and `BB` have one hash in Java, and so have all names made of them.
+    for i in 0..65536 {
+        if i > 0 { wide.push(",") }
+        wide.push("\"")
+        for bit in 0..16 { wide.push(if (i >> bit) & 1 == 1 { "Aa" } else { "BB" }) }
+        wide.push("\":0")
+    }
+    wide.push("}")
+    assert parse_json(std.bytes.of_str(wide)).is_ok()
+}
+
+test "registry files made to blow up are reported, not followed" {
+    provide { std.sys.Host } {
+        let logs: Vec<mcanvil.LogLine> = []
+        let start = "{\"anvil_cost\":1,\"description\":\"e\",\"max_level\":1,\"weight\":1,\"slots\":[],\"supported_items\":[],\"min_cost\":{\"base\":1,\"per_level_above_first\":1},\"max_cost\":{\"base\":1,\"per_level_above_first\":1},\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:ignite\",\"duration\":1.0},\"requirements\":"
+        // Every level repeats what is in it in its error.
+        let vehicle = nested("{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":", nested("{\"minecraft:vehicle\":", "{\"minecraft:team\":7}", "}", 230), "}", 1)
+        let long = ""
+        for _ in 0..200_000 { long.push("xxxxxxxxxx") }
+        let numbers = "{\"type\":\"minecraft:random_chance\",\"chance\":1e999999999}"
+        let deep_terms = nested("{\"type\":\"minecraft:all_of\",\"terms\":[", "{\"type\":\"minecraft:survives_explosion\"}", "]}", 110)
+        let files = [
+            plain_file("data/a/enchantment/vehicle.json", "$start$vehicle}]}}"),
+            plain_file("data/a/enchantment/numbers.json", "$start$numbers}]}}"),
+            plain_file("data/a/enchantment/terms.json", "$start$deep_terms}]}}"),
+            plain_file("data/a/banner_pattern/long.json", "{\"asset_id\":\"$long\",\"translation_key\":[\"$long\"]}"),
+            plain_file("data/a/dimension_type/numbers.json", "{\"min_y\":1e-999999999,\"height\":99999999999999999999999999}"),
+        ]
+        let all: Vec<ZipFile> = []
+        for f in files { all.push(ZipFile { name: f.name.clone(), bytes: f.bytes.clone(), size: .None }) }
+        assert load_zip(all, mut logs)?.is_none()
+        assert logged(logs, "Errors in element a:vehicle")
+        assert logged(logs, "Errors in element a:long")
+        assert longest(logs) < 16 * MAX_ERROR
+    }
+}
+
+test "tags in circles, long chains and tags of tags stay cheap" {
+    provide { std.sys.Host } {
+        let logs: Vec<mcanvil.LogLine> = []
+        let files: Vec<ZipFile> = []
+        // Each needs the next; the last needs the first.
+        for i in 0..20_000 { files.push(plain_file("data/a/tags/block/chain$i.json", "{\"values\":[\"#a:chain${(i + 1) % 20_000}\",\"minecraft:stone\"]}")) }
+        // Each holds the next twice over, by way of two others: a search without memory never ends.
+        for i in 0..200 {
+            files.push(plain_file("data/a/tags/item/top$i.json", "{\"values\":[\"#a:left$i\",\"#a:right$i\"]}"))
+            for side in ["left", "right"] { files.push(plain_file("data/a/tags/item/$side$i.json", if i < 199 { "{\"values\":[\"#a:top${i + 1}\"]}" } else { "{\"values\":[\"minecraft:stick\"]}" })) }
+        }
+        let .Some(loaded) = load_zip(files, mut logs)? else { return std.r#test.fail_msg("not loaded") }
+        assert loaded.tag_ids("minecraft:item").contains(Id { space: "a", path: "top0" })
+        // The link that would close the circle is left out, so one tag misses another.
+        assert logged(logs, "Couldn't load tag a:chain")
+    }
+}
+
+// A pattern that takes a matcher that goes back for ever.
+const SLOW_FILTER: str = "{\"pack\":{\"description\":\"p\",\"min_format\":129,\"max_format\":129},\"filter\":{\"block\":[{\"path\":\"(a*)(a*)(a*)(a*)(a*)(a*)\\\\1\\\\2\\\\3Z\"}]}}"
+
+test "a filter that takes for ever to match ends in an error" {
+    provide { std.sys.Host } {
+        let logs: Vec<mcanvil.LogLine> = []
+        let name = ""
+        for _ in 0..200 { name.push("a") }
+        let filter = SLOW_FILTER
+        let tmp = std.r#test.TempDir.with_prefix("mcpack-filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write("${tmp.path()}/a.zip", zip_of([plain_file("pack.mcmeta", META), plain_file("data/a/banner_pattern/$name.json", "{}")]))?
+        std.sys.Fs.write("${tmp.path()}/b.zip", zip_of([plain_file("pack.mcmeta", filter)]))?
+        assert load_folder(tmp.path(), mut logs)?.is_none()
+        assert logged(logs, "filter")
+    }
+}
+
+test "folders nested past any use end the walk, not the server" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcpack-deep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = "${tmp.path()}/p"
+        std.sys.Fs.make_dir_all(at)?
+        std.sys.Fs.write("$at/pack.mcmeta", std.bytes.of_str(META))?
+        at.push("/data/a/tags/block")
+        for _ in 0..1500 { at.push("/d") }
+        std.sys.Fs.make_dir_all(at)?
+        std.sys.Fs.write("$at/x.json", std.bytes.of_str("{\"values\":[]}"))?
+        let logs: Vec<mcanvil.LogLine> = []
+        let _ = load_folder(tmp.path(), mut logs)?
+        assert logs.len() > 0
+    }
+}

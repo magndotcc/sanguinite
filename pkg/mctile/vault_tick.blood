@@ -1,0 +1,213 @@
+// Ported from Calcite (MIT)
+// Vaults: who comes near, what they show, and what they give for a key.
+namespace mctile
+
+const VAULT_INACTIVE: u8 = 0
+const VAULT_ACTIVE: u8 = 1
+const VAULT_UNLOCKING: u8 = 2
+const VAULT_EJECTING: u8 = 3
+
+/// A vault while it works: its data is here and not in its cell.
+struct VaultAtWork {
+    i: u32
+    p: Pos
+    state: u8
+    x: Box<Vault>
+}
+
+fn Tiles.lend_vault(mut t: Tiles, i: u32) -> VaultAtWork {
+    let c = i.to_u64()
+    let state = (t.facts.bits_of(t.cells[c].e.state) >> 8).to_u8()
+    let p = t.cells[c].e.pos
+    if move std.mem.take(mut t.cells[c].e.data) is .Vault(x) { return VaultAtWork { i, p, state, x: move x } }
+    VaultAtWork { i, p, state, x: Box.new(Vault {}) }
+}
+
+fn Tiles.is_vault(t: Tiles, i: u32, p: Pos) -> bool { t.holds(i, p) && t.cells[i.to_u64()].e.kind == .Vault }
+
+fn Tiles.keep_vault(mut t: Tiles, move w: VaultAtWork) {
+    let VaultAtWork { i, p, x, .. } = move w
+    if t.is_vault(i, p) { t.cells[i.to_u64()].e.data = .Vault(move x) }
+}
+
+/// `VaultSharedData.setDisplayItem`.
+fn Vault.show(mut x: Vault, move s: mcslot.ItemStack) {
+    if x.display.count == s.count && same_items(x.display, s) || x.display.is_empty() && s.is_empty() { return }
+    x.display = move s
+    x.shared_dirty = true
+}
+
+fn Vault.pause(mut x: Vault, until: i64) {
+    x.resumes_at = until
+    x.server_dirty = true
+}
+
+@overflow(wrap)
+fn Vault.last_item(x: Vault) -> mcslot.ItemStack { if x.ejecting.is_empty() { mcslot.ItemStack.empty() } else { x.ejecting[x.ejecting.len() - 1].clone() } }
+
+/// `cycleDisplayItemFromLootTable`.
+fn show_another<L: Level>(mut l: L, mut x: Vault, p: Pos, state: u8) {
+    if x.config.key.is_empty() || state == VAULT_INACTIVE {
+        x.show(mcslot.ItemStack.empty())
+        return
+    }
+    let table = if x.config.shown is .Some(s) { s.clone() } else { x.config.table.clone() }
+    let list = Level.loot(mut l, table, .Some(p), .None, .None, .Level)
+    if list.is_empty() {
+        x.show(mcslot.ItemStack.empty())
+        return
+    }
+    let k = next_int(mut l, list.len().to_i32()).to_u64()
+    x.show(list[k].clone())
+}
+
+/// `updateConnectedPlayersWithinRange`.
+fn connect_players<L: Level>(mut l: L, mut x: Vault, p: Pos, range: f64) {
+    let found: mccoll.HashSet<Uid> = mccoll.HashSet.new()
+    for b in players_near(mut l, p, range, true) { if !x.rewarded.contains(b.uid) { let _ = found.insert(b.uid) } }
+    let list = set_list(found)
+    let same = list.len() == x.connected.len()
+    for id in list { if !x.connected.contains(id) { same = false } }
+    if same { return }
+    let now: mccoll.LinkedSet<Uid> = mccoll.LinkedSet.new()
+    for id in list { let _ = now.insert(id) }
+    x.connected = move now
+    x.shared_dirty = true
+}
+
+/// `updateStateForConnectedPlayers`.
+@overflow(wrap)
+fn look_for_players<L: Level>(mut l: L, mut x: Vault, p: Pos, range: f64) -> u8 {
+    connect_players(mut l, mut x, p, range)
+    x.pause(Level.time(l) + 20)
+    if x.connected.is_empty() { VAULT_INACTIVE } else { VAULT_ACTIVE }
+}
+
+/// `VaultState.tickAndGetNext`.
+@overflow(wrap)
+fn next_vault_state<L: Level>(mut l: L, mut x: Vault, p: Pos, state: u8) -> u8 {
+    match state {
+        VAULT_INACTIVE => look_for_players(mut l, mut x, p, x.config.near),
+        VAULT_ACTIVE => look_for_players(mut l, mut x, p, x.config.far),
+        VAULT_UNLOCKING => {
+            x.pause(Level.time(l) + 20)
+            VAULT_EJECTING
+        },
+        _ => {
+            if x.ejecting.is_empty() {
+                x.ejections = 0
+                x.server_dirty = true
+                return look_for_players(mut l, mut x, p, x.config.far)
+            }
+            let part = if x.ejections == 1 { 1.0f32 } else { 1.0f32 - (x.ejecting.len().to_f32() - 1.0f32) / (x.ejections.to_f32() - 1.0f32) }
+            let s = x.ejecting.pop() ?? mcslot.ItemStack.empty()
+            throw_up(mut l, p, s)
+            Level.level_event(mut l, 3017, p, 0)
+            Level.sound(mut l, p.middle(), "block.vault.eject_item", 1.0f32, 0.8f32 + 0.4f32 * part)
+            x.show(x.last_item())
+            x.pause(Level.time(l) + 20)
+            VAULT_EJECTING
+        },
+    }
+}
+
+/// `setVaultState`.
+fn enter_vault_state<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, move w: VaultAtWork, new: u8) -> VaultAtWork {
+    let (i, p, old) = (w.i, w.p, w.state)
+    let state = t.cells[i.to_u64()].e.state
+    let ominous = if (t.facts.bits_of(state) & ON) != 0 { 1 } else { 0 }
+    t.keep_vault(move w)
+    let _ = tell_state(mut l, mut t, p, with_value(d, state, "vault_state", VAULT_STATES[new.to_u64()]), 3)
+    let out = if t.is_vault(i, p) { t.lend_vault(i) } else { VaultAtWork { i, p, state: new, x: Box.new(Vault {}) } }
+    if old == VAULT_EJECTING { sound_at(mut l, p, "block.vault.close_shutter") }
+    match new {
+        VAULT_INACTIVE => {
+            out.x.slot[0].show(mcslot.ItemStack.empty())
+            Level.level_event(mut l, 3016, p, ominous)
+        },
+        VAULT_ACTIVE => {
+            if out.x.view().display.is_empty() { show_another(mut l, mut out.x.slot[0], p, new) }
+            Level.level_event(mut l, 3015, p, ominous)
+        },
+        VAULT_UNLOCKING => sound_at(mut l, p, "block.vault.insert_item"),
+        _ => sound_at(mut l, p, "block.vault.open_shutter"),
+    }
+    move out
+}
+
+/// `VaultBlockEntity.Server.tick`.
+@overflow(wrap)
+fn tick_vault<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let now = Level.time(l)
+    let before = t.cells[i.to_u64()].e.state
+    let w = t.lend_vault(i)
+    let p = w.p
+    if now % 20 == 0 && w.state == VAULT_ACTIVE { show_another(mut l, mut w.x.slot[0], p, w.state) }
+    if now >= w.x.view().resumes_at {
+        let next = next_vault_state(mut l, mut w.x.slot[0], p, w.state)
+        if next != w.state { w = enter_vault_state(mut l, d, mut t, move w, next) }
+    }
+    let shared = w.x.view().shared_dirty
+    let dirty = shared || w.x.view().server_dirty
+    let wait = w.x.view().resumes_at - now
+    let active = w.state == VAULT_ACTIVE
+    w.x.slot[0].shared_dirty = false
+    w.x.slot[0].server_dirty = false
+    t.keep_vault(move w)
+    if dirty {
+        tell_changed(mut l, mut t, p, before)
+        if shared { Level.send(mut l, p) }
+    }
+    // Nothing happens until it looks again, or shows another item.
+    if active { wait = if wait < 20 - floor_rem(now, 20) { wait } else { 20 - floor_rem(now, 20) } }
+    if wait > 100 { wait = 100 }
+    if wait <= 1 { return false }
+    t.alarm(i, now + wait)
+    true
+}
+
+/// A player puts a key into the vault here (`tryInsertKey`). Whether it opens: the caller then takes as many of `stack` as the
+/// vault's key has, and counts the item as used.
+pub fn insert_key<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, who: Body, stack: mcslot.ItemStack) -> bool {
+    Level.swap_tiles(mut l, mut spare)
+    let opens = false
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.kind == .Vault { opens = try_key(mut l, d, mut spare, i, who, stack) } }
+    Level.swap_tiles(mut l, mut spare)
+    opens
+}
+
+@overflow(wrap)
+fn try_key<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32, who: Body, stack: mcslot.ItemStack) -> bool {
+    let now = Level.time(l)
+    let w = t.lend_vault(i)
+    let p = w.p
+    if w.x.view().config.key.is_empty() || w.state == VAULT_INACTIVE {
+        t.keep_vault(move w)
+        return false
+    }
+    let fits = same_items(stack, w.x.view().config.key) && stack.count >= w.x.view().config.key.count
+    if !fits || w.x.view().rewarded.contains(who.uid) {
+        if now >= w.x.view().failed_at + 15 {
+            sound_at(mut l, p, if fits { "block.vault.reject_rewarded_player" } else { "block.vault.insert_item_fail" })
+            w.x.slot[0].failed_at = now
+        }
+        t.keep_vault(move w)
+        return false
+    }
+    let list = Level.loot(mut l, w.x.view().config.table, .Some(p), .Some(who.id), .Some(stack), .Own)
+    if list.is_empty() {
+        t.keep_vault(move w)
+        return false
+    }
+    w.x.slot[0].ejections = list.len().to_i32()
+    w.x.slot[0].ejecting = move list
+    w.x.slot[0].show(w.x.view().last_item())
+    w.x.slot[0].pause(now + 14)
+    w = enter_vault_state(mut l, d, mut t, move w, VAULT_UNLOCKING)
+    let _ = w.x.slot[0].rewarded.insert(who.uid)
+    if w.x.view().rewarded.len() > MAX_REWARDED { let _ = w.x.slot[0].rewarded.pop_first() }
+    connect_players(mut l, mut w.x.slot[0], p, w.x.view().config.far)
+    t.keep_vault(move w)
+    t.wake(i)
+    true
+}

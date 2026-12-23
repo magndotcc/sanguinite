@@ -1,0 +1,291 @@
+// Vanilla 26.4.1 palette probe against recorded goldens from $BMC_GOLDENS/palette.jsonl.
+namespace mcworld
+
+priv fn gp_dir() -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var_non_empty("BMC_GOLDENS") ?? ""
+    if v.is_empty() { return .None }
+    .Some(v)
+}
+
+priv fn gp_get_i64(v: view std.json.Value, i: u64) -> i64 {
+    match v.at_view(i) {
+        .Some(x) => x.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn gp_get_str(v: view std.json.Value, i: u64) -> str {
+    match v.at_view(i) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn gp_put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+priv fn gp_put_longs(mut out: std.bytes.Bytes, longs: [u64]) {
+    gp_put_u32(mut out, longs.len().to_u32())
+    for l in longs {
+        out.push_u64_be(l)
+    }
+}
+
+priv fn gp_put_text(mut out: std.bytes.Bytes, text: str) {
+    gp_put_u32(mut out, text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn gp_parse_longs(v: view std.json.Value) -> Vec<u64> {
+    let out = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        let s = gp_get_str(v, i)
+        let n = std.num.parse_i64(s) ?? 0
+        out.push(n.to_u64())
+    }
+    out
+}
+
+priv fn gp_parse_palette(v: view std.json.Value) -> Vec<u32> {
+    let out = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        out.push((v.at_view(i) ?? v).as_i64().unwrap_or(0).to_u32())
+    }
+    out
+}
+
+priv fn gp_lcg(state0: u64) -> u64 {
+    state0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+priv fn gp_next_seed(state0: u64) -> (u64, i64) {
+    let state = gp_lcg(state0)
+    (state, ((state >> 33) & 0x7fff_ffff).to_i32().to_i64())
+}
+
+priv fn gp_run_container(
+    strategy: PaletteStrategy,
+    registry: u32,
+    value: u32,
+    ops: view std.json.Value,
+) -> Vec<u8> {
+    let mut_c = PalettedContainer.new(value, strategy, registry)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    for k in 0..ops.len() {
+        let op = ops.at_view(k) ?? ops
+        let name = gp_get_str(op, 0)
+        if name == "set" {
+            let idx = gp_get_i64(op, 1).to_u32()
+            let v = gp_get_i64(op, 2).to_u32()
+            mut_c.set_at(idx, v)
+        } else if name == "get" {
+            let idx = gp_get_i64(op, 1).to_u32()
+            gp_put_u32(mut out, mut_c.get_at(idx))
+        } else if name == "get_and_set" {
+            let idx = gp_get_i64(op, 1).to_u32()
+            let v = gp_get_i64(op, 2).to_u32()
+            gp_put_u32(mut out, mut_c.get_and_set_at(idx, v))
+        } else if name == "random_sets" {
+            let seed = (std.num.parse_i64(gp_get_str(op, 1)) ?? 0).to_u64()
+            let count = gp_get_i64(op, 2)
+            let low = gp_get_i64(op, 3)
+            let high = gp_get_i64(op, 4)
+            let entries = mut_c.len().to_i64()
+            let span = high - low
+            let state: u64 = seed
+            for _ in 0..count {
+                let r1 = gp_next_seed(state)
+                state = r1.0
+                let r2 = gp_next_seed(state)
+                state = r2.0
+                let idx = (r1.1 % entries).to_u32()
+                let v = (low + r2.1 % span).to_u32()
+                mut_c.set_at(idx, v)
+            }
+        } else if name == "bits" {
+            gp_put_u32(mut out, mut_c.bits().to_u32())
+        } else if name == "write" {
+            let w = std.bytes.Bytes.with_capacity(4096)
+            mut_c.write(mut w)
+            gp_put_u32(mut out, w.len().to_u32())
+            out.push_bytes(w.view_of())
+        } else if name == "pack" {
+            let p = mut_c.pack()
+            gp_put_u32(mut out, p.palette.len().to_u32())
+            for v in p.palette { gp_put_u32(mut out, v) }
+            if p.has_data {
+                out.push_byte(1)
+                gp_put_longs(mut out, p.data.view_of())
+            } else {
+                out.push_byte(0)
+            }
+        } else if name == "unpack" {
+            let pal_node = op.at_view(1) ?? op
+            let pal = gp_parse_palette(pal_node)
+            let data_node = op.at_view(2) ?? op
+            let has_data = !data_node.is_null()
+            let data: Option<Vec<u64>> = if has_data {
+                .Some(gp_parse_longs(data_node))
+            } else {
+                .None
+            }
+            match PalettedContainer.unpack(strategy, registry, pal.view_of(), data) {
+                .Ok(u) => {
+                    mut_c = u
+                    out.push_byte(0)
+                },
+                .Err(e) => {
+                    out.push_byte(1)
+                    gp_put_text(mut out, PaletteUnpackError.message(e))
+                },
+            }
+        } else if name == "repack" {
+            let p = mut_c.pack()
+            match PalettedContainer.unpack(strategy, registry, p.palette.view_of(), .Some(p.data)) {
+                .Ok(u) => {
+                    mut_c = u
+                    out.push_byte(0)
+                },
+                .Err(e) => {
+                    out.push_byte(1)
+                    gp_put_text(mut out, PaletteUnpackError.message(e))
+                },
+            }
+        } else if name == "counts" {
+            let counts = mut_c.counts()
+            gp_put_u32(mut out, counts.len().to_u32())
+            for pair in counts {
+                gp_put_u32(mut out, pair.0)
+                gp_put_u32(mut out, pair.1.to_u32())
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn gp_run_storage(bits: u8, size: u32, ops: view std.json.Value) -> Vec<u8> {
+    let mut_s = BitStorage.new(bits, size)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    for k in 0..ops.len() {
+        let op = ops.at_view(k) ?? ops
+        let name = gp_get_str(op, 0)
+        if name == "set" {
+            let i = gp_get_i64(op, 1).to_u32()
+            let v = gp_get_i64(op, 2).to_u32()
+            mut_s.set(i, v)
+        } else if name == "fill" {
+            let v = gp_get_i64(op, 1).to_u32()
+            mut_s.fill(v)
+        } else if name == "get" {
+            let i = gp_get_i64(op, 1).to_u32()
+            gp_put_u32(mut out, mut_s.get(i))
+        } else if name == "get_and_set" {
+            let i = gp_get_i64(op, 1).to_u32()
+            let v = gp_get_i64(op, 2).to_u32()
+            gp_put_u32(mut out, mut_s.get_and_set(i, v))
+        } else if name == "random_sets" {
+            let seed = (std.num.parse_i64(gp_get_str(op, 1)) ?? 0).to_u64()
+            let count = gp_get_i64(op, 2)
+            let low = gp_get_i64(op, 3)
+            let high = gp_get_i64(op, 4)
+            let sz = size.to_i64()
+            let span = high - low
+            let state: u64 = seed
+            for _ in 0..count {
+                let r1 = gp_next_seed(state)
+                state = r1.0
+                let r2 = gp_next_seed(state)
+                state = r2.0
+                let idx = (r1.1 % sz).to_u32()
+                let v = (low + r2.1 % span).to_u32()
+                mut_s.set(idx, v)
+            }
+        } else if name == "longs" {
+            let ls = mut_s.longs()
+            gp_put_longs(mut out, ls.view_of())
+        } else if name == "values" {
+            let vs = mut_s.values()
+            gp_put_u32(mut out, vs.len().to_u32())
+            for v in vs { gp_put_u32(mut out, v) }
+        } else if name == "load" {
+            let data_node = op.at_view(1) ?? op
+            let longs = gp_parse_longs(data_node)
+            match BitStorage.from_longs(bits, size, longs.view_of()) {
+                .Ok(s) => {
+                    mut_s = s
+                    out.push_byte(0)
+                },
+                .Err(e) => {
+                    out.push_byte(1)
+                    gp_put_text(mut out, BitStorageError.message(e))
+                },
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn gp_run_case(input: view std.json.Value) -> Vec<u8> {
+    let of = match input.get_view("of") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let ops = match input.get_view("ops") {
+        .Some(v) => v,
+        .None => return Vec.new(),
+    }
+    if of == "storage" {
+        let b = match input.get_view("bits") { .Some(v) => (v.as_i64() ?? 0).to_u8(), .None => 1u8 }
+        let sz = match input.get_view("size") { .Some(v) => (v.as_i64() ?? 0).to_u32(), .None => 0u32 }
+        return gp_run_storage(b, sz, ops)
+    }
+    let strategy_name = match input.get_view("strategy") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let registry = match input.get_view("registry") { .Some(v) => (v.as_i64() ?? 0).to_u32(), .None => 1u32 }
+    let value = match input.get_view("value") { .Some(v) => (v.as_i64() ?? 0).to_u32(), .None => 0u32 }
+    let strategy = if strategy_name == "block_states" {
+        PaletteStrategy.BlockStates
+    } else if strategy_name == "biomes" {
+        PaletteStrategy.Biomes
+    } else {
+        PaletteStrategy.NoiseBiomes
+    }
+    gp_run_container(strategy, registry, value, ops)
+}
+
+test "palette golden cases" {
+    provide { std.sys.Host } {
+        let dir = gp_dir()
+        if dir is .None {
+            dbg("mcworld palette golden tests skipped: set BMC_GOLDENS to the goldens directory")
+            return
+        }
+        let path = std.path.join(dir ?? "", "palette.jsonl")
+        let text = std.sys.Fs.read_text(path)?
+        let total: u64 = 0
+        let passed: u64 = 0
+        let shown: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            total += 1
+            let row = std.json.Value.parse(line)?
+            let id = match row.get_view("id") { .Some(v) => v.as_str() ?? "?", .None => "?" }
+            let input = row.get_view("input") ?? row
+            let got = gp_run_case(input)
+            let want = match row.get_view("out") {
+                .Some(ov) => match ov.at_view(0) { .Some(x) => x.as_str() ?? "", .None => "" },
+                .None => "",
+            }
+            let got_hex = std.enc.hex_str(got.view_of())
+            if got_hex == want {
+                passed += 1
+            } else if shown < 20 {
+                shown += 1
+                dbg("PALETTE MISMATCH $id: got ${got.len()} bytes want ${want.len()/2} bytes")
+            }
+        }
+        dbg("mcworld palette golden passed $passed of $total")
+        assert total == 129
+        assert passed == total
+    }
+}

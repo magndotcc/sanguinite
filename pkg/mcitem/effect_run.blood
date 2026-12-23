@@ -1,0 +1,614 @@
+// Applies enchantment effects (`EnchantmentHelper`): numbers they change and things they do.
+namespace mcitem
+
+/// The item an effect comes from: who has it, and where it is worn.
+@derive(Copy)
+pub struct Worn {
+    /// Nobody for a loose item, such as a trident that outlived its thrower.
+    pub owner: Option<Who>
+    pub slot: Option<mcslot.EquipmentSlot>
+}
+
+/// A modifier an enchantment puts on an attribute.
+pub struct AttributeMod {
+    /// Attribute registry id.
+    pub attribute: i32
+    pub id: str
+    pub amount: f64
+    pub op: AttributeOp
+}
+
+/// Something an enchantment does to an entity, with every number worked out.
+pub enum EntityEffect {
+    /// Mob effect id, ticks and amplifier; only living entities take it.
+    MobEffect { id: i32, ticks: i32, amplifier: i32 }
+    /// `igniteForSeconds`.
+    Ignite { seconds: f32 }
+    /// Exhaustion for a player.
+    Exhaust { amount: f32 }
+    /// Added to the entity's movement; a player's client is told at once, and living entities get 10 ticks of impulse grace.
+    Impulse { x: f64, y: f64, z: f64 }
+    /// Damage to the enchanted item itself when it can take any (`hurtAndBreak`).
+    HurtItem { amount: i32 }
+    /// Damage of this type, dealt by the item's owner.
+    Hurt { damage_type: i32, amount: f32 }
+    /// A sound at the entity, in its own sound category.
+    Sound { name: str, volume: f32, pitch: f32 }
+    /// An entity of this type at the entity, or at the block hit; lightning is caused by the item's owner when a player.
+    Summon { entity_type: i32 }
+    /// An explosion there, without damage or fire. Names are empty when there is none.
+    Explode { by_entity: bool, radius: f32, knockback: Option<f32>, immune: IdSet, interaction: str, small: str, large: str, sound: str }
+    /// One particle at a place with a velocity (`sendParticles` with a count of 0).
+    Particle { name: str, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, speed: f64 }
+    /// A block to set, counted from the entity's own block. With `clear`, only where no entity is in the way.
+    /// When it changed, game event `event` follows, unless empty. Mobs do it only with `mob_griefing`.
+    SetBlock { x: i32, y: i32, z: i32, state: i32, clear: bool, event: str }
+    AddModifier(AttributeMod)
+    RemoveModifier(AttributeMod)
+}
+
+/// The game, as enchantment effects see it.
+pub trait EffectWorld {
+    /// Hands out the random source of an entity, or the level's for none; `put_random` brings it back.
+    fn take_random(mut w: Self, of: Option<Who>) -> Rand
+    fn put_random(mut w: Self, of: Option<Who>, r: Rand)
+    /// `nextGaussian()` on that source.
+    fn gaussian(mut w: Self, of: Option<Who>) -> f64
+    /// Carries out one effect on `to`.
+    fn apply(mut w: Self, to: Who, by: Worn, effect: EntityEffect)
+}
+
+/// A location effect that is on: the slot, the enchantment and which of its effects.
+@derive(Copy, Eq)
+pub struct ActiveEffect {
+    slot: mcslot.EquipmentSlot
+    enchant: i32
+    index: i32
+}
+
+/// Java's `(int)` on a float.
+priv fn java_int(v: f32) -> i32 {
+    if v.is_nan() { 0 } else if v >= 2147483647.0f32 { 2147483647 } else if v <= -2147483648.0f32 { -2147483648 } else { v.to_i32() }
+}
+
+priv fn at_least(v: i32, least: i32) -> i32 { if v < least { least } else { v } }
+
+const SLOT_ORDER: [mcslot.EquipmentSlot; 8] = [mcslot.EquipmentSlot.MainHand, .OffHand, .Feet, .Legs, .Chest, .Head, .Body, .Saddle]
+
+/// What is worn that counts: slot, enchantment and level, in vanilla's order.
+priv fn worn_enchants(g: ItemRules, e: EntityInfo) -> Vec<(mcslot.EquipmentSlot, i32, i32)> {
+    let out: Vec<(mcslot.EquipmentSlot, i32, i32)> = Vec.new()
+    if !e.living { return out }
+    for slot in SLOT_ORDER {
+        let s = e.wearing(slot) ?? continue
+        if s.is_empty() { continue }
+        for x in enchants_in(s, C_ENCHANTMENTS) { if fits_slot(g, x.id, slot) { out.push((slot, x.id, x.level)) } }
+    }
+    out
+}
+
+priv fn fits_slot(g: ItemRules, id: i32, slot: mcslot.EquipmentSlot) -> bool {
+    match g.enchants.get(id) { .Some(e) => slot_in(e.slots, slot), .None => false }
+}
+
+priv fn EffectBook.of(b: EffectBook, id: i32) -> Option<view Effects> {
+    if id < 0 { return .None }
+    b.all.get_view(id.to_u64())
+}
+
+/// Whether a condition holds; its draws come from the level's source.
+priv fn EffectBook.met<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, cond: i32, level: i32) -> bool {
+    if cond < 0 { return true }
+    s.level = level
+    s.rand = EffectWorld.take_random(mut w, .None)
+    let ok = b.rules.holds(d, g, w, mut s, cond)
+    EffectWorld.put_random(mut w, .None, s.rand)
+    ok
+}
+
+// ---------------------------------------------------------------- numbers
+
+priv fn EffectBook.process<W: EffectWorld>(b: EffectBook, mut w: W, of: Option<Who>, op: i32, level: i32, v: f32) -> f32 {
+    match b.ops[op.to_u64()] {
+        .Add(n) => v + b.rules.at_level(n, level),
+        .Set(n) => b.rules.at_level(n, level),
+        .Multiply(n) => v * b.rules.at_level(n, level),
+        .Exponential(base, power) => (v.to_f64() * mcphys.jvm_pow(b.rules.at_level(base, level).to_f64(), b.rules.at_level(power, level).to_f64())).to_f32(),
+        .RemoveBinomial(n) => {
+            let p = b.rules.at_level(n, level)
+            if !(v <= 128.0f32) && !(v * p < 20.0f32) && !(v * (1.0f32 - p) < 20.0f32) {
+                let mean = (v * p).to_f64().floor()
+                let spread = (v * p * (1.0f32 - p)).to_f64().sqrt()
+                let drop = (mean + EffectWorld.gaussian(mut w, of) * spread + 0.5).floor()
+                let most = java_int(v).to_f64()
+                if drop < 0.0 { drop = 0.0 }
+                if drop > most { drop = most }
+                return v - drop.to_f32()
+            }
+            let r = EffectWorld.take_random(mut w, of)
+            let drop: i32 = 0
+            let i: i32 = 0
+            while i.to_f32() < v {
+                if r.next_f32() < p { drop += 1 }
+                i += 1
+            }
+            EffectWorld.put_random(mut w, of, r)
+            v - drop.to_f32()
+        },
+        .All(parts) => {
+            let x = v
+            for p in parts { x = b.process(mut w, of, p, level, x) }
+            x
+        },
+    }
+}
+
+/// Runs `kind` effects of one enchantment.
+priv fn EffectBook.change<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, of: Option<Who>, id: i32, level: i32, kind: ValueKind, v: f32) -> f32 {
+    let e = b.of(id) ?? return v
+    let x = v
+    for r in e.values { if r.kind == kind && b.met(d, g, mut w, mut s, r.cond, level) { x = b.process(mut w, of, r.op, level, x) } }
+    x
+}
+
+priv fn EffectBook.on_item<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, of: Option<Who>, stack: mcslot.ItemStack, kind: ValueKind, v: f32) -> f32 {
+    let x = v
+    for e in enchants_in(stack, C_ENCHANTMENTS) { x = b.change(d, g, mut w, mut s, of, e.id, e.level, kind, x) }
+    x
+}
+
+/// Item effects look at `tool` and draw from the level's source.
+priv fn EffectBook.item_count<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, stack: mcslot.ItemStack, tool: mcslot.ItemStack, kind: ValueKind, v: i32) -> i32 {
+    if enchants_in(stack, C_ENCHANTMENTS).is_empty() { return v }
+    let s = Scene.new(Rand.legacy(0))
+    s.has_origin = false
+    s.tool = .Some(tool.clone())
+    java_int(b.on_item(d, g, mut w, mut s, .None, stack, kind, v.to_f32()))
+}
+
+/// `processDurabilityChange`: the damage left of `amount` after unbreaking.
+pub fn EffectBook.durability_change<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, stack: mcslot.ItemStack, amount: i32) -> i32 {
+    b.item_count(d, g, mut w, stack, stack, .ItemDamage, amount)
+}
+
+/// `ItemStack.hurtAndBreak`: damages `stack` after unbreaking. When it breaks it shrinks by one and the broken
+/// stack comes back. Creative players' items take no damage: do not call it for them.
+pub fn EffectBook.hurt_stack<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut stack: mcslot.ItemStack, amount: i32) -> Option<mcslot.ItemStack> {
+    if !is_damageable_item(g.items, stack) { return .None }
+    let n = if amount > 0 { b.durability_change(d, g, mut w, stack, amount) } else { amount }
+    hurt_and_break(g.items, mut stack, n)
+}
+
+/// `processAmmoUse`: how much of `ammo` a shot uses up.
+pub fn EffectBook.ammo_use<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, weapon: mcslot.ItemStack, ammo: mcslot.ItemStack, amount: i32) -> i32 {
+    b.item_count(d, g, mut w, weapon, ammo, .AmmoUse, amount)
+}
+
+/// `processBlockExperience`: what is left of a block's experience when mined with `stack`.
+pub fn EffectBook.block_experience<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, stack: mcslot.ItemStack, amount: i32) -> i32 {
+    b.item_count(d, g, mut w, stack, stack, .BlockExperience, amount)
+}
+
+/// `getPiercingCount`: how many entities a projectile goes through.
+pub fn EffectBook.piercing<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, weapon: mcslot.ItemStack, ammo: mcslot.ItemStack) -> i32 {
+    at_least(b.item_count(d, g, mut w, weapon, ammo, .Piercing, 0), 0)
+}
+
+/// `modifyDurabilityToRepairFromXp`: how much damage this much experience repairs.
+pub fn EffectBook.repair_from_xp<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, stack: mcslot.ItemStack, xp: i32) -> i32 {
+    at_least(b.item_count(d, g, mut w, stack, stack, .RepairWithXp, xp), 0)
+}
+
+/// A number that depends on `stack` and the entity `s.this`, with draws from that entity's source: `TridentReturn`,
+/// `FishingTime` and `FishingLuck` from 0, `ProjectileCount` and `ProjectileSpread` from what the weapon has.
+/// The answer is never below 0; whole numbers drop their fraction.
+pub fn EffectBook.with_entity<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, stack: mcslot.ItemStack, kind: ValueKind, v: f32) -> f32 {
+    let x = b.on_item(d, g, mut w, mut s, .Some(.This), stack, kind, v)
+    if x > 0.0f32 { x } else { 0.0f32 }
+}
+
+/// `processMobExperience`: experience of the killed `s.this`, changed by what its killer `s.attacker` wears.
+pub fn EffectBook.mob_experience<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, amount: i32) -> i32 {
+    let worn = match s.attacker { .Some(e) => worn_enchants(g, e), .None => return amount }
+    let x = amount.to_f32()
+    for e in worn { x = b.change(d, g, mut w, mut s, .Some(.This), e.1, e.2, .MobExperience, x) }
+    java_int(x)
+}
+
+/// A number of a hit on `s.this` with `stack`: `Damage`, `SmashDamage`, `Knockback` or `ArmorEffectiveness`.
+/// The scene holds the damage source too (`s.damage`, `s.attacker`, `s.direct`).
+pub fn EffectBook.in_hit<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, stack: mcslot.ItemStack, kind: ValueKind, v: f32) -> f32 {
+    b.on_item(d, g, mut w, mut s, .Some(.This), stack, kind, v)
+}
+
+/// `getDamageProtection`: protection points from what the victim `s.this` wears.
+pub fn EffectBook.damage_protection<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene) -> f32 {
+    let worn = match s.this { .Some(e) => worn_enchants(g, e), .None => return 0.0f32 }
+    let x = 0.0f32
+    for e in worn { x = b.change(d, g, mut w, mut s, .Some(.This), e.1, e.2, .DamageProtection, x) }
+    x
+}
+
+/// `isImmuneToDamage`: whether what the victim wears stops the damage altogether.
+pub fn EffectBook.is_immune<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene) -> bool {
+    let worn = match s.this { .Some(e) => worn_enchants(g, e), .None => return false }
+    for x in worn {
+        let e = b.of(x.1) ?? continue
+        for c in e.immune { if b.met(d, g, mut w, mut s, c, x.2) { return true } }
+    }
+    false
+}
+
+/// `processEquipmentDropChance`: the chance that the killed `s.this` drops a worn item.
+pub fn EffectBook.drop_chance<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, chance: f32) -> f32 {
+    let x = chance
+    for killer in [false, true] {
+        let worn: Vec<(mcslot.EquipmentSlot, i32, i32)> = Vec.new()
+        if killer { if s.attacker is .Some(e) { worn = worn_enchants(g, e) } } else if s.this is .Some(e) { worn = worn_enchants(g, e) }
+        for y in worn {
+            let e = b.of(y.1) ?? continue
+            for r in e.values {
+                if r.kind != .EquipmentDrops || r.by_attacker != killer || !b.met(d, g, mut w, mut s, r.cond, y.2) { continue }
+                x = b.process(mut w, .Some(.This), r.op, y.2, x)
+            }
+        }
+    }
+    x
+}
+
+/// `modifyCrossbowChargingTime` and `getTridentSpinAttackStrength`: `CrossbowTime` from the plain seconds,
+/// `TridentSpin` from 0. Draws come from the source of the holder, `This`.
+pub fn EffectBook.plain<W: EffectWorld>(b: EffectBook, mut w: W, stack: mcslot.ItemStack, kind: ValueKind, v: f32) -> f32 {
+    let x = v
+    for e in enchants_in(stack, C_ENCHANTMENTS) {
+        let def = b.of(e.id) ?? continue
+        for r in def.values { if r.kind == kind { x = b.process(mut w, .Some(.This), r.op, e.level, x) } }
+    }
+    if kind == .CrossbowTime && !(x > 0.0f32) { 0.0f32 } else { x }
+}
+
+// ---------------------------------------------------------------- questions
+
+/// Whether an enchantment on `stack` changes numbers of `kind`.
+pub fn EffectBook.has(b: EffectBook, stack: mcslot.ItemStack, kind: ValueKind) -> bool {
+    for e in enchants_in(stack, C_ENCHANTMENTS) { if b.has_kind(e.id, kind) { return true } }
+    false
+}
+
+priv fn EffectBook.has_kind(b: EffectBook, id: i32, kind: ValueKind) -> bool {
+    let e = b.of(id) ?? return false
+    for r in e.values { if r.kind == kind { return true } }
+    false
+}
+
+/// Whether `stack` vanishes instead of dropping when its owner dies.
+pub fn EffectBook.vanishes(b: EffectBook, stack: mcslot.ItemStack) -> bool {
+    for x in enchants_in(stack, C_ENCHANTMENTS) { if b.of(x.id) is .Some(e) { if e.no_drop { return true } } }
+    false
+}
+
+/// Whether `stack` cannot be taken off.
+pub fn EffectBook.sticks(b: EffectBook, stack: mcslot.ItemStack) -> bool {
+    for x in enchants_in(stack, C_ENCHANTMENTS) { if b.of(x.id) is .Some(e) { if e.no_unequip { return true } } }
+    false
+}
+
+/// `pickHighestLevel`: the start and end sounds of loading this crossbow, none for the usual ones.
+pub fn EffectBook.loading_sounds(b: EffectBook, stack: mcslot.ItemStack) -> Option<(str, str)> {
+    let best = 0
+    let out: Option<(str, str)> = .None
+    for x in enchants_in(stack, C_ENCHANTMENTS) {
+        let e = b.of(x.id) ?? continue
+        if x.level <= best || e.loading.is_empty() { continue }
+        best = x.level
+        let at = if best.to_u64() < e.loading.len() { best.to_u64() } else { e.loading.len() }
+        out = .Some(e.loading[at - 1].clone())
+    }
+    out
+}
+
+/// The sound of a riptide throw, none without riptide.
+pub fn EffectBook.spin_sound(b: EffectBook, stack: mcslot.ItemStack) -> Option<str> {
+    let best = 0
+    let out: Option<str> = .None
+    for x in enchants_in(stack, C_ENCHANTMENTS) {
+        let e = b.of(x.id) ?? continue
+        if x.level <= best || e.spin_sounds.is_empty() { continue }
+        best = x.level
+        let at = if best.to_u64() < e.spin_sounds.len() { best.to_u64() } else { e.spin_sounds.len() }
+        out = .Some(e.spin_sounds[at - 1].clone())
+    }
+    out
+}
+
+/// `getRandomItemWith(REPAIR_WITH_XP, .., isDamaged)`: the slot whose item takes experience, drawn from `r`.
+pub fn EffectBook.item_to_mend(b: EffectBook, g: ItemRules, e: EntityInfo, mut r: Rand) -> Option<mcslot.EquipmentSlot> {
+    let found: Vec<mcslot.EquipmentSlot> = Vec.new()
+    for x in worn_enchants(g, e) {
+        if !b.has_kind(x.1, .RepairWithXp) { continue }
+        if e.wearing(x.0) is .Some(s) { if is_damaged(g.items, s) { found.push(x.0) } }
+    }
+    if found.is_empty() { return .None }
+    .Some(found[r.below(found.len().to_i32()).to_u64()])
+}
+
+/// `forEachModifier`: the attribute modifiers `stack`'s enchantments give in `slot`, appended to `out`.
+pub fn EffectBook.attributes(b: EffectBook, g: ItemRules, stack: mcslot.ItemStack, slot: mcslot.EquipmentSlot, mut out: Vec<AttributeMod>) {
+    for x in enchants_in(stack, C_ENCHANTMENTS) {
+        let e = b.of(x.id) ?? continue
+        if !fits_slot(g, x.id, slot) { continue }
+        for a in e.attributes { out.push(b.modifier(a, x.level, slot)) }
+    }
+}
+
+priv fn EffectBook.modifier(b: EffectBook, a: AttributeDef, level: i32, slot: mcslot.EquipmentSlot) -> AttributeMod {
+    AttributeMod { attribute: a.attribute, id: "${a.id}/${slot_name(slot)}", amount: b.rules.at_level(a.amount, level).to_f64(), op: a.op }
+}
+
+// ---------------------------------------------------------------- things they do
+
+/// `doPostAttackEffects`: after `s.this` was hurt by `s.damage`. `weapon` is what the attacker hit with, or what
+/// the projectile was shot from; `loose` lets it act without a living attacker, as a thrown trident does.
+pub fn EffectBook.post_attack<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, weapon: Option<mcslot.ItemStack>, loose: bool) {
+    let worn: Vec<(mcslot.EquipmentSlot, i32, i32)> = Vec.new()
+    if s.this is .Some(e) { worn = worn_enchants(g, e) }
+    for x in worn { b.hit(d, g, mut w, mut s, x.1, x.2, false, Worn { owner: .Some(.This), slot: .Some(x.0) }) }
+    let stack = match weapon { .Some(x) => x.clone(), .None => return }
+    if stack.is_empty() { return }
+    let armed = match s.attacker { .Some(e) => e.living, .None => false }
+    for x in enchants_in(stack, C_ENCHANTMENTS) {
+        if armed {
+            if fits_slot(g, x.id, .MainHand) { b.hit(d, g, mut w, mut s, x.id, x.level, true, Worn { owner: .Some(.Attacker), slot: .Some(.MainHand) }) }
+        } else if loose { b.hit(d, g, mut w, mut s, x.id, x.level, true, Worn { owner: .None, slot: .None }) }
+    }
+}
+
+priv fn EffectBook.hit<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, id: i32, level: i32, by_attacker: bool, by: Worn) {
+    let e = b.of(id) ?? return
+    for r in e.actions {
+        if r.when != .PostAttack || r.by_attacker != by_attacker || !b.met(d, g, mut w, mut s, r.cond, level) { continue }
+        if s.who(r.to) is .Some(_) { b.act(d, mut w, s, r.action, level, r.to, by, true) }
+    }
+}
+
+/// Runs the effects of `when` on `s.this`.
+priv fn EffectBook.run<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, id: i32, level: i32, when: When, by: Worn) {
+    let e = b.of(id) ?? return
+    for r in e.actions { if r.when == when && b.met(d, g, mut w, mut s, r.cond, level) { b.act(d, mut w, s, r.action, level, .This, by, true) } }
+}
+
+/// `tickEffects`: every tick, for a living `s.this`.
+pub fn EffectBook.tick<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene) {
+    let worn = match s.this { .Some(e) => worn_enchants(g, e), .None => return }
+    for x in worn { b.run(d, g, mut w, mut s, x.1, x.2, .Tick, Worn { owner: .Some(.This), slot: .Some(x.0) }) }
+}
+
+/// `doPostPiercingAttackEffects`: after `s.this` thrust with `weapon` in its main hand.
+pub fn EffectBook.post_piercing<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, weapon: mcslot.ItemStack) {
+    if weapon.is_empty() { return }
+    for x in enchants_in(weapon, C_ENCHANTMENTS) {
+        if fits_slot(g, x.id, .MainHand) { b.run(d, g, mut w, mut s, x.id, x.level, .PostPiercing, Worn { owner: .Some(.This), slot: .Some(.MainHand) }) }
+    }
+}
+
+/// `onProjectileSpawned`: the projectile `s.this` leaves `weapon`. Effects on the item name the attacker as its owner.
+pub fn EffectBook.projectile_spawned<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, weapon: mcslot.ItemStack) {
+    for x in enchants_in(weapon, C_ENCHANTMENTS) { b.run(d, g, mut w, mut s, x.id, x.level, .ProjectileSpawned, Worn { owner: .Some(.Attacker), slot: .None }) }
+}
+
+/// `onHitBlock`: `s.this`, a projectile or the attacker itself, hit block state `s.state`; the world's offsets count
+/// from the place hit.
+pub fn EffectBook.hit_block<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, weapon: mcslot.ItemStack, by: Worn) {
+    for x in enchants_in(weapon, C_ENCHANTMENTS) { b.run(d, g, mut w, mut s, x.id, x.level, .HitBlock, by) }
+}
+
+/// `runLocationChangedEffects`: a living `s.this` is in another block, or put on `only`. `active` is kept with the entity.
+pub fn EffectBook.location_changed<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, g: ItemRules, mut w: W, mut s: Scene, only: Option<mcslot.EquipmentSlot>, mut active: Vec<ActiveEffect>) {
+    let worn = match s.this { .Some(e) => worn_enchants(g, e), .None => return }
+    for x in worn {
+        if only is .Some(slot) { if slot != x.0 { continue } }
+        let e = b.of(x.1) ?? continue
+        let by = Worn { owner: .Some(.This), slot: .Some(x.0) }
+        for i in 0..e.actions.len() {
+            let r = e.actions[i]
+            if r.when != .LocationChanged { continue }
+            let me = ActiveEffect { slot: x.0, enchant: x.1, index: i.to_i32() }
+            let was = active.contains(me)
+            s.active = .Some(was)
+            if b.met(d, g, mut w, mut s, r.cond, x.2) {
+                if !was { active.push(me) }
+                b.act(d, mut w, s, r.action, x.2, .This, by, !was)
+            } else if was {
+                active.retain({ y => y != me })
+                b.stop(mut w, r.action, x.2, x.0)
+            }
+        }
+    }
+    s.active = .None
+}
+
+/// `stopLocationBasedEffects`: `stack` leaves `slot` of the entity `This`.
+pub fn EffectBook.stop_location<W: EffectWorld>(b: EffectBook, g: ItemRules, mut w: W, stack: mcslot.ItemStack, slot: mcslot.EquipmentSlot, mut active: Vec<ActiveEffect>) {
+    if stack.is_empty() { return }
+    for x in enchants_in(stack, C_ENCHANTMENTS) {
+        let e = b.of(x.id) ?? continue
+        if !fits_slot(g, x.id, slot) { continue }
+        for i in 0..e.actions.len() {
+            let me = ActiveEffect { slot, enchant: x.id, index: i.to_i32() }
+            if !active.contains(me) { continue }
+            active.retain({ y => y != me })
+            b.stop(mut w, e.actions[i].action, x.level, slot)
+        }
+    }
+}
+
+priv fn EffectBook.stop<W: EffectWorld>(b: EffectBook, mut w: W, action: i32, level: i32, slot: mcslot.EquipmentSlot) {
+    match b.actions[action.to_u64()] {
+        .All(parts) => { for p in parts { b.stop(mut w, p, level, slot) } },
+        .Attribute(a) => { EffectWorld.apply(mut w, .This, Worn { owner: .Some(.This), slot: .Some(slot) }, .RemoveModifier(b.modifier(a, level, slot))) },
+        _ => {},
+    }
+}
+
+priv fn Span.draw(p: Span, mut r: Rand) -> f32 { if p.drawn { r.next_f32() * (p.max - p.min) + p.min } else { p.min } }
+
+/// Carries out an action on `to`. `fresh` is whether a location effect just began.
+priv fn EffectBook.act<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, mut w: W, s: Scene, action: i32, level: i32, to: Who, by: Worn, fresh: bool) {
+    let e = s.who(to) ?? return
+    let l = b.rules
+    match b.actions[action.to_u64()] {
+        .All(parts) => { for p in parts { b.act(d, mut w, s, p, level, to, by, fresh) } },
+        .MobEffect(ids, d0, d1, a0, a1) => {
+            if !e.living || ids.is_empty() { return }
+            let r = EffectWorld.take_random(mut w, .Some(to))
+            let id = ids[r.below(ids.len().to_i32()).to_u64()]
+            let ticks = java_round((r.next_f32() * (l.at_level(d1, level) - l.at_level(d0, level)) + l.at_level(d0, level)) * 20.0f32)
+            let amplifier = java_round(r.next_f32() * (l.at_level(a1, level) - l.at_level(a0, level)) + l.at_level(a0, level))
+            EffectWorld.put_random(mut w, .Some(to), r)
+            EffectWorld.apply(mut w, to, by, .MobEffect { id, ticks, amplifier: at_least(amplifier, 0) })
+        },
+        .Ignite(n) => { EffectWorld.apply(mut w, to, by, .Ignite { seconds: l.at_level(n, level) }) },
+        .Exhaust(n) => { if e.game_mode >= 0 { EffectWorld.apply(mut w, to, by, .Exhaust { amount: l.at_level(n, level) }) } },
+        .Impulse(dir, scale, n) => {
+            let v = turned(e.yaw, e.pitch, dir[0], dir[1], dir[2])
+            let m = l.at_level(n, level).to_f64()
+            EffectWorld.apply(mut w, to, by, .Impulse { x: v.0 * scale[0] * m, y: v.1 * scale[1] * m, z: v.2 * scale[2] * m })
+        },
+        .HurtItem(n) => { EffectWorld.apply(mut w, to, by, .HurtItem { amount: java_int(l.at_level(n, level)) }) },
+        .Hurt(kind, lo, hi) => {
+            let r = EffectWorld.take_random(mut w, .Some(to))
+            let least = l.at_level(lo, level)
+            let amount = r.next_f32() * (l.at_level(hi, level) - least) + least
+            EffectWorld.put_random(mut w, .Some(to), r)
+            EffectWorld.apply(mut w, to, by, .Hurt { damage_type: kind, amount })
+        },
+        .Sound(names, volume, pitch) => {
+            if e.silent || names.is_empty() { return }
+            let at = if level < 1 { 0u64 } else if level.to_u64() > names.len() { names.len() - 1 } else { level.to_u64() - 1 }
+            let r = EffectWorld.take_random(mut w, .Some(to))
+            let v = volume.draw(mut r)
+            let p = pitch.draw(mut r)
+            EffectWorld.put_random(mut w, .Some(to), r)
+            EffectWorld.apply(mut w, to, by, .Sound { name: names[at].clone(), volume: v, pitch: p })
+        },
+        .Summon(ids) => {
+            if ids.is_empty() { return }
+            let r = EffectWorld.take_random(mut w, .None)
+            let id = ids[r.below(ids.len().to_i32()).to_u64()]
+            EffectWorld.put_random(mut w, .None, r)
+            EffectWorld.apply(mut w, to, by, .Summon { entity_type: id })
+        },
+        .Explode(x) => {
+            let radius = l.at_level(x.radius, level)
+            let knockback: Option<f32> = .None
+            if x.knockback >= 0 { knockback = .Some(l.at_level(x.knockback, level)) }
+            EffectWorld.apply(mut w, to, by, .Explode {
+                by_entity: x.to_user, radius: if radius > 0.0f32 { radius } else { 0.0f32 }, knockback, immune: x.immune.clone()
+                interaction: x.interaction.clone(), small: x.small.clone(), large: x.large.clone(), sound: x.sound.clone()
+            })
+        },
+        .Particles(p) => {
+            let r = EffectWorld.take_random(mut w, .Some(to))
+            let x = p.flat.at(mut r, e.x, e.x, e.width)
+            let y = p.up.at(mut r, e.y, e.y + (e.height / 2.0f32).to_f64(), e.height)
+            let z = p.flat.at(mut r, e.z, e.z, e.width)
+            let vx = e.speed_x * p.flat_speed.movement.to_f64() + p.flat_speed.base.draw(mut r).to_f64()
+            let vy = e.speed_y * p.up_speed.movement.to_f64() + p.up_speed.base.draw(mut r).to_f64()
+            let vz = e.speed_z * p.flat_speed.movement.to_f64() + p.flat_speed.base.draw(mut r).to_f64()
+            let speed = p.speed.draw(mut r).to_f64()
+            EffectWorld.put_random(mut w, .Some(to), r)
+            EffectWorld.apply(mut w, to, by, .Particle { name: full(p.name), x, y, z, vx, vy, vz, speed })
+        },
+        .Disk(k) => { b.disk(d, mut w, e, k, level, to, by) },
+        .Attribute(a) => { if fresh && e.living { if by.slot is .Some(slot) { EffectWorld.apply(mut w, to, by, .AddModifier(b.modifier(a, level, slot))) } } },
+    }
+}
+
+priv fn ParticlePlace.at(p: ParticlePlace, mut r: Rand, here: f64, center: f64, span: f32) -> f64 {
+    let base = if p.inside { center + (r.next_f64() - 0.5) * (span * p.scale).to_f64() } else { here }
+    base + p.offset.to_f64()
+}
+
+priv fn EffectBook.disk<W: LootWorld + EffectWorld>(b: EffectBook, d: mcdata.Dataset, mut w: W, e: EntityInfo, k: DiskDef, level: i32, to: Who, by: Worn) {
+    let reach = java_int(b.rules.at_level(k.radius, level))
+    let low = java_int(b.rules.at_level(k.height, level)) - 1
+    if low > 0 { low = 0 }
+    if reach < 0 || reach > 64 || low < -64 { return }
+    // The entity's place within its block.
+    let fx = e.x - e.x.floor()
+    let fz = e.z - e.z.floor()
+    for z in -reach..reach + 1 {
+        for y in low..1 {
+            for x in -reach..reach + 1 {
+                let dx = (k.x + x).to_f64() + 0.5 - fx
+                let dz = (k.z + z).to_f64() + 0.5 - fz
+                if dx * dx + dz * dz >= (reach * reach).to_f64() { continue }
+                let clear = false
+                if k.rule is .Some(rule) { if !rule.holds(d, w, k.x + x, k.y + y, k.z + z, mut clear) { continue } }
+                EffectWorld.apply(mut w, to, by, .SetBlock { x: k.x + x, y: k.y + y, z: k.z + z, state: k.state, clear, event: k.event.clone() })
+            }
+        }
+    }
+}
+
+/// Tests a block; `clear` turns true when the game must check for entities too.
+priv fn BlockRule.holds<W: LootWorld>(t: BlockRule, d: mcdata.Dataset, w: W, x: i32, y: i32, z: i32, mut clear: bool) -> bool {
+    match t {
+        .All(list) => {
+            for r in list { if !r.holds(d, w, x, y, z, mut clear) { return false } }
+            true
+        },
+        .Blocks(set, dx, dy, dz) => {
+            let state = LootWorld.block_at(w, x + dx, y + dy, z + dz)
+            state >= 0 && set.has(mcdata.state_block_id(d, state.to_u32()).to_i32())
+        },
+        .Source(set) => {
+            let state = LootWorld.block_at(w, x, y, z)
+            if state < 0 { return false }
+            let f = mcdata.state_fluid(d, state.to_u32())
+            set.has(f.id.to_i32()) && f.amount == 8 && !f.falling
+        },
+        .Unobstructed => {
+            clear = true
+            true
+        },
+    }
+}
+
+/// `getLookQuaternion().transform(x, y, z)`, in the steps and precision of vanilla's math library.
+priv fn turned(yaw: f32, pitch: f32, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let half_y = -yaw * 0.017453292f32 * 0.5f32
+    let half_x = pitch * 0.017453292f32 * 0.5f32
+    let sy = mcphys.jvm_sin(half_y.to_f64()).to_f32()
+    let cy = cos_from_sin(sy, half_y)
+    let sx = mcphys.jvm_sin(half_x.to_f64()).to_f32()
+    let cx = cos_from_sin(sx, half_x)
+    // rotationY(..).rotateX(..), written out with its zero terms for their signs.
+    let qx = cy * sx + 0.0f32 * cx
+    let qy = sy * cx + 0.0f32 * sx
+    let qz = 0.0f32 * cx - sy * sx
+    let qw = cy * cx - 0.0f32 * sx
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let ww = qw * qw
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let xw = qx * qw
+    let zw = qz * qw
+    let yw = qy * qw
+    let k = 1.0f32 / (xx + yy + zz + ww)
+    let rx = ((xx - yy - zz + ww) * k).to_f64() * x + ((2.0f32 * (xy - zw) * k).to_f64() * y + (2.0f32 * (xz + yw) * k).to_f64() * z)
+    let ry = (2.0f32 * (xy + zw) * k).to_f64() * x + (((yy - xx - zz + ww) * k).to_f64() * y + (2.0f32 * (yz - xw) * k).to_f64() * z)
+    let rz = (2.0f32 * (xz - yw) * k).to_f64() * x + ((2.0f32 * (yz + xw) * k).to_f64() * y + ((zz - xx - yy + ww) * k).to_f64() * z)
+    (rx, ry, rz)
+}
+
+priv fn cos_from_sin(sin: f32, angle: f32) -> f32 {
+    let cos = (1.0f32 - sin * sin).sqrt()
+    let a = angle + 1.5707964f32
+    let b = a - (a / 6.2831855f32).to_i32().to_f32() * 6.2831855f32
+    if b < 0.0f32 { b = 6.2831855f32 + b }
+    if b >= 3.1415927f32 { -cos } else { cos }
+}

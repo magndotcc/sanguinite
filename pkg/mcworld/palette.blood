@@ -1,0 +1,1592 @@
+// Ported from Calcite (MIT) and Pumpkin (GPL-3.0).
+namespace mcworld
+
+priv const PALETTE_BLOCK_MIN_BITS: u8 = 4
+priv const PALETTE_BLOCK_MAX_BITS: u8 = 8
+priv const PALETTE_BLOCK_MAX_INDIRECT: u64 = 256
+priv const PALETTE_BIOME_MIN_BITS: u8 = 1
+priv const PALETTE_BIOME_MAX_BITS: u8 = 8
+priv const PALETTE_BIOME_MAX_INDIRECT: u64 = 256
+priv const PALETTE_NOISE_MAX_BITS: u8 = 3
+priv const PALETTE_NOISE_MAX_INDIRECT: u64 = 8
+
+/// Number of values packed in one long for `bits` -bit entries (non-spanning).
+priv fn palette_entries_per_long(bits: u8) -> u64 {
+    64 / bits.to_u64()
+}
+
+/// Number of longs needed for `volume` entries of `bits` bits without spanning longs.
+priv fn palette_long_count(volume: u64, bits: u8) -> u64 {
+    if bits == 0 {
+        return 0
+    }
+    let epl = palette_entries_per_long(bits)
+    (volume + epl - 1) / epl
+}
+
+/// Mask with the low `bits` bits set.
+priv fn palette_mask(bits: u8) -> u64 {
+    (1u64 << bits) - 1
+}
+
+/// Minimum bits needed to index `count` distinct palette entries.
+priv fn palette_ceil_log2(count: u64) -> u8 {
+    let bits: u8 = 0
+    let cap: u64 = 1
+    while cap < count {
+        cap <<= 1
+        bits += 1
+    }
+    bits
+}
+
+/// Reads entry `index` from non-spanning packed longs.
+priv fn palette_get(data: [u64], bits: u8, index: u64) -> u64 {
+    let epl = palette_entries_per_long(bits)
+    let long_idx = index / epl
+    let shift = (index % epl) * bits.to_u64()
+    (data[long_idx] >> shift) & palette_mask(bits)
+}
+
+/// Writes entry `index` into non-spanning packed longs.
+priv fn palette_set(mut data: Vec<u64>, bits: u8, index: u64, value: u64) {
+    let epl = palette_entries_per_long(bits)
+    let long_idx = index / epl
+    let shift = (index % epl) * bits.to_u64()
+    let mask = palette_mask(bits) << shift
+    let old = data[long_idx]
+    data[long_idx] = (old & ~mask) | ((value & palette_mask(bits)) << shift)
+}
+
+/// Finds `value` in `palette`, or returns the palette length when absent.
+priv fn palette_index_of(palette: [u16], value: u16) -> u64 {
+    for i in 0..palette.len() {
+        if palette[i] == value {
+            return i
+        }
+    }
+    palette.len()
+}
+
+/// Writes a 26.4 `PalettedContainer.write` payload: bits byte, palette (single VarInt or
+/// indirect count + entries; direct has none), then the raw longs big-endian without a length.
+priv fn palette_encode_wire(
+    bits: u8,
+    direct: bool,
+    single: u16,
+    palette: [u16],
+    data: [u64],
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte(bits)
+    if bits == 0 {
+        wire_varint(mut out, single.to_u32())
+        return
+    }
+    if !direct {
+        wire_varint_u64(mut out, palette.len())
+        for v in palette {
+            wire_varint(mut out, v.to_u32())
+        }
+    }
+    for i in 0..data.len() {
+        out.push_u64_be(data[i])
+    }
+}
+
+/// Paletted block-state container: one value (bits 0), 4-8 bit indirect palette, or direct
+/// global ids whose width is ceil(log2(registry_size)). A uniform section allocates no heap.
+pub struct BlockPalette {
+    priv bits: u8,
+    priv single: u16,
+    priv palette: Vec<u16>,
+    priv data: Vec<u64>,
+    priv direct: bool,
+    priv registry_size: u32,
+    priv direct_bits: u8,
+}
+
+/// Block-indexed `(y, z, x)` position inside a section: `(y << 8) | (z << 4) | x`.
+pub fn block_section_index(x: u64, y: u64, z: u64) -> u64 {
+    (y << 8) | (z << 4) | x
+}
+
+/// Creates a uniform block-state container holding `value`, in the 26.4.1 block-state registry.
+pub fn BlockPalette.new(value: u16) -> BlockPalette {
+    BlockPalette.new_with_registry(value, BLOCK_STATE_COUNT.to_u32())
+}
+
+/// Creates a uniform block-state container holding `value` for a registry of `registry_size`.
+pub fn BlockPalette.new_with_registry(value: u16, registry_size: u32) -> BlockPalette {
+    let global_bits = direct_bits_for(registry_size.to_u64())
+    let direct_bits = if global_bits < 1 { 1 } else { global_bits }
+    BlockPalette {
+        bits: 0,
+        single: value,
+        palette: Vec.new(),
+        data: Vec.new(),
+        direct: false,
+        registry_size,
+        direct_bits,
+    }
+}
+
+/// Creates a uniform air container (state id 0).
+pub fn BlockPalette.empty() -> BlockPalette {
+    BlockPalette.new(0)
+}
+
+/// Builds a container from exactly 4096 values in the 26.4.1 block-state registry.
+pub fn BlockPalette.from_values(values: [u16]) -> BlockPalette {
+    BlockPalette.from_values_with_registry(values, BLOCK_STATE_COUNT.to_u32())
+}
+
+/// Builds a container from exactly 4096 values for a registry of `registry_size`.
+/// Any other length yields an empty container.
+pub fn BlockPalette.from_values_with_registry(values: [u16], registry_size: u32) -> BlockPalette {
+    if values.len() != BLOCK_SECTION_VOLUME {
+        return BlockPalette.new_with_registry(0, registry_size)
+    }
+    let palette = Vec.with_capacity(16)
+    let direct = for i in 0..values.len() {
+        let value = values[i]
+        if palette_index_of(palette.view_of(), value) == palette.len() {
+            palette.push(value)
+            if palette.len() > PALETTE_BLOCK_MAX_INDIRECT {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if palette.len() == 1 && !direct {
+        return BlockPalette.new_with_registry(palette[0], registry_size)
+    }
+    let global_bits = direct_bits_for(registry_size.to_u64())
+    let direct_bits = if global_bits < 1 { 1 } else { global_bits }
+    if direct {
+        let data = Vec.filled(palette_long_count(BLOCK_SECTION_VOLUME, direct_bits), 0u64)
+        for i in 0..BLOCK_SECTION_VOLUME {
+            palette_set(mut data, direct_bits, i, values[i].to_u64())
+        }
+        return BlockPalette {
+            bits: direct_bits,
+            single: 0,
+            palette: Vec.new(),
+            data,
+            direct: true,
+            registry_size,
+            direct_bits,
+        }
+    }
+    let bits = palette_ceil_log2(palette.len())
+    let bits = if bits < PALETTE_BLOCK_MIN_BITS { PALETTE_BLOCK_MIN_BITS } else { bits }
+    let data = Vec.filled(palette_long_count(BLOCK_SECTION_VOLUME, bits), 0u64)
+    for i in 0..BLOCK_SECTION_VOLUME {
+        let idx = palette_index_of(palette.view_of(), values[i])
+        palette_set(mut data, bits, i, idx)
+    }
+    BlockPalette {
+        bits,
+        single: 0,
+        palette,
+        data,
+        direct: false,
+        registry_size,
+        direct_bits,
+    }
+}
+
+fn BlockPalette.palette_room(p: BlockPalette) -> u64 { p.palette.cap() }
+fn BlockPalette.data_room(p: BlockPalette) -> u64 { p.data.cap() }
+fn BiomePalette.palette_room(p: BiomePalette) -> u64 { p.palette.cap() }
+fn BiomePalette.data_room(p: BiomePalette) -> u64 { p.data.cap() }
+
+/// Current bits per entry: 0 uniform, 4..8 indirect, 16 direct.
+pub fn BlockPalette.bits(p: BlockPalette) -> u8 {
+    p.bits
+}
+
+/// Whether the whole section holds one value.
+pub fn BlockPalette.is_single(p: BlockPalette) -> bool {
+    p.bits == 0
+}
+
+/// Whether the container uses direct global ids.
+pub fn BlockPalette.is_direct(p: BlockPalette) -> bool {
+    p.direct
+}
+
+/// Registry size this container encodes for.
+pub fn BlockPalette.registry_size(p: BlockPalette) -> u32 {
+    p.registry_size
+}
+
+/// Bits per direct global id in this container's registry.
+pub fn BlockPalette.direct_bits(p: BlockPalette) -> u8 {
+    p.direct_bits
+}
+
+/// Number of entries in the indirect palette (0 for uniform or direct).
+pub fn BlockPalette.palette_len(p: BlockPalette) -> u64 {
+    p.palette.len()
+}
+
+/// Number of packed longs currently stored.
+pub fn BlockPalette.long_count(p: BlockPalette) -> u64 {
+    p.data.len()
+}
+
+/// Reads entry `index` in `0..4096`; out-of-range reads return 0.
+pub fn BlockPalette.get(p: BlockPalette, index: u64) -> u16 {
+    if index >= BLOCK_SECTION_VOLUME {
+        return 0
+    }
+    if p.bits == 0 {
+        return p.single
+    }
+    let raw = palette_get(p.data, p.bits, index)
+    if p.direct {
+        raw.to_u16()
+    } else {
+        p.palette[raw]
+    }
+}
+
+/// Reads a block state at local section coordinates `0..16`.
+pub fn BlockPalette.get_xyz(p: BlockPalette, x: u64, y: u64, z: u64) -> u16 {
+    p.get(block_section_index(x, y, z))
+}
+
+/// Sets entry `index` to `value`, returning the previous value.
+pub fn BlockPalette.set(mut p: BlockPalette, index: u64, value: u16) -> u16 {
+    if index >= BLOCK_SECTION_VOLUME {
+        return 0
+    }
+    if p.bits == 0 {
+        let old = p.single
+        if old == value {
+            return old
+        }
+        p.bits = PALETTE_BLOCK_MIN_BITS
+        p.palette = Vec.with_capacity(8)
+        p.palette.push(old)
+        p.palette.push(value)
+        p.data = Vec.filled(palette_long_count(BLOCK_SECTION_VOLUME, p.bits), 0u64)
+        palette_set(mut p.data, p.bits, index, 1)
+        return old
+    }
+    if p.direct {
+        let old = palette_get(p.data, p.bits, index).to_u16()
+        if old != value {
+            palette_set(mut p.data, p.bits, index, value.to_u64())
+        }
+        return old
+    }
+    let old_idx = palette_get(p.data, p.bits, index)
+    let old = p.palette[old_idx]
+    if old == value {
+        return old
+    }
+    let found = palette_index_of(p.palette.view_of(), value)
+    if found < p.palette.len() {
+        palette_set(mut p.data, p.bits, index, found)
+        return old
+    }
+    p.palette.push(value)
+    let new_idx = p.palette.len() - 1
+    if p.palette.len() > PALETTE_BLOCK_MAX_INDIRECT {
+        let old_data = p.data
+        let old_bits = p.bits
+        let direct_bits = p.direct_bits
+        let fresh = Vec.filled(palette_long_count(BLOCK_SECTION_VOLUME, direct_bits), 0u64)
+        for i in 0..BLOCK_SECTION_VOLUME {
+            let oi = palette_get(old_data, old_bits, i)
+            palette_set(mut fresh, direct_bits, i, p.palette[oi].to_u64())
+        }
+        p.bits = direct_bits
+        p.direct = true
+        p.data = fresh
+        p.palette = Vec.new()
+        p.single = 0
+        palette_set(mut p.data, direct_bits, index, value.to_u64())
+        return old
+    }
+    if p.palette.len() > (1u64 << p.bits) {
+        let need = p.bits + 1
+        let old_data = p.data
+        let old_pal = p.palette
+        let old_bits = p.bits
+        let fresh_pal: Vec<u16> = Vec.with_capacity(old_pal.len() + 1)
+        let fresh = Vec.filled(palette_long_count(BLOCK_SECTION_VOLUME, need), 0u64)
+        for i in 0..BLOCK_SECTION_VOLUME {
+            let oi = palette_get(old_data, old_bits, i)
+            let v = old_pal[oi]
+            let nid: u64 = fresh_pal.len()
+            for j in 0..fresh_pal.len() {
+                if fresh_pal[j] == v { nid = j; break }
+            }
+            if nid == fresh_pal.len() {
+                fresh_pal.push(v)
+            }
+            palette_set(mut fresh, need, i, nid)
+        }
+        let last_id: u64 = fresh_pal.len()
+        for j in 0..fresh_pal.len() {
+            if fresh_pal[j] == value { last_id = j; break }
+        }
+        if last_id == fresh_pal.len() {
+            fresh_pal.push(value)
+        }
+        p.palette = fresh_pal
+        p.bits = need
+        p.data = fresh
+        palette_set(mut p.data, p.bits, index, last_id)
+        return old
+    }
+    palette_set(mut p.data, p.bits, index, new_idx)
+    old
+}
+
+/// Sets a block state at local section coordinates `0..16`.
+pub fn BlockPalette.set_xyz(mut p: BlockPalette, x: u64, y: u64, z: u64, value: u16) -> u16 {
+    p.set(block_section_index(x, y, z), value)
+}
+
+/// Fills the whole container with `value`, releasing any previous packed storage.
+pub fn BlockPalette.fill(mut p: BlockPalette, value: u16) {
+    p.bits = 0
+    p.single = value
+    p.palette = Vec.new()
+    p.data = Vec.new()
+    p.direct = false
+}
+
+/// Re-encodes the container with the smallest representation for its values.
+pub fn BlockPalette.compact(mut p: BlockPalette) {
+    if p.bits == 0 {
+        return
+    }
+    let values = p.decode()
+    let fresh = BlockPalette.from_values_with_registry(values, p.registry_size)
+    p.bits = fresh.bits
+    p.single = fresh.single
+    p.palette = fresh.palette
+    p.data = fresh.data
+    p.direct = fresh.direct
+}
+
+/// Returns a freshly compacted copy.
+pub fn BlockPalette.compacted(p: BlockPalette) -> BlockPalette {
+    if p.bits == 0 {
+        return BlockPalette.new_with_registry(p.single, p.registry_size)
+    }
+    BlockPalette.from_values_with_registry(p.decode(), p.registry_size)
+}
+
+/// Decodes all 4096 entries in index order.
+pub fn BlockPalette.decode(p: BlockPalette) -> Vec<u16> {
+    let out = Vec.with_capacity(BLOCK_SECTION_VOLUME)
+    p.decode_into(mut out)
+    out
+}
+
+/// Decodes all 4096 entries into `out`, replacing its contents.
+pub fn BlockPalette.decode_into(p: BlockPalette, mut out: Vec<u16>) {
+    out.clear()
+    if p.bits == 0 {
+        for _ in 0..BLOCK_SECTION_VOLUME {
+            out.push(p.single)
+        }
+        return
+    }
+    if p.direct {
+        let epl = palette_entries_per_long(p.bits)
+        let mask = palette_mask(p.bits)
+        let data_idx: u64 = 0
+        let word: u64 = p.data[0]
+        for i in 0..BLOCK_SECTION_VOLUME {
+            let slot = i % epl
+            if slot == 0 && i > 0 {
+                data_idx += 1
+                word = p.data[data_idx]
+            }
+            out.push(((word >> (slot * p.bits.to_u64())) & mask).to_u16())
+        }
+        return
+    }
+    let bits = p.bits
+    let epl = palette_entries_per_long(bits)
+    let mask = palette_mask(bits)
+    let data_idx: u64 = 0
+    let word: u64 = p.data[0]
+    for i in 0..BLOCK_SECTION_VOLUME {
+        let slot = i % epl
+        if slot == 0 && i > 0 {
+            data_idx += 1
+            word = p.data[data_idx]
+        }
+        let idx = (word >> (slot * bits.to_u64())) & mask
+        out.push(p.palette[idx])
+    }
+}
+
+/// Encodes the container for protocol 779 (26.4.1): bits byte, palette, raw longs (no length).
+pub fn BlockPalette.encode(p: BlockPalette, mut out: std.bytes.Bytes) {
+    palette_encode_wire(
+        p.bits,
+        p.direct,
+        p.single,
+        p.palette.view_of(),
+        p.data.view_of(),
+        mut out,
+    )
+}
+
+/// Per-block 16x16x16 biome container (26.4 `Strategy.createForBiomes`): one value (bits 0),
+/// 1-8 bit indirect palette, or direct global ids of `ceil(log2(registry_size))` bits when the
+/// palette exceeds 256 entries.
+pub struct BiomePalette {
+    priv bits: u8,
+    priv registry_size: u32,
+    priv direct_bits: u8,
+    priv single: u16,
+    priv palette: Vec<u16>,
+    priv data: Vec<u64>,
+}
+
+/// Per-block biome index `(y << 8) | (z << 4) | x`.
+pub fn biome_section_index(x: u64, y: u64, z: u64) -> u64 {
+    (y << 8) | (z << 4) | x
+}
+
+/// Creates a uniform per-block biome container holding `value` in the vanilla biome registry.
+pub fn BiomePalette.new(value: u16) -> BiomePalette {
+    BiomePalette.new_with_registry(value, BIOME_COUNT.to_u32())
+}
+
+/// Creates a uniform per-block biome container holding `value` from a registry of `registry_size`.
+pub fn BiomePalette.new_with_registry(value: u16, registry_size: u32) -> BiomePalette {
+    let db = direct_bits_for(registry_size.to_u64())
+    let direct_bits = if db < 1 { 1 } else { db }
+    BiomePalette {
+        bits: 0,
+        registry_size,
+        direct_bits,
+        single: value,
+        palette: Vec.new(),
+        data: Vec.new(),
+    }
+}
+
+/// Creates a uniform per-block biome container holding biome id 0.
+pub fn BiomePalette.empty() -> BiomePalette {
+    BiomePalette.new(0)
+}
+
+/// Builds a per-block biome container from exactly 4096 values (vanilla biome registry).
+pub fn BiomePalette.from_values(values: [u16]) -> BiomePalette {
+    BiomePalette.from_values_with_registry(values, BIOME_COUNT.to_u32())
+}
+
+/// Builds a per-block biome container from exactly 4096 values and a registry size.
+pub fn BiomePalette.from_values_with_registry(values: [u16], registry_size: u32) -> BiomePalette {
+    if values.len() != BIOME_SECTION_VOLUME {
+        return BiomePalette.new_with_registry(0, registry_size)
+    }
+    let palette = Vec.with_capacity(16)
+    let direct = for i in 0..values.len() {
+        let value = values[i]
+        if palette_index_of(palette.view_of(), value) == palette.len() {
+            palette.push(value)
+            if palette.len() > PALETTE_BIOME_MAX_INDIRECT {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if palette.len() == 1 && !direct {
+        return BiomePalette.new_with_registry(palette[0], registry_size)
+    }
+    let db = direct_bits_for(registry_size.to_u64())
+    let direct_bits = if db < 1 { 1 } else { db }
+    if direct && direct_bits <= PALETTE_BIOME_MAX_BITS {
+        // Ids this narrow would pass for places in a palette. So many of them can only be ids past
+        // the registry: cut them to its width, as global ids are, which leaves few enough.
+        let mask = palette_mask(direct_bits)
+        let cut: Vec<u16> = Vec.with_capacity(BIOME_SECTION_VOLUME)
+        for v in values { cut.push((v.to_u64() & mask).to_u16()) }
+        return BiomePalette.from_values_with_registry(cut, registry_size)
+    }
+    if direct {
+        let data = Vec.filled(palette_long_count(BIOME_SECTION_VOLUME, direct_bits), 0u64)
+        for i in 0..BIOME_SECTION_VOLUME {
+            palette_set(mut data, direct_bits, i, values[i].to_u64())
+        }
+        return BiomePalette {
+            bits: direct_bits,
+            registry_size,
+            direct_bits,
+            single: 0,
+            palette: Vec.new(),
+            data,
+        }
+    }
+    let bits = palette_ceil_log2(palette.len())
+    let bits = if bits < PALETTE_BIOME_MIN_BITS { PALETTE_BIOME_MIN_BITS } else { bits }
+    let data = Vec.filled(palette_long_count(BIOME_SECTION_VOLUME, bits), 0u64)
+    for i in 0..BIOME_SECTION_VOLUME {
+        let idx = palette_index_of(palette.view_of(), values[i])
+        palette_set(mut data, bits, i, idx)
+    }
+    BiomePalette { bits, registry_size, direct_bits, single: 0, palette, data }
+}
+
+/// Current bits per entry: 0 uniform, 1..8 indirect, >8 direct global ids.
+pub fn BiomePalette.bits(p: BiomePalette) -> u8 {
+    p.bits
+}
+
+/// Whether the whole biome section holds one value.
+pub fn BiomePalette.is_single(p: BiomePalette) -> bool {
+    p.bits == 0
+}
+
+/// Whether the container uses direct global biome ids.
+pub fn BiomePalette.is_direct(p: BiomePalette) -> bool {
+    p.bits > PALETTE_BIOME_MAX_BITS
+}
+
+/// Number of entries in the indirect palette.
+pub fn BiomePalette.palette_len(p: BiomePalette) -> u64 {
+    p.palette.len()
+}
+
+/// Number of packed longs currently stored.
+pub fn BiomePalette.long_count(p: BiomePalette) -> u64 {
+    p.data.len()
+}
+
+/// Registry size this container encodes for.
+pub fn BiomePalette.registry_size(p: BiomePalette) -> u32 {
+    p.registry_size
+}
+
+/// Bits used by direct global ids in this container's registry.
+pub fn BiomePalette.direct_bits(p: BiomePalette) -> u8 {
+    p.direct_bits
+}
+
+/// Reads entry `index` in `0..4096`; out-of-range reads return 0.
+pub fn BiomePalette.get(p: BiomePalette, index: u64) -> u16 {
+    if index >= BIOME_SECTION_VOLUME {
+        return 0
+    }
+    if p.bits == 0 {
+        return p.single
+    }
+    let raw = palette_get(p.data, p.bits, index)
+    if p.bits > PALETTE_BIOME_MAX_BITS {
+        raw.to_u16()
+    } else {
+        p.palette[raw]
+    }
+}
+
+/// Reads a biome at local 16x16x16 coordinates.
+pub fn BiomePalette.get_xyz(p: BiomePalette, x: u64, y: u64, z: u64) -> u16 {
+    p.get(biome_section_index(x, y, z))
+}
+
+/// Sets entry `index` to `value`, returning the previous value.
+pub fn BiomePalette.set(mut p: BiomePalette, index: u64, value: u16) -> u16 {
+    if index >= BIOME_SECTION_VOLUME {
+        return 0
+    }
+    if p.bits == 0 {
+        let old = p.single
+        if old == value {
+            return old
+        }
+        p.bits = PALETTE_BIOME_MIN_BITS
+        p.palette = Vec.with_capacity(8)
+        p.palette.push(old)
+        p.palette.push(value)
+        p.data = Vec.filled(palette_long_count(BIOME_SECTION_VOLUME, p.bits), 0u64)
+        palette_set(mut p.data, p.bits, index, 1)
+        return old
+    }
+    if p.bits > PALETTE_BIOME_MAX_BITS {
+        let old = palette_get(p.data, p.bits, index).to_u16()
+        if old != value {
+            palette_set(mut p.data, p.bits, index, value.to_u64())
+        }
+        return old
+    }
+    let old_idx = palette_get(p.data, p.bits, index)
+    let old = p.palette[old_idx]
+    if old == value {
+        return old
+    }
+    let found = palette_index_of(p.palette.view_of(), value)
+    if found < p.palette.len() {
+        palette_set(mut p.data, p.bits, index, found)
+        return old
+    }
+    if p.palette.len() == PALETTE_BIOME_MAX_INDIRECT && p.direct_bits <= PALETTE_BIOME_MAX_BITS {
+        // The palette of a saved chunk may repeat biomes until it's full, though the registry is
+        // too small for global ids: leave out the repeats and what's no longer used.
+        let values = p.decode()
+        values[index] = value
+        p = BiomePalette.from_values_with_registry(values, p.registry_size)
+        return old
+    }
+    p.palette.push(value)
+    let new_idx = p.palette.len() - 1
+    if p.palette.len() > PALETTE_BIOME_MAX_INDIRECT {
+        let old_data = p.data
+        let old_bits = p.bits
+        let direct_bits = p.direct_bits
+        let fresh = Vec.filled(palette_long_count(BIOME_SECTION_VOLUME, direct_bits), 0u64)
+        for i in 0..BIOME_SECTION_VOLUME {
+            let oi = palette_get(old_data, old_bits, i)
+            palette_set(mut fresh, direct_bits, i, p.palette[oi].to_u64())
+        }
+        p.bits = direct_bits
+        p.data = fresh
+        p.palette = Vec.new()
+        p.single = 0
+        palette_set(mut p.data, direct_bits, index, value.to_u64())
+        return old
+    }
+    if p.palette.len() > (1u64 << p.bits) {
+        let need = p.bits + 1
+        let old_data = p.data
+        let old_pal = p.palette
+        let old_bits = p.bits
+        let fresh_pal: Vec<u16> = Vec.with_capacity(old_pal.len() + 1)
+        let fresh = Vec.filled(palette_long_count(BIOME_SECTION_VOLUME, need), 0u64)
+        for i in 0..BIOME_SECTION_VOLUME {
+            let oi = palette_get(old_data, old_bits, i)
+            let v = old_pal[oi]
+            let nid: u64 = fresh_pal.len()
+            for j in 0..fresh_pal.len() {
+                if fresh_pal[j] == v { nid = j; break }
+            }
+            if nid == fresh_pal.len() {
+                fresh_pal.push(v)
+            }
+            palette_set(mut fresh, need, i, nid)
+        }
+        let last_id: u64 = fresh_pal.len()
+        for j in 0..fresh_pal.len() {
+            if fresh_pal[j] == value { last_id = j; break }
+        }
+        if last_id == fresh_pal.len() {
+            fresh_pal.push(value)
+        }
+        p.palette = fresh_pal
+        p.bits = need
+        p.data = fresh
+        palette_set(mut p.data, p.bits, index, last_id)
+        return old
+    }
+    palette_set(mut p.data, p.bits, index, new_idx)
+    old
+}
+
+/// Sets a biome at local 16x16x16 coordinates.
+pub fn BiomePalette.set_xyz(mut p: BiomePalette, x: u64, y: u64, z: u64, value: u16) -> u16 {
+    p.set(biome_section_index(x, y, z), value)
+}
+
+/// Fills the whole container with `value`, releasing any previous packed storage.
+pub fn BiomePalette.fill(mut p: BiomePalette, value: u16) {
+    p.bits = 0
+    p.single = value
+    p.palette = Vec.new()
+    p.data = Vec.new()
+}
+
+/// Re-encodes the container with the smallest representation for its values.
+pub fn BiomePalette.compact(mut p: BiomePalette) {
+    if p.bits == 0 {
+        return
+    }
+    let values = p.decode()
+    let fresh = BiomePalette.from_values_with_registry(values, p.registry_size)
+    p.bits = fresh.bits
+    p.direct_bits = fresh.direct_bits
+    p.single = fresh.single
+    p.palette = fresh.palette
+    p.data = fresh.data
+}
+
+/// Returns a freshly compacted copy.
+pub fn BiomePalette.compacted(p: BiomePalette) -> BiomePalette {
+    if p.bits == 0 {
+        return BiomePalette {
+            bits: 0,
+            registry_size: p.registry_size,
+            direct_bits: p.direct_bits,
+            single: p.single,
+            palette: Vec.new(),
+            data: Vec.new(),
+        }
+    }
+    BiomePalette.from_values_with_registry(p.decode(), p.registry_size)
+}
+
+/// Decodes all 4096 entries in index order.
+pub fn BiomePalette.decode(p: BiomePalette) -> Vec<u16> {
+    let out = Vec.with_capacity(BIOME_SECTION_VOLUME)
+    p.decode_into(mut out)
+    out
+}
+
+/// Decodes all 4096 entries into `out`, replacing its contents.
+pub fn BiomePalette.decode_into(p: BiomePalette, mut out: Vec<u16>) {
+    out.clear()
+    if p.bits == 0 {
+        for _ in 0..BIOME_SECTION_VOLUME {
+            out.push(p.single)
+        }
+        return
+    }
+    if p.bits > PALETTE_BIOME_MAX_BITS {
+        for i in 0..BIOME_SECTION_VOLUME {
+            out.push(palette_get(p.data, p.bits, i).to_u16())
+        }
+        return
+    }
+    for i in 0..BIOME_SECTION_VOLUME {
+        let idx = palette_get(p.data, p.bits, i)
+        out.push(p.palette[idx])
+    }
+}
+
+/// Encodes the per-block biome container for protocol 779 (26.4.1), no data-array length.
+pub fn BiomePalette.encode(p: BiomePalette, mut out: std.bytes.Bytes) {
+    palette_encode_wire(
+        p.bits,
+        p.bits > PALETTE_BIOME_MAX_BITS,
+        p.single,
+        p.palette.view_of(),
+        p.data.view_of(),
+        mut out,
+    )
+}
+
+/// 4x4x4 ProtoChunk noise-biome container (26.4 `Strategy.biomes`): one value, 1-3 bit indirect
+/// palette, or direct global ids of `ceil(log2(registry_size))` bits beyond 8 distinct biomes.
+pub struct NoiseBiomePalette {
+    priv bits: u8,
+    priv registry_size: u32,
+    priv direct_bits: u8,
+    priv single: u16,
+    priv palette: Vec<u16>,
+    priv data: Vec<u64>,
+}
+
+/// Noise-biome index `(y << 4) | (z << 2) | x` for 4x4x4 coordinates.
+pub fn noise_biome_index(x: u64, y: u64, z: u64) -> u64 {
+    (y << 4) | (z << 2) | x
+}
+
+/// Creates a uniform 4x4x4 noise-biome container in the vanilla biome registry.
+pub fn NoiseBiomePalette.new(value: u16) -> NoiseBiomePalette {
+    NoiseBiomePalette.new_with_registry(value, BIOME_COUNT.to_u32())
+}
+
+/// Creates a uniform 4x4x4 noise-biome container from a registry of `registry_size`.
+pub fn NoiseBiomePalette.new_with_registry(value: u16, registry_size: u32) -> NoiseBiomePalette {
+    let db = direct_bits_for(registry_size.to_u64())
+    let direct_bits = if db < 1 { 1 } else { db }
+    NoiseBiomePalette {
+        bits: 0,
+        registry_size,
+        direct_bits,
+        single: value,
+        palette: Vec.new(),
+        data: Vec.new(),
+    }
+}
+
+/// Creates a uniform noise-biome container holding biome 0.
+pub fn NoiseBiomePalette.empty() -> NoiseBiomePalette {
+    NoiseBiomePalette.new(0)
+}
+
+/// Current bits per entry: 0 uniform, 1..3 indirect, >3 direct global ids.
+pub fn NoiseBiomePalette.bits(p: NoiseBiomePalette) -> u8 {
+    p.bits
+}
+
+/// Whether the whole container holds one value.
+pub fn NoiseBiomePalette.is_single(p: NoiseBiomePalette) -> bool {
+    p.bits == 0
+}
+
+/// Whether the container uses direct global biome ids.
+pub fn NoiseBiomePalette.is_direct(p: NoiseBiomePalette) -> bool {
+    p.bits > PALETTE_NOISE_MAX_BITS
+}
+
+/// Number of entries in the indirect palette.
+pub fn NoiseBiomePalette.palette_len(p: NoiseBiomePalette) -> u64 {
+    p.palette.len()
+}
+
+/// Number of packed longs currently stored.
+pub fn NoiseBiomePalette.long_count(p: NoiseBiomePalette) -> u64 {
+    p.data.len()
+}
+
+/// Reads entry `index` in `0..64`.
+pub fn NoiseBiomePalette.get(p: NoiseBiomePalette, index: u64) -> u16 {
+    if index >= NOISE_BIOME_VOLUME {
+        return 0
+    }
+    if p.bits == 0 {
+        return p.single
+    }
+    let raw = palette_get(p.data, p.bits, index)
+    if p.bits > PALETTE_NOISE_MAX_BITS {
+        raw.to_u16()
+    } else {
+        p.palette[raw]
+    }
+}
+
+/// Reads a noise biome at local 4x4x4 coordinates.
+pub fn NoiseBiomePalette.get_xyz(p: NoiseBiomePalette, x: u64, y: u64, z: u64) -> u16 {
+    p.get(noise_biome_index(x, y, z))
+}
+
+/// Sets entry `index` to `value`, returning the previous value.
+pub fn NoiseBiomePalette.set(mut p: NoiseBiomePalette, index: u64, value: u16) -> u16 {
+    if index >= NOISE_BIOME_VOLUME {
+        return 0
+    }
+    if p.bits == 0 {
+        let old = p.single
+        if old == value {
+            return old
+        }
+        p.bits = PALETTE_BIOME_MIN_BITS
+        p.palette = Vec.with_capacity(8)
+        p.palette.push(old)
+        p.palette.push(value)
+        p.data = Vec.filled(palette_long_count(NOISE_BIOME_VOLUME, p.bits), 0u64)
+        palette_set(mut p.data, p.bits, index, 1)
+        return old
+    }
+    if p.bits > PALETTE_NOISE_MAX_BITS {
+        let old = palette_get(p.data, p.bits, index).to_u16()
+        if old != value {
+            palette_set(mut p.data, p.bits, index, value.to_u64())
+        }
+        return old
+    }
+    let old_idx = palette_get(p.data, p.bits, index)
+    let old = p.palette[old_idx]
+    if old == value {
+        return old
+    }
+    let found = palette_index_of(p.palette.view_of(), value)
+    if found < p.palette.len() {
+        palette_set(mut p.data, p.bits, index, found)
+        return old
+    }
+    p.palette.push(value)
+    let new_idx = p.palette.len() - 1
+    if p.palette.len() > PALETTE_NOISE_MAX_INDIRECT {
+        let old_data = p.data
+        let old_bits = p.bits
+        let direct_bits = p.direct_bits
+        let fresh = Vec.filled(palette_long_count(NOISE_BIOME_VOLUME, direct_bits), 0u64)
+        for i in 0..NOISE_BIOME_VOLUME {
+            let oi = palette_get(old_data, old_bits, i)
+            palette_set(mut fresh, direct_bits, i, p.palette[oi].to_u64())
+        }
+        p.bits = direct_bits
+        p.data = fresh
+        p.palette = Vec.new()
+        p.single = 0
+        palette_set(mut p.data, direct_bits, index, value.to_u64())
+        return old
+    }
+    if p.palette.len() > (1u64 << p.bits) {
+        let need = p.bits + 1
+        let old_data = p.data
+        let old_pal = p.palette
+        let old_bits = p.bits
+        let fresh_pal: Vec<u16> = Vec.with_capacity(old_pal.len() + 1)
+        let fresh = Vec.filled(palette_long_count(NOISE_BIOME_VOLUME, need), 0u64)
+        for i in 0..NOISE_BIOME_VOLUME {
+            let oi = palette_get(old_data, old_bits, i)
+            let v = old_pal[oi]
+            let nid: u64 = fresh_pal.len()
+            for j in 0..fresh_pal.len() {
+                if fresh_pal[j] == v { nid = j; break }
+            }
+            if nid == fresh_pal.len() {
+                fresh_pal.push(v)
+            }
+            palette_set(mut fresh, need, i, nid)
+        }
+        let last_id: u64 = fresh_pal.len()
+        for j in 0..fresh_pal.len() {
+            if fresh_pal[j] == value { last_id = j; break }
+        }
+        if last_id == fresh_pal.len() {
+            fresh_pal.push(value)
+        }
+        p.palette = fresh_pal
+        p.bits = need
+        p.data = fresh
+        palette_set(mut p.data, p.bits, index, last_id)
+        return old
+    }
+    palette_set(mut p.data, p.bits, index, new_idx)
+    old
+}
+
+/// Sets a noise biome at local 4x4x4 coordinates.
+pub fn NoiseBiomePalette.set_xyz(
+    mut p: NoiseBiomePalette,
+    x: u64,
+    y: u64,
+    z: u64,
+    value: u16,
+) -> u16 {
+    p.set(noise_biome_index(x, y, z), value)
+}
+
+/// Fills the whole container with `value`, releasing packed storage.
+pub fn NoiseBiomePalette.fill(mut p: NoiseBiomePalette, value: u16) {
+    p.bits = 0
+    p.single = value
+    p.palette = Vec.new()
+    p.data = Vec.new()
+}
+
+/// Re-encodes the container with the smallest representation for its values.
+pub fn NoiseBiomePalette.compact(mut p: NoiseBiomePalette) {
+    if p.bits == 0 {
+        return
+    }
+    let values = p.decode()
+    let fresh = NoiseBiomePalette.from_values_with_registry(values, p.registry_size)
+    p.bits = fresh.bits
+    p.direct_bits = fresh.direct_bits
+    p.single = fresh.single
+    p.palette = fresh.palette
+    p.data = fresh.data
+}
+
+/// Builds a noise-biome container from exactly 64 values and a registry size.
+pub fn NoiseBiomePalette.from_values_with_registry(
+    values: [u16],
+    registry_size: u32,
+) -> NoiseBiomePalette {
+    let p = NoiseBiomePalette.new_with_registry(0, registry_size)
+    if values.len() != NOISE_BIOME_VOLUME {
+        return p
+    }
+    let i: u64 = 0
+    while i < NOISE_BIOME_VOLUME {
+        p.set(i, values[i])
+        i += 1
+    }
+    p
+}
+
+/// Decodes all 64 entries in index order.
+pub fn NoiseBiomePalette.decode(p: NoiseBiomePalette) -> Vec<u16> {
+    let out = Vec.with_capacity(NOISE_BIOME_VOLUME)
+    for i in 0..NOISE_BIOME_VOLUME {
+        out.push(p.get(i))
+    }
+    out
+}
+
+/// Encodes the noise-biome container for protocol 779 (26.4.1).
+pub fn NoiseBiomePalette.encode(p: NoiseBiomePalette, mut out: std.bytes.Bytes) {
+    palette_encode_wire(
+        p.bits,
+        p.bits > PALETTE_NOISE_MAX_BITS,
+        p.single,
+        p.palette.view_of(),
+        p.data.view_of(),
+        mut out,
+    )
+}
+
+/// Vanilla `SimpleBitStorage`: `size` entries of `bits` bits packed without spanning longs.
+pub struct BitStorage {
+    priv bits: u8,
+    priv size: u32,
+    priv data: Vec<u64>,
+}
+
+/// Failure loading a [`BitStorage`] from raw longs.
+@derive(Copy, Eq)
+pub enum BitStorageError {
+    /// The raw long array had the wrong length.
+    Length { got: u64, expected: u64 },
+}
+
+/// Vanilla's `Invalid length given for storage` message.
+pub fn BitStorageError.message(e: BitStorageError) -> str {
+    match e {
+        .Length { got, expected } => "Invalid length given for storage, got: $got but expected: $expected",
+    }
+}
+
+/// Creates a zeroed bit storage of `bits` bits per entry and `size` entries.
+pub fn BitStorage.new(bits: u8, size: u32) -> BitStorage {
+    let b = if bits < 1 { 1 } else if bits > 32 { 32 } else { bits }
+    BitStorage {
+        bits: b,
+        size,
+        data: Vec.filled(palette_long_count(size.to_u64(), b), 0u64),
+    }
+}
+
+/// Loads a bit storage from raw longs, validating the length.
+pub fn BitStorage.from_longs(bits: u8, size: u32, longs: [u64]) -> Result<BitStorage, BitStorageError> {
+    let b = if bits < 1 { 1 } else if bits > 32 { 32 } else { bits }
+    let expected = palette_long_count(size.to_u64(), b)
+    if longs.len() != expected {
+        return .Err(.Length { got: longs.len(), expected })
+    }
+    let data = Vec.with_capacity(expected)
+    for v in longs {
+        data.push(v)
+    }
+    .Ok(BitStorage { bits: b, size, data })
+}
+
+/// Bits per entry.
+pub fn BitStorage.bits(s: BitStorage) -> u8 { s.bits }
+
+/// Number of entries.
+pub fn BitStorage.size(s: BitStorage) -> u32 { s.size }
+
+/// Raw packed longs.
+pub fn BitStorage.longs(s: BitStorage) -> Vec<u64> { s.data.clone() }
+
+/// Raw packed word `i`.
+pub fn BitStorage.long_at(s: BitStorage, i: u64) -> u64 {
+    if i < s.data.len() { s.data[i] } else { 0 }
+}
+
+/// Number of packed longs.
+pub fn BitStorage.long_count(s: BitStorage) -> u64 { s.data.len() }
+
+/// Reads entry `i`.
+pub fn BitStorage.get(s: BitStorage, i: u32) -> u32 {
+    if i >= s.size { return 0 }
+    palette_get(s.data, s.bits, i.to_u64()).to_u32()
+}
+
+/// Writes entry `i`.
+pub fn BitStorage.set(mut s: BitStorage, i: u32, v: u32) {
+    if i < s.size {
+        palette_set(mut s.data, s.bits, i.to_u64(), v.to_u64())
+    }
+}
+
+/// Writes entry `i`, returning its previous value.
+pub fn BitStorage.get_and_set(mut s: BitStorage, i: u32, v: u32) -> u32 {
+    let old = s.get(i)
+    s.set(i, v)
+    old
+}
+
+/// Fills every entry with `v`.
+pub fn BitStorage.fill(mut s: BitStorage, v: u32) {
+    if s.bits == 0 { return }
+    let mask = palette_mask(s.bits)
+    let val = v.to_u64() & mask
+    let word: u64 = val
+    let offset = s.bits.to_u64()
+    while offset < 64 {
+        word |= word << offset
+        offset <<= 1
+    }
+    for i in 0..s.data.len() {
+        s.data.items.set(i, word)
+    }
+}
+
+/// Unpacks all entries in index order into `out`.
+pub fn BitStorage.values_into(s: BitStorage, mut out: Vec<u32>) {
+    out.clear()
+    if s.bits == 0 {
+        for _ in 0..s.size { out.push(0) }
+        return
+    }
+    let epl = palette_entries_per_long(s.bits)
+    let mask = palette_mask(s.bits)
+    let i: u64 = 0
+    for w in s.data {
+        let x = w
+        let sum = i + epl
+        let end = if sum < s.size.to_u64() { sum } else { s.size.to_u64() }
+        while i < end {
+            out.push((x & mask).to_u32())
+            x >>= s.bits.to_u64()
+            i += 1
+        }
+    }
+}
+
+/// Unpacks all entries in index order.
+pub fn BitStorage.values(s: BitStorage) -> Vec<u32> {
+    let out = Vec.with_capacity(s.size.to_u64())
+    s.values_into(mut out)
+    out
+}
+
+/// Packed container data as `PalettedContainer.pack` returns it, with the storage width it uses.
+pub struct PackedPalette {
+    pub palette: Vec<u16>,
+    pub data: Vec<u64>,
+    pub has_data: bool,
+    pub bits: u8,
+    pub global: bool,
+}
+
+/// Why unpacking a packed container failed.
+@derive(Copy, Eq)
+pub enum PaletteUnpackError {
+    /// The palette had no entries.
+    Empty,
+    /// Non-zero storage had no data array.
+    MissingData,
+    /// The storage longs had the wrong length.
+    Length { got: u64, expected: u64 },
+    /// A storage index points past the palette.
+    Index { at: u64, index: u64 },
+}
+
+/// Vanilla/Calcite message for an unpack failure (the probe prefixes length errors with
+/// `Failed to read PalettedContainer: `).
+pub fn PaletteUnpackError.message(e: PaletteUnpackError) -> str {
+    match e {
+        .Empty => "the palette is empty",
+        .MissingData => "Missing values for non-zero storage",
+        .Length { got, expected } => "Failed to read PalettedContainer: Invalid length given for storage, got: $got but expected: $expected",
+        .Index { at, index } => "value $at is palette index $index, past the palette's end",
+    }
+}
+
+priv fn palette_unpack_bits(kind: u8, count: u64, registry_size: u32) -> (u8, u8, bool) {
+    let req = palette_ceil_log2(count)
+    let memory: u8 = 0
+    let global = false
+    let stored: u8 = 0
+    if kind == 0 {
+        if req == 0 { memory = 0; stored = 0 }
+        else if req <= 4 { memory = 4; stored = 4 }
+        else if req <= 8 { memory = req; stored = req }
+        else {
+            global = true
+            memory = direct_bits_for(registry_size.to_u64())
+            if memory < 1 { memory = 1 }
+            stored = req
+        }
+    } else if kind == 1 {
+        if req == 0 { memory = 0; stored = 0 }
+        else if req <= 8 { memory = req; stored = req }
+        else {
+            global = true
+            memory = direct_bits_for(registry_size.to_u64())
+            if memory < 1 { memory = 1 }
+            stored = req
+        }
+    } else {
+        if req == 0 { memory = 0; stored = 0 }
+        else if req <= 3 { memory = req; stored = req }
+        else {
+            global = true
+            memory = direct_bits_for(registry_size.to_u64())
+            if memory < 1 { memory = 1 }
+            stored = req
+        }
+    }
+    (memory, stored, global)
+}
+
+priv fn stored_bits(kind: u8, count: u64, registry_size: u32) -> u8 {
+    let (_, stored, _) = palette_unpack_bits(kind, count, registry_size)
+    stored
+}
+
+priv fn palette_unpack_values(
+    kind: u8,
+    registry_size: u32,
+    palette_entries: [u16],
+    data: Option<Vec<u64>>,
+) -> Result<(u8, bool, Vec<u16>, Vec<u64>), PaletteUnpackError> {
+    let count = palette_entries.len()
+    if count == 0 {
+        return .Err(.Empty)
+    }
+    let (memory, stored, global) = palette_unpack_bits(kind, count, registry_size)
+    if memory == 0 {
+        let empty_data: Vec<u64> = Vec.new()
+        let pal = Vec.with_capacity(1)
+        pal.push(palette_entries[0])
+        return .Ok((0, false, pal, empty_data))
+    }
+    let src_long = match data {
+        .Some(d) => d,
+        .None => return .Err(.MissingData),
+    }
+    let raw = match BitStorage.from_longs(stored, 4096, src_long.view_of()) {
+        .Ok(s) => s,
+        .Err(.Length { got, expected }) => return .Err(.Length { got, expected }),
+    }
+    let indices = Vec.with_capacity(4096)
+    raw.values_into(mut indices)
+    for i in 0..4096u64 {
+        if indices[i].to_u64() >= count {
+            return .Err(.Index { at: i, index: indices[i].to_u64() })
+        }
+    }
+    let pal = Vec.with_capacity(count)
+    for v in palette_entries {
+        pal.push(v)
+    }
+    // Return the original palette entries and raw storage longs; callers decode at `stored`
+    // width and map to global ids when `global`.
+    let _ = indices
+    .Ok((memory, global, pal, raw.data.clone()))
+}
+
+/// The palette entry at `i` (global state id for direct containers).
+pub fn BlockPalette.palette_entry(p: BlockPalette, i: u64) -> u16 {
+    if p.bits == 0 { return p.single }
+    if p.direct { return i.to_u16() }
+    if i < p.palette.len() { p.palette[i] } else { 0 }
+}
+
+/// Raw packed word `i`.
+pub fn BlockPalette.raw_word(p: BlockPalette, i: u64) -> u64 {
+    if i < p.data.len() { p.data[i] } else { 0 }
+}
+
+/// Number of raw packed words.
+pub fn BlockPalette.raw_word_count(p: BlockPalette) -> u64 { p.data.len() }
+
+/// Decodes palette indices (global ids for direct containers) into `out`.
+pub fn BlockPalette.decode_indices_into(p: BlockPalette, mut out: Vec<u16>) {
+    out.clear()
+    if p.bits == 0 {
+        for _ in 0..BLOCK_SECTION_VOLUME { out.push(0) }
+        return
+    }
+    let epl = palette_entries_per_long(p.bits)
+    let mask = palette_mask(p.bits)
+    let data_idx: u64 = 0
+    let word: u64 = p.data[0]
+    for i in 0..BLOCK_SECTION_VOLUME {
+        let slot = i % epl
+        if slot == 0 && i > 0 {
+            data_idx += 1
+            word = p.data[data_idx]
+        }
+        let idx = (word >> (slot * p.bits.to_u64())) & mask
+        out.push(idx.to_u16())
+    }
+}
+
+/// Packs this container as vanilla `PalettedContainer.pack`: palette in first-use storage order
+/// and longs at the stored width for that palette size.
+pub fn BlockPalette.pack(p: BlockPalette) -> PackedPalette {
+    if p.bits == 0 {
+        let pal = Vec.with_capacity(1)
+        pal.push(p.single)
+        return PackedPalette { palette: pal, data: Vec.new(), has_data: false, bits: 0, global: false }
+    }
+    let values = Vec.with_capacity(4096)
+    p.decode_into(mut values)
+    let pal: Vec<u16> = Vec.with_capacity(16)
+    let ids: Vec<u16> = Vec.with_capacity(4096)
+    for i in 0..BLOCK_SECTION_VOLUME {
+        let v = values[i]
+        let found: u64 = 4096
+        for j in 0..pal.len() {
+            if pal[j] == v { found = j; break }
+        }
+        if found == 4096 {
+            found = pal.len()
+            pal.push(v)
+        }
+        ids.push(found.to_u16())
+    }
+    let (_, stored, global) = palette_unpack_bits(0, pal.len(), p.registry_size)
+    if stored == 0 {
+        let pal1 = Vec.with_capacity(1)
+        pal1.push(pal[0])
+        return PackedPalette { palette: pal1, data: Vec.new(), has_data: false, bits: 0, global: false }
+    }
+    let out = BitStorage.new(stored, 4096)
+    for i in 0..4096u64 {
+        out.set(i.to_u32(), ids[i].to_u32())
+    }
+    PackedPalette { palette: pal, data: out.data.clone(), has_data: true, bits: stored, global }
+}
+
+/// Unpacks a block-state container as vanilla `PalettedContainer.unpack`.
+pub fn BlockPalette.unpack_with_registry(
+    registry_size: u32,
+    palette_entries: [u16],
+    data: Option<Vec<u64>>,
+) -> Result<BlockPalette, PaletteUnpackError> {
+    if palette_entries.len() == 1 {
+        // One entry takes no data, and vanilla doesn't look at any there is.
+        return .Ok(BlockPalette.new_with_registry(palette_entries[0], registry_size))
+    }
+    match palette_unpack_values(0, registry_size, palette_entries, data) {
+        .Err(e) => .Err(e),
+        .Ok((memory, global, pal_used, raw_data)) => {
+            let global_bits = direct_bits_for(registry_size.to_u64())
+            let db = if global_bits < 1 { 1 } else { global_bits }
+            if global {
+                let values = Vec.with_capacity(4096)
+                match BitStorage.from_longs(stored_bits(0, pal_used.len(), registry_size), 4096, raw_data.view_of()) {
+                    .Ok(s) => s.values_into(mut values),
+                    .Err(_) => return .Err(.MissingData),
+                }
+                let out = BitStorage.new(memory, 4096)
+                for i in 0..4096u64 {
+                    out.set(i.to_u32(), pal_used[values[i].to_u64()].to_u32())
+                }
+                return .Ok(BlockPalette {
+                    bits: memory,
+                    single: 0,
+                    palette: Vec.new(),
+                    data: out.data.clone(),
+                    direct: true,
+                    registry_size,
+                    direct_bits: db,
+                })
+            }
+            let pal = Vec.with_capacity(pal_used.len())
+            for v in pal_used { pal.push(v) }
+            let raw = match BitStorage.from_longs(memory, 4096, raw_data.view_of()) {
+                .Ok(s) => s,
+                .Err(.Length { got, expected }) => return .Err(.Length { got, expected }),
+            }
+            let single = if pal.len() > 0 { pal[0] } else { 0 }
+            .Ok(BlockPalette {
+                bits: memory,
+                single,
+                palette: pal,
+                data: raw.data.clone(),
+                direct: false,
+                registry_size,
+                direct_bits: db,
+            })
+        }
+    }
+}
+
+/// Sorted `(value, count)` pairs of a block-state container.
+pub fn BlockPalette.counts(p: BlockPalette) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.with_capacity(8)
+    if p.bits == 0 {
+        out.push((p.single.to_u32(), 4096))
+        return out
+    }
+    for i in 0..BLOCK_SECTION_VOLUME {
+        let v = p.get(i).to_u32()
+        let found: u64 = out.len()
+        for j in 0..out.len() {
+            if out[j].0 == v { found = j; break }
+        }
+        if found < out.len() {
+            let c = out[found].1
+            out.items.set(found, (v, c + 1))
+        } else {
+            out.push((v, 1))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The palette entry at `i` (global biome id for direct containers).
+pub fn BiomePalette.palette_entry(p: BiomePalette, i: u64) -> u16 {
+    if p.bits == 0 { return p.single }
+    if p.is_direct() { return i.to_u16() }
+    if i < p.palette.len() { p.palette[i] } else { 0 }
+}
+
+/// Raw packed word `i`.
+pub fn BiomePalette.raw_word(p: BiomePalette, i: u64) -> u64 {
+    if i < p.data.len() { p.data[i] } else { 0 }
+}
+
+/// Decodes palette indices (global ids for direct containers) into `out`.
+pub fn BiomePalette.decode_indices_into(p: BiomePalette, mut out: Vec<u16>) {
+    out.clear()
+    if p.bits == 0 {
+        for _ in 0..BIOME_SECTION_VOLUME { out.push(0) }
+        return
+    }
+    let epl = palette_entries_per_long(p.bits)
+    let mask = palette_mask(p.bits)
+    let data_idx: u64 = 0
+    let word: u64 = p.data[0]
+    for i in 0..BIOME_SECTION_VOLUME {
+        let slot = i % epl
+        if slot == 0 && i > 0 {
+            data_idx += 1
+            word = p.data[data_idx]
+        }
+        let idx = (word >> (slot * p.bits.to_u64())) & mask
+        out.push(idx.to_u16())
+    }
+}
+
+/// Packs this biome container as vanilla `PalettedContainer.pack`.
+pub fn BiomePalette.pack(p: BiomePalette) -> PackedPalette {
+    if p.bits == 0 {
+        let pal = Vec.with_capacity(1)
+        pal.push(p.single)
+        return PackedPalette { palette: pal, data: Vec.new(), has_data: false, bits: 0, global: false }
+    }
+    let values = Vec.with_capacity(4096)
+    p.decode_into(mut values)
+    let pal: Vec<u16> = Vec.with_capacity(16)
+    let ids: Vec<u16> = Vec.with_capacity(4096)
+    for i in 0..BIOME_SECTION_VOLUME {
+        let v = values[i]
+        let found: u64 = 4096
+        for j in 0..pal.len() {
+            if pal[j] == v { found = j; break }
+        }
+        if found == 4096 {
+            found = pal.len()
+            pal.push(v)
+        }
+        ids.push(found.to_u16())
+    }
+    let (_, stored, global) = palette_unpack_bits(1, pal.len(), p.registry_size)
+    if stored == 0 {
+        let pal1 = Vec.with_capacity(1)
+        pal1.push(pal[0])
+        return PackedPalette { palette: pal1, data: Vec.new(), has_data: false, bits: 0, global: false }
+    }
+    let out = BitStorage.new(stored, 4096)
+    for i in 0..4096u64 {
+        out.set(i.to_u32(), ids[i].to_u32())
+    }
+    PackedPalette { palette: pal, data: out.data.clone(), has_data: true, bits: stored, global }
+}
+
+/// Unpacks a per-block biome container as vanilla `PalettedContainer.unpack`.
+pub fn BiomePalette.unpack_with_registry(
+    registry_size: u32,
+    palette_entries: [u16],
+    data: Option<Vec<u64>>,
+) -> Result<BiomePalette, PaletteUnpackError> {
+    if palette_entries.len() == 1 {
+        // One entry takes no data, and vanilla doesn't look at any there is.
+        return .Ok(BiomePalette.new_with_registry(palette_entries[0], registry_size))
+    }
+    match palette_unpack_values(1, registry_size, palette_entries, data) {
+        .Err(e) => .Err(e),
+        .Ok((memory, global, pal_used, raw_data)) => {
+            let db = direct_bits_for(registry_size.to_u64())
+            let direct_bits = if db < 1 { 1 } else { db }
+            if global {
+                let values = Vec.with_capacity(4096)
+                match BitStorage.from_longs(stored_bits(1, pal_used.len(), registry_size), 4096, raw_data.view_of()) {
+                    .Ok(s) => s.values_into(mut values),
+                    .Err(_) => return .Err(.MissingData),
+                }
+                if memory <= PALETTE_BIOME_MAX_BITS {
+                    // More entries than the registry has biomes, so some repeat. Global ids this
+                    // narrow would pass for places in a palette: make one without the repeats.
+                    let ids: Vec<u16> = Vec.with_capacity(4096)
+                    for v in values { ids.push(pal_used[v.to_u64()]) }
+                    return .Ok(BiomePalette.from_values_with_registry(ids, registry_size))
+                }
+                let out = BitStorage.new(memory, 4096)
+                for i in 0..4096u64 {
+                    out.set(i.to_u32(), pal_used[values[i].to_u64()].to_u32())
+                }
+                return .Ok(BiomePalette {
+                    bits: memory,
+                    registry_size,
+                    direct_bits,
+                    single: 0,
+                    palette: Vec.new(),
+                    data: out.data.clone(),
+                })
+            }
+            let raw = match BitStorage.from_longs(memory, 4096, raw_data.view_of()) {
+                .Ok(s) => s,
+                .Err(.Length { got, expected }) => return .Err(.Length { got, expected }),
+            }
+            let pal = Vec.with_capacity(pal_used.len())
+            for v in pal_used { pal.push(v) }
+            let single = if pal.len() > 0 { pal[0] } else { 0 }
+            .Ok(BiomePalette {
+                bits: memory,
+                registry_size,
+                direct_bits,
+                single,
+                palette: pal,
+                data: raw.data.clone(),
+            })
+        }
+    }
+}
+
+/// Sorted `(value, count)` pairs of a per-block biome container.
+pub fn BiomePalette.counts(p: BiomePalette) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.with_capacity(8)
+    if p.bits == 0 {
+        out.push((p.single.to_u32(), 4096))
+        return out
+    }
+    for i in 0..BIOME_SECTION_VOLUME {
+        let v = p.get(i).to_u32()
+        let found: u64 = out.len()
+        for j in 0..out.len() {
+            if out[j].0 == v { found = j; break }
+        }
+        if found < out.len() {
+            let c = out[found].1
+            out.items.set(found, (v, c + 1))
+        } else {
+            out.push((v, 1))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Palette index (or global id when direct) at `index`, without decoding.
+pub fn BlockPalette.packed_index(p: BlockPalette, index: u64) -> u64 {
+    if p.bits == 0 || index >= BLOCK_SECTION_VOLUME { return 0 }
+    palette_get(p.data, p.bits, index)
+}
+
+/// Palette entry at a palette index (used with `packed_index`).
+pub fn BlockPalette.entry_at(p: BlockPalette, index: u64) -> u16 {
+    p.palette_entry(index)
+}
+
+/// Whether this container uses direct global ids.
+pub fn BlockPalette.is_global(p: BlockPalette) -> bool {
+    p.direct
+}

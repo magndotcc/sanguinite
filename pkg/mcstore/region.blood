@@ -1,0 +1,787 @@
+// The region file: 32 by 32 chunks, each its own compressed record. FORMAT.md, "Region file".
+namespace mcstore
+
+/// How a region file is opened.
+@derive(Copy)
+pub struct RegionOptions {
+    /// Whether a flush waits for the disk before and after it switches headers. Without it a power
+    /// loss can lose more than the last flush.
+    pub sync: bool = true
+}
+
+/// A record waiting for `flush`; an empty one deletes the chunk.
+priv struct StagedChunk {
+    index: u64,
+    record: Vec<u8>,
+}
+
+/// What a header slot says.
+priv struct Slot {
+    seq: u32,
+    rx: i32,
+    rz: i32,
+    table_offset: u32,
+    table_len: u32,
+    offsets: [u32; 1024],
+    lengths: [u32; 1024],
+}
+
+/// Fixed fields of a header slot, before the chunk table.
+const HEADER_FIXED: u64 = 40
+/// Where a header slot's checksum is.
+const HEADER_HASH_AT: u64 = HEADER_FIXED + 8 * REGION_CHUNK_COUNT
+
+/// One open region file. Reads need `mut` because they share the decoder's working memory.
+pub struct RegionFile {
+    priv path: str,
+    priv sync: bool,
+    /// Opened by `open_read`: nothing is ever written.
+    priv read_only: bool,
+    /// The committed header.
+    priv slot: Slot,
+    /// Where that header is: 0 or 1.
+    priv active: u64,
+    priv file_len: u64,
+    /// Names in the committed string table.
+    priv saved_names: u64,
+    priv staged: Vec<StagedChunk>,
+    /// Chunks whose record is damaged or could not be decoded; they are not replaced.
+    priv unreadable: Vec<bool>,
+    /// Chunks that this game read in full or wrote since the file was opened.
+    priv checked: Vec<bool>,
+    priv enc: Encoder,
+    priv dec: Decoder,
+    /// For `read_nbt`, whose names have other ids.
+    priv nbt_dec: Decoder,
+    priv refs: Vec<NameRef>,
+    priv packer: Packer,
+    priv payload: std.bytes.Bytes,
+    priv plain: Vec<u8>,
+}
+
+/// Region file name of a chunk `(cx, cz)`, e.g. `r.0.-1.mcs`.
+pub fn region_file_name(cx: i32, cz: i32) -> str {
+    let rx = mcworld.floor_div(cx, REGION_SIDE)
+    let rz = mcworld.floor_div(cz, REGION_SIDE)
+    "r.$rx.$rz.mcs"
+}
+
+/// The region coordinates holding chunk `(cx, cz)`.
+pub fn region_coords_of(cx: i32, cz: i32) -> (i32, i32) {
+    (mcworld.floor_div(cx, REGION_SIDE), mcworld.floor_div(cz, REGION_SIDE))
+}
+
+/// Slot of chunk `(cx, cz)` in its region: `(x & 31) + (z & 31) * 32`.
+pub fn region_index(cx: i32, cz: i32) -> u64 {
+    ((mcworld.floor_mod(cx, REGION_SIDE)) | (mcworld.floor_mod(cz, REGION_SIDE) << 5)).to_u64()
+}
+
+fn Slot.new(rx: i32, rz: i32) -> Slot {
+    Slot { seq: 0, rx, rz, table_offset: 0, table_len: 0, offsets: [0u32; 1024], lengths: [0u32; 1024] }
+}
+
+fn Slot.encode(s: Slot) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SLOT_BYTES)
+    out.push_bytes(REGION_MAGIC)
+    out.push_u32_le(REGION_VERSION)
+    out.push_u32_le(s.seq)
+    out.push_u32_le(i32_bits(s.rx))
+    out.push_u32_le(i32_bits(s.rz))
+    out.push_u32_le(s.table_offset)
+    out.push_u32_le(s.table_len)
+    out.push_u64_le(0)
+    for i in 0..REGION_CHUNK_COUNT {
+        out.push_u32_le(s.offsets[i])
+        out.push_u32_le(s.lengths[i])
+    }
+    out.push_u64_le(std.hash.xxh64(out.view_of(), 0))
+    out.resize(HEADER_SLOT_BYTES, 0)
+    out.into_vec()
+}
+
+/// Reads a slot. The checksum comes before the version, so a torn write is not taken for a file
+/// of a newer build.
+priv fn parse_slot(bytes: [u8]) -> Slot fails { StoreError } {
+    if !std.slice.eq(bytes[0..8], REGION_MAGIC) {
+        fail StoreError.new(.InvalidHeader, "bad region magic")
+    }
+    if std.hash.xxh64(bytes[0..HEADER_HASH_AT], 0) != std.bytes.load_u64_le(bytes, HEADER_HASH_AT) {
+        fail StoreError.new(.ChecksumMismatch, "region header checksum mismatch")
+    }
+    let r = std.bytes.Reader.new(bytes)
+    rd_skip(mut r, 8, 0, 0)?
+    let version = rd_u32_le(mut r, 0, 0)?
+    if version != REGION_VERSION {
+        let kind: ErrorKind = if version > REGION_VERSION { .NewerVersion } else { .InvalidHeader }
+        fail StoreError.new(kind, "region file version $version; this build reads $REGION_VERSION")
+    }
+    let seq = rd_u32_le(mut r, 0, 0)?
+    let rx = bits_i32(rd_u32_le(mut r, 0, 0)?)
+    let rz = bits_i32(rd_u32_le(mut r, 0, 0)?)
+    let table_offset = rd_u32_le(mut r, 0, 0)?
+    let table_len = rd_u32_le(mut r, 0, 0)?
+    if rd_u64_le(mut r, 0, 0)? != 0 {
+        fail StoreError.new(.InvalidHeader, "region header reserved bytes are not zero")
+    }
+    let s = Slot { seq, rx, rz, table_offset, table_len, offsets: [0u32; 1024], lengths: [0u32; 1024] }
+    for i in 0..REGION_CHUNK_COUNT {
+        s.offsets[i] = rd_u32_le(mut r, 0, 0)?
+        s.lengths[i] = rd_u32_le(mut r, 0, 0)?
+    }
+    s
+}
+
+/// Opens a region file, or prepares an empty one, syncing every flush.
+pub fn RegionFile.open(path: str, rx: i32, rz: i32) -> RegionFile needs { std.sys.Fs } fails { StoreError } {
+    RegionFile.open_with_options(path, rx, rz, RegionOptions {})?
+}
+
+/// Opens a region file, or prepares an empty one. The first flush creates the file's content.
+pub fn RegionFile.open_with_options(
+    path: str,
+    rx: i32,
+    rz: i32,
+    options: RegionOptions,
+) -> RegionFile needs { std.sys.Fs } fails { StoreError } {
+    let existed = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let fd = fs_open(path, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !existed && options.sync {
+        sync_parent_dir(path)?
+    }
+    read_region(fd, path, rx, rz, options.sync, false)?
+}
+
+/// Opens an existing region file for reading only. Every method that would write fails.
+pub fn RegionFile.open_read(path: str, rx: i32, rz: i32) -> RegionFile needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    read_region(fd, path, rx, rz, false, true)?
+}
+
+/// Reads the headers and the string table.
+priv fn read_region(fd: std.os.Fd, path: str, rx: i32, rz: i32, sync: bool, read_only: bool) -> RegionFile needs { std.sys.Fs } fails { StoreError } {
+    let size = fs_size(fd, path)?
+    if size > MAX_REGION_FILE {
+        fail StoreError.new(.TooLarge, "region file size $size exceeds $MAX_REGION_FILE bytes")
+    }
+    let r = RegionFile {
+        path: path.clone(), sync, read_only, slot: Slot.new(rx, rz), active: 1, file_len: 0,
+        saved_names: 0, staged: Vec.new(), unreadable: Vec.filled(REGION_CHUNK_COUNT, false),
+        checked: Vec.filled(REGION_CHUNK_COUNT, false),
+        enc: Encoder.new(), dec: Decoder.new(), nbt_dec: Decoder.new(), refs: Vec.new(), packer: Packer.new(),
+        payload: std.bytes.Bytes.new(), plain: Vec.new(),
+    }
+    let best: Option<Slot> = .None
+    let problem = StoreError.new(.Truncated, "region file is shorter than its header")
+    if size >= DATA_START_BYTE {
+        let bytes = read_at_bytes(fd, 0, DATA_START_BYTE, 0, 0)?
+        for i in 0..2u64 {
+            let parsed: Option<Slot> = try {
+                .Some(parse_slot(bytes.view_of()[i * HEADER_SLOT_BYTES..(i + 1) * HEADER_SLOT_BYTES])?)
+            } catch {
+                e => {
+                    // A whole header of a newer build: hands off, whatever the other slot says.
+                    if e.kind is .NewerVersion { fail e }
+                    problem = e
+                    .None
+                },
+            }
+            if parsed is .Some(s) {
+                let newer = if best is .Some(b) { s.seq.wrapping_sub(b.seq) < 0x8000_0000 } else { true }
+                if newer {
+                    best = .Some(s)
+                    r.active = i
+                }
+            }
+        }
+    }
+    let .Some(slot) = best else {
+        if size <= DATA_START_BYTE {
+            // No chunk was ever written: the crash came before the first header was safe.
+            return r
+        }
+        fail problem
+    }
+    if slot.rx != rx || slot.rz != rz {
+        fail StoreError.new(.InvalidHeader, "region header says ${slot.rx} ${slot.rz}, expected $rx $rz")
+    }
+    r.slot = slot
+    r.file_len = size
+    if r.slot.table_len != 0 {
+        let record = r.read_extent(fd, r.slot.table_offset, r.slot.table_len, 0, 0)?
+        if inspect_record(record.view_of(), 0, 0)?.0 > MAX_TABLE_BYTES {
+            fail StoreError.new(.TooLarge, "string table exceeds $MAX_TABLE_BYTES bytes")
+        }
+        let _ = r.packer.unpack(record.view_of(), mut r.plain, 0, 0)?
+        r.enc.table = StringTable.decode(r.plain.view_of())?
+        r.saved_names = r.enc.table.len()
+    }
+    r
+}
+
+/// Path of this region file.
+pub fn RegionFile.path(r: RegionFile) -> str {
+    r.path.clone()
+}
+
+/// Region x coordinate.
+pub fn RegionFile.region_x(r: RegionFile) -> i32 {
+    r.slot.rx
+}
+
+/// Region z coordinate.
+pub fn RegionFile.region_z(r: RegionFile) -> i32 {
+    r.slot.rz
+}
+
+/// Size of the file in bytes; 0 before the first flush.
+pub fn RegionFile.file_len(r: RegionFile) -> u64 {
+    r.file_len
+}
+
+/// Number of committed chunks.
+pub fn RegionFile.chunk_count(r: RegionFile) -> u64 {
+    let n: u64 = 0
+    for i in 0..REGION_CHUNK_COUNT {
+        if r.slot.offsets[i] != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Byte offset and length of chunk `(x, z)`'s record, if it has one.
+pub fn RegionFile.entry(r: RegionFile, x: i32, z: i32) -> Option<(u64, u64)> {
+    if region_coords_of(x, z) != (r.slot.rx, r.slot.rz) {
+        return .None
+    }
+    let i = region_index(x, z)
+    if r.slot.offsets[i] == 0 {
+        return .None
+    }
+    .Some((r.slot.offsets[i].to_u64() * SECTOR_BYTES, r.slot.lengths[i].to_u64()))
+}
+
+/// Whether chunk `(x, z)` is committed in this region.
+pub fn RegionFile.has_chunk(r: RegionFile, x: i32, z: i32) -> bool {
+    r.entry(x, z) is .Some(_)
+}
+
+/// Number of names in the file's string table.
+pub fn RegionFile.string_count(r: RegionFile) -> u64 {
+    r.enc.table.len()
+}
+
+/// Name of string `id`, if present.
+pub fn RegionFile.string_name(r: RegionFile, id: u64) -> Option<str> {
+    r.enc.table.name_opt(id)
+}
+
+/// Bytes of holes that `compact` would give back.
+pub fn RegionFile.wasted(r: RegionFile) -> u64 {
+    let live: u64 = sectors_for(r.slot.table_len.to_u64())
+    for i in 0..REGION_CHUNK_COUNT {
+        live += sectors_for(r.slot.lengths[i].to_u64())
+    }
+    let all = sectors_for(r.file_len)
+    if all > live + DATA_START_SECTOR { (all - live - DATA_START_SECTOR) * SECTOR_BYTES } else { 0 }
+}
+
+priv fn coords_of_index(s: Slot, index: u64) -> (i32, i32) {
+    (s.rx * REGION_SIDE + (index & 31).to_i32(), s.rz * REGION_SIDE + (index >> 5).to_i32())
+}
+
+priv fn RegionFile.index(r: RegionFile, x: i32, z: i32) -> u64 fails { StoreError } {
+    if region_coords_of(x, z) != (r.slot.rx, r.slot.rz) {
+        fail StoreError.at(.InvalidChunk, x, z, "chunk is not in region ${r.slot.rx} ${r.slot.rz}")
+    }
+    region_index(x, z)
+}
+
+/// Reads the record at a header entry after checking that it lies in the file.
+priv fn RegionFile.read_extent(r: RegionFile, fd: std.os.Fd, offset: u32, len: u32, x: i32, z: i32) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let start = offset.to_u64() * SECTOR_BYTES
+    if start < DATA_START_BYTE {
+        fail StoreError.at(.InvalidHeader, x, z, "header entry points into the header")
+    }
+    if len.to_u64() > MAX_CHUNK_RECORD {
+        fail StoreError.at(.TooLarge, x, z, "record of $len bytes")
+    }
+    if start + len.to_u64() > r.file_len {
+        fail StoreError.at(.Truncated, x, z, "record ends past the region file")
+    }
+    read_at_bytes(fd, start, len.to_u64(), x, z)?
+}
+
+/// A region file of its own with only chunk `(x, z)`, for keeping a chunk that cannot be read: its
+/// record exactly as stored, damaged or not, and the string table, without which the record means
+/// nothing. `.None` when there is no chunk or its place in the file cannot be right; then keep the
+/// whole region file.
+pub fn RegionFile.single_chunk_file(r: RegionFile, x: i32, z: i32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    let i = r.index(x, z)?
+    if r.slot.offsets[i] == 0 { return .None }
+    let fd = fs_open(r.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let record = r.read_extent(fd, r.slot.offsets[i], r.slot.lengths[i], x, z) catch { e => {
+        if e.kind is .Io { fail e }
+        return .None
+    } }
+    let slot = Slot.new(r.slot.rx, r.slot.rz)
+    slot.seq = 1
+    let image = std.bytes.Bytes.new()
+    image.resize(DATA_START_BYTE, 0)
+    if r.slot.table_len != 0 {
+        let table = r.read_extent(fd, r.slot.table_offset, r.slot.table_len, x, z)?
+        slot.table_offset = DATA_START_SECTOR.to_u32()
+        slot.table_len = r.slot.table_len
+        image.push_bytes(table.view_of())
+        image.resize(sectors_for(image.len()) * SECTOR_BYTES, 0)
+    }
+    slot.offsets[i] = (image.len() / SECTOR_BYTES).to_u32()
+    slot.lengths[i] = r.slot.lengths[i]
+    image.push_bytes(record.view_of())
+    image.resize(sectors_for(image.len()) * SECTOR_BYTES, 0)
+    let header = slot.encode()
+    let bytes = image.into_vec()
+    bytes.items.copy_from_slice(0, header.view_of(), 0, HEADER_SLOT_BYTES)
+    bytes.items.copy_from_slice(HEADER_SLOT_BYTES, header.view_of(), 0, HEADER_SLOT_BYTES)
+    .Some(bytes)
+}
+
+/// Reads, checks and decompresses chunk `(x, z)` into `r.plain`. Returns when it was saved, or
+/// `.None` when there is no chunk.
+priv fn RegionFile.load(mut r: RegionFile, fd: std.os.Fd, x: i32, z: i32) -> Option<u32> needs { std.sys.Fs } fails { StoreError } {
+    let i = r.index(x, z)?
+    if r.slot.offsets[i] == 0 && r.slot.lengths[i] == 0 {
+        return .None
+    }
+    // Until the read succeeds. That its bytes are whole does not say that the game knows them.
+    let before = r.unreadable[i] && r.checked[i]
+    r.unreadable[i] = true
+    let record = r.read_extent(fd, r.slot.offsets[i], r.slot.lengths[i], x, z)?
+    let saved_at = r.packer.unpack(record.view_of(), mut r.plain, x, z)?
+    r.unreadable[i] = before
+    .Some(saved_at)
+}
+
+/// The committed payload of chunk `(x, z)`, checked and decompressed, or `.None` without one.
+pub fn RegionFile.read_payload(mut r: RegionFile, x: i32, z: i32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(r.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if r.load(fd, x, z)? is .Some(_) {
+        return .Some(r.plain.clone())
+    }
+    .None
+}
+
+/// Reads the committed chunk `(x, z)`, or `.None` when there is none. It gives a chunk only when
+/// this game can read all of it, see `Decoder.decode`. After a failure the chunk cannot be
+/// replaced until `give_up_chunk`: its bytes may still be worth saving.
+pub fn RegionFile.read_chunk<N: NameLookup>(
+    mut r: RegionFile,
+    x: i32,
+    z: i32,
+    names: N,
+) -> Option<StoredChunk> needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(r.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    r.read_with(fd, x, z, names)?
+}
+
+priv fn RegionFile.read_with<N: NameLookup>(
+    mut r: RegionFile,
+    fd: std.os.Fd,
+    x: i32,
+    z: i32,
+    names: N,
+) -> Option<StoredChunk> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(saved_at) = r.load(fd, x, z)? else { return .None }
+    let i = region_index(x, z)
+    r.unreadable[i] = true
+    let c = r.dec.decode(r.plain.view_of(), names, r.enc.table, .Some((x, z)))?
+    c.saved_at = saved_at
+    r.unreadable[i] = false
+    r.checked[i] = true
+    .Some(c)
+}
+
+/// The committed chunk `(x, z)` as vanilla's NBT, and when it was saved. It also gives chunks that
+/// `read_chunk` refuses: names the game does not know are learnt by `names`. Use it for tools, and
+/// to upgrade a chunk of an older version: fix the NBT, import it with `from_nbt`, call
+/// `give_up_chunk` and stage the result. Reading a chunk this way does not make it replaceable.
+pub fn RegionFile.read_nbt<N: NameLookup>(
+    mut r: RegionFile,
+    x: i32,
+    z: i32,
+    mut names: KeepNames<N>,
+) -> Option<(mcnbt.Compound, u32)> needs { std.sys.Fs } fails { StoreError } {
+    match r.read_any(x, z, mut names)? {
+        .Some(c) => .Some((to_nbt(c, names)?, c.saved_at)),
+        .None => .None,
+    }
+}
+
+/// The chunk behind `read_nbt`.
+fn RegionFile.read_any<N: NameLookup>(mut r: RegionFile, x: i32, z: i32, mut names: KeepNames<N>) -> Option<StoredChunk> needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(r.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(saved_at) = r.load(fd, x, z)? else { return .None }
+    names.learn_payload(r.plain.view_of(), r.enc.table, mut r.refs) catch { e => fail annotate_chunk(e, x, z) }
+    let c = r.nbt_dec.decode_any(r.plain.view_of(), names, r.enc.table, .Some((x, z)))?
+    c.saved_at = saved_at
+    .Some(c)
+}
+
+/// Allows an unreadable chunk to be replaced or deleted.
+pub fn RegionFile.give_up_chunk(mut r: RegionFile, x: i32, z: i32) fails { StoreError } {
+    let i = r.index(x, z)?
+    r.unreadable[i] = false
+    r.checked[i] = true
+}
+
+/// Reads every chunk that a staged one would replace and that this game has neither read nor
+/// written yet. Returns the first problem; its chunk is then marked unreadable.
+priv fn RegionFile.check_replaced<N: NameLookup>(mut r: RegionFile, fd: std.os.Fd, names: N) -> Option<StoreError> needs { std.sys.Fs } {
+    let problem: Option<StoreError> = .None
+    for k in 0..r.staged.len() {
+        let i = r.staged[k].index
+        let (x, z) = coords_of_index(r.slot, i)
+        let why = "it could not be read"
+        if !r.checked[i] && !r.unreadable[i] {
+            try { let _ = r.read_with(fd, x, z, names)? } catch {
+                e => {
+                    r.unreadable[i] = true
+                    why = e.detail.clone()
+                },
+            }
+        }
+        if r.unreadable[i] && problem is .None {
+            problem = .Some(StoreError.at(.Unreadable, x, z, "the stored chunk is kept: $why"))
+        }
+    }
+    problem
+}
+
+priv fn RegionFile.stage(mut r: RegionFile, index: u64, move record: Vec<u8>) {
+    for i in 0..r.staged.len() {
+        if r.staged[i].index == index {
+            r.staged[i].record = record
+            return
+        }
+    }
+    r.staged.push(StagedChunk { index, record })
+}
+
+priv fn RegionFile.need_write(r: RegionFile) fails { StoreError } {
+    if r.read_only { fail StoreError.new(.ReadOnly, "${r.path} is open for reading only") }
+}
+
+priv fn RegionFile.refuse_unreadable(r: RegionFile, i: u64, x: i32, z: i32) fails { StoreError } {
+    if r.unreadable[i] {
+        fail StoreError.at(.Unreadable, x, z, "the stored chunk could not be read and is kept")
+    }
+}
+
+/// Encodes and compresses a chunk for the next `flush`. Reads see it only after that.
+pub fn RegionFile.stage_chunk<N: NameLookup>(mut r: RegionFile, data: StoredChunk, names: N) fails { StoreError } {
+    let x = data.chunk.x
+    let z = data.chunk.z
+    let index = r.index(x, z)?
+    r.need_write()?
+    r.refuse_unreadable(index, x, z)?
+    r.enc.encode_into(data, names, mut r.payload)?
+    let record = std.bytes.Bytes.with_capacity(r.payload.len() / 2 + 64)
+    r.packer.pack(r.payload.view_of(), data.saved_at, mut record) catch { e => fail annotate_chunk(e, x, z) }
+    r.stage(index, record.into_vec())
+}
+
+/// Free sectors between the records of a header, in order.
+priv struct FreeSpace {
+    /// Start and length of each hole; the last has no end.
+    holes: Vec<(u64, u64)>,
+}
+
+/// Every sector a record of `s` covers is taken, readable or not.
+fn FreeSpace.of(s: Slot, file_len: u64) -> FreeSpace {
+    let taken: Vec<(u64, u64)> = Vec.with_capacity(REGION_CHUNK_COUNT + 1)
+    let file_end = sectors_for(file_len)
+    for i in 0..REGION_CHUNK_COUNT + 1 {
+        let at = (if i < REGION_CHUNK_COUNT { s.offsets[i] } else { s.table_offset }).to_u64()
+        let len = (if i < REGION_CHUNK_COUNT { s.lengths[i] } else { s.table_len }).to_u64()
+        // A broken entry past the end of the file has no bytes to protect.
+        if at != 0 && len != 0 && at < file_end {
+            taken.push((at, std.num.min(at + sectors_for(len), file_end)))
+        }
+    }
+    taken.sort()
+    let holes: Vec<(u64, u64)> = Vec.new()
+    let end: u64 = DATA_START_SECTOR
+    for t in taken {
+        if t.0 > end {
+            holes.push((end, t.0 - end))
+        }
+        end = std.num.max(end, t.1)
+    }
+    holes.push((end, 1u64 << 40))
+    FreeSpace { holes }
+}
+
+/// Takes `n` sectors from the first hole that has them.
+fn FreeSpace.take(mut f: FreeSpace, n: u64) -> u64 {
+    for i in 0..f.holes.len() {
+        let hole = f.holes[i]
+        if hole.1 >= n {
+            f.holes[i] = (hole.0 + n, hole.1 - n)
+            return hole.0
+        }
+    }
+    1u64 << 40
+}
+
+/// Writes records, joining neighbours into one write.
+priv struct Writer {
+    at: u64,
+    run: std.bytes.Bytes,
+    end: u64,
+}
+
+priv fn Writer.finish(mut w: Writer, fd: std.os.Fd) needs { std.sys.Fs } fails { StoreError } {
+    if w.run.len() != 0 {
+        write_at_all(fd, w.at, w.run.view_of())?
+        w.end = std.num.max(w.end, w.at + w.run.len())
+        w.run.clear()
+    }
+}
+
+/// Puts `record` at sector `sector`; the rest of its last sector is zero.
+priv fn Writer.put(mut w: Writer, fd: std.os.Fd, sector: u64, record: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let at = sector * SECTOR_BYTES
+    let bytes = sectors_for(record.len()) * SECTOR_BYTES
+    if at + bytes > MAX_REGION_FILE {
+        fail StoreError.new(.TooLarge, "region file would exceed $MAX_REGION_FILE bytes")
+    }
+    if w.at + w.run.len() != at || w.run.len() > 4 * 1024 * 1024 {
+        w.finish(fd)?
+        w.at = at
+    }
+    w.run.push_bytes(record)
+    w.run.resize(at + bytes - w.at, 0)
+}
+
+/// Commits all staged chunks at once and returns how many. Records go to free sectors only; then
+/// the older header slot is overwritten. So a crash anywhere leaves the old chunks or the new
+/// ones. After a failure the chunks are still staged.
+///
+/// A stored chunk that this game cannot read in full is never replaced: `flush` reads each one
+/// nobody has read yet. The new chunk then stays staged, the others are committed, and the error
+/// is `Unreadable`. `give_up_chunk` lets the next flush replace it.
+pub fn RegionFile.flush<N: NameLookup>(mut r: RegionFile, names: N) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    r.need_write()?
+    if r.staged.is_empty() {
+        return 0
+    }
+    let fd = fs_open(r.path, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let problem = r.check_replaced(fd, names)
+    let kept: Vec<StagedChunk> = Vec.new()
+    if problem is .Some(e) {
+        let ready: Vec<StagedChunk> = Vec.new()
+        for s in r.staged {
+            let copy = StagedChunk { index: s.index, record: s.record.clone() }
+            if r.unreadable[s.index] { kept.push(copy) } else { ready.push(copy) }
+        }
+        if ready.is_empty() { fail e.clone() }
+        r.staged = ready
+    }
+    if r.file_len == 0 {
+        // A valid empty header first, so that a crash cannot leave chunks without one.
+        let empty = r.slot.encode()
+        write_at_all(fd, r.active * HEADER_SLOT_BYTES, empty.view_of())?
+        if r.sync {
+            fs_sync(fd, std.os.SyncMode.Ordered)?
+        }
+        r.file_len = DATA_START_BYTE
+    }
+    let next = Slot {
+        seq: r.slot.seq.wrapping_add(1), rx: r.slot.rx, rz: r.slot.rz,
+        table_offset: r.slot.table_offset, table_len: r.slot.table_len,
+        offsets: r.slot.offsets, lengths: r.slot.lengths,
+    }
+    let free = FreeSpace.of(r.slot, r.file_len)
+    let w = Writer { at: 0, run: std.bytes.Bytes.new(), end: r.file_len }
+    let known = r.enc.table.len()
+    if known != r.saved_names {
+        let blob = r.enc.table.encode()?
+        let record = std.bytes.Bytes.new()
+        r.packer.pack(blob.view_of(), 0, mut record)?
+        let at = free.take(sectors_for(record.len()))
+        w.put(fd, at, record.view_of())?
+        next.table_offset = at.to_u32()
+        next.table_len = record.len().to_u32()
+    }
+    for i in 0..r.staged.len() {
+        let index = r.staged[i].index
+        let len = r.staged[i].record.len()
+        if len == 0 {
+            next.offsets[index] = 0
+            next.lengths[index] = 0
+            continue
+        }
+        let at = free.take(sectors_for(len))
+        w.put(fd, at, r.staged[i].record.view_of())?
+        next.offsets[index] = at.to_u32()
+        next.lengths[index] = len.to_u32()
+    }
+    w.finish(fd)?
+    if r.sync {
+        fs_sync(fd, std.os.SyncMode.Ordered)?
+    }
+    let target = 1 - r.active
+    let header = next.encode()
+    write_at_all(fd, target * HEADER_SLOT_BYTES, header.view_of())?
+    if r.sync {
+        fs_sync(fd, std.os.SyncMode.Stable)?
+    }
+    let count = r.staged.len()
+    for s in r.staged { r.checked[s.index] = true }
+    r.slot = next
+    r.active = target
+    r.file_len = w.end
+    r.saved_names = known
+    r.staged = kept
+    if problem is .Some(e) { fail e.clone() }
+    count
+}
+
+/// Encodes and commits one chunk.
+pub fn RegionFile.write_chunk<N: NameLookup>(mut r: RegionFile, data: StoredChunk, names: N) needs { std.sys.Fs } fails { StoreError } {
+    r.stage_chunk(data, names)?
+    let _ = r.flush(names)?
+}
+
+/// Deletes chunk `(x, z)`, committed or staged, and commits. Returns whether there was one. A
+/// chunk this game cannot read in full is not deleted, see `flush`.
+pub fn RegionFile.delete_chunk<N: NameLookup>(mut r: RegionFile, x: i32, z: i32, names: N) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let index = r.index(x, z)?
+    r.refuse_unreadable(index, x, z)?
+    let there = r.slot.offsets[index] != 0
+    for s in r.staged {
+        if s.index == index {
+            there = s.record.len() != 0
+        }
+    }
+    if there {
+        r.stage(index, Vec.new())
+        let _ = r.flush(names) catch { e => {
+            // A refused deletion must not wait for the next flush.
+            if e.kind is .Unreadable {
+                let rest: Vec<StagedChunk> = Vec.new()
+                for s in r.staged {
+                    if s.index != index { rest.push(StagedChunk { index: s.index, record: s.record.clone() }) }
+                }
+                r.staged = rest
+            }
+            fail e
+        } }
+    }
+    there
+}
+
+/// Commits what is staged, then rewrites the file without holes and without names that no chunk
+/// uses any more, through a new file that replaces the old one at once. Chunks this game cannot
+/// read move along unchanged: only their names' numbers are adapted. Fails and leaves the file
+/// alone when a chunk is damaged or of a newer format. Returns the bytes saved.
+pub fn RegionFile.compact<N: NameLookup>(mut r: RegionFile, names: N) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let _ = r.flush(names)?
+    if r.file_len == 0 {
+        return 0
+    }
+    let fd = fs_open(r.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // The names in use, and each record's position in `records`.
+    let used = Vec.filled(r.enc.table.len(), false)
+    let records: Vec<(u64, Vec<u8>)> = Vec.new()
+    for i in 0..REGION_CHUNK_COUNT {
+        if r.slot.offsets[i] == 0 && r.slot.lengths[i] == 0 {
+            continue
+        }
+        let (x, z) = coords_of_index(r.slot, i)
+        let record = r.read_extent(fd, r.slot.offsets[i], r.slot.lengths[i], x, z)?
+        let _ = r.packer.unpack(record.view_of(), mut r.plain, x, z)?
+        payload_names(r.plain.view_of(), mut r.refs) catch { e => fail annotate_chunk(e, x, z) }
+        for n in r.refs {
+            if n.sid.to_u64() >= used.len() {
+                fail StoreError.at(.UnknownString, x, z, "the chunk uses string ${n.sid} of ${used.len()}")
+            }
+            used[n.sid.to_u64()] = true
+        }
+        records.push((i, record))
+    }
+    // The names that stay keep their order.
+    let table = StringTable.new()
+    let ids: Vec<u32> = Vec.with_capacity(used.len())
+    for i in 0..used.len() {
+        ids.push(if used[i] { table.intern(r.enc.table.name(i)?)? } else { 0 })
+    }
+    let renamed = table.len() != used.len()
+
+    let next = Slot.new(r.slot.rx, r.slot.rz)
+    next.seq = r.slot.seq.wrapping_add(1)
+    let image = std.bytes.Bytes.with_capacity(r.file_len)
+    image.resize(DATA_START_BYTE, 0)
+    let record = std.bytes.Bytes.new()
+    if table.len() != 0 {
+        let blob = table.encode()?
+        r.packer.pack(blob.view_of(), 0, mut record)?
+        next.table_offset = (image.len() / SECTOR_BYTES).to_u32()
+        next.table_len = record.len().to_u32()
+        image.push_bytes(record.view_of())
+        image.resize(sectors_for(image.len()) * SECTOR_BYTES, 0)
+    }
+    for k in 0..records.len() {
+        let i = records[k].0
+        let (x, z) = coords_of_index(r.slot, i)
+        next.offsets[i] = (image.len() / SECTOR_BYTES).to_u32()
+        if renamed {
+            let saved_at = r.packer.unpack(records[k].1.view_of(), mut r.plain, x, z)?
+            payload_names(r.plain.view_of(), mut r.refs)?
+            rename_payload(r.plain.view_of(), r.refs, ids, mut r.payload)?
+            r.packer.pack(r.payload.view_of(), saved_at, mut record) catch { e => fail annotate_chunk(e, x, z) }
+            next.lengths[i] = record.len().to_u32()
+            image.push_bytes(record.view_of())
+        } else {
+            next.lengths[i] = records[k].1.len().to_u32()
+            image.push_bytes(records[k].1.view_of())
+        }
+        image.resize(sectors_for(image.len()) * SECTOR_BYTES, 0)
+    }
+    if image.len() >= r.file_len && !renamed {
+        return 0
+    }
+    if image.len() > MAX_REGION_FILE {
+        fail StoreError.new(.TooLarge, "region file would exceed $MAX_REGION_FILE bytes")
+    }
+    let header = next.encode()
+    let bytes = image.into_vec()
+    bytes.items.copy_from_slice(0, header.view_of(), 0, HEADER_SLOT_BYTES)
+    bytes.items.copy_from_slice(HEADER_SLOT_BYTES, header.view_of(), 0, HEADER_SLOT_BYTES)
+    try {
+        if r.sync {
+            std.sys.Fs.write_durable(r.path, bytes.view_of(), std.os.SyncMode.Stable)?
+        } else {
+            std.sys.Fs.write_atomic(r.path, bytes.view_of())?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.new(.Io, "could not replace ${r.path}"),
+    }
+    let saved = if r.file_len > bytes.len() { r.file_len - bytes.len() } else { 0 }
+    r.slot = next
+    r.active = 0
+    r.file_len = bytes.len()
+    if renamed {
+        r.saved_names = table.len()
+        r.enc = Encoder.with_table(move table)
+    }
+    saved
+}

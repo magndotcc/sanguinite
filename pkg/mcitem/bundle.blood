@@ -1,0 +1,231 @@
+// Vanilla 26.4.1's bundles (`BundleItem`, `BundleContents`).
+namespace mcitem
+
+/// A weight as a reduced fraction; 1 is a full bundle.
+@derive(Copy)
+struct Weight {
+    num: i64
+    den: i64
+}
+
+priv fn gcd(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { -a } else { a }
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x == 0 { 1 } else { x }
+}
+
+/// Commons-lang fractions fail outside an int; such a bundle counts as unreadable.
+priv fn reduced(num: i64, den: i64) -> Option<Weight> {
+    if den <= 0 { return .None }
+    let k = gcd(num, den)
+    let w = Weight { num: num / k, den: den / k }
+    if w.num > 2147483647 || w.num < -2147483648 || w.den > 2147483647 { .None } else { .Some(w) }
+}
+
+priv fn plus(a: Weight, b: Weight) -> Option<Weight> {
+    let k = gcd(a.den, b.den)
+    let den = a.den / k * b.den
+    if den > 4_000_000_000 { return .None }
+    reduced(a.num * (b.den / k) + b.num * (a.den / k), den)
+}
+
+priv fn times(a: Weight, n: i32) -> Option<Weight> {
+    reduced(a.num * n.to_i64(), a.den)
+}
+
+/// `BundleContents.getWeight`: what one item of `s` weighs, none when it cannot be told.
+priv fn item_weight(t: ItemTable, s: mcslot.ItemStack, depth: i32) -> Option<Weight> {
+    if depth > 64 { return .None }
+    if component_of(s, C_BUNDLE) is .Some(.BundleContents(v)) {
+        return plus(content_weight(t, v, depth + 1)?, Weight { num: 1, den: 16 })
+    }
+    if component_of(s, 80) is .Some(.Bees(b)) {
+        if b.len() > 0 { return .Some(Weight { num: 1, den: 1 }) }
+    }
+    reduced(1, max_stack_size(t, s).to_i64())
+}
+
+priv fn content_weight(t: ItemTable, v: Vec<mcslot.ItemStack>, depth: i32) -> Option<Weight> {
+    let sum = Weight { num: 0, den: 1 }
+    for s in v { sum = plus(sum, times(item_weight(t, s, depth)?, s.count)?)? }
+    .Some(sum)
+}
+
+priv fn all_fit(t: ItemTable, v: Vec<mcslot.ItemStack>) -> bool {
+    for s in v { if s.count > max_stack_size(t, s) { return false } }
+    true
+}
+
+/// `ItemStack.validateStrict`: whether a recipe or a loot table may make this stack. It may not be damageable and
+/// stackable at once, broken, or larger than its limit, and neither may what it holds.
+pub fn stack_is_valid(t: ItemTable, s: mcslot.ItemStack) -> bool {
+    if s.count > max_stack_size(t, s) { return false }
+    if s.is_empty() || s.patch_ref().is_empty() { return true }
+    if has_component(s, 2) && max_stack_size(t, s) > 1 { return false }
+    if component_of(s, C_CONTAINER) is .Some(.Container(slots)) {
+        for x in slots { if x.item.count > max_stack_size(t, x.item) { return false } }
+    }
+    if component_of(s, C_BUNDLE) is .Some(.BundleContents(v)) {
+        if !all_fit(t, v) || content_weight(t, v, 0) is .None { return false }
+    }
+    if component_of(s, C_CHARGED) is .Some(.ChargedProjectiles(v)) { if !all_fit(t, v) { return false } }
+    !is_broken(t, s)
+}
+
+/// A bundle being changed (`BundleContents.Mutable`).
+struct Bundle {
+    items: Vec<mcslot.ItemStack>
+    weight: Weight
+}
+
+/// The contents of bundle `s`, none when it is no bundle. An impossible weight reads as empty.
+priv fn bundle_of(t: ItemTable, s: mcslot.ItemStack) -> Option<Bundle> {
+    if component_of(s, C_BUNDLE) is .Some(.BundleContents(v)) {
+        return match content_weight(t, v, 0) {
+            .Some(weight) => .Some(Bundle { items: v, weight }),
+            .None => .Some(Bundle { items: Vec.new(), weight: Weight { num: 0, den: 1 } }),
+        }
+    }
+    .None
+}
+
+/// How many items of weight `w` still fit.
+priv fn room_for(b: Bundle, w: Weight) -> i32 {
+    if w.num <= 0 { return 2147483647 }
+    // (1 - weight) / w, cut toward zero.
+    let free = b.weight.den - b.weight.num
+    if free <= 0 { return 0 }
+    let n = free * w.den / (b.weight.den * w.num)
+    if n > 2147483647 { 2147483647 } else { n.to_i32() }
+}
+
+/// `tryInsert`: moves what fits of `s` to the front. Returns how many went in.
+priv fn bundle_insert(g: ItemRules, mut b: Bundle, mut s: mcslot.ItemStack) -> i32 {
+    if s.is_empty() || g.ids.no_nesting.has(s.item_id) { return 0 }
+    let w = item_weight(g.items, s, 0) ?? return 0
+    let room = room_for(b, w)
+    let n = if s.count < room { s.count } else { room }
+    if n <= 0 { return 0 }
+    b.weight = plus(b.weight, times(w, n) ?? return 0) ?? return 0
+    let part = copy_with_count(s, n)
+    if is_stackable(g.items, s) {
+        for i in 0..b.items.len() {
+            if same_item_components(b.items[i], s) {
+                part.count += b.items[i].count
+                let _ = b.items.remove(i) ?? mcslot.ItemStack.empty()
+                break
+            }
+        }
+    }
+    b.items.insert(0, part) ?? ()
+    grow_stack(mut s, -n)
+    n
+}
+
+/// `removeOne`: takes the selected stack out, or the first.
+priv fn bundle_take(g: ItemRules, mut b: Bundle, selected: i32) -> Option<mcslot.ItemStack> {
+    if b.items.is_empty() { return .None }
+    let at = if selected < 0 || selected.to_u64() >= b.items.len() { 0u64 } else { selected.to_u64() }
+    let s = b.items.remove(at) ?? return .None
+    let w = times(item_weight(g.items, s, 0) ?? Weight { num: 0, den: 1 }, s.count) ?? Weight { num: 0, den: 1 }
+    b.weight = plus(b.weight, Weight { num: -w.num, den: w.den }) ?? b.weight
+    .Some(s)
+}
+
+priv fn is_bundle(s: mcslot.ItemStack) -> bool {
+    !s.is_empty() && mcslot.item_default_present(s.item_id, C_BUNDLE) && has_component(s, C_BUNDLE)
+}
+
+/// `BundleItem`'s click overrides: a bundle on the cursor over slot `i`, or a stack over a bundle
+/// in it. Returns whether the click is done.
+fn Menu.bundle_click(mut m: Menu, d: mcdata.Dataset, g: ItemRules, i: i32, primary: bool) -> bool {
+    let over = m.has_item(i)
+    if is_bundle(m.carried) {
+        let b = bundle_of(g.items, m.carried) ?? return false
+        if primary && over {
+            let done = 0
+            if item_weight(g.items, m.cell(i), 0) is .Some(w) {
+                let room = room_for(b, w)
+                if !g.ids.no_nesting.has(m.cell(i).item_id) {
+                    let s = m.safe_take(d, g, i, m.cell(i).count, room)
+                    done = bundle_insert(g, mut b, mut s)
+                    // Vanilla loses what the bundle then refuses; the room was measured, so nothing is.
+                    if !s.is_empty() { m.drop_stack(s, false) }
+                }
+            }
+            m.out.push(.Bundle { sound: if done > 0 { .Insert } else { .InsertFail } })
+            set_component(mut m.carried, C_BUNDLE, .BundleContents(move b.items))
+            m.slots_changed(d, g, false)
+            return true
+        }
+        if !primary && !over {
+            if bundle_take(g, mut b, -1) is .Some(s) {
+                let n = s.count
+                let rest = s
+                m.safe_insert(d, g, i, mut rest, n)
+                if rest.is_empty() { m.out.push(.Bundle { sound: .RemoveOne }) } else { bundle_insert(g, mut b, mut rest) }
+            }
+            set_component(mut m.carried, C_BUNDLE, .BundleContents(move b.items))
+            m.slots_changed(d, g, false)
+            return true
+        }
+    }
+    if !is_bundle(m.cell(i)) { return false }
+    let held = !m.carried.is_empty()
+    let selected = m.selection_in(i)
+    if held == primary {
+        let b = bundle_of(g.items, m.cell(i)) ?? return false
+        if held {
+            let ok = m.may_modify(d, g, i)
+            let s = take_stack(mut m.carried)
+            let ok2 = ok && bundle_insert(g, mut b, mut s) > 0
+            m.carried = s
+            m.out.push(.Bundle { sound: if ok2 { .Insert } else { .InsertFail } })
+        } else {
+            if m.may_modify(d, g, i) {
+                if bundle_take(g, mut b, selected) is .Some(s) {
+                    m.out.push(.Bundle { sound: .RemoveOne })
+                    m.carried = s
+                        }
+                m.bundle_slot = -1
+            }
+        }
+        let c = m.cell(i).to_owned()
+        set_component(mut c, C_BUNDLE, .BundleContents(move b.items))
+        m.raw_put(i, c)
+        m.slots_changed(d, g, false)
+        return true
+    }
+    m.bundle_slot = -1
+    false
+}
+
+/// Which entry of the bundle in slot `i` the player scrolled to, -1 for none.
+fn Menu.selection_in(m: Menu, i: i32) -> i32 {
+    if m.bundle_slot == i { m.bundle_entry } else { -1 }
+}
+
+/// Handles `bundle_item_selected`: scrolling inside the bundle in `slot`. The choice is never sent
+/// to anyone and never saved, so the menu keeps it instead of the item.
+pub fn Menu.select_in_bundle(mut m: Menu, mut player: PlayerItems, slot: i32, entry: i32) {
+    if slot < 0 || slot >= m.slot_count() { return }
+    m.lend(mut player)
+    let size: i32 = if component_of(m.cell(slot), C_BUNDLE) is .Some(.BundleContents(v)) { v.len().to_i32() } else { 0 }
+    let again = m.bundle_slot == slot && m.bundle_entry == entry
+    m.bundle_slot = if entry >= 0 && entry < size && !again { slot } else { -1 }
+    m.bundle_entry = entry
+    m.lend(mut player)
+}
+
+/// Takes the first stack out of a bundle in the hand, when it is used (`dropContent`).
+pub fn bundle_drop_one(g: ItemRules, mut s: mcslot.ItemStack) -> Option<mcslot.ItemStack> {
+    let b = bundle_of(g.items, s) ?? return .None
+    let out = bundle_take(g, mut b, -1) ?? return .None
+    set_component(mut s, C_BUNDLE, .BundleContents(move b.items))
+    .Some(out)
+}

@@ -1,0 +1,208 @@
+// Ported from Calcite (MIT) storage/symlinks.calx: vanilla's `PathAllowList` and
+// `DirectoryValidator`.
+namespace mcanvil
+
+/// The kinds of line `allowed_symlinks.txt` takes.
+@derive(Copy)
+priv enum AllowKind {
+    Prefix
+    Glob
+    Regex
+}
+
+/// A rule in `allowed_symlinks.txt`.
+priv struct AllowRule {
+    kind: AllowKind,
+    pattern: str,
+}
+
+priv enum Matcher {
+    Prefix(str)
+    Pattern(JavaPattern)
+}
+
+/// Where symbolic links may lead, as vanilla's `PathAllowList`.
+pub struct AllowList {
+    rules: Vec<AllowRule>,
+    // Vanilla compiles the lines, and logs a bad one, only once a link is met.
+    compiled: bool,
+    matchers: Vec<Matcher>,
+}
+
+/// No link allowed.
+pub fn AllowList.nothing() -> AllowList {
+    AllowList { rules: [], compiled: true, matchers: [] }
+}
+
+/// Parses one entry per line, or fails with the message of the exception a bad line throws.
+pub fn AllowList.parse(text: str) -> Result<AllowList, str> {
+    let rules = Vec.new()
+    for line in split_lines_java(text) {
+        if is_java_blank(line) || line.starts_with("#") {
+            continue
+        }
+        if !line.starts_with("[") {
+            rules.push(AllowRule { kind: .Prefix, pattern: line.clone() })
+            continue
+        }
+        let rest = line[1..]
+        let split = rest.find("]") catch {
+            std.NotFound { .. } => return .Err("Unterminated type in line '${line}'"),
+        }
+        let named = line[1..split + 1].clone()
+        let contents = line[split + 2..].clone()
+        if named == "glob" {
+            rules.push(AllowRule { kind: .Glob, pattern: contents })
+        } else if named == "regex" {
+            rules.push(AllowRule { kind: .Regex, pattern: contents })
+        } else if named == "prefix" {
+            rules.push(AllowRule { kind: .Prefix, pattern: contents })
+        } else {
+            return .Err("Unsupported definition type in line '${line}'")
+        }
+    }
+    .Ok(AllowList { rules, compiled: false, matchers: [] })
+}
+
+// How long all rules together may take over one path, in steps of the matcher; a sensible rule
+// takes a few hundred. Vanilla has no limit, and would hang.
+const LINK_STEPS: u64 = 2_000_000
+
+/// Whether a link may lead to `target`, compiling the rules at the first call. A rule that
+/// doesn't compile is logged as vanilla logs it, and then nothing is allowed. Nor is a path that
+/// would take the rules too long, which is logged too.
+pub fn AllowList.matches(mut a: AllowList, target: str, mut lines: Vec<LogLine>) -> bool {
+    if !a.compiled {
+        a.compiled = true
+        try {
+            for r in a.rules {
+                match r.kind {
+                    .Prefix => a.matchers.push(.Prefix(r.pattern.clone())),
+                    .Glob => {
+                        let regex = glob_to_regex(r.pattern)?
+                        a.matchers.push(.Pattern(JavaPattern.compile(regex)?))
+                    },
+                    .Regex => a.matchers.push(.Pattern(JavaPattern.compile(r.pattern)?)),
+                }
+            }
+        } catch {
+            BadPattern { .. } => {
+                a.matchers.clear()
+                lines.push(LogLine.error("Failed to compile file pattern list"))
+            },
+        }
+    }
+    let steps = LINK_STEPS
+    for m in a.matchers {
+        let yes = match m {
+            .Prefix(p) => target.starts_with(p),
+            .Pattern(p) => p.matches_within(target, mut steps) ?? {
+                lines.push(LogLine.error("Gave up on the file pattern list, which takes too long to match '${target}'"))
+                return false
+            },
+        }
+        if yes {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads `allowed_symlinks.txt`, logging vanilla's error on a bad file.
+pub fn read_allow_list(path: str, mut lines: Vec<LogLine>) -> AllowList needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => {
+        lines.push(LogLine.error("Failed to parse allowed_symlinks.txt, disallowing all symbolic links"))
+        return AllowList.nothing()
+    } }
+    if !exists {
+        return AllowList.nothing()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            lines.push(LogLine.error("Failed to parse allowed_symlinks.txt, disallowing all symbolic links"))
+            return AllowList.nothing()
+        },
+        std.Malformed { .. } => {
+            lines.push(LogLine.error("Failed to parse allowed_symlinks.txt, disallowing all symbolic links"))
+            return AllowList.nothing()
+        },
+    }
+    match AllowList.parse(text) {
+        .Ok(a) => a,
+        .Err(_) => {
+            lines.push(LogLine.error("Failed to parse allowed_symlinks.txt, disallowing all symbolic links"))
+            AllowList.nothing()
+        },
+    }
+}
+
+/// A link the allow list forbids.
+pub struct Forbidden {
+    /// The link, as the walk came to it.
+    pub link: str,
+    /// Where it leads, as it was made.
+    pub target: str,
+}
+
+/// The message vanilla's `ContentValidationException` gives for forbidden links.
+pub fn symlink_refusal(directory: str, found: [Forbidden]) -> str {
+    let out = "Failed to validate '${directory}'. Found forbidden symlinks: "
+    for i in 0..found.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("${found[i].link}->${found[i].target}")
+    }
+    out
+}
+
+/// Walks the folder at `directory` as `DirectoryValidator.validateDirectory` does, and fails
+/// with the exception vanilla throws for a link in it that `allow` forbids. Allowed links are not
+/// followed. A folder that is itself a link is walked where it leads.
+pub fn validate_directory(directory: str, mut allow: AllowList, mut lines: Vec<LogLine>) -> Result<(), str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(directory) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(()),
+        e => return .Err(fs_exception(e, directory)),
+    }
+    let start = directory.clone()
+    if st.kind is .File {
+        return .Err("java.io.IOException: Path ${directory} is not a directory")
+    }
+    if st.kind is .Symlink {
+        start = std.sys.Fs.read_link(directory) catch { e => return .Err(fs_exception(e, directory)) }
+    }
+    let found: Vec<Forbidden> = Vec.new()
+    visit_links(start, mut allow, mut found, mut lines)?
+    if found.len() > 0 {
+        return .Err("net.minecraft.world.level.validation.ContentValidationException: ${symlink_refusal(start, found.view_of())}")
+    }
+    .Ok(())
+}
+
+priv fn visit_links(
+    path: str,
+    mut allow: AllowList,
+    mut found: Vec<Forbidden>,
+    mut lines: Vec<LogLine>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { e => return .Err(fs_exception(e, path)) }
+    if st.kind is .Symlink {
+        let target = std.sys.Fs.read_link(path) catch { e => return .Err(fs_exception(e, path)) }
+        if !allow.matches(target, mut lines) {
+            found.push(Forbidden { link: path.clone(), target })
+        }
+        return .Ok(())
+    }
+    if st.kind is .Dir {
+        let entries = std.sys.Fs.list(path) catch { e => return .Err(fs_exception(e, path)) }
+        let names = Vec.with_capacity(entries.len())
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names.sort()
+        for name in names {
+            visit_links(path_join(path, name), mut allow, mut found, mut lines)?
+        }
+    }
+    .Ok(())
+}

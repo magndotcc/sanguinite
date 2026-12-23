@@ -1,0 +1,244 @@
+namespace mcstore
+
+/// A small world stored or loaded as one whole zstd-compressed file (Slime-style access
+/// model), using the same direct chunk payload encoder as region files.
+pub struct PackedWorld {
+    /// All chunks in the world, in arbitrary order.
+    pub chunks: Vec<StoredChunk>
+    /// Opaque world-level bytes (properties/PDC-style extra data) preserved verbatim.
+    pub extra: Vec<u8>
+    /// The checksum of the file this world was last read from or saved to; 0 for none.
+    priv file_sum: u64 = 0
+}
+
+/// Creates an empty packed world.
+pub fn PackedWorld.new() -> PackedWorld {
+    PackedWorld { chunks: Vec.new(), extra: Vec.new() }
+}
+
+/// Adds one chunk to the packed world.
+pub fn PackedWorld.add(mut w: PackedWorld, move data: StoredChunk) {
+    w.chunks.push(data)
+}
+
+/// Builds a world from an owned chunk list.
+pub fn PackedWorld.from_chunks(move chunks: Vec<StoredChunk>) -> PackedWorld {
+    PackedWorld { chunks, extra: Vec.new() }
+}
+
+priv const PACKED_HEADER_BYTES: u64 = 36
+
+/// The checksum covers the header's counts too.
+priv fn packed_sum(compressed: [u8], chunks: u64, plain_len: u64) -> u64 {
+    std.hash.xxh64(compressed, (chunks << 32) | plain_len)
+}
+
+priv fn packed_zstd_opts() -> std.compress.zstd.EncodeOptions {
+    // Whole-world mode keeps a 1 MiB history window so repeated terrain patterns across many
+    // chunks share matches; checksum is carried by the container's xxh64 header field.
+    std.compress.zstd.EncodeOptions { window_log: 20, checksum: false }
+}
+
+/// Encodes a whole world to the packed single-file format. Pure: no filesystem access.
+pub fn encode_packed<N: NameLookup>(world: PackedWorld, names: N) -> Vec<u8> fails { StoreError } {
+    if world.chunks.len() > MAX_PACKED_CHUNKS {
+        fail StoreError.new(.TooLarge, "packed world has more than $MAX_PACKED_CHUNKS chunks")
+    }
+    if world.extra.len() > MAX_OPAQUE_BYTES {
+        fail StoreError.new(.TooLarge, "packed world extra exceeds $MAX_OPAQUE_BYTES bytes")
+    }
+    let enc = Encoder.new()
+    let payload = std.bytes.Bytes.new()
+    let chunks_body = std.bytes.Bytes.with_capacity(4096)
+    for data in world.chunks {
+        enc.encode_into(data, names, mut payload)?
+        chunks_body.push_u32_le(payload.len().to_u32())
+        chunks_body.push_u32_le(data.saved_at)
+        chunks_body.push_bytes(payload.view_of())
+    }
+    let table_blob = enc.table.encode()?
+    let stream = std.bytes.Bytes.with_capacity(table_blob.len() + world.extra.len() + chunks_body.len() + 16)
+    stream.push_u32_le(table_blob.len().to_u32())
+    stream.push_bytes(table_blob.view_of())
+    stream.push_u32_le(world.extra.len().to_u32())
+    stream.push_bytes(world.extra.view_of())
+    stream.push_bytes(chunks_body.view_of())
+    if stream.len() > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world uncompressed size exceeds $MAX_PACKED_FILE bytes")
+    }
+    let compressed = std.compress.zstd.compress_with_dict_options(
+        stream.view_of(),
+        std.compress.zstd.Dict.raw_content([]),
+        packed_zstd_opts(),
+    )
+    if compressed.len() + PACKED_HEADER_BYTES > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world file exceeds $MAX_PACKED_FILE bytes")
+    }
+    let out = std.bytes.Bytes.with_capacity(PACKED_HEADER_BYTES + compressed.len())
+    out.push_bytes(PACKED_MAGIC)
+    out.push_u16_le(PACKED_VERSION)
+    out.push_u16_le(0)
+    out.push_u32_le(world.chunks.len().to_u32())
+    out.push_u32_le(stream.len().to_u32())
+    out.push_u32_le(compressed.len().to_u32())
+    out.push_u64_le(packed_sum(compressed.view_of(), world.chunks.len(), stream.len()))
+    out.push_u32_le(0)
+    out.push_bytes(compressed.view_of())
+    out.into_vec()
+}
+
+/// Decodes a whole packed world file, bounding every length before allocating.
+pub fn decode_packed<N: NameLookup>(bytes: [u8], names: N) -> PackedWorld fails { StoreError } {
+    if bytes.len > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world file exceeds $MAX_PACKED_FILE bytes")
+    }
+    if bytes.len < PACKED_HEADER_BYTES {
+        fail StoreError.new(.Truncated, "packed world file is shorter than its header")
+    }
+    if !std.slice.eq(bytes[0..8], PACKED_MAGIC) {
+        fail StoreError.new(.InvalidHeader, "bad packed world magic")
+    }
+    let r = std.bytes.Reader.new(bytes)
+    rd_skip(mut r, 8, 0, 0)?
+    let version = rd_u16_le(mut r, 0, 0)?
+    if version.to_u32() > PACKED_VERSION.to_u32() {
+        fail StoreError.new(.NewerVersion, "packed world version $version is newer than $PACKED_VERSION")
+    }
+    if version != PACKED_VERSION {
+        fail StoreError.new(.InvalidHeader, "unknown packed world version $version")
+    }
+    let flags = rd_u16_le(mut r, 0, 0)?
+    let chunk_count = rd_u32_le(mut r, 0, 0)?.to_u64()
+    let ulen = rd_u32_le(mut r, 0, 0)?.to_u64()
+    let clen = rd_u32_le(mut r, 0, 0)?.to_u64()
+    let stored_hash = rd_u64_le(mut r, 0, 0)?
+    let reserved = rd_u32_le(mut r, 0, 0)?
+    if flags != 0 || reserved != 0 {
+        fail StoreError.new(.InvalidHeader, "packed world reserved fields are not zero")
+    }
+    if chunk_count > MAX_PACKED_CHUNKS {
+        fail StoreError.new(.TooLarge, "packed world chunk count $chunk_count exceeds $MAX_PACKED_CHUNKS")
+    }
+    if ulen == 0 || ulen > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world uncompressed size $ulen is out of range")
+    }
+    if clen == 0 || clen > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world compressed size $clen is out of range")
+    }
+    if PACKED_HEADER_BYTES + clen != bytes.len {
+        fail StoreError.new(.Truncated, "packed world body length does not match its header")
+    }
+    let compressed = bytes[PACKED_HEADER_BYTES..]
+    if packed_sum(compressed, chunk_count, ulen) != stored_hash {
+        fail StoreError.new(.ChecksumMismatch, "packed world checksum mismatch")
+    }
+    let stream = try {
+        std.compress.zstd.decompress(compressed, ulen)?
+    } catch {
+        _ => fail StoreError.new(.Compression, "packed world zstd decode failed"),
+    }
+    if stream.len() != ulen {
+        fail StoreError.new(.CorruptPayload, "packed world decoded length ${stream.len()} does not match $ulen")
+    }
+    let sr = std.bytes.Reader.new(stream.view_of())
+    let table_len = rd_u32_le(mut sr, 0, 0)?.to_u64()
+    if table_len > MAX_TABLE_BYTES {
+        fail StoreError.new(.TooLarge, "packed world string table exceeds $MAX_TABLE_BYTES bytes")
+    }
+    let table_bytes = rd_take(mut sr, table_len, 0, 0)?
+    let table = StringTable.decode(table_bytes)?
+    let extra_len = rd_u32_le(mut sr, 0, 0)?.to_u64()
+    if extra_len > MAX_OPAQUE_BYTES {
+        fail StoreError.new(.TooLarge, "packed world extra exceeds $MAX_OPAQUE_BYTES bytes")
+    }
+    let extra_bytes = rd_take(mut sr, extra_len, 0, 0)?
+    let extra = Vec.with_capacity(extra_len)
+    extra.push_bytes(extra_bytes)
+    if chunk_count * 8 > sr.remaining() {
+        fail StoreError.new(.Truncated, "packed world is too short for $chunk_count chunks")
+    }
+    let dec = Decoder.new()
+    let chunks = Vec.with_capacity(chunk_count)
+    for i in 0..chunk_count {
+        let len = rd_u32_le(mut sr, 0, 0)?.to_u64()
+        let saved_at = rd_u32_le(mut sr, 0, 0)?
+        let payload = rd_take(mut sr, len, 0, 0)?
+        let data = dec.decode(payload, names, table, .None) catch { e =>
+            fail StoreError { kind: e.kind, chunk_x: 0, chunk_z: 0, detail: "chunk number $i of the file: ${e.detail}" }
+        }
+        data.saved_at = saved_at
+        chunks.push(data)
+    }
+    if sr.remaining() != 0 {
+        fail StoreError.new(.CorruptPayload, "packed world has trailing bytes after its chunks")
+    }
+    PackedWorld { chunks, extra, file_sum: stored_hash }
+}
+
+/// Fails unless the file at `path` may be replaced by `w`: it is the one `w` came from, or this
+/// game can read all of it, or there is none.
+priv fn PackedWorld.check_replaced<N: NameLookup>(w: PackedWorld, path: str, names: N) needs { std.sys.Fs } fails { StoreError } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail StoreError.new(.Io, "failed to look for $path") }
+    if !there { return }
+    if w.file_sum != 0 {
+        let fd = fs_open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let header = read_at_bytes(fd, 0, PACKED_HEADER_BYTES, 0, 0)?
+        let r = std.bytes.Reader.new(header.view_of())
+        rd_skip(mut r, 24, 0, 0)?
+        if rd_u64_le(mut r, 0, 0)? == w.file_sum { return }
+    }
+    let _ = PackedWorld.load(path, names) catch { e =>
+        fail StoreError.new(.Unreadable, "the world in $path is kept: ${e.detail}")
+    }
+}
+
+/// Saves a packed world to `path` atomically through `std.sys.Fs`. Returns bytes written.
+///
+/// A world in `path` that this game cannot read in full is not replaced: the error is
+/// `Unreadable`, and the file must be moved away first.
+pub fn PackedWorld.save<N: NameLookup>(
+    mut w: PackedWorld,
+    path: str,
+    names: N,
+) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    w.check_replaced(path, names)?
+    let bytes = encode_packed(w, names)?
+    try {
+        std.sys.Fs.write_durable(path, bytes.view_of(), std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.new(.Io, "failed to write packed world $path"),
+    }
+    let r = std.bytes.Reader.new(bytes.view_of())
+    rd_skip(mut r, 24, 0, 0)?
+    w.file_sum = rd_u64_le(mut r, 0, 0)?
+    bytes.len()
+}
+
+/// Loads a packed world from `path` through `std.sys.Fs`, bounding the file size first.
+pub fn PackedWorld.load<N: NameLookup>(path: str, names: N) -> PackedWorld needs { std.sys.Fs } fails { StoreError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.new(.Io, "failed to stat packed world $path"),
+    }
+    if st.len > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world file exceeds $MAX_PACKED_FILE bytes")
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.new(.Io, "failed to open packed world $path"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.new(.Io, "failed to size packed world $path"),
+    }
+    if size > MAX_PACKED_FILE {
+        fail StoreError.new(.TooLarge, "packed world file exceeds $MAX_PACKED_FILE bytes")
+    }
+    let bytes = read_at_bytes(fd, 0, size, 0, 0)?
+    decode_packed(bytes.view_of(), names)?
+}

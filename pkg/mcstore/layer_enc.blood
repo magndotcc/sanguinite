@@ -1,0 +1,583 @@
+// Encodes the blocks or the biomes of a whole chunk column. FORMAT.md, "Cell layers".
+namespace mcstore
+
+/// Entries a palette group may hold: byte codes 0 and 1 are taken, and prediction needs spare
+/// numbers.
+pub const GROUP_MAX: u64 = 250
+/// Kind byte of a section whose cells are predicted and coded.
+const KIND_CODED: u8 = 255
+/// Kind byte of a section too varied for a palette group, stored as plain indices.
+const KIND_PLAIN: u8 = 254
+/// The number of a context cell outside the group.
+const OUTSIDE: u8 = 255
+
+/// A closed palette group: where its sections, entries and plain indices start.
+@derive(Copy)
+struct Group {
+    section: u64,
+    sections: u64,
+    entry: u64,
+    entries: u64,
+    /// Start of its indices in `plain`, when its one section is stored plain.
+    plain: Option<u64>,
+}
+
+/// Buffers of the layer encoder, reused from chunk to chunk.
+struct LayerEnc {
+    /// `STRIDE` bytes a section: context, then cells, as palette positions.
+    cells: Vec<u8>,
+    /// 256 bytes a section: palette position to group entry.
+    to_group: Vec<u8>,
+    /// Kind byte of each section.
+    kind: Vec<u8>,
+    /// Group number of each section.
+    group_of: Vec<u32>,
+    /// Group entries of the 256 cells below the next section.
+    below: Vec<u8>,
+    flat: Vec<u8>,
+    flat_n: u64,
+    mixed: Vec<u8>,
+    mixed_n: u64,
+    lits: Vec<u8>,
+    lits_n: u64,
+    /// Positions in `lits` of the literals of the open group that name an entry.
+    places: Vec<u32>,
+    places_n: u64,
+    /// Registry id to `stamp << 8 | group entry`.
+    entry_of: Vec<u32>,
+    stamp: u32,
+    values: Vec<u16>,
+    escapes: Vec<u32>,
+    in_uniform: Vec<u8>,
+    unused: std.bytes.Bytes,
+    plain: Vec<u16>,
+    /// First section of the open group.
+    open_section: u64,
+    groups: u32,
+    /// First entry of each closed section's group.
+    starts: Vec<u64>,
+    /// Every closed group, and the registry ids of their entries, in order.
+    closed: Vec<Group>,
+    entries: Vec<u16>,
+    wide: Vec<u16>,
+    /// `add_wide`'s: distinct ids, registry id to place among them plus one (all 0 between
+    /// calls), and the places.
+    wide_ids: Vec<u16>,
+    wide_place: Vec<u16>,
+    wide_idx: Vec<u16>,
+}
+
+fn LayerEnc.new() -> LayerEnc {
+    LayerEnc {
+        cells: Vec.new(), to_group: Vec.new(), kind: Vec.new(), group_of: Vec.new(),
+        below: Vec.filled(CONTEXT, OUTSIDE), flat: Vec.new(), flat_n: 0, mixed: Vec.new(), mixed_n: 0,
+        lits: Vec.new(), lits_n: 0, places: Vec.new(), places_n: 0, entry_of: Vec.filled(65536, 0u32), stamp: 0,
+        values: Vec.new(), escapes: Vec.filled(256, 0u32), in_uniform: Vec.filled(256, 0u8),
+        unused: std.bytes.Bytes.new(), plain: Vec.new(), open_section: 0, groups: 0,
+        starts: Vec.new(), closed: Vec.new(), entries: Vec.new(), wide: Vec.new(),
+        wide_ids: Vec.new(), wide_place: Vec.filled(65536, 0u16), wide_idx: Vec.new(),
+    }
+}
+
+fn LayerEnc.begin(mut e: LayerEnc, sections: u64) {
+    if e.cells.len() < sections * STRIDE {
+        e.cells.resize_u8(sections * STRIDE, 0)
+        e.to_group.resize_u8(sections * 256, 0)
+        e.flat.resize_u8(sections * 512 + 8, 0)
+        e.mixed.resize_u8(sections * 512 + 8, 0)
+        e.lits.resize_u8(sections * CELLS + 32, 0)
+        e.places = Vec.filled(sections * CELLS, 0u32)
+    }
+    e.kind.clear()
+    e.group_of.clear()
+    e.flat_n = 0
+    e.mixed_n = 0
+    e.lits_n = 0
+    e.groups = 0
+    e.starts.clear()
+    e.closed.clear()
+    e.entries.clear()
+    e.unused.clear()
+    e.plain.clear()
+    e.open_section = 0
+    e.open_group()
+}
+
+fn LayerEnc.open_group(mut e: LayerEnc) {
+    e.stamp += 1
+    if e.stamp >= 0x00ff_ffff {
+        e.stamp = 1
+        e.entry_of.items.fill(0)
+    }
+    e.values.clear()
+    e.escapes.items.fill(0)
+    e.in_uniform.items.fill(0)
+    e.below.items.fill(OUTSIDE)
+    e.open_section = e.kind.len()
+    e.places_n = 0
+}
+
+/// Entry of registry id `id` in the open group, added when new; 256 when the group is full.
+fn LayerEnc.entry(mut e: LayerEnc, id: u16) -> u64 {
+    let known = e.entry_of[id.to_u64()]
+    if known >> 8 == e.stamp {
+        return (known & 255).to_u64()
+    }
+    let n = e.values.len()
+    if n >= GROUP_MAX {
+        return 256
+    }
+    e.entry_of[id.to_u64()] = (e.stamp << 8) | n.to_u32()
+    e.values.push(id)
+    n
+}
+
+/// Adds a section holding only `id`.
+fn LayerEnc.add_uniform(mut e: LayerEnc, id: u16) {
+    let g = e.entry(id)
+    if g > 255 {
+        e.close_group()
+        g = e.entry(id)
+    }
+    e.in_uniform[g] = 1
+    let s = e.kind.len()
+    e.to_group[s * 256] = g.to_u8()
+    e.kind.push(0)
+    e.group_of.push(e.groups)
+    e.below.items.fill(g.to_u8())
+}
+
+/// Adds a section from its packed container: palette positions of `bits` bits.
+fn LayerEnc.add_packed(mut e: LayerEnc, words: [u64], palette: [u16], bits: u64) {
+    let s = e.kind.len()
+    let base = s * STRIDE + CONTEXT
+    if palette.len() > GROUP_MAX {
+        e.wide.clear()
+        unpack_cells(words, bits, mut e.cells.items.slice_mut(base, base + CELLS))
+        for i in 0..CELLS {
+            e.wide.push(palette[e.cells[base + i].to_u64()])
+        }
+        e.add_wide()
+        return
+    }
+    let fits = for id in palette {
+        if e.entry(id) > 255 {
+            break false
+        }
+    } else {
+        true
+    }
+    if !fits {
+        e.close_group()
+        for id in palette {
+            let _ = e.entry(id)
+        }
+    }
+    unpack_cells(words, bits, mut e.cells.items.slice_mut(base, base + CELLS))
+    e.code_section(s, palette)
+}
+
+/// Adds the section whose 4096 registry ids are in `e.wide`.
+fn LayerEnc.add_wide(mut e: LayerEnc) {
+    let s = e.kind.len()
+    let base = s * STRIDE + CONTEXT
+    e.wide_ids.clear()
+    e.wide_idx.clear()
+    for id in e.wide {
+        let p = e.wide_place[id.to_u64()]
+        if p == 0 {
+            e.wide_ids.push(id)
+            p = e.wide_ids.len().to_u16()
+            e.wide_place[id.to_u64()] = p
+        }
+        e.wide_idx.push(p - 1)
+    }
+    for id in e.wide_ids { e.wide_place[id.to_u64()] = 0 }
+    if e.wide_ids.len() <= GROUP_MAX {
+        for i in 0..CELLS {
+            e.cells[base + i] = e.wide_idx[i].to_u8()
+        }
+        // Taken out while the methods below change the rest of `e`.
+        let palette = Vec<u16>.new()
+        std.mem.swap(mut palette, mut e.wide_ids)
+        let fits = for id in palette {
+            if e.entry(id) > 255 {
+                break false
+            }
+        } else {
+            true
+        }
+        if !fits {
+            e.close_group()
+            for id in palette {
+                let _ = e.entry(id)
+            }
+        }
+        e.code_section(s, palette.view_of())
+        std.mem.swap(mut palette, mut e.wide_ids)
+        return
+    }
+    // A group of its own: count of ids, the ids, then low and high index bytes.
+    e.close_group()
+    e.kind.push(KIND_PLAIN)
+    e.group_of.push(e.groups)
+    for id in e.wide_ids {
+        e.values.push(id)
+    }
+    for v in e.wide_idx {
+        e.plain.push(v)
+    }
+    e.close_group()
+}
+
+/// Numbers the context, finds the differences from prediction, and leaves the next context.
+@overflow(wrap)
+fn LayerEnc.code_section(mut e: LayerEnc, s: u64, palette: [u16]) {
+    let base = s * STRIDE + CONTEXT
+    // Group entry to palette position; positions repeating an earlier entry are folded into it.
+    let local: [u8; 256] = [OUTSIDE; 256]
+    let folded = false
+    let places: u64 = 0
+    let fold: [u8; 256] = [0u8; 256]
+    for p in 0..palette.len() {
+        let g = e.entry(palette[p])
+        if local[g] == OUTSIDE {
+            local[g] = places.to_u8()
+            e.to_group[s * 256 + places] = g.to_u8()
+            places += 1
+        } else {
+            folded = true
+        }
+        fold[p] = local[g]
+    }
+    if folded {
+        for i in base..base + CELLS {
+            e.cells[i] = fold[e.cells[i].to_u64()]
+        }
+    }
+    // Which values of the context the section itself holds.
+    let around: [u8; 256] = [0u8; 256]
+    let kinds = layer_values(e.below, mut around)
+    let spare: u8 = OUTSIDE - 1
+    let bit: u64 = 0
+    let bits: u8 = 0
+    for i in 0..kinds {
+        let g = around[i].to_u64()
+        if g == OUTSIDE.to_u64() { continue }
+        let there = false
+        if local[g] == OUTSIDE {
+            local[g] = spare
+            spare -= 1
+        } else {
+            there = cells_contain(e.cells.view_of()[base..base + CELLS], local[g])
+        }
+        if !there {
+            bits |= 1u8 << (bit & 7).to_u8()
+        }
+        bit += 1
+        if bit & 7 == 0 {
+            e.unused.push_byte(bits)
+            bits = 0
+        }
+    }
+    if bit & 7 != 0 {
+        e.unused.push_byte(bits)
+    }
+    map_layer(e.below, local, mut e.cells.items.slice_mut(base - CONTEXT, base))
+    let (f, m, l, named) = find_differences(
+        e.cells.view_of()[base - CONTEXT..base + CELLS],
+        mut e.flat.items.slice_mut(e.flat_n, e.flat_n + 516),
+        mut e.mixed.items.slice_mut(e.mixed_n, e.mixed_n + 516),
+        mut e.lits.items.slice_mut(e.lits_n, e.lits_n + CELLS + 32),
+        e.to_group.view_of()[s * 256..s * 256 + 256],
+        mut e.escapes.items.slice_mut(0, 256),
+        mut e.places.items.slice_mut(e.places_n, e.places_n + CELLS),
+        e.lits_n,
+    )
+    e.places_n += named
+    e.flat_n += f
+    e.mixed_n += m
+    e.lits_n += l
+    map_layer(
+        e.cells.view_of()[base + CELLS - CONTEXT..base + CELLS],
+        e.to_group.view_of()[s * 256..s * 256 + 256],
+        mut e.below.items.slice_mut(0, CONTEXT),
+    )
+    e.kind.push(KIND_CODED)
+    e.group_of.push(e.groups)
+}
+
+/// Compares each cell with its prediction, 32 at a time. For every eight cells it writes one mask
+/// byte, to `flat` when the row and the layer before agree on all eight and to `mixed` otherwise,
+/// and for each difference one literal. `places` gets the positions of the literals that name an
+/// entry, counted from `first_lit`. Returns how many of each it wrote.
+@overflow(wrap)
+@inline(never)
+fn find_differences(
+    c: [u8],
+    mut flat: [u8],
+    mut mixed: [u8],
+    mut lits: [u8],
+    to_group: [u8],
+    mut escapes: [u32],
+    mut places: [u32],
+    first_lit: u64,
+) -> (u64, u64, u64, u64) {
+    let fi: u64 = 0
+    let mi: u64 = 0
+    let li: u64 = 0
+    let count: u64 = 0
+    if c.len() != STRIDE || to_group.len() != 256 || escapes.len() != 256 {
+        return (0, 0, 0, 0)
+    }
+    // Where the outputs of the layer before start, and whether that layer repeated its own.
+    let f0: u64 = 0
+    let m0: u64 = 0
+    let l0: u64 = 0
+    let repeats = false
+    for y in 0..16u64 {
+        let base = CONTEXT + y * 256
+        let again = same_layer(c, base, base - 256)
+        if again && repeats {
+            // The third equal layer in a row: the same masks once more. A cell of a repeated
+            // layer equals the one below it, so its literals are all 0.
+            let nf = fi - f0
+            let nm = mi - m0
+            let nl = li - l0
+            for j in 0..nf { flat[fi + j] = flat[f0 + j] }
+            for j in 0..nm { mixed[mi + j] = mixed[m0 + j] }
+            for j in 0..nl { lits[li + j] = 0 }
+            f0 = fi
+            m0 = mi
+            l0 = li
+            fi += nf
+            mi += nm
+            li += nl
+            continue
+        }
+        repeats = again
+        f0 = fi
+        m0 = mi
+        l0 = li
+        for k in 0..8u64 {
+            let i = base + k * 32
+            let vc = std.simd.u8x32.load_slice(c, i)
+            let vn = std.simd.u8x32.load_slice(c, i - 16)
+            let vd = std.simd.u8x32.load_slice(c, i - 256)
+            let nd = (vn == vd).bitmask()
+            let cn = (vc == vn).bitmask()
+            if nd & cn == 0xffff_ffff {
+                std.bytes.store_u32_le_slice(mut flat, fi, 0)
+                fi += 4
+                continue
+            }
+            let vw = std.simd.u8x32.load_slice(c, i - 1)
+            let cw = (vc == vw).bitmask()
+            let diff = ~((nd & cn) | (~nd & cw))
+            if nd == 0xffff_ffff {
+                std.bytes.store_u32_le_slice(mut flat, fi, diff)
+                fi += 4
+            } else {
+                for j in 0..4u32 {
+                    let m = ((diff >> (j * 8)) & 255).to_u8()
+                    let is_flat = ((((nd >> (j * 8)) & 255) + 1) >> 8).to_u64()
+                    flat[fi] = m
+                    mixed[mi] = m
+                    fi += is_flat
+                    mi += 1 - is_flat
+                }
+            }
+            if diff == 0 { continue }
+            // Code 0 is the first of d, n and w that the prediction was not, code 1 the second.
+            // Where n and d agree they were predicted, so 0 is w; elsewhere w was.
+            let cd = (vc == vd).bitmask()
+            let wd = (vw == vd).bitmask()
+            let one = ~nd & cn & ~wd & diff
+            let zero = (nd & cw) | (~nd & (cd | (cn & wd)))
+            std.simd.u8x32.store_slice(std.simd.u8x32.splat(0), mut lits, li)
+            while one != 0 {
+                let bit = one & (0 - one)
+                one ^= bit
+                lits[li + (diff & (bit - 1)).popcount().to_u64()] = 1
+            }
+            let other = diff & ~zero & ~(~nd & cn)
+            while other != 0 {
+                let bit = other & (0 - other)
+                other ^= bit
+                let at = li + (diff & (bit - 1)).popcount().to_u64()
+                let g = to_group[c[i + bit.trailing_zeros().to_u64()].to_u64()]
+                escapes[g.to_u64()] += 1
+                lits[at] = g + 2
+                places[count] = (first_lit + at).to_u32()
+                count += 1
+            }
+            li += diff.popcount().to_u64()
+        }
+    }
+    (fi, mi, li, count)
+}
+
+/// Closes the open group and opens the next. Entries nothing refers to are dropped and the
+/// others ordered by how often they are escaped, so the common codes are the small ones.
+@overflow(wrap)
+fn LayerEnc.close_group(mut e: LayerEnc) {
+    let first = e.open_section
+    let count = e.kind.len() - first
+    if count == 0 {
+        e.open_group()
+        return
+    }
+    let entry = e.entries.len()
+    for _ in 0..count { e.starts.push(entry) }
+    if e.kind[first] == KIND_PLAIN {
+        for id in e.values {
+            e.entries.push(id)
+        }
+        e.closed.push(Group {
+            section: first, sections: 1, entry, entries: e.values.len(),
+            plain: .Some(e.plain.len() - CELLS),
+        })
+        e.groups += 1
+        e.open_group()
+        return
+    }
+    let order: [u32; 256] = [0u32; 256]
+    let kept: u64 = 0
+    for g in 0..e.values.len() {
+        if e.escapes[g] != 0 || e.in_uniform[g] != 0 {
+            order[kept] = ((0x00ff_ffff - e.escapes[g]) << 8) | g.to_u32()
+            kept += 1
+        }
+    }
+    std.slice.sort_unstable(mut order[0..kept])
+    let rank: [u8; 256] = [0u8; 256]
+    for r in 0..kept {
+        let g = (order[r] & 255).to_u64()
+        rank[g] = r.to_u8()
+        e.entries.push(e.values[g])
+    }
+    for s in first..first + count {
+        let n: u64 = if e.kind[s] == KIND_CODED { 256 } else { 1 }
+        for p in s * 256..s * 256 + n {
+            e.to_group[p] = rank[e.to_group[p].to_u64()]
+        }
+    }
+    for i in 0..e.places_n {
+        let at = e.places[i].to_u64()
+        e.lits[at] = rank[e.lits[at].to_u64() - 2] + 2
+    }
+    e.closed.push(Group {
+        section: first, sections: count, entry, entries: kept,
+        plain: .None,
+    })
+    e.groups += 1
+    e.open_group()
+}
+
+/// Writes every group: section count, entry count, the string ids (low bytes, then high), and
+/// a kind byte a section. `sids` maps a registry id to its string id plus one.
+@overflow(wrap)
+fn LayerEnc.put_meta(e: LayerEnc, sids: Vec<u32>, mut out: std.bytes.Bytes) {
+    for g in e.closed {
+        put_varint(mut out, g.sections)
+        if g.plain is .Some(from) {
+            out.push_byte(0)
+            put_varint(mut out, g.entries)
+        } else {
+            out.push_byte(g.entries.to_u8())
+        }
+        for i in g.entry..g.entry + g.entries {
+            out.push_byte((sids[e.entries[i].to_u64()] - 1).to_u8())
+        }
+        for i in g.entry..g.entry + g.entries {
+            out.push_byte(((sids[e.entries[i].to_u64()] - 1) >> 8).to_u8())
+        }
+        if g.plain is .Some(from) {
+            for i in from..from + CELLS {
+                out.push_byte(e.plain[i].to_u8())
+            }
+            for i in from..from + CELLS {
+                out.push_byte((e.plain[i] >> 8).to_u8())
+            }
+            continue
+        }
+        for s in g.section..g.section + g.sections {
+            out.push_byte(if e.kind[s] == KIND_CODED { KIND_CODED } else { e.to_group[s * 256] })
+        }
+    }
+}
+
+/// Appends the layer's streams: flat masks, mixed masks, literals. With `sparse_lits` a literal
+/// of 0 costs a bit, which suits biomes, where two values meet almost everywhere.
+fn LayerEnc.put_streams(mut e: LayerEnc, sparse_lits: bool, mut t: StreamScratch, mut out: std.bytes.Bytes) {
+    put_masks(mut e.flat, e.flat_n, mut t, mut out)
+    clear_tail(mut e.mixed, e.mixed_n)
+    t.a.clear()
+    suppress(e.mixed, e.mixed_n, mut out, mut t.a)
+    out.push_bytes(t.a.view_of())
+    if !sparse_lits {
+        out.push_bytes(e.lits.view_of()[0..e.lits_n])
+        return
+    }
+    t.b.clear()
+    t.a.clear()
+    let bits: u8 = 0
+    for i in 0..e.lits_n {
+        let v = e.lits[i]
+        if v != 0 {
+            bits |= 1u8 << (i & 7).to_u8()
+            t.a.push_byte(v)
+        }
+        if i & 7 == 7 {
+            t.b.push_byte(bits)
+            bits = 0
+        }
+    }
+    if e.lits_n & 7 != 0 {
+        t.b.push_byte(bits)
+    }
+    let n = t.b.len()
+    while t.b.len() & 7 != 0 {
+        t.b.push_byte(0)
+    }
+    t.c.clear()
+    suppress(t.b, n, mut out, mut t.c)
+    out.push_bytes(t.c.view_of())
+    out.push_bytes(t.a.view_of())
+}
+
+/// Scratch for stream writing.
+struct StreamScratch {
+    a: std.bytes.Bytes,
+    b: std.bytes.Bytes,
+    c: std.bytes.Bytes,
+}
+
+fn StreamScratch.new() -> StreamScratch {
+    StreamScratch { a: std.bytes.Bytes.new(), b: std.bytes.Bytes.new(), c: std.bytes.Bytes.new() }
+}
+
+/// Zeroes the bytes after `n` that `suppress` may read.
+fn clear_tail(mut v: Vec<u8>, n: u64) {
+    let i = n
+    while i & 7 != 0 {
+        v[i] = 0
+        i += 1
+    }
+}
+
+/// Appends `src[0..n]` with two levels of zero suppression: flags of flags, flags, bytes.
+fn put_masks(mut src: Vec<u8>, n: u64, mut t: StreamScratch, mut out: std.bytes.Bytes) {
+    clear_tail(mut src, n)
+    t.a.clear()
+    t.b.clear()
+    suppress(src, n, mut t.a, mut t.b)
+    let flags = t.a.len()
+    while t.a.len() & 7 != 0 {
+        t.a.push_byte(0)
+    }
+    t.c.clear()
+    suppress(t.a, flags, mut out, mut t.c)
+    out.push_bytes(t.c.view_of())
+    out.push_bytes(t.b.view_of())
+}

@@ -1,0 +1,292 @@
+namespace mcworld
+
+// States: air, stone, leaves (1), glass (0), lamp (15), dim lamp in stone (7), water (3), bottom
+// slab, top slab.
+priv const LT_OPACITY: [u8; 9] = [0, 15, 1, 0, 15, 15, 3, 0, 0]
+priv const LT_EMISSION: [u8; 9] = [0, 0, 0, 0, 15, 7, 0, 0, 0]
+priv const LT_AIR: [u8; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0]
+/// Faces: 1 whole, 2 lower half, 3 upper half of a side.
+priv const LT_FACES: [u64; 9] = [
+    0, 0, 0, 0, 0, 0, 0,
+    1 | (2 << 12) | (2 << 18) | (2 << 24) | (2 << 30),
+    (1 << 6) | (3 << 12) | (3 << 18) | (3 << 24) | (3 << 30),
+]
+priv const LT_OCCLUDES: [u64; 4] = [2, 15, 2 | 8, 2 | 4]
+
+priv fn lt_light() -> LightTables fails { TooManyLightClasses } {
+    let tables = BlockTables { opacity: LT_OPACITY, emission: LT_EMISSION, heightmap: LT_AIR, fluid: LT_AIR, air: LT_AIR }
+    LightTables.new(tables, ShapeTables { faces: LT_FACES, occludes: LT_OCCLUDES })?
+}
+
+priv fn lt_next(mut s: u64) -> u64 {
+    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    s >> 33
+}
+
+/// Whether light can go from `a` to its neighbour `b` in direction `d`, by the shapes alone.
+priv fn lt_open(a: u16, b: u16, d: u64) -> bool {
+    let fa = (LT_FACES[a.to_u64()] >> (6 * d)) & 63
+    let fb = (LT_FACES[b.to_u64()] >> (6 * (d ^ 1))) & 63
+    ((LT_OCCLUDES[fa] >> fb) & 1) == 0
+}
+
+/// Light of two chunks beside each other, 32 blocks high from 0, worked out over and over until
+/// nothing changes: `(y << 9) | (z << 5) | x`. Light also goes round through the 16 blocks above
+/// and below the world, so `y` starts at -16 and ends at 47.
+priv fn lt_brute(map: ChunkMap, sky: bool) -> Vec<u8> {
+    let at: Vec<u16> = Vec.with_capacity(32768)
+    for i in 0..32768u64 { at.push(map.block_state((i & 31).to_i32(), (i >> 9).to_i32() - 16, ((i >> 5) & 15).to_i32())) }
+    let own: Vec<u8> = Vec.filled(32768, 0u8)
+    for i in 0..32768u64 { own[i] = if sky { 0 } else { LT_EMISSION[at[i].to_u64()] } }
+    if sky {
+        for col in 0..512u64 {
+            let above: u16 = 0
+            let y: u64 = 64
+            while y > 0 {
+                y -= 1
+                let s = at[(y << 9) | col]
+                if LT_OPACITY[s.to_u64()] != 0 || !lt_open(above, s, 0) { break }
+                own[(y << 9) | col] = 15
+                above = s
+            }
+        }
+    }
+    let out = own.clone()
+    let moving = true
+    while moving {
+        moving = false
+        for i in 0..32768u64 {
+            let x = i & 31
+            let z = (i >> 5) & 15
+            let y = i >> 9
+            for d in 0..6u64 {
+                // The neighbour light would come from by going in direction `d`.
+                let from: u64 = if d == 0 {
+                    if y == 63 { continue }
+                    i + 512
+                } else if d == 1 {
+                    if y == 0 { continue }
+                    i - 512
+                } else if d == 2 {
+                    if z == 15 { continue }
+                    i + 32
+                } else if d == 3 {
+                    if z == 0 { continue }
+                    i - 32
+                } else if d == 4 {
+                    if x == 31 { continue }
+                    i + 1
+                } else {
+                    if x == 0 { continue }
+                    i - 1
+                }
+                let cost = std.num.max(LT_OPACITY[at[i].to_u64()], 1u8)
+                if out[from] > out[i] + cost && lt_open(at[from], at[i], d) {
+                    out[i] = out[from] - cost
+                    moving = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compares every block of the two chunks and gives how many differ.
+priv fn lt_wrong(map: ChunkMap, e: LightEngine) -> u64 {
+    let wrong: u64 = 0
+    for sky in [false, true] {
+        let want = lt_brute(map, sky)
+        for i in 0..16384u64 {
+            if e.level(sky, (i & 31).to_i32(), (i >> 9).to_i32(), ((i >> 5) & 15).to_i32()) != want[i + 8192] { wrong += 1 }
+        }
+    }
+    wrong
+}
+
+priv fn lt_put(mut map: ChunkMap, x: i32, y: i32, z: i32, state: u16) -> u16 {
+    let tables = BlockTables { opacity: LT_OPACITY, emission: LT_EMISSION, heightmap: LT_AIR, fluid: LT_AIR, air: LT_AIR }
+    map.set_block(x, y, z, state, tables)
+}
+
+priv fn lt_set(mut map: ChunkMap, mut e: LightEngine, x: i32, y: i32, z: i32, state: u16) {
+    let .Some(c) = map.chunk_view(x >> 4, z >> 4) else { return }
+    let was_empty = c.section_only_air((y >> 4).to_u64())
+    let old = lt_put(mut map, x, y, z, state)
+    if old == state { return }
+    if map.chunk_view(x >> 4, z >> 4) is .Some(now) { e.block_set(now, x, y, z, old, state, was_empty) }
+}
+
+priv fn lt_first_light(map: ChunkMap, mut e: LightEngine) {
+    for cx in 0..2i32 {
+        let .Some(c) = map.chunk_view(cx, 0) else { continue }
+        e.set_sources(cx, 0, SkySources.from_chunk(c, e.tables))
+        e.add_sections(c)
+    }
+    // As in vanilla, a chunk's light starts once its neighbours' sections are known.
+    for cx in 0..2i32 {
+        e.propagate(map, cx, 0)
+        let _ = e.run(map)
+    }
+}
+
+priv fn lt_random_world(mut s: u64, filled: u64) -> ChunkMap {
+    let map = ChunkMap.new_with_height(Dimension.Overworld, 0, 32)
+    let _ = map.add_ticket(0, 0)
+    let _ = map.add_ticket(1, 0)
+    for _ in 0..filled {
+        let r = lt_next(mut s)
+        let state = (1 + lt_next(mut s) % 8).to_u16()
+        let _ = lt_put(mut map, (r & 31).to_i32(), ((r >> 5) & 31).to_i32(), ((r >> 10) & 15).to_i32(), state)
+    }
+    map
+}
+
+test "light of random worlds matches brute force across a chunk border" {
+    for round in 0..6u64 {
+        let s = round * 977 + 5
+        let map = lt_random_world(mut s, 400 + round * 2500)
+        let e = LightEngine.new(0, 32, true, lt_light()?)
+        lt_first_light(map, mut e)
+        assert lt_wrong(map, e) == 0
+    }
+}
+
+test "light follows random edits, lamps going out included" {
+    let s: u64 = 41
+    let map = lt_random_world(mut s, 3000)
+    let e = LightEngine.new(0, 32, true, lt_light()?)
+    lt_first_light(map, mut e)
+    for _ in 0..12u64 {
+        for _ in 0..40u64 {
+            let r = lt_next(mut s)
+            // Half of them clear a block, so lamps, roofs and whole columns go.
+            let state = if (r & 1) == 0 { 0u16 } else { (1 + lt_next(mut s) % 8).to_u16() }
+            lt_set(mut map, mut e, ((r >> 1) & 31).to_i32(), ((r >> 6) & 31).to_i32(), ((r >> 11) & 15).to_i32(), state)
+        }
+        assert e.has_work()
+        let _ = e.run(map)
+        assert !e.has_work()
+        assert lt_wrong(map, e) == 0
+    }
+}
+
+test "bottom slab under a top slab stops light, two bottom slabs do not" {
+    assert !lt_open(7, 1, 0) || LT_OPACITY[1] == 15
+    let t = lt_light()?
+    // Going down out of a bottom slab, or down into a top slab, meets a whole face.
+    assert light_edge_blocked(t, light_state_class(t, 7), LIGHT_CLASS_AIR)
+    assert light_edge_blocked(t, LIGHT_CLASS_AIR, light_state_class(t, 8))
+    assert !light_edge_blocked(t, LIGHT_CLASS_AIR, light_state_class(t, 7))
+    assert t.class_count() == 8
+    assert !t.differ(0, 3) && t.differ(0, 7) && t.differ(0, 1) && t.differ(1, 5) && !t.differ(7, 7)
+}
+
+test "light saved with a chunk and handed back is the same without lighting again" {
+    let s: u64 = 9
+    let map = lt_random_world(mut s, 2500)
+    let e = LightEngine.new(0, 32, true, lt_light()?)
+    lt_first_light(map, mut e)
+    let again = LightEngine.new(0, 32, true, lt_light()?)
+    for cx in 0..2i32 {
+        let .Some(c) = map.chunk_view(cx, 0) else { continue }
+        let saved = Chunk.new_sized(cx, 0, 0, 32, Dimension.Overworld)
+        for i in 0..2u64 {
+            saved.sections[i].blocks = c.sections[i].blocks.clone()
+            saved.sections[i].non_air_count = c.sections[i].non_air_count
+        }
+        e.store_chunk(mut saved)
+        again.queue_chunk(saved)
+        again.set_sources(cx, 0, SkySources.from_chunk(saved, again.tables))
+        again.add_sections(saved)
+        again.set_enabled(cx, 0, true)
+        assert again.run(map) == 0
+        assert saved.get_light(LIGHT_SKY, 3, 31, 3) == e.level(true, cx * 16 + 3, 31, 3)
+    }
+    assert lt_wrong(map, again) == 0
+    // Edits after a load go on from the loaded light.
+    lt_set(mut map, mut again, 15, 20, 8, 4)
+    lt_set(mut map, mut again, 16, 5, 8, 0)
+    let _ = again.run(map)
+    assert lt_wrong(map, again) == 0
+}
+
+test "light reports the sections it changed" {
+    let map = ChunkMap.new_with_height(Dimension.Overworld, 0, 32)
+    let _ = map.add_ticket(0, 0)
+    let _ = map.add_ticket(1, 0)
+    for x in 0..32i32 {
+        for z in 0..16i32 { let _ = lt_put(mut map, x, 0, z, 1) }
+    }
+    let e = LightEngine.new(0, 32, true, lt_light()?)
+    lt_first_light(map, mut e)
+    let got: Vec<LightChange> = []
+    e.take_changes(mut got)
+    assert got.len() > 0
+    got.clear()
+    // Light 7 from the middle of a section stays inside it.
+    lt_set(mut map, mut e, 8, 8, 8, 5)
+    let _ = e.run(map)
+    e.take_changes(mut got)
+    assert got.contains(LightChange { x: 0, z: 0, y: 0, sky: false })
+    assert !got.contains(LightChange { x: 1, z: 0, y: 0, sky: false })
+    got.clear()
+    // At the border it reaches the next chunk.
+    lt_set(mut map, mut e, 15, 8, 8, 4)
+    let _ = e.run(map)
+    e.take_changes(mut got)
+    assert got.contains(LightChange { x: 1, z: 0, y: 0, sky: false })
+    got.clear()
+    e.take_changes(mut got)
+    assert got.len() == 0
+}
+
+test "a chunk that goes leaves nothing behind" {
+    let s: u64 = 3
+    let map = lt_random_world(mut s, 800)
+    let e = LightEngine.new(0, 32, true, lt_light()?)
+    for _ in 0..3u64 {
+        lt_first_light(map, mut e)
+        assert lt_wrong(map, e) == 0
+        for cx in 0..2i32 {
+            e.set_enabled(cx, 0, false)
+            for y in 0..2i32 { e.set_section_empty(cx, y, 0, true) }
+            e.remove_chunk(cx, 0)
+        }
+        let _ = e.run(map)
+        assert e.index.len() == 0
+        assert e.free_slots.len() == e.slot_info.len()
+        assert e.level(false, 4, 4, 4) == 0 && e.level(true, 4, 4, 4) == 15
+        assert !e.enabled(0, 0)
+    }
+}
+
+test "light checks come back in the order of vanilla's hash set" {
+    let s = light_checks_new()
+    let seed: u64 = 7
+    let model: Vec<u64> = []
+    for i in 0..1500u64 {
+        let k = if i == 3 { 0 } else { lt_next(mut seed) }
+        assert light_checks_add(mut s, k) == !model.contains(k)
+        if !model.contains(k) { model.push(k) }
+        assert !light_checks_add(mut s, k)
+    }
+    let out: Vec<u64> = []
+    light_checks_drain(mut s, mut out)
+    assert out.len() == model.len() && out[0] == 0
+    out.sort()
+    model.sort()
+    assert out == model
+    assert light_checks_add(mut s, 5) && light_checks_add(mut s, 0)
+    light_checks_drain(mut s, mut out)
+    assert out.len() == 2
+}
+
+test "steady chunk traffic makes few allocations" {
+    let w = bl_chunk({ x, y, z => bl_hills(x, y, z) })
+    let e = LightEngine.new(-64, 384, true, bl_light())
+    for cx in 0..12i32 { let _ = bl_row(mut e, w, cx) }
+    let before = std.perf.heap_allocs()
+    for cx in 12..20i32 { let _ = bl_row(mut e, w, cx) }
+    let each = (std.perf.heap_allocs() - before) / 8
+    assert each < 40
+}

@@ -1,0 +1,694 @@
+// Ported from Calcite (MIT) and Mojang vanilla 26.4.1 world/ticks.
+namespace mcticket
+
+/// Pack two chunk coordinates into a long as `ChunkPos.pack` does.
+pub fn pack_chunk(x: i32, z: i32) -> i64 {
+    (x.to_i64() & 0xFFFFFFFFi64) | ((z.to_i64() & 0xFFFFFFFFi64) << 32)
+}
+
+/// Chunk `x` of a packed chunk position.
+pub fn unpack_chunk_x(k: i64) -> i32 {
+    k.to_i32()
+}
+
+/// Chunk `z` of a packed chunk position.
+pub fn unpack_chunk_z(k: i64) -> i32 {
+    (k >> 32).to_i32()
+}
+
+/// `TickPriority.byValue`: priorities past either end clamp to -3 or 3.
+pub fn clamp_priority(v: i32) -> i32 {
+    let lo = if v < -3 { -3 } else { v }
+    if lo > 3 { 3 } else { lo }
+}
+
+/// A block or fluid tick waiting in a save, vanilla's `SavedTick`.
+@derive(Copy, Eq)
+pub struct SavedTick {
+    pub kind: u32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub delay: i32
+    pub priority: i32
+}
+
+/// A scheduled block or fluid tick, vanilla's `ScheduledTick`.
+@derive(Copy, Eq)
+pub struct ScheduledTick {
+    pub kind: u32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub trigger: i64
+    pub priority: i32
+    pub sub: i64
+}
+
+impl std.Ord for ScheduledTick {
+    fn cmp(a: ScheduledTick, b: ScheduledTick) -> Ordering {
+        if a.trigger != b.trigger { return a.trigger.cmp(b.trigger) }
+        if a.priority != b.priority { return a.priority.cmp(b.priority) }
+        a.sub.cmp(b.sub)
+    }
+    fn unordered(a: ScheduledTick) -> bool {
+        let _ = a
+        false
+    }
+}
+
+pub fn ScheduledTick.saved(t: ScheduledTick, game_time: i64) -> SavedTick {
+    SavedTick {
+        kind: t.kind,
+        x: t.x,
+        y: t.y,
+        z: t.z,
+        delay: t.trigger.wrapping_sub(game_time).to_i32(),
+        priority: t.priority,
+    }
+}
+
+/// Due chunk wrapper for the drain queue: compared by priority then sub-tick order.
+@derive(Copy, Eq)
+struct Due {
+    priority: i32
+    sub: i64
+    chunk: i64
+}
+
+impl std.Ord for Due {
+    fn cmp(a: Due, b: Due) -> Ordering {
+        if a.priority != b.priority { return a.priority.cmp(b.priority) }
+        a.sub.cmp(b.sub)
+    }
+    fn unordered(a: Due) -> bool {
+        let _ = a
+        false
+    }
+}
+
+/// A block/fluid position identity for `LevelChunkTicks.ticksPerPosition`.
+@derive(Copy, Eq)
+struct Place {
+    kind: u32
+    x: i32
+    y: i32
+    z: i32
+}
+
+const PLACE_EMPTY: u32 = 255
+const PLACE_TOMB: u32 = 254
+
+pub struct PlaceSet {
+    slots: Vec<Place>
+    filled: u64
+    live: u64
+}
+
+fn place_hash(kind: u32, x: i32, y: i32, z: i32) -> u64 {
+    let h = kind.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    let h = h ^ x.to_u64().wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64)
+    let h = h ^ y.to_u64().wrapping_mul(0x1656_67B1_9E37_79F9u64)
+    let h = h ^ z.to_u64().wrapping_mul(0x85EB_CA77_C2B2_AE63u64)
+    h ^ (h >> 29)
+}
+
+pub fn PlaceSet.new() -> PlaceSet {
+    let slots: Vec<Place> = Vec.with_capacity(8)
+    for _ in 0..8 {
+        slots.push(Place { kind: PLACE_EMPTY, x: 0, y: 0, z: 0 })
+    }
+    PlaceSet { slots: slots, filled: 0, live: 0 }
+}
+
+pub fn PlaceSet.clear(mut ps: PlaceSet) {
+    let i: u64 = 0
+    while i < ps.slots.len() {
+        ps.slots[i] = Place { kind: PLACE_EMPTY, x: 0, y: 0, z: 0 }
+        i += 1
+    }
+    ps.filled = 0
+    ps.live = 0
+}
+
+pub fn PlaceSet.rehash(mut ps: PlaceSet, n: u64) {
+    let fresh: Vec<Place> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        fresh.push(Place { kind: PLACE_EMPTY, x: 0, y: 0, z: 0 })
+        i += 1
+    }
+    let mask = n - 1
+    for s in ps.slots {
+        if s.kind != PLACE_EMPTY && s.kind != PLACE_TOMB {
+            let p = place_hash(s.kind, s.x, s.y, s.z) & mask
+            while fresh[p].kind != PLACE_EMPTY {
+                p = (p + 1) & mask
+            }
+            fresh[p] = s
+        }
+    }
+    ps.slots = fresh
+    ps.filled = ps.live
+}
+
+pub fn PlaceSet.contains(ps: PlaceSet, kind: u32, x: i32, y: i32, z: i32) -> bool {
+    let n = ps.slots.len()
+    let mask = n - 1
+    let p = place_hash(kind, x, y, z) & mask
+    let steps: u64 = 0
+    while steps < n {
+        let s = ps.slots[p]
+        if s.kind == PLACE_EMPTY {
+            return false
+        }
+        if s.kind == kind && s.x == x && s.y == y && s.z == z {
+            return true
+        }
+        p = (p + 1) & mask
+        steps += 1
+    }
+    false
+}
+
+pub fn PlaceSet.insert(mut ps: PlaceSet, kind: u32, x: i32, y: i32, z: i32) -> bool {
+    if (ps.filled + 1) * 4 >= ps.slots.len() * 3 {
+        ps.rehash(ps.slots.len() * 2)
+    }
+    let mask = ps.slots.len() - 1
+    let p = place_hash(kind, x, y, z) & mask
+    let first_tomb = u64.MAX
+    loop {
+        let s = ps.slots[p]
+        if s.kind == PLACE_EMPTY {
+            let target = if first_tomb != u64.MAX { first_tomb } else { p }
+            if first_tomb == u64.MAX {
+                ps.filled += 1
+            }
+            ps.slots[target] = Place { kind: kind, x: x, y: y, z: z }
+            ps.live += 1
+            return true
+        }
+        if s.kind == PLACE_TOMB && first_tomb == u64.MAX {
+            first_tomb = p
+        } else if s.kind == kind && s.x == x && s.y == y && s.z == z {
+            return false
+        }
+        p = (p + 1) & mask
+    }
+}
+
+pub fn PlaceSet.remove(mut ps: PlaceSet, kind: u32, x: i32, y: i32, z: i32) {
+    let n = ps.slots.len()
+    let mask = n - 1
+    let p = place_hash(kind, x, y, z) & mask
+    let steps: u64 = 0
+    while steps < n {
+        let s = ps.slots[p]
+        if s.kind == PLACE_EMPTY {
+            return
+        }
+        if s.kind == kind && s.x == x && s.y == y && s.z == z {
+            ps.slots[p] = Place { kind: PLACE_TOMB, x: 0, y: 0, z: 0 }
+            ps.live -= 1
+            return
+        }
+        p = (p + 1) & mask
+        steps += 1
+    }
+}
+
+/// A chunk's scheduled ticks of one kind, vanilla's `LevelChunkTicks`.
+pub struct ChunkTicks {
+    pub queue: Heap<ScheduledTick>
+    pub pending: Vec<SavedTick>
+    places: PlaceSet
+}
+
+pub fn ChunkTicks.new() -> ChunkTicks {
+    ChunkTicks { queue: Heap.new(), pending: Vec.new(), places: PlaceSet.new() }
+}
+
+pub fn ChunkTicks.saved(move saved: Vec<SavedTick>) -> ChunkTicks {
+    let ct = ChunkTicks.new()
+    for s in saved {
+        let _ = ct.places.insert(s.kind, s.x, s.y, s.z)
+        ct.pending.push(s)
+    }
+    ct
+}
+
+pub fn ChunkTicks.peek(ct: ChunkTicks) -> Option<ScheduledTick> {
+    ct.queue.peek()
+}
+
+pub fn ChunkTicks.has(ct: ChunkTicks, kind: u32, x: i32, y: i32, z: i32) -> bool {
+    ct.places.contains(kind, x, y, z)
+}
+
+pub fn ChunkTicks.count(ct: ChunkTicks) -> u64 {
+    ct.queue.len() + ct.pending.len()
+}
+
+/// Schedule `tick` if its block/kind has none; returns (accepted, became first).
+pub fn ChunkTicks.schedule_checked(mut ct: ChunkTicks, tick: ScheduledTick) -> (bool, bool) {
+    if !ct.places.insert(tick.kind, tick.x, tick.y, tick.z) {
+        return (false, false)
+    }
+    ct.queue.push(tick)
+    (true, ct.queue.peek() == .Some(tick))
+}
+
+/// Schedule `tick` if its block/kind has none; whether it became the chunk's first.
+pub fn ChunkTicks.schedule(mut ct: ChunkTicks, tick: ScheduledTick) -> bool {
+    let (_, became) = ChunkTicks.schedule_checked(mut ct, tick)
+    became
+}
+
+fn ct_push_first(mut ct: ChunkTicks, tick: ScheduledTick) -> bool {
+    ct.queue.push(tick)
+    ct.queue.peek() == .Some(tick)
+}
+
+fn ct_poll(mut ct: ChunkTicks) -> Option<ScheduledTick> {
+    let popped = ct.queue.pop()
+    if popped is .Some(t) {
+        ct.places.remove(t.kind, t.x, t.y, t.z)
+        return .Some(t)
+    }
+    .None
+}
+
+/// Its ticks as they are saved at `game_time`: pending first, then queue ticks sorted by sub.
+pub fn ChunkTicks.pack(ct: ChunkTicks, game_time: i64) -> Vec<SavedTick> {
+    let out: Vec<SavedTick> = Vec.with_capacity(ct.count())
+    for s in ct.pending {
+        out.push(s)
+    }
+    let ticks: Vec<ScheduledTick> = Vec.with_capacity(ct.queue.len())
+    let order: Vec<(i64, u64)> = Vec.with_capacity(ct.queue.len())
+    for t in ct.queue.arr {
+        order.push((t.sub, ticks.len()))
+        ticks.push(t)
+    }
+    order.sort()
+    for p in order {
+        out.push(ScheduledTick.saved(ticks[p.1], game_time))
+    }
+    out
+}
+
+/// A level's scheduled ticks of one kind, vanilla's `LevelTicks`.
+pub struct LevelTicks {
+    ct_list: Vec<ChunkTicks>
+    ct_keys: Vec<i64>
+    ct_map: LongMap<u64>
+    pub next_tick: LongMap<i64>
+}
+
+pub fn LevelTicks.new() -> LevelTicks {
+    LevelTicks { ct_list: Vec.new(), ct_keys: Vec.new(), ct_map: LongMap.new(16), next_tick: LongMap.new(16) }
+}
+
+fn ct_slot(lt: LevelTicks, chunk: i64) -> Option<u64> {
+    lt.ct_map.get_cloned(chunk)
+}
+
+pub fn LevelTicks.has_container(lt: LevelTicks, chunk: i64) -> bool {
+    ct_slot(lt, chunk).is_some()
+}
+
+fn note_tick_next(mut lt: LevelTicks, container: i64, tick: ScheduledTick) {
+    let _ = container
+    let ck = pack_chunk(tick.x >> 4, tick.z >> 4)
+    lt.next_tick.insert(ck, tick.trigger)
+}
+
+/// `addContainer`: replace or add the chunk's container; tell its first tick's time.
+pub fn LevelTicks.add_container(mut lt: LevelTicks, chunk: i64, move ticks: ChunkTicks) {
+    let first = ticks.peek()
+    if ct_slot(lt, chunk) is .Some(slot) {
+        lt.ct_list[slot] = ticks
+    } else {
+        let slot = lt.ct_list.len()
+        lt.ct_list.push(ticks)
+        lt.ct_keys.push(chunk)
+        lt.ct_map.insert(chunk, slot)
+    }
+    if first is .Some(t) {
+        lt.next_tick.insert(chunk, t.trigger)
+    }
+}
+
+/// `removeContainer`: take out the chunk's container, if any.
+pub fn LevelTicks.remove_container(mut lt: LevelTicks, chunk: i64) -> Option<ChunkTicks> {
+    let .Some(slot) = ct_slot(lt, chunk) else {
+        let _ = lt.next_tick.remove(chunk)
+        return .None
+    }
+    let removed = lt.ct_list.remove(slot) ?? ChunkTicks.new()
+    let _ = lt.ct_keys.remove(slot) ?? 0
+    let _ = lt.ct_map.remove(chunk)
+    for i in slot..lt.ct_keys.len() {
+        lt.ct_map.insert(lt.ct_keys[i], i)
+    }
+    let _ = lt.next_tick.remove(chunk)
+    .Some(removed)
+}
+
+/// `schedule`: schedule `tick` in its chunk's container, if loaded; whether accepted.
+pub fn LevelTicks.schedule(mut lt: LevelTicks, tick: ScheduledTick) -> bool {
+    let chunk = pack_chunk(tick.x >> 4, tick.z >> 4)
+    let .Some(slot) = ct_slot(lt, chunk) else { return false }
+    let (accepted, became) = ChunkTicks.schedule_checked(mut lt.ct_list[slot], tick)
+    if became {
+        note_tick_next(mut lt, chunk, tick)
+    }
+    accepted
+}
+
+/// Schedule `tick` in the container at `chunk` (used by region helpers).
+pub fn LevelTicks.schedule_in_chunk(mut lt: LevelTicks, chunk: i64, tick: ScheduledTick) -> bool {
+    let .Some(slot) = ct_slot(lt, chunk) else { return false }
+    let (accepted, became) = ChunkTicks.schedule_checked(mut lt.ct_list[slot], tick)
+    if became {
+        note_tick_next(mut lt, chunk, tick)
+    }
+    accepted
+}
+
+/// `unpack`: turn the chunk's saved ticks into scheduled ticks at `game_time`.
+pub fn LevelTicks.unpack(mut lt: LevelTicks, chunk: i64, game_time: i64) {
+    let .Some(slot) = ct_slot(lt, chunk) else { return }
+    let saved = std.mem.take(mut lt.ct_list[slot].pending)
+    if saved.is_empty() {
+        return
+    }
+    let n = saved.len()
+    let sub = 0i64 - n.to_i64()
+    let sub = sub
+    for s in saved {
+        let tick = ScheduledTick {
+            kind: s.kind,
+            x: s.x,
+            y: s.y,
+            z: s.z,
+            trigger: game_time.wrapping_add(s.delay.to_i64()),
+            priority: s.priority,
+            sub: sub,
+        }
+        sub += 1
+        let became = ct_push_first(mut lt.ct_list[slot], tick)
+        if became {
+            note_tick_next(mut lt, chunk, tick)
+        }
+    }
+}
+
+/// Loads saved ticks into a chunk container and unpacks them at `game_time`.
+pub fn LevelTicks.load_saved(mut lt: LevelTicks, chunk: i64, move saved: Vec<SavedTick>, game_time: i64) {
+    LevelTicks.add_container(mut lt, chunk, ChunkTicks.saved(saved))
+    LevelTicks.unpack(mut lt, chunk, game_time)
+}
+
+/// Schedules `tick` at `chunk` from `saved` at `game_time` (saved ticks are already in the
+/// container's pending list; this is the API spelling of `unpack`).
+pub fn LevelTicks.pack(lt: LevelTicks, chunk: i64, game_time: i64) -> Option<Vec<SavedTick>> {
+    let .Some(slot) = ct_slot(lt, chunk) else { return .None }
+    .Some(ChunkTicks.pack(lt.ct_list[slot], game_time))
+}
+
+pub fn LevelTicks.has(lt: LevelTicks, kind: u32, x: i32, y: i32, z: i32) -> bool {
+    let chunk = pack_chunk(x >> 4, z >> 4)
+    let .Some(slot) = ct_slot(lt, chunk) else { return false }
+    ChunkTicks.has(lt.ct_list[slot], kind, x, y, z)
+}
+
+pub fn LevelTicks.count(lt: LevelTicks) -> u64 {
+    let n: u64 = 0
+    for i in 0..lt.ct_list.len() {
+        n += ChunkTicks.count(lt.ct_list[i])
+    }
+    n
+}
+
+pub fn LevelTicks.count_in(lt: LevelTicks, chunk: i64) -> u64 {
+    let .Some(slot) = ct_slot(lt, chunk) else { return 0 }
+    ChunkTicks.count(lt.ct_list[slot])
+}
+
+/// The ticks scheduled in the chunk at `chunk`, in the chunk heap's array order.
+pub fn LevelTicks.scheduled(lt: LevelTicks, chunk: i64) -> Vec<ScheduledTick> {
+    let out: Vec<ScheduledTick> = Vec.new()
+    let .Some(slot) = ct_slot(lt, chunk) else { return out }
+    for t in lt.ct_list[slot].queue.arr {
+        out.push(t)
+    }
+    out
+}
+
+/// `nextTickForContainer` in fastutil order, each chunk with its next time.
+pub fn LevelTicks.next_ticks(lt: LevelTicks) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.with_capacity(lt.next_tick.len())
+    for k in lt.next_tick.keys_order() {
+        let at = lt.next_tick.get_cloned(k) ?? 0
+        out.push((k, at))
+    }
+    out
+}
+
+fn poll_at(mut lt: LevelTicks, slot: u64) -> Option<ScheduledTick> {
+    ct_poll(mut lt.ct_list[slot])
+}
+
+fn peek_at(lt: LevelTicks, slot: u64) -> Option<ScheduledTick> {
+    lt.ct_list[slot].queue.peek()
+}
+
+// `sortContainersToTick`: scan nextTickForContainer in fastutil order, updating later times,
+// removing entries whose chunk has no first tick or that tick now, and queueing containers.
+fn sort_due(mut lt: LevelTicks, time: i64, ticking: LongMap<u8>, mut queue: Heap<Due>) {
+    if lt.next_tick.is_empty() {
+        return
+    }
+    let keys = lt.next_tick.keys_order()
+    let marks = Vec.filled(keys.len(), false)
+    let due_pri = Vec.filled(keys.len(), 0i32)
+    let due_sub = Vec.filled(keys.len(), 0i64)
+    let due_has = Vec.filled(keys.len(), false)
+    let later_keys: Vec<i64> = Vec.new()
+    let later_at: Vec<i64> = Vec.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let at = lt.next_tick.get_cloned(k) ?? i64.MAX
+        if at > time {
+            continue
+        }
+        if ct_slot(lt, k) is .Some(slot) {
+            let first = peek_at(lt, slot)
+            if first is .Some(t) {
+                if t.trigger > time {
+                    later_keys.push(k)
+                    later_at.push(t.trigger)
+                } else if ticking.contains(k) {
+                    marks[i] = true
+                    due_has[i] = true
+                    due_pri[i] = t.priority
+                    due_sub[i] = t.sub
+                }
+            } else {
+                marks[i] = true
+            }
+        } else {
+            marks[i] = true
+        }
+    }
+    for i in 0..later_keys.len() {
+        lt.next_tick.insert(later_keys[i], later_at[i])
+    }
+    let order = lt.next_tick.remove_marked(marks)
+    for oi in order {
+        if marks[oi] && due_has[oi] {
+            queue.push(Due { priority: due_pri[oi], sub: due_sub[oi], chunk: keys[oi] })
+        }
+    }
+}
+
+/// `collect`: take out ticks due at `time`, at most `max`, in vanilla's run order.
+pub fn LevelTicks.collect(mut lt: LevelTicks, time: i64, max: u64, ticking: LongMap<u8>) -> Vec<ScheduledTick> {
+    let run: Vec<ScheduledTick> = Vec.new()
+    let queue: Heap<Due> = Heap.new()
+    sort_due(mut lt, time, ticking, mut queue)
+    if queue.is_empty() {
+        return run
+    }
+    while run.len() < max {
+        let .Some(due) = queue.pop() else { break }
+        let k = due.chunk
+        let .Some(slot) = ct_slot(lt, k) else { break }
+        let first = poll_at(mut lt, slot)
+        if first is .None {
+            break
+        }
+        let first = first ?? ScheduledTick { kind: 0, x: 0, y: 0, z: 0, trigger: 0, priority: 0, sub: 0 }
+        run.push(first)
+        let other = queue.peek()
+        loop {
+            if run.len() >= max {
+                break
+            }
+            let next = peek_at(lt, slot)
+            if next is .None {
+                break
+            }
+            let nt = next ?? first
+            if nt.trigger > time {
+                break
+            }
+            if other is .Some(o) {
+                if nt.priority > o.priority || (nt.priority == o.priority && nt.sub > o.sub) {
+                    break
+                }
+            }
+            let _ = poll_at(mut lt, slot)
+            run.push(nt)
+        }
+        if peek_at(lt, slot) is .Some(nxt) {
+            if nxt.trigger <= time && run.len() < max {
+                queue.push(Due { priority: nxt.priority, sub: nxt.sub, chunk: k })
+            } else {
+                note_tick_next(mut lt, k, nxt)
+            }
+        }
+    }
+    // `rescheduleLeftoverContainers`, in the heap array order.
+    for i in 0..queue.arr.len() {
+        let due = queue.arr[i]
+        let k = due.chunk
+        if ct_slot(lt, k) is .Some(slot) {
+            if peek_at(lt, slot) is .Some(first) {
+                note_tick_next(mut lt, k, first)
+            }
+        }
+    }
+    run
+}
+
+/// Collect and run (vanilla `LevelTicks.tick`): returns the ticks that ran.
+pub fn LevelTicks.tick(mut lt: LevelTicks, time: i64, max: u64, ticking: LongMap<u8>) -> Vec<ScheduledTick> {
+    lt.collect(time, max, ticking)
+}
+
+/// The ticks scheduled inside the box `min`..`max`, in chunk x then z order, queue array order.
+pub fn LevelTicks.ticks_in(lt: LevelTicks, min: (i32, i32, i32), max: (i32, i32, i32)) -> Vec<ScheduledTick> {
+    let out: Vec<ScheduledTick> = Vec.new()
+    let x0 = min.0 >> 4
+    let z0 = min.2 >> 4
+    let x1 = max.0 >> 4
+    let z1 = max.2 >> 4
+    for cx in x0..=x1 {
+        for cz in z0..=z1 {
+            let k = pack_chunk(cx, cz)
+            if ct_slot(lt, k) is .Some(slot) {
+                for t in lt.ct_list[slot].queue.arr {
+                    if t.x >= min.0 && t.x <= max.0 && t.y >= min.1 && t.y <= max.1 && t.z >= min.2 && t.z <= max.2 {
+                        out.push(t)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `clearArea`: remove ticks inside `min`..`max` from every chunk container in the area.
+pub fn LevelTicks.clear_area(mut lt: LevelTicks, min: (i32, i32, i32), max: (i32, i32, i32)) {
+    let x0 = min.0 >> 4
+    let z0 = min.2 >> 4
+    let x1 = max.0 >> 4
+    let z1 = max.2 >> 4
+    for cx in x0..=x1 {
+        for cz in z0..=z1 {
+            let k = pack_chunk(cx, cz)
+            let .Some(slot) = ct_slot(lt, k) else { continue }
+            let before = peek_at(lt, slot)
+            ct_clear_in(mut lt.ct_list[slot], min, max)
+            let after = peek_at(lt, slot)
+            if after != before {
+                if after is .Some(t) {
+                    note_tick_next(mut lt, k, t)
+                } else {
+                    let _ = lt.next_tick.remove(k)
+                }
+            }
+        }
+    }
+}
+
+fn ct_clear_in(mut ct: ChunkTicks, min: (i32, i32, i32), max: (i32, i32, i32)) {
+    ct.queue.remove_where {
+        t => {
+            let inside = t.x >= min.0 && t.x <= max.0 && t.y >= min.1 && t.y <= max.1 && t.z >= min.2 && t.z <= max.2
+            inside
+        }
+    }
+    // Places for remaining ticks are removed lazily; rebuild the set from what remains.
+    ct.places.clear()
+    for t in ct.queue.arr {
+        let _ = ct.places.insert(t.kind, t.x, t.y, t.z)
+    }
+    for s in ct.pending {
+        let _ = ct.places.insert(s.kind, s.x, s.y, s.z)
+    }
+}
+
+/// `moved_ticks`: move positions, shift sub orders past the highest of them.
+pub fn moved_ticks(ticks: Vec<ScheduledTick>, dx: i32, dy: i32, dz: i32) -> Vec<ScheduledTick> {
+    let moved: Vec<ScheduledTick> = Vec.new()
+    if ticks.is_empty() {
+        return moved
+    }
+    let low = ticks[0].sub
+    let high = low
+    for t in ticks {
+        if t.sub < low { low = t.sub }
+        if t.sub > high { high = t.sub }
+    }
+    for t in ticks {
+        moved.push(ScheduledTick {
+            kind: t.kind,
+            x: t.x + dx,
+            y: t.y + dy,
+            z: t.z + dz,
+            trigger: t.trigger,
+            priority: t.priority,
+            sub: t.sub.wrapping_sub(low).wrapping_add(high).wrapping_add(1),
+        })
+    }
+    moved
+}
+
+/// Copy ticks inside the box from `source` into this level, moved by `offset`.
+pub fn LevelTicks.copy_area_from(mut lt: LevelTicks, source: LevelTicks, min: (i32, i32, i32), max: (i32, i32, i32), offset: (i32, i32, i32)) {
+    let ticks = source.ticks_in(min, max)
+    if ticks.is_empty() {
+        return
+    }
+    for t in moved_ticks(ticks, offset.0, offset.1, offset.2) {
+        let _ = LevelTicks.schedule(mut lt, t)
+    }
+}
+
+/// Vanilla `willTickThisTick` for a collected batch: whether a tick is in the run list.
+pub fn will_tick_this_tick(run: Vec<ScheduledTick>, kind: u32, x: i32, y: i32, z: i32) -> bool {
+    run_has(run, kind, x, y, z)
+}
+
+pub fn run_has(run: Vec<ScheduledTick>, kind: u32, x: i32, y: i32, z: i32) -> bool {
+    for t in run {
+        if t.kind == kind && t.x == x && t.y == y && t.z == z {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,128 @@
+// Several threads on one store, as in the running server: one puts states, some write, some load.
+namespace mcsave
+
+const PLACES: i32 = 24
+const ROUNDS: i64 = 40
+
+/// What the threads tell each other: the last stamp put at each place, and whether that's all.
+struct Board { put: std.sync.Mutex<Vec<i64>>, over: std.sync.Atomic<u64>, loads: std.sync.Atomic<u64>, wrong: std.sync.Mutex<str> }
+
+fn Board.new() -> Board {
+    Board { put: std.sync.Mutex.new(Vec.filled(PLACES.to_u64(), 0i64)), over: std.sync.Atomic.new(0), loads: std.sync.Atomic.new(0), wrong: std.sync.Mutex.new("") }
+}
+
+fn Board.last(b: Board, i: i32) -> i64 { b.put.with({ mut p => p[i.to_u64()] }) }
+
+fn Board.complain(b: Board, why: str) { b.wrong.with({ mut w => if w.is_empty() { w = why.clone() } }) }
+
+/// The places are in two regions, and near enough to be written together.
+fn spot(i: i32) -> (i32, i32) { (if i % 2 == 0 { 31 - i / 2 % 6 } else { 32 + i / 2 % 6 }, i / 12) }
+
+fn write_until_over(s: view Store, b: Board) needs { std.sys.Fs, std.sys.Clock } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    loop {
+        let over = b.over.load(.Acquire) == 1
+        if s.write_some(mut w, mut lines) { continue }
+        if over && s.waiting() == 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(200000))
+    }
+    if !lines.is_empty() { b.complain(lines[0].message) }
+}
+
+/// A load gives the state put last before it was asked for, or one put meanwhile, whole.
+fn load_until_over(g: Game, s: view Store, b: Board, seed: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let lines: Vec<mcanvil.LogLine> = []
+    let seed = seed
+    while b.over.load(.Acquire) == 0 {
+        let i = (next_random(mut seed) % PLACES.to_u64()).to_i32()
+        let (x, z) = spot(i)
+        let before = b.last(i)
+        match (try thread_stamp(g, s, x, z, mut lines)) {
+            .Ok(got) => {
+                // The one who puts says so afterwards.
+                let after = b.last(i) + 1
+                if got < before || got > after { b.complain("$x $z: $got was loaded, but $before had been put and at most $after") }
+            },
+            .Err(e) => b.complain(e.why),
+        }
+        let _ = b.loads.fetch_add(1, .Relaxed)
+    }
+    if !lines.is_empty() { b.complain(lines[0].message) }
+}
+
+fn thread_chunk(x: i32, z: i32, stamp: i64) -> ChunkSave {
+    let c = tiny(x, stamp)
+    c.chunk.z = z
+    c.rest.z = z
+    c
+}
+
+fn thread_stamp(g: Game, s: view Store, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let w = Worker.new()
+    match move s.load_chunk(mut w, g.d, g.facts.tables(), 0, x, z, mut lines) {
+        .Missing => 0,
+        .Found(c) => {
+            let stamp = c.rest.inhabited_time
+            let want = nbt_of(s.names, mut w, thread_chunk(x, z, stamp))?
+            let diff = difference(.Compound(want), .Compound(nbt_of(s.names, mut w, again(g, c))?), "")
+            if diff != "" { fail bad("$x $z with stamp $stamp: $diff") }
+            stamp
+        },
+        .Damaged { why } | .Refused { why } => fail bad("$x $z: $why"),
+    }
+}
+
+fn all_at_once(g: Game, s: view Store, format: Format) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { TestFailed } {
+    let b = Board.new()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..3 { tasks.push_linear(fork { write_until_over(s, b) }) }
+        for i in 0..3u64 { tasks.push_linear(fork { load_until_over(g, s, b, i * 77 + 5) }) }
+        for stamp in 1..=ROUNDS {
+            for i in 0..PLACES {
+                let (x, z) = spot(i)
+                s.put_chunk(0, thread_chunk(x, z, stamp))
+                b.put.with({ mut p => p[i.to_u64()] = stamp })
+            }
+            std.sys.Clock.sleep(std.time.nanos(500000 * (stamp % 5).cast_unsigned()))
+        }
+        b.over.store(1, .Release)
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    let wrong = b.wrong.with({ mut w => w.clone() })
+    let loads = b.loads.load(.Relaxed)
+    Board.end(move b)
+    if wrong != "" { fail bad(wrong) }
+    assert s.waiting() == 0
+    dbg("mcsave threads, ${if format == .Vanilla { "vanilla's" } else { "compact" }} format: $loads loads while ${ROUNDS * PLACES.to_i64()} states were put, by 3 loading and 3 writing threads")
+    assert loads > 50
+}
+
+fn Board.end(move b: Board) {
+    let Board { put, over: _, loads: _, wrong } = move b
+    let _ = std.sync.Mutex.into_inner(move put)
+    let _ = std.sync.Mutex.into_inner(move wrong)
+}
+
+fn many_threads(format: Format) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    let options = StoreOptions { format, sync: false }
+    std.r#test.with_temp_dir("mcsave-threads", { dir =>
+        with_store(g, dir, options, { s =>
+            all_at_once(g, s, format)?
+        })?
+        with_store(g, dir, options, { s =>
+            let lines: Vec<mcanvil.LogLine> = []
+            for i in 0..PLACES {
+                let (x, z) = spot(i)
+                let got = thread_stamp(g, s, x, z, mut lines)?
+                if got != ROUNDS { fail bad("$x $z has $got on the disk, not $ROUNDS") }
+            }
+            assert lines.is_empty()
+        })?
+    })?
+}
+
+test "many threads on one store, vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { many_threads(.Vanilla)? } }
+test "many threads on one store, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { many_threads(.Compact)? } }

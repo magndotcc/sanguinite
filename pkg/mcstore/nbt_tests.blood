@@ -1,0 +1,212 @@
+// Vanilla chunk NBT through mcstore and back: nothing may change.
+namespace mcstore
+
+/// Everything one file needs, as a region or packed world would hold it.
+struct Trip {
+    enc: Encoder,
+    dec: Decoder,
+    packer: Packer,
+    payload: std.bytes.Bytes,
+    record: std.bytes.Bytes,
+    plain: Vec<u8>,
+}
+
+fn Trip.new() -> Trip {
+    Trip {
+        enc: Encoder.new(), dec: Decoder.new(), packer: Packer.new(), payload: std.bytes.Bytes.new(),
+        record: std.bytes.Bytes.new(), plain: Vec.new(),
+    }
+}
+
+/// Encodes, compresses, checks, decompresses and decodes a chunk.
+fn Trip.run<N: NameLookup>(mut t: Trip, c: StoredChunk, names: N) -> StoredChunk fails { StoreError } {
+    t.enc.encode_into(c, names, mut t.payload)?
+    t.packer.pack(t.payload.view_of(), c.saved_at, mut t.record)?
+    let _ = t.packer.unpack(t.record.view_of(), mut t.plain, c.chunk.x, c.chunk.z)?
+    t.dec.decode_any(t.plain.view_of(), names, t.enc.table, .Some((c.chunk.x, c.chunk.z)))?
+}
+
+/// Why the game does not get `c`, or "". The chunk is taken as one of this version.
+fn strict_problem<N: NameLookup>(c: StoredChunk, names: KeepNames<N>) -> str fails { StoreError } {
+    let now = c.clone()
+    now.data_version = mcanvil.DATA_VERSION
+    let e = Encoder.new()
+    let payload = e.encode(now, names)?
+    let d = Decoder.new()
+    try { let _ = d.decode(payload, names.game, e.table, .None)?; "" } catch { e => "${word(e.kind)} ${e.detail}" }
+}
+
+/// A string, or the first of a list of strings.
+fn text_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .Str(s) => s.clone(),
+            .List(items) => if items.len() == 0 { "" } else { match items[0] { .Str(s) => s.clone(), _ => "" } },
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn number_of(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => (std.json.encode(x).parse_i64() ?? 0),
+        .None => 0,
+    }
+}
+
+/// Imports, stores, loads and exports a chunk. Returns the export, and the stored chunk.
+fn there_and_back(mut t: Trip, root: mcnbt.Compound, mut names: KeepNames<DataNames>, shape: WorldShape) -> (mcnbt.Compound, StoredChunk) fails { StoreError } {
+    let c = from_nbt(root, mut names, shape, (root.get_int("xPos") ?? 0, root.get_int("zPos") ?? 0))?
+    let back = t.run(c, names)?
+    let what = difference(c, back)
+    if what != "" {
+        fail StoreError.new(.CorruptPayload, "the stored chunk differs in $what")
+    }
+    (to_nbt(back, names)?, back)
+}
+
+/// Every recorded `chunk_nbt` input, and all NBT vanilla wrote for them. The first set spells the
+/// key `Status`, which 26.4.1 does not read, so vanilla answered nothing there; the second is the
+/// same with `status`; the third was recorded for the current format from the start.
+/// False, with a message, when this machine lacks the recorded answers.
+priv fn check_goldens() -> bool needs { std.sys.Env, std.sys.Fs } fails { StoreError, std.sys.IoError, std.Malformed, std.json.Bad, mcnbt.Error } {
+    let .Some(known) = load_names() else { return false }
+    let names = KeepNames.new(move known)
+    let .Some(dir) = std.sys.Env.var_non_empty("BMC_GOLDENS") else {
+        dbg("skipped: set BMC_GOLDENS to the goldens directory")
+        return false
+    }
+    let t = Trip.new()
+    for (file, cases, answers) in [
+        ("$dir/chunk_nbt.jsonl", 265u64, 0u64), ("${fixture_dir()}/chunk_nbt_status.jsonl", 265, 217),
+        ("$dir/chunk_nbt_current.jsonl", 488, 336),
+    ] {
+        let total: u64 = 0
+        let passed: u64 = 0
+        let modelled: u64 = 0
+        let written: u64 = 0
+        let exact_bytes: u64 = 0
+        let clean: u64 = 0
+        let wrongly_given: u64 = 0
+        let wrongly_refused: u64 = 0
+        let silent: u64 = 0
+        for line in std.sys.Fs.read_text(file)?.lines() {
+            if line.is_empty() { continue }
+            total += 1
+            let v = std.json.Value.parse(line)?
+            let .Some(input) = v.get_view("input") else { continue }
+            let shape = WorldShape {
+                dimension: .Overworld, min_section: (number_of(input, "min_y") / 16).to_i32(),
+                sections: number_of(input, "sections").to_u64(),
+            }
+            let root = mcnbt.parse_compound_budget(text_of(input, "snbt"), 1 << 40)?
+            let result: Option<(mcnbt.Compound, StoredChunk)> = try { .Some(there_and_back(mut t, root, mut names, shape)?) } catch { e => {
+                dbg("FAILED ${text_of(v, "id")}: ${e.detail}")
+                .None
+            } }
+            let .Some((out, stored)) = result else { continue }
+            if same_tag(.Compound(out), .Compound(root.clone())) {
+                passed += 1
+            } else {
+                dbg("DIFFERENT ${text_of(v, "id")}")
+            }
+            if stored.exact.len() == 0 { modelled += 1 }
+            // What vanilla wrote for this chunk, byte for byte.
+            let vanilla = std.enc.hex_decode_vec(text_of(v, "out"))?
+            let r = std.bytes.Reader.new(vanilla)
+            let logged = r.u32_be() ?? 0
+            for _ in 0..logged {
+                let _ = r.u8()
+                let _ = r.skip((r.u32_be() ?? 0).to_u64())
+            }
+            let outcome = r.u8() ?? 0
+            let want: [u8] = if outcome == 1 { r.take((r.u32_be() ?? 0).to_u64()) ?? [] } else { [] }
+            // The game gets a chunk only if vanilla reads it without an error. It is also refused
+            // where vanilla puts something else in a palette and says nothing: an unknown property
+            // or value, for example, which saving would lose.
+            if answers != 0 {
+                let why = strict_problem(stored, names)?
+                if why == "" && (outcome != 1 || logged != 0) {
+                    dbg("GIVEN ${text_of(v, "id")}: vanilla $outcome with $logged lines")
+                    wrongly_given += 1
+                }
+                if why != "" && outcome == 1 && logged == 0 {
+                    let saved = mcnbt.read_named(want, 1 << 40)?
+                    let changed = false
+                    if saved.tag.as_compound() is .Some(s) {
+                        for key in ["sections", "UpgradeData"] {
+                            if s.get(key) is .Some(a) && root.get(key) is .Some(b) && !same_tag(a, b) { changed = true }
+                        }
+                    }
+                    if !changed { dbg("REFUSED ${text_of(v, "id")}: $why") }
+                    if changed { silent += 1 } else { wrongly_refused += 1 }
+                }
+            }
+            if outcome != 1 { continue }
+            written += 1
+            let given = mcnbt.read_named(want, 1 << 40)?
+            let .Some(compound) = given.tag.as_compound() else { continue }
+            let (again, kept) = there_and_back(mut t, compound, mut names, shape)?
+            let bytes = std.bytes.Bytes.new()
+            mcnbt.write_file(.Compound(move again), mcnbt.WriteOptions { java_order: true }, mut bytes)?
+            if std.slice.eq(bytes.view_of(), want) { exact_bytes += 1 } else { dbg("BYTES ${text_of(v, "id")}") }
+            if kept.exact.len() == 0 { clean += 1 }
+        }
+        dbg("$file: $passed/$total identical ($modelled without `exact`); vanilla's own output: $exact_bytes/$written byte for byte ($clean without `exact`); refused where vanilla changes blocks silently: $silent")
+        assert wrongly_given == 0 && wrongly_refused == 0 && (silent > 5) == (answers != 0)
+        assert total == cases && passed == total
+        assert written == answers && exact_bytes == written
+    }
+    true
+}
+
+test "chunk_nbt goldens: identical NBT after a trip through mcstore" {
+    provide { std.sys.Host } {
+        let there = has_fixtures() && std.sys.Env.var_non_empty("BMC_GOLDENS") is .Some(_)
+        assert check_goldens()? == there
+    }
+}
+
+/// False, with a message, when this machine lacks the recorded answers.
+priv fn check_generated() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, mcnbt.Error } {
+    let .Some(known) = load_names() else { return false }
+    let names = KeepNames.new(move known)
+    for (file, dimension, min_section, sections) in [
+        ("overworld", mcworld.Dimension.Overworld, -4i32, 24u64), ("nether", mcworld.Dimension.Nether, 0i32, 16u64),
+        ("end", mcworld.Dimension.End, 0i32, 16u64),
+    ] {
+        let chunks = split_nbts(std.sys.Fs.read("${fixture_dir()}/${file}_64.nbts")?)
+        let t = Trip.new()
+        let same: u64 = 0
+        let clean: u64 = 0
+        let stored: u64 = 0
+        let payload: u64 = 0
+        for data in chunks {
+            let given = mcnbt.read_named(data, 1 << 40)?
+            let .Some(root) = given.tag.as_compound() else { continue }
+            let (out, kept) = there_and_back(mut t, root, mut names, WorldShape { dimension, min_section, sections }) catch { e => {
+                dbg("$file ${e.chunk_x} ${e.chunk_z}: ${e.detail}")
+                continue
+            } }
+            stored += t.record.len()
+            payload += t.payload.len()
+            let bytes = std.bytes.Bytes.new()
+            mcnbt.write_file(.Compound(move out), mcnbt.WriteOptions { java_order: true }, mut bytes)?
+            if std.slice.eq(bytes.view_of(), data) { same += 1 } else { dbg("$file: other bytes") }
+            if kept.exact.len() == 0 { clean += 1 }
+        }
+        dbg("$file: $same/${chunks.len()} byte for byte, $clean without `exact`, ${payload / 64} bytes a payload, ${stored / 64} a record")
+        // One overworld chunk has a `DUMMY` block entity, which world generation leaves behind
+        // and no registry knows.
+        assert chunks.len() == 64 && same == 64 && clean == (if file == "overworld" { 63u64 } else { 64u64 })
+    }
+    true
+}
+
+test "chunks vanilla generated: byte-identical NBT after a trip through mcstore" {
+    provide { std.sys.Host } {
+        let there = has_fixtures()
+        assert check_generated()? == there
+    }
+}

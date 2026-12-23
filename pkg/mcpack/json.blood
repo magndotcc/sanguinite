@@ -1,0 +1,372 @@
+// JSON read as vanilla reads a pack's: Gson's reader in its strict mode, over text whose bytes that
+// aren't UTF-8 are replaced. Ported from Calcite (MIT) json/strict.calx.
+namespace mcpack
+
+/// The largest JSON file that is read, in bytes.
+pub const MAX_JSON: u64 = 16_777_216
+// Arrays and objects can nest this deep.
+const NESTING: u64 = 255
+// An object finds its keys through a table once it has this many.
+const INDEXED: u64 = 16
+const TROUBLESHOOTING: str = "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+const NOT_STRICT: str = "Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON"
+
+/// Why text isn't JSON.
+pub enum BadJson {
+    /// The message of Gson's `MalformedJsonException`.
+    Malformed(str)
+    /// The text ends too early: the message of its `EOFException`.
+    End(str)
+}
+
+/// The exception, as `Throwable.toString` writes it.
+pub fn BadJson.text(b: BadJson) -> str {
+    match b {
+        .Malformed(m) => "com.google.gson.stream.MalformedJsonException: $m",
+        .End(m) => "java.io.EOFException: $m",
+    }
+}
+
+enum Step {
+    Index(u64)
+    Name(Option<str>)
+}
+
+struct JsonReader {
+    text: str
+    pos: u64
+    line: u64
+    line_start: u64
+    path: Vec<Step>
+}
+
+/// The text of a file: UTF-8, with U+FFFD for what isn't.
+pub fn file_text(bytes: [u8]) -> str { mctext.from_utf8(std.text.from_utf8_lossy(bytes)) }
+
+/// The only value in a file, as `StrictJsonParser` reads it. An empty file is `null`.
+pub fn parse_json(bytes: [u8]) -> Result<mctext.Json, BadJson> {
+    let r = JsonReader.new(bytes)?
+    let .Some(c) = r.next()? else { return .Ok(.Null) }
+    let v = r.value(c, false)?
+    if !(v is .Null) && r.next()? is .Some(_) { return .Err(r.malformed(NOT_STRICT)) }
+    .Ok(v)
+}
+
+/// The first value in a file, as `GsonHelper.parse` reads it: what follows isn't looked at. An
+/// empty file is an error.
+pub fn parse_first_json(bytes: [u8]) -> Result<mctext.Json, BadJson> {
+    let r = JsonReader.new(bytes)?
+    let .Some(c) = r.next()? else { return .Err(r.end()) }
+    r.value(c, false)
+}
+
+fn JsonReader.new(bytes: [u8]) -> Result<JsonReader, BadJson> {
+    let r = JsonReader { text: "", pos: 0, line: 0, line_start: 0, path: [] }
+    if bytes.len() > MAX_JSON { return .Err(r.malformed("The file is larger than $MAX_JSON bytes")) }
+    r.text = file_text(bytes)
+    if r.text.starts_with("\u{feff}") {
+        r.pos = 3
+        r.line_start = 3
+    }
+    .Ok(r)
+}
+
+fn JsonReader.place(r: JsonReader) -> str {
+    let units: u64 = 1
+    for c in r.text[r.line_start..std.num.min(r.pos, r.text.len())].chars() { units += if c > 0xffff && c < mctext.HALF_BASE { 2 } else { 1 } }
+    let path = "$$"
+    for s in r.path {
+        match s {
+            .Index(i) => path.push("[$i]"),
+            .Name(n) => {
+                path.push(".")
+                if n is .Some(name) { path.push(name) }
+            },
+        }
+    }
+    "line ${r.line + 1} column $units path $path"
+}
+
+fn JsonReader.malformed(r: JsonReader, why: str) -> BadJson { .Malformed("$why at ${r.place()}$TROUBLESHOOTING") }
+
+fn JsonReader.end(r: JsonReader) -> BadJson { .End("End of input at ${r.place()}") }
+
+// The next byte that isn't white space, past it.
+fn JsonReader.next(mut r: JsonReader) -> Result<Option<u8>, BadJson> {
+    while r.pos < r.text.len() {
+        let c = r.text.byte(r.pos)
+        r.pos += 1
+        if c == '\n' {
+            r.line += 1
+            r.line_start = r.pos
+        } else if c != ' ' && c != '\t' && c != '\r' {
+            if c == '#' || (c == '/' && r.pos < r.text.len()) { return .Err(r.malformed(NOT_STRICT)) }
+            return .Ok(.Some(c))
+        }
+    }
+    .Ok(.None)
+}
+
+fn JsonReader.needed(mut r: JsonReader) -> Result<u8, BadJson> {
+    let .Some(c) = r.next()? else { return .Err(r.end()) }
+    .Ok(c)
+}
+
+fn JsonReader.value(mut r: JsonReader, c: u8, in_array: bool) -> Result<mctext.Json, BadJson> {
+    match c {
+        '"' => .Ok(.Str(r.string()?)),
+        '[' | '{' => {
+            if r.path.len() == NESTING { return .Err(r.malformed("Nesting limit $NESTING reached")) }
+            if c == '[' { r.array() } else { r.object() }
+        },
+        ']' | ',' | ';' => {
+            if in_array { return .Err(r.malformed(NOT_STRICT)) }
+            .Err(r.malformed("Unexpected value"))
+        },
+        _ => {
+            r.pos -= 1
+            r.word()
+        },
+    }
+}
+
+// Whether `c` can go on a literal, which strict Gson refuses for some.
+fn literal(c: u8) -> bool {
+    !(c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || c == ' ' || c == '\t' || c == 0x0c || c == '\r' || c == '\n')
+}
+
+fn JsonReader.word(mut r: JsonReader) -> Result<mctext.Json, BadJson> {
+    let from = r.pos
+    let to = from
+    while to < r.text.len() && literal(r.text.byte(to)) { to += 1 }
+    let word: view str = r.text[from..to]
+    let v: mctext.Json = if word == "true" { .Bool(true) }
+        else if word == "false" { .Bool(false) }
+        else if word == "null" { .Null }
+        else if is_number(word) { .Number(word.to_owned()) }
+        else if to == from { return .Err(r.malformed("Expected value")) }
+        else { return .Err(r.malformed(NOT_STRICT)) }
+    r.pos = to
+    .Ok(v)
+}
+
+// Whether `t` is a number as JSON writes one, short enough for Gson's buffer.
+fn is_number(t: str) -> bool {
+    let n = t.len()
+    if n >= 1024 { return false }
+    let i: u64 = if n > 0 && t.byte(0) == '-' { 1 } else { 0 }
+    let whole = digits_from(t, i)
+    if whole == i || (t.byte(i) == '0' && whole > i + 1) { return false }
+    i = whole
+    if i < n && t.byte(i) == '.' {
+        let end = digits_from(t, i + 1)
+        if end == i + 1 { return false }
+        i = end
+    }
+    if i < n && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        i += 1
+        if i < n && (t.byte(i) == '+' || t.byte(i) == '-') { i += 1 }
+        let end = digits_from(t, i)
+        if end == i { return false }
+        i = end
+    }
+    i == n
+}
+
+fn digits_from(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    i
+}
+
+fn JsonReader.array(mut r: JsonReader) -> Result<mctext.Json, BadJson> {
+    let items: Vec<mctext.Json> = []
+    r.path.push(.Index(0))
+    let c = r.needed()?
+    if c != ']' {
+        loop {
+            items.push(r.value(c, true)?)
+            r.path[r.path.len() - 1] = .Index(items.len())
+            let after = r.needed()?
+            if after == ']' { break }
+            if after == ';' { return .Err(r.malformed(NOT_STRICT)) }
+            if after != ',' { return .Err(r.malformed("Unterminated array")) }
+            c = r.needed()?
+        }
+    }
+    r.path.truncate(r.path.len() - 1)
+    .Ok(.Array(items))
+}
+
+fn JsonReader.object(mut r: JsonReader) -> Result<mctext.Json, BadJson> {
+    let members: Vec<mctext.JsonMember> = []
+    let places: mccoll.HashMap<str, u64> = mccoll.HashMap.new()
+    r.path.push(.Name(.None))
+    let c = r.needed()?
+    if c != '}' {
+        loop {
+            if c == '}' { return .Err(r.malformed("Expected name")) }
+            if c != '"' { return .Err(r.malformed(NOT_STRICT)) }
+            let key = r.string()?
+            r.path[r.path.len() - 1] = .Name(.Some(key.clone()))
+            let colon = r.needed()?
+            if colon == '=' { return .Err(r.malformed(NOT_STRICT)) }
+            if colon != ':' { return .Err(r.malformed("Expected ':'")) }
+            let first = r.needed()?
+            let value = r.value(first, false)?
+            put_member(mut members, mut places, key, move value)
+            let after = r.needed()?
+            if after == '}' { break }
+            if after == ';' { return .Err(r.malformed(NOT_STRICT)) }
+            if after != ',' { return .Err(r.malformed("Unterminated object")) }
+            c = r.needed()?
+        }
+    }
+    r.path.truncate(r.path.len() - 1)
+    .Ok(.Object(members))
+}
+
+// As Gson's `JsonObject` keeps it: a key given again keeps its place and takes the new value.
+fn put_member(mut members: Vec<mctext.JsonMember>, mut places: mccoll.HashMap<str, u64>, key: str, move value: mctext.Json) {
+    let n = members.len()
+    let at: Option<u64> = .None
+    if n < INDEXED {
+        for i in 0..n { if members[i].key == key { at = .Some(i) } }
+    } else {
+        if n == INDEXED && places.len() == 0 { for i in 0..n { let _ = places.insert(members[i].key.clone(), i) } }
+        at = places.get_cloned(key)
+    }
+    if at is .Some(i) {
+        members[i].value = value
+        return
+    }
+    if n >= INDEXED { let _ = places.insert(key.clone(), n) }
+    members.push(mctext.JsonMember { key: key.clone(), value })
+}
+
+// A string, past its opening quote.
+fn JsonReader.string(mut r: JsonReader) -> Result<str, BadJson> {
+    let out = ""
+    let high: u32 = 0
+    loop {
+        let from = r.pos
+        while r.pos < r.text.len() && r.text.byte(r.pos) != '"' && r.text.byte(r.pos) != '\\' && r.text.byte(r.pos) >= 0x20 { r.pos += 1 }
+        if r.pos > from {
+            if high != 0 { break }
+            out.push(r.text[from..r.pos])
+        }
+        if r.pos >= r.text.len() { return .Err(r.malformed("Unterminated string")) }
+        let c = r.text.byte(r.pos)
+        r.pos += 1
+        if c == '"' {
+            if high != 0 { break }
+            return .Ok(out)
+        }
+        if c < 0x20 {
+            r.pos -= 1
+            return .Err(r.malformed("Unescaped control characters (\\u0000-\\u001F) are not allowed in strict mode"))
+        }
+        let unit = r.escape()?
+        if unit >= 0xdc00 && unit < 0xe000 {
+            if high == 0 { break }
+            out.push(mctext.from_utf8(std.text.from_scalar(0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00))))
+            high = 0
+            continue
+        }
+        if high != 0 { break }
+        if unit >= 0xd800 && unit < 0xdc00 { high = unit } else { out.push_scalar(unit) }
+    }
+    .Err(r.malformed("Unpaired surrogate characters are not allowed in strict mode"))
+}
+
+// The UTF-16 unit an escape stands for, past its backslash.
+fn JsonReader.escape(mut r: JsonReader) -> Result<u32, BadJson> {
+    if r.pos >= r.text.len() { return .Err(r.malformed("Unterminated escape sequence")) }
+    let c = r.text.byte(r.pos)
+    r.pos += 1
+    match c {
+        'u' => {
+            if r.pos + 4 > r.text.len() { return .Err(r.malformed("Unterminated escape sequence")) }
+            let unit: u32 = 0
+            for i in r.pos..r.pos + 4 {
+                let d = hex_digit(r.text.byte(i)) ?? return .Err(r.malformed("Malformed Unicode escape"))
+                unit = unit * 16 + d
+            }
+            r.pos += 4
+            .Ok(unit)
+        },
+        't' => .Ok(9),
+        'b' => .Ok(8),
+        'n' => .Ok(10),
+        'r' => .Ok(13),
+        'f' => .Ok(12),
+        '"' | '\\' | '/' => .Ok(c.to_u32()),
+        '\'' => .Err(r.malformed("Invalid escaped character \"'\" in strict mode")),
+        '\n' => .Err(r.malformed("Cannot escape a newline character in strict mode")),
+        _ => .Err(r.malformed("Invalid escape sequence")),
+    }
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' { return .Some((l - 'a').to_u32() + 10) }
+    .None
+}
+
+/// `v` as Gson's `JsonElement.toString` writes it.
+pub fn json_text(v: mctext.Json) -> str {
+    let out = ""
+    push_json(mut out, v)
+    out
+}
+
+fn push_json(mut out: str, v: mctext.Json) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Number(t) => out.push(t),
+        .Str(s) => mctext.push_json_quoted(mut out, s),
+        .Array(xs) => {
+            out.push("[")
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                push_json(mut out, xs[i])
+            }
+            out.push("]")
+        },
+        .Object(ms) => {
+            out.push("{")
+            for i in 0..ms.len() {
+                if i > 0 { out.push(",") }
+                mctext.push_json_quoted(mut out, ms[i].key)
+                out.push(":")
+                push_json(mut out, ms[i].value)
+            }
+            out.push("}")
+        },
+    }
+}
+
+/// The member `key` of an object, `null` counting as none, as `JsonOps` takes it.
+pub fn member(v: mctext.Json, key: str) -> Option<view mctext.Json> {
+    match v {
+        .Object(ms) => {
+            for i in 0..ms.len() {
+                if ms[i].key == key { return if ms[i].value is .Null { .None } else { .Some(ms[i].value) } }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+// Gson's class for a value.
+fn json_class(v: mctext.Json) -> str {
+    match v {
+        .Null => "com.google.gson.JsonNull",
+        .Array(_) => "com.google.gson.JsonArray",
+        .Object(_) => "com.google.gson.JsonObject",
+        _ => "com.google.gson.JsonPrimitive",
+    }
+}

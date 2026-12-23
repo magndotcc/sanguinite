@@ -1,0 +1,272 @@
+namespace mctext
+
+
+/// Maximum NBT input size accepted by the decoder, matching vanilla's default 2 MiB quota.
+pub const MAX_NBT_BYTES: u64 = 2_097_152
+
+/// Maximum NBT nesting depth accepted by the decoder, matching vanilla's `MAX_STACK_DEPTH`.
+pub const MAX_NBT_DEPTH: u64 = 512
+
+// --- modified UTF-8 -------------------------------------------------------------------------------
+
+priv fn push_utf(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    let n = mutf8_len(s)
+    if n > 65535 {
+        fail Error.new("encoded string too long: $n bytes")
+    }
+    out.push_u16_be(n.to_u16())
+    push_mutf8(s, mut out)
+}
+
+// --- Java HashMap order ---------------------------------------------------------------------------
+
+priv fn java_str_hash(s: str) -> u32 {
+    let h: u32 = 0
+    for c in s.chars() {
+        if c < 0x10000 {
+            h = h.wrapping_mul(31).wrapping_add(c)
+        } else if c < HALF_BASE {
+            let v = c - 0x10000
+            h = h.wrapping_mul(31).wrapping_add(0xD800 + (v >> 10))
+            h = h.wrapping_mul(31).wrapping_add(0xDC00 + (v & 0x3FF))
+        } else {
+            h = h.wrapping_mul(31).wrapping_add(0xD800 + (c - HALF_BASE))
+        }
+    }
+    h
+}
+
+/// Entry indices in the order vanilla's `HashMap<String, Tag>` iterates them.
+priv fn java_order(entries: [TagEntry]) -> Vec<u64> {
+    let n = entries.len()
+    let cap: u64 = 16
+    while n * 4 > cap * 3 {
+        cap *= 2
+    }
+    // By bucket, then by age.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let h = java_str_hash(entries[i].key)
+        order.push((((h ^ (h >> 16)).to_u64() & (cap - 1)) << 32) | i)
+    }
+    order.sort()
+    for k in mut order { k = k & 0xFFFFFFFF }
+    order
+}
+
+// --- writing --------------------------------------------------------------------------------------
+
+/// Writes one tag in network form (nameless root) into `out`.
+pub fn write_nbt(tag: Tag, mut out: std.bytes.Bytes) fails { Error } {
+    out.push_byte(tag.id())
+    if tag is Tag.End { return }
+    write_payload(tag, mut out)?
+}
+
+/// The network-form bytes of one tag (nameless root).
+pub fn nbt_bytes(tag: Tag) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_nbt(tag, mut out)?
+    out.into_vec()
+}
+
+priv fn write_payload(tag: Tag, mut out: std.bytes.Bytes) fails { Error } {
+    match tag {
+        Tag.End => {},
+        Tag.Byte(v) => out.push_byte(v.to_u8()),
+        Tag.Short(v) => out.push_u16_be(v.to_u16()),
+        Tag.Int(v) => out.push_u32_be(v.to_u32()),
+        Tag.Long(v) => out.push_u64_be(v.to_u64()),
+        Tag.Float(v) => {
+            let bits = if v.is_nan() { 0x7fc0_0000u32 } else { std.f32.to_bits(v) }
+            out.push_u32_be(bits)
+        },
+        Tag.Double(v) => {
+            let bits = if v.is_nan() { 0x7ff8_0000_0000_0000u64 } else { std.f64.to_bits(v) }
+            out.push_u64_be(bits)
+        },
+        Tag.ByteArray(items) => {
+            out.push_u32_be(items.len().to_u32())
+            for v in items { out.push_byte(v.to_u8()) }
+        },
+        Tag.Str(s) => push_utf(mut out, s)?,
+        Tag.List(items) => {
+            let kind = list_kind(items)
+            out.push_byte(kind)
+            out.push_u32_be(items.len().to_u32())
+            for item in items {
+                if kind == 10 && !(item is Tag.Compound(_)) {
+                    // Heterogeneous lists wrap non-compounds in a compound under "".
+                    out.push_byte(item.id())
+                    if !(item is Tag.End) {
+                        out.push_u16_be(0)
+                        write_payload(item, mut out)?
+                    }
+                    out.push_byte(0)
+                } else {
+                    write_payload(item, mut out)?
+                }
+            }
+        },
+        Tag.Compound(entries) => {
+            let order = java_order(entries)
+            for k in 0..order.len() {
+                let e = entries[order[k]]
+                out.push_byte(e.value.id())
+                if !(e.value is Tag.End) {
+                    push_utf(mut out, e.key)?
+                    write_payload(e.value, mut out)?
+                }
+            }
+            out.push_byte(0)
+        },
+        Tag.IntArray(items) => {
+            out.push_u32_be(items.len().to_u32())
+            for v in items { out.push_u32_be(v.to_u32()) }
+        },
+        Tag.LongArray(items) => {
+            out.push_u32_be(items.len().to_u32())
+            for v in items { out.push_u64_be(v.to_u64()) }
+        },
+    }
+}
+
+priv fn list_kind(items: [Tag]) -> u8 {
+    let kind: u8 = 0
+    for item in items {
+        let k = item.id()
+        if kind == 0 { kind = k }
+        else if kind != k { return 10 }
+    }
+    kind
+}
+
+// --- reading --------------------------------------------------------------------------------------
+
+/// Reads one tag in network form (nameless root), rejecting trailing bytes, tags over the size
+/// limit, or nesting deeper than `MAX_NBT_DEPTH`.
+pub fn read_nbt(bytes: [u8]) -> Tag fails { Error } {
+    if bytes.len() > MAX_NBT_BYTES {
+        fail Error.new("NBT input exceeds size limit")
+    }
+    let r = mcwire.Reader.new(bytes)
+    let tag = read_any(mut r, 0)?
+    if !mcwire.Reader.is_empty(r) {
+        fail Error.new("trailing bytes after NBT tag")
+    }
+    tag
+}
+
+priv fn wire_error(e: mcwire.Error) -> Error {
+    Error.new("truncated or malformed NBT")
+}
+
+priv fn read_any(mut r: mcwire.Reader, depth: u64) -> Tag fails { Error } {
+    let kind = try { mcwire.Reader.u8(mut r)? } catch { _ => fail wire_error(.Truncated) }
+    if kind == 0 { return Tag.End }
+    read_payload(kind, mut r, depth)?
+}
+
+priv fn read_payload(kind: u8, mut r: mcwire.Reader, depth: u64) -> Tag fails { Error } {
+    if kind == 1 {
+        return Tag.Byte(try { mcwire.Reader.i8(mut r)? } catch { _ => fail wire_error(.Truncated) })
+    }
+    if kind == 2 {
+        return Tag.Short(try { mcwire.Reader.i16(mut r)? } catch { _ => fail wire_error(.Truncated) })
+    }
+    if kind == 3 {
+        return Tag.Int(try { mcwire.Reader.i32(mut r)? } catch { _ => fail wire_error(.Truncated) })
+    }
+    if kind == 4 {
+        return Tag.Long(try { mcwire.Reader.i64(mut r)? } catch { _ => fail wire_error(.Truncated) })
+    }
+    if kind == 5 {
+        return Tag.Float(try { mcwire.Reader.f32(mut r)? } catch { _ => fail wire_error(.Truncated) })
+    }
+    if kind == 6 {
+        return Tag.Double(try { mcwire.Reader.f64(mut r)? } catch { _ => fail wire_error(.Truncated) })
+    }
+    if kind == 7 {
+        let n = read_len(mut r)?
+        if n > mcwire.Reader.remaining(r) { fail wire_error(.Truncated) }
+        let items: Vec<i8> = []
+        for _ in 0..n {
+            let b = try { mcwire.Reader.u8(mut r)? } catch { _ => fail wire_error(.Truncated) }
+            items.push(b.to_i8())
+        }
+        return Tag.ByteArray(items)
+    }
+    if kind == 8 {
+        return Tag.Str(read_utf(mut r)?)
+    }
+    if kind == 9 {
+        if depth >= MAX_NBT_DEPTH { fail Error.new("NBT nesting too deep") }
+        let elem = try { mcwire.Reader.u8(mut r)? } catch { _ => fail wire_error(.Truncated) }
+        let n = read_len(mut r)?
+        if elem == 0 && n > 0 { fail Error.new("missing type on list") }
+        if elem == 0 { return Tag.List([]) }
+        if n > mcwire.Reader.remaining(r) { fail wire_error(.Truncated) }
+        let items: Vec<Tag> = []
+        for _ in 0..n {
+            let item = read_payload(elem, mut r, depth + 1)?
+            if elem == 10 {
+                items.push(Tag.unwrap_empty_key(item))
+            } else {
+                items.push(item)
+            }
+        }
+        return Tag.List(items)
+    }
+    if kind == 10 {
+        if depth >= MAX_NBT_DEPTH { fail Error.new("NBT nesting too deep") }
+        let entries: Vec<TagEntry> = []
+        loop {
+            let t = try { mcwire.Reader.u8(mut r)? } catch { _ => fail wire_error(.Truncated) }
+            if t == 0 { return Tag.Compound(entries) }
+            let key = read_utf(mut r)?
+            let value = read_payload(t, mut r, depth + 1)?
+            // Keep the last value for a repeated key, in the position it was first inserted as
+            // Java's HashMap.put does.
+            let _ = for i in 0..entries.len() {
+                if entries[i].key == key {
+                    entries[i].value = value.clone()
+                    break true
+                }
+            } else {
+                entries.push(TagEntry { key: key, value: value })
+                false
+            }
+        }
+    }
+    if kind == 11 {
+        let n = read_len(mut r)?
+        if n > mcwire.Reader.remaining(r) / 4 { fail wire_error(.Truncated) }
+        let items: Vec<i32> = []
+        for _ in 0..n {
+            items.push(try { mcwire.Reader.i32(mut r)? } catch { _ => fail wire_error(.Truncated) })
+        }
+        return Tag.IntArray(items)
+    }
+    if kind == 12 {
+        let n = read_len(mut r)?
+        if n > mcwire.Reader.remaining(r) / 8 { fail wire_error(.Truncated) }
+        let items: Vec<i64> = []
+        for _ in 0..n {
+            items.push(try { mcwire.Reader.i64(mut r)? } catch { _ => fail wire_error(.Truncated) })
+        }
+        return Tag.LongArray(items)
+    }
+    fail Error.new("invalid NBT tag id $kind")
+}
+
+priv fn read_len(mut r: mcwire.Reader) -> u64 fails { Error } {
+    let raw = try { mcwire.Reader.i32(mut r)? } catch { _ => fail wire_error(.Truncated) }
+    if raw < 0 { fail Error.new("negative NBT length") }
+    raw.to_u64()
+}
+
+priv fn read_utf(mut r: mcwire.Reader) -> str fails { Error } {
+    let len = try { mcwire.Reader.u16(mut r)? } catch { _ => fail wire_error(.Truncated) }
+    let raw = try { mcwire.Reader.take(mut r, len.to_u64())? } catch { _ => fail wire_error(.Truncated) }
+    decode_mutf8(raw)?
+}

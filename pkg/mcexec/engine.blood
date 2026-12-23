@@ -1,0 +1,391 @@
+// Running commands: vanilla's `ExecutionContext` and its tasks. Commands wait in a queue whose front is the
+// end of `queue`; what a task adds goes in front of all that waits, in the order it was added.
+namespace mcexec
+
+const MAX_QUEUE: u64 = 10000000
+
+/// A function or the command it all began with. What waits at `discard` or deeper is dropped by `return`.
+@derive(Copy)
+struct CallFrame {
+    depth: u32
+    discard: u32
+    /// Who is told what it returns.
+    result: u32
+}
+
+@derive(Copy)
+enum Task {
+    /// A command from its first stage on.
+    Start(u32, Source)
+    /// From a later stage on: chain, stage, sources, the one source it began with, flags.
+    Go(u32, u32, u32, u32, u8)
+    /// The last stage for one source: chain, flags.
+    Run(u32, Source, u8)
+    /// For a list of sources, from the given one on.
+    RunMany(u32, u32, u32, u8)
+    /// A function: its number, whom to tell what it returns, and whether returning from it ends its caller.
+    Call(u32, Source, u32, bool)
+    /// The lines of a function from the given one on.
+    Lines(u32, u32, Source)
+    /// Tells a sum: which, whom.
+    Sum(u32, u32)
+    /// `execute if function` for one source: the functions, whom to tell.
+    Isolated(u32, Source, u32)
+    /// Nothing was returned.
+    Fall
+}
+
+/// `ChainModifiers`.
+const FORKED: u8 = 1
+const RETURNS: u8 = 2
+
+@derive(Copy)
+struct Entry {
+    frame: CallFrame
+    task: Task
+}
+
+/// What is to be done with a command's result, `CommandResultCallback`.
+@derive(Copy)
+enum Callback {
+    /// Both, one after the other.
+    Both(u32, u32)
+    /// `execute store`: which holders, from and to; the objective; the result or the success.
+    Score(u32, u32, u32, bool)
+    /// The boss bar, whether its value or its greatest value, and the result or the success.
+    Bar(u32, bool, bool)
+    /// Chain and stage that say where, the target, and the result or the success.
+    Data(u32, u32, DataAt, bool)
+    /// Adds up what functions return.
+    Add(u32)
+    /// Keeps a source in a list if the result is not 0, or if it is.
+    Keep(u32, Source, bool)
+    /// Tells what a function returned: the function, who called it.
+    Say(u32, Source)
+    /// Keeps it for whoever gave the command.
+    Last
+}
+
+@derive(Copy)
+struct Total {
+    any: bool
+    sum: i32
+}
+
+/// The queue and all it points to. It is kept between runs, so that running a command takes no memory.
+pub struct Engine {
+    queue: Vec<Entry>
+    fresh: Vec<Entry>
+    lists: Vec<Vec<Source>>
+    /// Lists that nobody uses.
+    idle: Vec<u32>
+    callbacks: Vec<Callback>
+    /// Holders of scores that callbacks set, and who they are.
+    held: Vec<(u32, Who)>
+    totals: Vec<Total>
+    /// Functions one `execute if function` asks.
+    asked: Vec<Vec<u32>>
+    quota: i32
+    fork_limit: u64
+    overflow: bool
+    running: bool
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        queue: [], fresh: [], lists: [], idle: [], callbacks: [], held: [], totals: [], asked: [],
+        quota: 0, fork_limit: 0, overflow: false, running: false,
+    }
+}
+
+fn Engine.push(mut g: Engine, frame: CallFrame, task: Task) {
+    if g.fresh.len() + g.queue.len() > MAX_QUEUE {
+        g.overflow = true
+        g.fresh.clear()
+        g.queue.clear()
+    }
+    if !g.overflow { g.fresh.push(Entry { frame: frame, task: task }) }
+}
+
+fn Engine.discard(mut g: Engine, frame: CallFrame) {
+    while !g.queue.is_empty() && g.queue[g.queue.len() - 1].frame.depth >= frame.discard { g.queue.truncate(g.queue.len() - 1) }
+}
+
+/// An empty list of sources.
+fn Engine.list(mut g: Engine) -> u32 {
+    if g.idle.is_empty() {
+        g.lists.push([])
+        return g.lists.len().to_u32() - 1
+    }
+    let id = g.idle[g.idle.len() - 1]
+    g.idle.truncate(g.idle.len() - 1)
+    g.lists[id].clear()
+    id
+}
+
+fn Engine.callback(mut g: Engine, c: Callback) -> u32 {
+    g.callbacks.push(c)
+    g.callbacks.len().to_u32()
+}
+
+/// `CommandResultCallback.chain`: `a` first.
+fn Engine.both(mut g: Engine, a: u32, b: u32) -> u32 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    g.callback(.Both(a, b))
+}
+
+/// Tells a command's result to who waits for it.
+fn Engine.answer<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, p: Programs, to: u32, success: bool, result: i32) {
+    if to == 0 { return }
+    let value: i32 = if success { 1 } else { 0 }
+    match g.callbacks[to - 1] {
+        .Both(a, b) => {
+            g.answer(mut st, mut w, p, a, success, result)
+            g.answer(mut st, mut w, p, b, success, result)
+        },
+        .Score(from, end, objective, whole) => {
+            if !st.scores.has_objective(objective) { return }
+            for i in from..end {
+                let (id, who) = g.held[i]
+                let h = st.scores.holder_again(id)
+                st.scores.set_for(w, h, who, objective, if whole { result } else { value })
+            }
+        },
+        .Bar(bar, most, whole) => {
+            st.bars.store(bar, most, if whole { result } else { value })
+            st.bars.flush(mut w)
+        },
+        .Data(chain, stage, at, whole) => store_data(mut st, mut w, p.chains[chain].stages[stage], at, if whole { result } else { value }),
+        .Add(i) => {
+            g.totals[i].any = true
+            g.totals[i].sum = g.totals[i].sum.wrapping_add(result)
+        },
+        .Keep(list, src, wanted) => if (result != 0) == wanted { g.lists[list].push(src) },
+        .Last => st.last = .Some((success, result)),
+        .Say(f, src) => {
+            if heard(w, src, true) { succeed(mut w, st.scores, src, tr("commands.function.result", [arg_str(p.functions[f].id), arg_int(result)]), true) }
+        },
+    }
+}
+
+/// A frame for what comes from outside: the first, for the queue is empty then.
+const TOP: CallFrame = CallFrame { depth: 0, discard: 0, result: 0 }
+
+/// Runs what `queue` was given until nothing waits or a limit is reached.
+fn Engine.run<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs) {
+    let limit = World.rule_number(w, "minecraft:max_command_sequence_length")
+    g.quota = if limit < 1 { 1 } else { limit }
+    let forks = World.rule_number(w, "minecraft:max_command_forks")
+    g.fork_limit = if forks < 0 { 0 } else { forks.to_u64() }
+    g.overflow = false
+    g.running = true
+    g.move_fresh()
+    while g.quota > 0 && !g.queue.is_empty() {
+        let next = g.queue[g.queue.len() - 1]
+        g.queue.truncate(g.queue.len() - 1)
+        g.step(mut st, mut w, mut p, next)
+        if g.overflow { break }
+        g.move_fresh()
+    }
+    g.running = false
+    g.queue.clear()
+    g.fresh.clear()
+    g.callbacks.clear()
+    g.held.clear()
+    g.totals.clear()
+    g.asked.clear()
+    g.idle.clear()
+    for i in 0..g.lists.len() { g.idle.push(i.to_u32()) }
+    st.scores.settle_numbers()
+    p.tidy()
+}
+
+priv fn Engine.move_fresh(mut g: Engine) {
+    let i = g.fresh.len()
+    while i > 0 {
+        i -= 1
+        g.queue.push(g.fresh[i])
+    }
+    g.fresh.clear()
+}
+
+priv fn Engine.step<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, e: Entry) {
+    match e.task {
+        .Start(chain, src) => {
+            // Most commands have one stage, and one source.
+            if p.chains[chain].stages.len() == 1 {
+                g.last_stage(mut st, mut w, mut p, e.frame, chain, src, 0)
+                return
+            }
+            let list = g.list()
+            g.lists[list].push(src)
+            g.go(mut st, mut w, mut p, e.frame, chain, 0, list, src, 0)
+        },
+        .Go(chain, stage, list, first, flags) => {
+            let src = g.lists[first][0]
+            g.idle.push(first)
+            g.go(mut st, mut w, mut p, e.frame, chain, stage, list, src, flags)
+        },
+        .Run(chain, src, flags) => g.execute(mut st, mut w, p, chain, src, flags),
+        .RunMany(chain, list, at, flags) => {
+            let src = g.lists[list][at]
+            if at.to_u64() + 1 < g.lists[list].len() {
+                g.push(e.frame, .Run(chain, src, flags))
+                g.push(e.frame, .RunMany(chain, list, at + 1, flags))
+            } else {
+                g.push(e.frame, .Run(chain, src, flags))
+                g.idle.push(list)
+            }
+        },
+        .Call(f, src, result, parent) => {
+            g.quota -= 1
+            let depth = e.frame.depth + 1
+            let frame = CallFrame { depth: depth, result: result, discard: if parent { e.frame.discard } else { depth } }
+            let n = p.functions[f].lines.len()
+            if n <= 2 {
+                for i in 0..n { g.push(frame, .Start(p.functions[f].lines[i], src)) }
+            } else { g.push(frame, .Lines(f, 0, src)) }
+        },
+        .Lines(f, at, src) => {
+            g.push(e.frame, .Start(p.functions[f].lines[at], src))
+            if at.to_u64() + 1 < p.functions[f].lines.len() { g.push(e.frame, .Lines(f, at + 1, src)) }
+        },
+        .Sum(i, to) => if g.totals[i].any { g.answer(mut st, mut w, p, to, true, g.totals[i].sum) },
+        .Isolated(which, src, result) => {
+            let depth = e.frame.depth + 1
+            let frame = CallFrame { depth: depth, discard: depth, result: result }
+            for i in 0..g.asked[which].len() { g.push(frame, .Call(g.asked[which][i], src, result, true)) }
+            g.push(frame, .Fall)
+        },
+        .Fall => {
+            g.answer(mut st, mut w, p, e.frame.result, false, 0)
+            g.discard(e.frame)
+        },
+    }
+}
+
+/// `BuildContexts.execute`: the stages from `stage` on that change the sources, then the last.
+priv fn Engine.go<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, frame: CallFrame, chain: u32, stage: u32, list: u32, original: Source, flags: u8) {
+    let how = flags
+    let sources = list
+    let last = p.chains[chain].stages.len().to_u32() - 1
+    let at = stage
+    while at < last {
+        if p.chains[chain].stages[at].forks { how |= FORKED }
+        let op = p.chains[chain].stages[at].op
+        let path_function = (op == .RunIf || op == .RunUnless) && p.chains[chain].stages[at].path == "function"
+        if op == .Return || path_function {
+            if op == .Return {
+                if g.lists[sources].is_empty() {
+                    if how & RETURNS != 0 { g.push(frame, .Fall) }
+                    g.idle.push(sources)
+                    return
+                }
+                g.discard(frame)
+                let first = g.list()
+                g.lists[first].push(original)
+                g.push(frame, .Go(chain, at + 1, sources, first, how | RETURNS))
+            } else {
+                g.ask_functions(mut st, mut w, mut p, frame, chain, at, sources, original, how)
+            }
+            return
+        }
+        g.quota -= 1
+        let next = g.list()
+        for i in 0..g.lists[sources].len() {
+            let src = g.lists[sources][i]
+            let before = g.lists[next].len()
+            let done = try g.modify(mut st, mut w, p, chain, at, src, next)
+            let failure: Option<Fail> = .None
+            if move done is .Err(why) {
+                g.lists[next].truncate(before)
+                failure = .Some(move why)
+            }
+            if move failure is .Some(why) {
+                if how & FORKED == 0 {
+                    tell_failure(mut w, src, move why.message)
+                    g.idle.push(sources)
+                    g.idle.push(next)
+                    return
+                }
+            }
+            if g.lists[next].len() >= g.fork_limit {
+                if how & FORKED == 0 { tell_failure(mut w, original, tr("command.forkLimit", [arg_int(g.fork_limit.to_i32())])) }
+                g.idle.push(sources)
+                g.idle.push(next)
+                return
+            }
+        }
+        g.idle.push(sources)
+        sources = next
+        at += 1
+    }
+    let n = g.lists[sources].len()
+    if n == 0 {
+        if how & RETURNS != 0 { g.push(frame, .Fall) }
+        g.idle.push(sources)
+        return
+    }
+    let op = p.chains[chain].stages[last].op
+    if op == .Function || op == .Return {
+        for i in 0..n { g.special(mut st, mut w, mut p, frame, chain, g.lists[sources][i], how) }
+        g.idle.push(sources)
+        return
+    }
+    if how & RETURNS != 0 {
+        let src = g.lists[sources][0]
+        src.callback = g.both(src.callback, frame.result)
+        g.push(frame, .Run(chain, src, how))
+        g.idle.push(sources)
+    } else if n <= 2 {
+        for i in 0..n { g.push(frame, .Run(chain, g.lists[sources][i], how)) }
+        g.idle.push(sources)
+    } else {
+        g.push(frame, .RunMany(chain, sources, 0, how))
+    }
+}
+
+/// The last stage of a command with nothing before it.
+priv fn Engine.last_stage<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, frame: CallFrame, chain: u32, src: Source, flags: u8) {
+    let op = p.chains[chain].stages[0].op
+    if op == .Function || op == .Return { g.special(mut st, mut w, mut p, frame, chain, src, flags) } else { g.push(frame, .Run(chain, src, flags)) }
+}
+
+/// Commands that work on the queue itself, `CustomCommandExecutor`.
+priv fn Engine.special<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, frame: CallFrame, chain: u32, src: Source, flags: u8) {
+    let last = p.chains[chain].stages.len() - 1
+    if p.chains[chain].stages[last].op == .Function {
+        if (try g.call_functions(mut st, mut w, mut p, frame, chain, src, flags)) is .Err(why) {
+            if flags & FORKED == 0 { tell_failure(mut w, src, why.message.clone()) }
+            g.answer(mut st, mut w, p, src.callback, false, 0)
+        }
+        return
+    }
+    let good = p.chains[chain].stages[last].path != "fail"
+    let value = if good { p.chains[chain].stages[last].int(0) } else { 0 }
+    g.answer(mut st, mut w, p, src.callback, good, value)
+    g.answer(mut st, mut w, p, frame.result, good, value)
+    g.discard(frame)
+}
+
+/// `ExecuteCommand`: runs a command for one source.
+priv fn Engine.execute<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, p: Programs, chain: u32, src: Source, flags: u8) {
+    g.quota -= 1
+    let last = p.chains[chain].stages.len() - 1
+    let op = p.chains[chain].stages[last].op
+    let done = if op == .Help { try cmd_help(mut st, mut w, p.tree, src, p.chains[chain].stages[last]) }
+        else if op == .Schedule { try cmd_schedule(mut st, mut w, p, src, p.chains[chain].stages[last]) } else { try run_command(mut st, mut w, src, p.chains[chain].stages[last]) }
+    match move done {
+        .Ok(result) => {
+            g.answer(mut st, mut w, p, src.callback, true, result)
+            st.scores.send_out(mut w)
+        },
+        .Err(why) => {
+            g.answer(mut st, mut w, p, src.callback, false, 0)
+            st.scores.send_out(mut w)
+            if flags & FORKED == 0 { tell_failure(mut w, src, why.message.clone()) }
+        },
+    }
+    World.settle(mut w, mut st.scores)
+}

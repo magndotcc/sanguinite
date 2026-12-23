@@ -1,0 +1,145 @@
+// A pack's zip file, read as Java's `ZipFile` reads one, with its messages. Nothing here is trusted:
+// every offset is checked, and what the entries may unpack to is bounded before any is read.
+namespace mcpack
+
+/// The largest zip file a pack may be, in bytes.
+pub const MAX_ZIP: u64 = 536_870_912
+/// The most entries a pack's zip may list.
+pub const MAX_ZIP_ENTRIES: u64 = 262_144
+/// The most that all files of a zip may unpack to, by what the zip says of them.
+pub const MAX_UNPACKED: u64 = 1_073_741_824
+
+const END_SIGNATURE: u32 = 0x0605_4b50
+const ENTRY_SIGNATURE: u32 = 0x0201_4b50
+const LOCAL_SIGNATURE: u32 = 0x0403_4b50
+
+struct ZipEntry {
+    name: str
+    deflated: bool
+    packed: u64
+    unpacked: u64
+    // Where its local header is.
+    header: u64
+}
+
+/// A zip file, whole in memory.
+pub struct Zip {
+    priv bytes: Vec<u8>
+    priv entries: Vec<ZipEntry>
+}
+
+fn le16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+
+fn le32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+fn zip_error<T>(why: str) -> Result<T, str> { .Err("java.util.zip.ZipException: $why") }
+
+/// Reads the list of files in `bytes`, or gives the exception Java throws.
+pub fn Zip.open(move bytes: Vec<u8>) -> Result<Zip, str> {
+    let b = bytes.view_of()
+    let n = b.len()
+    if n == 0 { return zip_error("zip file is empty") }
+    if n < 22 { return zip_error("zip END header not found") }
+    let end = find_end(b) ?? return zip_error("zip END header not found")
+    let count = le16(b, end + 10)
+    let size = le32(b, end + 12)
+    let offset = le32(b, end + 16)
+    // The zip64 end record is only for archives larger than are taken here.
+    if count == 0xffff || size == 0xffff_ffff || offset == 0xffff_ffff {
+        return zip_error("zip64 archives of this size are not supported")
+    }
+    if size > end { return zip_error("invalid END header (bad central directory size)") }
+    let at = end - size
+    if offset > at { return zip_error("invalid END header (bad central directory offset)") }
+    // Bytes before the zip itself move every header.
+    let base = at - offset
+    if count * 46 > size { return zip_error("invalid END header (total entries count too large)") }
+    let entries: Vec<ZipEntry> = Vec.with_capacity(count)
+    let total: u64 = 0
+    while at + 46 <= end {
+        if le32(b, at) != ENTRY_SIGNATURE.to_u64() { return zip_error("invalid CEN header (bad signature)") }
+        let flags = le16(b, at + 8)
+        let method = le16(b, at + 10)
+        if flags & 1 != 0 { return zip_error("invalid CEN header (encrypted entry)") }
+        if method != 0 && method != 8 { return zip_error("invalid CEN header (bad compression method: $method)") }
+        let name_len = le16(b, at + 28)
+        let next = at + 46 + name_len + le16(b, at + 30) + le16(b, at + 32)
+        if next > end { return zip_error("invalid CEN header (bad header size)") }
+        let name = std.text.from_utf8_slice(b[at + 46..at + 46 + name_len]) catch {
+            std.Malformed { .. } => return zip_error("invalid CEN header (bad entry name or comment)")
+        }
+        let packed = le32(b, at + 20)
+        let unpacked = if method == 0 { packed } else { le32(b, at + 24) }
+        total += unpacked
+        if total > MAX_UNPACKED { return zip_error("the files unpack to more than $MAX_UNPACKED bytes") }
+        if entries.len() == MAX_ZIP_ENTRIES { return zip_error("more than $MAX_ZIP_ENTRIES entries") }
+        entries.push(ZipEntry { name, deflated: method == 8, packed, unpacked, header: base + le32(b, at + 42) })
+        at = next
+    }
+    if at != end { return zip_error("invalid CEN header (bad header size)") }
+    .Ok(Zip { bytes, entries })
+}
+
+// Where the end record is: the last place that has its signature and a comment that fits, or, with
+// bytes after the archive, whose directory starts where it says.
+fn find_end(b: [u8]) -> Option<u64> {
+    let last = b.len() - 22
+    let least = if last > 65535 { last - 65535 } else { 0 }
+    let at = last + 1
+    while at > least {
+        at -= 1
+        if b[at] != 0x50 || le32(b, at) != END_SIGNATURE.to_u64() { continue }
+        if at + 22 + le16(b, at + 20) == b.len() { return .Some(at) }
+        let size = le32(b, at + 12)
+        let offset = le32(b, at + 16)
+        if size + offset > at { continue }
+        let from = at - size
+        if le32(b, from) == ENTRY_SIGNATURE.to_u64() && le32(b, from - offset) == LOCAL_SIGNATURE.to_u64() { return .Some(at) }
+    }
+    .None
+}
+
+/// How many entries the zip lists, folders among them.
+pub fn Zip.len(z: Zip) -> u64 { z.entries.len() }
+
+/// The name of entry `i`, as the zip writes it.
+pub fn Zip.name(z: Zip, i: u64) -> view str { z.entries[i].name }
+
+/// The entry `ZipFile.getEntry` finds by `name`: the last there is.
+pub fn Zip.find(z: Zip, name: str) -> Option<u64> {
+    let i = z.entries.len()
+    while i > 0 {
+        i -= 1
+        if z.entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The contents of entry `i`, or the exception Java throws reading them. As in Java, the checksum
+/// isn't looked at.
+pub fn Zip.read(z: Zip, i: u64) -> Result<Vec<u8>, str> {
+    let e = z.entries[i]
+    let b = z.bytes.view_of()
+    if e.header + 30 > b.len() { return .Err("java.io.EOFException") }
+    if le32(b, e.header) != LOCAL_SIGNATURE.to_u64() { return zip_error("ZipFile invalid LOC header (bad signature)") }
+    let from = e.header + 30 + le16(b, e.header + 26) + le16(b, e.header + 28)
+    if from > b.len() { return .Err("java.io.EOFException") }
+    let to = std.num.min(from + e.packed, b.len())
+    if !e.deflated {
+        if to - from < e.packed { return .Err("java.io.EOFException") }
+        return .Ok(std.slice.to_vec(b[from..to]))
+    }
+    inflate_at_most(b[from..to], e.unpacked)
+}
+
+/// `packed` inflated, if that gives no more than `most` bytes.
+fn inflate_at_most(packed: [u8], most: u64) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: std.num.max(most, 1), max_blocks: packed.len() + 16, size_hint: std.num.min(most, 1 << 20) }
+    let _ = std.compress.deflate.inflate_consumed_into(packed, options, 32768, mut out) catch {
+        std.compress.deflate.Error.OutputTooLarge => return zip_error("invalid entry size"),
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return zip_error("invalid deflated data"),
+    }
+    if out.len() > most { return zip_error("invalid entry size") }
+    .Ok(out)
+}

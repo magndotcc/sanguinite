@@ -1,0 +1,690 @@
+// Ported from Calcite (MIT) world/collision.calx, rebuilt on vanilla 26.4.1's voxel shape grids:
+// BlockCollisions, Shapes.collide, Shapes.joinIsNotEmpty and Entity.collide's helpers.
+namespace mcphys
+
+/// Who is colliding, `CollisionContext`: what scaffolding, powder snow and lava ask about them.
+@derive(Copy)
+pub struct Mover {
+    /// Feet height `getY`.
+    pub y: f64
+    /// Fall distance `fallDistance`.
+    pub fall: f64 = 0.0
+    /// Whether descending, as a crouching player is.
+    pub descending: bool = false
+    /// Whether it walks on powder snow.
+    pub walks_on_snow: bool = false
+    /// Whether it is a falling block entity.
+    pub falling_block: bool = false
+    /// Whether this is a placement context (powder snow/scaffolding have no shape).
+    pub placement: bool = false
+    /// Whether it stands on lava (a strider).
+    pub stands_on_lava: bool = false
+}
+
+/// No entity context (`CollisionContext.empty`): above every block, not descending, placed or
+/// standing on a fluid.
+pub fn Mover.empty() -> Mover {
+    return Mover { y: f64.MAX, fall: 0.0 }
+}
+
+/// The axis numbers, as `Direction.Axis`: x, y, z.
+pub const AXIS_X: i32 = 0
+pub const AXIS_Y: i32 = 1
+pub const AXIS_Z: i32 = 2
+
+/// `1.0E-5F` as a double: the slack in `CollisionContext.isAbove` and elsewhere.
+const SLACK: f64 = 0.000009999999747378752
+
+// What a collider's numbers mean.
+const COLLIDER_BOX: u8 = 0
+const COLLIDER_SHAPE: u8 = 1
+const COLLIDER_EXTRA: u8 = 2
+
+/// One collision shape in a sweep. A box keeps its corners in `a` and `b`; a grid shape keeps its
+/// `getOffset` in `a` and its block position in `b`, which vanilla adds one after the other.
+@derive(Copy)
+pub struct Collider {
+    priv ax: f64
+    priv ay: f64
+    priv az: f64
+    priv bx: f64
+    priv by: f64
+    priv bz: f64
+    priv shape: u32 = 0
+    priv kind: u8 = COLLIDER_BOX
+}
+
+/// Reusable buffers for sweeps, so that moving allocates nothing once they have grown.
+pub struct CollisionScratch {
+    /// Boxes of the entities that may be bumped into (boats, shulkers: `canCollideWith`). The caller
+    /// fills this before a move and clears it after; those out of reach are skipped.
+    pub entities: Vec<Aabb>
+    priv colliders: Vec<Collider>
+    priv heights: Vec<f32>
+    // Shapes of this sweep alone: the world border's and entity boxes inside the block at the origin.
+    priv extra: ShapeTable
+    /// Blocks the last `Body.tick` or `body_apply_inside_blocks` was inside, in vanilla's order.
+    pub inside: Vec<InsideBlock>
+    priv visited: Vec<i64>
+}
+
+/// A block an entity passed through, for the caller to run `entityInside` on; blocks marked
+/// `BLOCK_INERT` with no fluid are left out.
+@derive(Copy)
+pub struct InsideBlock {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// Which step of the movement it was met on (`advanceStep`).
+    pub step: i32
+    /// Whether it touched the block's inside shape.
+    pub in_block: bool
+    /// Whether it touched the block's fluid.
+    pub in_fluid: bool
+    /// `isPrecise`: it ended up there, or moved far.
+    pub precise: bool
+}
+
+/// Empty buffers.
+pub fn CollisionScratch.new() -> CollisionScratch {
+    return CollisionScratch { entities: [], colliders: Vec.with_capacity(32), heights: Vec.with_capacity(16), extra: ShapeTable.empty(), inside: Vec.with_capacity(8), visited: Vec.with_capacity(32) }
+}
+
+/// Number of colliders gathered.
+pub fn CollisionScratch.len(s: CollisionScratch) -> u64 {
+    return s.colliders.len()
+}
+
+/// Forgets the gathered colliders.
+pub fn CollisionScratch.clear(mut s: CollisionScratch) {
+    s.colliders.clear()
+}
+
+priv fn above(m: Mover, y: i32, top: f64) -> bool {
+    return m.y > y.to_f64() + top - SLACK
+}
+
+/// `BlockState.getCollisionShape(level, pos, context)`: a shape id of the caller's table.
+pub fn collision_shape_of<B: BlockAccess>(blocks: B, info: BlockInfo, x: i32, y: i32, z: i32, m: Mover) -> u32 {
+    if info.flags & (BLOCK_SCAFFOLDING | BLOCK_POWDER_SNOW) == 0 {
+        if m.stands_on_lava && info.fluid is .Lava && info.fluid_source && above(m, y, 0.5) && !(blocks.block(x, y + 1, z).fluid is .Lava) {
+            return STRIDER_LAVA_SHAPE
+        }
+        return info.shape
+    }
+    if m.placement {
+        return EMPTY_SHAPE
+    }
+    if info.flags & BLOCK_SCAFFOLDING != 0 {
+        if above(m, y, 1.0) && !m.descending {
+            return info.shape
+        }
+        return if info.flags & BLOCK_SCAFFOLDING_UNSTABLE != 0 && above(m, y, 0.0) { HANGING_SCAFFOLD_SHAPE } else { EMPTY_SHAPE }
+    }
+    // Only an entity gives powder snow a shape.
+    if m.y == f64.MAX {
+        return EMPTY_SHAPE
+    }
+    if m.fall > 2.5 {
+        return FALLING_SNOW_SHAPE
+    }
+    return if m.falling_block || m.walks_on_snow && above(m, y, 1.0) && !m.descending { UNIT_SHAPE } else { EMPTY_SHAPE }
+}
+
+// The run of a shape's cells that share more than nothing with `b0..b1`, from joining the shape's
+// lines with the box's two as `IndirectMerger` does.
+priv fn cells_met(t: ShapeTable, from: u32, n: i32, off: f64, pos: f64, b0: f64, b1: f64) -> (i32, i32) {
+    let at = from.to_u64()
+    let last = f64.NAN
+    let i: i32 = 0
+    // Lines before the box are passed over.
+    while i <= n && t.lines[at + i.to_u64()] + off + pos < b0 + 1.0e-7 {
+        i += 1
+    }
+    let count: i32 = 0
+    let low: i32 = 0
+    let before: i32 = 0
+    let now: i32 = 0
+    if i > 0 {
+        count = 1
+        low = i - 1
+        now = i - 1
+        last = b0
+    }
+    while i <= n {
+        let v = t.lines[at + i.to_u64()] + off + pos
+        if !(v < b1 + 1.0e-7) {
+            break
+        }
+        if !(last >= v - 1.0e-7) {
+            count += 1
+            before = now
+            last = v
+        }
+        now = i
+        if count == 1 {
+            low = i
+        }
+        i += 1
+    }
+    if i == 0 || count == 0 {
+        return (0, 0)
+    }
+    // The box's far end closes the last cell, or lands on a line and is that line.
+    if !(last >= b1 - 1.0e-7) {
+        return (low, now + 1)
+    }
+    return if count > 1 { (low, before + 1) } else { (0, 0) }
+}
+
+// `Shapes.joinIsNotEmpty(shape moved, Shapes.create(box), AND)`; the caller has checked the box's size.
+priv fn shape_meets(t: ShapeTable, shape: u32, ox: f64, oy: f64, oz: f64, px: f64, py: f64, pz: f64, b: Aabb) -> bool {
+    let g = t.grids[shape.to_u64()]
+    let s = g.bounds
+    if s.max_x + ox + px < b.min_x - 1.0e-7 || b.max_x < s.min_x + ox + px - 1.0e-7 || s.max_y + oy + py < b.min_y - 1.0e-7 || b.max_y < s.min_y + oy + py - 1.0e-7 || s.max_z + oz + pz < b.min_z - 1.0e-7 || b.max_z < s.min_z + oz + pz - 1.0e-7 {
+        return false
+    }
+    let (y0, y1) = cells_met(t, g.ys, g.ny, oy, py, b.min_y, b.max_y)
+    if y0 >= y1 { return false }
+    let (x0, x1) = cells_met(t, g.xs, g.nx, ox, px, b.min_x, b.max_x)
+    if x0 >= x1 { return false }
+    let (z0, z1) = cells_met(t, g.zs, g.nz, oz, pz, b.min_z, b.max_z)
+    return t.any_cell(g, x0, x1, y0, y1, z0, z1)
+}
+
+/// Whether any cell in the ranges is filled.
+pub fn ShapeTable.any_cell(t: ShapeTable, g: ShapeGrid, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32) -> bool {
+    for x in x0..x1 {
+        for y in y0..y1 {
+            for z in z0..z1 {
+                if t.cell(g, x, y, z) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+/// Whether `Shapes.create` makes nothing of this box: it is thinner than 1e-7 somewhere.
+pub fn box_is_thin(b: Aabb) -> bool {
+    return b.max_x - b.min_x < 1.0e-7 || b.max_y - b.min_y < 1.0e-7 || b.max_z - b.min_z < 1.0e-7
+}
+
+// `BlockCollisions`: adds the collision shape of every block that `b` meets, or stops at the first.
+priv fn gather_blocks<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, mut out: Vec<Collider>, first_only: bool) -> bool {
+    let thin = box_is_thin(b)
+    let x0 = floor(b.min_x - 1.0e-7) - 1
+    let x1 = floor(b.max_x + 1.0e-7) + 1
+    let y0 = floor(b.min_y - 1.0e-7) - 1
+    let y1 = floor(b.max_y + 1.0e-7) + 1
+    let z0 = floor(b.min_z - 1.0e-7) - 1
+    let z1 = floor(b.max_z + 1.0e-7) + 1
+    for z in z0..=z1 {
+        let ez: i32 = if z == z0 || z == z1 { 1 } else { 0 }
+        for y in y0..=y1 {
+            let ezy: i32 = if y == y0 || y == y1 { ez + 1 } else { ez }
+            for x in x0..=x1 {
+                let edges: i32 = if x == x0 || x == x1 { ezy + 1 } else { ezy }
+                if edges == 3 {
+                    continue
+                }
+                let f = blocks.flags(x, y, z)
+                if f & BLOCK_NO_COLLISION != 0 || edges == 1 && f & BLOCK_LARGE_COLLISION == 0 || edges == 2 && f & BLOCK_MOVING_PISTON == 0 {
+                    continue
+                }
+                let px = x.to_f64()
+                let py = y.to_f64()
+                let pz = z.to_f64()
+                let shape = UNIT_SHAPE
+                let ox = 0.0
+                let oy = 0.0
+                let oz = 0.0
+                if f & BLOCK_FULL_CUBE == 0 {
+                    let info = blocks.block(x, y, z)
+                    shape = collision_shape_of(blocks, info, x, y, z, mover)
+                    if shape == EMPTY_SHAPE {
+                        continue
+                    }
+                    ox = info.offset_x
+                    oy = info.offset_y
+                    oz = info.offset_z
+                }
+                if shape == UNIT_SHAPE {
+                    if b.min_x < px + 1.0 && b.max_x > px && b.min_y < py + 1.0 && b.max_y > py && b.min_z < pz + 1.0 && b.max_z > pz {
+                        if first_only {
+                            return true
+                        }
+                        out.push(Collider { ax: px, ay: py, az: pz, bx: px + 1.0, by: py + 1.0, bz: pz + 1.0 })
+                    }
+                } else if !thin && shape_meets(shapes, shape, ox, oy, oz, px, py, pz, b) {
+                    if first_only {
+                        return true
+                    }
+                    out.push(Collider { ax: ox, ay: oy, az: oz, bx: px, by: py, bz: pz, shape: shape, kind: COLLIDER_SHAPE })
+                }
+            }
+        }
+    }
+    return out.len() > 0
+}
+
+/// Replaces the gathered colliders with the collision shape of every block `b` meets.
+pub fn gather_colliders<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, mut scratch: CollisionScratch) {
+    scratch.colliders.clear()
+    let _ = gather_blocks(shapes, blocks, b, mover, mut scratch.colliders, false)
+}
+
+/// Whether the box `b` meets any block collision shape for `mover`, without allocating.
+pub fn has_collider<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover) -> bool {
+    let none: Vec<Collider> = []
+    return gather_blocks(shapes, blocks, b, mover, mut none, true)
+}
+
+// `EntityGetter.getEntityCollisions`: the entity boxes near `b`, as shapes.
+priv fn gather_entities(b: Aabb, mut scratch: CollisionScratch) {
+    scratch.extra.clear()
+    if scratch.entities.len() == 0 || (b.max_x - b.min_x + (b.max_y - b.min_y) + (b.max_z - b.min_z)) / 3.0 < 1.0e-7 {
+        return
+    }
+    let near = b.inflate(1.0e-7, 1.0e-7, 1.0e-7)
+    for i in 0..scratch.entities.len() {
+        let e = scratch.entities[i]
+        if !near.intersects(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z) || box_is_thin(e) {
+            continue
+        }
+        // Within the block at the origin a box can fall on `Shapes.create`'s finer grids.
+        if e.min_x >= -1.0e-7 && e.min_y >= -1.0e-7 && e.min_z >= -1.0e-7 && e.max_x <= 1.0000001 && e.max_y <= 1.0000001 && e.max_z <= 1.0000001 {
+            let id = scratch.extra.push_box(e)
+            scratch.colliders.push(Collider { ax: 0.0, ay: 0.0, az: 0.0, bx: 0.0, by: 0.0, bz: 0.0, shape: id, kind: COLLIDER_EXTRA })
+        } else {
+            scratch.colliders.push(Collider { ax: e.min_x, ay: e.min_y, az: e.min_z, bx: e.max_x, by: e.max_y, bz: e.max_z })
+        }
+    }
+}
+
+// `WorldBorder.isInsideCloseToBorder`.
+priv fn close_to_border(edges: (f64, f64, f64, f64), x: f64, z: f64, b: Aabb) -> bool {
+    let (min_x, min_z, max_x, max_z) = edges
+    let reach = java_max_f64(java_max_f64((b.max_x - b.min_x).abs(), (b.max_z - b.min_z).abs()), 1.0)
+    let away = java_min_f64(java_min_f64(java_min_f64(x - min_x, max_x - x), z - min_z), max_z - z)
+    return away < reach * 2.0 && x >= min_x - reach && x < max_x + reach && z >= min_z - reach && z < max_z + reach
+}
+
+// Adds the world border's shape: everything outside its whole blocks.
+priv fn push_border(edges: (f64, f64, f64, f64), mut scratch: CollisionScratch) {
+    let (min_x, min_z, max_x, max_z) = edges
+    let inf = f64.INFINITY
+    let all = Aabb { min_x: -inf, min_y: -inf, min_z: -inf, max_x: inf, max_y: inf, max_z: inf }
+    let id = scratch.extra.push_cells([-inf, min_x.floor(), max_x.ceil(), inf], [-inf, inf], [-inf, min_z.floor(), max_z.ceil(), inf], [true, true, true, true, false, true, true, true, true], all)
+    scratch.colliders.push(Collider { ax: 0.0, ay: 0.0, az: 0.0, bx: 0.0, by: 0.0, bz: 0.0, shape: id, kind: COLLIDER_EXTRA })
+}
+
+/// `CollisionGetter.noCollision(entity, box)`: no block, entity or world border in the way of `b`
+/// for an entity standing at `x`, `z`.
+pub fn no_collision<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, x: f64, z: f64, mut scratch: CollisionScratch) -> bool {
+    scratch.colliders.clear()
+    if gather_blocks(shapes, blocks, b, mover, mut scratch.colliders, true) {
+        return false
+    }
+    gather_entities(b, mut scratch)
+    if scratch.colliders.len() > 0 {
+        return false
+    }
+    let .Some(edges) = blocks.border() else { return true }
+    if !close_to_border(edges, x, z, b) || box_is_thin(b) {
+        return true
+    }
+    push_border(edges, mut scratch)
+    return !shape_meets(scratch.extra, scratch.colliders[0].shape, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, b)
+}
+
+/// `ServerGamePacketListenerImpl.isEntityCollidingWithAnythingNew`: whether the box `now` meets a block
+/// or an entity (`scratch.entities`) that the box `before` did not meet. The world border does not count.
+pub fn meets_anything_new<B: BlockAccess>(shapes: ShapeTable, blocks: B, now: Aabb, before: Aabb, mover: Mover, mut scratch: CollisionScratch) -> bool {
+    // `CollisionContext.withPosition`: a placement context at the old box's bottom.
+    let m = mover
+    m.y = before.min_y
+    m.placement = true
+    let b = now.deflate(SLACK)
+    let old = before.deflate(SLACK)
+    scratch.colliders.clear()
+    // An old box too thin for a shape met nothing, so whatever `now` meets is new.
+    if box_is_thin(old) {
+        gather_entities(b, mut scratch)
+        return scratch.colliders.len() > 0 || thin_entity_near(b, scratch) || gather_blocks(shapes, blocks, b, m, mut scratch.colliders, true)
+    }
+    if thin_entity_near(b, scratch) {
+        return true
+    }
+    gather_entities(b, mut scratch)
+    for i in 0..scratch.colliders.len() {
+        let c = scratch.colliders[i]
+        let id = if c.kind == COLLIDER_EXTRA { c.shape } else { scratch.extra.push_box(Aabb { min_x: c.ax, min_y: c.ay, min_z: c.az, max_x: c.bx, max_y: c.by, max_z: c.bz }) }
+        if !shape_meets(scratch.extra, id, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, old) {
+            return true
+        }
+    }
+    scratch.colliders.clear()
+    let _ = gather_blocks(shapes, blocks, b, m, mut scratch.colliders, false)
+    for i in 0..scratch.colliders.len() {
+        let c = scratch.colliders[i]
+        let met = if c.kind == COLLIDER_BOX { shape_meets(shapes, UNIT_SHAPE, 0.0, 0.0, 0.0, c.ax, c.ay, c.az, old) } else { shape_meets(shapes, c.shape, c.ax, c.ay, c.az, c.bx, c.by, c.bz, old) }
+        if !met {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether an entity box near `b` is too thin for a shape. `getEntityCollisions` lists it all the same, as the
+// empty shape, which `gather_entities` leaves out because nothing stops at it.
+priv fn thin_entity_near(b: Aabb, scratch: CollisionScratch) -> bool {
+    if (b.max_x - b.min_x + (b.max_y - b.min_y) + (b.max_z - b.min_z)) / 3.0 < 1.0e-7 {
+        return false
+    }
+    let near = b.inflate(1.0e-7, 1.0e-7, 1.0e-7)
+    for i in 0..scratch.entities.len() {
+        let e = scratch.entities[i]
+        if box_is_thin(e) && near.intersects(e.min_x, e.min_y, e.min_z, e.max_x, e.max_y, e.max_z) {
+            return true
+        }
+    }
+    return false
+}
+
+// `VoxelShape.findIndex`: the last line at or before `v`, or -1.
+@inline
+priv fn find_line(t: ShapeTable, from: u32, n: i32, off: f64, pos: f64, v: f64) -> i32 {
+    let i: i32 = 0
+    while i <= n && !(v < t.lines[(from + i.to_u32()).to_u64()] + off + pos) {
+        i += 1
+    }
+    return i - 1
+}
+
+// `VoxelShape.collideX` for a shape of one cell from `lo` to `hi`, along an axis whose own bounds are
+// `min_a..max_a`; the caller has checked the other two axes.
+@inline
+priv fn collide_cell(lo: f64, hi: f64, min_a: f64, max_a: f64, distance: f64) -> f64 {
+    if distance > 0.0 {
+        if max_a - 1.0e-7 < lo {
+            let d = lo - max_a
+            if d >= -1.0e-7 && d < distance {
+                return d
+            }
+        }
+    } else if !(min_a + 1.0e-7 < hi) {
+        let d = hi - min_a
+        if d <= 1.0e-7 && d > distance {
+            return d
+        }
+    }
+    return distance
+}
+
+@inline
+priv fn cell_beside(lo: f64, hi: f64, min_b: f64, max_b: f64) -> bool {
+    return min_b + 1.0e-7 < hi && !(max_b - 1.0e-7 < lo)
+}
+
+// `VoxelShape.collideX` on a grid.
+priv fn collide_grid(t: ShapeTable, c: Collider, axis: i32, b: Aabb, distance: f64) -> f64 {
+    let g = t.grids[c.shape.to_u64()]
+    let x0: i32 = 0
+    let x1 = g.nx
+    let y0: i32 = 0
+    let y1 = g.ny
+    let z0: i32 = 0
+    let z1 = g.nz
+    if axis != AXIS_Y {
+        y0 = i32_max(0, find_line(t, g.ys, g.ny, c.ay, c.by, b.min_y + 1.0e-7))
+        y1 = i32_min(y1, find_line(t, g.ys, g.ny, c.ay, c.by, b.max_y - 1.0e-7) + 1)
+        if y0 >= y1 { return distance }
+    }
+    if axis != AXIS_X {
+        x0 = i32_max(0, find_line(t, g.xs, g.nx, c.ax, c.bx, b.min_x + 1.0e-7))
+        x1 = i32_min(x1, find_line(t, g.xs, g.nx, c.ax, c.bx, b.max_x - 1.0e-7) + 1)
+        if x0 >= x1 { return distance }
+    }
+    if axis != AXIS_Z {
+        z0 = i32_max(0, find_line(t, g.zs, g.nz, c.az, c.bz, b.min_z + 1.0e-7))
+        z1 = i32_min(z1, find_line(t, g.zs, g.nz, c.az, c.bz, b.max_z - 1.0e-7) + 1)
+        if z0 >= z1 { return distance }
+    }
+    let (from, n, off, pos, min_a, max_a) = match axis {
+        0 => (g.xs, g.nx, c.ax, c.bx, b.min_x, b.max_x),
+        1 => (g.ys, g.ny, c.ay, c.by, b.min_y, b.max_y),
+        _ => (g.zs, g.nz, c.az, c.bz, b.min_z, b.max_z),
+    }
+    if distance > 0.0 {
+        for a in find_line(t, from, n, off, pos, max_a - 1.0e-7) + 1..n {
+            if grid_slice(t, g, axis, a, x0, x1, y0, y1, z0, z1) {
+                let d = t.lines[from.to_u64() + a.to_u64()] + off + pos - max_a
+                return if d >= -1.0e-7 { java_min_f64(distance, d) } else { distance }
+            }
+        }
+        return distance
+    }
+    let a = find_line(t, from, n, off, pos, min_a + 1.0e-7) - 1
+    while a >= 0 {
+        if grid_slice(t, g, axis, a, x0, x1, y0, y1, z0, z1) {
+            let d = t.lines[from.to_u64() + a.to_u64() + 1] + off + pos - min_a
+            return if d <= 1.0e-7 { java_max_f64(distance, d) } else { distance }
+        }
+        a -= 1
+    }
+    return distance
+}
+
+priv fn grid_slice(t: ShapeTable, g: ShapeGrid, axis: i32, a: i32, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32) -> bool {
+    return match axis {
+        0 => a < g.nx && t.any_cell(g, a, a + 1, y0, y1, z0, z1),
+        1 => a < g.ny && t.any_cell(g, x0, x1, a, a + 1, z0, z1),
+        _ => a < g.nz && t.any_cell(g, x0, x1, y0, y1, a, a + 1),
+    }
+}
+
+@inline
+priv fn i32_max(a: i32, b: i32) -> i32 {
+    return if a > b { a } else { b }
+}
+
+@inline
+priv fn i32_min(a: i32, b: i32) -> i32 {
+    return if a < b { a } else { b }
+}
+
+/// `Shapes.collide`: how far of `distance` the box `b` gets along `axis` against the gathered colliders.
+pub fn collide_along(shapes: ShapeTable, scratch: CollisionScratch, axis: i32, b: Aabb, distance: f64) -> f64 {
+    let d = distance
+    for i in 0..scratch.colliders.len() {
+        if d.abs() < 1.0e-7 {
+            return 0.0
+        }
+        let c = scratch.colliders[i]
+        if c.kind == COLLIDER_BOX {
+            if axis == AXIS_Y {
+                if cell_beside(c.ax, c.bx, b.min_x, b.max_x) && cell_beside(c.az, c.bz, b.min_z, b.max_z) {
+                    d = collide_cell(c.ay, c.by, b.min_y, b.max_y, d)
+                }
+            } else if cell_beside(c.ay, c.by, b.min_y, b.max_y) {
+                if axis == AXIS_X {
+                    if cell_beside(c.az, c.bz, b.min_z, b.max_z) {
+                        d = collide_cell(c.ax, c.bx, b.min_x, b.max_x, d)
+                    }
+                } else if cell_beside(c.ax, c.bx, b.min_x, b.max_x) {
+                    d = collide_cell(c.az, c.bz, b.min_z, b.max_z, d)
+                }
+            }
+        } else if c.kind == COLLIDER_SHAPE {
+            d = collide_grid(shapes, c, axis, b, d)
+        } else {
+            d = collide_grid(scratch.extra, c, axis, b, d)
+        }
+    }
+    return d
+}
+
+/// `Entity.collideWithShapes`: how much of a movement the box `b` makes, y first and then the longer
+/// of x and z, each from where the last one left it.
+pub fn collide_with(shapes: ShapeTable, scratch: CollisionScratch, b: Aabb, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    if scratch.colliders.len() == 0 {
+        return (dx, dy, dz)
+    }
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    if dy != 0.0 {
+        y = collide_along(shapes, scratch, AXIS_Y, b, dy)
+    }
+    let z_first = dx.abs() < dz.abs()
+    if z_first && dz != 0.0 {
+        z = collide_along(shapes, scratch, AXIS_Z, b.moved(x, y, z), dz)
+    }
+    if dx != 0.0 {
+        x = collide_along(shapes, scratch, AXIS_X, b.moved(x, y, z), dx)
+    }
+    if !z_first && dz != 0.0 {
+        z = collide_along(shapes, scratch, AXIS_Z, b.moved(x, y, z), dz)
+    }
+    return (x, y, z)
+}
+
+// `Entity.collectCollidersIgnoringWorldBorder`, entities first; `keep` leaves those already gathered.
+priv fn gather_all<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, x: f64, z: f64, mut scratch: CollisionScratch, entities: u64) {
+    scratch.colliders.truncate(entities)
+    if blocks.border() is .Some(edges) {
+        if close_to_border(edges, x, z, b) {
+            push_border(edges, mut scratch)
+        }
+    }
+    let _ = gather_blocks(shapes, blocks, b, mover, mut scratch.colliders, false)
+}
+
+// `Entity.collectCandidateStepUpHeights`: the lines of every collider within a step, lowest first.
+priv fn gather_step_heights(shapes: ShapeTable, mut scratch: CollisionScratch, min_y: f64, most: f32, skip: f32) {
+    scratch.heights.clear()
+    for i in 0..scratch.colliders.len() {
+        let c = scratch.colliders[i]
+        if c.kind == COLLIDER_BOX {
+            if add_step_height(mut scratch.heights, (c.ay - min_y).to_f32(), most, skip) {
+                let _ = add_step_height(mut scratch.heights, (c.by - min_y).to_f32(), most, skip)
+            }
+            continue
+        }
+        let g = if c.kind == COLLIDER_SHAPE { shapes.grids[c.shape.to_u64()] } else { scratch.extra.grids[c.shape.to_u64()] }
+        for j in g.ys..=g.ys + g.ny.to_u32() {
+            let line = if c.kind == COLLIDER_SHAPE { shapes.lines[j.to_u64()] } else { scratch.extra.lines[j.to_u64()] }
+            if !add_step_height(mut scratch.heights, (line + c.ay + c.by - min_y).to_f32(), most, skip) {
+                break
+            }
+        }
+    }
+}
+
+// Adds a height in order; false once a shape's lines are above a step.
+priv fn add_step_height(mut heights: Vec<f32>, h: f32, most: f32, skip: f32) -> bool {
+    if h < 0.0f32 || h == skip {
+        return true
+    }
+    if h > most {
+        return false
+    }
+    let at = heights.len()
+    while at > 0 && heights[at - 1] > h {
+        at -= 1
+    }
+    if at > 0 && heights[at - 1] == h {
+        return true
+    }
+    heights.push(h)
+    let i = heights.len() - 1
+    while i > at {
+        heights[i] = heights[i - 1]
+        i -= 1
+    }
+    heights[at] = h
+    return true
+}
+
+/// `Entity.collide`: how much of a movement an entity makes, stepping up to `step` high.
+pub fn collide_entity<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, x: f64, z: f64, on_ground: bool, step: f32, dx: f64, dy: f64, dz: f64, mut scratch: CollisionScratch) -> (f64, f64, f64) {
+    let most = step.to_f64()
+    let reach = b.expanded_towards(dx, dy, dz)
+    scratch.colliders.clear()
+    gather_entities(reach.expanded_towards(0.0, most, 0.0), mut scratch)
+    let entities = scratch.colliders.len()
+    if dx * dx + dy * dy + dz * dz == 0.0 {
+        return (dx, dy, dz)
+    }
+    gather_all(shapes, blocks, reach, mover, x, z, mut scratch, entities)
+    let (mx, my, mz) = collide_with(shapes, scratch, b, dx, dy, dz)
+    let landed = dy != my && dy < 0.0
+    if !(step > 0.0f32 && (landed || on_ground) && (dx != mx || dz != mz)) {
+        return (mx, my, mz)
+    }
+    let grounded = if landed { b.moved(0.0, my, 0.0) } else { b }
+    let up = grounded.expanded_towards(dx, most, dz)
+    if !landed {
+        up = up.expanded_towards(0.0, -SLACK, 0.0)
+    }
+    gather_all(shapes, blocks, up, mover, x, z, mut scratch, entities)
+    gather_step_heights(shapes, mut scratch, grounded.min_y, step, my.to_f32())
+    for i in 0..scratch.heights.len() {
+        let (sx, sy, sz) = collide_with(shapes, scratch, grounded, dx, scratch.heights[i].to_f64(), dz)
+        if sx * sx + sz * sz > mx * mx + mz * mz {
+            return (sx - 0.0, sy - (b.min_y - grounded.min_y), sz - 0.0)
+        }
+    }
+    return (mx, my, mz)
+}
+
+/// `CollisionGetter.findSupportingBlock`: the block under `probe` whose middle is nearest (px, py, pz).
+pub fn supporting_at<B: BlockAccess>(shapes: ShapeTable, blocks: B, probe: Aabb, px: f64, py: f64, pz: f64, mover: Mover, mut scratch: CollisionScratch) -> Option<(i32, i32, i32)> {
+    scratch.colliders.clear()
+    let _ = gather_blocks(shapes, blocks, probe, mover, mut scratch.colliders, false)
+    if scratch.colliders.len() == 0 {
+        return .None
+    }
+    let best = (0i32, 0i32, 0i32)
+    let least = f64.MAX
+    let found = false
+    for i in 0..scratch.colliders.len() {
+        let c = scratch.colliders[i]
+        let p = if c.kind == COLLIDER_BOX { (c.ax.to_i32(), c.ay.to_i32(), c.az.to_i32()) } else { (c.bx.to_i32(), c.by.to_i32(), c.bz.to_i32()) }
+        let ex = p.0.to_f64() + 0.5 - px
+        let ey = p.1.to_f64() + 0.5 - py
+        let ez = p.2.to_f64() + 0.5 - pz
+        let d = ex * ex + ey * ey + ez * ez
+        if d < least || d == least && (!found || pos_before(best, p)) {
+            found = true
+            best = p
+            least = d
+        }
+    }
+    return if found { .Some(best) } else { .None }
+}
+
+// `Vec3i.compareTo`: y, then z, then x.
+priv fn pos_before(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
+    if a.1 != b.1 {
+        return a.1 < b.1
+    }
+    if a.2 != b.2 {
+        return a.2 < b.2
+    }
+    return a.0 < b.0
+}
+
+/// How far shape `shape`, moved by `ox`, `oy`, `oz`, lets the box `b` go along `axis`:
+/// `VoxelShape.collide` for one shape.
+pub fn collide_shape_table(shapes: ShapeTable, shape: u32, ox: f64, oy: f64, oz: f64, axis: i32, b: Aabb, distance: f64) -> f64 {
+    if shape == EMPTY_SHAPE {
+        return distance
+    }
+    if distance.abs() < 1.0e-7 {
+        return 0.0
+    }
+    return collide_grid(shapes, Collider { ax: 0.0, ay: 0.0, az: 0.0, bx: ox, by: oy, bz: oz, shape: shape, kind: COLLIDER_SHAPE }, axis, b, distance)
+}

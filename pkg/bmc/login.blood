@@ -1,0 +1,252 @@
+// Handshake, status and login, after vanilla's ServerHandshakePacketListenerImpl,
+// ServerStatusPacketListenerImpl and ServerLoginPacketListenerImpl.
+namespace bmc
+
+/// The version name in `outdated_client` and `incompatible`.
+pub const GAME_VERSION: str = "26.4.1"
+/// `ConnectionOptionsPacket` flags.
+const OPTION_ENCRYPTION: u8 = 1
+const OPTION_COMPRESSION: u8 = 2
+
+/// `StringUtil.isValidPlayerName`: at most 16 characters, none a space or control and all ASCII.
+/// The empty name passes there too.
+pub fn valid_player_name(name: str) -> bool {
+    if name.len() > 16 { return false }
+    for ch in name.chars() {
+        if ch <= 32 || ch >= 127 { return false }
+    }
+    true
+}
+
+/// A handshake packet: which protocol comes next.
+pub fn on_handshake_packet(mut c: Conn, mut x: Ctx, packet: mcwire.Packet) needs { mccrypt.AesNative } {
+    let .Ok(.Intention(p)) = try mcproto.decode_handshake_serverbound(packet.id, packet.payload) else {
+        c.close("bad handshake")
+        return
+    }
+    if !x.host.accepts(p.host_name) {
+        c.close("multiplayer.disconnect.rejected")
+        return
+    }
+    match p.intention {
+        .Status => {
+            c.state = .Status
+            if !x.host.enable_status { c.close("disconnect.ignoring_status_request") }
+        },
+        .Login => begin_login(mut c, mut x, p.protocol_version, false),
+        .Transfer => if x.host.accepts_transfers {
+            begin_login(mut c, mut x, p.protocol_version, true)
+        } else {
+            c.state = .Hello
+            c.kick(mut x.enc, "multiplayer.disconnect.transfers_disabled")
+        },
+    }
+}
+
+priv fn begin_login(mut c: Conn, mut x: Ctx, protocol: i32, transferred: bool) needs { mccrypt.AesNative } {
+    c.state = .Hello
+    c.since_ms = x.now_ms
+    c.transferred = transferred
+    if protocol != mcproto.PROTOCOL_VERSION {
+        let key = if protocol < 754 { "multiplayer.disconnect.outdated_client" } else { "multiplayer.disconnect.incompatible" }
+        c.disconnect(mut x.enc, mctext.Component.translatable(key, [mctext.Component.literal(GAME_VERSION)]))
+    }
+}
+
+/// A status packet: the server list answer, then the ping.
+pub fn on_status_packet(mut c: Conn, mut x: Ctx, packet: mcwire.Packet) needs { mccrypt.AesNative } {
+    let .Ok(p) = try mcproto.decode_status_serverbound(packet.id, packet.payload) else {
+        c.close("bad status packet")
+        return
+    }
+    match p {
+        .StatusRequest(_) => {
+            if c.status_sent {
+                c.close("multiplayer.status.request_handled")
+                return
+            }
+            c.status_sent = true
+            x.refresh_status()
+            x.body.clear()
+            mcwire.write_string(mut x.body, x.status_json, 32767) catch {
+                _ => {
+                    c.close("status too long")
+                    return
+                },
+            }
+            c.send(mut x.enc, mcdata.PACKET_STATUS_CLIENTBOUND_STATUS_RESPONSE.to_i32(), x.body)
+        },
+        .PingRequest(ping) => {
+            x.body.clear()
+            mcwire.write_i64(mut x.body, ping.time)
+            c.send(mut x.enc, mcdata.PACKET_STATUS_CLIENTBOUND_PONG_RESPONSE.to_i32(), x.body)
+            c.close("multiplayer.status.request_handled")
+        },
+    }
+}
+
+/// A login packet in any login state.
+pub fn on_login_packet(mut c: Conn, mut x: Ctx, packet: mcwire.Packet) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
+    let p = mcproto.decode_login_serverbound(packet.id, packet.payload) catch {
+        e => {
+            c.bad_packet(mut x.enc, e)
+            return
+        },
+    }
+    match move p {
+        .Hello(hello) => on_hello(mut c, mut x, hello.name),
+        .Key(key) => on_key(mut c, mut x, key),
+        .OptionsApplied(_) => {
+            if !(c.state is .ApplyingEncryption) {
+                c.illegal_state(mut x.enc, "Unexpected acknowledgement packet")
+                return
+            }
+            c.start_encryption()
+            verify(mut c, mut x)
+        },
+        .LoginAcknowledged(_) => {
+            // Vanilla switches first and checks the state after.
+            c.start_compression(x.host.compression_threshold)
+            if !(c.state is .ProtocolSwitching) {
+                c.illegal_state(mut x.enc, "Unexpected login acknowledgement packet")
+                return
+            }
+            start_configuration(mut c, mut x)
+        },
+        .CustomQueryAnswer(_) | .CookieResponse(_) => c.kick(mut x.enc, "multiplayer.disconnect.unexpected_query_response"),
+    }
+}
+
+priv fn on_hello(mut c: Conn, mut x: Ctx, name: str) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
+    if !(c.state is .Hello) {
+        c.illegal_state(mut x.enc, "Unexpected hello packet")
+        return
+    }
+    if !valid_player_name(name) {
+        c.illegal_state(mut x.enc, "Invalid characters in username")
+        return
+    }
+    c.profile.name = name.clone()
+    if !x.host.online_mode {
+        let id = mccrypt.offline_uuid(name)
+        c.profile.id = mcwire.Uuid { high: id.hi, low: id.lo }
+        verify(mut c, mut x)
+        return
+    }
+    let made: Result<mccrypt.SessionKeyExchange, std.os.Errno> = try x.factory.create_server_side(c.id.to_i32(), "server", mcproto.PROTOCOL_VERSION, true)
+    let .Ok(exchange) = made else {
+        c.illegal_state(mut x.enc, "Protocol error")
+        return
+    }
+    let common = exchange.common_info()
+    let key = mcproto.ClientboundKey {
+        salt: common.salt,
+        server_id: "server",
+        server_key: exchange.public_key_der().to_vec(),
+        should_authenticate: common.authentication_requested,
+    }
+    c.exchange = .Some(exchange)
+    c.state = .Key
+    x.body.clear()
+    mcproto.encode_login_key(mut x.body, key) catch {
+        _ => {
+            c.illegal_state(mut x.enc, "Protocol error")
+            return
+        },
+    }
+    c.send(mut x.enc, mcdata.PACKET_LOGIN_CLIENTBOUND_KEY.to_i32(), x.body)
+}
+
+priv fn on_key(mut c: Conn, mut x: Ctx, key: mcproto.ServerboundKey) needs { mccrypt.AesNative } {
+    if !(c.state is .Key) {
+        c.illegal_state(mut x.enc, "Unexpected key packet")
+        return
+    }
+    let exchange = std.mem.take(mut c.exchange)
+    let agreed: Option<(mccrypt.StreamCiphers, str)> = match exchange {
+        .Some(e) => agree(e, key, c.profile.name),
+        .None => .None,
+    }
+    let .Some(pair) = agreed else {
+        c.illegal_state(mut x.enc, "Protocol error")
+        return
+    }
+    let (ciphers, digest) = pair
+    c.pending_ciphers = [ciphers]
+    c.state = .Authenticating
+    let ip: Option<str> = if x.host.prevent_proxy_connections { .Some(c.ip.clone()) } else { .None }
+    x.events.push(.Auth(AuthJob { conn: c.id, name: c.profile.name.clone(), digest, ip }))
+}
+
+/// The stream keys and the session server's digest, if the client's signature proves its key.
+priv fn agree(e: mccrypt.SessionKeyExchange, key: mcproto.ServerboundKey, name: str) -> Option<(mccrypt.StreamCiphers, str)> {
+    try {
+        let keys = e.create_session_keys(key.client_key, name)?
+        if !keys.verify_integrity(key.signature) { return .None }
+        let ciphers = keys.stream_ciphers(.A)?
+        .Some((ciphers, keys.keys_authentication_digest()))
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The session server's answer. Encryption starts only when the client acknowledges the options.
+pub fn Conn.on_auth(mut c: Conn, mut x: Ctx, move outcome: LookupOutcome) needs { mccrypt.AesNative } {
+    if c.closing || !(c.state is .Authenticating) { return }
+    match move outcome {
+        .Joined { profile } => {
+            c.profile = profile
+            c.state = .ApplyingEncryption
+            c.send(mut x.enc, mcdata.PACKET_LOGIN_CLIENTBOUND_APPLY_OPTIONS.to_i32(), [OPTION_ENCRYPTION])
+        },
+        .NotJoined => c.kick(mut x.enc, "multiplayer.disconnect.unverified_username"),
+        .Unavailable => c.kick(mut x.enc, "multiplayer.disconnect.authservers_down"),
+    }
+}
+
+/// `verifyLoginAndFinishConnectionSetup`: may they play, and is somebody already playing as them?
+priv fn verify(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    if refusal(x, c) is .Some(message) {
+        c.disconnect(mut x.enc, message)
+        return
+    }
+    if x.host.compression_threshold >= 0 {
+        x.body.clear()
+        mcwire.write_var_int(mut x.body, x.host.compression_threshold)
+        c.send(mut x.enc, mcdata.PACKET_LOGIN_CLIENTBOUND_SETUP_COMPRESSION.to_i32(), x.body)
+    }
+    if x.playing(c.uuid()) is .Some(_) {
+        c.state = .WaitingForDupe
+        x.events.push(.KickDuplicate { id: c.uuid() })
+    } else {
+        c.finish_login(mut x)
+    }
+}
+
+/// Sends login_finished. Its flags announce compression, which starts at the acknowledgement.
+pub fn Conn.finish_login(mut c: Conn, mut x: Ctx) needs { mccrypt.AesNative } {
+    if c.closing { return }
+    c.state = .ProtocolSwitching
+    let p = mcproto.ClientboundLoginFinished {
+        profile: c.profile.clone(),
+        session_id: x.host.session_id,
+        options: if x.host.compression_threshold >= 0 { OPTION_COMPRESSION } else { 0 },
+    }
+    x.body.clear()
+    mcproto.encode_login_login_finished(mut x.body, p) catch {
+        _ => {
+            c.close("disconnect.packetError")
+            return
+        },
+    }
+    c.send(mut x.enc, mcdata.PACKET_LOGIN_CLIENTBOUND_LOGIN_FINISHED.to_i32(), x.body)
+}
+
+/// `PlayerList.canPlayerLogin` for this connection.
+pub fn refusal(x: Ctx, c: Conn) -> Option<mctext.Component> {
+    let h = x.host
+    match check_login(h.access, c.uuid(), c.ip, x.online.len(), h.whitelist_on, h.max_players, x.wall_ms) {
+        .Some(r) => .Some(refusal_component(r)),
+        .None => .None,
+    }
+}

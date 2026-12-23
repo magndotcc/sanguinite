@@ -1,0 +1,441 @@
+// Vanilla 26.4.1 VoxelShape grids: `Shapes.create`, the join that `optimize` runs, and lookups.
+namespace mcphys
+
+/// The empty shape id, Shape 0.
+pub const EMPTY_SHAPE: u32 = 0
+/// The whole-block shape id, Shape 1 (`Shapes.block()`).
+pub const UNIT_SHAPE: u32 = 1
+/// Shape 2: what hanging scaffolding offers an entity inside its bottom.
+pub const HANGING_SCAFFOLD_SHAPE: u32 = 2
+/// Shape 3: a lava source under a strider, `LivingEntity.getLiquidCollisionShape`.
+pub const STRIDER_LAVA_SHAPE: u32 = 3
+/// Shape 4: powder snow under something falling fast.
+pub const FALLING_SNOW_SHAPE: u32 = 4
+
+/// Where one shape's grid lives: line runs on x, y and z, its filled cells, and its bounds.
+@derive(Copy)
+pub struct ShapeGrid {
+    pub xs: u32 = 0
+    pub ys: u32 = 0
+    pub zs: u32 = 0
+    /// First word of the filled-cell bits; cell (x, y, z) is bit `(x * ny + y) * nz + z`.
+    pub cells: u32 = 0
+    /// Number of cells on each axis; there is one more line than cells.
+    pub nx: i32 = 0
+    pub ny: i32 = 0
+    pub nz: i32 = 0
+    /// Bounds of the filled cells; an empty shape has none.
+    pub bounds: Aabb
+}
+
+/// Compact shared shapes: each one is a run of boxes in vanilla's `toAabbs` order plus the
+/// VoxelShape grid (its lines and filled cells) collisions are computed on.
+/// Shape 0 is empty and Shape 1 is the whole block.
+pub struct ShapeTable {
+    priv starts: Vec<u32>
+    priv boxes: Vec<f64>
+    priv lines: Vec<f64>
+    priv cells: Vec<u64>
+    priv grids: Vec<ShapeGrid>
+}
+
+/// `Shapes.findBits`: the least 0..3 such that both ends fall on a grid of `2^bits` parts, or -1.
+pub fn shape_find_bits(min: f64, max: f64) -> i32 {
+    if min < -1.0e-7 || max > 1.0000001 {
+        return -1
+    }
+    for sh in 0i32..4 {
+        let parts = (1i32 << sh).to_f64()
+        let a = min * parts
+        let b = max * parts
+        let tol = 1.0e-7 * parts
+        if (a - (a + 0.5).floor()).abs() < tol && (b - (b + 0.5).floor()).abs() < tol {
+            return sh
+        }
+    }
+    return -1
+}
+
+// The three line lists of a shape, and whether vanilla would keep it as a `CubeVoxelShape`.
+struct GridLines {
+    cube: bool
+    xs: Vec<f64>
+    ys: Vec<f64>
+    zs: Vec<f64>
+}
+
+priv fn grid_parts(n: u64) -> Vec<f64> {
+    let out = Vec.with_capacity(n + 1)
+    for i in 0..=n {
+        out.push(i.to_f64() / n.to_f64())
+    }
+    return out
+}
+
+priv fn grid_pair(a: f64, b: f64) -> Vec<f64> {
+    let out = Vec.with_capacity(2)
+    out.push(a)
+    out.push(b)
+    return out
+}
+
+// `Shapes.create` for one box.
+priv fn grid_of_box(b: Aabb) -> GridLines {
+    let bx = shape_find_bits(b.min_x, b.max_x)
+    let by = shape_find_bits(b.min_y, b.max_y)
+    let bz = shape_find_bits(b.min_z, b.max_z)
+    if bx < 0 || by < 0 || bz < 0 {
+        return GridLines { cube: false, xs: grid_pair(b.min_x, b.max_x), ys: grid_pair(b.min_y, b.max_y), zs: grid_pair(b.min_z, b.max_z) }
+    }
+    let one: u64 = 1
+    return GridLines { cube: true, xs: grid_parts(one << bx.to_u64()), ys: grid_parts(one << by.to_u64()), zs: grid_parts(one << bz.to_u64()) }
+}
+
+priv fn grid_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+// `IndirectMerger` for a join that keeps either side: sorted, merging lines within 1e-7.
+priv fn grid_merge(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let v = 0.0
+        if i < a.len() && (j >= b.len() || a[i] < b[j] + 1.0e-7) {
+            v = a[i]
+            i += 1
+        } else {
+            v = b[j]
+            j += 1
+        }
+        if out.len() > 0 && out[out.len() - 1] >= v - 1.0e-7 {
+            continue
+        }
+        out.push(v)
+    }
+    return out
+}
+
+priv fn grid_same(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// `Shapes.createIndexMerger`'s line list; the flag says a cube grid survived.
+priv fn grid_axis(cost: u64, cube: bool, a: Vec<f64>, b: Vec<f64>) -> (Vec<f64>, bool) {
+    if cube {
+        let na = a.len() - 1
+        let nb = b.len() - 1
+        let n = na * (nb / grid_gcd(na, nb))
+        if cost * n <= 256 {
+            return (grid_parts(n), true)
+        }
+    }
+    if grid_same(a, b) {
+        return (a.clone(), false)
+    }
+    return (grid_merge(a, b), false)
+}
+
+// `Shapes.joinUnoptimized(first, second, OR)`'s lines.
+priv fn grid_join(a: GridLines, b: GridLines) -> GridLines {
+    let cube = a.cube && b.cube
+    let (xs, cx) = grid_axis(1, cube, a.xs, b.xs)
+    let nx = xs.len() - 1
+    let (ys, cy) = grid_axis(nx, cube, a.ys, b.ys)
+    let (zs, cz) = grid_axis(nx * (ys.len() - 1), cube, a.zs, b.zs)
+    return GridLines { cube: cx && cy && cz, xs: xs, ys: ys, zs: zs }
+}
+
+// The lines `VoxelShape.optimize` leaves: every box joined in turn.
+priv fn grid_of_boxes(boxes: [Aabb]) -> GridLines {
+    let acc = grid_of_box(boxes[0])
+    for i in 1..boxes.len() {
+        acc = grid_join(acc, grid_of_box(boxes[i]))
+    }
+    return acc
+}
+
+// The cell boundary at `v`, within the merging tolerance.
+priv fn grid_index(lines: [f64], v: f64) -> u64 {
+    let best: u64 = 0
+    let gap = f64.MAX
+    for i in 0..lines.len() {
+        let d = (lines[i] - v).abs()
+        if d < gap {
+            gap = d
+            best = i
+        }
+    }
+    return best
+}
+
+/// Appends a shape from its boxes and explicit grid lines, without canonicalizing ids.
+pub fn ShapeTable.push_grid(mut t: ShapeTable, boxes: [Aabb], xs: [f64], ys: [f64], zs: [f64]) -> u32 {
+    let id = t.grids.len().to_u32()
+    for b in boxes {
+        for v in [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z] {
+            t.boxes.push(v)
+        }
+    }
+    t.starts.push((t.boxes.len() / 6).to_u32())
+    if boxes.len() == 0 {
+        let at = t.lines.len().to_u32()
+        t.lines.push(0.0)
+        t.grids.push(ShapeGrid { xs: at, ys: at, zs: at, cells: t.cells.len().to_u32(), bounds: Aabb.empty() })
+        return id
+    }
+    let nx = xs.len() - 1
+    let ny = ys.len() - 1
+    let nz = zs.len() - 1
+    let base = t.cells.len()
+    for _ in 0..(nx * ny * nz + 63) / 64 {
+        t.cells.push(0)
+    }
+    let bounds = boxes[0]
+    for b in boxes {
+        for x in grid_index(xs, b.min_x)..grid_index(xs, b.max_x) {
+            for y in grid_index(ys, b.min_y)..grid_index(ys, b.max_y) {
+                for z in grid_index(zs, b.min_z)..grid_index(zs, b.max_z) {
+                    let bit = (x * ny + y) * nz + z
+                    let one: u64 = 1
+                    t.cells[base + bit / 64] |= one << (bit & 63)
+                }
+            }
+        }
+        bounds = bounds.minmax(b)
+    }
+    let at_x = t.lines.len().to_u32()
+    for v in xs { t.lines.push(v) }
+    let at_y = t.lines.len().to_u32()
+    for v in ys { t.lines.push(v) }
+    let at_z = t.lines.len().to_u32()
+    for v in zs { t.lines.push(v) }
+    t.grids.push(ShapeGrid { xs: at_x, ys: at_y, zs: at_z, cells: base.to_u32(), nx: nx.to_i32(), ny: ny.to_i32(), nz: nz.to_i32(), bounds: bounds })
+    return id
+}
+
+/// Appends `Shapes.create(box)`; a box too thin to have a shape is the empty shape.
+pub fn ShapeTable.push_box(mut t: ShapeTable, b: Aabb) -> u32 {
+    return t.push_boxes([b])
+}
+
+/// Appends a shape from its boxes without canonicalizing ids, deriving the grid vanilla's
+/// `Shapes.create` and `optimize` give those boxes.
+pub fn ShapeTable.push_boxes(mut t: ShapeTable, boxes: [Aabb]) -> u32 {
+    if boxes.len() == 0 {
+        let none: Vec<f64> = []
+        return t.push_grid(boxes, none, none, none)
+    }
+    let g = grid_of_boxes(boxes)
+    return t.push_grid(boxes, g.xs, g.ys, g.zs)
+}
+
+/// Appends a grid with every cell filled that `full` marks, x outermost; its lines may be infinite.
+pub fn ShapeTable.push_cells(mut t: ShapeTable, xs: [f64], ys: [f64], zs: [f64], full: [bool], bounds: Aabb) -> u32 {
+    let id = t.grids.len().to_u32()
+    t.starts.push((t.boxes.len() / 6).to_u32())
+    let base = t.cells.len()
+    for _ in 0..(full.len() + 63) / 64 {
+        t.cells.push(0)
+    }
+    for i in 0..full.len() {
+        let one: u64 = 1
+        if full[i] {
+            t.cells[base + i / 64] |= one << (i & 63)
+        }
+    }
+    let at = t.lines.len().to_u32()
+    for v in xs { t.lines.push(v) }
+    for v in ys { t.lines.push(v) }
+    for v in zs { t.lines.push(v) }
+    let nx = xs.len().to_u32()
+    let ny = ys.len().to_u32()
+    t.grids.push(ShapeGrid { xs: at, ys: at + nx, zs: at + nx + ny, cells: base.to_u32(), nx: nx.to_i32() - 1, ny: ny.to_i32() - 1, nz: zs.len().to_i32() - 1, bounds: bounds })
+    return id
+}
+
+/// Forgets every shape and keeps the memory.
+pub fn ShapeTable.clear(mut t: ShapeTable) {
+    t.starts.clear()
+    t.starts.push(0)
+    t.boxes.clear()
+    t.lines.clear()
+    t.cells.clear()
+    t.grids.clear()
+}
+
+/// A ShapeTable holding the shapes collisions name themselves: the empty shape (0), the whole block
+/// (1) and shapes 2 to 4. Collisions need a table made here.
+pub fn ShapeTable.new() -> ShapeTable {
+    let t = ShapeTable.empty()
+    let none: Vec<Aabb> = []
+    let _ = t.push_boxes(none)
+    let _ = t.push_boxes([Aabb.unit()])
+    let _ = t.push_boxes([Aabb.of(0.0, 0.0, 0.0, 1.0, 0.125, 1.0)])
+    let _ = t.push_boxes([Aabb.of(0.0, 0.0, 0.0, 1.0, 0.5, 1.0)])
+    let _ = t.push_boxes([Aabb.of(0.0, 0.0, 0.0, 1.0, 0.9f32.to_f64(), 1.0)])
+    return t
+}
+
+/// An empty ShapeTable with no shapes; push shapes to build exact ids.
+pub fn ShapeTable.empty() -> ShapeTable {
+    let t = ShapeTable { starts: Vec.with_capacity(8), boxes: Vec.with_capacity(64), lines: Vec.with_capacity(32), cells: Vec.with_capacity(16), grids: Vec.with_capacity(8) }
+    t.starts.push(0)
+    return t
+}
+
+/// Number of registered shapes.
+pub fn ShapeTable.shape_count(t: ShapeTable) -> u64 {
+    return t.grids.len()
+}
+
+priv fn is_unit_box(b: Aabb) -> bool {
+    return b.min_x == 0.0 && b.min_y == 0.0 && b.min_z == 0.0 && b.max_x == 1.0 && b.max_y == 1.0 && b.max_z == 1.0
+}
+
+/// Registers a shape from `boxes` and returns its shape id; an empty list yields id 0 and a
+/// single unit cube yields id 1, avoiding duplicate canonical entries.
+pub fn ShapeTable.register(mut t: ShapeTable, boxes: [Aabb]) -> u32 {
+    if boxes.len() == 0 {
+        return EMPTY_SHAPE
+    }
+    if boxes.len() == 1 && is_unit_box(boxes[0]) {
+        return UNIT_SHAPE
+    }
+    return t.push_boxes(boxes)
+}
+
+/// Registers a shape from flat box coordinates `min_x,min_y,min_z,max_x,max_y,max_z` in blocks.
+pub fn ShapeTable.register_coords(mut t: ShapeTable, coords: [f64]) -> u32 {
+    let n = coords.len() / 6
+    let boxes = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = i * 6
+        boxes.push(Aabb { min_x: coords[at], min_y: coords[at + 1], min_z: coords[at + 2], max_x: coords[at + 3], max_y: coords[at + 4], max_z: coords[at + 5] })
+    }
+    return t.register(boxes)
+}
+
+// Boxes `from..to` of Calcite's compact encoding: each byte is a coordinate in 1/`unit`ths above `floor`.
+priv fn compact_boxes(bytes: [u8], from: u64, to: u64, floor: i32, unit: i32) -> Vec<Aabb> {
+    let out = Vec.with_capacity(to - from)
+    for i in from..to {
+        let v: [f64; 6] = [0.0; 6]
+        for k in 0..6 {
+            v[k] = (bytes[i * 6 + k].to_i32() + floor).to_f64() / unit.to_f64()
+        }
+        out.push(Aabb { min_x: v[0], min_y: v[1], min_z: v[2], max_x: v[3], max_y: v[4], max_z: v[5] })
+    }
+    return out
+}
+
+/// Registers a shape from Calcite's compact encoding, deriving its grid from the boxes.
+pub fn ShapeTable.register_compact(mut t: ShapeTable, bytes: [u8], floor: i32, unit: i32) -> u32 {
+    let boxes = compact_boxes(bytes, 0, bytes.len() / 6, floor, unit)
+    return t.register(boxes)
+}
+
+/// Appends a shape from compact coordinates `bytes[from*6..to*6]` with explicit grid lines,
+/// without canonicalizing ids, so a generated table keeps its exact ids.
+pub fn ShapeTable.push_compact_grid(mut t: ShapeTable, bytes: [u8], from: u64, to: u64, floor: i32, unit: i32, xs: [f64], ys: [f64], zs: [f64]) -> u32 {
+    let boxes = compact_boxes(bytes, from, to, floor, unit)
+    return t.push_grid(boxes, xs, ys, zs)
+}
+
+/// Index of the first box of `shape` in the flat box array.
+pub fn ShapeTable.box_start(t: ShapeTable, shape: u32) -> u64 {
+    if shape.to_u64() >= t.grids.len() {
+        return 0
+    }
+    return t.starts[shape.to_u64()].to_u64()
+}
+
+/// Index one past the last box of `shape`.
+pub fn ShapeTable.box_end(t: ShapeTable, shape: u32) -> u64 {
+    if shape.to_u64() >= t.grids.len() {
+        return 0
+    }
+    return t.starts[shape.to_u64() + 1].to_u64()
+}
+
+/// Number of boxes of `shape`.
+pub fn ShapeTable.box_count(t: ShapeTable, shape: u32) -> u64 {
+    return t.box_end(shape) - t.box_start(shape)
+}
+
+/// Coordinate `at` of the flat box list.
+pub fn ShapeTable.coord(t: ShapeTable, at: u64) -> f64 {
+    return t.boxes[at]
+}
+
+/// Box `i` of the flat box list.
+pub fn ShapeTable.box(t: ShapeTable, i: u64) -> Aabb {
+    let at = i * 6
+    let b: [f64] = t.boxes[at..at + 6]
+    return Aabb { min_x: b[0], min_y: b[1], min_z: b[2], max_x: b[3], max_y: b[4], max_z: b[5] }
+}
+
+/// Whether `shape` is the empty shape id (or unregistered/out of range).
+pub fn ShapeTable.is_empty_shape(t: ShapeTable, shape: u32) -> bool {
+    return t.box_count(shape) == 0
+}
+
+/// The grid header of `shape`.
+pub fn ShapeTable.grid(t: ShapeTable, shape: u32) -> ShapeGrid {
+    return t.grids[shape.to_u64()]
+}
+
+/// Whether cell (x, y, z) of `g` is filled; `DiscreteVoxelShape.isFullWide`, false off the grid.
+@inline
+pub fn ShapeTable.cell(t: ShapeTable, g: ShapeGrid, x: i32, y: i32, z: i32) -> bool {
+    if x < 0 || y < 0 || z < 0 || x >= g.nx || y >= g.ny || z >= g.nz {
+        return false
+    }
+    let bit = ((x * g.ny + y) * g.nz + z).to_u32()
+    return (t.cells[(g.cells + bit / 64).to_u64()] >> (bit & 63).to_u64()) & 1 != 0
+}
+
+/// Start index into the grid lines of `shape` on `axis` (0 x, 1 y, 2 z).
+pub fn ShapeTable.grid_start(t: ShapeTable, shape: u32, axis: i32) -> u64 {
+    let g = t.grids[shape.to_u64()]
+    return (if axis == 0 { g.xs } else if axis == 1 { g.ys } else { g.zs }).to_u64()
+}
+
+/// End index into the grid lines of `shape` on `axis`.
+pub fn ShapeTable.grid_end(t: ShapeTable, shape: u32, axis: i32) -> u64 {
+    let g = t.grids[shape.to_u64()]
+    let n = if axis == 0 { g.nx } else if axis == 1 { g.ny } else { g.nz }
+    return t.grid_start(shape, axis) + n.to_u64() + 1
+}
+
+/// Grid line `i` of the flat line list.
+@inline
+pub fn ShapeTable.grid_line(t: ShapeTable, i: u64) -> f64 {
+    return t.lines[i]
+}
+
+/// The top of a shape (`max(Axis.Y)`), or 0 for an empty shape.
+pub fn ShapeTable.top(t: ShapeTable, shape: u32) -> f64 {
+    return t.grids[shape.to_u64()].bounds.max_y
+}
+
+/// The bottom of a shape (`min(Axis.Y)`), or 0 for an empty shape.
+pub fn ShapeTable.bottom(t: ShapeTable, shape: u32) -> f64 {
+    return t.grids[shape.to_u64()].bounds.min_y
+}

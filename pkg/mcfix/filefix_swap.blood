@@ -1,0 +1,309 @@
+// Ported from Calcite (MIT) storage/filefix.calx: the staged world put in the old one's place,
+// `swapInFixedWorld`, and `upgrade_in_progress.json`, from which a server that was stopped part way
+// goes on.
+namespace mcfix
+
+/// What went wrong as the world was swapped: aborted, with whether every move was put back; the
+/// clean-up once the new world was in; or anything else, as it is.
+pub enum SwapFailure {
+    Aborted(str, bool)
+    Failed(str)
+    Other(str)
+}
+
+priv fn info(mut lines: Vec<mcanvil.LogLine>, text: str) { lines.push(mcanvil.LogLine.info(text)) }
+
+/// `swapInFixedWorld`: `moves` made, and the world in `temp` put where `folder`'s is; with hard links
+/// where the disk has them and `links` allows it.
+pub fn swap_world(mut folder: mcanvil.WorldFolder, moves: [(str, str)], fix_dir: str, temp: str, links: bool, mut lines: Vec<mcanvil.LogLine>) -> Result<(), SwapFailure> needs { std.sys.Fs } {
+    let world = folder.path.clone()
+    let saves: str = mcanvil.parent_path(world).clone()
+    let name: str = mcanvil.base_path(world).clone()
+    let atomic = supports(fix_dir, false)?
+    let hard = links && supports(fix_dir, true)?
+    let upgraded = mcanvil.path_join(saves, available(saves, "$name upgraded")?)
+    let outdated = mcanvil.path_join(saves, available(saves, "$name OUTDATED")?)
+    if !atomic { return .Err(.Other("net.minecraft.util.filefix.AtomicMoveNotSupportedFileFixException")) }
+    info(mut lines, "File system capabilities: FileSystemCapabilities[atomicMove=$atomic, hardLinks=$hard]")
+    let record = mcanvil.path_join(fix_dir, "upgrade_in_progress.json")
+    if hard {
+        for (from, to) in moves {
+            if mcanvil.fs_exists(to) { continue }
+            if !mcanvil.fs_is_file(from) { return .Err(.Aborted("java.lang.IllegalStateException: Not a regular file: $from", true)) }
+            if !hard_link(from, to) {
+                let class = if mcanvil.fs_exists(mcanvil.parent_path(to)) { "FileSystemException" } else { "NoSuchFileException" }
+                return .Err(.Aborted("java.nio.file.$class: $to -> $from", true))
+            }
+        }
+    } else {
+        // It's there already where an upgrade that was stopped goes on.
+        write_record(record, moves_json(moves, world, temp)) catch { e => return .Err(.Aborted(mcanvil.fs_exception(e, record), true)) }
+    }
+    info(mut lines, "Applying file structure changes for world \"${folder.name}\"")
+    if hard {
+        info(mut lines, "Moving new hardlinked world to top level")
+        mcanvil.rename_synced(temp, upgraded) catch {
+            e => {
+                lines.push(mcanvil.LogLine.error("Encountered error trying to move world folder:"))
+                return .Err(.Aborted(mcanvil.fs_exception(e, temp), true))
+            },
+        }
+    } else {
+        info(mut lines, "Moving files into new file structure")
+        let failed = make_moves(moves)
+        if failed.is_empty() {
+            info(mut lines, "Moving new world to top level")
+            mcanvil.rename_synced(temp, upgraded) catch { e => failed = mcanvil.fs_exception(e, temp) }
+        }
+        if !failed.is_empty() {
+            lines.push(mcanvil.LogLine.error("Encountered error while trying to create new world folder:"))
+            let all = revert(moves, mut lines)
+            if all { let _ = gone(record) }
+            return .Err(.Aborted(failed, all))
+        }
+        info(mut lines, "Complete move")
+        if !gone(record) { lines.push(mcanvil.LogLine.warn("Failed to delete $record")) }
+    }
+    info(mut lines, "Start cleanup")
+    let main = gone(mcanvil.path_join(world, "level.dat"))
+    let old = gone(mcanvil.path_join(world, "level.dat_old"))
+    if !main || !old { lines.push(mcanvil.LogLine.warn("Failed to delete outdated level.dat files: ")) }
+    // `releaseTemporarilyAndRun`: the lock let go while the folders are swapped, then taken on
+    // what's at the world's path.
+    folder.close()
+    let failed = exchange(world, upgraded, outdated, mut lines)
+    let quiet: Vec<mcanvil.LogLine> = []
+    match mcanvil.WorldFolder.open(saves, name, mut quiet) {
+        .Ok(again) => {
+            let kept = folder.name.clone()
+            folder = again
+            folder.path = world.clone()
+            folder.name = kept
+        },
+        .Err(e) => if failed.is_empty() { failed = e },
+    }
+    if !failed.is_empty() { return .Err(.Failed(failed)) }
+    info(mut lines, "Done applying file structure changes for world \"${folder.name}\". Cleaning up outdated data...")
+    if mcanvil.fs_exists(outdated) {
+        if (try std.sys.Fs.remove_tree(outdated)) is .Err(_) { lines.push(mcanvil.LogLine.warn("Failed to clean up old world folder")) }
+    }
+    info(mut lines, "Upgrade done for world \"${folder.name}\"")
+    .Ok(())
+}
+
+priv fn write_record(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if mcanvil.fs_exists(path) { mcanvil.replace_file(path, text)? } else { mcanvil.write_new_synced(path, text)? }
+}
+
+// The old world moved out of the way and the new one in: what went wrong, or "".
+pub fn exchange(world: str, upgraded: str, outdated: str, mut lines: Vec<mcanvil.LogLine>) -> str needs { std.sys.Fs } {
+    info(mut lines, "Moving out old world folder")
+    let failed = ""
+    mcanvil.rename_synced(world, outdated) catch {
+        e => {
+            lines.push(mcanvil.LogLine.warn("Failed to move outdated world folder out of the way; will try to delete instead: "))
+            if (try std.sys.Fs.remove_tree(world)) is .Err(_) {
+                lines.push(mcanvil.LogLine.warn("Failed to delete outdated world folder: "))
+                failed = mcanvil.fs_exception(e, world)
+            }
+        },
+    }
+    if !failed.is_empty() { return failed }
+    info(mut lines, "Moving in new world folder")
+    mcanvil.rename_synced(upgraded, world) catch {
+        e => {
+            lines.push(mcanvil.LogLine.warn("Failed to move in new world folder: "))
+            failed = mcanvil.fs_exception(e, upgraded)
+        },
+    }
+    failed
+}
+
+// Each file moved that isn't yet: what went wrong, or "".
+pub fn make_moves(moves: [(str, str)]) -> str needs { std.sys.Fs } {
+    for (from, to) in moves {
+        if !mcanvil.fs_exists(from) && mcanvil.fs_exists(to) { continue }
+        if !mcanvil.fs_is_file(from) { return "java.io.IOException: Not a regular file: $from" }
+        std.sys.Fs.rename(from, to) catch { e => return mcanvil.fs_exception(e, from) }
+    }
+    ""
+}
+
+// `tryRevertMoves`: each file moved back where it was, and whether every one was.
+pub fn revert(moves: [(str, str)], mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs } {
+    let all = true
+    for (from, to) in moves {
+        if !mcanvil.fs_exists(to) && mcanvil.fs_exists(from) { continue }
+        if !mcanvil.fs_is_file(to) {
+            lines.push(mcanvil.LogLine.error("Skipping reverting move from $from to $to as it's not a file"))
+            all = false
+        } else if (try std.sys.Fs.rename(to, from)) is .Ok(_) {
+            info(mut lines, "Reverted move from $from to $to")
+        } else {
+            lines.push(mcanvil.LogLine.error("Failed to revert move from $from to $to"))
+            all = false
+        }
+    }
+    if all { info(mut lines, "Successfully reverted back to previous world state") } else { lines.push(mcanvil.LogLine.error("Completed reverting with errors")) }
+    all
+}
+
+// `Files.deleteIfExists` of a file: whether nothing went wrong.
+priv fn gone(path: str) -> bool needs { std.sys.Fs } {
+    mcanvil.fs_kind(path).is_none() || (try std.sys.Fs.remove(path)) is .Ok(_)
+}
+
+priv fn hard_link(from: str, to: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))) is .Ok(_)
+}
+
+// `supportsHardLinks` or `supportsAtomicMove`: whether a file can be linked or moved in the folder,
+// by doing it.
+priv fn supports(dir: str, link: bool) -> Result<bool, SwapFailure> needs { std.sys.Fs } {
+    let source = mcanvil.temp_path(mcanvil.path_join(dir, "probe-"), "")
+    let target = mcanvil.temp_path(mcanvil.path_join(dir, "probe-"), "-to")
+    mcanvil.write_new_synced(source, []) catch { e => return .Err(.Aborted(mcanvil.fs_exception(e, source), true)) }
+    let works = if link { hard_link(source, target) } else { (try std.sys.Fs.rename(source, target)) is .Ok(_) }
+    let _ = gone(source)
+    let _ = gone(target)
+    .Ok(works)
+}
+
+// `FileUtil.findAvailableName`: `base` made safe for a file's name, then ` (1)`, ` (2)` and so on
+// after it, until a folder can be made there, which is then deleted.
+priv fn available(dir: str, base: str) -> Result<str, SwapFailure> needs { std.sys.Fs } {
+    let name = ""
+    for c in base.chars() {
+        let bad = c == '/' || c == '\n' || c == '\r' || c == '\t' || c == '`' || c == '?' || c == '*' || c == '\\' || c == '<' || c == '>' || c == '|' || c == '"' || c == ':' || c == '.'
+        name.push_scalar(if bad { 95 } else { c })
+    }
+    if !portable(name) { name = "_${name}_" }
+    let count: u64 = 0
+    loop {
+        let tried = if count == 0 { name.clone() } else { "$name ($count)" }
+        let path = mcanvil.path_join(dir, tried)
+        match (try std.sys.Fs.create_dir(path)) {
+            .Ok(_) => {
+                let _ = try std.sys.Fs.remove_tree(path)
+                return .Ok(tried)
+            },
+            .Err(e) => if !(e.kind is .Exists) { return .Err(.Aborted(mcanvil.fs_exception(e, path), true)) },
+        }
+        count += 1
+    }
+}
+
+// `FileUtil.isPathPartPortable`: not a name Windows keeps for itself. No `.` is left in it.
+priv fn portable(name: str) -> bool {
+    let low = ascii_lower(name)
+    if has(["con", "prn", "aux", "nul", "clock$$"], low) { return false }
+    !(low.len() == 4 && (low.starts_with("com") || low.starts_with("lpt")) && low.byte(3) >= '1' && low.byte(3) <= '9')
+}
+
+// `writeMoves`: the moves as `upgrade_in_progress.json`, each path relative to its folder.
+priv fn moves_json(moves: [(str, str)], world: str, temp: str) -> Vec<u8> {
+    let items: Vec<mcanvil.Json> = []
+    for (from, to) in moves {
+        items.push(.Object([
+            mcanvil.JsonMember { key: "from", value: .Str(relative(world, from)) }
+            mcanvil.JsonMember { key: "to", value: .Str(relative(temp, to)) }
+        ]))
+    }
+    let text = mcanvil.pretty(.Object([mcanvil.JsonMember { key: "moves", value: .Array(items) }]))
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.into_vec()
+}
+
+priv fn relative(base: str, path: str) -> str {
+    if path.starts_with(base) && path.len() > base.len() { path[base.len() + 1..].clone() } else { path.clone() }
+}
+
+/// `readMoves`: `upgrade_in_progress.json` as Gson reads it, leniently, and its moves as
+/// `UpgradeInProgress.codec` decodes them.
+pub fn read_moves(world: str, temp: str, file: str) -> Result<Vec<(str, str)>, FileFailure> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.Malformed { .. } => return .Err(.Io("java.nio.charset.MalformedInputException: $file")),
+        std.sys.IoError { .. } => return .Err(.Io("java.nio.file.NoSuchFileException: $file")),
+    }
+    // Text with nothing but white space is `null`, which `JsonOps` can't read as a map.
+    if std.text.trim(text).is_empty() { return .Err(.Other("java.lang.IllegalStateException: Not a JSON object: null")) }
+    let whole = match (try mctext.parse_json(text)) {
+        .Ok(v) => plain_json(v),
+        .Err(e) => return .Err(.Other("com.google.gson.JsonSyntaxException: ${e.message}")),
+    }
+    let .Object(members) = whole else {
+        let class = match whole { .Null => "JsonNull", .Array(_) => "JsonArray", _ => "JsonPrimitive" }
+        return .Err(.Other("com.google.gson.JsonSyntaxException: Expected a com.google.gson.JsonObject but was com.google.gson.$class; at path $$"))
+    }
+    let .Some(found) = json_member(members, "moves") else {
+        return .Err(.Other("java.lang.IllegalStateException: No key moves in MapLike[${mcanvil.element_string(whole)}]"))
+    }
+    let .Array(items) = found else {
+        return .Err(.Other("java.lang.IllegalStateException: Not a json array: ${mcanvil.element_string(found)}"))
+    }
+    let out: Vec<(str, str)> = []
+    // Each move's errors, the last field's first, and the list's the last move's first, as
+    // `DataResult.ap` joins them.
+    let failed: Vec<str> = []
+    for item in items {
+        let at = mcanvil.element_string(item)
+        let .Object(pair) = item else {
+            failed.push("Not a JSON object: $at")
+            continue
+        }
+        let errors: Vec<str> = []
+        let from = guarded(world, json_member(pair, "from"), "from", at, mut errors)?
+        let to = guarded(temp, json_member(pair, "to"), "to", at, mut errors)?
+        if errors.is_empty() { out.push((from, to)) } else { failed.push(last_first(move errors)) }
+    }
+    if !failed.is_empty() { return .Err(.Other("java.lang.IllegalStateException: ${last_first(move failed)}")) }
+    .Ok(out)
+}
+
+// A member's value as `JsonOps` gives it to a codec: the last of its name, and one that's `null`
+// isn't there.
+priv fn json_member(members: [mcanvil.JsonMember], key: str) -> Option<mcanvil.Json> {
+    let found: Option<mcanvil.Json> = .None
+    for m in members { if m.key == key { found = if m.value is .Null { .None } else { .Some(m.value.clone()) } } }
+    found
+}
+
+priv fn last_first(move errors: Vec<str>) -> str {
+    errors.reverse()
+    std.text.join(errors, "; ")
+}
+
+// A move's path, `ExtraCodecs.guardedPathCodec(base)`: a string, made a path and normalized, and
+// refused where it's absolute, starts with `..`, or is empty: the path in `base` it names, or ""
+// with the error.
+priv fn guarded(base: str, value: Option<mcanvil.Json>, key: str, at: str, mut errors: Vec<str>) -> Result<str, FileFailure> {
+    let .Some(v) = value else {
+        errors.push("No key $key in MapLike[$at]")
+        return .Ok("")
+    }
+    let .Str(text) = v else {
+        errors.push("Not a string: ${mcanvil.element_string(v)}")
+        return .Ok("")
+    }
+    for i in 0..text.len() { if text.byte(i) == 0 { return .Err(.Other("java.nio.file.InvalidPathException: Nul character not allowed: $text")) } }
+    let absolute = text.starts_with("/")
+    let parts: Vec<str> = []
+    for part in text.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = pop_last(mut parts)
+                continue
+            }
+            if absolute { continue }
+        }
+        parts.push(part.clone())
+    }
+    let normal = std.text.join(parts, "/")
+    if absolute { errors.push("Illegal absolute path: /$normal") }
+    else if parts.is_empty() { errors.push("Path is empty: ") }
+    else if parts[0] == ".." { errors.push("Illegal path traversal: $normal") }
+    else { return .Ok(mcanvil.path_join(base, normal)) }
+    .Ok("")
+}

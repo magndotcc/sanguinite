@@ -1,0 +1,665 @@
+namespace mctext
+
+/// Maximum JSON nesting depth accepted by the decoder, matching Gson's default limit.
+pub const MAX_JSON_DEPTH: u64 = 255
+
+/// Maximum JSON input length, in bytes, accepted by the decoder.
+pub const MAX_JSON_BYTES: u64 = 4_194_304
+
+/// One member of a JSON object.
+pub struct JsonMember {
+    /// Member name.
+    pub key: str
+    /// Member value.
+    pub value: Json
+}
+
+/// A parsed JSON value. Number text is kept verbatim so translation arguments can keep their
+/// vanilla number type.
+pub enum Json {
+    Null
+    Bool(bool)
+    Number(str)
+    Str(str)
+    Array(Vec<Json>)
+    Object(Vec<JsonMember>)
+}
+
+priv enum JsonPathStep {
+    Index(u64)
+    Name(Option<str>)
+}
+
+priv struct JsonParser {
+    src: view str
+    pos: u64
+    line_start: u64
+    line: u64
+    path: Vec<JsonPathStep>
+    depth: u64
+    lenient: bool
+}
+
+priv const GSON_LINK: str = "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+
+priv fn json_path_text(p: JsonParser) -> str {
+    let out = "$"
+    for step in p.path {
+        match step {
+            JsonPathStep.Index(i) => out.push("[${i}]"),
+            JsonPathStep.Name(name) => {
+                out.push_scalar(46)
+                if name is .Some(n) { out.push(n) }
+            },
+        }
+    }
+    out
+}
+
+priv fn gson_location(p: JsonParser) -> str {
+    let col = p.pos - p.line_start + 1
+    " at line ${p.line + 1} column ${col} path ${json_path_text(p)}"
+}
+
+priv fn gson_syntax(p: JsonParser, msg: str) -> Error {
+    Error.new("com.google.gson.stream.MalformedJsonException: ${msg}${gson_location(p)}${GSON_LINK}")
+}
+
+priv fn gson_eof(p: JsonParser) -> Error {
+    Error.new("java.io.EOFException: End of input${gson_location(p)}")
+}
+
+priv fn gson_not_lenient(p: JsonParser) -> Error {
+    gson_syntax(p, "Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON")
+}
+
+priv fn jp_newline(mut p: JsonParser, at: u64) {
+    p.line_start = at
+    p.line += 1
+}
+
+priv fn jp_literal(p: JsonParser, c: u8) -> Result<bool, Error> {
+    if c == '/' || c == '\\' || c == ';' || c == '#' || c == '=' {
+        if !p.lenient { return .Err(gson_not_lenient(p)) }
+        return .Ok(false)
+    }
+    .Ok(!(c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' ||
+        c == ' ' || c == '\t' || c == 0x0c || c == '\r' || c == '\n'))
+}
+
+priv fn jp_skip_comment(mut p: JsonParser) -> Result<bool, Error> {
+    while p.pos + 2 <= p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == '\n' {
+            let at = p.pos + 1
+            jp_newline(mut p, at)
+        } else if c == '*' && p.src.byte(p.pos + 1) == '/' {
+            return .Ok(true)
+        }
+        p.pos += 1
+    }
+    .Ok(false)
+}
+
+priv fn jp_skip_line(mut p: JsonParser) -> Result<(), Error> {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        p.pos += 1
+        if c == '\n' {
+            let at = p.pos
+            jp_newline(mut p, at)
+            return .Ok(())
+        }
+        if c == '\r' { return .Ok(()) }
+    }
+    .Ok(())
+}
+
+priv fn jp_next(mut p: JsonParser) -> Result<Option<u8>, Error> {
+    loop {
+        if p.pos >= p.src.len() { return .Ok(.None) }
+        let c = p.src.byte(p.pos)
+        p.pos += 1
+        if c == '\n' {
+            let at = p.pos
+            jp_newline(mut p, at)
+        } else if c == ' ' || c == '\r' || c == '\t' || c == 0x0c {
+            // whitespace
+        } else if c == '/' {
+            if p.pos >= p.src.len() {
+                return .Ok(.Some(c))
+            }
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+            let then = p.src.byte(p.pos)
+            if then == '*' {
+                p.pos += 1
+                let closed = jp_skip_comment(mut p)?
+                if !closed {
+                    return .Err(gson_syntax(p, "Unterminated comment"))
+                }
+                p.pos += 2
+            } else if then == '/' {
+                p.pos += 1
+                jp_skip_line(mut p)?
+            } else {
+                return .Ok(.Some(c))
+            }
+        } else if c == '#' {
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+            jp_skip_line(mut p)?
+        } else {
+            return .Ok(.Some(c))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn jp_advance(mut p: JsonParser) {
+    let n = p.path.len()
+    if n == 0 { return }
+    let top = p.path[n - 1].clone()
+    if top is .Index(i) {
+        p.path[n - 1] = .Index(i + 1)
+    }
+}
+
+priv fn jp_escape(mut p: JsonParser) -> Result<u32, Error> {
+    if p.pos >= p.src.len() {
+        return .Err(gson_syntax(p, "Unterminated escape sequence"))
+    }
+    let e = p.src.byte(p.pos)
+    p.pos += 1
+    if e == 'u' {
+        if p.pos + 4 > p.src.len() {
+            return .Err(gson_syntax(p, "Unterminated escape sequence"))
+        }
+        let v: u32 = 0
+        for k in p.pos..p.pos + 4 {
+            let h = p.src.byte(k)
+            let d: u32 = if h >= '0' && h <= '9' { (h - '0').to_u32() }
+                else if h >= 'a' && h <= 'f' { (h - 'a').to_u32() + 10 }
+                else if h >= 'A' && h <= 'F' { (h - 'A').to_u32() + 10 }
+                else {
+                    let four = p.src[p.pos..p.pos + 4]
+                    return .Err(gson_syntax(p, "Malformed Unicode escape \\u${four}"))
+                }
+            v = (v << 4) | d
+        }
+        p.pos += 4
+        return .Ok(v)
+    }
+    if e == 't' { return .Ok(9) }
+    if e == 'b' { return .Ok(8) }
+    if e == 'n' { return .Ok(10) }
+    if e == 'r' { return .Ok(13) }
+    if e == 'f' { return .Ok(12) }
+    if e == '"' || e == '\\' || e == '/' { return .Ok(e.to_u32()) }
+    if e == '\'' {
+        if p.lenient { return .Ok(e.to_u32()) }
+        return .Err(gson_syntax(p, "Invalid escaped character \"'\" in strict mode"))
+    }
+    if e == '\n' {
+        if !p.lenient {
+            return .Err(gson_syntax(p, "Cannot escape a newline character in strict mode"))
+        }
+        let at = p.pos
+        jp_newline(mut p, at)
+        return .Ok(e.to_u32())
+    }
+    .Err(gson_syntax(p, "Invalid escape sequence"))
+}
+
+priv fn jp_quoted(mut p: JsonParser, quote: u8) -> Result<str, Error> {
+    let out = ""
+    // A high half from an escape, waiting for the low half that may follow it.
+    let high: u32 = 0
+    loop {
+        if p.pos >= p.src.len() {
+            return .Err(gson_syntax(p, "Unterminated string"))
+        }
+        let c = p.src.byte(p.pos)
+        if c < 0x20 && !p.lenient {
+            return .Err(gson_syntax(p, "Unescaped control characters (\\u0000-\\u001F) are not allowed in strict mode"))
+        }
+        if c == '\\' {
+            p.pos += 1
+            let unit = jp_escape(mut p)?
+            let is_half = unit >= 0xD800 && unit <= 0xDFFF
+            if high != 0 {
+                if is_half && unit >= 0xDC00 {
+                    push_pair(mut out, high, unit)
+                    high = 0
+                    continue
+                }
+                push_half(mut out, high)
+                high = 0
+            }
+            if !is_half { out.push_scalar(unit) }
+            else if unit < 0xDC00 { high = unit }
+            else { push_half(mut out, unit) }
+            continue
+        }
+        if high != 0 {
+            push_half(mut out, high)
+            high = 0
+        }
+        if c == quote {
+            p.pos += 1
+            return .Ok(out)
+        }
+        // The plain run up to the next quote, escape, line end or control character.
+        let start = p.pos
+        p.pos += 1
+        if c == '\n' {
+            let at = p.pos
+            jp_newline(mut p, at)
+        }
+        while p.pos < p.src.len() {
+            let b = p.src.byte(p.pos)
+            if b == quote || b == '\\' || b < 0x20 { break }
+            p.pos += 1
+        }
+        push_from_utf8(mut out, p.src[start..p.pos])
+    }
+    .Ok(out)
+}
+
+priv fn jp_unquoted(mut p: JsonParser) -> Result<str, Error> {
+    let start = p.pos
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if !jp_literal(p, c)? { break }
+        p.pos += 1
+    }
+    let out = ""
+    push_from_utf8(mut out, p.src[start..p.pos])
+    .Ok(out)
+}
+
+priv fn jp_keyword(mut p: JsonParser) -> Result<Option<Json>, Error> {
+    if p.pos >= p.src.len() { return .Ok(.None) }
+    let c = p.src.byte(p.pos)
+    let word: str = if c == 't' || (p.lenient && c == 'T') { "true" }
+        else if c == 'f' || (p.lenient && c == 'F') { "false" }
+        else if c == 'n' || (p.lenient && c == 'N') { "null" }
+        else { return .Ok(.None) }
+    if p.pos + word.len() > p.src.len() { return .Ok(.None) }
+    for i in 0..word.len() {
+        let u = p.src.byte(p.pos + i)
+        let lower = word.byte(i)
+        let upper = lower - 32
+        if u != lower && !(p.lenient && u == upper) { return .Ok(.None) }
+    }
+    if p.pos + word.len() < p.src.len() {
+        let nextc = p.src.byte(p.pos + word.len())
+        if jp_literal(p, nextc)? { return .Ok(.None) }
+    }
+    p.pos += word.len()
+    if word == "true" { return .Ok(.Some(Json.Bool(true))) }
+    if word == "false" { return .Ok(.Some(Json.Bool(false))) }
+    .Ok(.Some(Json.Null))
+}
+
+priv fn jp_number(mut p: JsonParser) -> Result<Option<str>, Error> {
+    let start = p.pos
+    let n = p.src.len()
+    let mut_part: u8 = 0 // 0 Nothing,1 Sign,2 Digit,3 Point,4 Fraction,5 E,6 ExpSign,7 ExpDigit
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if start + i >= n { break }
+        let c = p.src.byte(start + i)
+        if c == '-' {
+            if mut_part == 0 || mut_part == 5 { mut_part += 1 } else { return .Ok(.None) }
+        } else if c == '+' {
+            if mut_part == 5 { mut_part = 6 } else { return .Ok(.None) }
+        } else if c == 'e' || c == 'E' {
+            if mut_part == 2 || mut_part == 4 { mut_part = 5 } else { return .Ok(.None) }
+        } else if c == '.' {
+            if mut_part == 2 { mut_part = 3 } else { return .Ok(.None) }
+        } else if c < '0' || c > '9' {
+            if jp_literal(p, c)? { return .Ok(.None) }
+            break
+        } else {
+            let d = (c - '0').to_i64()
+            if mut_part == 0 || mut_part == 1 {
+                value = -d
+                mut_part = 2
+            } else if mut_part == 2 {
+                if value == 0 { return .Ok(.None) }
+                value = value.wrapping_mul(10).wrapping_sub(d)
+                mut_part = 2
+            } else if mut_part == 3 || mut_part == 4 {
+                mut_part = 4
+            } else if mut_part == 5 || mut_part == 6 || mut_part == 7 {
+                mut_part = 7
+            }
+        }
+        i += 1
+    }
+    if mut_part != 2 && mut_part != 4 && mut_part != 7 {
+        return .Ok(.None)
+    }
+    let text = p.src[start..start + i].clone()
+    p.pos = start + i
+    .Ok(.Some(text))
+}
+
+priv fn jp_value(mut p: JsonParser, c: u8, in_array: bool) -> Result<Json, Error> {
+    if c == '"' {
+        return .Ok(Json.Str(jp_quoted(mut p, '"')?))
+    }
+    if c == '\'' && p.lenient {
+        return .Ok(Json.Str(jp_quoted(mut p, '\'')?))
+    }
+    if c == '[' || c == '{' {
+        if p.depth == MAX_JSON_DEPTH {
+            let err = Error.new("com.google.gson.stream.MalformedJsonException: Nesting limit ${MAX_JSON_DEPTH} reached${gson_location(p)}")
+            return .Err(err)
+        }
+        p.depth += 1
+        let v = if c == '[' { jp_array(mut p)? } else { jp_object(mut p)? }
+        p.depth -= 1
+        return .Ok(v)
+    }
+    if c == ']' || c == ',' || c == ';' {
+        if !in_array {
+            return .Err(gson_syntax(p, "Unexpected value"))
+        }
+        if !p.lenient { return .Err(gson_not_lenient(p)) }
+        p.pos -= 1
+        return .Ok(Json.Null)
+    }
+    if c == '\'' {
+        return .Err(gson_not_lenient(p))
+    }
+    p.pos -= 1
+    if jp_keyword(mut p)? is .Some(word) {
+        return .Ok(word.clone())
+    }
+    if jp_number(mut p)? is .Some(text) {
+        return .Ok(Json.Number(text.clone()))
+    }
+    if p.pos < p.src.len() && jp_literal(p, p.src.byte(p.pos))? {
+        if !p.lenient { return .Err(gson_not_lenient(p)) }
+        return .Ok(Json.Str(jp_unquoted(mut p)?))
+    }
+    .Err(gson_syntax(p, "Expected value"))
+}
+
+priv fn jp_array(mut p: JsonParser) -> Result<Json, Error> {
+    let items: Vec<Json> = []
+    p.path.push(.Index(0))
+    let first = jp_next(mut p)?
+    let .Some(c0) = first else { return .Err(gson_eof(p)) }
+    if c0 == ']' {
+        p.path.truncate(p.path.len() - 1)
+        return .Ok(Json.Array(items))
+    }
+    let c = c0
+    loop {
+        items.push(jp_value(mut p, c, true)?)
+        jp_advance(mut p)
+        let after = jp_next(mut p)?
+        let .Some(a) = after else { return .Err(gson_eof(p)) }
+        if a == ']' {
+            p.path.truncate(p.path.len() - 1)
+            return .Ok(Json.Array(items))
+        }
+        if a == ';' {
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+        } else if a != ',' {
+            return .Err(gson_syntax(p, "Unterminated array"))
+        }
+        let more = jp_next(mut p)?
+        let .Some(m) = more else { return .Err(gson_eof(p)) }
+        c = m
+    }
+    .Ok(Json.Array(items))
+}
+
+/// The members as Java's map holds them: a name given twice keeps its first place and its last value.
+priv fn jp_unique(move members: Vec<JsonMember>) -> Vec<JsonMember> {
+    let n = members.len()
+    // By name, then by place; sorted, because hostile text may hold very many.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    let twice = false
+    if n <= 16 {
+        for i in 0..n { for j in 0..i { if members[i].key == members[j].key { twice = true } } }
+        if !twice { return members }
+    }
+    order.sort_by { a, b => members[a].key.cmp(members[b].key) }
+    // For each place, where its value comes from; `n` for a name that was there before.
+    let source: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { source.push(n) }
+    let i: u64 = 0
+    while i < n {
+        let last = i
+        while last + 1 < n && members[order[last + 1]].key == members[order[i]].key { last += 1 }
+        if last > i { twice = true }
+        source[order[i]] = order[last]
+        i = last + 1
+    }
+    if !twice { return members }
+    let out: Vec<JsonMember> = []
+    for k in 0..n {
+        if source[k] < n { out.push(JsonMember { key: members[k].key.clone(), value: members[source[k]].value.clone() }) }
+    }
+    out
+}
+
+priv fn jp_object(mut p: JsonParser) -> Result<Json, Error> {
+    let members: Vec<JsonMember> = []
+    p.path.push(.Name(.None))
+    let first = jp_next(mut p)?
+    let .Some(c0) = first else { return .Err(gson_eof(p)) }
+    if c0 == '}' {
+        p.path.truncate(p.path.len() - 1)
+        return .Ok(Json.Object(members))
+    }
+    let c = c0
+    loop {
+        let key = ""
+        if c == '"' {
+            key = jp_quoted(mut p, '"')?
+        } else if c == '\'' {
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+            key = jp_quoted(mut p, '\'')?
+        } else if c == '}' {
+            return .Err(gson_syntax(p, "Expected name"))
+        } else {
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+            p.pos -= 1
+            if p.pos >= p.src.len() {
+                return .Err(gson_syntax(p, "Expected name"))
+            }
+            let lit = jp_literal(p, p.src.byte(p.pos))?
+            if !lit {
+                return .Err(gson_syntax(p, "Expected name"))
+            }
+            key = jp_unquoted(mut p)?
+        }
+        let n = p.path.len()
+        p.path[n - 1] = .Name(.Some(key.clone()))
+        let colon = jp_next(mut p)?
+        let .Some(sep) = colon else { return .Err(gson_eof(p)) }
+        if sep == '=' {
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+            if p.pos < p.src.len() && p.src.byte(p.pos) == '>' { p.pos += 1 }
+        } else if sep != ':' {
+            return .Err(gson_syntax(p, "Expected ':'"))
+        }
+        let start = jp_next(mut p)?
+        let .Some(s) = start else { return .Err(gson_eof(p)) }
+        let v = jp_value(mut p, s, false)?
+        members.push(JsonMember { key: key, value: v })
+        let after = jp_next(mut p)?
+        let .Some(a) = after else { return .Err(gson_eof(p)) }
+        if a == '}' {
+            p.path.truncate(p.path.len() - 1)
+            return .Ok(Json.Object(jp_unique(members)))
+        }
+        if a == ';' {
+            if !p.lenient { return .Err(gson_not_lenient(p)) }
+        } else if a != ',' {
+            return .Err(gson_syntax(p, "Unterminated object"))
+        }
+        let more = jp_next(mut p)?
+        let .Some(m) = more else { return .Err(gson_eof(p)) }
+        c = m
+    }
+    .Ok(Json.Object(members))
+}
+
+/// Decodes JSON text as Gson's lenient `JsonParser` does for text components, with depth and
+/// size caps on hostile input. `src` is real UTF-8; the strings in the result are in held form
+/// (surrogate.blood), so half a surrogate pair written as an escape is kept.
+pub fn parse_json(src: str) -> Json fails { Error } {
+    if src.len() > MAX_JSON_BYTES {
+        fail Error.new("JSON input exceeds size limit")
+    }
+    let p = JsonParser {
+        src: src, pos: 0, line_start: 0, line: 0, path: [], depth: 0, lenient: true
+    }
+    if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        p.pos = 3
+        p.line_start = 3
+    }
+    // Gson's consumeNonExecutePrefix, past whitespace/comments.
+    let first = jp_next(mut p)?
+    if first is .None {
+        return Json.Null
+    }
+    p.pos -= 1
+    if p.pos + 5 <= src.len() && src.byte(p.pos) == ')' && src.byte(p.pos + 1) == ']' &&
+        src.byte(p.pos + 2) == '}' && src.byte(p.pos + 3) == '\'' && src.byte(p.pos + 4) == '\n' {
+        p.pos += 5
+    }
+    let start = jp_next(mut p)?
+    let .Some(c) = start else { return Json.Null }
+    let value = jp_value(mut p, c, false)?
+    if value is Json.Null {
+        return Json.Null
+    }
+    p.lenient = false
+    let after = jp_next(mut p)?
+    if after is .Some(_) {
+        fail gson_not_lenient(p)
+    }
+    value
+}
+
+// --- writing --------------------------------------------------------------------------------------
+
+/// Writes `value` as compact Gson JSON with keys in sorted order, as the recorded probes compare.
+pub fn json_stable(value: Json) -> str {
+    let out = ""
+    write_stable(mut out, value)
+    out
+}
+
+priv fn write_stable(mut out: str, value: Json) {
+    match value {
+        Json.Null => out.push("null"),
+        Json.Bool(b) => out.push(if b { "true" } else { "false" }),
+        Json.Number(t) => out.push(t),
+        Json.Str(s) => push_json_quoted(mut out, s),
+        Json.Array(items) => {
+            out.push_scalar(91)
+            for i in 0..items.len() {
+                if i > 0 { out.push_scalar(44) }
+                write_stable(mut out, items[i].clone())
+            }
+            out.push_scalar(93)
+        },
+        Json.Object(members) => {
+            out.push_scalar(123)
+            let order = sorted_order(members)
+            for i in 0..order.len() {
+                if i > 0 { out.push_scalar(44) }
+                let idx = order[i]
+                push_json_quoted(mut out, members[idx].key)
+                out.push_scalar(58)
+                write_stable(mut out, members[idx].value.clone())
+            }
+            out.push_scalar(125)
+        },
+    }
+}
+
+priv fn sorted_order(members: [JsonMember]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..members.len() { order.push(i) }
+    for i in 1..order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0 && key_before(members[order[j - 1]].key, members[key].key) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+    order
+}
+
+priv fn key_before(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return x > y }
+    }
+    a.len() > b.len()
+}
+
+priv fn control_escape(mut out: str, b: u8) {
+    if b == 9 { out.push("\\t") }
+    else if b == 8 { out.push("\\b") }
+    else if b == 10 { out.push("\\n") }
+    else if b == 13 { out.push("\\r") }
+    else if b == 12 { out.push("\\f") }
+    else {
+        let hex = "0123456789abcdef"
+        out.push("\\u00")
+        out.push_scalar(hex.byte((b / 16).to_u64()).to_u32())
+        out.push_scalar(hex.byte((b % 16).to_u64()).to_u32())
+    }
+}
+
+/// Appends `s` as a Gson string literal (no HTML escaping). Both are in held form, as Gson leaves a
+/// surrogate half as it is; `to_utf8` of the finished text is what Java sends.
+pub fn push_json_quoted(mut out: str, s: str) {
+    out.push_scalar(34)
+    let n = s.len()
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let special = b == '"' || b == '\\' || b < 0x20 ||
+            (b == 0xE2 && i + 2 < n && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9))
+        if special {
+            if i > run_start { out.push(s[run_start..i]) }
+            if b == '"' { out.push("\\\"") }
+            else if b == '\\' { out.push("\\\\") }
+            else if b < 0x20 { control_escape(mut out, b) }
+            else if s.byte(i + 2) == 0xA8 { out.push("\\u2028") }
+            else { out.push("\\u2029") }
+            if b == 0xE2 { i += 3 } else { i += 1 }
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if run_start < n { out.push(s[run_start..n]) }
+    out.push_scalar(34)
+}
+
+/// Finds the member `key` in an object's members.
+pub fn find_member(members: [JsonMember], key: str) -> Option<Json> {
+    let found: Option<Json> = .None
+    for m in members {
+        if m.key == key { found = .Some(m.value.clone()) }
+    }
+    found
+}

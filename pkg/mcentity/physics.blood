@@ -1,0 +1,1090 @@
+// `Entity`'s own physics: collision and stepping up, bouncing, the blocks it moves through, fluids
+// and falling. Everything here works on a live slot and keeps vanilla's order and rounding.
+namespace mcentity
+
+const DEG: f32 = 0.017453292f32
+/// `1.0E-5F` widened, vanilla's usual tolerance.
+const TINY: f64 = 0.000009999999747378752
+
+/// An effect a block has on an entity inside it, put off until the whole move was walked
+/// (`InsideBlockEffectApplier`).
+@derive(Copy)
+pub enum Act {
+    Freeze
+    ClearFreeze
+    FireIgnite
+    LavaIgnite
+    Extinguish
+    FireHurt { amount: f32 }
+    LavaHurt
+    /// Powder snow a burning entity melts.
+    Melt { x: i32, y: i32, z: i32 }
+    /// A filled cauldron a burning entity uses up.
+    Cauldron { x: i32, y: i32, z: i32 }
+}
+
+const PEND_FREEZE: u32 = 1
+const PEND_CLEAR: u32 = 2
+const PEND_FIRE: u32 = 4
+const PEND_LAVA: u32 = 8
+const PEND_OUT: u32 = 16
+
+/// One block of a walk with the step it was met in.
+@derive(Copy)
+pub struct Visit {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub step: i32
+}
+
+/// Reused buffers of the block walk.
+pub struct Walk {
+    visits: Vec<Visit>
+    done: Vec<u64>
+    acts: Vec<Act>
+    fires: Vec<f32>
+    befores: Vec<Act>
+    pend: u32
+    lavas: u32
+    last_step: i32
+    steps: Vec<Step>
+}
+
+pub fn Walk.new() -> Walk {
+    return Walk { visits: Vec.with_capacity(32), done: Vec.with_capacity(32), acts: Vec.with_capacity(8), fires: Vec.new(), befores: Vec.new(), pend: 0, lavas: 0, last_step: -1, steps: Vec.with_capacity(4) }
+}
+
+fn flush(mut k: Walk) {
+    if k.pend & PEND_FREEZE != 0 { k.acts.push(.Freeze) }
+    if k.pend & PEND_CLEAR != 0 { k.acts.push(.ClearFreeze) }
+    if k.pend & PEND_FIRE != 0 { k.acts.push(.FireIgnite) }
+    for i in 0..k.fires.len() { k.acts.push(.FireHurt { amount: k.fires[i] }) }
+    if k.pend & PEND_LAVA != 0 { k.acts.push(.LavaIgnite) }
+    for _ in 0..k.lavas { k.acts.push(.LavaHurt) }
+    for i in 0..k.befores.len() { k.acts.push(k.befores[i]) }
+    if k.pend & PEND_OUT != 0 { k.acts.push(.Extinguish) }
+    k.fires.clear()
+    k.befores.clear()
+    k.lavas = 0
+    k.pend = 0
+}
+
+fn advance(mut k: Walk, step: i32) {
+    if k.last_step != step {
+        k.last_step = step
+        flush(mut k)
+    }
+}
+
+/// What the entity's collisions see.
+pub fn mover_of(es: Entities, i: u64) -> mcphys.Mover {
+    let t = es.hot[i].type_id
+    let snow = type_has_tag(t, TAG_POWDER_SNOW_WALKABLE_MOBS) || es.cold[i].living.snow_boots
+    return mcphys.Mover { y: es.hot[i].y, fall: es.hot[i].fall, descending: flag(es, i, FLAG_CROUCHING), walks_on_snow: snow, falling_block: t == TYPE_FALLING_BLOCK, placement: false, stands_on_lava: t == TYPE_STRIDER }
+}
+
+/// Whether other entities bump into this one as into a block (`canBeCollidedWith`).
+pub fn is_solid_entity(es: Entities, i: u64) -> bool {
+    let t = es.hot[i].type_id
+    return is_solid_kind(t) && (t != TYPE_SHULKER || es.cold[i].living.health > 0.0f32)
+}
+
+fn boat_like(t: u16) -> bool {
+    return is_boat(t) || t == TYPE_MINECART || t == TYPE_CHEST_MINECART || t == TYPE_FURNACE_MINECART || t == TYPE_TNT_MINECART || t == TYPE_HOPPER_MINECART || t == TYPE_SPAWNER_MINECART || t == TYPE_COMMAND_BLOCK_MINECART
+}
+
+/// `canCollideWith`.
+fn collides_with(es: Entities, i: u64, j: u64) -> bool {
+    if es.hot[i].type_id == TYPE_WIND_CHARGE || es.hot[i].type_id == TYPE_BREEZE_WIND_CHARGE {
+        if es.hot[j].type_id == TYPE_WIND_CHARGE || es.hot[j].type_id == TYPE_BREEZE_WIND_CHARGE { return false }
+    }
+    let hit = is_solid_entity(es, j) || (boat_like(es.hot[i].type_id) && is_pushable(es, j))
+    return hit && root_vehicle(es, i) != root_vehicle(es, j)
+}
+
+/// `Entity.isPushable` of any kind.
+pub fn is_pushable(es: Entities, i: u64) -> bool {
+    let t = es.hot[i].type_id
+    if boat_like(t) { return true }
+    if !has_attributes(t) || t == TYPE_ARMOR_STAND || t == TYPE_BAT || t == TYPE_SHULKER && false { return false }
+    return es.cold[i].living.health > 0.0f32 && !es.cold[i].living.climbing && !es.cold[i].living.spectator
+}
+
+/// Puts the boxes of entities in the way into the collision scratch.
+fn fill_colliders(mut es: Entities, mut env: Env, i: u64, area: mcphys.Aabb) {
+    env.scratch.entities.clear()
+    if es.solids == 0 && !boat_like(es.hot[i].type_id) { return }
+    let near = std.mem.take(mut env.solid)
+    es.in_box(area.inflate(1.0e-7, 1.0e-7, 1.0e-7), mut near)
+    for k in 0..near.len() {
+        let j = near[k].slot.to_u64()
+        if j != i && collides_with(es, i, j) { env.scratch.entities.push(es.hot[j].bb) }
+    }
+    near.clear()
+    env.solid = move near
+}
+
+/// `Entity.collide`: how far a move gets, stepping up where that carries it further.
+fn collide<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, mut env: Env, i: u64, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return (0.0, 0.0, 0.0) }
+    let bb = es.hot[i].bb
+    let mover = mover_of(es, i)
+    let step = max_up_step(es, i)
+    fill_colliders(mut es, mut env, i, bb.expanded_towards(dx, dy, dz))
+    let got = mcphys.collide_entity(env.table.states.shapes, w, bb, mover, es.hot[i].x, es.hot[i].z, es.hot[i].on_ground, step, dx, dy, dz, mut env.scratch)
+    env.scratch.entities.clear()
+    return got
+}
+
+/// `Mth.equal(double, double)`.
+fn near_equal(a: f64, b: f64) -> bool { return (b - a).abs() < TINY }
+
+/// `checkSupportingBlock`.
+fn find_support<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, mut env: Env, i: u64, ground: bool, moved: Option<(f64, f64)>) {
+    if !ground {
+        es.hot[i].no_blocks = false
+        es.hot[i].support = .None
+        return
+    }
+    let b = es.hot[i].bb
+    let probe = mcphys.Aabb { min_x: b.min_x, min_y: b.min_y - 1.0e-6, min_z: b.min_z, max_x: b.max_x, max_y: b.min_y, max_z: b.max_z }
+    let mover = mover_of(es, i)
+    let (x, y, z) = (es.hot[i].x, es.hot[i].y, es.hot[i].z)
+    let found = mcphys.supporting_at(env.table.states.shapes, w, probe, x, y, z, mover, mut env.scratch)
+    if found.is_some() || es.hot[i].no_blocks {
+        es.hot[i].support = found
+    } else if moved is .Some(m) {
+        found = mcphys.supporting_at(env.table.states.shapes, w, probe.moved(-m.0, 0.0, -m.1), x, y, z, mover, mut env.scratch)
+        es.hot[i].support = found
+    }
+    es.hot[i].no_blocks = found.is_none()
+}
+
+/// `getOnPos(offset)`.
+pub fn on_pos<W: World + mcphys.BlockAccess>(es: Entities, w: W, i: u64, offset: f32) -> (i32, i32, i32) {
+    let below = mcphys.floor(es.hot[i].y - offset.to_f64())
+    if es.hot[i].support is .Some(s) {
+        if !(offset > 1.0e-5f32) { return s }
+        let info = w.block(s.0, s.1, s.2)
+        let fence = info.flags & mcphys.BLOCK_FENCE != 0
+        if (offset.to_f64() <= 0.5 && fence) || info.flags & mcphys.BLOCK_WALL_OR_GATE != 0 { return s }
+        return (s.0, below, s.2)
+    }
+    return (mcphys.floor(es.hot[i].x), below, mcphys.floor(es.hot[i].z))
+}
+
+fn block_at<W: World + mcphys.BlockAccess>(w: W, p: (i32, i32, i32)) -> mcphys.BlockInfo { return w.block(p.0, p.1, p.2) }
+
+/// `Entity.getGravity`.
+pub fn gravity_of(es: Entities, i: u64) -> f64 {
+    if es.hot[i].no_gravity { return 0.0 }
+    if has_attributes(es.hot[i].type_id) { return es.cold[i].living.attrs.get(ATTR_GRAVITY) }
+    return es.cold[i].simple.gravity
+}
+
+/// `getEffectiveGravity`.
+pub fn effective_gravity(es: Entities, i: u64) -> f64 {
+    let g = gravity_of(es, i)
+    if es.hot[i].vy <= 0.0 && has_attributes(es.hot[i].type_id) && has_effect(es, i, EFFECT_SLOW_FALLING) { return if g < 0.01 { g } else { 0.01 } }
+    return g
+}
+
+pub fn max_up_step(es: Entities, i: u64) -> f32 {
+    if !has_attributes(es.hot[i].type_id) { return 0.0f32 }
+    let s = es.cold[i].living.attrs.get(ATTR_STEP_HEIGHT).to_f32()
+    if controlling_player(es, i).is_some() && s < 1.0f32 { return 1.0f32 }
+    return s
+}
+
+/// The player steering it, if one is.
+pub fn controlling_player(es: Entities, i: u64) -> Option<u64> {
+    if es.cold[i].passengers.is_empty() { return .None }
+    if es.slot(es.cold[i].passengers[0]) is .Some(p) {
+        if es.hot[p].type_id == PLAYER_TYPE_ID && is_steered(es, i) { return .Some(p) }
+    }
+    return .None
+}
+
+/// `restituteMovementAfterCollisions`.
+fn bounce(mut es: Entities, i: u64, on: mcphys.BlockInfo, hit_x: bool, hit_z: bool, my: f64) {
+    let living = has_attributes(es.hot[i].type_id)
+    let shy = flag(es, i, FLAG_CROUCHING)
+    let rest = if shy || !living { 0.0 } else { es.cold[i].living.attrs.get(ATTR_BOUNCINESS) }
+    let (cx, cy, cz) = (es.hot[i].vx, es.hot[i].vy, es.hot[i].vz)
+    let nx = if hit_x { -cx * rest } else { cx }
+    let nz = if hit_z { -cz * rest } else { cz }
+    let ny = cy
+    if es.hot[i].vertical_collision {
+        let g = effective_gravity(es, i)
+        if es.hot[i].vertical_below {
+            if !(-cy <= g) && !shy && on.flags & mcphys.BLOCK_NO_BOUNCE == 0 {
+                let b = (if living { on.bounce } else { on.bounce * 0.8f32 }).to_f64()
+                if b > rest { rest = b }
+            } else {
+                rest = 0.0
+            }
+        }
+        let gain: f64 = 0.0
+        let drag: f64 = 1.0
+        if rest > 0.0 {
+            let part = my / cy
+            gain = part * g
+            drag = 1.0 + part * (air_drag(es, i).to_f64() - 1.0)
+        }
+        ny = (gain - cy) * drag * rest
+    }
+    es.hot[i].vx = nx
+    es.hot[i].vy = ny
+    es.hot[i].vz = nz
+}
+
+/// `getAirDrag`.
+fn air_drag(es: Entities, i: u64) -> f32 {
+    if !has_attributes(es.hot[i].type_id) { return 0.98f32 }
+    return mcphys.modified_friction(if flies_every_way(es.hot[i].type_id) { 0.91f32 } else { 0.98f32 }, es.cold[i].living.attrs.get(ATTR_AIR_DRAG).to_f32())
+}
+
+/// `omnidirectionalAirMover`.
+fn flies_every_way(t: u16) -> bool { return t == TYPE_BEE || t == TYPE_PARROT }
+
+/// `getBlockSpeedFactor`.
+fn block_speed<W: World + mcphys.BlockAccess>(es: Entities, w: W, i: u64) -> f32 {
+    let (bx, by, bz) = block_pos(es, i)
+    let here = w.block(bx, by, bz)
+    let f = here.speed_factor
+    if f == 1.0f32 && here.flags & mcphys.BLOCK_WATER == 0 { f = block_at(w, on_pos(es, w, i, 0.500001f32)).speed_factor }
+    if has_attributes(es.hot[i].type_id) {
+        let e = es.cold[i].living.attrs.get(ATTR_MOVEMENT_EFFICIENCY).to_f32()
+        return f + e * (1.0f32 - f)
+    }
+    return f
+}
+
+fn moves_silently(t: u16) -> bool { return emission_of(t) == 0 }
+
+/// `Entity.move(SELF, delta)`.
+pub fn move_entity<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, dx0: f64, dy0: f64, dz0: f64) {
+    let (dx, dy, dz) = (dx0, dy0, dz0)
+    if es.hot[i].no_physics {
+        move_to(mut es, i, es.hot[i].x + dx, es.hot[i].y + dy, es.hot[i].z + dz)
+        es.hot[i].horizontal_collision = false
+        es.hot[i].vertical_collision = false
+        es.hot[i].vertical_below = false
+        es.hot[i].minor_collision = false
+        return
+    }
+    let (sx, sy, sz) = (es.hot[i].stuck_x, es.hot[i].stuck_y, es.hot[i].stuck_z)
+    if sx * sx + sy * sy + sz * sz > 1.0e-7 {
+        dx *= sx
+        dy *= sy
+        dz *= sz
+        es.hot[i].stuck_x = 0.0
+        es.hot[i].stuck_y = 0.0
+        es.hot[i].stuck_z = 0.0
+        es.hot[i].vx = 0.0
+        es.hot[i].vy = 0.0
+        es.hot[i].vz = 0.0
+    }
+    let (mx, my, mz) = collide(mut es, w, mut env, i, dx, dy, dz)
+    let length = mx * mx + my * my + mz * mz
+    if length > 1.0e-7 || dx * dx + dy * dy + dz * dz - length < 1.0e-7 {
+        let (x, y, z) = (es.hot[i].x, es.hot[i].y, es.hot[i].z)
+        if es.cold[i].steps.len() < 100 { es.cold[i].steps.push(Step { fx: x, fy: y, fz: z, tx: x + mx, ty: y + my, tz: z + mz, by_axis: true, ax: dx, az: dz }) }
+        move_to(mut es, i, x + mx, y + my, z + mz)
+    }
+    let hit_x = !near_equal(dx, mx)
+    let hit_z = !near_equal(dz, mz)
+    es.hot[i].horizontal_collision = hit_x || hit_z
+    let vertical = dy.abs() > 0.0
+    if vertical || es.hot[i].type_id != PLAYER_TYPE_ID {
+        es.hot[i].vertical_collision = dy != my
+        es.hot[i].vertical_below = dy != my && dy < 0.0
+        es.hot[i].on_ground = es.hot[i].vertical_below
+        find_support(mut es, w, mut env, i, es.hot[i].on_ground, .Some((mx, mz)))
+    }
+    es.hot[i].minor_collision = false
+    let effect_pos = on_pos(es, w, i, 0.2f32)
+    let effect = block_at(w, effect_pos)
+    if (vertical && es.hot[i].vertical_collision) || es.hot[i].horizontal_collision { bounce(mut es, i, effect, hit_x, hit_z, my) }
+    if !moves_silently(es.hot[i].type_id) && !is_passenger(es, i) { step_sounds(mut es, mut w, env, i, mx, my, mz, effect_pos, effect) }
+    let f = block_speed(es, w, i).to_f64()
+    es.hot[i].vx *= f
+    es.hot[i].vz *= f
+}
+
+fn climbable_or_snow(info: mcphys.BlockInfo) -> bool { return info.flags & (mcphys.BLOCK_CLIMBABLE | mcphys.BLOCK_POWDER_SNOW) != 0 }
+
+/// `vibrationAndSoundEffectsFromBlock`: whether the step made itself heard.
+fn steps_on(es: Entities, i: u64, info: mcphys.BlockInfo, my: f64) -> bool {
+    if info.flags & mcphys.BLOCK_AIR != 0 { return false }
+    return (es.hot[i].on_ground || climbable_or_snow(info) || (es.hot[i].pose == POSE_CROUCHING && my == 0.0)) && !flag(es, i, FLAG_SWIMMING)
+}
+
+/// `applyMovementEmissionAndPlaySound`.
+fn step_sounds<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, env: Env, i: u64, mx: f64, my: f64, mz: f64, at: (i32, i32, i32), effect: mcphys.BlockInfo) {
+    let all = ((mx * mx + my * my + mz * mz).sqrt() * 0.6f32.to_f64()).to_f32()
+    let flat = ((mx * mx + mz * mz).sqrt() * 0.6f32.to_f64()).to_f32()
+    let under = on_pos(es, w, i, 1.0e-5f32)
+    let info = block_at(w, under)
+    es.hot[i].move_dist += if climbable_or_snow(info) { all } else { flat }
+    es.hot[i].fly_dist += all
+    let _ = env
+    if info.flags & mcphys.BLOCK_AIR != 0 {
+        flap(mut es, i)
+        return
+    }
+    if !(es.hot[i].move_dist > es.hot[i].next_step) { return }
+    let only = under == at
+    let heard = steps_on(es, i, effect, my)
+    if heard {
+        w.emit(.StepSound { entity: es.hot[i].entity_id, x: at.0, y: at.1, z: at.2 })
+        if is_plain_horse(es.hot[i].type_id) { gallops(mut es, i) }
+    }
+    if !only && steps_on(es, i, info, my) { heard = true }
+    if heard {
+        es.hot[i].next_step = next_step(es, i)
+    } else if es.hot[i].water > 0.0 {
+        es.hot[i].next_step = next_step(es, i)
+        // The swim sound's pitch.
+        if emission_of(es.hot[i].type_id) & 1 != 0 {
+            let _ = es.hot[i].random.next_float()
+            let _ = es.hot[i].random.next_float()
+        }
+    }
+}
+
+/// `nextStep`: whole blocks, but every flap for flying mobs.
+fn next_step(es: Entities, i: u64) -> f32 {
+    if es.hot[i].type_id == TYPE_TURTLE { return es.hot[i].move_dist + 0.15f32 }
+    return (es.hot[i].move_dist.to_i32() + 1).to_f32()
+}
+
+fn flap(mut es: Entities, i: u64) { let _ = es.hot[i].type_id }
+
+/// `resetFallDistance`.
+pub fn reset_fall(mut es: Entities, i: u64) { es.hot[i].fall = 0.0 }
+
+/// `makeStuckInBlock` for any kind.
+fn make_stuck(mut es: Entities, i: u64, x: f64, y: f64, z: f64) {
+    let t = es.hot[i].type_id
+    if t == TYPE_SPIDER || t == TYPE_CAVE_SPIDER { if es.stuck_in_web { return } }
+    if t == TYPE_WITHER || t == TYPE_ENDER_DRAGON || t == TYPE_PHANTOM && false { return }
+    es.hot[i].fall = 0.0
+    es.hot[i].stuck_x = x
+    es.hot[i].stuck_y = y
+    es.hot[i].stuck_z = z
+}
+
+@derive(Copy)
+struct Way {
+    x: f64
+    y: f64
+    z: f64
+}
+
+fn sign_step(v: f64) -> i32 { return if v >= 0.0 { 1 } else { -1 } }
+
+/// `BlockPos.betweenCornersInDirection`: walks a box of blocks along a direction, y outermost.
+fn visit_corners(mut out: Vec<Visit>, seen_from: u64, check: bool, a: (i32, i32, i32), b: (i32, i32, i32), d: Way, step: i32) {
+    let x0 = std.num.min(a.0, b.0)
+    let x1 = std.num.max(a.0, b.0)
+    let y0 = std.num.min(a.1, b.1)
+    let y1 = std.num.max(a.1, b.1)
+    let z0 = std.num.min(a.2, b.2)
+    let z1 = std.num.max(a.2, b.2)
+    let (sx, sy, sz) = (sign_step(d.x), sign_step(d.y), sign_step(d.z))
+    let z_first = d.x.abs() < d.z.abs()
+    for j in 0..=(y1 - y0) {
+        let y = if sy > 0 { y0 + j } else { y1 - j }
+        let n1 = if z_first { z1 - z0 } else { x1 - x0 }
+        let n2 = if z_first { x1 - x0 } else { z1 - z0 }
+        for p in 0..=n1 {
+            for q in 0..=n2 {
+                let kx = if z_first { q } else { p }
+                let kz = if z_first { p } else { q }
+                let x = if sx > 0 { x0 + kx } else { x1 - kx }
+                let z = if sz > 0 { z0 + kz } else { z1 - kz }
+                if check {
+                    let dup = false
+                    for v in seen_from..out.len() { if out[v].x == x && out[v].y == y && out[v].z == z { dup = true } }
+                    if dup { continue }
+                }
+                out.push(Visit { x: x, y: y, z: z, step: step })
+            }
+        }
+    }
+}
+
+fn floors(x: f64, y: f64, z: f64) -> (i32, i32, i32) { return (mcphys.floor(x), mcphys.floor(y), mcphys.floor(z)) }
+
+/// `BlockGetter.forEachBlockIntersectedBetween`: every block a box moving to `at` passes, with its step.
+fn blocks_between(mut out: Vec<Visit>, fx: f64, fy: f64, fz: f64, tx: f64, ty: f64, tz: f64, at: mcphys.Aabb) {
+    out.clear()
+    let d = Way { x: tx - fx, y: ty - fy, z: tz - fz }
+    if d.x * d.x + d.y * d.y + d.z * d.z < TINY * TINY {
+        let (x0, y0, z0) = floors(at.min_x, at.min_y, at.min_z)
+        let (x1, y1, z1) = floors(at.max_x, at.max_y, at.max_z)
+        for z in z0..=z1 { for y in y0..=y1 { for x in x0..=x1 { out.push(Visit { x: x, y: y, z: z, step: 0 }) } } }
+        return
+    }
+    let was = at.moved(-d.x, -d.y, -d.z)
+    visit_corners(mut out, 0, false, floors(was.min_x, was.min_y, was.min_z), floors(was.max_x, was.max_y, was.max_z), d, 0)
+    let steps = 0i32
+    let (wx, wy, wz) = (at.max_x - at.min_x, at.max_y - at.min_y, at.max_z - at.min_z)
+    let (cx, cy, cz) = furthest_corner(d)
+    let c = at.center()
+    let to = Way { x: c.x + wx * 0.5 * cx.to_f64(), y: c.y + wy * 0.5 * cy.to_f64(), z: c.z + wz * 0.5 * cz.to_f64() }
+    let from = Way { x: to.x - d.x, y: to.y - d.y, z: to.z - d.z }
+    let (bx, by, bz) = floors(from.x, from.y, from.z)
+    let sx = mcphys.sign_double(d.x)
+    let sy = mcphys.sign_double(d.y)
+    let sz = mcphys.sign_double(d.z)
+    let dtx = if sx == 0 { f64.MAX } else { sx.to_f64() / d.x }
+    let dty = if sy == 0 { f64.MAX } else { sy.to_f64() / d.y }
+    let dtz = if sz == 0 { f64.MAX } else { sz.to_f64() / d.z }
+    let x_part = mcphys.frac(from.x)
+    let y_part = mcphys.frac(from.y)
+    let z_part = mcphys.frac(from.z)
+    let nx = dtx * (if sx > 0 { 1.0 - x_part } else { x_part })
+    let ny = dty * (if sy > 0 { 1.0 - y_part } else { y_part })
+    let nz = dtz * (if sz > 0 { 1.0 - z_part } else { z_part })
+    let guard = 0i32
+    while (nx <= 1.0 || ny <= 1.0 || nz <= 1.0) && guard < 4096 {
+        guard += 1
+        if nx < ny && nx < nz {
+            bx += sx
+            nx += dtx
+        } else if ny < nz && !(nx < ny) {
+            by += sy
+            ny += dty
+        } else {
+            bz += sz
+            nz += dtz
+        }
+        let cell = mcphys.Aabb { min_x: bx.to_f64(), min_y: by.to_f64(), min_z: bz.to_f64(), max_x: bx.to_f64() + 1.0, max_y: by.to_f64() + 1.0, max_z: bz.to_f64() + 1.0 }
+        if clip_box(cell, from, to) is .Some(t) {
+            steps += 1
+            let hx = mcphys.clamp_f64(from.x + t * d.x, cell.min_x + TINY, cell.min_x + 1.0 - TINY)
+            let hy = mcphys.clamp_f64(from.y + t * d.y, cell.min_y + TINY, cell.min_y + 1.0 - TINY)
+            let hz = mcphys.clamp_f64(from.z + t * d.z, cell.min_z + TINY, cell.min_z + 1.0 - TINY)
+            let far = floors(hx - wx * cx.to_f64(), hy - wy * cy.to_f64(), hz - wz * cz.to_f64())
+            visit_corners(mut out, 0, true, (bx, by, bz), far, d, steps)
+        }
+    }
+    visit_corners(mut out, 0, true, floors(at.min_x, at.min_y, at.min_z), floors(at.max_x, at.max_y, at.max_z), d, steps + 1)
+}
+
+fn furthest_corner(d: Way) -> (i32, i32, i32) {
+    let (ax, ay, az) = (d.x.abs(), d.y.abs(), d.z.abs())
+    let (sx, sy, sz) = (sign_step(d.x), sign_step(d.y), sign_step(d.z))
+    if ax <= ay && ax <= az { return (-sx, -sz, sy) }
+    return if ay <= az { (sz, -sy, -sx) } else { (-sy, sx, -sz) }
+}
+
+fn clip_face(best: f64, da: f64, db: f64, dc: f64, at: f64, b0: f64, b1: f64, c0: f64, c1: f64, a: f64, b: f64, c: f64) -> f64 {
+    let s = (at - a) / da
+    let pb = b + s * db
+    let pc = c + s * dc
+    if 0.0 < s && s < best && b0 - 1.0e-7 < pb && pb < b1 + 1.0e-7 && c0 - 1.0e-7 < pc && pc < c1 + 1.0e-7 { return s }
+    return best
+}
+
+/// `AABB.clip`: the part of the way to the first face met.
+fn clip_box(b: mcphys.Aabb, from: Way, to: Way) -> Option<f64> {
+    let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z)
+    let s: f64 = 1.0
+    if dx > 1.0e-7 { s = clip_face(s, dx, dy, dz, b.min_x, b.min_y, b.max_y, b.min_z, b.max_z, from.x, from.y, from.z) } else if dx < -1.0e-7 { s = clip_face(s, dx, dy, dz, b.max_x, b.min_y, b.max_y, b.min_z, b.max_z, from.x, from.y, from.z) }
+    if dy > 1.0e-7 { s = clip_face(s, dy, dz, dx, b.min_y, b.min_z, b.max_z, b.min_x, b.max_x, from.y, from.z, from.x) } else if dy < -1.0e-7 { s = clip_face(s, dy, dz, dx, b.max_y, b.min_z, b.max_z, b.min_x, b.max_x, from.y, from.z, from.x) }
+    if dz > 1.0e-7 { s = clip_face(s, dz, dx, dy, b.min_z, b.min_x, b.max_x, b.min_y, b.max_y, from.z, from.x, from.y) } else if dz < -1.0e-7 { s = clip_face(s, dz, dx, dy, b.max_z, b.min_x, b.max_x, b.min_y, b.max_y, from.z, from.x, from.y) }
+    return if s < 1.0 { .Some(s) } else { .None }
+}
+
+/// `AABB.collidedAlongVector` for one box part.
+fn swept_hits(at_from: mcphys.Aabb, d: Way, part: mcphys.Aabb) -> bool {
+    let c = at_from.center()
+    let from = Way { x: c.x, y: c.y, z: c.z }
+    let to = Way { x: c.x + d.x, y: c.y + d.y, z: c.z + d.z }
+    let grown = part.inflate((at_from.max_x - at_from.min_x) * 0.5 - 1.0e-7, (at_from.max_y - at_from.min_y) * 0.5 - 1.0e-7, (at_from.max_z - at_from.min_z) * 0.5 - 1.0e-7)
+    if grown.holds(mcphys.Vec3 { x: to.x, y: to.y, z: to.z }) || grown.holds(mcphys.Vec3 { x: from.x, y: from.y, z: from.z }) { return true }
+    return clip_box(grown, from, to).is_some()
+}
+
+/// Whether the feet pass through a whole block on their way (`VoxelShape.clip`).
+fn passes_through(v: Visit, from: Way, to: Way) -> bool {
+    let d = Way { x: to.x - from.x, y: to.y - from.y, z: to.z - from.z }
+    if d.x * d.x + d.y * d.y + d.z * d.z < 1.0e-7 { return false }
+    if mcphys.floor(from.x + d.x * 0.001) == v.x && mcphys.floor(from.y + d.y * 0.001) == v.y && mcphys.floor(from.z + d.z * 0.001) == v.z { return true }
+    let (x, y, z) = (v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+    return clip_box(mcphys.Aabb { min_x: x, min_y: y, min_z: z, max_x: x + 1.0, max_y: y + 1.0, max_z: z + 1.0 }, from, to).is_some()
+}
+
+/// `Entity.checkInsideBlocks` for one piece of the way; returns how many steps it took.
+fn walk_piece<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, from: Way, to: Way, most: i32) -> i32 {
+    let at = box_for(es, i, to.x, to.y, to.z).deflate(TINY)
+    let start = box_for(es, i, from.x, from.y, from.z)
+    let d = Way { x: to.x - from.x, y: to.y - from.y, z: to.z - from.z }
+    let far = d.x * d.x + d.y * d.y + d.z * d.z > 0.9999900000002526 * 0.9999900000002526
+    blocks_between(mut env.walk.visits, from.x, from.y, from.z, to.x, to.y, to.z, at)
+    let steps = 0i32
+    let me = es.at(i)
+    for k in 0..env.walk.visits.len() {
+        let v = env.walk.visits[k]
+        if v.step >= most || !es.is_alive(me) || !still_alive(es, i) { break }
+        steps = v.step
+        let st = World.state(w, v.x, v.y, v.z)
+        if env.table.has(st, STATE_AIR) { continue }
+        let touch = env.table.touch(st)
+        let info = w.block(v.x, v.y, v.z)
+        let wet = !(info.fluid is .None)
+        let soft = env.table.has(st, STATE_ENDS_FALLS)
+        if touch == TOUCH_NONE && !wet && !soft { continue }
+        let inside = soft || touch != TOUCH_NONE && touches(es, env, i, st, info, touch, v, start, d)
+        let in_fluid = false
+        if wet {
+            let h = mcphys.fluid_height_at(w, info, v.x, v.y, v.z).to_f64()
+            let (fx, fy, fz) = (v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+            in_fluid = swept_hits(start, d, mcphys.Aabb { min_x: fx, min_y: fy, min_z: fz, max_x: fx + 1.0, max_y: fy + h, max_z: fz + 1.0 })
+        }
+        if !inside && !in_fluid { continue }
+        let key = pack_pos(v.x, v.y, v.z)
+        let dup = false
+        for n in 0..env.walk.done.len() { if env.walk.done[n] == key { dup = true } }
+        if dup { continue }
+        env.walk.done.push(key)
+        advance(mut env.walk, v.step)
+        if inside {
+            let (fx, fy, fz) = (v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+            let precise = far || at.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+            if touch != TOUCH_NONE { touch_block(mut es, mut w, mut env, i, touch, st, v, precise) }
+            if soft && es.is_alive(me) && passes_through(v, from, to) { es.hot[i].fall = 0.0 }
+        }
+        if in_fluid {
+            if info.fluid is .Water {
+                es.hot[i].touched_water = true
+                env.walk.pend |= PEND_OUT
+            } else {
+                env.walk.pend |= PEND_CLEAR | PEND_LAVA
+                env.walk.lavas += 1
+            }
+        }
+    }
+    return steps + 1
+}
+
+/// `BlockPos.asLong`.
+pub fn pack_pos(x: i32, y: i32, z: i32) -> u64 { return ((x.to_i64() & 0x3ffffff) << 38 | (z.to_i64() & 0x3ffffff) << 12 | (y.to_i64() & 0xfff)).to_u64() }
+
+/// Whether the sweep meets the block's `getEntityInsideCollisionShape`, the whole block for nearly all.
+fn touches(es: Entities, env: Env, i: u64, st: u32, info: mcphys.BlockInfo, touch: u8, v: Visit, start: mcphys.Aabb, d: Way) -> bool {
+    let (x, y, z) = (v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+    if touch == TOUCH_POWDER_SNOW {
+        let m = mover_of(es, i)
+        // Powder snow is solid to a fast faller (0.9 high) and to boots above it.
+        if m.fall > 2.5 { return swept_hits(start, d, mcphys.Aabb { min_x: x, min_y: y, min_z: z, max_x: x + 1.0, max_y: y + 0.8999999761581421, max_z: z + 1.0 }) }
+        return true
+    }
+    let shapes = env.table.states.shapes
+    if info.inside == mcphys.UNIT_SHAPE { return true }
+    for k in shapes.box_start(info.inside)..shapes.box_end(info.inside) {
+        if swept_hits(start, d, shapes.box(k).moved(x + info.offset_x, y + info.offset_y, z + info.offset_z)) { return true }
+    }
+    return false
+}
+
+/// `BlockState.entityInside`.
+fn touch_block<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, touch: u8, st: u32, v: Visit, precise: bool) {
+    let t = es.hot[i].type_id
+    let living = has_attributes(t)
+    match touch {
+        TOUCH_FIRE => {
+            env.walk.pend |= PEND_CLEAR | PEND_FIRE
+            env.walk.fires.push(1.0f32)
+        }
+        TOUCH_SOUL_FIRE => {
+            env.walk.pend |= PEND_CLEAR | PEND_FIRE
+            env.walk.fires.push(2.0f32)
+        }
+        TOUCH_LAVA_CAULDRON => {
+            env.walk.pend |= PEND_CLEAR | PEND_LAVA
+            env.walk.lavas += 1
+        }
+        TOUCH_BERRY_YOUNG | TOUCH_BERRY => {
+            if living && t != TYPE_FOX && t != TYPE_BEE {
+                make_stuck(mut es, i, 0.8f32.to_f64(), 0.75, 0.8f32.to_f64())
+                if touch == TOUCH_BERRY {
+                    let mx = (es.hot[i].xo - es.hot[i].x).abs()
+                    let mz = (es.hot[i].zo - es.hot[i].z).abs()
+                    if t == PLAYER_TYPE_ID {
+                        mx = es.hot[i].known_x.abs()
+                        mz = es.hot[i].known_z.abs()
+                    }
+                    if mx * mx + mz * mz > 0.0 && (mx >= 0.003f32.to_f64() || mz >= 0.003f32.to_f64()) { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_SWEET_BERRY_BUSH, 1.0f32)) }
+                }
+            }
+        }
+        TOUCH_WEB => {
+            es.stuck_in_web = true
+            if living && has_effect(es, i, EFFECT_WEAVING) { make_stuck(mut es, i, 0.5, 0.25, 0.5) } else { make_stuck(mut es, i, 0.25, 0.05f32.to_f64(), 0.25) }
+            es.stuck_in_web = false
+        }
+        TOUCH_CACTUS => { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_CACTUS, 1.0f32)) }
+        TOUCH_BUBBLE_UP | TOUCH_BUBBLE_DOWN => {
+            if precise {
+                let above = w.block(v.x, v.y + 1, v.z)
+                bubble(mut es, i, touch == TOUCH_BUBBLE_DOWN, above.shape == 0 && above.fluid is .None)
+            }
+        }
+        TOUCH_POWDER_SNOW => {
+            let (bx, by, bz) = block_pos(es, i)
+            if !living || env.table.touch(World.state(w, bx, by, bz)) == TOUCH_POWDER_SNOW {
+                if es.hot[i].type_id != TYPE_FROSTBITE { make_stuck(mut es, i, 0.9f32.to_f64(), 1.5, 0.9f32.to_f64()) }
+                if es.hot[i].known_x != 0.0 || es.hot[i].known_z != 0.0 {
+                    if env.random.next_bool() {
+                        let _ = env.random.next_float()
+                        let _ = env.random.next_float()
+                    }
+                }
+            }
+            env.walk.befores.push(.Melt { x: v.x, y: v.y, z: v.z })
+            env.walk.pend |= PEND_FREEZE | PEND_OUT
+        }
+        TOUCH_CAMPFIRE => { if living { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_CAMPFIRE, 1.0f32)) } }
+        TOUCH_SOUL_CAMPFIRE => { if living { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_CAMPFIRE, 2.0f32)) } }
+        TOUCH_WITHER_ROSE => {
+            if living && World.difficulty(w) != 0 && !is_invulnerable_to(es, i, Damage.of(DMG_WITHER, 1.0f32)) { let _ = add_effect(mut es, i, Effect { id: EFFECT_WITHER, duration: 40, amplifier: 0 }) }
+        }
+        TOUCH_HONEY => { honey_slide(mut es, mut w, mut env, i, v) }
+        TOUCH_CAULDRON => {
+            env.walk.befores.push(.Cauldron { x: v.x, y: v.y, z: v.z })
+            env.walk.pend |= PEND_OUT
+        }
+        _ => { w.emit(.InsideBlock { entity: es.hot[i].entity_id, x: v.x, y: v.y, z: v.z, state: st }) }
+    }
+}
+
+fn bubble(mut es: Entities, i: u64, down: bool, above: bool) {
+    let y = es.hot[i].vy
+    if above {
+        es.hot[i].vy = if down { mcphys.java_max_f64(-0.9, y - 0.03) } else { mcphys.java_min_f64(1.8, y + 0.1) }
+    } else {
+        es.hot[i].vy = if down { mcphys.java_max_f64(-0.3, y - 0.03) } else { mcphys.java_min_f64(0.7, y + 0.06) }
+        es.hot[i].fall = 0.0
+    }
+}
+
+fn honey_slide<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, v: Visit) {
+    if es.hot[i].on_ground || es.hot[i].y > v.y.to_f64() + 0.9375 - 1.0e-7 { return }
+    let old = es.hot[i].vy / 0.98f32.to_f64() + 0.08
+    if old >= -0.08 { return }
+    let dx = (v.x.to_f64() + 0.5 - es.hot[i].x).abs()
+    let dz = (v.z.to_f64() + 0.5 - es.hot[i].z).abs()
+    let reach = 0.4375 + (es.hot[i].width / 2.0f32).to_f64()
+    if !(dx + 1.0e-7 > reach || dz + 1.0e-7 > reach) { return }
+    if old < -0.13 {
+        let f = -0.05 / old
+        es.hot[i].vx *= f
+        es.hot[i].vz *= f
+    }
+    es.hot[i].vy = (-0.05 - 0.08) * 0.98f32.to_f64()
+    es.hot[i].fall = 0.0
+    let t = es.hot[i].type_id
+    if has_attributes(t) || boat_like(t) || t == TYPE_TNT {
+        let _ = env.random.below(5)
+        if env.random.below(5) == 0 { w.emit(.EntityEvent { entity: es.hot[i].entity_id, event: 53 }) }
+    }
+}
+
+/// `Entity.isInRain`.
+pub fn in_rain<W: World + mcphys.BlockAccess>(es: Entities, w: W, i: u64) -> bool {
+    let (x, y, z) = block_pos(es, i)
+    return w.raining_at(x, y, z) || w.raining_at(x, mcphys.floor(es.hot[i].bb.max_y), z)
+}
+
+/// `isOnFire`.
+pub fn on_fire(es: Entities, i: u64) -> bool {
+    // A blaze is what it shows; magma cubes, striders and skulls never are.
+    if es.hot[i].type_id == TYPE_BLAZE { return es.cold[i].data.flag(16, 1) }
+    return es.hot[i].fire_ticks > 0 && !fire_immune(es, i)
+}
+
+/// `extinguishFire`: with its hiss.
+pub fn extinguish(mut es: Entities, i: u64) {
+    if on_fire(es, i) { extinguish_sound(mut es, i) }
+    clear_fire(mut es, i)
+}
+
+pub fn clear_fire(mut es: Entities, i: u64) { if es.hot[i].fire_ticks > 0 { es.hot[i].fire_ticks = 0 } }
+
+/// `igniteForTicks`; living entities take burning time from an attribute.
+pub fn ignite(mut es: Entities, i: u64, ticks: i32) {
+    let n = ticks
+    if has_attributes(es.hot[i].type_id) { n = (ticks.to_f64() * es.cold[i].living.attrs.get(ATTR_BURNING_TIME)).ceil().to_i32() }
+    if es.hot[i].fire_ticks < n { es.hot[i].fire_ticks = n }
+    es.hot[i].frozen = 0
+}
+
+pub fn can_freeze(es: Entities, i: u64) -> bool {
+    if type_has_tag(es.hot[i].type_id, TAG_IMMUNE_TO_FREEZING) || on_fire(es, i) { return false }
+    return !es.cold[i].living.spectator && !es.cold[i].living.warm_clothes
+}
+
+fn extinguish_sound(mut es: Entities, i: u64) {
+    if es.hot[i].extinguish_cooldown > 0 { return }
+    es.hot[i].extinguish_cooldown = 20
+    if es.hot[i].silent { return }
+    let _ = es.hot[i].random.next_float()
+    let _ = es.hot[i].random.next_float()
+}
+
+fn run_act<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, act: Act) {
+    match act {
+        .Freeze => {
+            es.hot[i].in_powder_snow = true
+            if can_freeze(es, i) { es.hot[i].frozen = std.num.min((es.hot[i].frozen + 1), 140) }
+        }
+        .ClearFreeze => { es.hot[i].frozen = 0 }
+        .FireIgnite => {
+            if fire_immune(es, i) { return }
+            if es.hot[i].fire_ticks < 0 {
+                es.hot[i].fire_ticks += 1
+            } else if es.hot[i].type_id == PLAYER_TYPE_ID {
+                es.hot[i].fire_ticks += env.random.between(1, 3)
+            }
+            if es.hot[i].fire_ticks >= 0 { ignite(mut es, i, 160) }
+        }
+        .LavaIgnite => { if !fire_immune(es, i) { ignite(mut es, i, 300) } }
+        .Extinguish => { clear_fire(mut es, i) }
+        .FireHurt { amount } => { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_IN_FIRE, amount)) }
+        .LavaHurt => {
+            if fire_immune(es, i) { return }
+            if hurt(mut es, mut w, mut env, i, Damage.of(DMG_LAVA, 4.0f32)) && plays_lava_sound(mut es, i) && !es.hot[i].silent { let _ = es.hot[i].random.next_float() }
+        }
+        .Melt { x, y, z } => {
+            if on_fire(es, i) && (World.rule(w, RULE_MOB_GRIEFING) || es.hot[i].type_id == PLAYER_TYPE_ID) { w.emit(.DestroyBlock { x: x, y: y, z: z, drop: false, entity: es.hot[i].entity_id }) }
+        }
+        .Cauldron { x, y, z } => {
+            if on_fire(es, i) { w.emit(.InsideBlock { entity: es.hot[i].entity_id, x: x, y: y, z: z, state: World.state(w, x, y, z) }) }
+        }
+    }
+}
+
+/// `shouldPlayLavaHurtSound`: an item sizzles only every so often.
+fn plays_lava_sound(mut es: Entities, i: u64) -> bool {
+    if es.hot[i].type_id != TYPE_ITEM { return true }
+    return es.cold[i].simple.health <= 0 || es.hot[i].tick_count % 10 == 0
+}
+
+/// `isAlive`: in the world, and with health left when it has any.
+pub fn still_alive(es: Entities, i: u64) -> bool {
+    if !es.hot[i].alive || es.hot[i].leaving { return false }
+    return !has_attributes(es.hot[i].type_id) || es.cold[i].living.health > 0.0f32
+}
+
+/// `Entity.applyEffectsFromBlocks`: what the blocks it moved through this tick do to it.
+pub fn effects_from_blocks<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let steps = std.mem.take(mut env.walk.steps)
+    steps.clear()
+    for k in 0..es.cold[i].steps.len() { steps.push(es.cold[i].steps[k]) }
+    es.cold[i].steps.clear()
+    let (x, y, z) = (es.hot[i].x, es.hot[i].y, es.hot[i].z)
+    if steps.is_empty() {
+        steps.push(Step { fx: es.hot[i].xo, fy: es.hot[i].yo, fz: es.hot[i].zo, tx: x, ty: y, tz: z })
+    } else {
+        let l = steps[steps.len() - 1]
+        let (dx, dy, dz) = (l.tx - x, l.ty - y, l.tz - z)
+        if dx * dx + dy * dy + dz * dz > 9.9999994e-11f32.to_f64() { steps.push(Step { fx: l.tx, fy: l.ty, fz: l.tz, tx: x, ty: y, tz: z }) }
+    }
+    if es.hot[i].type_id == TYPE_ITEM {
+        es.cold[i].last_steps.clear()
+        for k in 0..steps.len() { es.cold[i].last_steps.push(steps[k]) }
+    }
+    if feels_blocks(es, i) { walk_steps(mut es, mut w, mut env, i, steps) }
+    env.walk.steps = move steps
+}
+
+/// `isAffectedByBlocks`.
+fn feels_blocks(es: Entities, i: u64) -> bool {
+    let h = es.hot[i]
+    return h.alive && (!h.no_physics || h.type_id == TYPE_SHULKER_BULLET || h.type_id == TYPE_VEX)
+}
+
+/// `applyEffectsFromBlocksForLastMovements`: an item at rest walks its last way again.
+fn effects_again<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    if !feels_blocks(es, i) { return }
+    let steps = std.mem.take(mut env.walk.steps)
+    steps.clear()
+    for k in 0..es.cold[i].last_steps.len() { steps.push(es.cold[i].last_steps[k]) }
+    walk_steps(mut es, mut w, mut env, i, steps)
+    env.walk.steps = move steps
+}
+
+fn walk_steps<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, steps: Vec<Step>) {
+    let me = es.at(i)
+    let at = on_pos(es, w, i, 0.2f32)
+    let on = World.state(w, at.0, at.1, at.2)
+    if es.hot[i].on_ground { step_on(mut es, mut w, mut env, i, at, on) }
+    if !es.is_alive(me) { return }
+    let burned = on_fire(es, i)
+    let froze = es.hot[i].frozen > 0
+    let fire_before = es.hot[i].fire_ticks
+    env.walk.done.clear()
+    env.walk.acts.clear()
+    env.walk.last_step = -1
+    for k in 0..steps.len() {
+        let s = steps[k]
+        let left = 16i32
+        let d = Way { x: s.tx - s.fx, y: s.ty - s.fy, z: s.tz - s.fz }
+        let at0 = Way { x: s.fx, y: s.fy, z: s.fz }
+        let end = Way { x: s.tx, y: s.ty, z: s.tz }
+        if s.by_axis && d.x * d.x + d.y * d.y + d.z * d.z > 0.0 {
+            let z_first = s.ax.abs() < s.az.abs()
+            let p = at0
+            for a in 0..3 {
+                let q = p
+                if a == 0 { q.y += d.y } else if (a == 1) == z_first { q.z += d.z } else { q.x += d.x }
+                let part = if a == 0 { d.y } else if (a == 1) == z_first { d.z } else { d.x }
+                if part != 0.0 {
+                    left -= walk_piece(mut es, mut w, mut env, i, p, q, left)
+                    p = q
+                }
+            }
+        } else {
+            left -= walk_piece(mut es, mut w, mut env, i, at0, end, 16)
+        }
+        if left <= 0 { let _ = walk_piece(mut es, mut w, mut env, i, end, end, 1) }
+        if !es.is_alive(me) { break }
+    }
+    flush(mut env.walk)
+    let k: u64 = 0
+    while k < env.walk.acts.len() && es.is_alive(me) && still_alive(es, i) {
+        let act = env.walk.acts[k]
+        run_act(mut es, mut w, mut env, i, act)
+        k += 1
+    }
+    env.walk.acts.clear()
+    if !es.is_alive(me) { return }
+    if es.hot[i].type_id != PLAYER_TYPE_ID {
+        let y: f64 = 0.0
+        for n in 0..steps.len() { y += steps[n].ty - steps[n].fy }
+        fall_by(mut es, mut w, mut env, i, y, at, on)
+        if !es.is_alive(me) { return }
+    }
+    if in_rain(es, w, i) { clear_fire(mut es, i) }
+    if (burned && !on_fire(es, i)) || (froze && !(es.hot[i].frozen > 0)) { extinguish_sound(mut es, i) }
+    let lit = es.hot[i].fire_ticks > fire_before
+    if !on_fire(es, i) && !lit { es.hot[i].fire_ticks = if es.hot[i].type_id == PLAYER_TYPE_ID { -20 } else { 0 } }
+}
+
+/// `Block.stepOn`.
+fn step_on<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, at: (i32, i32, i32), on: u32) {
+    let kind = env.table.step(on)
+    if kind == STEP_NONE { return }
+    let careful = flag(es, i, FLAG_CROUCHING)
+    if kind == STEP_MAGMA {
+        if !careful && has_attributes(es.hot[i].type_id) { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_HOT_FLOOR, 1.0f32)) }
+    } else if kind == STEP_SLIME {
+        let up = es.hot[i].vy.abs()
+        if up < 0.1 && !careful {
+            let f = 0.4 + up * 0.2
+            es.hot[i].vx *= f
+            es.hot[i].vz *= f
+        }
+    } else {
+        w.emit(.StepOn { entity: es.hot[i].entity_id, x: at.0, y: at.1, z: at.2, state: on })
+    }
+}
+
+/// `updateFallDistanceAndCheckFallDamage`.
+pub fn fall_by<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, dy: f64, at: (i32, i32, i32), on: u32) {
+    if dy < 0.0 { es.hot[i].fall -= dy }
+    let f = if es.hot[i].touched_water || es.hot[i].water > 0.0 { 0.0 } else if es.hot[i].lava > 0.0 { 0.5 } else { 1.0 }
+    es.hot[i].fall *= f
+    let t = es.hot[i].type_id
+    // `checkFallDamage` does nothing for what flies, so its fall only grows.
+    if t == TYPE_PARROT || t == TYPE_ALLAY || t == TYPE_BEE || t == TYPE_BAT || t == TYPE_GHAST || t == TYPE_HAPPY_GHAST || t == TYPE_PHANTOM { return }
+    if t == TYPE_STRIDER && es.hot[i].lava > 0.0 { es.hot[i].fall = 0.0 }
+    if !es.hot[i].on_ground { return }
+    let fell = es.hot[i].fall
+    if fell > 0.0 {
+        let me = es.at(i)
+        fall_on(mut es, mut w, mut env, i, at, on, fell)
+        if !es.is_alive(me) { return }
+    }
+    es.hot[i].fall = 0.0
+}
+
+/// `Block.fallOn`.
+fn fall_on<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, at: (i32, i32, i32), on: u32, fell: f64) {
+    let id = es.hot[i].entity_id
+    match env.table.fall(on) {
+        FALL_HAY => { let _ = land(mut es, mut w, mut env, i, fell, 0.2f32, DMG_FALL) }
+        FALL_HONEY => {
+            w.emit(.EntityEvent { entity: id, event: 54 })
+            let _ = land(mut es, mut w, mut env, i, fell, 0.2f32, DMG_FALL)
+        }
+        FALL_SLIME => { if !flag(es, i, FLAG_CROUCHING) { let _ = land(mut es, mut w, mut env, i, fell, 0.0f32, DMG_FALL) } }
+        FALL_POWDER_SNOW => {}
+        FALL_DRIPSTONE => { let _ = land(mut es, mut w, mut env, i, fell + 2.5, 2.0f32, DMG_STALAGMITE) }
+        FALL_HOST => {
+            w.emit(.FallOn { entity: id, x: at.0, y: at.1, z: at.2, state: on, distance: fell })
+            let _ = land(mut es, mut w, mut env, i, fell, 1.0f32, DMG_FALL)
+        }
+        _ => {
+            let r = env.table.states.info(on, at.0, at.1, at.2).fall_reduction
+            let _ = land(mut es, mut w, mut env, i, fell * (1.0f32 - r).to_f64(), 1.0f32, DMG_FALL)
+        }
+    }
+}
+
+/// `Entity.updateFluidInteraction`: depths, eyes, the splash on entering water, and the current;
+/// whether it stands in any fluid.
+pub fn update_fluids<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, i: u64) -> bool {
+    let was_wet = es.hot[i].water > 0.0
+    let still = !pushed_by_fluid(es, i)
+    let blank = mcphys.Body.new(0.0, 0.0, 0.0, 0.0f32, 0.0f32, 0.0f32).water
+    let r = mcphys.fluids_touched(w, es.hot[i].bb, es.hot[i].x, es.hot[i].y, es.hot[i].z, es.hot[i].eyes, still, es.hot[i].water_touch ?? blank, es.hot[i].lava_touch ?? blank)
+    es.hot[i].touched_water = false
+    es.hot[i].water_touch = .Some(r.0)
+    es.hot[i].lava_touch = .Some(r.1)
+    es.hot[i].water = r.0.height
+    es.hot[i].lava = r.1.height
+    es.hot[i].water_eyes = r.0.eyes
+    es.hot[i].lava_eyes = r.1.eyes
+    let wet = r.0.height > 0.0 || r.1.height > 0.0
+    if r.0.height > 0.0 && !was_wet && !es.hot[i].first_tick && splashes(es, i) { splash(mut es, mut w, i) }
+    if still || !wet { return wet }
+    let v = mcphys.fluid_push(r.0, r.1, es.hot[i].vx, es.hot[i].vz, es.hot[i].type_id == PLAYER_TYPE_ID, w.fast_lava())
+    es.hot[i].vx += v.x
+    es.hot[i].vy += v.y
+    es.hot[i].vz += v.z
+    return wet
+}
+
+/// Whether entering water is heard: not of orbs, clouds and spectators (`onEnterFluid`).
+fn splashes(es: Entities, i: u64) -> bool {
+    let t = es.hot[i].type_id
+    return t != TYPE_EXPERIENCE_ORB && t != TYPE_AREA_EFFECT_CLOUD && !(t == PLAYER_TYPE_ID && es.cold[i].living.spectator)
+}
+
+/// `doWaterSplashEffect`: its sound and bubbles, for the random numbers they take.
+fn splash<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, i: u64) {
+    let _ = es.hot[i].random.next_float()
+    let _ = es.hot[i].random.next_float()
+    let most = 1.0f32 + es.hot[i].width * 20.0f32
+    let n = 0i32
+    while n.to_f32() < most {
+        for _ in 0..3 { let _ = es.hot[i].random.next_double() }
+        n += 1
+    }
+    n = 0
+    while n.to_f32() < most {
+        for _ in 0..2 { let _ = es.hot[i].random.next_double() }
+        n += 1
+    }
+    w.emit(.Splash { entity: es.hot[i].entity_id })
+}
+
+/// `Entity.commonTick`.
+pub fn common_tick(mut es: Entities, i: u64) {
+    if es.hot[i].invulnerable_time > 0 { es.hot[i].invulnerable_time -= 1 }
+    es.hot[i].xo = es.hot[i].x
+    es.hot[i].yo = es.hot[i].y
+    es.hot[i].zo = es.hot[i].z
+    es.hot[i].tick_count += 1
+}
+
+/// `Entity.baseTick`. The entity may be gone afterwards.
+pub fn entity_base_tick<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let me = es.at(i)
+    es.hot[i].known_x = es.hot[i].x - es.hot[i].last_x
+    es.hot[i].known_y = es.hot[i].y - es.hot[i].last_y
+    es.hot[i].known_z = es.hot[i].z - es.hot[i].last_z
+    es.hot[i].last_x = es.hot[i].x
+    es.hot[i].last_y = es.hot[i].y
+    es.hot[i].last_z = es.hot[i].z
+    if es.hot[i].boarding_cooldown > 0 { es.hot[i].boarding_cooldown -= 1 }
+    if es.hot[i].portal_cooldown > 0 { es.hot[i].portal_cooldown -= 1 }
+    if raises_dust(mut es, i) {
+        let (x, y, z) = on_pos(es, w, i, 0.2f32)
+        if !env.table.has(World.state(w, x, y, z), STATE_UNSEEN) { for _ in 0..2 { let _ = es.hot[i].random.next_double() } }
+    }
+    es.hot[i].extinguish_cooldown = es.hot[i].extinguish_cooldown.wrapping_sub(1)
+    es.hot[i].was_in_powder_snow = es.hot[i].in_powder_snow
+    es.hot[i].in_powder_snow = false
+    if uses_fluids(es.hot[i].type_id) { let _ = update_fluids(mut es, mut w, i) }
+    update_swimming(mut es, w, i)
+    if es.hot[i].fire_ticks > 0 {
+        if fire_immune(es, i) {
+            clear_fire(mut es, i)
+        } else {
+            if es.hot[i].fire_ticks % 20 == 0 && !(es.hot[i].lava > 0.0) {
+                let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_ON_FIRE, 1.0f32))
+                if !es.is_alive(me) { return }
+            }
+            es.hot[i].fire_ticks -= 1
+        }
+    }
+    if es.hot[i].y < (w.world_min_y() - 64).to_f64() {
+        if has_attributes(es.hot[i].type_id) {
+            let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_OUT_OF_WORLD, 4.0f32))
+        } else {
+            discard(mut es, i, REMOVED_DISCARDED)
+        }
+        if !es.is_alive(me) { return }
+    }
+    set_flag(mut es, i, FLAG_ON_FIRE, es.hot[i].fire_ticks > 0)
+    es.hot[i].first_tick = false
+}
+
+/// `canSpawnSprintParticle`.
+fn raises_dust(mut es: Entities, i: u64) -> bool {
+    let t = es.hot[i].type_id
+    if t == TYPE_IRON_GOLEM { return es.hot[i].vx * es.hot[i].vx + es.hot[i].vz * es.hot[i].vz > 2.5000003e-7f32.to_f64() && es.hot[i].random.below(5) == 0 }
+    if !flag(es, i, FLAG_SPRINTING) || t == TYPE_RABBIT || flag(es, i, FLAG_CROUCHING) || !still_alive(es, i) { return false }
+    return !(es.hot[i].water > 0.0 || es.hot[i].lava > 0.0) && !(is_living(es, i) && es.cold[i].living.spectator)
+}
+
+fn update_swimming<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, i: u64) {
+    if es.hot[i].type_id == TYPE_DROWNED {
+        set_flag(mut es, i, FLAG_SWIMMING, !no_ai(es, i) && es.hot[i].water_eyes && es.hot[i].water > 0.0 && wants_to_swim(es, w, i))
+        return
+    }
+    if !flag(es, i, FLAG_SPRINTING) && !flag(es, i, FLAG_SWIMMING) { return }
+    let sprint = flag(es, i, FLAG_SPRINTING) && !is_passenger(es, i)
+    if flag(es, i, FLAG_SWIMMING) {
+        set_flag(mut es, i, FLAG_SWIMMING, sprint && es.hot[i].water > 0.0)
+    } else if sprint && es.hot[i].water_eyes {
+        let (x, y, z) = block_pos(es, i)
+        if w.block(x, y, z).fluid is .Water { set_flag(mut es, i, FLAG_SWIMMING, true) }
+    }
+}
+
+/// `moveRelative`.
+pub fn move_relative(mut es: Entities, sin: mcphys.SinTable, i: u64, speed: f32, ix: f64, iy: f64, iz: f64) {
+    let length = ix * ix + iy * iy + iz * iz
+    if length < 1.0e-7 { return }
+    let (x, y, z) = (ix, iy, iz)
+    if length > 1.0 {
+        let d = length.sqrt()
+        x = ix / d
+        y = iy / d
+        z = iz / d
+    }
+    let s = speed.to_f64()
+    x *= s
+    y *= s
+    z *= s
+    let turn = (es.hot[i].y_rot * DEG).to_f64()
+    let sn = sin.sin(turn).to_f64()
+    let cs = sin.cos(turn).to_f64()
+    es.hot[i].vx += x * cs - z * sn
+    es.hot[i].vy += y
+    es.hot[i].vz += z * cs + x * sn
+}
+
+/// `isFree`: nothing solid and no fluid where the box would be.
+fn is_free<W: World + mcphys.BlockAccess>(es: Entities, w: W, env: Env, i: u64, dx: f64, dy: f64, dz: f64) -> bool {
+    let b = es.hot[i].bb.moved(dx, dy, dz)
+    return !mcphys.has_collider(env.table.states.shapes, w, b, mover_of(es, i)) && !mcphys.any_liquid(w, b)
+}

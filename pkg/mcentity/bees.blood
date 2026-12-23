@@ -1,0 +1,563 @@
+// Bees: they look for flowers, carry nectar home, help crops grow on the way, and sting once.
+namespace mcentity
+
+/// Where a bee keeps its flags, and what they say.
+pub const BEE_FLAGS: u64 = 18
+pub const BEE_ROLLS: u32 = 2
+pub const BEE_STUNG: u32 = 4
+pub const BEE_NECTAR: u32 = 8
+
+const BEE_WAIT: i32 = 200
+const TOO_FAR: i32 = 48
+
+/// What only bees have. A bee has one of these in `Mob.bee`, nobody else has.
+pub struct BeeLife {
+    pub hive: Option<(i32, i32, i32)> = .None
+    pub flower: Option<(i32, i32, i32)> = .None
+    /// `stayOutOfHiveCountdown`, `ticksWithoutNectarSinceExitingHive`, `numCropsGrownSincePollination`.
+    pub stay_out: i32 = 0
+    pub no_nectar: i32 = 0
+    pub crops: i32 = 0
+    hive_wait: i32 = 0
+    flower_wait: i32 = 0
+    sting_time: i32 = 0
+    soaked: i32 = 0
+    pollinates: bool = false
+    hover: Option<(f64, f64, f64)> = .None
+    /// Hives it could not reach, three at most.
+    shunned: Vec<(i32, i32, i32)>
+    /// Flowers it found no way to, and until when it does not try them again.
+    out_of_reach: Vec<((i32, i32, i32), i64)>
+    /// The last way to its hive.
+    last_way: Option<Vec<mcphys.Node>> = .None
+}
+
+/// What a bee asks of a hive or nest.
+@derive(Copy)
+pub struct HiveFacts {
+    pub full: bool = false
+    pub near_fire: bool = false
+}
+
+/// `registerGoals`, with what the fields of its class draw.
+fn bee_goals(mut es: Entities, i: u64) {
+    es.cold[i].mob.bee.push(BeeLife { shunned: Vec.new(), out_of_reach: Vec.new() })
+    add_goal(mut es, i, goal_melee(.Melee, 0, 1.4f32.to_f64(), true))
+    add_goal(mut es, i, goal(.EnterHive, 1, 0))
+    add_goal(mut es, i, goal_breed(2, 1.0))
+    add_goal(mut es, i, goal_tempt(3, 1.25, ITEMS_BEE_FOOD, false))
+    for kind in [GoalKind.CheckHive, GoalKind.CheckFlower] {
+        let g = goal(kind, 3, 0)
+        g.every = es.hot[i].random.inclusive(20, 40)
+        g.since = -1
+        add_goal(mut es, i, g)
+    }
+    add_goal(mut es, i, goal(.Pollinate, 4, USES_MOVE))
+    add_goal(mut es, i, goal_follow_parent(5, 1.25))
+    add_goal(mut es, i, goal(.FindHive, 5, 0))
+    add_goal(mut es, i, goal(.GoToHive, 5, USES_MOVE))
+    add_goal(mut es, i, goal(.GoToFlower, 6, USES_MOVE))
+    add_goal(mut es, i, goal(.GrowCrops, 7, 0))
+    add_goal(mut es, i, goal(.BeeWander, 8, USES_MOVE))
+    add_goal(mut es, i, goal_float(9))
+    add_target_goal(mut es, i, goal_hurt_by(1, true, 0))
+    let angry = goal_nearest(2, PLAYER_TYPE_ID, true, false, WHO_ANGERS_ME)
+    add_target_goal(mut es, i, angry)
+    let calm = goal(.ResetAnger, 3, 0)
+    calm.on = true
+    add_target_goal(mut es, i, calm)
+    es.cold[i].mob.bee[0].flower_wait = es.hot[i].random.inclusive(20, 60)
+}
+
+fn bee_says(es: Entities, i: u64, bit: u32) -> bool { return es.cold[i].data.flag(BEE_FLAGS, bit) }
+fn bee_marks(mut es: Entities, i: u64, bit: u32, on: bool) { let _ = es.cold[i].data.set_flag(BEE_FLAGS, bit, on) }
+
+fn bee_nectar(mut es: Entities, i: u64, on: bool) {
+    if on { es.cold[i].mob.bee[0].no_nectar = 0 }
+    bee_marks(mut es, i, BEE_NECTAR, on)
+}
+
+/// `dropOffNectar`, for the hive it leaves.
+pub fn bee_drops_nectar(mut es: Entities, i: u64) {
+    if es.hot[i].type_id != TYPE_BEE { return }
+    bee_marks(mut es, i, BEE_NECTAR, false)
+    es.cold[i].mob.bee[0].crops = 0
+}
+
+fn is_pollinating(es: Entities, i: u64) -> bool { return es.hot[i].type_id == TYPE_BEE && es.cold[i].mob.bee[0].pollinates }
+
+/// Whether it is angry and still has its sting; true for whoever is no bee.
+fn bee_may_sting<W: World>(es: Entities, w: W, i: u64) -> bool { return es.hot[i].type_id != TYPE_BEE || is_angry(es, w, i) && !bee_says(es, i, BEE_STUNG) }
+
+/// `closerThan` between blocks.
+fn block_near(es: Entities, i: u64, p: (i32, i32, i32), r: i32) -> bool {
+    let (x, y, z) = block_pos(es, i)
+    return blocks_apart(p, (x, y, z)) < (r * r).to_f64()
+}
+fn blocks_apart(a: (i32, i32, i32), b: (i32, i32, i32)) -> f64 {
+    let x = a.0.to_f64() - b.0.to_f64()
+    let y = a.1.to_f64() - b.1.to_f64()
+    let z = a.2.to_f64() - b.2.to_f64()
+    return x * x + y * y + z * z
+}
+
+/// `getBeehiveBlockEntity`.
+fn hive_of<W: World>(es: Entities, w: W, i: u64) -> Option<HiveFacts> {
+    let .Some(p) = es.cold[i].mob.bee[0].hive else { return .None }
+    return if block_near(es, i, p, TOO_FAR) { w.hive_at(p.0, p.1, p.2) } else { .None }
+}
+
+fn drop_hive(mut es: Entities, i: u64) {
+    es.cold[i].mob.bee[0].hive = .None
+    es.cold[i].mob.bee[0].hive_wait = BEE_WAIT
+}
+
+fn drop_flower(mut es: Entities, i: u64) {
+    es.cold[i].mob.bee[0].flower = .None
+    es.cold[i].mob.bee[0].flower_wait = es.hot[i].random.inclusive(20, 60)
+}
+
+fn wants_hive<W: World + mcphys.BlockAccess>(es: Entities, w: W, i: u64) -> bool {
+    if es.cold[i].mob.bee[0].stay_out > 0 || es.cold[i].mob.bee[0].pollinates || bee_says(es, i, BEE_STUNG) || target_of(es, w, i).is_some() { return false }
+    if !bee_says(es, i, BEE_NECTAR) && es.cold[i].mob.bee[0].no_nectar <= 3600 && !w.bees_stay_in(es.hot[i].x, es.hot[i].y, es.hot[i].z) { return false }
+    return if hive_of(es, w, i) is .Some(h) { !h.near_fire } else { true }
+}
+
+/// `pathfindRandomlyTowards`.
+fn flies_towards<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, env: Env, i: u64, p: (i32, i32, i32)) {
+    let (x, y, z) = block_pos(es, i)
+    let up = p.1 - y
+    let lift: i32 = if up > 2 { 4 } else if up < -2 { -4 } else { 0 }
+    let steps = (p.0 - x).abs() + up.abs() + (p.2 - z).abs()
+    let far: i32 = if steps < 15 { steps / 2 } else { 6 }
+    let high: i32 = if steps < 15 { steps / 2 } else { 8 }
+    let dx = p.0.to_f64() + 0.5 - es.hot[i].x
+    let dz = p.2.to_f64() + 0.5 - es.hot[i].z
+    let .Some(to) = air_place(mut es, w, env, i, far, high, lift, dx, dz, 0.3141592741012573, true) else { return }
+    es.cold[i].mob.nav.visits_factor = 0.5f32
+    let _ = go_to(mut es, w, env, i, to.0, to.1, to.2, 1.0)
+}
+
+/// `hasReachedTarget` of the way to the hive.
+fn at_hive(es: Entities, i: u64, p: (i32, i32, i32)) -> bool {
+    return block_near(es, i, p, 2) || es.cold[i].mob.nav.has_path && es.cold[i].mob.nav.leads_to == p && es.cold[i].mob.nav.reaches && nav_done(es, i)
+}
+
+fn calm_bee_starts<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, env: Env, i: u64, g: Goal) -> bool {
+    match g.kind {
+        .EnterHive => {
+            let .Some(p) = es.cold[i].mob.bee[0].hive else { return false }
+            if !wants_hive(es, w, i) || !center_near(es, i, p.0, p.1, p.2, 2.0) { return false }
+            let .Some(h) = hive_of(es, w, i) else { return false }
+            if h.full { es.cold[i].mob.bee[0].hive = .None }
+            return !h.full
+        }
+        .CheckHive | .CheckFlower => return World.game_time(w) > g.since + g.every.to_i64(),
+        .Pollinate => {
+            if es.cold[i].mob.bee[0].flower_wait > 0 || bee_says(es, i, BEE_NECTAR) || World.raining(w) { return false }
+            let .Some(p) = nearest_flower(mut es, w, env, i) else {
+                es.cold[i].mob.bee[0].flower_wait = es.hot[i].random.inclusive(20, 60)
+                return false
+            }
+            es.cold[i].mob.bee[0].flower = .Some(p)
+            let _ = go_to(mut es, w, env, i, p.0.to_f64() + 0.5, p.1.to_f64() + 0.5, p.2.to_f64() + 0.5, 1.2f32.to_f64())
+            return true
+        }
+        .FindHive => return es.cold[i].mob.bee[0].hive_wait == 0 && es.cold[i].mob.bee[0].hive is .None && wants_hive(es, w, i),
+        .GoToHive => {
+            let .Some(p) = es.cold[i].mob.bee[0].hive else { return false }
+            return block_near(es, i, p, TOO_FAR) && !(es.cold[i].mob.home_radius >= 0) && wants_hive(es, w, i) && !at_hive(es, i, p) && env.table.grouped(World.state(w, p.0, p.1, p.2), GROUP_BEEHIVES)
+        }
+        .GoToFlower => {
+            let .Some(p) = es.cold[i].mob.bee[0].flower else { return false }
+            return !(es.cold[i].mob.home_radius >= 0) && es.cold[i].mob.bee[0].no_nectar > 600 && !block_near(es, i, p, 2)
+        }
+        _ => {
+            if es.cold[i].mob.bee[0].crops >= 10 || es.hot[i].random.next_float() < 0.3f32 { return false }
+            return bee_says(es, i, BEE_NECTAR) && hive_of(es, w, i).is_some()
+        }
+    }
+}
+
+fn bee_can_start<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, mut g: Goal) -> bool {
+    match g.kind {
+        .EnterHive | .CheckHive | .CheckFlower | .Pollinate | .FindHive | .GoToHive | .GoToFlower | .GrowCrops => return calm_bee_starts(mut es, w, env, i, g) && !is_angry(es, w, i),
+        .BeeWander => return nav_done(es, i) && es.hot[i].random.below(10) == 0,
+        _ => return false,
+    }
+}
+
+fn bee_goes_on<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, mut g: Goal) -> bool {
+    match g.kind {
+        .EnterHive | .CheckHive | .CheckFlower | .FindHive => return false,
+        .GoToHive | .GoToFlower | .GrowCrops => return bee_can_start(mut es, mut w, mut env, i, mut g),
+        .Pollinate => {
+            if !es.cold[i].mob.bee[0].pollinates || es.cold[i].mob.bee[0].flower is .None || World.raining(w) { return false }
+            return (g.time <= 400 || es.hot[i].random.next_float() < 0.2f32) && !is_angry(es, w, i)
+        }
+        .BeeWander => return !nav_done(es, i),
+        _ => return false,
+    }
+}
+
+fn bee_start<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, mut g: Goal) {
+    match g.kind {
+        .EnterHive => { if hive_of(es, w, i) is .Some(h) { if !h.full { enters_hive(mut es, mut w, mut env, i) } } }
+        .CheckHive => {
+            if es.cold[i].mob.bee[0].hive is .Some(p) { if mcphys.BlockAccess.loaded(w, p.0, p.1, p.2) && hive_of(es, w, i) is .None { drop_hive(mut es, i) } }
+            g.since = World.game_time(w)
+        }
+        .CheckFlower => {
+            if es.cold[i].mob.bee[0].flower is .Some(p) { if mcphys.BlockAccess.loaded(w, p.0, p.1, p.2) && !env.table.has(World.state(w, p.0, p.1, p.2), STATE_DRAWS_BEES) { drop_flower(mut es, i) } }
+            g.since = World.game_time(w)
+        }
+        .Pollinate => {
+            g.time = 0
+            g.wait = 0
+            g.stamp = 0
+            es.cold[i].mob.bee[0].pollinates = true
+            es.cold[i].mob.bee[0].no_nectar = 0
+        }
+        .FindHive => { finds_hive(mut es, w, i) }
+        .GoToHive => {
+            g.time = 0
+            g.wait = 0
+        }
+        .GoToFlower => { g.time = 0 }
+        .GrowCrops => {}
+        .BeeWander => {
+            if bee_place(mut es, w, env, i) is .Some(p) {
+                let way = path_to(mut es, w, env, i, mcphys.floor(p.0), mcphys.floor(p.1), mcphys.floor(p.2), 1)
+                let _ = follow(mut es, w, env, i, move way, 1.0)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bee_stop<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, mut g: Goal) {
+    match g.kind {
+        .Pollinate => {
+            if g.time > 400 { bee_nectar(mut es, i, true) }
+            es.cold[i].mob.bee[0].pollinates = false
+            nav_stop(mut es, i)
+            es.cold[i].mob.bee[0].flower_wait = BEE_WAIT
+        }
+        .GoToHive | .GoToFlower => {
+            nav_stop(mut es, i)
+            es.cold[i].mob.nav.visits_factor = 1.0f32
+        }
+        .EnterHive | .CheckHive | .CheckFlower | .FindHive | .GrowCrops | .BeeWander => {}
+        _ => {}
+    }
+}
+
+fn bee_tick<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, mut g: Goal) {
+    match g.kind {
+        .Pollinate => { pollinates(mut es, mut w, i, mut g) }
+        .GoToHive => { flies_home(mut es, w, env, i, mut g) }
+        .GoToFlower => {
+            let .Some(p) = es.cold[i].mob.bee[0].flower else { return }
+            g.time += 1
+            if g.time > half_ticks(2400) {
+                drop_flower(mut es, i)
+            } else if nav_done(es, i) {
+                if block_near(es, i, p, TOO_FAR) { flies_towards(mut es, w, env, i, p) } else { drop_flower(mut es, i) }
+            }
+        }
+        .GrowCrops => { grows_crops(mut es, mut w, env, i) }
+        .EnterHive | .CheckHive | .CheckFlower | .FindHive | .BeeWander => {}
+        _ => {}
+    }
+}
+
+/// `addOccupant`: the host keeps it, then it is gone.
+fn enters_hive<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let .Some(p) = es.cold[i].mob.bee[0].hive else { return }
+    get_off(mut es, w, mut env, i)
+    while !es.cold[i].passengers.is_empty() {
+        let last = es.cold[i].passengers.len() - 1
+        let .Some(j) = es.slot(es.cold[i].passengers[last]) else { break }
+        get_off(mut es, w, mut env, j)
+    }
+    let me = es.at(i)
+    w.enter_hive(mut es, mut env, i, p.0, p.1, p.2)
+    if es.is_alive(me) { discard(mut es, i, REMOVED_DISCARDED) }
+}
+
+/// `BeeLocateHiveGoal.start`.
+fn finds_hive<W: World>(mut es: Entities, w: W, i: u64) {
+    es.cold[i].mob.bee[0].hive_wait = BEE_WAIT
+    let me = block_pos(es, i)
+    let all: Vec<(i32, i32, i32)> = Vec.new()
+    w.hives(me.0, me.1, me.2, 20, mut all)
+    // The nearest comes first, of equally near ones the first found.
+    let best: Option<(i32, i32, i32)> = .None
+    let free: Option<(i32, i32, i32)> = .None
+    let d1: f64 = f64.MAX
+    let d2: f64 = f64.MAX
+    for p in all {
+        let room = if w.hive_at(p.0, p.1, p.2) is .Some(h) { !h.full } else { false }
+        if !room { continue }
+        let d = blocks_apart(p, me)
+        if d < d1 {
+            d1 = d
+            best = .Some(p)
+        }
+        let shunned = false
+        for q in 0..es.cold[i].mob.bee[0].shunned.len() { if es.cold[i].mob.bee[0].shunned[q] == p { shunned = true } }
+        if !shunned && d < d2 {
+            d2 = d
+            free = .Some(p)
+        }
+    }
+    if free.is_some() {
+        es.cold[i].mob.bee[0].hive = free
+    } else if best.is_some() {
+        es.cold[i].mob.bee[0].shunned.clear()
+        es.cold[i].mob.bee[0].hive = best
+    }
+}
+
+fn shuns_hive(mut es: Entities, i: u64) {
+    if es.cold[i].mob.bee[0].hive is .Some(p) {
+        if es.cold[i].mob.bee[0].shunned.len() >= 3 {
+            for k in 0..2 { es.cold[i].mob.bee[0].shunned[k] = es.cold[i].mob.bee[0].shunned[k + 1] }
+            es.cold[i].mob.bee[0].shunned[2] = p
+        } else {
+            es.cold[i].mob.bee[0].shunned.push(p)
+        }
+    }
+    drop_hive(mut es, i)
+}
+
+/// `BeeGoToHiveGoal.tick`: `time` is how long it travels, `wait` how often it got the same way again.
+fn flies_home<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, env: Env, i: u64, mut g: Goal) {
+    let .Some(p) = es.cold[i].mob.bee[0].hive else { return }
+    g.time += 1
+    if g.time > half_ticks(2400) {
+        shuns_hive(mut es, i)
+        return
+    }
+    if !nav_done(es, i) { return }
+    if !block_near(es, i, p, 16) {
+        if block_near(es, i, p, TOO_FAR) { flies_towards(mut es, w, env, i, p) } else { drop_hive(mut es, i) }
+        return
+    }
+    let near: i32 = if block_near(es, i, p, 3) { 1 } else { 2 }
+    es.cold[i].mob.nav.visits_factor = 10.0f32
+    let _ = go_near(mut es, w, env, i, p.0.to_f64(), p.1.to_f64(), p.2.to_f64(), near, 1.0)
+    if !es.cold[i].mob.nav.has_path || !es.cold[i].mob.nav.reaches {
+        shuns_hive(mut es, i)
+        return
+    }
+    let nodes = es.cold[i].mob.nav.nodes.clone()
+    if same_way(es, i, nodes) {
+        g.wait += 1
+        if g.wait > 60 {
+            drop_hive(mut es, i)
+            g.wait = 0
+        }
+    } else {
+        es.cold[i].mob.bee[0].last_way = .Some(move nodes)
+    }
+}
+
+fn same_way(es: Entities, i: u64, nodes: Vec<mcphys.Node>) -> bool { return if es.cold[i].mob.bee[0].last_way is .Some(o) { same_nodes(o, nodes) } else { false } }
+
+/// `findNearbyFlower`: the first by steps that it finds a way to.
+fn nearest_flower<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, env: Env, i: u64) -> Option<(i32, i32, i32)> {
+    let (x, y, z) = block_pos(es, i)
+    let now = World.game_time(w)
+    let old = std.mem.take(mut es.cold[i].mob.bee[0].out_of_reach)
+    let kept: Vec<((i32, i32, i32), i64)> = Vec.new()
+    let found: Option<(i32, i32, i32)> = .None
+    let s = Steps.new(5, 5)
+    while s.next() is .Some(d) {
+        let p = (x + d.0, y + d.1, z + d.2)
+        if !env.table.has(World.state(w, p.0, p.1, p.2), STATE_DRAWS_BEES) { continue }
+        let until = i64.MIN
+        for k in 0..old.len() { if old[k].0 == p { until = old[k].1 } }
+        if now < until {
+            kept.push((p, until))
+            continue
+        }
+        if path_to(mut es, w, env, i, p.0, p.1, p.2, 1) is .Some(way) {
+            if way.reached {
+                found = .Some(p)
+                break
+            }
+        }
+        kept.push((p, now + 600))
+    }
+    es.cold[i].mob.bee[0].out_of_reach = move kept
+    return found
+}
+
+/// `BeePollinateGoal.tick`: `wait` counts its ticks, `time` those that count, `stamp` when it last hummed.
+fn pollinates<W: World>(mut es: Entities, mut w: W, i: u64, mut g: Goal) {
+    let .Some(p) = es.cold[i].mob.bee[0].flower else { return }
+    g.wait += 1
+    if g.wait > 600 {
+        drop_flower(mut es, i)
+        es.cold[i].mob.bee[0].pollinates = false
+        es.cold[i].mob.bee[0].flower_wait = BEE_WAIT
+        return
+    }
+    let f = (p.0.to_f64() + 0.5, p.1.to_f64() + 0.6f32.to_f64(), p.2.to_f64() + 0.5)
+    if dist_sqr_to(es, i, f.0, f.1, f.2).sqrt() > 1.0 {
+        es.cold[i].mob.bee[0].hover = .Some(f)
+        wish_to(mut es, i, f.0, f.1, f.2, 0.35f32.to_f64())
+        return
+    }
+    let at = es.cold[i].mob.bee[0].hover ?? f
+    let goes = true
+    if dist_sqr_to(es, i, at.0, at.1, at.2).sqrt() <= 0.1 {
+        if es.hot[i].random.below(25) == 0 {
+            at.0 = f.0 + ((es.hot[i].random.next_float() * 2.0f32 - 1.0f32) * 0.33333334f32).to_f64()
+            at.1 = f.1
+            at.2 = f.2 + ((es.hot[i].random.next_float() * 2.0f32 - 1.0f32) * 0.33333334f32).to_f64()
+            nav_stop(mut es, i)
+        } else {
+            goes = false
+        }
+        look_at_point(mut es, i, f.0, f.1, f.2)
+    }
+    es.cold[i].mob.bee[0].hover = .Some(at)
+    if goes { wish_to(mut es, i, at.0, at.1, at.2, 0.35f32.to_f64()) }
+    g.time += 1
+    if es.hot[i].random.next_float() < 0.05f32 && g.time > g.stamp + 60 {
+        g.stamp = g.time
+        w.emit(.Noise { entity: es.hot[i].entity_id, event: NOISE_BEE_POLLINATES })
+    }
+}
+
+/// `BeeGrowCropGoal.tick`.
+fn grows_crops<W: World>(mut es: Entities, mut w: W, env: Env, i: u64) {
+    if es.hot[i].random.below(half_ticks(30)) != 0 { return }
+    let (x, y, z) = block_pos(es, i)
+    for k in 1i32..3 {
+        let st = World.state(w, x, y - k, z)
+        let next = env.table.grown(st)
+        if next == st { continue }
+        // Bone meal has put the berries there before the green sparks show.
+        if env.table.grouped(st, GROUP_CAVE_VINES) { w.emit(.SetBlock { x: x, y: y - k, z: z, state: next, flags: 2 }) }
+        w.emit(.LevelEvent { event: 2011, x: x, y: y - k, z: z, data: 15 })
+        w.emit(.SetBlock { x: x, y: y - k, z: z, state: next, flags: 3 })
+        es.cold[i].mob.bee[0].crops += 1
+    }
+}
+
+/// `BeeWanderGoal.findPos`.
+fn bee_place<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, env: Env, i: u64) -> Option<(f64, f64, f64)> {
+    let v = view_of(env, es.hot[i].x_rot, es.cold[i].living.y_head)
+    if hive_of(es, w, i).is_some() && es.cold[i].mob.bee[0].hive is .Some(p) {
+        // It has a hive, so it strays less far than one without hive and flower.
+        if !block_near(es, i, p, 24) {
+            let to = mcphys.Vec3 { x: p.0.to_f64() + 0.5 - es.hot[i].x, y: p.1.to_f64() + 0.5 - es.hot[i].y, z: p.2.to_f64() + 0.5 - es.hot[i].z }.normalize()
+            v = (to.x, to.y, to.z)
+        }
+    }
+    let p = hover_place(mut es, w, env, i, 8, 7, v.0, v.2, QUARTER, 3, 1)
+    return if p.is_some() { p } else { air_place(mut es, w, env, i, 8, 4, -2, v.0, v.2, QUARTER, false) }
+}
+
+/// `customServerAiStep`. It may die here.
+fn bee_thinks<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let me = es.at(i)
+    let stung = bee_says(es, i, BEE_STUNG)
+    es.cold[i].mob.bee[0].soaked = if es.hot[i].water > 0.0 { es.cold[i].mob.bee[0].soaked + 1 } else { 0 }
+    if es.cold[i].mob.bee[0].soaked > 20 { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_DROWN, 1.0f32)) }
+    if !es.is_alive(me) { return }
+    if stung {
+        es.cold[i].mob.bee[0].sting_time += 1
+        let n = es.cold[i].mob.bee[0].sting_time
+        if n % 5 == 0 && es.hot[i].random.below(std.num.clamp(1200 - n, 1, 1200)) == 0 { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_GENERIC, es.cold[i].living.health)) }
+        if !es.is_alive(me) { return }
+    }
+    if !bee_says(es, i, BEE_NECTAR) { es.cold[i].mob.bee[0].no_nectar += 1 }
+    update_anger(mut es, mut w, i, false)
+}
+
+/// The end of `aiStep`.
+fn bee_after_ai<W: World>(mut es: Entities, w: W, i: u64) {
+    if es.cold[i].mob.bee[0].stay_out > 0 { es.cold[i].mob.bee[0].stay_out -= 1 }
+    if es.cold[i].mob.bee[0].hive_wait > 0 { es.cold[i].mob.bee[0].hive_wait -= 1 }
+    if es.cold[i].mob.bee[0].flower_wait > 0 { es.cold[i].mob.bee[0].flower_wait -= 1 }
+    let rolls = is_angry(es, w, i) && !bee_says(es, i, BEE_STUNG) && if target_of(es, w, i) is .Some(j) { dist_sqr(es, j, i) < 4.0 } else { false }
+    bee_marks(mut es, i, BEE_ROLLS, rolls)
+    if es.hot[i].tick_count % 20 == 0 && hive_of(es, w, i) is .None { es.cold[i].mob.bee[0].hive = .None }
+}
+
+/// What the end of its tick draws for the nectar it drips.
+fn bee_after_tick(mut es: Entities, mut env: Env, i: u64) {
+    if !bee_says(es, i, BEE_NECTAR) || es.cold[i].mob.bee[0].crops >= 10 || !(es.hot[i].random.next_float() < 0.05f32) { return }
+    let k: i32 = 0
+    while k < es.hot[i].random.below(2) + 1 {
+        let _ = env.random.next_double()
+        let _ = env.random.next_double()
+        k += 1
+    }
+}
+
+/// `Bee.doHurtTarget`.
+fn stings<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, j: u64) -> bool {
+    let me = es.at(i)
+    let him = es.at(j)
+    if !hurt(mut es, mut w, mut env, j, Damage.by(DMG_STING, attr(es, i, ATTR_ATTACK_DAMAGE).to_i32().to_f32(), me)) { return false }
+    if !es.is_alive(me) { return true }
+    if es.is_alive(him) {
+        w.emit(.AttackedWith { attacker: es.hot[i].entity_id, target: es.hot[j].entity_id })
+        if is_living(es, j) {
+            let _ = es.cold[j].data.set_int(13, es.cold[j].data.int(13) + 1)
+            let hard = World.difficulty(w)
+            let seconds: i32 = if hard == 2 { 10 } else if hard == 3 { 18 } else { 0 }
+            if seconds > 0 { let _ = add_effect(mut es, j, Effect { id: EFFECT_POISON, duration: seconds * 20, amplifier: 0 }) }
+        }
+    }
+    bee_marks(mut es, i, BEE_STUNG, true)
+    calm_down(mut es, mut w, i)
+    w.emit(.Noise { entity: es.hot[i].entity_id, event: NOISE_BEE_STINGS })
+    return true
+}
+
+/// Blocks around one in the order of `BlockPos.withinBoxByManhattanDistance`, as steps from it.
+struct Steps {
+    wide: i32
+    high: i32
+    far: i32 = 0
+    most_x: i32 = 0
+    most_y: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    mirror: Option<(i32, i32, i32)> = .None
+}
+
+fn Steps.new(wide: i32, high: i32) -> Steps { return Steps { wide: wide, high: high } }
+
+fn Steps.next(mut s: Steps) -> Option<(i32, i32, i32)> {
+    if s.mirror is .Some(m) {
+        s.mirror = .None
+        return .Some(m)
+    }
+    while true {
+        if s.y > s.most_y {
+            s.x += 1
+            if s.x > s.most_x {
+                s.far += 1
+                if s.far > s.wide * 2 + s.high { return .None }
+                s.most_x = std.num.min(s.wide, s.far)
+                s.x = -s.most_x
+            }
+            s.most_y = std.num.min(s.high, s.far - s.x.abs())
+            s.y = -s.most_y
+        }
+        let (x, y) = (s.x, s.y)
+        let z = s.far - x.abs() - y.abs()
+        s.y += 1
+        if z > s.wide { continue }
+        if z != 0 { s.mirror = .Some((x, y, -z)) }
+        return .Some((x, y, z))
+    }
+    return .None
+}

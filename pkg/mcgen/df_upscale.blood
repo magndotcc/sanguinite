@@ -1,0 +1,347 @@
+// `UpscaleFunction` and its `Upscaler`: a function sampled at the corners of cells and blended
+// between them, x first, then z, then y.
+namespace mcgen
+
+const MODE_NEAREST: i32 = 0
+const MODE_LINEAR: i32 = 1
+const MODE_COSINE: i32 = 2
+const MODE_CUBIC: i32 = 3
+const MODE_B_SPLINE: i32 = 4
+
+fn samples_before(mode: i32) -> i32 { if mode >= MODE_CUBIC { 1 } else { 0 } }
+
+fn samples_after(mode: i32) -> i32 {
+    if mode == MODE_NEAREST { 0 } else if mode >= MODE_CUBIC { 2 } else { 1 }
+}
+
+fn sample_count(mode: i32) -> i32 { samples_before(mode) + 1 + samples_after(mode) }
+
+fn exact_on_vertex(mode: i32) -> bool { mode != MODE_B_SPLINE }
+
+/// `Upscaler.Coefficients.compute`: how much of each of a cell's samples there is at `alpha`.
+fn coefficients(mode: i32, alpha: f32) -> [f32; 4] {
+    if mode == MODE_NEAREST { return [1.0, 0.0, 0.0, 0.0] }
+    if mode == MODE_LINEAR { return [1.0 - alpha, alpha, 0.0, 0.0] }
+    if mode == MODE_COSINE {
+        let eased = -(mth_cos((3.1415927f32 * alpha).to_f64()) - 1.0) / 2.0
+        return [1.0 - eased, eased, 0.0, 0.0]
+    }
+    let square = alpha * alpha
+    let cube = alpha * alpha * alpha
+    if mode == MODE_CUBIC {
+        return [
+            -0.5 * cube + square - 0.5 * alpha,
+            1.5 * cube - 2.5 * square + 1.0,
+            -1.5 * cube + 2.0 * square + 0.5 * alpha,
+            0.5 * cube - 0.5 * square,
+        ]
+    }
+    let rest = 1.0 - alpha
+    [
+        rest * rest * rest / 6.0,
+        (3.0 * cube - 6.0 * square + 4.0) / 6.0,
+        (-3.0 * cube + 3.0 * square + 3.0 * alpha + 1.0) / 6.0,
+        cube / 6.0,
+    ]
+}
+
+/// `Upscaler.Coefficients.modifyRange`.
+fn upscaled_range(input: Interval, mode: i32, cell: i32) -> Interval {
+    let all: Vec<Interval> = []
+    for i in 0..cell {
+        let c = coefficients(mode, i.to_f32() / cell.to_f32())
+        let sum = Interval.exact(0.0)
+        for k in 0..sample_count(mode).to_u64() { sum = sum.add(Interval.exact(c[k]).mul(input)) }
+        all.push(sum)
+    }
+    Interval.encapsulating(all)
+}
+
+/// One axis of an upscale: its mode, its cell's size, and its coefficients at each block of a cell.
+pub struct UpscaleAxis {
+    pub mode: i32
+    pub cell: i32
+    pub table: Vec<[f32; 4]>
+}
+
+pub struct Upscaler {
+    pub x: UpscaleAxis
+    pub y: UpscaleAxis
+    pub z: UpscaleAxis
+}
+
+fn upscale_axis(mode: i32, cell: i32) -> UpscaleAxis {
+    let table: Vec<[f32; 4]> = []
+    for i in 0..cell { table.push(coefficients(mode, i.to_f32() / cell.to_f32())) }
+    UpscaleAxis { mode: mode, cell: cell, table: table }
+}
+
+/// Of a node's `ints`: each axis' mode and cell size, x, y, z.
+pub fn Upscaler.new(i: [i32; 6]) -> Upscaler {
+    Upscaler { x: upscale_axis(i[0], i[1]), y: upscale_axis(i[2], i[3]), z: upscale_axis(i[4], i[5]) }
+}
+
+/// `Upscaler.AxisPlan`: which cells' corners an axis of a volume needs, and where its cells begin.
+@derive(Copy)
+struct AxisPlan {
+    mode: i32
+    aligned: bool
+    samples: i32
+    sample_min: i32
+    sample_step: i32
+    /// The place of the first cell's first block among the volume's, which may be before it.
+    first: i32
+    /// The volume's places in a cell.
+    cell: i32
+    /// The blocks between the volume's places, as steps in the coefficients' table.
+    stride: i32
+}
+
+@overflow(wrap)
+fn plan_axis(a: UpscaleAxis, min: i32, size: i32, step_in: i32) -> Option<AxisPlan> {
+    let step = if size == 1 { a.cell } else { step_in }
+    let max = min + (size - 1) * step
+    let exact = exact_on_vertex(a.mode)
+    if step % a.cell == 0 && min % a.cell == 0 && exact {
+        return .Some(AxisPlan { mode: MODE_NEAREST, aligned: true, samples: size, sample_min: min, sample_step: step, first: 0, cell: 1, stride: 1 })
+    }
+    if a.cell % step != 0 { return .None }
+    let min_cell = floor_div(min, a.cell)
+    let max_cell = floor_div(max, a.cell)
+    let min_sample = min_cell - samples_before(a.mode)
+    let after = samples_after(a.mode) - (if exact && max % a.cell == 0 { 1 } else { 0 })
+    let max_sample = max_cell + (if after > 0 { after } else { 0 })
+    let relative = min_cell * a.cell - min
+    let first = relative
+    let cell = a.cell
+    if step != 1 && size != 1 {
+        if relative % step != 0 { return .None }
+        first = relative / step
+        cell = a.cell / step
+    }
+    .Some(AxisPlan {
+        mode: a.mode, aligned: false, samples: max_sample - min_sample + 1, sample_min: min_sample * a.cell, sample_step: a.cell,
+        first: first, cell: cell, stride: a.cell / cell,
+    })
+}
+
+@inline
+fn least(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+/// `out[i] = c . samples` for each of `n` values, the samples being rows of `from` at `rows`.
+fn blend_rows(mut out: [f32], from: [f32], rows: [u64; 4], count: i32, c: [f32; 4], n: u64) {
+    let a = from[rows[0]..rows[0] + n]
+    if count == 1 {
+        for i in 0..n { out[i] = a[i] }
+        return
+    }
+    let b = from[rows[1]..rows[1] + n]
+    if count == 2 {
+        for i in 0..n { out[i] = c[0] * a[i] + c[1] * b[i] }
+        return
+    }
+    let d = from[rows[2]..rows[2] + n]
+    let e = from[rows[3]..rows[3] + n]
+    for i in 0..n { out[i] = c[0] * a[i] + c[1] * b[i] + c[2] * d[i] + c[3] * e[i] }
+}
+
+/// The rows a cell's samples are in, the last one standing in for those past it.
+fn sample_rows(cell: i32, count: i32, last: i32, stride: u64) -> [u64; 4] {
+    let rows: [u64; 4] = [0, 0, 0, 0]
+    for k in 0..4 {
+        let at = cell + least(k.to_i32(), count - 1)
+        rows[k] = least(at, last).to_u64() * stride
+    }
+    rows
+}
+
+/// `PolymorphicUpscaler.doUpscale` over `v`, whose x begins `from_x` places into the volume planned for, from the corners `cells` of `cv`.
+fn upscale_volume(u: Upscaler, x: AxisPlan, y: AxisPlan, z: AxisPlan, mut out: [f32], v: Volume, from_x: i32, cells: [f32], cv: Volume, mut plane: [f32], mut column: [f32]) {
+    let sy = cv.size_y.to_u64()
+    let plane_size = sy * cv.size_z.to_u64()
+    let nx = sample_count(x.mode)
+    let nz = sample_count(z.mode)
+    let one: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let height = v.size_y.to_u64()
+    let at: u64 = 0
+    let z_steps = z.mode == MODE_LINEAR && y.mode == MODE_NEAREST
+    let z_inverse = 1.0 / z.cell.to_f32()
+    for ix in from_x..from_x + v.size_x {
+        let cell_x = (ix - x.first) / x.cell
+        let in_x = (ix - x.first) % x.cell
+        let cx = if x.aligned { one } else { u.x.table[(in_x * x.stride).to_u64()] }
+        blend_rows(mut plane, cells, sample_rows(cell_x, nx, cv.size_x - 1, plane_size), nx, cx, plane_size)
+        for iz in 0..v.size_z {
+            let cell_z = (iz - z.first) / z.cell
+            let in_z = (iz - z.first) % z.cell
+            let rows = sample_rows(cell_z, nz, cv.size_z - 1, sy)
+            if z_steps {
+                for i in 0..sy {
+                    let v0 = plane[rows[0] + i]
+                    column[i] = v0 + (plane[rows[1] + i] - v0) * z_inverse * in_z.to_f32()
+                }
+            } else {
+                let cz = if z.aligned { one } else { u.z.table[(in_z * z.stride).to_u64()] }
+                blend_rows(mut column, plane, rows, nz, cz, sy)
+            }
+            upscale_column(u.y, y, mut out, at, height, column, cv.size_y - 1)
+            at += height
+        }
+    }
+}
+
+const RAMP: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+/// `fillCellY` for each of a column's cells.
+fn upscale_column(axis: UpscaleAxis, y: AxisPlan, mut out: [f32], at: u64, height: u64, samples: [f32], last: i32) {
+    let n = at + height
+    let cell = y.cell.to_u64()
+    let i = at
+    let c = (0 - y.first) / y.cell
+    let inside = ((0 - y.first) % y.cell).to_u64()
+    if y.mode == MODE_LINEAR {
+        let inverse = 1.0 / y.cell.to_f32()
+        let ramp = std.simd.f32x8.from_array(RAMP)
+        while i < n {
+            let v0 = samples[least(c, last).to_u64()]
+            let v1 = samples[least(c + 1, last).to_u64()]
+            let step = (v1 - v0) * inverse
+            if cell == 8 && inside == 0 && i + 8 <= n {
+                std.simd.f32x8.store_slice(std.simd.f32x8.splat(v0) + std.simd.f32x8.splat(step) * ramp, mut out, i)
+                i += 8
+            } else {
+                while inside < cell && i < n {
+                    out[i] = v0 + step * inside.to_f32()
+                    inside += 1
+                    i += 1
+                }
+                inside = 0
+            }
+            c += 1
+        }
+        return
+    }
+    let count = sample_count(y.mode)
+    while i < n {
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..count.to_u64() { v[k] = samples[least(c + k.to_i32(), last).to_u64()] }
+        while inside < cell && i < n {
+            if count == 1 {
+                out[i] = v[0]
+            } else {
+                let t = axis.table[inside * y.stride.to_u64()]
+                out[i] = if count == 2 { t[0] * v[0] + t[1] * v[1] } else { t[0] * v[0] + t[1] * v[1] + t[2] * v[2] + t[3] * v[3] }
+            }
+            inside += 1
+            i += 1
+        }
+        inside = 0
+        c += 1
+    }
+}
+
+/// `UpscaleFunction.Sampler.sampleVolume`.
+@overflow(wrap)
+fn DfProgram.upscale(p: DfProgram, mut cx: DfContext, s: DfIns, mut out: [f32], v: Volume) fails { Thrown } {
+    if cx.slab_from(v) is .Some(from) && cx.whole is .Some(whole) {
+        if p.upscale_slab(mut cx, s, mut out, v, whole, from)? { return }
+    }
+    let u: view Upscaler = p.upscalers[s.at.to_u64()]
+    let x = plan_axis(u.x, v.min_x, v.size_x, v.step_x)
+    let y = plan_axis(u.y, v.min_y, v.size_y, v.step_y)
+    let z = plan_axis(u.z, v.min_z, v.size_z, v.step_z)
+    if x is .Some(px) && y is .Some(py) && z is .Some(pz) {
+        p.upscale_planned(mut cx, s, mut out, v, px, py, pz)?
+        return
+    }
+    // The steps don't fit the cells: every block is made, and the volume's taken from them.
+    let whole = volume_of(
+        (v.size_x - 1) * v.step_x + 1, (v.size_y - 1) * v.step_y + 1, (v.size_z - 1) * v.step_z + 1, v.min_x, v.min_y, v.min_z, 1, 1, 1,
+    )?
+    let blocks = cx.take(whole)
+    p.upscale(mut cx, s, mut blocks, whole)?
+    let i: u64 = 0
+    for ix in 0..v.size_x {
+        for iz in 0..v.size_z {
+            for iy in 0..v.size_y {
+                out[i] = blocks[whole.index(ix * v.step_x, iy * v.step_y, iz * v.step_z).to_u64()]
+                i += 1
+            }
+        }
+    }
+    cx.give(move blocks)
+}
+
+/// A slab of `whole`, whose corners are sampled by the first slab that needs them. False if its
+/// steps don't fit the cells.
+fn DfProgram.upscale_slab(p: DfProgram, mut cx: DfContext, s: DfIns, mut out: [f32], v: Volume, whole: Volume, from: i32) -> bool fails { Thrown } {
+    let u: view Upscaler = p.upscalers[s.at.to_u64()]
+    let .Some(x) = plan_axis(u.x, whole.min_x, whole.size_x, whole.step_x) else { return false }
+    let .Some(y) = plan_axis(u.y, whole.min_y, whole.size_y, whole.step_y) else { return false }
+    let .Some(z) = plan_axis(u.z, whole.min_z, whole.size_z, whole.step_z) else { return false }
+    let cv = volume_of(x.samples, y.samples, z.samples, x.sample_min, y.sample_min, z.sample_min, x.sample_step, y.sample_step, z.sample_step)?
+    let cell = cx.corner_cell(s.at)
+    // Corners sampled higher up than these will do.
+    let above = cx.corners[cell].filled && cx.corners[cell].volume.row_of(cv) == .Some(0)
+    if above { cv = cx.corners[cell].volume }
+    if !above {
+        let old = std.mem.take(mut cx.corners[cell].buffer)
+        let cells = if old.len() == cv.size().to_u64() { old } else { cx.take(cv) }
+        p.volume(mut cx, s.a, mut cells, cv)?
+        cx.corners[cell].buffer = cells
+        cx.corners[cell].volume = cv
+        cx.corners[cell].filled = true
+    }
+    let plane = cx.take_len(cv.size_y.to_u64() * cv.size_z.to_u64())
+    let column = cx.take_len(cv.size_y.to_u64())
+    upscale_volume(u, x, y, z, mut out, v, from, cx.corners[cell].buffer, cv, mut plane, mut column)
+    cx.give(move column)
+    cx.give(move plane)
+    true
+}
+
+fn DfProgram.upscale_planned(p: DfProgram, mut cx: DfContext, s: DfIns, mut out: [f32], v: Volume, x: AxisPlan, y: AxisPlan, z: AxisPlan) fails { Thrown } {
+    if x.aligned && y.aligned && z.aligned {
+        p.volume(mut cx, s.a, mut out, v)?
+        return
+    }
+    let cv = volume_of(x.samples, y.samples, z.samples, x.sample_min, y.sample_min, z.sample_min, x.sample_step, y.sample_step, z.sample_step)?
+    let cells = cx.take(cv)
+    p.volume(mut cx, s.a, mut cells, cv)?
+    let plane = cx.take_len(cv.size_y.to_u64() * cv.size_z.to_u64())
+    let column = cx.take_len(cv.size_y.to_u64())
+    upscale_volume(p.upscalers[s.at.to_u64()], x, y, z, mut out, v, 0, cells, cv, mut plane, mut column)
+    cx.give(move column)
+    cx.give(move plane)
+    cx.give(move cells)
+}
+
+/// `UpscaleFunction.Sampler.sampleValue`.
+@overflow(wrap)
+fn DfProgram.upscale_value(p: DfProgram, mut cx: DfContext, s: DfIns, x: i32, y: i32, z: i32) -> f32 fails { Thrown } {
+    let u: view Upscaler = p.upscalers[s.at.to_u64()]
+    let in_x = floor_mod(x, u.x.cell)
+    let in_y = floor_mod(y, u.y.cell)
+    let in_z = floor_mod(z, u.z.cell)
+    if in_x == 0 && exact_on_vertex(u.x.mode) && in_y == 0 && exact_on_vertex(u.y.mode) && in_z == 0 && exact_on_vertex(u.z.mode) {
+        return p.value(mut cx, s.a, x, y, z)?
+    }
+    let nx = sample_count(u.x.mode)
+    let ny = sample_count(u.y.mode)
+    let nz = sample_count(u.z.mode)
+    let v = volume_of(
+        nx, ny, nz, x - in_x - samples_before(u.x.mode) * u.x.cell, y - in_y - samples_before(u.y.mode) * u.y.cell,
+        z - in_z - samples_before(u.z.mode) * u.z.cell, u.x.cell, u.y.cell, u.z.cell,
+    )?
+    let cells = cx.take(v)
+    p.volume(mut cx, s.a, mut cells, v)?
+    let sy = ny.to_u64()
+    let plane: [f32; 16] = [0.0; 16]
+    let column: [f32; 4] = [0.0; 4]
+    blend_rows(mut plane, cells, sample_rows(0, nx, nx - 1, sy * nz.to_u64()), nx, u.x.table[in_x.to_u64()], sy * nz.to_u64())
+    blend_rows(mut column, plane, sample_rows(0, nz, nz - 1, sy), nz, u.z.table[in_z.to_u64()], sy)
+    let made: [f32; 1] = [0.0]
+    blend_rows(mut made, column, sample_rows(0, ny, ny - 1, 1), ny, u.y.table[in_y.to_u64()], 1)
+    cx.give(move cells)
+    made[0]
+}

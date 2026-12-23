@@ -1,0 +1,511 @@
+// Reads the fixtures tools/fixtures.mjs makes of vanilla's recorded answers and replays them.
+namespace mcfeat
+
+/// Reads a buffer from its start; what lies past the end reads as 0 and marks it bad.
+@derive(Copy)
+struct Cur {
+    at: u64 = 0,
+    bad: bool = false,
+}
+
+fn Cur.byte(mut c: Cur, b: [u8]) -> u8 {
+    if c.at >= b.len() {
+        c.bad = true
+        return 0
+    }
+    c.at += 1
+    b[c.at - 1]
+}
+
+fn Cur.varint(mut c: Cur, b: [u8]) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 63 {
+        let x = c.byte(b).to_u64()
+        v |= (x & 127) << shift
+        if x < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+fn Cur.take(mut c: Cur, b: [u8], n: u64) -> [u8] from { b } {
+    if n > b.len() - c.at {
+        c.bad = true
+        return b[0..0]
+    }
+    c.at += n
+    b[c.at - n..c.at]
+}
+
+fn Cur.i32(mut c: Cur, b: [u8]) -> i32 {
+    let p = c.take(b, 4)
+    if p.len() < 4 { 0 } else { std.bytes.load_i32_be(p, 0) }
+}
+
+fn Cur.text(mut c: Cur, b: [u8]) -> str {
+    let n = c.varint(b)
+    let raw = c.take(b, n)
+    std.text.from_utf8_slice(raw) catch { std.Malformed => {
+        c.bad = true
+        ""
+    } }
+}
+
+/// Moves past the value of an NBT tag.
+fn Cur.skip_tag(mut c: Cur, b: [u8], kind: u8) {
+    match kind {
+        0 => {}
+        1 => { let _ = c.take(b, 1) }
+        2 => { let _ = c.take(b, 2) }
+        3 | 5 => { let _ = c.take(b, 4) }
+        4 | 6 => { let _ = c.take(b, 8) }
+        7 => {
+            let n = c.i32(b).to_u64()
+            let _ = c.take(b, n)
+        }
+        8 => {
+            let n = c.byte(b).to_u64() << 8
+            n |= c.byte(b).to_u64()
+            let _ = c.take(b, n)
+        }
+        9 => {
+            let inner = c.byte(b)
+            let n = c.i32(b)
+            for _ in 0..n { c.skip_tag(b, inner) }
+        }
+        10 => while !c.bad {
+            let inner = c.byte(b)
+            if inner == 0 { break }
+            c.skip_tag(b, 8)
+            c.skip_tag(b, inner)
+        }
+        11 => {
+            let n = c.i32(b).to_u64()
+            let _ = c.take(b, n * 4)
+        }
+        _ => {
+            let n = c.i32(b).to_u64()
+            let _ = c.take(b, n * 8)
+        }
+    }
+}
+
+fn Cur.tag(mut c: Cur, b: [u8]) -> mcnbt.Tag {
+    let from = c.at
+    let kind = c.byte(b)
+    c.skip_tag(b, kind)
+    mcnbt.read_unnamed(b[from..c.at], 1 << 20) catch { _ => {
+        dbg("a recorded tag doesn't read")
+        c.bad = true
+        .End
+    } }
+}
+
+/// Whether two tags say the same; compounds have no order.
+fn same_tag(a: mcnbt.Tag, b: mcnbt.Tag) -> bool {
+    if a is .Compound(x) {
+        if b is .Compound(y) {
+            if x.len() != y.len() { return false }
+            for e in x.entries() {
+                let other = y.get(e.key) ?? return false
+                if !same_tag(e.value, other) { return false }
+            }
+            return true
+        }
+        return false
+    }
+    if a is .List(x) {
+        if b is .List(y) {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same_tag(x[i], y[i]) { return false }
+            }
+            return true
+        }
+        return false
+    }
+    // Everything else is written the same way only when it is the same.
+    a.to_snbt() == b.to_snbt()
+}
+
+fn fixture_dir() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? ""
+    if given.len() > 0 { return "$given/mcfeat" }
+    "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/bmc-ref/fixtures/mcfeat"
+}
+
+fn fixture(name: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let path = "${fixture_dir()}/$name"
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => {
+        dbg("mcfeat: there is no $path; node pkg/mcfeat/tools/fixtures.mjs makes it")
+        return .None
+    } }
+    .Some(data)
+}
+
+fn unzip(b: [u8]) -> Vec<u8> fails { mcgen.Unreadable } {
+    std.compress.deflate.inflate_zlib(b, std.compress.deflate.Options { max_out: 1 << 28 }) catch { _ => return unread("a fixture is damaged")? }
+}
+
+/// Vanilla's own data pack, as far as features read it.
+fn test_reader(d: mcdata.Dataset, packed: [u8]) -> Reader fails { mcgen.Unreadable, mcblock.BadBlocks } {
+    let b = unzip(packed[4..])?
+    let c = Cur {}
+    let pack = mcgen.PackFiles.new()
+    let count = c.varint(b)
+    for _ in 0..count {
+        let registry = c.text(b)
+        let id = c.text(b)
+        pack.add(registry, id, c.text(b))
+    }
+    let r = Reader.new(move pack, mcgen.GenBlocks.new(d)?, mcblock.Blocks.new(d)?, mcgen.Biomes.new(d)?)
+    let templates = c.varint(b)
+    for _ in 0..templates {
+        let id = c.text(b)
+        let n = c.varint(b)
+        let nbt = mcnbt.read_named(c.take(b, n), 1 << 28) catch { _ => return unread("template `$id` is not NBT")? }
+        let tag = nbt.tag.as_compound() ?? return unread("template `$id` is not a compound")?
+        r.templates.insert(id, read_template(r.b, r.blocks, tag))
+    }
+    if c.bad { return unread("the pack is cut short")? }
+    r
+}
+
+/// One case of a fixture file.
+struct Case {
+    id: str,
+    input: str,
+    output: str,
+    has_blob: bool,
+    pre: Vec<u8>,
+    /// What was recorded for each op.
+    want: Vec<u8>,
+}
+
+/// Everything a replay needs that cases share.
+struct Bench {
+    c: Reader,
+    f: Features,
+}
+
+/// Decodes one chunk of the terrain before the ops.
+fn read_chunk(mut c: Cur, b: [u8], blocks: mcgen.GenBlocks, names: Vec<u16>, x: i32, z: i32, min_y: i32, height: i32) -> mcgen.GenChunk {
+    let g = mcgen.GenChunk.new(x, z, min_y, height)
+    let size = height.to_u64() * 256
+    let i: u64 = 0
+    while i < size && !c.bad {
+        let state = c.varint(b).to_u16()
+        let n = c.varint(b)
+        for k in i..i + n { g.blocks[k] = state }
+        i += n
+    }
+    for s in 0..(height / 16).to_u64() {
+        let n = c.varint(b)
+        for _ in 0..n { g.marks[s].push(c.varint(b).to_u16()) }
+    }
+    let all: Vec<u16> = Vec.with_capacity(size)
+    while all.len() < size && !c.bad {
+        let name = names[c.varint(b)]
+        let n = c.varint(b)
+        for _ in 0..n { all.push(name) }
+    }
+    for s in 0..(height / 16).to_u64() {
+        let first = all[s * 4096]
+        let one = true
+        for k in 0u64..4096 {
+            if all[s * 4096 + k] != first { one = false }
+        }
+        g.biomes[s] = mcgen.SectionBiomes { all: if one { first } else { mcgen.NO_BIOME }, blocks: if one { [] } else { all[s * 4096..(s + 1) * 4096].to_vec() } }
+    }
+    g.prime_heightmaps(blocks)
+    g
+}
+
+/// What a tag list must hold, or where it differs.
+fn compare_chunk(d: Decorator, at: u64, before: Vec<u16>, mut w: Cur, b: [u8]) -> Option<str> {
+    let c: view FeatChunk = d.l.w.chunks[at]
+    let x0 = c.terrain.x * 16
+    let z0 = c.terrain.z * 16
+    let min_y = c.terrain.min_y
+    let size = c.terrain.blocks.len()
+    let wrong: u64 = 0
+    let first = ""
+    let i: u64 = 0
+    let left = w.varint(b)
+    let run = w.varint(b)
+    let state = if run == 0 { 0u64 } else { w.varint(b) }
+    while i < size {
+        let want = before[i].to_u32()
+        if left > 0 { left -= 1 } else if run > 0 {
+            want = state.to_u32()
+            run -= 1
+            if run == 0 {
+                left = w.varint(b)
+                run = w.varint(b)
+                if run > 0 { state = w.varint(b) }
+            }
+        }
+        let p = mcblock.pos(x0 + (i & 15).to_i32(), min_y + (i >> 8).to_i32(), z0 + (i >> 4 & 15).to_i32())
+        let got = d.l.w.get(p)
+        // A section of only air reads as plain air, in the recorded blocks as well.
+        if got != want && !(got == 0 && d.l.b.air(want) && c.filled[i >> 12] == 0) {
+            if wrong < 4 { first.push(" [${p.x} ${p.y} ${p.z}: ${mcblock_name(d, got)} for ${mcblock_name(d, want)}, was ${before[i]}]") }
+            wrong += 1
+        }
+        i += 1
+    }
+    if wrong > 0 { return .Some("$wrong blocks:$first") }
+    let length = w.varint(b)
+    let rest = w.take(b, length)
+    let r = Cur {}
+    for k in 0u64..256 {
+        if r.i32(rest) != c.terrain.ocean_floor[k] { return .Some("OCEAN_FLOOR_WG") }
+    }
+    for k in 0u64..256 {
+        if r.i32(rest) != c.terrain.world_surface[k] { return .Some("WORLD_SURFACE_WG") }
+    }
+    for s in 0..size / 4096 {
+        let n = r.i32(rest).to_u64()
+        if n != c.terrain.marks[s].len() { return .Some("section $s has ${c.terrain.marks[s].len()} marks for $n") }
+        for k in 0..n {
+            let m = r.i32(rest)
+            if m != c.terrain.marks[s][k].to_i32() { return .Some("mark $k of section $s is ${c.terrain.marks[s][k]} for $m") }
+        }
+    }
+    for k in 0u64..1024 {
+        let want = r.i32(rest)
+        if want != c.heights[k] { return .Some("heightmap ${k / 256} at x ${k % 16} z ${k / 16 % 16} is ${c.heights[k]} for $want") }
+    }
+    let count = r.i32(rest).to_u64()
+    if count != c.block_entities.len() { return .Some("${c.block_entities.len()} block entities for $count") }
+    let order: Vec<u64> = []
+    for k in 0..count { order.push(k) }
+    order.sort_by(|m, n| {
+        let p = c.block_entities[m].pos
+        let q = c.block_entities[n].pos
+        p.y.cmp(q.y).then(p.z.cmp(q.z)).then(p.x.cmp(q.x))
+    })
+    for k in order {
+        let x = r.i32(rest)
+        let y = r.i32(rest)
+        let z = r.i32(rest)
+        let want = r.tag(rest)
+        let p = c.block_entities[k].pos
+        let got: mcnbt.Compound = c.block_entities[k].data.clone() ?? dummy_entity(p)
+        if p != mcblock.pos(x, y, z) || !same_tag(want, .Compound(got.clone())) {
+            return .Some("the block entity at ${p.x} ${p.y} ${p.z} is ${got.to_snbt()} for ${want.to_snbt()} at $x $y $z")
+        }
+    }
+    if ticks_differ(c.block_ticks, mut r, rest) is .Some(why) { return .Some("block $why") }
+    if ticks_differ(c.fluid_ticks, mut r, rest) is .Some(why) { return .Some("fluid $why") }
+    let entities = r.i32(rest).to_u64()
+    if entities != c.entities.len() { return .Some("${c.entities.len()} entities for $entities") }
+    for k in 0..entities {
+        let want = r.tag(rest)
+        let got = c.entities[k].clone()
+        // Vanilla draws a UUID from the clock; the recorder writes zeros in its place.
+        got.put_int_array("UUID", [0, 0, 0, 0])
+        if !same_tag(want, .Compound(got.clone())) { return .Some("entity $k is ${got.to_snbt()} for ${want.to_snbt()}") }
+    }
+    if r.bad || w.bad || r.at != rest.len() { return .Some("the recorded chunk doesn't read") }
+    .None
+}
+
+fn mcblock_name(d: Decorator, state: u32) -> str { "$state" }
+
+fn dummy_entity(p: mcblock.Pos) -> mcnbt.Compound {
+    let tag = mcnbt.Compound.new()
+    tag.put_string("id", "DUMMY")
+    tag.put_int("x", p.x)
+    tag.put_int("y", p.y)
+    tag.put_int("z", p.z)
+    tag
+}
+
+fn ticks_differ(got: Vec<GenTick>, mut r: Cur, b: [u8]) -> Option<str> {
+    let n = r.i32(b).to_u64()
+    let wrong = n != got.len()
+    let at = ""
+    for k in 0..n {
+        let kind = r.i32(b)
+        let x = r.i32(b)
+        let y = r.i32(b)
+        let z = r.i32(b)
+        let priority = r.i32(b)
+        if k < got.len() && at.len() == 0 {
+            let t = got[k]
+            if t.kind.to_i32() != kind || t.pos != mcblock.pos(x, y, z) || t.priority != priority {
+                wrong = true
+                at = ", tick $k is ${t.kind} at ${t.pos.x} ${t.pos.y} ${t.pos.z} for $kind at $x $y $z"
+            }
+        }
+    }
+    if wrong { .Some("ticks: ${got.len()} for $n$at") } else { .None }
+}
+
+fn json_i64(node: std.json.DocNode) -> i64 {
+    if node.as_i64() is .Some(v) { return v }
+    std.num.parse_i64(node.as_str() ?? "0") catch { std.Malformed | std.Overflow => 0 }
+}
+
+/// The world a case is in.
+@derive(Copy)
+struct Setting {
+    seed: u64,
+    /// What the generator makes; the level may be higher or lower.
+    heights: mcgen.Heights,
+    min_y: i32,
+    height: i32,
+    sky_light: bool,
+    factory: mcgen.AnyFactory,
+}
+
+fn read_setting(c: Reader, input: std.json.DocNode) -> Setting fails { mcgen.Unreadable } {
+    let seed = json_i64(mcgen.field_of(input, "seed")?).to_u64()
+    let named = mcgen.read_id(mcgen.field_of(input, "settings")?)?
+    let text = c.pack.find("worldgen/noise_settings", named) ?? unread("no settings `$named`")?
+    let doc = parse_entry(text)?
+    let settings = doc.root()
+    let noise = mcgen.field_of(settings, "noise")?
+    let heights = mcgen.Heights {
+        min_y: mcgen.read_i32(mcgen.field_of(noise, "min_y")?)?,
+        height: mcgen.read_i32(mcgen.field_of(noise, "height")?)?,
+        sea_level: mcgen.read_i32(mcgen.field_of(settings, "sea_level")?)?,
+    }
+    let level = list_of(input, "level")?
+    let random = mcgen.AnyRandom.of(mcgen.read_bool(mcgen.field_of(settings, "legacy_random_source")?)?, seed)
+    Setting {
+        seed, heights, min_y: mcgen.read_i32(level.at(0) ?? unread("no level")?)?, height: mcgen.read_i32(level.at(1) ?? unread("no level")?)?,
+        sky_light: named != "minecraft:nether", factory: random.fork_positional(),
+    }
+}
+
+/// The biomes the terrain's runs count into.
+fn read_biome_names(r: Reader, mut c: Cur, pre: [u8]) -> Vec<u16> fails { mcgen.Unreadable } {
+    let names: Vec<u16> = []
+    let count = c.varint(pre)
+    for _ in 0..count { names.push(r.biomes.id(c.text(pre))?) }
+    names
+}
+
+/// Replays a case and says what is wrong with it.
+fn replay(mut w: Bench, q: Case) -> Option<str> fails { mcgen.Unreadable } {
+    let doc = parse_entry(q.input)?
+    let input = doc.root()
+    let s = read_setting(w.c, input)?
+    let feature: Option<Placed> = .None
+    if input.get("feature") is .Some(node) {
+        w.c.depth = 0
+        let read = read_placed(mut w.c, node) catch { mcgen.Unreadable { why } => {
+            if q.output.contains("\"invalid\":\"feature\"") { return .None }
+            return .Some("the feature doesn't read: $why")
+        } }
+        if q.output.contains("invalid") { return .Some("the feature reads but shouldn't") }
+        feature = .Some(read)
+    }
+    let ops = list_of(input, "ops")?
+    let order: Option<StepOrder> = .None
+    let c = Cur {}
+    let names = read_biome_names(w.c, mut c, q.pre)?
+    let r = Cur {}
+    let d = Decorator.new(w.c.b.clone(), Region.new(RegionFacts.new(w.c.b), s.seed, s.heights.sea_level, s.sky_light), s.heights)
+    for i in 0..ops.len() {
+        let op = ops.at(i) ?? continue
+        let kind = mcgen.read_str(op.at(0) ?? continue)?
+        let cx = mcgen.read_i32(op.at(1) ?? continue)?
+        let cz = mcgen.read_i32(op.at(2) ?? continue)?
+        let chunks: Vec<FeatChunk> = []
+        let before: Vec<Vec<u16>> = []
+        for z in -1i32..2 {
+            for x in -1i32..2 {
+                let g = read_chunk(mut c, q.pre, w.c.blocks, names, cx + x, cz + z, s.min_y, s.height)
+                before.push(g.blocks.clone())
+                chunks.push(FeatChunk.new(g, d.l.w.facts))
+            }
+        }
+        if c.bad { return .Some("the terrain doesn't read") }
+        d.l.w.fill(chunks, s.factory)
+        if kind == "place" {
+            let x = mcgen.read_i32(op.at(3) ?? continue)?
+            let y = mcgen.read_i32(op.at(4) ?? continue)?
+            let z = mcgen.read_i32(op.at(5) ?? continue)?
+            d.r.set_seed(json_i64(op.at(6) ?? continue).to_u64())
+            if feature is .Some(p) { let _ = place_from(w.f, mut d, p, mcblock.pos(x, y, z), NO_FEATURE) } else { return .Some("no feature") }
+        } else if kind == "decorate" {
+            if order.is_none() {
+                let source = mcgen.read_biome_source(w.c.biomes, w.c.pack, mcgen.field_of(input, "source")?)?
+                order = .Some(w.f.order(source.possible())?)
+            }
+            let none = NoPieces {}
+            if order is .Some(o) { decorate(w.f, o, mut d, mut none) }
+        } else {
+            return .Some("unknown op $kind")
+        }
+        if !q.has_blob { continue }
+        if d.fault != .None { return .Some("op $i faults") }
+        for at in 0u64..9 {
+            if compare_chunk(d, at, before[at], mut r, q.want) is .Some(why) { return .Some("op $i ($cx, $cz) chunk $at: $why") }
+        }
+        let length = r.varint(q.want)
+        let part = r.take(q.want, length)
+        let p = Cur {}
+        let changes = p.i32(part).to_u64()
+        if changes != d.l.w.poi.len() { return .Some("op $i: ${d.l.w.poi.len()} changes of points of interest for $changes") }
+        for k in 0..changes {
+            let want = PoiChange { pos: mcblock.pos(p.i32(part), p.i32(part), p.i32(part)), old: p.i32(part), new: p.i32(part) }
+            if want != d.l.w.poi[k] { return .Some("op $i: change $k of a point of interest") }
+        }
+    }
+    if !q.has_blob {
+        if d.fault == .BiomeCheck && q.output.contains("IllegalStateException") { return .None }
+        return .Some("vanilla answers ${q.output}")
+    }
+    if r.bad || r.at != q.want.len() { return .Some("the recorded answer doesn't read") }
+    .None
+}
+
+fn read_cases(file: [u8]) -> Vec<Case> fails { mcgen.Unreadable } {
+    let out: Vec<Case> = []
+    if file.len() < 4 { return unread("a fixture is empty")? }
+    let count = std.bytes.load_u32_le(file, 0).to_u64()
+    let at: u64 = 4
+    for _ in 0..count {
+        if file.len() - at < 8 { return unread("a fixture is cut short")? }
+        let zipped = std.bytes.load_u32_le(file, at + 4).to_u64()
+        if file.len() - at - 8 < zipped { return unread("a fixture is cut short")? }
+        let b = unzip(file[at + 8..at + 8 + zipped])?
+        at += 8 + zipped
+        let c = Cur {}
+        let id = c.text(b)
+        let input = c.text(b)
+        let output = c.text(b)
+        let has_blob = c.byte(b) == 1
+        let n = c.varint(b)
+        let pre = c.take(b, n).to_vec()
+        out.push(Case { id, input, output, has_blob, pre, want: b[c.at..].to_vec() })
+    }
+    out
+}
+
+/// Replays every case of a file: how many passed of how many. Prints the ones that didn't.
+/// `$MCFEAT_CASE` keeps only the cases whose ID has that text.
+fn replay_file(name: str) -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs } fails { mcgen.Unreadable, mcblock.BadBlocks, mcdata.Error } {
+    let packed = fixture("pack.bin") ?? return .None
+    let file = fixture("$name.bin") ?? return .None
+    let data = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let c = test_reader(data, packed)?
+    let f = Features.load(data, mut c)?
+    let w = Bench { c, f }
+    let only = std.sys.Env.var_non_empty("MCFEAT_CASE") ?? ""
+    let passed: u64 = 0
+    let total: u64 = 0
+    for q in read_cases(file)? {
+        if only.len() > 0 && !q.id.contains(only) { continue }
+        total += 1
+        let found = replay(mut w, q) catch { mcgen.Unreadable { why } => .Some("unreadable: $why") }
+        if found is .Some(why) { dbg("FAIL ${q.id}: $why") } else { passed += 1 }
+    }
+    dbg("$name: $passed / $total")
+    .Some((passed, total))
+}

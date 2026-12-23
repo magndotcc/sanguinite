@@ -1,0 +1,224 @@
+// Asks Mojang's session server whether a player joined, as authlib's `hasJoinedServer` does. What
+// each answer means follows Calcite's checked port of authlib. Ported from Calcite (MIT).
+namespace bmc
+
+/// The longest answer read.
+const MAX_ANSWER: u64 = 1_048_576
+
+/// What the session server said about a login.
+pub enum LookupOutcome {
+    /// The player has this profile, with the name they gave.
+    Joined { profile: mcproto.GameProfile }
+    /// They didn't join, or the answer can't be read.
+    NotJoined
+    /// The server couldn't be asked.
+    Unavailable
+}
+
+/// Percent-encodes one query value as Java's `URLEncoder`, except that a space is `%20`.
+priv fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '*'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The `hasJoined` request for a login. `base` ends before `/hasJoined`.
+pub fn has_joined_url(base: str, name: str, digest: str, ip: Option<str>) -> str {
+    let end = if base.ends_with("/") { base.len() - 1 } else { base.len() }
+    let root = base[..end].clone()
+    let url = "${root}/hasJoined?username=${url_encode(name)}&serverId=${url_encode(digest)}"
+    if ip is .Some(address) { url.push("&ip=${url_encode(address)}") }
+    url
+}
+
+/// A UUID with or without its dashes.
+pub fn parse_uuid_text(text: str) -> Option<std.Uuid> {
+    let hex = text.replace("-", "")
+    if hex.len() != 32 { return .None }
+    let bytes = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return .None }
+    .Some(std.Uuid { hi: std.bytes.load_u64_be(bytes, 0), lo: std.bytes.load_u64_be(bytes, 8) })
+}
+
+/// Whether a failed answer means the services are down: a status from 500 on, unless its JSON
+/// names an error authlib knows or can't be read.
+priv fn is_unavailable(status: u16, body: [u8]) -> bool {
+    if status < 500 { return false }
+    if body.len() == 0 { return true }
+    let v = std.json.Value.parse_bytes(body) catch { _ => return false }
+    if v is .Null { return true }
+    if !(v is .Object { .. }) { return false }
+    let error = match v.get_view("error") {
+        .None | .Some(.Null) => return true,
+        .Some(e) => match text_of(e) {
+            .Some(t) => t.lower(),
+            .None => return false,
+        },
+    }
+    !(error == "forbiddenoperationexception" || error == "multiplayer.access.banned" || error == "forced_username_change" || error == "insufficientprivilegesexception")
+}
+
+/// A JSON value as Gson's string adapter reads it: text, or a number's or boolean's own text.
+priv fn text_of(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Number(n) => .Some(n.text.clone()),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        _ => .None,
+    }
+}
+
+/// Reads the session server's answer to a question about `name`.
+pub fn read_answer(status: u16, body: [u8], name: str) -> LookupOutcome {
+    if status >= 400 {
+        return if is_unavailable(status, body) { .Unavailable } else { .NotJoined }
+    }
+    if status == 204 || status == 304 || body.len() == 0 { return .NotJoined }
+    match read_profile(body, name) {
+        .Some(profile) => .Joined { profile },
+        .None => .NotJoined,
+    }
+}
+
+priv fn read_profile(body: [u8], name: str) -> Option<mcproto.GameProfile> {
+    let v = std.json.Value.parse_bytes(body) catch { _ => return .None }
+    let id = parse_uuid_text(text_of(v.get_view("id")?)?)?
+    match v.get_view("profileActions") {
+        .None | .Some(.Null) | .Some(.List { .. }) => {},
+        _ => return .None,
+    }
+    let flat: Vec<mcproto.ProfileProperty> = []
+    match v.get_view("properties") {
+        .None | .Some(.Null) => {},
+        .Some(.List { items }) => for item in items.view_of() {
+            if !(item is .Object { .. }) { continue }
+            let signature: Option<str> = .None
+            if item.get_view("signature") is .Some(s) { signature = .Some(text_of(s)?) }
+            flat.push(mcproto.ProfileProperty { name: text_of(item.get_view("name")?)?, value: text_of(item.get_view("value")?)?, signature })
+        },
+        // The older form: each name with its values.
+        .Some(.Object { keys, values }) => for i in 0..keys.len() {
+            if values[i] is .List { items } {
+                for item in items.view_of() { flat.push(mcproto.ProfileProperty { name: keys[i].clone(), value: text_of(item)?, signature: .None }) }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(mcproto.GameProfile { id: mcwire.Uuid { high: id.hi, low: id.lo }, name: name.clone(), properties: grouped(flat) })
+}
+
+/// Properties of one name together, the names in the order they first come, as a Guava
+/// `LinkedHashMultimap` lists them.
+priv fn grouped(all: [mcproto.ProfileProperty]) -> Vec<mcproto.ProfileProperty> {
+    let out: Vec<mcproto.ProfileProperty> = []
+    for i in 0..all.len() {
+        let first: bool = true
+        for j in 0..i {
+            if all[j].name == all[i].name { first = false }
+        }
+        if !first { continue }
+        for p in all[i..] {
+            if p.name == all[i].name { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Asks the session server, blocking up to `timeout_ms`. It runs curl, whose TLS is audited and
+/// uses the system's certificates; Blood's own TLS is not meant for production yet. Nothing of
+/// the login goes through a shell.
+pub fn lookup_session(base: str, name: str, digest: str, ip: Option<str>, timeout_ms: u64) -> LookupOutcome needs { std.sys.Process } {
+    let .Some((status, body)) = http_get(has_joined_url(base, name, digest, ip), timeout_ms) else { return .Unavailable }
+    read_answer(status, body, name)
+}
+
+/// One GET: the status and the body, or nothing without an answer in time.
+pub fn http_get(url: str, timeout_ms: u64) -> Option<(u16, Vec<u8>)> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    let seconds = "${timeout_ms / 1000}.${timeout_ms % 1000 / 100}"
+    let limit = "${MAX_ANSWER}"
+    // -q first: no curlrc. The status goes after the body, on a line of its own.
+    for a in ["-q", "-s", "--max-time", seconds, "--max-filesize", limit, "--proto", "=http,https", "-w", "\n%{http_code}", "--", url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, (timeout_ms + 1000) * 1_000_000)
+    let out = std.sys.run_bytes(cmd, MAX_ANSWER + 16) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    read_curl(out.stdout)
+}
+
+/// Splits what curl printed into the body and the status.
+priv fn read_curl(printed: [u8]) -> Option<(u16, Vec<u8>)> {
+    if printed.len() < 4 { return .None }
+    let at = printed.len() - 4
+    let digits = std.bytes.to_str(printed[at + 1..]) catch { std.Malformed { .. } => return .None }
+    let status = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if printed[at] != '\n' || status < 100 { return .None }
+    .Some((status.to_u16(), printed[..at].to_vec()))
+}
+
+priv fn said(status: u16, body: str) -> str {
+    match read_answer(status, body, "Steve") {
+        .NotJoined => "no",
+        .Unavailable => "unavailable",
+        .Joined { profile } => {
+            let out = "${std.Uuid { hi: profile.id.high, lo: profile.id.low }.text()} ${profile.name}"
+            for p in profile.properties { out.push(" ${p.name}=${p.value}/${p.signature ?? "-"}") }
+            out
+        },
+    }
+}
+
+test "the request names the player, the keys and the address" {
+    assert has_joined_url("https://s/x/", "Steve", "ABC", .Some("203.0.113.7")) == "https://s/x/hasJoined?username=Steve&serverId=ABC&ip=203.0.113.7"
+    assert has_joined_url("http://127.0.0.1:9", "a&b=é", "X", .None) == "http://127.0.0.1:9/hasJoined?username=a%26b%3D%C3%A9&serverId=X"
+}
+
+test "profiles are read as authlib reads them" {
+    let id = "\"id\":\"069a79f444e94726a5befca90e38aaf5\""
+    let uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+    assert said(200, "{${id},\"name\":\"Other\"}") == "${uuid} Steve"
+    assert said(200, "{\"id\":\"${uuid}\"}") == "${uuid} Steve"
+    assert said(200, "{${id},\"properties\":[{\"name\":\"a\",\"value\":\"1\",\"signature\":\"s\"},7,{\"name\":\"b\",\"value\":2}]}") == "${uuid} Steve a=1/s b=2/-"
+    assert said(200, "{${id},\"properties\":{\"textures\":[\"x\",\"y\"],\"skip\":5}}") == "${uuid} Steve textures=x/- textures=y/-"
+    assert said(200, "{${id},\"properties\":null,\"profileActions\":[\"FORCED_NAME_CHANGE\"]}") == "${uuid} Steve"
+    assert said(200, "{${id},\"properties\":[{\"name\":\"b\",\"value\":\"1\"},{\"name\":\"a\",\"value\":\"2\"},{\"name\":\"b\",\"value\":\"3\"}]}") == "${uuid} Steve b=1/- b=3/- a=2/-"
+}
+
+test "answers without a readable profile refuse the player" {
+    let id = "\"id\":\"069a79f444e94726a5befca90e38aaf5\""
+    for body in ["", "null", "{}", "{\"id\":null}", "{\"id\":\"nope\"}", "[1]", "not json", "{${id}", "{${id},\"profileActions\":5}", "{${id},\"properties\":[{\"value\":\"1\"}]}", "{${id},\"properties\":[{\"name\":\"a\",\"value\":\"1\",\"signature\":null}]}"] {
+        assert said(200, body) == "no"
+    }
+    assert said(204, "") == "no"
+    assert said(304, "{${id}}") == "no"
+}
+
+test "errors tell a refusal from an outage" {
+    for body in ["", "null", "{}", "{\"error\":5}", "{\"error\":\"Oops\"}", "{\"error\":\"forced-username-change\"}", "{\"error\":\"ForbiddenOperationExceptions\"}"] {
+        assert said(503, body) == "unavailable"
+        assert said(404, body) == "no"
+    }
+    for body in ["down", "[1]", "{\"error\":[\"x\"]}", "{\"error\":\"forbiddenoperationexception\"}", "{\"error\":\"Multiplayer.Access.Banned\"}", "{\"error\":\"forced_Username_CHANGE\"}", "{\"error\":\"INSUFFICIENTprivilegesException\"}"] {
+        assert said(503, body) == "no"
+    }
+}
+
+test "curl's output splits into body and status" {
+    let .Some((empty, nothing)) = read_curl(b"\n204") else { fail std.NotFound {} }
+    assert empty == 204 && nothing.is_empty()
+    let .Some((status, body)) = read_curl(b"{}\n503") else { fail std.NotFound {} }
+    assert status == 503 && body.view_of() == b"{}"
+    assert read_curl(b"\n000") is .None && read_curl(b"503") is .None
+    let .Some((ok, profile)) = read_curl(b"{\"id\":\"069a79f444e94726a5befca90e38aaf5\"}\n200") else { fail std.NotFound {} }
+    assert read_answer(ok, profile, "x") is .Joined { .. } && read_answer(empty, nothing, "x") is .NotJoined && read_answer(status, body, "x") is .Unavailable
+}

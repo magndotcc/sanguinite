@@ -1,0 +1,374 @@
+// Ported from Calcite (MIT) storage/chunk.calx and vanilla SerializableChunkData.
+namespace mcanvil
+
+/// An exception a chunk read or write throws: Java's simple class name and message.
+pub struct ChunkError {
+    /// Exception class simple name.
+    pub exception: str,
+    /// Exception message.
+    pub message: str,
+}
+
+/// One chunk section as saved. A section outside the world has only light.
+pub struct ChunkSectionData {
+    /// Section Y index (block Y / 16).
+    pub y: i32,
+    /// Block states.
+    pub blocks: Option<mcworld.BlockPalette>,
+    /// Per-block biomes.
+    pub biomes: Option<mcworld.BiomePalette>,
+    /// The 4x4x4 biomes generation works with, only in chunks that aren't full.
+    pub noise_biomes: Option<mcworld.PalettedContainer>,
+    /// Block light.
+    pub block_light: Option<mcworld.LightSection>,
+    /// Sky light.
+    pub sky_light: Option<mcworld.LightSection>,
+    /// What writing `biomes` throws: vanilla meets a value past their palette's end only then.
+    priv broken_biomes: Option<ChunkError>,
+    /// The same for `noise_biomes`.
+    priv broken_noise: Option<ChunkError>,
+}
+
+/// A scheduled block or fluid tick in a saved chunk.
+@derive(Copy, Eq)
+pub struct ChunkTick {
+    /// Block or fluid registry ID.
+    pub kind: u32,
+    /// World X.
+    pub x: i32,
+    /// World Y.
+    pub y: i32,
+    /// World Z.
+    pub z: i32,
+    /// Delay in ticks.
+    pub delay: i32,
+    /// Priority -3..3.
+    pub priority: i32,
+}
+
+/// A chunk as its NBT holds it, vanilla's `SerializableChunkData`.
+pub struct ChunkNbt {
+    /// Chunk X.
+    pub x: i32,
+    /// Chunk Z.
+    pub z: i32,
+    /// World minimum block Y.
+    pub min_y: i32,
+    /// Number of sections in the world.
+    pub section_count: i32,
+    /// Chunk status registry ID.
+    pub status: u32,
+    /// Tick of last update.
+    pub last_update: i64,
+    /// Inhabited time.
+    pub inhabited_time: i64,
+    /// `isLightOn`.
+    pub light_correct: bool,
+    /// Six heightmaps in vanilla order, or none.
+    pub heightmaps: Vec<Option<Vec<i64>>>,
+    /// Sections in saved order.
+    pub sections: Vec<ChunkSectionData>,
+    /// Block entities (compounds).
+    pub block_entities: Vec<mcnbt.Tag>,
+    /// Scheduled block ticks.
+    pub block_ticks: Vec<ChunkTick>,
+    /// Scheduled fluid ticks.
+    pub fluid_ticks: Vec<ChunkTick>,
+    /// Post-processing offsets per section from the bottom.
+    pub post_processing: Vec<Option<Vec<i16>>>,
+    /// Proto-chunk entities.
+    pub entities: Vec<mcnbt.Tag>,
+    /// Structure starts and references.
+    pub structures: mcnbt.Compound,
+    /// Everything else, as one nameless NBT compound: the `blending_data`, `retrogen` and
+    /// `UpgradeData` of chunks from older versions as vanilla would write them back, root keys
+    /// vanilla doesn't know, and under [`SECTION_EXTRAS`] unknown keys of sections. Empty for
+    /// most chunks. Other formats need only carry these bytes.
+    pub opaque: Vec<u8>,
+    /// The chunk in memory. `parse_chunk_nbt` fills it with a copy of `sections`, the heightmaps
+    /// and ticks; what `ChunkReader` gives leaves it empty.
+    pub chunk: mcworld.Chunk,
+}
+
+/// The key in [`ChunkNbt.opaque`] of the unknown keys of sections: a compound with one compound
+/// for each section that has any, named by the section's Y. They go back into their sections when
+/// the chunk is written, so this key is never in a saved chunk.
+pub const SECTION_EXTRAS: str = "bmc:sections"
+
+/// How much memory a chunk's NBT may take to read. Vanilla has no limit; this only stops a small
+/// hostile file from filling memory.
+pub const CHUNK_QUOTA: u64 = 1073741824
+
+/// The six heightmap names in save order.
+pub fn chunk_heightmap_names() -> Vec<str> {
+    ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"]
+}
+
+/// Parses a chunk's root compound. Returns none when there is no lowercase `status` string, as
+/// vanilla's `SerializableChunkData.parse` does, and fails with `UnsupportedChunkVersion` for a
+/// chunk of any other data version: those must be upgraded first.
+pub fn parse_chunk_nbt<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    blocks: B,
+    biomes: Bio,
+    statuses: St,
+    fluids: Fl,
+    min_section: i32,
+    sections: i32,
+    root: mcnbt.Compound,
+    mut lines: Vec<LogLine>,
+) -> Option<ChunkNbt> fails { ChunkError } {
+    if !has_status(root) { return .None }
+    check_chunk_version(root)?
+    let nbt = parse_chunk_any_version(blocks, biomes, statuses, fluids, min_section, sections, root, mut lines)? ?? return .None
+    let chunk = to_mcworld_chunk(nbt)
+    .Some(ChunkNbt { chunk, ..nbt })
+}
+
+priv fn has_status(root: mcnbt.Compound) -> bool {
+    root.get_string("status").is_some()
+}
+
+/// Fails unless `root` was saved by this version.
+pub fn check_chunk_version(root: mcnbt.Compound) fails { ChunkError } {
+    let version = int_or(root, "DataVersion", -1)
+    if version != DATA_VERSION {
+        fail ChunkError {
+            exception: "UnsupportedChunkVersion",
+            message: "chunk data version ${version} is not supported; expected ${DATA_VERSION}",
+        }
+    }
+}
+
+/// `parse_chunk_nbt` as vanilla's `parse` does it: whatever the data version says, and with
+/// `chunk` left empty.
+pub fn parse_chunk_any_version<B: BlockStateLookup, Bio: BiomeLookup, St: NameLookup, Fl: NameLookup>(
+    blocks: B,
+    biomes: Bio,
+    statuses: St,
+    fluids: Fl,
+    min_section: i32,
+    sections: i32,
+    root: mcnbt.Compound,
+    mut lines: Vec<LogLine>,
+) -> Option<ChunkNbt> fails { ChunkError } {
+    let nbt = parse_chunk_fields(blocks, statuses, fluids, min_section, sections, root, mut lines)? ?? return .None
+    let extras = mcnbt.Compound.new()
+    match root.get("sections") {
+        .Some(t) => match t {
+            .List(items) => {
+                for item in items {
+                    match item {
+                        .Compound(fields) => {
+                            nbt.sections.push(parse_section(blocks, biomes, min_section, sections, nbt.x, nbt.z, fields, mut lines)?)
+                            note_section_extras(fields, mut extras)
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    fill_noise_biomes(biomes, min_section, sections, mut nbt.sections)
+    add_opaque(mut nbt.opaque, SECTION_EXTRAS, move extras)?
+    .Some(nbt)
+}
+
+/// Everything in a chunk's root but its sections.
+priv fn parse_chunk_fields<B: BlockStateLookup, St: NameLookup, Fl: NameLookup>(
+    blocks: B,
+    statuses: St,
+    fluids: Fl,
+    min_section: i32,
+    sections: i32,
+    root: mcnbt.Compound,
+    mut lines: Vec<LogLine>,
+) -> Option<ChunkNbt> fails { ChunkError } {
+    let status_tag = match root.get("status") {
+        .Some(t) => t.to_owned(),
+        .None => return .None,
+    }
+    if !(status_tag is .String(_)) { return .None }
+    let x = int_or(root, "xPos", 0)
+    let z = int_or(root, "zPos", 0)
+    let status = match statuses.decode_name(status_tag) {
+        .Ok(s) => s,
+        .Err(message) => {
+            lines.push(LogLine.error(field_error("status", status_tag, message)))
+            statuses.parse_name("minecraft:empty").unwrap_or(0)
+        },
+    }
+    // Vanilla reads these three in this order, which is the order it logs their problems in.
+    let kept = mcnbt.Compound.new()
+    match root.get("UpgradeData") {
+        .Some(t) => match t {
+            .Compound(fields) => {
+                match read_upgrade(blocks, fluids, fields, sections, mut lines) {
+                    .Some(tag) => kept.put("UpgradeData", tag),
+                    .None => {},
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match root.get("blending_data") {
+        .Some(t) => match read_blending(t) {
+            .Ok(tag) => kept.put("blending_data", tag),
+            .Err(message) => lines.push(LogLine.error(field_error("blending_data", t, message))),
+        },
+        .None => {},
+    }
+    match root.get("retrogen") {
+        .Some(t) => match read_retrogen(statuses, t, mut lines) {
+            .Some(tag) => kept.put("retrogen", tag),
+            .None => {},
+        },
+        .None => {},
+    }
+    for e in root.entries() {
+        if !is_known_root_key(e.key) && e.key != SECTION_EXTRAS {
+            kept.put_owned(e.key.clone(), e.value.clone())
+        }
+    }
+    let block_ticks = in_chunk(read_ticks(root, "block_ticks", { t => blocks.decode_block_name(t) }, .None, mut lines), x, z)
+    let fluid_ticks = in_chunk(read_ticks(root, "fluid_ticks", { t => fluids.decode_name(t) }, .None, mut lines), x, z)
+    let post_processing: Vec<Option<Vec<i16>>> = Vec.new()
+    match root.get_list("PostProcessing") {
+        .Some(items) => {
+            for item in items { post_processing.push(offsets_of(item)) }
+        },
+        .None => {},
+    }
+    let min_y = min_section * 16
+    .Some(ChunkNbt {
+        x,
+        z,
+        min_y,
+        section_count: sections,
+        status,
+        last_update: long_or(root, "LastUpdate", 0),
+        inhabited_time: long_or(root, "InhabitedTime", 0),
+        light_correct: byte_or(root, "isLightOn", 0) != 0,
+        heightmaps: read_heightmaps(root),
+        sections: Vec.new(),
+        block_entities: compounds_of(root, "block_entities"),
+        block_ticks,
+        fluid_ticks,
+        post_processing,
+        entities: compounds_of(root, "entities"),
+        structures: match root.get_compound("structures") {
+            .Some(c) => c.to_owned(),
+            .None => mcnbt.Compound.new(),
+        },
+        opaque: opaque_bytes(kept)?,
+        chunk: mcworld.Chunk.new_sized(x, z, min_y, 0, .Overworld),
+    })
+}
+
+priv fn read_heightmaps(root: mcnbt.Compound) -> Vec<Option<Vec<i64>>> {
+    let out: Vec<Option<Vec<i64>>> = Vec.with_capacity(6)
+    for name in chunk_heightmap_names() {
+        let found: Option<Vec<i64>> = .None
+        if root.get_compound("Heightmaps") is .Some(maps) {
+            if maps.get_long_array(name) is .Some(longs) {
+                found = .Some(longs.to_vec())
+            }
+        }
+        out.push(move found)
+    }
+    out
+}
+
+/// A section's blocks to update after generation: a list's numbers as shorts, 0 for anything
+/// else, and none for anything but a list, or an empty one.
+priv fn offsets_of(tag: mcnbt.Tag) -> Option<Vec<i16>> {
+    match tag {
+        .List(items) => {
+            if items.len() == 0 { return .None }
+            let out: Vec<i16> = Vec.with_capacity(items.len())
+            for item in items { out.push(tag_short_value(item) ?? 0) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn compounds_of(root: mcnbt.Compound, key: str) -> Vec<mcnbt.Tag> {
+    let out: Vec<mcnbt.Tag> = Vec.new()
+    if root.get_list(key) is .Some(items) {
+        for item in items {
+            if item is .Compound(_) { out.push(item.clone()) }
+        }
+    }
+    out
+}
+
+priv fn is_known_root_key(key: str) -> bool {
+    for k in ["DataVersion", "xPos", "yPos", "zPos", "LastUpdate", "InhabitedTime", "status", "isLightOn", "Heightmaps", "sections", "block_entities", "entities", "block_ticks", "fluid_ticks", "PostProcessing", "structures", "blending_data", "retrogen", "UpgradeData"] {
+        if key == k { return true }
+    }
+    false
+}
+
+// ----- the opaque blob -----
+
+priv fn opaque_bytes(kept: mcnbt.Compound) -> Vec<u8> fails { ChunkError } {
+    if kept.is_empty() { return Vec.new() }
+    let out = std.bytes.Bytes.new()
+    // These tags were just read, so they can be written: only a string too long for NBT can't,
+    // and that is written as "". Were that ever wrong, losing the keys silently would be worse.
+    mcnbt.write_unnamed_with(.Compound(kept.clone()), mcnbt.WriteOptions { empty_long_strings: true }, mut out) catch { e => fail bad_nbt(e) }
+    out.view_of().to_vec()
+}
+
+/// The compound in a chunk's opaque blob, or why it can't be read.
+priv fn opaque_compound(opaque: [u8]) -> mcnbt.Compound fails { ChunkError } {
+    if opaque.len() == 0 { return mcnbt.Compound.new() }
+    let tag = mcnbt.read_unnamed(opaque, CHUNK_QUOTA) catch { e => fail bad_nbt(e) }
+    match move tag {
+        .Compound(c) => c,
+        _ => fail ChunkError { exception: "IOException", message: "The chunk's opaque data isn't a compound" },
+    }
+}
+
+priv fn bad_nbt(e: mcnbt.Error) -> ChunkError {
+    ChunkError { exception: "IOException", message: nbt_error_string(e) }
+}
+
+/// Puts `value` under `key` in the blob, if it holds anything.
+priv fn add_opaque(mut opaque: Vec<u8>, key: str, move value: mcnbt.Compound) fails { ChunkError } {
+    if value.is_empty() { return }
+    let all = opaque_compound(opaque.view_of())?
+    all.put_compound(key, value)
+    opaque = opaque_bytes(all)?
+}
+
+/// Drops the keys vanilla doesn't know, so that the chunk is written as vanilla would write it.
+pub fn ChunkNbt.forget_unknown(mut data: ChunkNbt) fails { ChunkError } {
+    let all = opaque_compound(data.opaque.view_of())?
+    let kept = mcnbt.Compound.new()
+    for key in ["UpgradeData", "blending_data", "retrogen"] {
+        if all.get(key) is .Some(t) { kept.put(key, t.to_owned()) }
+    }
+    data.opaque = opaque_bytes(kept)?
+}
+
+/// Adds the keys of a section vanilla doesn't know to `extras`, under the section's Y.
+priv fn note_section_extras(fields: mcnbt.Compound, mut extras: mcnbt.Compound) {
+    let own = mcnbt.Compound.new()
+    for e in fields.entries() {
+        if !is_known_section_key(e.key) { own.put_owned(e.key.clone(), e.value.clone()) }
+    }
+    if own.is_empty() { return }
+    let y = byte_or(fields, "Y", 0)
+    extras.put_compound("${y}", own)
+}
+
+priv fn is_known_section_key(key: str) -> bool {
+    for k in ["Y", "block_states", "biomes", "noise_biomes", "BlockLight", "SkyLight"] {
+        if key == k { return true }
+    }
+    false
+}

@@ -1,0 +1,511 @@
+// Ported from Calcite (MIT) pack/resources.calx: the files of the packs that load, listed as
+// `MultiPackResourceManager` lists them.
+namespace mcpack
+
+/// A pack a client of this version has too, vanilla's `KnownPack`: what is in it needn't be sent.
+pub struct KnownPack {
+    pub space: str
+    pub id: str
+    pub version: str
+}
+
+/// The version vanilla's own packs are known by.
+pub const VERSION: str = "26.4.1"
+
+// A link a walk went through: its path from its namespace's folder, and whether it is to a file.
+struct Link {
+    path: str
+    file: bool
+}
+
+// Whether what was found through `link` is met by a listing that starts at `directory`: only if the
+// link is on the way there. `Files.find` follows no link itself.
+fn reaches(link: Option<Link>, directory: str) -> bool {
+    match link {
+        .None => true,
+        .Some(l) => !l.file && directory.len() > l.path.len() && directory.starts_with(l.path) && directory.byte(l.path.len()) == '/',
+    }
+}
+
+struct PackFile {
+    id: Id
+    // Its overlay, the top one first.
+    layer: u32
+    // Its number in the zip, in `vanilla.pack` or in the pack's `paths`.
+    at: u32
+    link: Option<Link>
+}
+
+// A file whose path can't be an identifier's.
+struct Invalid {
+    space: str
+    path: str
+    link: Option<Link>
+}
+
+// A folder that couldn't be listed: its layer, namespace and path there, and Java's exception.
+struct Unlisted {
+    layer: u64
+    space: str
+    path: str
+    error: std.sys.IoError
+    link: Option<Link>
+}
+
+enum Store {
+    Vanilla
+    Folder
+    Zipped(Zip)
+}
+
+/// A pack that was opened.
+struct Pack {
+    id: str
+    known: bool
+    store: Store
+    // By identifier, then layer, then number.
+    files: Vec<PackFile>
+    // Where each file of a pack in a folder is.
+    paths: Vec<str>
+    // Its namespaces, in the order of a `HashSet`.
+    spaces: Vec<str>
+    invalid: Vec<Invalid>
+    unlisted: Vec<Unlisted>
+    // For a pack in a folder, each layer's `data` folder.
+    roots: Vec<str>
+    filter: Option<Vec<Block>>
+    // What reading its namespaces logs, each time.
+    space_lines: Vec<mcanvil.LogLine>
+    filter_lines: Vec<mcanvil.LogLine>
+    // Why it can't be listed at all.
+    broken: Option<str>
+}
+
+fn Pack.new(id: str, known: bool, move store: Store) -> Pack {
+    Pack {
+        id: id.clone(), known, store, files: [], paths: [], spaces: [], invalid: [], unlisted: [], roots: [], filter: .None,
+        space_lines: [], filter_lines: [], broken: .None,
+    }
+}
+
+fn Pack.add(mut p: Pack, space: str, path: str, layer: u32, at: u64, move link: Option<Link>) {
+    if mcanvil.valid_identifier_path(path) {
+        p.files.push(PackFile { id: Id { space: space.clone(), path: path.clone() }, layer, at: at.to_u32(), link })
+    } else {
+        p.invalid.push(Invalid { space: space.clone(), path: path.clone(), link })
+    }
+}
+
+fn Pack.has_space(p: Pack, space: str) -> bool { has_name(p.spaces, space) }
+
+// Whether a listing takes the pack's file, the first of its identifier's that it meets.
+fn Pack.sort(mut p: Pack) {
+    p.files.sort_by { a, b => Id.order(a.id, b.id).then(a.layer.cmp(b.layer)).then(a.at.cmp(b.at)) }
+}
+
+fn set_names(set: mccoll.HashSet<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = set.map.cursor()
+    while set.map.advance(mut c) { out.push(set.map.entries[c.at].key.clone()) }
+    out
+}
+
+/// A file of a pack that loads.
+@derive(Copy)
+pub struct Resource {
+    /// Its pack, by its place in the order they load.
+    pub pack: u32
+    at: u32
+}
+
+/// The files of one identifier, the bottom pack's first.
+pub struct Stack {
+    pub id: Id
+    pub files: Vec<Resource>
+}
+
+/// The last pack's file of an identifier.
+pub struct Listed {
+    pub id: Id
+    pub file: Resource
+}
+
+/// The files of the packs that load, a later pack's over an earlier one's.
+pub struct Resources {
+    priv packs: Vec<Pack>
+    priv vanilla: VanillaPack
+    // Every namespace, in the order of the `HashMap` of vanilla's managers.
+    priv spaces: Vec<str>
+}
+
+/// Opens the packs `selection` picked, as `openAllSelected` and `MultiPackResourceManager` do, with
+/// what they log. `vanilla` holds the files of vanilla's own packs. Zips that `find` read are used
+/// once; opening again reads them from the disk.
+pub fn Resources.open(mut r: Repository, selection: Selection, move vanilla: VanillaPack, mut logs: Vec<mcanvil.LogLine>) -> Resources needs { std.sys.Fs } {
+    let packs: Vec<Pack> = []
+    for i in selection.order {
+        // A pack can be picked twice, but only by a damaged `level.dat`.
+        if i < r.packs.len() { packs.push(open_pack(mut r.packs[i], vanilla, mut logs)) }
+    }
+    let every: Vec<str> = []
+    for p in packs {
+        for l in p.space_lines { logs.push(l.clone()) }
+        for s in p.spaces { if !has_name(every, s) { every.push(s.clone()) } }
+    }
+    let managers: mccoll.HashSet<str> = mccoll.HashSet.new()
+    let steps = PATTERN_STEPS
+    for p in packs {
+        for l in p.filter_lines { logs.push(l.clone()) }
+        for l in p.space_lines { logs.push(l.clone()) }
+        for s in every {
+            let takes = p.has_space(s)
+            if !takes { if p.filter is .Some(f) { takes = blocks_space(f, s, mut steps) ?? true } }
+            if takes { let _ = managers.insert(s.clone()) }
+        }
+    }
+    Resources { packs, vanilla, spaces: set_names(managers) }
+}
+
+fn open_pack(mut f: Found, vanilla: VanillaPack, mut logs: Vec<mcanvil.LogLine>) -> Pack needs { std.sys.Fs } {
+    match f.place {
+        .Vanilla => if f.source is .BuiltIn { open_vanilla(vanilla) } else { open_feature(f.id, vanilla) },
+        .Folder(root) => open_folder(f, root),
+        .Zipped(path) => {
+            let zip = f.zip.take()
+            if zip is .None {
+                match open_zip(path) {
+                    .Ok(z) => {
+                        f.mcmeta = .None
+                        if z.find("pack.mcmeta") is .Some(i) { if z.read(i) is .Ok(b) { f.mcmeta = .Some(b) } }
+                        zip = .Some(z)
+                    },
+                    .Err(why) => {
+                        logs.push(mcanvil.LogLine.error(mctext.to_utf8("Failed to open pack $path\n$why")))
+                        f.mcmeta = .None
+                    },
+                }
+            }
+            open_zipped(f, path, move zip)
+        },
+    }
+}
+
+fn open_vanilla(v: VanillaPack) -> Pack {
+    let p = Pack.new("vanilla", true, .Vanilla)
+    p.spaces.push("minecraft")
+    p.files.reserve(v.len())
+    for i in 0..v.len() {
+        let name: str = v.name(i).to_owned()
+        p.add("minecraft", name, 0, i, .None)
+    }
+    p
+}
+
+fn open_feature(id: str, v: VanillaPack) -> Pack {
+    let p = Pack.new(id, true, .Vanilla)
+    let top = "datapacks/$id/data/"
+    let i = v.first_from(top)
+    while i < v.len() && v.name(i).starts_with(top) {
+        let rest: view str = v.name(i)[top.len()..]
+        let slash = std.text.find(rest, "/") ?? rest.len()
+        if slash < rest.len() {
+            let space = rest[..slash].clone()
+            if !p.has_space(space) { p.spaces.push(space.clone()) }
+            let path: str = rest[slash + 1..].clone()
+            p.add(space, path, 0, i, .None)
+        }
+        i += 1
+    }
+    p.sort()
+    p
+}
+
+fn open_zipped(f: Found, path: str, move zip: Option<Zip>) -> Pack {
+    let .Some(z) = zip else { return Pack.new(f.id, false, .Folder) }
+    let p = Pack.new(f.id, false, .Folder)
+    p.filter = read_filter(f.id, f.mcmeta, mut p.filter_lines)
+    let spaces: mccoll.HashSet<str> = mccoll.HashSet.new()
+    let layers = f.meta.overlays.len()
+    for layer in 0..layers + 1 {
+        let top = if layer < layers { "${f.meta.overlays[layers - 1 - layer]}/data/" } else { "data/" }
+        for i in 0..z.len() {
+            let name = z.name(i)
+            if !name.starts_with(top) { continue }
+            let rest: view str = name[top.len()..]
+            let slash = std.text.find(rest, "/") ?? rest.len()
+            let space = rest[..slash].clone()
+            if space.is_empty() { continue }
+            if !mcanvil.valid_identifier_namespace(space) {
+                p.space_lines.push(warn("Non [a-z0-9_.-] character in namespace $space in pack $path, ignoring"))
+                continue
+            }
+            if !spaces.contains(space) { let _ = spaces.insert(space.clone()) }
+            if slash < rest.len() && !name.ends_with("/") {
+                let inside: str = rest[slash + 1..].clone()
+                p.add(space, inside, layer.to_u32(), i, .None)
+            }
+        }
+    }
+    p.spaces = set_names(spaces)
+    p.store = .Zipped(z)
+    p.sort()
+    p
+}
+
+fn open_folder(f: Found, root: str) -> Pack needs { std.sys.Fs } {
+    let p = Pack.new(f.id, false, .Folder)
+    // The filter is read now, as vanilla does, and not when the pack was found.
+    let mcmeta: Option<Vec<u8>> = if read_file(mcanvil.path_join(root, "pack.mcmeta"), MAX_JSON) is .Ok(b) { .Some(b) } else { .None }
+    p.filter = read_filter(f.id, mcmeta, mut p.filter_lines)
+    let spaces: mccoll.HashSet<str> = mccoll.HashSet.new()
+    let layers = f.meta.overlays.len()
+    for layer in 0..layers + 1 {
+        let data = if layer < layers { mcanvil.path_join(mcanvil.path_join(root, f.meta.overlays[layers - 1 - layer]), "data") } else { mcanvil.path_join(root, "data") }
+        for space in spaces_in(data, mut p.space_lines) {
+            let w = Walk { layer, space: space.clone() }
+            walk(mut p, w, mcanvil.path_join(data, space), "", 0, .None, 0)
+            let _ = spaces.insert(space.clone())
+        }
+        p.roots.push(data)
+    }
+    p.spaces = set_names(spaces)
+    p.sort()
+    p
+}
+
+// The namespaces of the folder `data`, as `PathPackResources.getNamespaces` reads them.
+fn spaces_in(data: str, mut lines: Vec<mcanvil.LogLine>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let names = match listed(data) {
+        .Ok(n) => n,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return out,
+        .Err(std.sys.IoError { kind: .NotDir, .. }) => return out,
+        .Err(e) => {
+            lines.push(mcanvil.LogLine.error(mctext.to_utf8("Failed to list path $data\n${mcanvil.fs_exception(e, data)}")))
+            return out
+        },
+    }
+    for name in names {
+        let path = mcanvil.path_join(data, name)
+        if !mcanvil.fs_is_dir(path) {
+            lines.push(warn("Non-directory entry $path found in namespace directory, rejecting"))
+        } else if mcanvil.valid_identifier_namespace(name) {
+            out.push(name.clone())
+        } else {
+            lines.push(warn("Non [a-z0-9_.-] character in namespace $name in pack directory $data, ignoring"))
+        }
+    }
+    out
+}
+
+struct Walk {
+    layer: u64
+    space: str
+}
+
+// How many links inside one another a walk follows. A link back up would go round for ever.
+const LINKS_DEEP: u64 = 4
+
+// Adds the files under `dir`, which is `below` its namespace's folder. Links are followed, and what
+// is found through them is marked, for `reaches`.
+fn walk(mut p: Pack, w: Walk, dir: str, below: str, depth: u64, link: Option<Link>, crossed: u64) needs { std.sys.Fs } {
+    if p.broken is .Some(_) { return }
+    if depth > DEEPEST {
+        p.broken = .Some("java.io.IOException: Folders are nested too deep: $dir")
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => {
+            p.unlisted.push(Unlisted { layer: w.layer, space: w.space.clone(), path: below.clone(), error: e, link: link.clone() })
+            return
+        },
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = mcanvil.path_join(dir, e.name)
+        let name = if below.is_empty() { e.name.clone() } else { "$below/${e.name}" }
+        match mcanvil.fs_kind(path) {
+            .Some(.File) => add_file(mut p, w, path, name, link.clone()),
+            .Some(.Dir) => walk(mut p, w, path, name, depth + 1, link, crossed),
+            .Some(.Symlink) => {
+                if mcanvil.fs_is_dir(path) {
+                    if crossed < LINKS_DEEP { walk(mut p, w, path, name, depth + 1, .Some(Link { path: name.clone(), file: false }), crossed + 1) }
+                } else if mcanvil.fs_is_file(path) {
+                    add_file(mut p, w, path, name, .Some(Link { path: name.clone(), file: true }))
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn add_file(mut p: Pack, w: Walk, path: str, name: str, move link: Option<Link>) {
+    if p.paths.len() == MOST_FILES {
+        p.broken = .Some("java.io.IOException: More than $MOST_FILES files in pack ${p.id}")
+        return
+    }
+    let at = p.paths.len()
+    p.add(w.space, name, w.layer.to_u32(), at, move link)
+    p.paths.push(path.clone())
+}
+
+/// How many packs load.
+pub fn Resources.len(r: Resources) -> u64 { r.packs.len() }
+
+/// The name of a pack that loads, by its place.
+pub fn Resources.pack_id(r: Resources, i: u64) -> view str { r.packs[i].id }
+
+/// Whether clients have the pack too, so that they needn't be sent what is in it.
+pub fn Resources.is_known(r: Resources, i: u64) -> bool { r.packs[i].known }
+
+/// The packs clients may have too, in order: what the server offers in `select_known_packs`.
+pub fn Resources.known_packs(r: Resources) -> Vec<KnownPack> {
+    let out: Vec<KnownPack> = []
+    for p in r.packs {
+        if p.known { out.push(KnownPack { space: "minecraft", id: if p.id == "vanilla" { "core" } else { p.id.clone() }, version: VERSION }) }
+    }
+    out
+}
+
+/// Every namespace a pack has.
+pub fn Resources.namespaces(r: Resources) -> view Vec<str> { r.spaces }
+
+fn first_from(files: Vec<PackFile>, prefix: str) -> u64 {
+    let low: u64 = 0
+    let high = files.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if files[mid].id.path.cmp(prefix) is .Less { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Whether a pack above `pack` has a filter that hides `id`. None if the filters took too long.
+fn Resources.hidden(r: Resources, pack: u64, id: Id, mut steps: u64) -> Option<bool> {
+    for q in pack + 1..r.packs.len() {
+        if r.packs[q].filter is .Some(f) {
+            if blocks_space(f, id.space, mut steps)? && blocks_path(f, id.path, mut steps)? { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+/// The files under `directory` whose paths end with `suffix`, by identifier, each with every pack's
+/// file of that name: vanilla's `listResourceStacks`. Fails with the exception vanilla throws.
+pub fn Resources.stacks(r: Resources, directory: str, suffix: str, mut logs: Vec<mcanvil.LogLine>) -> Result<Vec<Stack>, str> {
+    let prefix = "$directory/"
+    for space in r.spaces { for p in r.packs { if p.has_space(space) { p.log_listing(space, directory, prefix, mut logs)? } } }
+    let steps = PATTERN_STEPS
+    let found: Vec<(Id, Resource)> = []
+    let sources: u64 = 0
+    for i in 0..r.packs.len() {
+        let p = r.packs[i]
+        if p.broken is .Some(why) { return .Err(why.clone()) }
+        let zipped = p.store is .Zipped(_)
+        let before = found.len()
+        let k = first_from(p.files, prefix)
+        // The layer whose file of the last identifier was taken.
+        let layer: u32 = 0
+        while k < p.files.len() && p.files[k].id.path.starts_with(prefix) {
+            let f = p.files[k]
+            k += 1
+            if !f.id.path.ends_with(suffix) || f.id.path.ends_with(".mcmeta") || !reaches(f.link, directory) { continue }
+            let resource = Resource { pack: i.to_u32(), at: f.at }
+            let n = found.len()
+            if n > before && found[n - 1].0 == f.id {
+                // Where a zip lists a name twice the last counts.
+                if zipped && layer == f.layer { found[n - 1].1 = resource }
+                continue
+            }
+            let Some(hidden) = r.hidden(i, f.id, mut steps) else { return .Err("The packs' filters take too long to match") }
+            if hidden { continue }
+            layer = f.layer
+            found.push((f.id.clone(), resource))
+        }
+        if found.len() > before { sources += 1 }
+    }
+    if sources > 1 { found.sort_by { a, b => Id.order(a.0, b.0).then(a.1.pack.cmp(b.1.pack)) } }
+    let out: Vec<Stack> = []
+    for f in found {
+        let n = out.len()
+        if n > 0 && out[n - 1].id == f.0 { out[n - 1].files.push(f.1) } else { out.push(Stack { id: f.0.clone(), files: [f.1] }) }
+    }
+    .Ok(out)
+}
+
+// What listing `directory` logs: paths that can't be identifiers, and folders that can't be read.
+fn Pack.log_listing(p: Pack, space: str, directory: str, prefix: str, mut logs: Vec<mcanvil.LogLine>) -> Result<(), str> {
+    for bad in p.invalid {
+        if bad.space != space || !bad.path.starts_with(prefix) || !reaches(bad.link, directory) { continue }
+        logs.push(match p.store {
+            .Zipped(_) => warn("Invalid path in datapack: $space:${bad.path}, ignoring"),
+            _ => mcanvil.LogLine.error(mctext.to_utf8("Invalid path in pack: $space:${bad.path}, ignoring")),
+        })
+    }
+    for u in p.unlisted {
+        if u.space != space || !reaches(u.link, directory) { continue }
+        let top = mcanvil.path_join(p.roots[u.layer], space)
+        if u.path.is_empty() || u.path == directory || directory.starts_with("${u.path}/") {
+            let target = mcanvil.path_join(top, directory)
+            logs.push(mcanvil.LogLine.error(mctext.to_utf8("Failed to list path $target\n${mcanvil.fs_exception(u.error, target)}")))
+        } else if u.path.starts_with(prefix) {
+            // Java's walk throws this where nothing catches it, so the whole load fails.
+            return .Err("java.io.UncheckedIOException: ${mcanvil.fs_exception(u.error, mcanvil.path_join(top, u.path))}")
+        }
+    }
+    .Ok(())
+}
+
+/// Whether any pack has a file under `directory`, hidden or not.
+pub fn Resources.has_any(r: Resources, directory: str) -> bool {
+    let prefix = "$directory/"
+    for p in r.packs {
+        let k = first_from(p.files, prefix)
+        if k < p.files.len() && p.files[k].id.path.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// The files under `directory` whose paths end with `suffix`, by identifier, the last pack's of
+/// each: vanilla's `listResources`.
+pub fn Resources.list(r: Resources, directory: str, suffix: str, mut logs: Vec<mcanvil.LogLine>) -> Result<Vec<Listed>, str> {
+    let out: Vec<Listed> = []
+    for s in r.stacks(directory, suffix, mut logs)? { out.push(Listed { id: s.id.clone(), file: s.files[s.files.len() - 1] }) }
+    .Ok(out)
+}
+
+/// The last pack's file called `id`, such as `minecraft:structure/igloo/top.nbt`: `getResource`.
+pub fn Resources.find(r: Resources, id: Id) -> Option<Resource> {
+    let steps = STEPS_AT_ONCE
+    let i = r.packs.len()
+    while i > 0 {
+        i -= 1
+        let p = r.packs[i]
+        let k = first_from(p.files, id.path)
+        while k < p.files.len() && p.files[k].id.path == id.path {
+            if p.files[k].id.space == id.space {
+                // Where a zip lists a name twice the last counts.
+                while p.store is .Zipped(_) && k + 1 < p.files.len() && p.files[k + 1].id == id && p.files[k + 1].layer == p.files[k].layer { k += 1 }
+                return .Some(Resource { pack: i.to_u32(), at: p.files[k].at })
+            }
+            k += 1
+        }
+        if p.filter is .Some(f) {
+            if blocks_space(f, id.space, mut steps) ?? true { if blocks_path(f, id.path, mut steps) ?? true { return .None } }
+        }
+    }
+    .None
+}
+
+/// What a file holds, or the exception reading it throws.
+pub fn Resources.read(mut r: Resources, file: Resource) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    match r.packs[file.pack.to_u64()].store {
+        .Vanilla => r.vanilla.read(file.at.to_u64()),
+        .Zipped(z) => z.read(file.at.to_u64()),
+        .Folder => read_file(r.packs[file.pack.to_u64()].paths[file.at.to_u64()], MAX_FILE),
+    }
+}
+
+/// Lets go of vanilla's unpacked files, when loading is done.
+pub fn Resources.rest(mut r: Resources) { r.vanilla.rest() }

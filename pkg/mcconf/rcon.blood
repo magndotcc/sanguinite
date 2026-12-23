@@ -1,0 +1,275 @@
+namespace mcconf
+
+// Source RCON as vanilla 26.4.1 runs it, as a pure state machine: bytes in, packets and events
+// out, no sockets. Ported from Calcite (MIT).
+
+/// The largest frame a client may send (vanilla's 1460-byte read buffer).
+pub const RCON_MAX_PACKET_SIZE: u64 = 1460
+/// The largest length field: RCON_MAX_PACKET_SIZE minus the four-byte length prefix.
+pub const RCON_MAX_PAYLOAD: u64 = 1456
+/// The most UTF-16 code units in one reply packet's text.
+pub const RCON_REPLY_CHUNK_UNITS: u64 = 4096
+
+pub const RCON_RESPONSE_VALUE: i32 = 0
+pub const RCON_EXEC_COMMAND: i32 = 2
+pub const RCON_AUTH_RESPONSE: i32 = 2
+pub const RCON_AUTH: i32 = 3
+
+/// Why an RCON connection closed.
+@derive(Copy, Eq, Show)
+pub enum RconClose {
+    /// The declared length was below the 10-byte minimum payload.
+    MalformedLength
+    /// The declared packet length exceeded the 1460-byte bound.
+    PacketTooLarge
+}
+
+/// What an RCON client's bytes came to.
+pub enum RconEvent {
+    /// An authentication attempt: `ok` is whether it succeeded.
+    Auth { id: i32, ok: bool }
+    /// An authenticated command to run.
+    Command { id: i32, command: str }
+    /// The connection must close.
+    Closed { reason: RconClose }
+}
+
+/// The result of feeding bytes to an RCON session.
+pub struct RconOutput {
+    /// Reply packets to send back, concatenated.
+    pub bytes: std.bytes.Bytes
+    /// Events in order.
+    pub events: Vec<RconEvent>
+    /// Whether the connection is now closed.
+    pub closed: bool
+}
+
+/// Whether RCON may run with `password`: vanilla refuses an empty password.
+pub fn rcon_enabled(password: str) -> bool {
+    !password.is_empty()
+}
+
+/// Encodes one RCON packet: little-endian length, id and type, then text and two zero bytes.
+pub fn rcon_packet(id: i32, kind: i32, text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 14)
+    let payload = text.len() + 10
+    out.push_u32_le(payload.to_u32())
+    out.push_u32_le(i32_bits(id))
+    out.push_u32_le(i32_bits(kind))
+    out.push_bytes(text)
+    out.push_byte(0)
+    out.push_byte(0)
+    out
+}
+
+/// Encodes the auth failure packet: response id -1, auth type 2, empty text.
+pub fn rcon_auth_failure() -> std.bytes.Bytes {
+    rcon_packet(-1, RCON_AUTH_RESPONSE, b"")
+}
+
+/// Encodes a reply as vanilla's sendCmdResponse does: text cut into packets of at most 4096
+/// UTF-16 code units, one empty packet for empty text, and a supplementary character split at a
+/// boundary written as `?` on both sides.
+pub fn rcon_reply_packets(id: i32, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let part = ""
+    let units: u64 = 0
+    let parts: u64 = 0
+    for cp in text.chars() {
+        let wide = cp > 0xFFFF
+        let n: u64 = if wide { 2 } else { 1 }
+        if units + n <= RCON_REPLY_CHUNK_UNITS {
+            part.push_scalar(cp)
+            units += n
+            continue
+        }
+        if wide && units == RCON_REPLY_CHUNK_UNITS - 1 {
+            part.push("?")
+            out.push_bytes(rcon_packet(id, RCON_RESPONSE_VALUE, std.bytes.of_str(part)))
+            parts += 1
+            part = "?"
+            units = 1
+            continue
+        }
+        out.push_bytes(rcon_packet(id, RCON_RESPONSE_VALUE, std.bytes.of_str(part)))
+        parts += 1
+        part = ""
+        part.push_scalar(cp)
+        units = n
+    }
+    if units > 0 || parts == 0 {
+        out.push_bytes(rcon_packet(id, RCON_RESPONSE_VALUE, std.bytes.of_str(part)))
+    }
+    out
+}
+
+/// An RCON client session: incremental packet framing with a bounded 1460-byte frame, constant-
+/// time password comparison, and an authenticated command event for each command.
+pub struct RconSession {
+    password: str
+    authed: bool
+    closed: bool
+    /// The frame being collected; when `expected == 0` it holds the length prefix.
+    buf: Vec<u8>
+    /// Whole frame size including the 4-byte length prefix, or 0 while reading the prefix.
+    expected: u64
+}
+
+pub fn RconSession.new(password: str) -> RconSession {
+    RconSession {
+        password: password.clone(), authed: false, closed: false,
+        buf: Vec.with_capacity<u8>(RCON_MAX_PACKET_SIZE), expected: 0,
+    }
+}
+
+pub fn RconSession.is_authenticated(s: RconSession) -> bool {
+    s.authed
+}
+
+pub fn RconSession.is_closed(s: RconSession) -> bool {
+    s.closed
+}
+
+/// Feeds arbitrary bytes, in any fragmentation, and returns reply bytes and events. A length
+/// outside 10..=1456 closes the session before any large allocation.
+pub fn RconSession.feed(mut s: RconSession, data: [u8]) -> RconOutput {
+    let out = std.bytes.Bytes.new()
+    let events = Vec.new<RconEvent>()
+    let i: u64 = 0
+    while i < data.len() && !s.closed {
+        if s.expected == 0 {
+            s.buf.push(data[i])
+            i += 1
+            if s.buf.len() == 4 {
+                let payload = read_u32_le(s.buf.view_of(), 0)
+                if payload < 10 {
+                    s.closed = true
+                    events.push(RconEvent.Closed { reason: .MalformedLength })
+                    s.buf.clear()
+                    break
+                }
+                if payload > RCON_MAX_PAYLOAD {
+                    s.closed = true
+                    events.push(RconEvent.Closed { reason: .PacketTooLarge })
+                    s.buf.clear()
+                    break
+                }
+                s.expected = payload.to_u64() + 4
+            }
+        } else {
+            let rem = s.expected - s.buf.len()
+            let avail = data.len() - i
+            let take = if rem < avail { rem } else { avail }
+            s.buf.push_bytes(data[i..i + take])
+            i += take
+            if s.buf.len() == s.expected {
+                handle_frame(mut s, mut out, mut events)
+                s.buf.clear()
+                s.expected = 0
+            }
+        }
+    }
+    RconOutput { bytes: out, events: events, closed: s.closed }
+}
+
+fn handle_frame(mut s: RconSession, mut out: std.bytes.Bytes, mut events: Vec<RconEvent>) {
+    let frame = s.buf.view_of()
+    let id = read_i32_le(frame, 4)
+    let kind = read_i32_le(frame, 8)
+    let text_end = text_end_of(frame)
+    let raw = frame[12..text_end]
+    if kind == RCON_EXEC_COMMAND {
+        if !s.authed {
+            out.push_bytes(rcon_auth_failure())
+            return
+        }
+        let command = std.text.from_utf8_lossy(raw)
+        events.push(RconEvent.Command { id: id, command: command })
+        return
+    }
+    if kind == RCON_AUTH {
+        if s.check_password(raw) {
+            s.authed = true
+            out.push_bytes(rcon_packet(id, RCON_AUTH_RESPONSE, b""))
+            events.push(RconEvent.Auth { id: id, ok: true })
+        } else {
+            s.authed = false
+            out.push_bytes(rcon_auth_failure())
+            events.push(RconEvent.Auth { id: id, ok: false })
+        }
+        return
+    }
+    let unknown = "Unknown request ${hex_i32(kind)}"
+    out.push_bytes(rcon_packet(id, RCON_RESPONSE_VALUE, std.bytes.of_str(unknown)))
+}
+
+// Constant-time comparison against the configured password; an empty password or empty given
+// text never authenticates.
+priv fn RconSession.check_password(s: RconSession, given: [u8]) -> bool {
+    if s.password.is_empty() || given.len() == 0 {
+        return false
+    }
+    let want = std.bytes.of_str(s.password)
+    std.crypto.ct_eq(given, want)
+}
+
+// The text of a packet ends at its first zero byte, never at the packet's final byte.
+priv fn text_end_of(frame: [u8]) -> u64 {
+    let max = frame.len() - 1
+    let i: u64 = 12
+    while i < max && frame[i] != 0 {
+        i += 1
+    }
+    i
+}
+
+pub fn rcon_read_i32_le(bytes: [u8], at: u64) -> i32 {
+    read_i32_le(bytes, at)
+}
+
+priv fn read_i32_le(bytes: [u8], at: u64) -> i32 {
+    u32_to_i32(read_u32_le(bytes, at))
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    if bytes.len() < at + 4 {
+        return 0
+    }
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn i32_bits(x: i32) -> u32 {
+    if x < 0 {
+        (x.to_i64() + 4294967296).to_u32()
+    } else {
+        x.to_u32()
+    }
+}
+
+priv fn u32_to_i32(v: u32) -> i32 {
+    if v <= 2147483647 {
+        v.to_i32()
+    } else {
+        -(4294967296 - v.to_u64()).to_i64().to_i32()
+    }
+}
+
+priv fn hex_i32(x: i32) -> str {
+    let hex = "0123456789abcdef"
+    let v = i32_bits(x)
+    if v == 0 {
+        return "0"
+    }
+    let out = ""
+    let started = false
+    let shift: i32 = 28
+    while shift >= 0 {
+        let nib = ((v >> shift.to_u32()) & 15).to_u64()
+        if nib != 0 || started {
+            started = true
+            out.push(hex[nib..nib + 1])
+        }
+        shift -= 4
+    }
+    out
+}

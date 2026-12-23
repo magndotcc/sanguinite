@@ -1,0 +1,212 @@
+// Chat in play: what `ServerGamePacketListenerImpl` does with messages, acknowledgements and chat
+// sessions, and how `PlayerList` passes messages on.
+namespace bmc
+
+/// Signed messages a client may leave unacknowledged before it is dropped.
+const MAX_TRACKED: u64 = 4096
+const MESSAGE_EXPIRES_MS: i64 = 300_000
+
+/// A player's chat, `g.players[i].chat`.
+pub struct PlayerChat {
+    pub seen: SeenMessages
+    pub cache: SignatureCache
+    /// The next message's number in this connection.
+    next: i32 = 0
+    pub chain: Option<ChatChain> = .None
+    pub messages: Throttle
+    pub commands: Throttle
+}
+
+pub fn PlayerChat.new(r: WorldRules) -> PlayerChat {
+    PlayerChat {
+        seen: SeenMessages.new(),
+        cache: SignatureCache.new(),
+        messages: Throttle { threshold: r.chat_spam_seconds.saturating_mul(20) },
+        commands: Throttle { threshold: r.command_spam_seconds.saturating_mul(20) },
+    }
+}
+
+/// `StringUtil.isAllowedChatCharacter` for a whole text: no section sign, no control characters.
+pub fn is_chat_text(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() {
+        // The section sign is C2 A7.
+        if b[i] < 0x20 || b[i] == 0x7F || b[i] == 0xA7 && b[i - 1] == 0xC2 { return false }
+    }
+    true
+}
+
+fn low_int(v: u64) -> i32 { (v & 0xFFFF_FFFF).to_u32().cast_signed() }
+
+/// `Player.getDisplayName`: the name, which offers a private message and shows who it is.
+pub fn display_name(p: mcproto.GameProfile) -> mctext.Component {
+    let id = p.id
+    let uuid: [i32; 4] = [low_int(id.high >> 32), low_int(id.high), low_int(id.low >> 32), low_int(id.low)]
+    mctext.Component.literal(p.name).styled(mctext.Style {
+        click_event: .Some(.SuggestCommand("/tell ${p.name} ")),
+        hover_event: .Some(.ShowEntity(mctext.EntityTooltip { kind: "minecraft:player", uuid, name: .Some(Box.new(mctext.Component.literal(p.name))) })),
+        insertion: .Some(p.name.clone()),
+    })
+}
+
+/// Who a message is from and how it is shown, `ChatType.Bound`, as network NBT.
+pub struct ChatFrom {
+    /// Its place in `WorldRules.chat_types`.
+    pub kind: u64
+    pub name: Vec<u8>
+    /// Empty without a target.
+    pub target: Vec<u8> = []
+}
+
+/// Whether chat must be signed: `DedicatedServer.enforceSecureProfile`.
+pub fn Game.enforces_secure_chat(g: Game) -> bool { g.rules.enforce_secure_chat && !g.service_keys.is_empty() }
+
+pub fn Game.is_op(g: Game, i: u64) -> bool {
+    let id = g.players[i].profile.id
+    g.access.ops.by_uuid(std.Uuid { hi: id.high, lo: id.low }) is .Some(_)
+}
+
+/// `ServerPlayer.sendSystemMessage`: players who hid chat only see what goes above the hotbar.
+pub fn Player.tell(mut p: Player, text: [u8], overlay: bool) {
+    if p.info.chat_visibility is .Hidden && !overlay { return }
+    p.out.begin(mcplay.ID_SYSTEM_CHAT)
+    mcplay.encode_system_chat(mut p.out.bytes, text, overlay)
+    p.out.finish()
+}
+
+/// The same with a component.
+pub fn Player.say(mut p: Player, text: mctext.Component) {
+    p.tell(text.to_nbt_bytes() catch { mctext.Error { .. } => return }, false)
+}
+
+/// `handleChat`.
+pub fn Game.take_chat(mut g: Game, w: Wires, i: u64, p: mcproto.ServerboundChat) needs { std.sys.Clock } {
+    let seen = g.players[i].chat.seen.apply(p.last_seen) catch {
+        BadAcknowledgement { .. } => {
+            g.drop_player(w, i, "multiplayer.disconnect.chat_validation_failed")
+            return
+        },
+    }
+    if !is_chat_text(p.message) {
+        g.drop_player(w, i, "multiplayer.disconnect.illegal_characters")
+        return
+    }
+    if g.players[i].info.chat_visibility is .Hidden {
+        // `send`, not `sendSystemMessage`: this one is shown although chat is hidden.
+        let text = mctext.Component.translatable("chat.disabled.options", []).color_named("red").to_nbt_bytes() catch { mctext.Error { .. } => return }
+        g.players[i].out.begin(mcplay.ID_SYSTEM_CHAT)
+        mcplay.encode_system_chat(mut g.players[i].out.bytes, text, false)
+        g.players[i].out.finish()
+        return
+    }
+    let signature: Vec<u8> = match p.signature { .Some(s) => s.clone(), .None => [] }
+    let given = ChatMessage { sender: g.players[i].profile.id, index: 0, signature, content: p.message.clone(), time_ms: p.time_stamp, salt: p.salt, seen }
+    let message = g.unpack_message(w, i, given) catch {
+        ChatRefused { key } => {
+            w.log_as("WARN", "Failed to update secure chat state for ${g.players[i].profile.name}: '${key}'")
+            g.players[i].say(mctext.Component.translatable(key, []).color_named("red"))
+            return
+        },
+    }
+    g.broadcast_chat(w, message, ChatFrom { kind: CHAT_TYPE_CHAT, name: g.players[i].name_nbt.clone() }, g.players[i].profile.name)
+    if g.players[i].chat.messages.is_spam() && !g.is_op(i) { g.drop_player(w, i, "disconnect.spam") }
+}
+
+/// `signedMessageDecoder.unpack`: with a chat session the signature counts, without one only the text.
+pub fn Game.unpack_message(mut g: Game, w: Wires, i: u64, m: ChatMessage) -> ChatMessage needs { std.sys.Clock } fails { ChatRefused } {
+    let secure = g.enforces_secure_chat()
+    let now = g.wall_ms
+    if g.players[i].chat.chain is .Some(held) {
+        let chain = held.clone()
+        let done = try chain.unpack(m, now)
+        g.players[i].chat.chain = .Some(chain)
+        let message = done?
+        if message.is_expired(now) { w.log_as("WARN", "Received expired chat: '${message.content}'. Is the client/server system time unsynchronized?") }
+        return message
+    }
+    if secure { fail ChatRefused { key: "chat.disabled.missingProfileKey" } }
+    unsigned_message(m.sender, m.content, now)
+}
+
+/// `hasExpiredServer`.
+fn ChatMessage.is_expired(m: ChatMessage, now_ms: i64) -> bool { now_ms > m.time_ms.saturating_add(MESSAGE_EXPIRES_MS) }
+
+/// `PlayerList.broadcastChatMessage`, in the console with the sender's plain name.
+pub fn Game.broadcast_chat(mut g: Game, w: Wires, m: ChatMessage, from: ChatFrom, name: str) needs { std.sys.Clock } {
+    let trusted = !m.signature.is_empty() && !m.is_expired(g.wall_ms)
+    let line = console_chat(from.kind, name, m.content)
+    w.log(if trusted { line } else { "[Not Secure] ${line}" })
+    for i in 0..g.players.len() { if g.send_chat(i, m, from) { g.drop_player(w, i, "multiplayer.disconnect.too_many_pending_chats") } }
+}
+
+/// The message as the console shows it.
+fn console_chat(kind: u64, name: str, content: str) -> str {
+    if kind == CHAT_TYPE_SAY { "[${name}] ${content}" } else if kind == CHAT_TYPE_EMOTE { "* ${name} ${content}" } else { "<${name}> ${content}" }
+}
+
+/// `sendPlayerChatMessage`, to `g.players[i]` unless they turned chat off. True when they left so many signed
+/// messages unacknowledged that they must go.
+pub fn Game.send_chat(mut g: Game, i: u64, m: ChatMessage, from: ChatFrom) -> bool {
+    if !(g.players[i].info.chat_visibility is .Full) { return false }
+    let kind = g.rules.chat_types[from.kind]
+    let number = g.players[i].chat.next
+    g.players[i].chat.next = number.wrapping_add(1)
+    let seen: Vec<mcplay.PackedSignature> = []
+    for k in 0..m.seen.len() {
+        let id = g.players[i].chat.cache.find(m.seen[k])
+        seen.push(mcplay.PackedSignature { id, full: if id < 0 { m.seen[k].view_of() } else { b"" } })
+    }
+    let signed = !m.signature.is_empty()
+    g.players[i].out.begin(mcplay.ID_PLAYER_CHAT)
+    let ok = try {
+        mcplay.encode_player_chat(mut g.players[i].out.bytes, number, m.sender, m.index, signed, m.signature, m.content, m.time_ms, m.salt, seen, !m.shown.is_empty(), m.shown, 0, b"", kind, !from.target.is_empty(), from.name, from.target)?
+        true
+    } catch { _ => false }
+    g.players[i].out.finish_if(ok)
+    if !signed { return false }
+    g.players[i].chat.cache.push(m.seen, m.signature)
+    g.players[i].chat.seen.add_pending(m.signature) > MAX_TRACKED
+}
+
+/// `handleChatAck`.
+pub fn Game.take_chat_ack(mut g: Game, w: Wires, i: u64, offset: i32) {
+    g.players[i].chat.seen.advance(offset) catch {
+        BadAcknowledgement { .. } => g.drop_player(w, i, "multiplayer.disconnect.chat_validation_failed"),
+    }
+}
+
+/// `handleChatSessionUpdate`: a new key must be signed by Mojang for this player and not older than
+/// the last. From then on every message must follow the last one in the session's chain.
+pub fn Game.take_chat_session(mut g: Game, w: Wires, i: u64, s: mcproto.ChatSession) needs { std.sys.Clock } {
+    if g.players[i].chat.chain is .Some(old) {
+        let same = old.session.expires_at == s.expires_at && old.session.key == s.key && old.session.key_signature == s.key_signature
+        if same { return }
+        if s.expires_at < old.session.expires_at {
+            g.drop_player(w, i, "multiplayer.disconnect.expired_public_key")
+            return
+        }
+    }
+    if g.service_keys.is_empty() {
+        w.log_as("WARN", "Ignoring chat session from ${g.players[i].profile.name} due to missing Services public key")
+        return
+    }
+    let checked = checked_chain(g.service_keys, g.players[i].profile.id, s)
+    if checked is .None {
+        w.log_as("ERROR", "Failed to validate profile key of ${g.players[i].profile.name}")
+        g.drop_player(w, i, "multiplayer.disconnect.invalid_public_key_signature")
+        return
+    }
+    g.players[i].chat.chain = checked
+    let body = g.players[i].info_entry(mcplay.PLAYER_INFO_INITIALIZE_CHAT) catch { _ => return }
+    for p in mut g.players { p.out.put(mcplay.ID_PLAYER_INFO_UPDATE, body) }
+}
+
+/// `RemoteChatSession.Data.validate`: a chain for a session whose key one of `services` signed.
+pub fn checked_chain(services: [mccrypt.RsaPublicKey], player: mcwire.Uuid, s: mcproto.ChatSession) -> Option<ChatChain> {
+    let payload = mccrypt.profile_key_payload(std.Uuid { hi: player.high, lo: player.low }, s.expires_at, s.key)
+    let valid: bool = false
+    for i in 0..services.len() { if services[i].verify_sha1(payload, s.key_signature) { valid = true } }
+    if !valid { return .None }
+    let .Some(key) = mccrypt.RsaPublicKey.from_der(s.key) else { return .None }
+    .Some(ChatChain.new(s, key))
+}

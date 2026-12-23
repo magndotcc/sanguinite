@@ -1,0 +1,308 @@
+// Heightmaps, stored as "which palette entries does this map count". FORMAT.md, "Heightmaps".
+//
+// A heightmap holds, for each column, one more than the highest block of a certain sort. The
+// encoder learns the sort from the chunks themselves: a state seen at a map's height counts, one
+// seen above it does not. It then computes the maps as the decoder will and compares. A map that
+// does not come out exactly is stored as it is. So no block table is needed, and nothing can
+// change silently.
+namespace mcstore
+
+/// Kinds of heightmap mcworld keeps.
+const HEIGHT_KINDS: u64 = 6
+
+/// Buffers for the heightmaps of one chunk.
+struct Heights {
+    /// 256 heights a kind, `z * 16 + x`, above the lowest block.
+    h: Vec<u16>,
+    /// The computed heights, in the same order.
+    computed: Vec<u16>,
+    above: Vec<u8>,
+    at_top: Vec<u8>,
+    /// What was learnt so far: for each block state the kinds that count it.
+    known: Vec<u8>,
+}
+
+fn Heights.new() -> Heights {
+    Heights { h: Vec.filled(256 * HEIGHT_KINDS, 0u16), computed: Vec.filled(256 * HEIGHT_KINDS, 0u16), above: Vec.new(), at_top: Vec.new(), known: Vec.filled(65536, 0u8) }
+}
+
+/// Reads kind `k` of `m` into `h`. False when bits no height uses are set, so that packing the
+/// heights again would not give the same words.
+@overflow(wrap)
+fn Heights.load(mut t: Heights, k: u64, m: mcworld.Heightmap, bits: u64) -> bool {
+    let per = 64 / bits
+    let mask = (1u64 << bits) - 1
+    let clean = true
+    let i: u64 = 0
+    let word: u64 = 0
+    while i < 256 {
+        let w = m.raw_word(word)
+        word += 1
+        let n = if 256 - i < per { 256 - i } else { per }
+        for _ in 0..n {
+            t.h[k * 256 + i] = (w & mask).to_u16()
+            w >>= bits
+            i += 1
+        }
+        if w != 0 {
+            clean = false
+        }
+    }
+    clean
+}
+
+/// Packs kind `k` of `h` as vanilla stores it.
+@overflow(wrap)
+fn Heights.pack(t: Heights, k: u64, mut m: mcworld.Heightmap, bits: u64) {
+    let per = 64 / bits
+    let i: u64 = 0
+    let word: u64 = 0
+    while i < 256 {
+        let n = if 256 - i < per { 256 - i } else { per }
+        let w: u64 = 0
+        for j in 0..n {
+            w |= t.h[k * 256 + i + j].to_u64() << (j * bits)
+        }
+        m.set_raw_word(word, w)
+        word += 1
+        i += n
+    }
+}
+
+/// Finds for every entry of the block layer which of the `wanted` kinds count it, left in
+/// `at_top`. Returns the kinds this explains exactly.
+@overflow(wrap)
+fn Heights.learn(mut t: Heights, e: LayerEnc, wanted: u8) -> u8 {
+    t.above.clear()
+    t.at_top.clear()
+    for _ in 0..e.entries.len() {
+        t.above.push(0)
+        t.at_top.push(0)
+    }
+    if wanted == 0 { return 0 }
+    for g in e.closed {
+        if g.plain is .Some(_) { return 0 }
+    }
+    let highest: u64 = 0
+    for k in 0..HEIGHT_KINDS {
+        if (wanted >> k.to_u8()) & 1 != 0 {
+            for i in 0..256u64 {
+                let v = t.h[k * 256 + i].to_u64()
+                if v > highest { highest = v }
+            }
+        }
+    }
+    let top: u64 = e.kind.len()
+    while top > 0 && e.kind[top - 1] != KIND_CODED && highest <= (top - 1) * 16 {
+        let at = e.closed[e.group_of[top - 1].to_u64()].entry + e.to_group[(top - 1) * 256].to_u64()
+        t.above[at] = t.above[at] | wanted
+        top -= 1
+    }
+    let failed: u8 = 0
+    for i in 0..256u64 {
+        let left: u8 = wanted
+        // The highest of the heights still to be met.
+        let next: u64 = 0
+        for k in 0..HEIGHT_KINDS {
+            if (wanted >> k.to_u8()) & 1 != 0 {
+                let v = t.h[k * 256 + i].to_u64()
+                if v > next { next = v }
+            }
+        }
+        let s = top
+        while s > 0 && left != 0 {
+            s -= 1
+            let first = e.closed[e.group_of[s].to_u64()].entry
+            let coded = e.kind[s] == KIND_CODED
+            if !coded && next <= s * 16 {
+                let at = first + e.to_group[s * 256].to_u64()
+                t.above[at] = t.above[at] | left
+                continue
+            }
+            let y: u64 = 16
+            while y > 0 {
+                y -= 1
+                let p = if coded { e.cells[s * STRIDE + CONTEXT + y * 256 + i].to_u64() } else { 0u64 }
+                let at = first + e.to_group[s * 256 + p].to_u64()
+                let level = s * 16 + y + 1
+                if level == next {
+                    let hit: u8 = 0
+                    next = 0
+                    for k in 0..HEIGHT_KINDS {
+                        if (left >> k.to_u8()) & 1 != 0 {
+                            let v = t.h[k * 256 + i].to_u64()
+                            if v == level {
+                                hit |= 1u8 << k.to_u8()
+                            } else if v > next {
+                                next = v
+                            }
+                        }
+                    }
+                    t.at_top[at] = t.at_top[at] | hit
+                    left &= ~hit
+                    if left == 0 { break }
+                }
+                t.above[at] = t.above[at] | left
+            }
+        }
+        // Kinds never met must say "nothing here".
+        for k in 0..HEIGHT_KINDS {
+            if (left >> k.to_u8()) & 1 != 0 && t.h[k * 256 + i] != 0 {
+                failed |= 1u8 << k.to_u8()
+            }
+        }
+    }
+    for i in 0..e.entries.len() {
+        failed |= t.above[i] & t.at_top[i]
+    }
+    let ok = wanted & ~failed
+    for i in 0..e.entries.len() {
+        t.at_top[i] = t.at_top[i] & ok
+    }
+    ok
+}
+
+/// Finds which of the `wanted` maps follow from the blocks, and leaves the kinds that count each
+/// entry in `at_top`. Mostly what earlier chunks taught is enough.
+fn Heights.explain(mut t: Heights, e: LayerEnc, wanted: u8) -> u8 {
+    for g in e.closed {
+        if g.plain is .Some(_) { return 0 }
+    }
+    t.at_top.clear()
+    for id in e.entries {
+        t.at_top.push(t.known[id.to_u64()] & wanted)
+    }
+    let ok = t.matching(e, wanted)
+    if ok == wanted { return ok }
+    let learnt = t.learn(e, wanted)
+    for i in 0..e.entries.len() {
+        let id = e.entries[i].to_u64()
+        t.known[id] = (t.known[id] & ~t.above[i]) | t.at_top[i]
+    }
+    t.matching(e, learnt)
+}
+
+/// The kinds of `wanted` that `at_top` gives exactly.
+fn Heights.matching(mut t: Heights, e: LayerEnc, wanted: u8) -> u8 {
+    scan_heights(e.kind, e.cells, e.to_group, e.starts, t.at_top, wanted, mut t.computed)
+    let ok: u8 = 0
+    for k in 0..HEIGHT_KINDS {
+        let bit = 1u8 << k.to_u8()
+        if wanted & bit != 0 && std.slice.eq(t.h.view_of()[k * 256..k * 256 + 256], t.computed.view_of()[k * 256..k * 256 + 256]) {
+            ok |= bit
+        }
+    }
+    ok
+}
+
+/// Computes the `wanted` kinds of heights from a layer's sections: their kind bytes, cells and
+/// palettes, the first entry of each section's group, and the kinds that count each entry.
+@overflow(wrap)
+fn scan_heights(
+    kind: [u8],
+    cells: [u8],
+    to_group: [u8],
+    starts: [u64],
+    counts: [u8],
+    wanted: u8,
+    mut out: [u16],
+) {
+    // Kinds with the same rule everywhere are scanned once.
+    let done: u8 = 0
+    for k in 0..HEIGHT_KINDS {
+        let bit = 1u8 << k.to_u8()
+        if wanted & bit == 0 || done & bit != 0 { continue }
+        let same: u8 = wanted & ~done
+        for f in counts {
+            same &= if f & bit != 0 { f } else { ~f }
+        }
+        done |= same
+        // Columns still without a height, 32 a word.
+        let open: [u32; 8] = [0xffff_ffffu32; 8]
+        let left: u64 = 256
+        for i in 0..256u64 { out[k * 256 + i] = 0 }
+        let s = kind.len()
+        while s > 0 && left != 0 {
+            s -= 1
+            let first = starts[s]
+            if kind[s] != KIND_CODED {
+                if counts[first + to_group[s * 256].to_u64()] & bit != 0 {
+                    left -= close_columns(mut open, [0xffff_ffffu32; 8], (s * 16 + 16).to_u16(), mut out, k)
+                }
+                continue
+            }
+            // Places in the palette that do not count; mostly a few kinds of air and plants.
+            let free: [u8; 256] = [0u8; 256]
+            let n: u64 = 0
+            let base = s * STRIDE + CONTEXT
+            let places = palette_size(cells[base..base + CELLS])
+            for p in 0..places {
+                if counts[first + to_group[s * 256 + p].to_u64()] & bit == 0 {
+                    free[n] = p.to_u8()
+                    n += 1
+                }
+            }
+            let y: u64 = 16
+            while y > 0 && left != 0 {
+                y -= 1
+                let hit: [u32; 8] = [0u32; 8]
+                let any: u32 = 0
+                for j in 0..8u64 {
+                    if open[j] == 0 { continue }
+                    let row = std.simd.u8x32.load_slice(cells, base + y * 256 + j * 32)
+                    let skip: u32 = 0
+                    for q in 0..n {
+                        skip |= (row == std.simd.u8x32.splat(free[q])).bitmask()
+                    }
+                    hit[j] = ~skip & open[j]
+                    any |= hit[j]
+                }
+                if any != 0 {
+                    left -= close_columns(mut open, hit, (s * 16 + y + 1).to_u16(), mut out, k)
+                }
+            }
+        }
+        for other in k + 1..HEIGHT_KINDS {
+            if (same >> other.to_u8()) & 1 != 0 {
+                for i in 0..256u64 { out[other * 256 + i] = out[k * 256 + i] }
+            }
+        }
+    }
+}
+
+/// One more than the largest cell.
+@overflow(wrap)
+fn palette_size(cells: [u8]) -> u64 {
+    let top = std.simd.u8x32.splat(0)
+    for i in 0..128u64 {
+        top = std.simd.u8x32.max(top, std.simd.u8x32.load_slice(cells, i * 32))
+    }
+    let bytes = std.simd.u8x32.to_array(top)
+    let most: u8 = 0
+    for b in bytes {
+        if b > most { most = b }
+    }
+    most.to_u64() + 1
+}
+
+/// Gives the columns of `hit` that are still open the height `level`; returns how many.
+@overflow(wrap)
+fn close_columns(mut open: [u32; 8], hit: [u32; 8], level: u16, mut out: [u16], k: u64) -> u64 {
+    let n: u64 = 0
+    for j in 0..8u64 {
+        let m = hit[j] & open[j]
+        open[j] = open[j] & ~m
+        n += m.popcount().to_u64()
+        while m != 0 {
+            out[k * 256 + j * 32 + m.trailing_zeros().to_u64()] = level
+            m &= m - 1
+        }
+    }
+    n
+}
+
+/// Computes the heights of the `wanted` kinds from the decoded block layer, where `counts` holds
+/// for each entry the kinds that count it.
+fn Heights.compute(mut t: Heights, d: LayerDec, counts: [u8], wanted: u8) {
+    scan_heights(d.kind, d.cells, d.to_group, d.group_at, counts, wanted, mut t.h)
+}

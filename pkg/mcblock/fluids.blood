@@ -1,0 +1,404 @@
+// Water and lava: spreading, sources, buckets, bubble columns.
+namespace mcblock
+
+/// Whether a block takes water into itself (`LiquidBlockContainer`).
+fn holds_liquid(b: Blocks, s: u32) -> bool { b.has(s, P_WATERLOGGED) || is_water_plant(b.kind(s)) }
+
+fn is_water_plant(k: u16) -> bool { k == K_KELP || k == K_KELP_PLANT || k == K_SEAGRASS || k == K_TALL_SEAGRASS }
+
+/// `canHoldSpecificFluid`: whether fluid `f` may enter this block.
+fn takes_fluid(b: Blocks, s: u32, f: u8) -> bool {
+    if !holds_liquid(b, s) { return true }
+    let k = b.kind(s)
+    // `SlabType` is top, bottom, double.
+    if is_water_plant(k) || k == K_BARRIER || k == K_SLAB && b.ix(s, P_TYPE) == 2 { return false }
+    is_water_source(f)
+}
+
+fn takes_any_fluid(b: Blocks, s: u32) -> bool { holds_liquid(b, s) || b.tag(s, T_WASHED_AWAY_BY_FLUIDS) }
+
+/// `canPassThroughWall`: whether fluid gets from the block `s` into `t`, which is at `q`, in direction `d`.
+fn walls_open<W: World>(l: Level<W>, s: u32, t: u32, q: Pos, d: u8) -> bool {
+    if l.b.is(t, F_CUBE) || l.b.is(s, F_CUBE) { return false }
+    if l.b.is(t, F_NO_COLLISION) && l.b.is(s, F_NO_COLLISION) && !shape_moves(l.b, t) { return true }
+    let from = if shape_moves(l.b, s) { moving_face(l, s, q.at(opposite(d)), d, true) } else { l.b.face_bits(s, d) }
+    let to = if shape_moves(l.b, t) { moving_face(l, t, q, opposite(d), true) } else { l.b.face_bits(t, opposite(d)) }
+    for i in 0u64..4 {
+        if (from[i] | to[i]) != 0xffff_ffff_ffff_ffff { return true }
+    }
+    false
+}
+
+/// Numbers that tell water from lava, and slow lava from fast.
+@derive(Copy)
+struct Flow {
+    id: u8,
+    drop: u32,
+    reach: i32,
+    delay: i32,
+}
+
+fn flow_of<W: World>(l: Level<W>, id: u8, p: Pos) -> Flow {
+    if id == FLUID_WATER { return Flow { id, drop: 1, reach: 4, delay: 5 } }
+    if l.w.env(p, .FastLava) != 0 { Flow { id, drop: 1, reach: 4, delay: 10 } } else { Flow { id, drop: 2, reach: 2, delay: 30 } }
+}
+
+/// `getTickDelay`.
+fn fluid_delay<W: World>(l: Level<W>, id: u8, p: Pos) -> i32 { flow_of(l, id, p).delay }
+
+/// `canMaybePassThrough`.
+fn may_flow<W: World>(l: Level<W>, g: Flow, s: u32, d: u8, t: u32, q: Pos) -> bool {
+    let f = l.b.fluid(t)
+    !(fluid_id(f) == g.id && fluid_is_source(f)) && takes_any_fluid(l.b, t) && walls_open(l, s, t, q, d)
+}
+
+/// `getNewLiquid`: what the block at `p` should hold now.
+fn fluid_wanted<W: World>(l: Level<W>, g: Flow, p: Pos, s: u32) -> u8 {
+    let most: u32 = 0
+    let sources: u32 = 0
+    for d in HORIZONTAL {
+        let t = at(l, p.at(d))
+        let f = l.b.fluid(t)
+        if fluid_id(f) == g.id && walls_open(l, s, t, p.at(d), d) {
+            if fluid_is_source(f) { sources += 1 }
+            most = std.num.max(most, fluid_amount(f))
+        }
+    }
+    if sources >= 2 && World.rule(l.w, if g.id == FLUID_WATER { .WaterSourceConversion } else { .LavaSourceConversion }) {
+        let below = at(l, p.below())
+        let f = l.b.fluid(below)
+        if l.b.is(below, F_SOLID) || fluid_id(f) == g.id && fluid_is_source(f) { return fluid_source(g.id) }
+    }
+    let above = at(l, p.above())
+    if fluid_id(l.b.fluid(above)) == g.id && walls_open(l, s, above, p.above(), UP) { return fluid_flowing(g.id, 8) }
+    if most <= g.drop { 0 } else { fluid_flowing(g.id, most - g.drop) }
+}
+
+/// `isWaterHole`: whether fluid in `s` falls into the block below.
+fn is_hole<W: World>(l: Level<W>, g: Flow, p: Pos, s: u32) -> bool {
+    let below = at(l, p.below())
+    if !walls_open(l, s, below, p.below(), DOWN) { return false }
+    fluid_id(l.b.fluid(below)) == g.id || takes_any_fluid(l.b, below) && takes_fluid(l.b, below, fluid_flowing(g.id, 8))
+}
+
+/// `getSlopeDistance`: steps to the nearest hole, 1000 for none in reach.
+fn slope_distance<W: World>(l: Level<W>, g: Flow, p: Pos, s: u32, pass: i32, from: u8) -> i32 {
+    let lowest: i32 = 1000
+    for d in HORIZONTAL {
+        if d != from {
+            let q = p.at(d)
+            let t = at(l, q)
+            if may_flow(l, g, s, d, t, p.at(d)) && takes_fluid(l.b, t, fluid_flowing(g.id, 8)) {
+                if is_hole(l, g, q, t) { return pass }
+                if pass < g.reach && pass + 1 < lowest { lowest = std.num.min(lowest, slope_distance(l, g, q, t, pass + 1, opposite(d))) }
+            }
+        }
+    }
+    lowest
+}
+
+/// `FluidState.canBeReplacedWith`: whether fluid `old` at `p` gives way to `new` coming in direction `d`.
+fn gives_way<W: World>(l: Level<W>, old: u8, p: Pos, new: u8, d: u8) -> bool {
+    if fluid_id(old) == 0 { return true }
+    if is_water(old) { return d == DOWN && !is_water(new) }
+    let height = if fluid_id(l.b.fluid(at(l, p.above()))) == fluid_id(old) { 1.0f32 } else { fluid_amount(old).to_f32() / 9.0f32 }
+    height >= 0.44444445f32 && is_water(new)
+}
+
+/// `spreadToSides`.
+fn flow_sideways<W: World>(mut l: Level<W>, g: Flow, p: Pos, f: u8, s: u32) {
+    if !fluid_falling(f) && fluid_amount(f) <= g.drop { return }
+    let lowest: i32 = 1000
+    let new: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let on: [bool; 6] = [false, false, false, false, false, false]
+    for d in HORIZONTAL {
+        let q = p.at(d)
+        let t = at(l, q)
+        if may_flow(l, g, s, d, t, p.at(d)) {
+            let want = fluid_wanted(l, g, q, t)
+            if takes_fluid(l.b, t, want) {
+                let far = if is_hole(l, g, q, t) { 0 } else { slope_distance(l, g, q, t, 1, opposite(d)) }
+                if far < lowest { on = [false, false, false, false, false, false] }
+                if far <= lowest {
+                    if gives_way(l, l.b.fluid(t), q, want, d) {
+                        on[d.to_u64()] = true
+                        new[d.to_u64()] = want
+                    }
+                    lowest = far
+                }
+            }
+        }
+    }
+    for d in ALL_DIRS {
+        if on[d.to_u64()] { flow_into(mut l, p.at(d), d, new[d.to_u64()]) }
+    }
+}
+
+fn fizz<W: World>(mut l: Level<W>, p: Pos) { World.level_event(mut l.w, 1501, p, 0) }
+
+/// `spreadTo`: fluid `f` enters the block at `p` in direction `d`.
+fn flow_into<W: World>(mut l: Level<W>, p: Pos, d: u8, f: u8) {
+    let s = at(l, p)
+    if is_lava(f) && d == DOWN && is_water(l.b.fluid(s)) {
+        if l.b.kind(s) == K_LIQUID { let _ = set_now(mut l, p, l.b.dflt(B_STONE)) }
+        fizz(mut l, p)
+        return
+    }
+    if holds_liquid(l.b, s) {
+        let _ = place_liquid(mut l, p, s, f)
+        return
+    }
+    if !l.b.air(s) {
+        if is_lava(f) { fizz(mut l, p) }
+        let _ = destroy_block(mut l, p, true, UPDATE_LIMIT)
+    }
+    let _ = set_now(mut l, p, fluid_block(l.b, f))
+}
+
+fn flow_on<W: World>(mut l: Level<W>, g: Flow, p: Pos, s: u32, f: u8) {
+    if fluid_id(f) == 0 { return }
+    let q = p.below()
+    let below = at(l, q)
+    if may_flow(l, g, s, DOWN, below, p.below()) {
+        let want = fluid_wanted(l, g, q, below)
+        if gives_way(l, l.b.fluid(below), q, want, DOWN) && takes_fluid(l.b, below, want) {
+            flow_into(mut l, q, DOWN, want)
+            let sources: u32 = 0
+            for d in HORIZONTAL {
+                let t = l.b.fluid(at(l, p.at(d)))
+                if fluid_id(t) == g.id && fluid_is_source(t) { sources += 1 }
+            }
+            if sources >= 3 { flow_sideways(mut l, g, p, f, s) }
+            return
+        }
+    }
+    if fluid_is_source(f) || !is_hole(l, g, p, s) { flow_sideways(mut l, g, p, f, s) }
+}
+
+/// `FlowingFluid.tick`: a scheduled fluid tick. The server calls it when the fluid here still has the scheduled id.
+pub fn fluid_tick<W: World>(mut l: Level<W>, p: Pos) {
+    let s = at(l, p)
+    let f = l.b.fluid(s)
+    if fluid_id(f) == 0 { return }
+    let g = flow_of(l, fluid_id(f), p)
+    if !fluid_is_source(f) {
+        let want = fluid_wanted(l, g, p, s)
+        let delay = g.delay
+        if is_lava(f) && fluid_id(want) != 0 && !fluid_falling(f) && !fluid_falling(want) {
+            let covered = fluid_id(l.b.fluid(at(l, p.above()))) == FLUID_LAVA
+            if !covered && fluid_amount(want) > fluid_amount(f) && next_int(mut l.w, 4) != 0 { delay *= 4 }
+        }
+        if fluid_id(want) == 0 {
+            f = 0
+            s = 0
+            let _ = set_now(mut l, p, 0)
+        } else if want != f {
+            f = want
+            s = fluid_block(l.b, want)
+            let _ = set_now(mut l, p, s)
+            l.w.schedule_fluid(p, fluid_id(want), delay)
+        }
+    }
+    flow_on(mut l, g, p, s, f)
+}
+
+/// `LavaFluid.randomTick`: lava sets fire to what is around and above it.
+fn lava_random_tick<W: World>(mut l: Level<W>, p: Pos) {
+    if l.w.env(p, .FireSpreads) == 0 { return }
+    let passes = next_int(mut l.w, 3)
+    if passes > 0 {
+        let q = p
+        for _ in 0..passes {
+            let x = next_int(mut l.w, 3) - 1
+            let z = next_int(mut l.w, 3) - 1
+            q = q.off(x, 1, z)
+            if !World.loaded(l.w, q) { return }
+            let t = at(l, q)
+            if l.b.air(t) {
+                for d in ALL_DIRS {
+                    if burns_from_lava(l, q.at(d)) {
+                        let _ = set_now(mut l, q, fire_at(l, q))
+                        return
+                    }
+                }
+            } else if l.b.tag(t, T_BLOCKS_LAVA_FIRE_SPREAD) {
+                return
+            }
+        }
+        return
+    }
+    for _ in 0..3 {
+        let x = next_int(mut l.w, 3) - 1
+        let z = next_int(mut l.w, 3) - 1
+        let q = p.off(x, 0, z)
+        if !World.loaded(l.w, q) { return }
+        // Vanilla works out the fire for the block itself, not for the place above it.
+        if empty_at(l, q.above()) && burns_from_lava(l, q) { let _ = set_now(mut l, q.above(), fire_at(l, q)) }
+    }
+}
+
+fn burns_from_lava<W: World>(l: Level<W>, p: Pos) -> bool { (!in_height(l, p) || World.loaded(l.w, p)) && l.b.is(at(l, p), F_IGNITED_BY_LAVA) }
+
+// ---------------------------------------------------------------- `LiquidBlock`
+
+fn liquid_tell_time<W: World>(mut l: Level<W>, s: u32, p: Pos) {
+    let id = fluid_id(l.b.fluid(s))
+    let delay = fluid_delay(l, id, p)
+    l.w.schedule_fluid(p, id, delay)
+}
+
+fn bubbles_from(b: Blocks, below: u32) -> bool { b.kind(below) == K_BUBBLE_COLUMN || b.tag(below, T_ENABLES_BUBBLE_COLUMN_PUSH_UP) || b.tag(below, T_ENABLES_BUBBLE_COLUMN_DRAG_DOWN) }
+
+fn liquid_bubbles<W: World>(mut l: Level<W>, s: u32, p: Pos, below: u32) {
+    if is_water_source(l.b.fluid(s)) && (l.b.tag(below, T_ENABLES_BUBBLE_COLUMN_DRAG_DOWN) || l.b.tag(below, T_ENABLES_BUBBLE_COLUMN_PUSH_UP)) { soon(mut l, s, p, 20) }
+}
+
+fn liquid_shape<W: World>(mut l: Level<W>, s: u32, p: Pos, d: u8, near: u32) -> u32 {
+    if fluid_is_source(l.b.fluid(s)) || fluid_is_source(l.b.fluid(near)) { liquid_tell_time(mut l, s, p) }
+    if d == DOWN { liquid_bubbles(mut l, s, p, near) }
+    s
+}
+
+/// `shouldSpreadLiquid`, which also turns lava and water into stone, basalt and ice.
+fn liquid_stays<W: World>(mut l: Level<W>, s: u32, p: Pos) -> bool {
+    if l.b.of(s, B_LAVA) {
+        let soul = l.b.of(at(l, p.below()), B_SOUL_SOIL)
+        for d in [UP, NORTH, SOUTH, WEST, EAST] {
+            let t = at(l, p.at(d))
+            if is_water(l.b.fluid(t)) {
+                let stone = if fluid_is_source(l.b.fluid(at(l, p))) { B_OBSIDIAN } else { B_COBBLESTONE }
+                let _ = set_now(mut l, p, l.b.dflt(stone))
+                fizz(mut l, p)
+                return false
+            }
+            if soul && l.b.of(t, B_BLUE_ICE) {
+                let _ = set_now(mut l, p, l.b.dflt(B_BASALT))
+                fizz(mut l, p)
+                return false
+            }
+        }
+        return true
+    }
+    for d in HORIZONTAL {
+        if l.b.of(at(l, p.at(d)), B_BLUE_ICE) {
+            let _ = set_now(mut l, p, l.b.dflt(B_BRITTLE_ICE))
+            return false
+        }
+    }
+    true
+}
+
+/// `LiquidBlock.onPlace` and `neighborChanged`.
+fn liquid_check<W: World>(mut l: Level<W>, s: u32, p: Pos) {
+    if liquid_stays(mut l, s, p) { liquid_tell_time(mut l, s, p) }
+    let below = at(l, p.below())
+    liquid_bubbles(mut l, s, p, below)
+}
+
+// ---------------------------------------------------------------- bubble columns
+
+fn column_enters(b: Blocks, s: u32) -> bool { b.kind(s) == K_BUBBLE_COLUMN || b.kind(s) == K_LIQUID && is_water_source(b.fluid(s)) }
+
+/// `BubbleColumnBlock.updateColumn`.
+fn column_update<W: World>(mut l: Level<W>, p: Pos, below: u32) {
+    let here = at(l, p)
+    if !column_enters(l.b, here) { return }
+    let column = if l.b.kind(below) == K_BUBBLE_COLUMN {
+        below
+    } else if l.b.tag(below, T_ENABLES_BUBBLE_COLUMN_PUSH_UP) {
+        l.b.with(l.b.dflt(B_BUBBLE_COLUMN), P_DRAG, false)
+    } else if l.b.tag(below, T_ENABLES_BUBBLE_COLUMN_DRAG_DOWN) {
+        l.b.with(l.b.dflt(B_BUBBLE_COLUMN), P_DRAG, true)
+    } else if l.b.kind(here) == K_BUBBLE_COLUMN {
+        l.b.dflt(B_WATER)
+    } else {
+        here
+    }
+    let _ = set_block(mut l, p, column, UPDATE_CLIENTS)
+    let q = p.above()
+    while column_enters(l.b, at(l, q)) {
+        if !set_block(mut l, q, column, UPDATE_CLIENTS) { return }
+        q = q.above()
+    }
+}
+
+fn bubble_shape<W: World>(mut l: Level<W>, s: u32, p: Pos, d: u8, near: u32) -> u32 {
+    l.w.schedule_fluid(p, FLUID_WATER, 5)
+    if !can_survive(l, s, p) || d == DOWN || d == UP && l.b.kind(near) != K_BUBBLE_COLUMN && column_enters(l.b, near) { soon(mut l, s, p, 5) }
+    s
+}
+
+// ---------------------------------------------------------------- buckets
+
+/// `LiquidBlockContainer.placeLiquid`: fluid `f` goes into a block that can hold it.
+pub fn place_liquid<W: World>(mut l: Level<W>, p: Pos, s: u32, f: u8) -> bool {
+    if !l.b.has(s, P_WATERLOGGED) || l.b.flag(s, P_WATERLOGGED) || !is_water_source(f) { return false }
+    let k = l.b.kind(s)
+    if k == K_SLAB && l.b.ix(s, P_TYPE) == 2 { return false }
+    let wet = l.b.with(s, P_WATERLOGGED, true)
+    if k == K_CANDLE && l.b.flag(s, P_LIT) {
+        candle_out(mut l, wet, p)
+        l.w.schedule_fluid(p, FLUID_WATER, 5)
+        return true
+    }
+    if k == K_CAMPFIRE {
+        if l.b.flag(s, P_LIT) {
+            World.sound(mut l.w, p, "entity.generic.extinguish_fire", 1.0f32, 1.0f32)
+            World.game_event(mut l.w, p, "block_change")
+        }
+        wet = l.b.with(wet, P_LIT, false)
+    }
+    let _ = set_now(mut l, p, wet)
+    l.w.schedule_fluid(p, FLUID_WATER, 5)
+    if k == K_DRIED_GHAST { World.sound(mut l.w, p, "block.dried_ghast.place_in_water", 1.0f32, 1.0f32) }
+    true
+}
+
+/// `AbstractCandleBlock.extinguish`.
+fn candle_out<W: World>(mut l: Level<W>, s: u32, p: Pos) {
+    let _ = set_block(mut l, p, l.b.with(s, P_LIT, false), 11)
+    World.sound(mut l.w, p, "block.candle.extinguish", 1.0f32, 1.0f32)
+    World.game_event(mut l.w, p, "block_change")
+}
+
+/// What an empty bucket took out of a block.
+@derive(Copy, Eq)
+pub enum Scooped {
+    /// Nothing.
+    None
+    /// Water.
+    Water
+    /// Lava.
+    Lava
+    /// Powder snow.
+    PowderSnow
+}
+
+/// `BucketPickup.pickupBlock`: takes the liquid out of a block. Barriers want a creative player.
+pub fn scoop<W: World>(mut l: Level<W>, p: Pos, creative: bool) -> Scooped {
+    let s = at(l, p)
+    match l.b.kind(s) {
+        K_LIQUID => {
+            if l.b.num(s, P_LEVEL) != 0 { return .None }
+            let water = l.b.of(s, B_WATER)
+            let _ = set_block(mut l, p, 0, 11)
+            if water { .Water } else { .Lava }
+        },
+        K_BUBBLE_COLUMN => {
+            let _ = set_block(mut l, p, 0, 11)
+            .Water
+        },
+        K_POWDER_SNOW => {
+            let _ = set_block(mut l, p, 0, 11)
+            World.level_event(mut l.w, 2001, p, s.to_i32())
+            .PowderSnow
+        },
+        _ => {
+            if !l.b.flag(s, P_WATERLOGGED) || l.b.kind(s) == K_BARRIER && !creative { return .None }
+            let _ = set_now(mut l, p, l.b.with(s, P_WATERLOGGED, false))
+            // The block is asked in its old, wet state.
+            if !can_survive(l, s, p) { let _ = destroy_block(mut l, p, true, UPDATE_LIMIT) }
+            .Water
+        },
+    }
+}

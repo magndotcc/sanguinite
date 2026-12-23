@@ -1,0 +1,238 @@
+// The advancements of a server (`Advancement`, `DisplayInfo`, `AdvancementRewards`), shared by its players.
+namespace mcadv
+
+/// What an advancement looks like (`AdvancementType`), by network id.
+@derive(Copy, Eq)
+pub enum Frame {
+    Task
+    Challenge
+    Goal
+}
+
+/// The frame's name in files and in translation keys.
+pub fn Frame.name(f: Frame) -> str { match f { .Task => "task", .Challenge => "challenge", .Goal => "goal" } }
+
+/// How an advancement is shown.
+pub struct Display {
+    pub icon: mcslot.ItemStack
+    pub title: mctext.Component
+    pub description: mctext.Component
+    /// Only roots have one, such as `minecraft:gui/advancements/backgrounds/stone`.
+    pub background: Option<str>
+    pub frame: Frame
+    pub toast: bool
+    /// Whether all players are told in the chat who made it.
+    pub announce: bool
+    pub hidden: bool
+}
+
+/// What a player gets for an advancement, in this order.
+pub struct Rewards {
+    /// Experience points.
+    pub experience: i32
+    /// Loot tables: an id, a tag with its `#`, a list, or tables in full, as `LootTable.LIST_CODEC` writes them.
+    pub loot: Option<mcnbt.Tag>
+    /// Ids of recipes to unlock.
+    pub recipes: Vec<str>
+    /// A function to run as the player, with a game master's rights and no output.
+    pub function: Option<str>
+}
+
+/// One advancement. Its criteria are `first..first + count` of the set's.
+pub struct Advancement {
+    pub id: str
+    /// The id of the one before it in the tree, which need not exist.
+    pub parent: Option<str>
+    pub display: Option<Display>
+    pub rewards: Rewards
+    pub first: u32
+    pub count: u32
+    pub telemetry: bool
+    // `Identifier.hashCode`.
+    hash: i32
+    // What a client is told about it, but for its place.
+    wire: (u64, u64)
+}
+
+/// One criterion.
+pub struct Criterion {
+    pub name: str
+    /// The advancement's place in the set.
+    pub advancement: u32
+    pub trigger: Trigger
+    // The spread `hashCode` of vanilla's key for the listener.
+    slot: u32
+}
+
+/// All advancements of a server, by the order of their files' ids.
+pub struct Advancements {
+    pub all: Vec<Advancement>
+    pub criteria: Vec<Criterion>
+    pub tree: Tree
+    // The advancements ordered by their ids, to find one.
+    sorted: Vec<u32>
+    // Groups of criteria, and for each advancement where its groups end.
+    groups: Lists
+    group_ends: Vec<u32>
+    // For each advancement its criteria in the order a `HashMap` has them for a player who starts with none.
+    orders: Lists
+    // For each trigger, whom it tells of a player who has nothing yet.
+    fresh: Vec<Listeners>
+    wires: std.bytes.Bytes
+    conditions: Conditions
+}
+
+// The conditions of all criteria, as the files have them with defaults put in. Only `Rules.load` wants them, so
+// a set from `start.dat` keeps their bytes as they are.
+struct Conditions {
+    // One for each criterion, or none at all when `bytes` has them.
+    tags: Vec<mcnbt.Tag>
+    bytes: std.bytes.Bytes
+    // Where each ends in `bytes`.
+    ends: Vec<u32>
+}
+
+fn Conditions.none() -> Conditions { Conditions { tags: [], bytes: std.bytes.Bytes.new(), ends: [] } }
+
+/// What `Advancements.build` takes for one advancement.
+pub struct Draft {
+    pub id: str
+    pub parent: Option<str> = .None
+    pub display: Option<Display> = .None
+    pub rewards: Rewards = Rewards.none()
+    /// Names with what they wait for, never empty.
+    pub criteria: Vec<(str, Trigger, mcnbt.Tag)>
+    /// Groups of names.
+    pub requirements: Vec<Vec<str>>
+    pub telemetry: bool = false
+}
+
+/// No reward.
+pub fn Rewards.none() -> Rewards { Rewards { experience: 0, loot: .None, recipes: [], function: .None } }
+
+/// The place of the advancement `id`.
+pub fn Advancements.find(s: Advancements, id: str) -> Option<u32> {
+    let low: u64 = 0
+    let high = s.sorted.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match std.text.cmp(s.all[s.sorted[mid]].id, id) { .Less => low = mid + 1, .Greater => high = mid, .Equal => return .Some(s.sorted[mid]) }
+    }
+    .None
+}
+
+/// How many groups of criteria advancement `a` has. It is done when each has a criterion that is.
+pub fn Advancements.group_count(s: Advancements, a: u32) -> u64 { s.group_ends[a].to_u64() - s.group_start(a) }
+
+priv fn Advancements.group_start(s: Advancements, a: u32) -> u64 { if a == 0 { 0 } else { s.group_ends[a - 1].to_u64() } }
+
+/// Group `i` of advancement `a`: places in the set's criteria.
+pub fn Advancements.group(s: Advancements, a: u32, i: u64) -> [u32] { s.groups.at(s.group_start(a) + i) }
+
+/// The place in the set of the criterion `name` of advancement `a`.
+pub fn Advancements.criterion(s: Advancements, a: u32, name: str) -> Option<u32> {
+    let first = s.all[a].first
+    for c in first..first + s.all[a].count { if s.criteria[c].name == name { return .Some(c) } }
+    .None
+}
+
+/// No advancements at all.
+pub fn Advancements.empty() -> Advancements {
+    let fresh: Vec<Listeners> = []
+    for _ in 0..TRIGGERS { fresh.push(Listeners.new()) }
+    Advancements { all: [], criteria: [], tree: Tree.new(0), sorted: [], groups: Lists.new(), group_ends: [], orders: Lists.new(), fresh, wires: std.bytes.Bytes.new(), conditions: Conditions.none() }
+}
+
+/// Puts a set together (`ServerAdvancementManager`): `drafts` in the order of their ids, each id once.
+/// A requirement that names no criterion is left out; the reader refuses such files. `regs` are the
+/// server's registries, which icons refer to.
+pub fn Advancements.build(move drafts: Vec<Draft>, regs: mcslot.Registries, mut logs: Vec<mcanvil.LogLine>) -> Advancements {
+    let s = Advancements.empty()
+    let wires = std.bytes.Bytes.new()
+    for d in move drafts {
+        let index = s.all.len().to_u32()
+        let first = s.criteria.len().to_u32()
+        let hash = id_hash(d.id)
+        for c in mut d.criteria {
+            let key = hash.wrapping_mul(31).wrapping_add(mccoll.string_hash(c.0))
+            s.criteria.push(Criterion { name: c.0.clone(), advancement: index, trigger: c.1, slot: spread(key) })
+            s.conditions.tags.push(std.mem.replace(mut c.2, .End))
+        }
+        let count = s.criteria.len().to_u32() - first
+        s.all.push(Advancement {
+            id: d.id.clone(), parent: d.parent.clone(), display: d.display.clone(), rewards: d.rewards.clone(), first, count
+            telemetry: d.telemetry, hash, wire: (0, 0)
+        })
+        for g in d.requirements {
+            let group: Vec<u32> = []
+            for name in g { if s.criterion(index, name) is .Some(c) { group.push(c) } }
+            s.groups.push(group.view_of())
+        }
+        s.group_ends.push(s.groups.len().to_u32())
+        let order = s.criteria_order(index, [])
+        s.orders.push(order.view_of())
+        let from = wires.len()
+        write_advancement(mut wires, s, index, regs)
+        s.all[index].wire = (from, wires.len())
+    }
+    s.wires = move wires
+    for a in 0..s.all.len() { s.sorted.push(a.to_u32()) }
+    let all: view Vec<Advancement> = s.all
+    s.sorted.sort_by({ a, b => std.text.cmp(all[a].id, all[b].id) })
+    s.tree = Tree.grow(s.all, mut logs)
+    s.tree.place(s.all)
+    for c in 0..s.criteria.len() {
+        let t = s.criteria[c].trigger.index()
+        s.fresh[t].items.push(c.to_u32())
+    }
+    for t in 0..TRIGGERS { s.fresh[t].arrange(s.criteria) }
+    s
+}
+
+/// `Identifier.hashCode` of a whole id.
+fn id_hash(id: str) -> i32 {
+    let i: u64 = 0
+    while i < id.len() && id.byte(i) != ':' { i += 1 }
+    if i == id.len() { return mccoll.identifier_hash("minecraft", id) }
+    mccoll.identifier_hash(id[..i], id[i + 1..])
+}
+
+/// How `HashMap` mixes a `hashCode`.
+@inline
+fn spread(h: i32) -> u32 {
+    let u = h.to_u32()
+    u ^ (u >> 16)
+}
+
+/// The criteria of advancement `a` in the order of a player's `HashMap`: made for those a file had, `loaded` in
+/// the order it had them, and then given all the others. Names in the file that aren't criteria are `none`.
+fn Advancements.criteria_order(s: Advancements, a: u32, loaded: Vec<LoadedName>) -> Vec<u32> {
+    // Vanilla collects what it read in a map, copies that, and drops what the advancement doesn't have.
+    let map: mccoll.HashMap<str, u32> = if loaded.is_empty() { mccoll.HashMap.new() } else { mccoll.HashMap.for_count(loaded.len()) }
+    if !loaded.is_empty() {
+        let read: mccoll.HashMap<str, u32> = mccoll.HashMap.new()
+        for l in loaded { let _ = read.insert(l.name.clone(), l.criterion) }
+        let c = read.cursor()
+        while read.advance(mut c) { let _ = map.insert(read.entries[c.at].key.clone(), read.entries[c.at].val) }
+        for l in loaded { if l.criterion == NONE { let _ = map.remove(l.name) } }
+    }
+    let names: mccoll.OpenMap<mccoll.ObjectKey<str>, u32> = mccoll.OpenMap.new()
+    for g in 0..s.group_count(a) { for c in s.group(a, g) { let _ = names.insert(mccoll.ObjectKey.of(s.criteria[c].name.clone()), c) } }
+    let n = names.cursor()
+    while names.advance(mut n) {
+        let c = names.vals[n.at]
+        if !map.contains(s.criteria[c].name) { let _ = map.insert(s.criteria[c].name.clone(), c) }
+    }
+    let out: Vec<u32> = Vec.with_capacity(map.len())
+    let c = map.cursor()
+    while map.advance(mut c) { out.push(map.entries[c.at].val) }
+    out
+}
+
+/// Stands for no criterion and no advancement.
+const NONE: u32 = 4294967295
+
+struct LoadedName {
+    name: str
+    criterion: u32
+}

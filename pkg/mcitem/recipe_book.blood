@@ -1,0 +1,293 @@
+// Ported from Calcite (MIT) and vanilla 26.4.1's ServerPlaceRecipe: filling a grid from the recipe book.
+namespace mcitem
+
+/// `StackedContents`: how many of each usable item there are, and the assignment of items to
+/// ingredients (a bipartite matching, item stacks taken `amount` at a time).
+struct Picker {
+    items: Vec<i32>
+    counts: Vec<i32>
+}
+
+fn Picker.add(mut p: Picker, item_id: i32, count: i32) {
+    for i in 0..p.items.len() {
+        if p.items[i] == item_id {
+            p.counts[i] += count
+            return
+        }
+    }
+    p.items.push(item_id)
+    p.counts.push(count)
+}
+
+/// `Inventory.isUsableForCrafting`: not damaged, enchanted or named.
+priv fn usable(g: ItemRules, s: mcslot.ItemStack) -> bool {
+    if s.is_empty() { return false }
+    if s.patch_ref().is_empty() { return true }
+    !is_damaged(g.items, s) && enchants_in(s, C_ENCHANTMENTS).is_empty() && !has_component(s, C_CUSTOM_NAME)
+}
+
+/// `RecipePicker.tryPick`: which item each ingredient gets when crafting `amount` at once.
+priv fn pick(p: Picker, accepts: Vec<Vec<bool>>, amount: i32) -> Option<Vec<i32>> {
+    let n = accepts.len()
+    let given: Vec<i32> = Vec.new()
+    for _ in 0..n { given.push(-1) }
+    if amount <= 0 { return .Some(given) }
+    let left = p.counts.clone()
+    let done: u64 = 0
+    loop {
+        let progress = false
+        for start in 0..p.items.len() {
+            if left[start] < amount { continue }
+            // Vanilla's depth-first search for an augmenting path from this item.
+            let seen_item: Vec<bool> = Vec.new()
+            for _ in 0..p.items.len() { seen_item.push(false) }
+            let seen_ing: Vec<bool> = Vec.new()
+            for _ in 0..n { seen_ing.push(false) }
+            seen_item[start] = true
+            let path: Vec<u64> = Vec.new()
+            path.push(start)
+            let found = false
+            while path.len() > 0 {
+                let size = path.len()
+                let tip = path[size - 1]
+                if (size & 1) == 1 {
+                    for k in 0..n {
+                        if !seen_ing[k] && accepts[k][tip] && given[k] != tip.to_i32() {
+                            seen_ing[k] = true
+                            path.push(k)
+                            break
+                        }
+                    }
+                } else {
+                    if given[tip] < 0 {
+                        found = true
+                        break
+                    }
+                    let holder = given[tip].to_u64()
+                    if !seen_item[holder] {
+                        seen_item[holder] = true
+                        path.push(holder)
+                    }
+                }
+                if path.len() == size { let _ = path.pop() ?? 0 }
+            }
+            if !found { continue }
+            left[start] -= amount
+            let at: u64 = 0
+            while at + 1 < path.len() {
+                given[path[at + 1]] = path[at].to_i32()
+                at += 2
+            }
+            done += 1
+            progress = true
+            break
+        }
+        if !progress { break }
+    }
+    if done == n { .Some(given) } else { .None }
+}
+
+/// `tryPickAll`: the most sets the items make.
+priv fn most_sets(p: Picker, accepts: Vec<Vec<bool>>) -> i32 {
+    let bound = 2147483647
+    for row in accepts {
+        let best = 0
+        for i in 0..row.len() {
+            if row[i] && p.counts[i] > best { best = p.counts[i] }
+        }
+        if best < bound { bound = best }
+    }
+    if bound == 2147483647 { return 0 }
+    let min = 0
+    let max = bound + 1
+    loop {
+        let mid = (min + max) / 2
+        if pick(p, accepts, mid) is .Some(_) {
+            if max - min <= 1 { return mid }
+            min = mid
+        } else {
+            max = mid
+        }
+    }
+}
+
+/// The grid cell of each placement entry (`PlaceRecipeHelper.placeRecipe`): shaped recipes smaller
+/// than the grid are centred. Vanilla's own loop, quirks included.
+priv fn grid_cells(grid_w: i32, grid_h: i32, w: i32, h: i32, entries: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    let index = 0
+    let y = 0
+    while y < grid_h {
+        let start = (grid_h.to_f32() / 2.0f32 - h.to_f32() / 2.0f32).floor().to_i32()
+        if h.to_f32() < grid_h.to_f32() / 2.0f32 && start > y {
+            index += grid_w
+            y += 1
+        }
+        for x in 0i32..grid_w {
+            if out.len() >= entries { return out }
+            let centred = w.to_f32() < grid_w.to_f32() / 2.0f32
+            let from = (grid_w.to_f32() / 2.0f32 - w.to_f32() / 2.0f32).floor().to_i32()
+            let total = if centred { from + w } else { w }
+            let fits = if centred { from <= x && x < from + w } else { x < w }
+            if fits {
+                out.push(index)
+            } else if total == x {
+                index += grid_w - x
+                break
+            }
+            index += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// `place_recipe`: fills the crafting grid or furnace with one more set of recipe `recipe`, or as
+/// many as fit. Sends a ghost recipe when the player lacks the items. The caller has checked the
+/// player knows the recipe.
+pub fn Menu.place_recipe(mut m: Menu, d: mcdata.Dataset, g: ItemRules, mut player: PlayerItems, recipe: u32, all: bool) {
+    let furnace = m.kind == .Furnace || m.kind == .BlastFurnace || m.kind == .Smoker
+    if !(m.kind is .Inventory || m.kind is .Crafting || furnace) { return }
+    if furnace { if cooking_takes(d, g.recipes, recipe, m.own[0]) is .None { return } }
+    else if !is_crafting_recipe(g.recipes, recipe) { return }
+    if g.recipes.get(recipe) is .Some(r) { if !placeable(r) { return } }
+    let place = recipe_placement(g.recipes, recipe) ?? return
+    m.lend(mut player)
+    m.placing = true
+    let ghost = fill_grid(d, g, mut m, recipe, place, all, furnace)
+    m.placing = false
+    if m.kind == .Crafting { m.craft_changed(d, g, .Some(recipe)) }
+    if ghost { m.out.push(.GhostRecipe { recipe }) }
+    m.lend(mut player)
+}
+
+/// `testClearGrid`: whether everything in the grid fits back into the inventory.
+priv fn grid_clears(g: ItemRules, m: Menu, from: i32, count: i32) -> bool {
+    let free: u64 = 0
+    for i in 0u64..36 { if m.p.cells[i].is_empty() { free += 1 } }
+    let used: Vec<mcslot.ItemStack> = Vec.new()
+    for i in from..from + count {
+        if !m.has_item(i) { continue }
+        let s = m.cell(i)
+        if m.p.cell_with_room(g.items, s) >= 0 { continue }
+        if used.len() > free { return false }
+        let joined = false
+        for u in 0..used.len() {
+            let max = max_stack_size(g.items, used[u])
+            if used[u].item_id == s.item_id && used[u].count != max && used[u].count + s.count <= max {
+                used[u].count += s.count
+                joined = true
+                break
+            }
+        }
+        if joined { continue }
+        if used.len() >= free { return false }
+        used.push(s.to_owned())
+    }
+    true
+}
+
+/// Puts the grid's stacks back into the inventory and empties it (`clearGrid`).
+priv fn clear_grid(d: mcdata.Dataset, g: ItemRules, mut m: Menu, slots: Vec<i32>, furnace: bool) {
+    for i in slots {
+        let s = m.cell(i).to_owned()
+        // A stack that had to be dropped stays in the grid until everything is cleared, and shows
+        // in the results sent meanwhile.
+        let dropped = m.put_back(g, s, false)
+        m.slot_set(d, g, i, dropped)
+    }
+    if furnace {
+        for i in slots { m.slot_set(d, g, i, mcslot.ItemStack.empty()) }
+    } else {
+        m.result[0] = mcslot.ItemStack.empty()
+        for i in 0..m.own.len() { m.own[i] = mcslot.ItemStack.empty() }
+    }
+}
+
+/// Does the placing; true when the client should show a ghost recipe instead.
+priv fn fill_grid(d: mcdata.Dataset, g: ItemRules, mut m: Menu, recipe: u32, place: Placement, all: bool, furnace: bool) -> bool {
+    let first = if furnace { 0i32 } else { 1i32 }
+    let cells = if furnace { 1i32 } else { m.own.len().to_i32() }
+    if !m.p.creative && !grid_clears(g, m, first, cells) { return false }
+    let stock = Picker { items: Vec.new(), counts: Vec.new() }
+    for i in 0u64..36 {
+        if usable(g, m.p.cells[i]) { stock.add(m.p.cells[i].item_id, limited(g, m.p.cells[i])) }
+    }
+    for i in 0..m.own.len() {
+        let s = m.own[i]
+        // Furnaces count every stack they hold, crafting grids only usable ones.
+        if !s.is_empty() && (furnace || usable(g, s)) { stock.add(s.item_id, limited(g, s)) }
+    }
+    let accepts: Vec<Vec<bool>> = Vec.new()
+    for ing in place.ingredients {
+        let row: Vec<bool> = Vec.new()
+        for id in stock.items { row.push(ing.contains(d, false, id)) }
+        accepts.push(move row)
+    }
+    let clear: Vec<i32> = Vec.new()
+    for i in first..first + cells { clear.push(i) }
+    if furnace { clear.push(2) }
+    if pick(stock, accepts, 1) is .None {
+        clear_grid(d, g, mut m, clear, furnace)
+        return true
+    }
+    let placed = if furnace { cooking_takes(d, g.recipes, recipe, m.own[0]) ?? false }
+        else { crafting_matches_recipe(d, g.items, g.recipes, recipe, m.grid_input()) }
+    let most = most_sets(stock, accepts)
+    let smallest = 2147483647
+    for i in first..first + cells {
+        if !m.has_item(i) { continue }
+        let max = max_stack_size(g.items, m.cell(i))
+        if placed && (if most < max { most } else { max }) < m.cell(i).count + 1 { return false }
+        if m.cell(i).count < smallest { smallest = m.cell(i).count }
+    }
+    let amount = if all { most } else if !placed { 1 } else if smallest == 2147483647 { smallest } else { smallest + 1 }
+    let given = pick(stock, accepts, amount) ?? return false
+    let capped = amount
+    for k in given {
+        let max = max_stack_size(g.items, mcslot.ItemStack.new(stock.items[k.to_u64()], 1))
+        if max < capped { capped = max }
+    }
+    if capped != amount { given = pick(stock, accepts, capped) ?? return false }
+    clear_grid(d, g, mut m, clear, furnace)
+    let grid = if furnace { 1 } else { m.grid_width() }
+    let (w, h) = recipe_size(g.recipes, recipe, grid)
+    let at = grid_cells(grid, grid, w, h, place.slots.len())
+    for k in 0..at.len() {
+        let ing = place.slots[k]
+        if ing < 0 || at[k] >= cells { continue }
+        let item = stock.items[given[ing.to_u64()].to_u64()]
+        let left = capped
+        while left > 0 {
+            let n = move_item(d, g, mut m, first + at[k], item, left)
+            if n < 0 { break }
+            left = n
+        }
+    }
+    false
+}
+
+priv fn limited(g: ItemRules, s: mcslot.ItemStack) -> i32 {
+    let max = max_stack_size(g.items, s)
+    if s.count < max { s.count } else { max }
+}
+
+/// `moveItemToGrid`: one stack's worth; -1 when the inventory has no more.
+priv fn move_item(d: mcdata.Dataset, g: ItemRules, mut m: Menu, slot: i32, item: i32, count: i32) -> i32 {
+    let from: i64 = -1
+    for i in 0u64..36 {
+        let s = m.p.cells[i]
+        if s.item_id == item && usable(g, s) && (!m.has_item(slot) || same_item_components(m.cell(slot), s)) {
+            from = i.to_i64()
+            break
+        }
+    }
+    if from < 0 { return -1 }
+    let c = from.to_u64()
+    let have = m.p.cells[c].count
+    let n = if count < have { count } else { have }
+    let part = copy_with_count(m.p.cells[c], n)
+    grow_stack(mut m.p.cells[c], -n)
+    if m.has_item(slot) { m.set_count(slot, m.cell(slot).count + n) } else { m.slot_set(d, g, slot, part) }
+    count - n
+}

@@ -1,0 +1,195 @@
+// Text that depends on the world, `ComponentUtils.resolve`: selectors, scores and NBT become plain text.
+namespace mcexec
+
+priv const DEEPEST: u64 = 100
+priv const MOST_NBT: u64 = 65536
+
+/// Whether any part of a text needs the world.
+priv fn needs_world(c: mctext.Component) -> bool {
+    let own = match c.contents {
+        .Selector(_) | .Score(_) | .Nbt(_) => true,
+        .Translatable(t) => {
+            let any = false
+            for a in t.args { if a is .Text(x) { any = any || needs_world(x) } }
+            any
+        },
+        .Object(o) => if o.fallback is .Some(f) { needs_world(f.view()) } else { false },
+        _ => false,
+    }
+    if own { return true }
+    if c.style.hover_event is .Some(h) { if h is .ShowText(x) { if needs_world(x.view()) { return true } } }
+    for x in c.extra { if needs_world(x) { return true } }
+    false
+}
+
+/// A text for one reader: `who` is whose score `*` means, or `NOBODY`.
+fn State.resolve<W: World + Reading>(mut st: State, mut w: W, src: Source, who: u64, c: mctext.Component) -> mctext.Component fails { Fail } {
+    if !needs_world(c) { return c.clone() }
+    let read: u64 = 0
+    st.part(mut w, src, who, c, 0, mut read)?
+}
+
+/// `ComponentArgument.getResolvedComponent`: argument `i`, whose `*` is the source's entity.
+fn State.text<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage, i: u64) -> mctext.Component fails { Fail } {
+    if c.args[i].value is .Component(t) { return st.resolve(mut w, src, src.entity, t)? }
+    mctext.Component.empty()
+}
+
+priv fn State.part<W: World + Reading>(mut st: State, mut w: W, src: Source, who: u64, c: mctext.Component, depth: u64, mut read: u64) -> mctext.Component fails { Fail } {
+    if depth > DEEPEST { return c.clone() }
+    let out = st.contents(mut w, src, who, c.contents, depth + 1, mut read)?
+    for x in c.extra { out.extra.push(st.part(mut w, src, who, x, depth + 1, mut read)?) }
+    let style = c.style.clone()
+    let shown: Option<mctext.Component> = .None
+    if style.hover_event is .Some(h) { if h is .ShowText(x) { shown = .Some(st.part(mut w, src, who, x.view(), depth + 1, mut read)?) } }
+    if move shown is .Some(text) { style.hover_event = .Some(.ShowText(Box.new(move text))) }
+    out.style = style.apply_to(out.style)
+    out
+}
+
+priv fn State.optional<W: World + Reading>(mut st: State, mut w: W, src: Source, who: u64, c: Option<Box<mctext.Component>>, depth: u64, mut read: u64) -> Option<mctext.Component> fails { Fail } {
+    let .Some(x) = c else { return .None }
+    .Some(st.part(mut w, src, who, x.view(), depth, mut read)?)
+}
+
+/// `formatList` with a separator.
+priv fn list_with(move parts: Vec<mctext.Component>, separator: mctext.Component) -> mctext.Component {
+    if parts.len() == 1 { return parts[0].clone() }
+    let out = mctext.Component.empty()
+    for i in 0..parts.len() {
+        if i > 0 { out.extra.push(separator.clone()) }
+        out.extra.push(parts[i].clone())
+    }
+    out
+}
+
+/// Those a selector written in a text finds.
+priv fn State.found_by<W: World + Reading>(mut st: State, mut w: W, src: Source, pattern: str) -> Option<Vec<u64>> fails { Fail } {
+    let r = mccommand.Reader.new(pattern)
+    let .Ok(s) = mccommand.parse_entity_selector(mut r) else { return .None }
+    if r.has() { return .None }
+    let out: Vec<u64> = []
+    Pick.of(s, w).find(src, st.scores, mut w, false, mut out)?
+    .Some(out)
+}
+
+/// `EntitySelector.joinNames`.
+fn State.names_of<W: World + Reading>(st: State, w: W, found: [u64]) -> mctext.Component {
+    let names: Vec<mctext.Component> = []
+    for e in found { names.push(st.scores.entity_text(w, e)) }
+    joined(move names)
+}
+
+priv fn State.contents<W: World + Reading>(mut st: State, mut w: W, src: Source, who: u64, c: mctext.Contents, depth: u64, mut read: u64) -> mctext.Component fails { Fail } {
+    match c {
+        .Text(_) | .Keybind(_) => mctext.Component { contents: c.clone(), style: mctext.Style {}, extra: [] },
+        .Translatable(t) => {
+            let made = t.clone()
+            made.args = []
+            for a in t.args {
+                if a is .Text(x) { made.args.push(.Text(st.part(mut w, src, who, x, depth, mut read)?)) } else { made.args.push(a.clone()) }
+            }
+            mctext.Component { contents: .Translatable(move made), style: mctext.Style {}, extra: [] }
+        },
+        .Object(o) => {
+            let made = o.clone()
+            if st.optional(mut w, src, who, o.fallback, depth, mut read)? is .Some(f) { made.fallback = .Some(Box.new(f)) }
+            mctext.Component { contents: .Object(move made), style: mctext.Style {}, extra: [] }
+        },
+        .Selector(s) => {
+            let separator = st.optional(mut w, src, who, s.separator, depth, mut read)? ?? mctext.Component.literal(", ").color_named("gray")
+            let found = st.found_by(mut w, src, s.pattern)? ?? []
+            let names: Vec<mctext.Component> = []
+            for e in found { names.push(st.scores.entity_text(w, e)) }
+            list_with(move names, separator)
+        },
+        .Score(s) => st.score_text(mut w, src, who, s)?,
+        .Nbt(n) => st.nbt_text(mut w, src, who, n, depth, mut read)?,
+    }
+}
+
+/// `ScoreContents.resolve`.
+priv fn State.score_text<W: World + Reading>(mut st: State, mut w: W, src: Source, who: u64, s: mctext.Score) -> mctext.Component fails { Fail } {
+    let holder: Option<u32> = .None
+    let found = st.found_by(mut w, src, s.name)? ?? []
+    if found.len() > 1 { fail failed("argument.entity.toomany") }
+    if found.len() == 1 { holder = st.scores.holder_of_entity(w, found[0]) }
+    else if s.name == "*" && who != NOBODY { holder = st.scores.holder_of_entity(w, who) }
+    else { holder = st.scores.holder(s.name) }
+    let .Some(h) = holder else { return mctext.Component.empty() }
+    let .Some(o) = st.scores.objective(s.objective) else { return mctext.Component.empty() }
+    let .Some(v) = st.scores.score(h, o) else { return mctext.Component.empty() }
+    st.scores.shown_number(h, o, v)
+}
+
+/// `formatValue`: the score as its format, or the objective's, shows it.
+fn Scoreboard.shown_number(b: Scoreboard, holder: u32, objective: u32, v: i32) -> mctext.Component {
+    for pair in b.holders[holder].scores {
+        if pair.0 != objective { continue }
+        if pair.1.look is .Some(look) { if look.view().format is .Some(f) { return format_number(f, v) } }
+    }
+    if b.objectives[objective].about.format is .Some(f) { return format_number(f, v) }
+    mctext.Component.literal("$v")
+}
+
+priv fn format_number(f: mcanvil.SavedNumberFormat, v: i32) -> mctext.Component {
+    match f {
+        .Blank => mctext.Component.empty(),
+        .Fixed(c) => c.clone(),
+        .Styled(s) => mctext.Component.literal("$v").styled(s.clone()),
+    }
+}
+
+/// `NbtContents.resolve`.
+priv fn State.nbt_text<W: World + Reading>(mut st: State, mut w: W, src: Source, who: u64, n: mctext.NbtText, depth: u64, mut read: u64) -> mctext.Component fails { Fail } {
+    if read > MOST_NBT { return mctext.Component.empty() }
+    read += 1
+    let sources: Vec<mcnbt.Tag> = []
+    match n.source {
+        .Entity(pattern) => for e in st.found_by(mut w, src, pattern)? ?? [] { sources.push(World.entity_data(w, e)) },
+        .Block(text) => {
+            let r = mccommand.Reader.new(text)
+            if mccommand.parse_block_pos(mut r) is .Ok(c) {
+                let (x, y, z) = src.point(w, c)
+                let p = block_at(x, y, z)
+                if World.has_chunk(w, src.dim, p.x, p.z) { if World.tile_data(w, src.dim, p.x, p.y, p.z) is .Some(t) { sources.push(t) } }
+            }
+        },
+        .Storage(id) => sources.push(st.look(w, .Storage, id, { t => t.clone() })),
+    }
+    let found: Vec<mcnbt.Tag> = []
+    if NbtPath.parse(n.path) is .Some(path) {
+        for t in sources { if (try path.get(t)) is .Ok(tags) { for x in tags { found.push(x.clone()) } } }
+    }
+    let separator = st.optional(mut w, src, who, n.separator, depth, mut read)? ?? mctext.Component.literal(", ")
+    let out: Option<mctext.Component> = .None
+    for t in found {
+        let shown: Option<mctext.Component> = .None
+        if n.interpret {
+            if Reading.read_text(w, t) is .Some(c) { if (try st.part(mut w, src, who, c, depth, mut read)) is .Ok(x) { shown = .Some(x.clone()) } }
+        } else { shown = .Some(if n.plain { plain_tag(t) } else { pretty_tag(t) }) }
+        let .Some(x) = shown else { continue }
+        out = match move out {
+            .None => .Some(x),
+            .Some(all) => .Some(all.append(separator.clone()).append(x)),
+        }
+    }
+    move out ?? mctext.Component.empty()
+}
+
+/// `MessageArgument.getMessage`: a message with its selectors as names.
+fn State.message<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage, i: u64) -> mctext.Component fails { Fail } {
+    let .Message(text, parts) = c.args[i].value else { return mctext.Component.empty() }
+    if parts.is_empty() || src.level < 2 { return mctext.Component.literal(text) }
+    let out = mctext.Component.literal(text[..parts[0].start].clone())
+    let at = parts[0].start
+    for p in parts {
+        st.picked.clear()
+        p.pick.find(src, st.scores, mut w, false, mut st.picked)?
+        if at < p.start { out.extra.push(mctext.Component.literal(text[at..p.start].clone())) }
+        out.extra.push(st.names_of(w, st.picked))
+        at = p.end
+    }
+    if at < text.len() { out.extra.push(mctext.Component.literal(text[at..].clone())) }
+    out
+}

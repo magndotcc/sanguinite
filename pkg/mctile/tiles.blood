@@ -1,0 +1,394 @@
+// All block entities of a level, and which of them have something to do.
+//
+// Vanilla ticks every block entity every tick, in the order they were added. Here one that would do nothing until
+// something about it changes goes to sleep, and costs nothing. Waking one for no reason is always harmless: its tick then
+// does what vanilla's does, nothing. So everything that may matter wakes it: its own items and state, its neighbours', and
+// `disturb`.
+namespace mctile
+
+const NO_TICKER: u32 = 0xffff_ffff
+/// The half of a double chest that somebody watches the other half of.
+const WATCHED_PARTNER: u8 = 64
+const WHEEL: u64 = 128
+
+struct Cell {
+    e: BlockEntity
+    /// Its place in the order of ticking.
+    ticker: u32
+    /// Directions in which a sleeping neighbour waits for its items to change.
+    watched: u8
+    live: bool
+}
+
+/// The block entities of a level.
+pub struct Tiles {
+    facts: Facts
+    cells: Vec<Cell>
+    free: Vec<u32>
+    index: std.SecureMap<i64, u32>
+    /// The tickers in the order vanilla ticks them: indexes of `cells`.
+    order: Vec<u32>
+    gaps: u64
+    /// Which tickers are awake, and which words of that are not 0.
+    awake: Vec<u64>
+    words: Vec<u64>
+    /// Tickers that set an alarm, by the last digits of the game time.
+    wheel: Vec<Vec<u32>>
+    /// The ticker at work; `NO_TICKER` between ticks.
+    current: u32
+    /// Room for `Level.items_above`.
+    found: Vec<u64>
+    /// The slots of an entity with a container while a hopper works on it.
+    cargo: Vec<mcslot.ItemStack>
+}
+
+/// No block entities. `key` keeps players from choosing positions that make lookups slow; make a random one.
+pub fn Tiles.new(d: mcdata.Dataset, key: std.crypto.SipKey) -> Tiles { Tiles.empty(Facts.new(d), key) }
+
+/// The same with tables made before, for a server's other levels.
+pub fn Tiles.empty(move facts: Facts, key: std.crypto.SipKey) -> Tiles {
+    let wheel: Vec<Vec<u32>> = []
+    for _ in 0..WHEEL { wheel.push([]) }
+    Tiles {
+        facts: move facts, cells: [], free: [], index: std.SecureMap.with_key(key), order: [], gaps: 0, awake: [], words: [],
+        wheel: move wheel, current: NO_TICKER, found: [], cargo: [],
+    }
+}
+
+/// How many there are.
+pub fn Tiles.len(t: Tiles) -> u64 { t.index.len() }
+
+/// How many of them do something in the next tick.
+@overflow(wrap)
+pub fn Tiles.awake_count(t: Tiles) -> u64 {
+    let n: u64 = 0
+    for w in t.awake { n += w.popcount() }
+    n
+}
+
+fn Tiles.find(t: Tiles, p: Pos) -> Option<u32> {
+    let i = t.index.get_cloned(p.packed())?
+    if t.cells[i.to_u64()].e.pos == p { .Some(i) } else { .None }
+}
+
+/// The block entity here.
+pub fn Tiles.get(t: Tiles, p: Pos) -> Option<view BlockEntity> {
+    match t.find(p) {
+        .Some(i) => .Some(t.cells[i.to_u64()].e),
+        .None => .None,
+    }
+}
+
+/// Adds a block entity; one already there is replaced. It ticks from the next tick on.
+pub fn Tiles.add(mut t: Tiles, move e: BlockEntity) {
+    let _ = t.remove(e.pos)
+    let pos = e.pos
+    let i = t.free.pop() ?? t.cells.len().to_u32()
+    let cell = Cell { e: move e, ticker: NO_TICKER, watched: 0, live: true }
+    if i.to_u64() < t.cells.len() { t.cells[i.to_u64()] = move cell } else { t.cells.push(move cell) }
+    t.index.insert(pos.packed(), i)
+    t.settle(i)
+    t.stir(pos)
+}
+
+/// Adds the block entities of a chunk in the order vanilla does: that of its `HashMap` of positions.
+pub fn Tiles.add_chunk(mut t: Tiles, move list: Vec<BlockEntity>) {
+    let map: mccoll.HashMap<Pos, u32> = mccoll.HashMap.new()
+    for i in 0..list.len() { let _ = map.insert(list[i].pos, i.to_u32()) }
+    let c = map.cursor()
+    let waiting: Vec<Option<BlockEntity>> = []
+    for e in move list { waiting.push(.Some(move e)) }
+    while map.advance(mut c) {
+        if move std.mem.take(mut waiting[map.entries[c.at].val.to_u64()]) is .Some(e) { t.add(move e) }
+    }
+}
+
+/// Takes a block entity out.
+pub fn Tiles.remove(mut t: Tiles, p: Pos) -> Option<BlockEntity> {
+    let i = t.find(p)?
+    let _ = t.index.remove(p.packed())
+    t.drop_ticker(i)
+    t.stir(p)
+    t.cells[i.to_u64()].live = false
+    t.cells[i.to_u64()].watched = 0
+    t.free.push(i)
+    .Some(std.mem.replace(mut t.cells[i.to_u64()].e, BlockEntity.nothing()))
+}
+
+/// What is left in a place without a block entity.
+fn BlockEntity.nothing() -> BlockEntity {
+    BlockEntity { kind: .Chest, state: 0, pos: Pos { x: 0, y: 0, z: 0 }, items: [], extra: .None, data: .Plain }
+}
+
+/// Changes a block entity from outside: `change` gets it, and whatever it does is seen. The caller tells comparators.
+pub fn Tiles.edit(mut t: Tiles, p: Pos, change: (mut BlockEntity) -> ()) -> bool {
+    let .Some(i) = t.find(p) else { return false }
+    change(mut t.cells[i.to_u64()].e)
+    if t.cells[i.to_u64()].e.data is .Furnace(x) { if x.view().known { t.forget_recipe(i) } }
+    t.touch(i)
+    true
+}
+
+/// The block under a block entity has another state now (`BlockEntity.setBlockState`, `updateBlockEntityTicker`).
+pub fn Tiles.state_changed(mut t: Tiles, p: Pos, state: u32) {
+    if t.find(p) is .Some(i) {
+        t.cells[i.to_u64()].e.state = state
+        t.settle(i)
+        t.touch(i)
+    } else {
+        t.stir(p)
+    }
+}
+
+/// Something about this block changed that block entities beside it may care about. See `Level.disturbs`.
+pub fn Tiles.disturb(mut t: Tiles, p: Pos) {
+    if t.find(p) is .Some(i) { t.wake(i) }
+    t.stir(p)
+}
+
+/// Recipes, tags or loot tables were loaded anew: what was remembered of them is forgotten.
+pub fn Tiles.reloaded(mut t: Tiles) {
+    for i in 0..t.cells.len() {
+        if !t.cells[i].live { continue }
+        t.forget_recipe(i.to_u32())
+        t.wake(i.to_u32())
+    }
+}
+
+/// The difficulty or a game rule changed: spawners, vaults and the like look again.
+pub fn Tiles.rules_changed(mut t: Tiles) { for i in 0..t.cells.len() { if t.cells[i].live { t.wake(i.to_u32()) } } }
+
+/// Wakes the block entities around a block.
+fn Tiles.stir(mut t: Tiles, p: Pos) {
+    for dir in 0u8..6 { if t.find(p.step(dir, 1)) is .Some(i) { t.wake(i) } }
+}
+
+// ---------- tickers ----------
+
+/// Whether vanilla's block gives this state's block entity a ticker on a server (`EntityBlock.getTicker`).
+fn has_ticker(kind: Kind, bits: u16) -> bool {
+    match kind {
+        .Furnace | .Smoker | .BlastFurnace | .BrewingStand | .Hopper | .Campfire | .Crafter => true,
+        .Beacon | .Conduit | .Bell | .ShulkerBox | .Sign | .HangingSign | .EndGateway | .Piston | .DaylightDetector => true,
+        .SculkSensor | .CalibratedSculkSensor | .SculkShrieker | .SculkCatalyst | .Beehive | .MobSpawner | .TrialSpawner | .Vault => true,
+        .Jukebox => (bits & (ON | ALSO)) != 0,
+        .CreakingHeart => (bits & ALSO) == 0,
+        .PotentSulfur => (bits >> 8) != 0,
+        _ => false,
+    }
+}
+
+/// Gives it a ticker or takes it away, as its state asks. One it has keeps its place.
+fn Tiles.settle(mut t: Tiles, i: u32) {
+    let c = i.to_u64()
+    if has_ticker(t.cells[c].e.kind, t.facts.bits_of(t.cells[c].e.state)) {
+        if t.cells[c].ticker == NO_TICKER {
+            let at = t.order.len()
+            t.order.push(i)
+            if at / 64 >= t.awake.len() { t.awake.push(0) }
+            if at / 4096 >= t.words.len() { t.words.push(0) }
+            t.cells[c].ticker = at.to_u32()
+        }
+        t.wake(i)
+    } else {
+        t.drop_ticker(i)
+    }
+}
+
+@overflow(wrap)
+fn Tiles.drop_ticker(mut t: Tiles, i: u32) {
+    let at = t.cells[i.to_u64()].ticker
+    if at == NO_TICKER { return }
+    t.sleep(at)
+    t.order[at.to_u64()] = NO_TICKER
+    t.gaps += 1
+    t.cells[i.to_u64()].ticker = NO_TICKER
+}
+
+fn Tiles.wake(mut t: Tiles, i: u32) {
+    let at = t.cells[i.to_u64()].ticker.to_u64()
+    if at == NO_TICKER.to_u64() { return }
+    t.awake[at / 64] |= 1u64 << (at % 64)
+    t.words[at / 4096] |= 1u64 << (at / 64 % 64)
+}
+
+fn Tiles.sleep(mut t: Tiles, ticker: u32) {
+    let at = ticker.to_u64()
+    t.awake[at / 64] &= ~(1u64 << (at % 64))
+    if t.awake[at / 64] == 0 { t.words[at / 4096] &= ~(1u64 << (at / 64 % 64)) }
+}
+
+/// Wakes it at a game time less than `WHEEL` ticks away.
+fn Tiles.alarm(mut t: Tiles, i: u32, time: i64) { t.wheel[(time & 127).to_u64()].push(i) }
+
+/// Its own items or data changed: it wakes, and so does who waits for that.
+fn Tiles.touch(mut t: Tiles, i: u32) {
+    t.wake(i)
+    let c = i.to_u64()
+    let watched = t.cells[c].watched
+    if watched == 0 { return }
+    t.cells[c].watched = 0
+    let p = t.cells[c].e.pos
+    for dir in 0u8..6 {
+        if (watched >> dir) & 1 == 1 { if t.find(p.step(dir, 1)) is .Some(w) { t.wake(w) } }
+    }
+    if (watched & WATCHED_PARTNER) != 0 { if t.partner(i) is .Some(other) { t.touch(other) } }
+}
+
+/// The next awake ticker from `from` on, below `end`.
+@overflow(wrap)
+fn Tiles.next_awake(t: Tiles, from: u64, end: u64) -> u64 {
+    let word = from / 64
+    if from >= end { return end }
+    let bits = t.awake[word] >> (from % 64)
+    if bits != 0 { return from + bits.trailing_zeros() }
+    word += 1
+    while word < t.awake.len() {
+        let some = t.words[word / 64] >> (word % 64)
+        if some == 0 {
+            word = (word / 64 + 1) * 64
+            continue
+        }
+        word += some.trailing_zeros()
+        return word * 64 + t.awake[word].trailing_zeros()
+    }
+    end
+}
+
+/// Closes the gaps that removed tickers left.
+@overflow(wrap)
+fn Tiles.compact(mut t: Tiles) {
+    let n: u64 = 0
+    for at in 0..t.order.len() {
+        let i = t.order[at]
+        if i == NO_TICKER { continue }
+        let on = (t.awake[at / 64] >> (at % 64)) & 1 == 1
+        if n != at {
+            t.sleep(at.to_u32())
+            t.order[n] = i
+            t.cells[i.to_u64()].ticker = n.to_u32()
+            if on { t.wake(i) }
+        }
+        n += 1
+    }
+    t.order.truncate(n)
+    t.gaps = 0
+}
+
+/// Ticks all block entities of a level once (`Level.tickBlockEntities`).
+pub fn tick_tiles<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles) {
+    Level.swap_tiles(mut l, mut spare)
+    tick_awake(mut l, d, mut spare)
+    Level.swap_tiles(mut l, mut spare)
+}
+
+@overflow(wrap)
+fn tick_awake<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles) {
+    if t.gaps > 64 && t.gaps * 2 > t.order.len() { t.compact() }
+    let now = Level.time(l)
+    let bell = (now & 127).to_u64()
+    if t.wheel[bell].len() > 0 {
+        let due = std.mem.take(mut t.wheel[bell])
+        for i in due { if t.cells[i.to_u64()].live { t.wake(i) } }
+        due.clear()
+        if t.wheel[bell].is_empty() { t.wheel[bell] = move due }
+    }
+    // Those added from here on wait for the next tick.
+    let end = t.order.len()
+    let at = t.next_awake(0, end)
+    while at < end {
+        let i = t.order[at]
+        t.current = at.to_u32()
+        if Level.ticking(l, t.cells[i.to_u64()].e.pos) {
+            // What it wakes itself for while it ticks counts for the next tick.
+            t.sleep(at.to_u32())
+            if !tick_one(mut l, d, mut t, i) && t.cells[i.to_u64()].ticker == at.to_u32() { t.wake(i) }
+        }
+        at = t.next_awake(at + 1, end)
+    }
+    t.current = NO_TICKER
+}
+
+/// Ticks one. True when it may sleep.
+fn tick_one<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let c = i.to_u64()
+    match t.cells[c].e.kind {
+        .Hopper => tick_hopper(mut l, d, mut t, i),
+        .Furnace | .Smoker | .BlastFurnace => tick_furnace(mut l, d, mut t, i),
+        .Campfire => tick_campfire(mut l, d, mut t, i),
+        .BrewingStand => tick_brewing(mut l, d, mut t, i),
+        .Crafter => tick_crafter(mut l, d, mut t, i),
+        .Jukebox => tick_jukebox(mut l, d, mut t, i),
+        .Beacon => tick_beacon(mut l, d, mut t, i),
+        .Conduit => tick_conduit(mut l, d, mut t, i),
+        .Bell => tick_bell(mut l, mut t, i),
+        .ShulkerBox => tick_shulker(mut l, mut t, i),
+        .Sign | .HangingSign => tick_sign(mut l, mut t, i),
+        .EndGateway => tick_gateway(mut l, mut t, i),
+        .PotentSulfur => tick_sulfur(mut l, d, mut t, i),
+        .SculkSensor | .CalibratedSculkSensor | .SculkShrieker => tick_sensor(mut l, d, mut t, i),
+        .SculkCatalyst => tick_catalyst(mut l, d, mut t, i),
+        .Beehive => tick_hive(mut l, d, mut t, i),
+        .MobSpawner => tick_spawner(mut l, mut t, i),
+        .TrialSpawner => tick_trial(mut l, d, mut t, i),
+        .Vault => tick_vault(mut l, d, mut t, i),
+        .CreakingHeart => tick_heart(mut l, d, mut t, i),
+        .Piston => tick_moving(mut l, mut t, i),
+        .DaylightDetector => tick_daylight(mut l, mut t, i),
+        _ => true,
+    }
+}
+
+// ---------- calls that may look at block entities ----------
+
+fn tell_state<L: Level>(mut l: L, mut t: Tiles, p: Pos, state: u32, flags: u32) -> bool {
+    Level.swap_tiles(mut l, mut t)
+    let done = Level.set_state(mut l, p, state, flags)
+    Level.swap_tiles(mut l, mut t)
+    done
+}
+
+fn tell_changed<L: Level>(mut l: L, mut t: Tiles, p: Pos, state: u32) {
+    Level.swap_tiles(mut l, mut t)
+    Level.changed(mut l, p, state)
+    Level.swap_tiles(mut l, mut t)
+}
+
+fn tell_event<L: Level>(mut l: L, mut t: Tiles, p: Pos, name: str, state: u32) {
+    Level.swap_tiles(mut l, mut t)
+    Level.game_event(mut l, p, name, state)
+    Level.swap_tiles(mut l, mut t)
+}
+
+/// Whether the cell still holds the block entity of this place, after a call that may have removed it.
+fn Tiles.holds(t: Tiles, i: u32, p: Pos) -> bool { t.cells[i.to_u64()].live && t.cells[i.to_u64()].e.pos == p }
+
+// ---------- double chests ----------
+
+/// The other half of the double chest it belongs to.
+fn Tiles.partner(t: Tiles, i: u32) -> Option<u32> {
+    let e = t.cells[i.to_u64()].e.kind
+    if !(e is .Chest | .TrappedChest) { return .None }
+    let state = t.cells[i.to_u64()].e.state
+    let bits = t.facts.bits_of(state)
+    if (bits & (ON | ALSO)) == 0 { return .None }
+    let left = (bits & ON) != 0
+    let facing = (bits & FACING).to_u8()
+    let j = t.find(t.cells[i.to_u64()].e.pos.step(if left { clockwise(facing) } else { counter_clockwise(facing) }, 1))?
+    let other = t.facts.bits_of(t.cells[j.to_u64()].e.state)
+    let halves = (other & (ON | ALSO)) == (if left { ALSO } else { ON })
+    if halves && (other & FACING) == (bits & FACING) && t.same_block(i, j) { .Some(j) } else { .None }
+}
+
+fn Tiles.same_block(t: Tiles, i: u32, j: u32) -> bool {
+    let a = t.cells[i.to_u64()].e.state
+    let b = t.cells[j.to_u64()].e.state
+    t.cells[i.to_u64()].e.kind == t.cells[j.to_u64()].e.kind && t.facts.block_of(a) == t.facts.block_of(b)
+}
+
+/// Turned right, seen from above.
+fn clockwise(dir: u8) -> u8 { match dir { 2 => 5, 5 => 3, 3 => 4, 4 => 2, _ => dir } }
+
+fn counter_clockwise(dir: u8) -> u8 { match dir { 2 => 4, 4 => 3, 3 => 5, 5 => 2, _ => dir } }
+
+fn opposite(dir: u8) -> u8 { dir ^ 1 }

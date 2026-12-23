@@ -1,0 +1,292 @@
+# Benchmarks
+
+bmc against Pumpkin (Rust) and Calcite (written in Calx), all for Minecraft 26.4.1, protocol 779, measured the same
+way on the same machine by `tools/bench/run`. The tables below are written by that command; the rest is by hand.
+
+<!-- measured: written by tools/bench/run -->
+Measured 2026-12-23 21:01 UTC on AMD EPYC, server on 4 processors, 16 GB, Linux 6.18.60-instabox; 3 runs each, 20 s per load.
+
+| Server | Version | Files, MB |
+|---|---|---|
+| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
+| pumpkin | nightly of 2026-12-23, commit 782b55b, x86-64-v3 (says 26.4.1, protocol 779) | server 227 |
+| calcite | nightly of 2026-12-23, commit 1675d8b, x86-64-v3 (says 26.4.1, protocol 779) | calcite 92.9, libwasmtime.so 29.9, boot.bin 3.30, vanilla-26.4.1.data 5.41 |
+| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
+| pumpkin | nightly of 2026-12-23, commit 782b55b, x86-64-v3 (says 26.4.1, protocol 779) | server 227 |
+| calcite | nightly of 2026-12-23, commit 1675d8b, x86-64-v3 (says 26.4.1, protocol 779) | calcite 92.9, libwasmtime.so 29.9, boot.bin 3.30, vanilla-26.4.1.data 5.41 |
+
+### Where bmc is behind
+
+- Generating normal terrain for one player, view 32: chunks per second: bmc 159, calcite 462 (2.90 times worse)
+- One chunk of the flat world on the wire: bytes sent: bmc 304, calcite 123 (2.47 times worse)
+- Generating normal terrain for one player, view 32: CPU per chunk, ms: bmc 13.9, calcite 5.66 (2.45 times worse)
+- One chunk of the flat world on the wire: bytes sent: bmc 304, pumpkin 129 (2.36 times worse)
+- 1 bot walking away from each other: KB per second per bot, of servers that keep up: bmc 1.79, calcite 0.80 (2.25 times worse)
+- Size and start: first start in an empty folder until it answers, ms: bmc 79.4, pumpkin 37.6 (2.11 times worse)
+- Size and start: start with the world there, ms: bmc 73.6, pumpkin 38.4 (1.92 times worse)
+- 1 bot walking away from each other: KB per second per bot, of servers that keep up: bmc 1.79, pumpkin 0.97 (1.85 times worse)
+- Generating normal terrain for one player, view 32: peak memory, MB: bmc 802, pumpkin 564 (1.42 times worse)
+- 200 bots join at once: KB sent per join with its chunks: bmc 201, calcite 147 (1.37 times worse)
+- Generating normal terrain for one player, view 32: peak memory, MB: bmc 802, calcite 614 (1.31 times worse)
+- 1 bot walking away from each other: CPU, % of one processor: bmc 2.80, calcite 2.45 (1.14 times worse)
+- 1 bot walking away from each other: CPU of all threads per tick, ms: bmc 1.40, calcite 1.22 (1.14 times worse)
+- Generating normal terrain for one player, view 32: KB sent per chunk: bmc 5.73, calcite 5.52 (1.04 times worse)
+- 200 bots join at once: until the last one has every chunk, ms: bmc 1,211, calcite 1,186 (1.02 times worse)
+
+Against pumpkin and calcite bmc is ahead in 69 of 84 comparisons that have a better side.
+
+### Size and start
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| Program and data files, MB | 13.3 | 227 | 132 |
+| First start in an empty folder until it answers, ms | 79.4 (71.5–81.5) | 37.6 (33.9–39.9) | 187 (177–193) |
+| Start with the world there, ms | 73.6 (73.6–83.7) | 38.4 (37.7–41.8) | 161 (149–174) |
+
+### Nobody online
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| Memory (PSS), MB | 34.2 (33.9–34.2) | 83.6 (83.4–83.7) | 66.8 (66.5–67.0) |
+| CPU, % of one processor | 0.27 (0.27–0.33) | 0.73 (0.73–0.80) | 1.13 (1.07–1.13) |
+
+### 200 bots join at once
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| Joins per second | 771 (745–778) | 118 (115–138) | 275 (265–275) |
+| Median time to be in the world, ms | 243 (127–246) | 664 (624–907) | 700 (692–720) |
+| Until the last one has every chunk, ms | 1,211 (1,208–1,214) | 2,694 (2,479–2,724) | 1,186 (1,180–1,196) |
+| CPU per join with its chunks, ms | 4.75 (4.75–5.00) | 45.4 (44.8–45.5) | 8.90 (8.85–9.10) |
+| KB sent per join with its chunks | 201 (201–201) | 327 (324–328) | 147 (145–152) |
+| Peak memory, MB | 99.1 (97.3–99.6) | 460 (455–482) | 308 (305–315) |
+
+### One chunk of the flat world on the wire
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| Bytes sent | 304 | 129 | 123 (122–123) |
+| Bytes before compression | 64,702 | 7,263 | 7,260 |
+| Layers of sky light in it (2,048 bytes each) | 24.0 | 2.00 | 2.00 |
+
+### Generating normal terrain for one player, view 32
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| Chunks per second | 159 (158–164) | 130 (129–130) | 462 (454–477) |
+| CPU per chunk, ms | 13.9 (13.8–13.9) | 16.0 (16.0–16.1) | 5.66 (5.59–5.86) |
+| KB sent per chunk | 5.73 (5.73–5.74) | 5.86 (5.86–5.86) | 5.52 (5.52–5.54) |
+| Peak memory, MB | 802 (796–809) | 564 (564–565) | 614 (609–616) |
+
+### 1 bot walking away from each other
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 2.80 (2.79–2.89) | 3.54 (3.45–3.60) | 2.45 (2.30–2.50) |
+| CPU of all threads per tick, ms | 1.40 (1.40–1.45) | 1.77 (1.72–1.80) | 1.22 (1.15–1.25) |
+| Tick, ms (not the same measure, see below) | 1.12 (1.11–1.16) | 1.41 (1.32–1.41) | 0.70 (0.60–0.70) |
+| Tick, 99th percentile, ms (same) | 15.1 (14.7–15.1) | 4.06 (4.01–4.09) | 3.10 (2.90–3.10) |
+| Ticks per second | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 75.1 (75.0–75.9) | 124 (121–128) | 102 (102–103) |
+| KB per second per bot, of servers that keep up | 1.79 (1.79–1.79) | 0.97 (0.97–0.97) | 0.80 (0.79–0.80) |
+| Packets per second per bot, of servers that keep up | 13.8 (13.8–13.8) | 16.3 (16.3–16.3) | 20.8 (20.8–20.8) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### 50 bots walking away from each other
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 9.05 (8.94–9.28) | 24.4 (17.3–25.2) | 11.6 (10.7–15.7) |
+| CPU of all threads per tick, ms | 4.52 (4.47–4.64) | 12.2 (8.65–12.6) | 5.79 (5.36–7.84) |
+| Tick, ms (not the same measure, see below) | 2.76 (2.75–2.81) | 4.67 (2.71–6.31) | 1.80 (1.60–2.00) |
+| Tick, 99th percentile, ms (same) | 17.0 (16.5–17.6) | 13.4 (6.44–14.8) | 5.20 (3.70–5.90) |
+| Ticks per second | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 93.1 (92.9–96.6) | 235 (233–235) | 122 (121–122) |
+| KB per second per bot, of servers that keep up | 11.4 (11.4–11.4) | 18.2 (18.2–18.2) | 23.7 (23.5–23.8) |
+| Packets per second per bot, of servers that keep up | 937 (932–938) | 1,886 (1,886–1,889) | 1,208 (1,207–1,220) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### 50 bots walking in one crowd
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 3.99 (3.45–5.74) | 20.0 (19.1–27.2) | 7.25 (6.90–17.6) |
+| CPU of all threads per tick, ms | 2.00 (1.72–2.87) | 10.00 (9.54–13.6) | 3.62 (3.45–8.79) |
+| Tick, ms (not the same measure, see below) | 1.11 (1.06–1.21) | 2.97 (2.96–6.83) | 1.30 (1.20–1.60) |
+| Tick, 99th percentile, ms (same) | 1.49 (1.26–2.25) | 7.68 (5.64–14.0) | 1.70 (1.70–6.00) |
+| Ticks per second | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 77.6 (77.5–78.2) | 221 (217–223) | 116 (115–116) |
+| KB per second per bot, of servers that keep up | 11.3 (11.3–11.3) | 28.0 (27.1–28.5) | 30.9 (30.6–31.0) |
+| Packets per second per bot, of servers that keep up | 991 (991–993) | 2,504 (2,409–2,552) | 1,594 (1,584–1,598) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### 200 bots walking away from each other
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 16.0 (15.7–20.7) | 141 (122–164) | 26.9 (25.9–37.8) |
+| CPU of all threads per tick, ms | 8.01 (7.85–10.3) | 70.6 (60.9–82.1) | 13.4 (13.0–18.9) |
+| Tick, ms (not the same measure, see below) | 4.66 (4.50–4.93) | 18.8 (16.4–27.8) | 4.60 (4.60–7.20) |
+| Tick, 99th percentile, ms (same) | 19.0 (18.1–19.8) | 31.9 (30.8–55.1) | 6.80 (6.40–22.2) |
+| Ticks per second | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 110 (107–110) | 478 (477–479) | 174 (174–174) |
+| KB per second per bot, of servers that keep up | 40.2 (40.0–40.2) | 73.4 (73.4–73.5) | 98.3 (97.8–102) |
+| Packets per second per bot, of servers that keep up | 3,747 (3,729–3,752) | 7,617 (7,616–7,633) | 5,083 (5,056–5,237) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### 200 bots walking in one crowd
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 13.0 (12.4–14.9) | 198 (167–201) | 30.2 (28.6–35.3) |
+| CPU of all threads per tick, ms | 6.49 (6.22–7.46) | 98.9 (83.5–100) | 15.1 (14.3–17.6) |
+| Tick, ms (not the same measure, see below) | 3.08 (3.05–3.15) | 27.7 (21.5–28.5) | 5.50 (5.30–6.30) |
+| Tick, 99th percentile, ms (same) | 4.86 (4.51–6.14) | 41.0 (37.7–42.9) | 7.80 (6.60–12.7) |
+| Ticks per second | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 83.1 (82.9–83.5) | 463 (462–463) | 170 (170–171) |
+| KB per second per bot, of servers that keep up | 42.3 (42.0–42.3) | 96.4 (95.5–96.8) | 160 (159–160) |
+| Packets per second per bot, of servers that keep up | 3,997 (3,957–3,997) | 8,853 (8,769–8,887) | 8,554 (8,495–8,572) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### 500 bots walking away from each other
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 57.3 (53.3–58.7) | 380 (379–386) | 91.1 (82.4–93.9) |
+| CPU of all threads per tick, ms | 28.7 (26.6–29.3) | – | 45.6 (41.2–47.0) |
+| Tick, ms (not the same measure, see below) | 17.2 (16.5–17.4) | 189 (184–197) | 19.8 (19.1–21.1) |
+| Tick, 99th percentile, ms (same) | 34.4 (34.3–36.4) | 4,360 (4,070–4,500) | 36.7 (28.6–43.9) |
+| Ticks per second | 20.0 (20.0–20.0) | – | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 147 (145–147) | 1,003 (998–1,007) | 408 (407–428) |
+| KB per second per bot, of servers that keep up | 100 (99.4–100) | – | 273 (267–276) |
+| Packets per second per bot, of servers that keep up | 9,305 (9,252–9,365) | – | 13,987 (13,681–14,205) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### 500 bots walking in one crowd
+
+| | bmc | pumpkin | calcite |
+|---|---:|---:|---:|
+| CPU, % of one processor | 52.4 (47.9–53.5) | 387 (373–387) | 118 (111–119) |
+| CPU of all threads per tick, ms | 26.2 (23.9–26.8) | – | 58.9 (55.5–59.6) |
+| Tick, ms (not the same measure, see below) | 14.6 (14.4–15.1) | 192 (183–198) | 31.6 (28.6–31.6) |
+| Tick, 99th percentile, ms (same) | 18.6 (18.3–20.9) | 4,673 (4,468–4,739) | 42.5 (34.1–62.8) |
+| Ticks per second | 20.0 (20.0–20.0) | – | 20.0 (20.0–20.0) |
+| Memory (PSS), MB | 121 (120–122) | 997 (997–1,001) | 398 (382–405) |
+| KB per second per bot, of servers that keep up | 107 (106–107) | – | 494 (489–520) |
+| Packets per second per bot, of servers that keep up | 9,980 (9,844–9,995) | – | 26,349 (25,591–27,915) |
+| Bots thrown out | 0 | 0 | 0 |
+
+### Were the bots the limit?
+
+| Bots | | Highest CPU of the bots, % (of 400) | 99th percentile of their lateness, ms |
+|---:|---|---:|---:|
+| 1 | spread | 1.85 | 1.94 |
+| 50 | spread | 10.9 | 3.19 |
+| 50 | crowd | 11.2 | 4.45 |
+| 200 | spread | 20.4 | 5.69 |
+| 200 | crowd | 20.5 | 2.43 |
+| 500 | spread | 50.0 | 6.44 |
+| 500 | crowd | 75.1 | 8.02 |
+
+The host took 2.10% (0.15–8.40) of this rented machine's processor time for others while it measured, which moves every time and rate in here.
+
+### What went wrong
+
+- pumpkin did not keep up with 500 bots (spread) in 3 runs: too few time packets reached the bots to count its ticks, 189 ms a tick by its own report
+- pumpkin did not keep up with 500 bots (crowd) in 3 runs: too few time packets reached the bots to count its ticks, 192 ms a tick by its own report
+<!-- end of measured -->
+
+## What the numbers say (2026-12-23)
+
+By hand, from the tables above. Where bmc is behind, worst first:
+
+1. **Making terrain.** Calcite makes 2.9 times as many chunks a second with 2.4 times less processor time each. bmc also
+   needs the most memory of the three for it.
+2. **Chunk packets.** A flat chunk is about 2.4 times as big as the others'. Before compression it is 64,702 bytes against
+   about 7,260: bmc sends 24 layers of sky light where the others send 2, and 14,580 bytes of sections against 2,244.
+   Terrain chunks are 4% bigger than Calcite's. It is also why a single walking player costs twice the traffic.
+3. **Uneven ticks while chunks are loaded.** With players walking into new chunks the 99th percentile of bmc's tick
+   thread is 15 to 19 ms with 1 to 200 bots, against 1.5 to 5 ms in a crowd that stays. Calcite reports 3 to 7 ms. The
+   measures differ, and bmc's leaves waiting out, so the real gap is not smaller.
+4. **Start.** Twice as long as Pumpkin, which opens a world that exists.
+5. **One player.** 14% more processor time than Calcite while walking.
+
+In one early trial, before these runs, chunks to all 200 bots stopped for at least 1.5 s after about 30 of 473 each. It did
+not come back in 15 later runs, and its cause is unknown.
+
+## How it is measured
+
+- One rented machine, `test-1`, that does nothing else meanwhile, under a lock that all measurements share. The
+  server has processors 0 to 3, the bots 4 to 7. The servers take turns within every run.
+- Each start is in an empty folder. No server has internet (a network namespace of its own), nor sees the home folder
+  or the other servers' folders.
+- The same settings for all: offline mode, view and simulation distance 10, compression from 256 bytes, peaceful, no
+  mobs, 1000 places. The world is flat for everything but the generation of terrain, which uses seed
+  114862964781274189 with structures.
+- **Start**: from starting the program until it answers a status ping, asked every 2 ms.
+- **Memory**: PSS of the server's whole process tree, so shared libraries count once. "Peak" is the largest resident
+  size (`VmHWM`), which counts the pages of the program file as well.
+- **Joins**: 200 bots connect at the same moment, log in as a client does and ask for view distance 10.
+- **Load**: bots log in 20 ms apart, wait for their chunks, then send a position every tick at walking speed. "Away
+  from each other" is each in its own direction, so new chunks are needed all the time; "one crowd" is a circle of 3
+  blocks. They stay in sight of each other in both.
+- **Generation**: one player with view distance 32 enters a new world; the time until the last of about 3,725 chunks
+  is there. It includes sending them, and the players' chunk rate that the server allows.
+- The bots (`tools/bench/swarm.mjs`) read every frame's length but unpack only what they must answer. The table "Were
+  the bots the limit?" shows how busy they were and how late their ticks came.
+
+- A bot counts as settled when it has all 473 chunks of its view (3,725 at view distance 32) and none came for 1.5 s.
+  A server that pauses for 10 s before that is listed under "What went wrong".
+- The machine is a virtual one. Its host takes some processor time for other tenants, and all times and rates move
+  with that. The share is recorded with every result ("stolen") and stands below the tables. Differences below about
+  a third between servers whose runs overlap mean little.
+
+## What is not comparable
+
+- **bmc does less in a tick.** Mobs are missing in it so far, so they are switched off in the others
+  (`gamerule spawn_mobs false`), but the others still run code that bmc does not have yet. Block entities have no
+  contents in bmc's chunks. Its size will grow with what is still to be wired in. Measure again when that is done.
+- **"Tick, ms" is not the same measure.** Pumpkin and Calcite report the time of their ticks themselves (`tick query`).
+  bmc reports nothing, so for it this is the processor time of its tick thread in every 50 ms, which leaves out time
+  spent waiting. No winner is named for it. "CPU of all threads per tick" is measured from outside, the same for all.
+- **A server that does not keep up looks cheaper than it is.** Traffic and use per tick are left out below 19 ticks a second.
+- **Whether the generated terrain is right was not checked here**, only how fast it comes.
+- Pumpkin and Calcite are their projects' own nightly builds for x86-64-v3 processors (AVX2); bmc is built for any
+  x86-64.
+- Pumpkin's build needs glibc 2.43, newer than the machine's 2.41. It runs with Debian's `libc6` 2.43-9, unpacked in its
+  own folder. Its flat world is a world of its own whose saved generator settings were changed to flat, as it has no
+  setting for that; its start therefore opens an existing world, while bmc and Calcite make theirs.
+- Pumpkin's compression level is its default, 4. The others have their own defaults.
+- Switched off, as they would only fail without internet: telemetry, update checks, server list heartbeat, profile
+  uploads, Bedrock support, and Calcite's recording of inputs and console dashboard.
+
+## The others' own numbers
+
+Calcite publishes these, measured by its authors on their Core i9-13900K. They were **not** checked here and cannot be
+compared with the tables above.
+
+| Chunks generated per second | 1 thread | 8 threads | 32 threads |
+|---|---:|---:|---:|
+| Calcite | 599 | 3,721 | 5,539 |
+| Pumpkin | 129 | 519 | 1,346 |
+| Fabric with C2ME | 83 | 665 | 1,265 |
+| Paper | 90 | 668 | 797 |
+| Vanilla | 63 | 230 | 253 |
+
+With 100 bots in a flat world Calcite gives itself 0.472 ms a tick (99th percentile 1.259) and 68.3 MiB at its peak.
+Mojang's own server was not started for any of this.
+
+## Running it again
+
+    tools/build && tools/bench/run --write
+
+About 80 minutes; `--runs 1 --bots 50 --seconds 10` gives a first idea in a few. Raw results stay in
+`~/.cache/bmc-ws/bench-results/`. The other servers are pinned by SHA-256 in `tools/bench/setup.sh`. Their projects
+replace nightly builds, so a pinned file may be gone one day: the script then stops, and the new one has to be pinned.
+
+**Calcite is measured only with `BENCH_CALCITE_EULA=accepted`**, which a person has to decide. It starts only when
+Minecraft's EULA is accepted, and its first start fetches 5,672,648 bytes of the game's data from Mojang into its own
+cache folder. Both were agreed to for these measurements. Calcite's folder with that data is
+deleted when the measurements end, as it was after these, so a later run has to fetch it again, and needs that agreement. `BENCH_KEEP=1`
+keeps the folder between runs that belong together. Pumpkin asks for neither; it is never built from source here,
+because its build downloads Mojang's server.

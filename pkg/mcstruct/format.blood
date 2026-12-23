@@ -1,0 +1,501 @@
+// structures.dat, written by tools/GenStruct.java: "BMCSTRUC", the version, the body's length and
+// its FNV-1a hash, then the body through zlib. The body is lists, each a count and its items:
+// names, NBT, block sets, processor lists, templates, pool elements, pools, structures, sets,
+// containers, biomes without mineshafts, spawned mobs, and how states turn.
+// Integers are LEB128, signed ones zigzag first; floats are their little-endian bits.
+namespace mcstruct
+
+const FORMAT_VERSION: u32 = 2
+const MAX_BODY: u64 = 64 * 1024 * 1024
+
+/// Why structures.dat could not be used.
+pub enum DataError {
+    /// Not the file `tools/gen.sh` writes, or a damaged one.
+    Damaged
+    /// Written by another version of the generator.
+    Version(u32)
+    /// It names a block, biome or template this server's data lacks.
+    Unknown(str)
+}
+
+/// Reads the unpacked body of structures.dat: little-endian, integers in LEB128.
+priv struct DataReader {
+    data: Vec<u8>,
+    at: u64 = 0,
+}
+
+priv fn DataReader.u8(mut r: DataReader) -> u8 fails { DataError } {
+    if r.at >= r.data.len() { fail .Damaged }
+    let v = r.data[r.at]
+    r.at += 1
+    v
+}
+
+priv fn DataReader.bool(mut r: DataReader) -> bool fails { DataError } { r.u8()? != 0 }
+
+priv fn DataReader.uv(mut r: DataReader) -> u64 fails { DataError } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 63 {
+        let b = r.u8()?
+        v = v | ((b & 127).to_u64() << shift)
+        if b < 128 { return v }
+        shift += 7
+    }
+    fail .Damaged
+}
+
+priv fn DataReader.i(mut r: DataReader) -> i32 fails { DataError } {
+    let v = r.uv()?
+    if v > 0x7FFF_FFFF { fail .Damaged }
+    v.to_i32()
+}
+
+/// A signed integer, zigzag.
+priv fn DataReader.iv(mut r: DataReader) -> i32 fails { DataError } {
+    let v = r.uv()?
+    ((v >> 1).to_i64() ^ -((v & 1).to_i64())).to_i32()
+}
+
+priv fn DataReader.u32(mut r: DataReader) -> u32 fails { DataError } {
+    let v: u32 = 0
+    for i in 0u32..4 { v = v | (r.u8()?.to_u32() << (8 * i)) }
+    v
+}
+
+priv fn DataReader.f32(mut r: DataReader) -> f32 fails { DataError } { std.f32.from_bits(r.u32()?) }
+
+priv fn DataReader.f64(mut r: DataReader) -> f64 fails { DataError } {
+    let lo = r.u32()?.to_u64()
+    let hi = r.u32()?.to_u64()
+    std.f64.from_bits(lo | (hi << 32))
+}
+
+/// A list's length: every item takes at least a byte, so a longer list is a damaged file.
+priv fn DataReader.count(mut r: DataReader) -> u64 fails { DataError } {
+    let n = r.uv()?
+    if n > r.data.len() - r.at { fail .Damaged }
+    n
+}
+
+/// An index into something `limit` long.
+priv fn DataReader.index(mut r: DataReader, limit: u64) -> u32 fails { DataError } {
+    let n = r.uv()?
+    if n >= limit { fail .Damaged }
+    n.to_u32()
+}
+
+priv fn DataReader.bytes(mut r: DataReader) -> Vec<u8> fails { DataError } {
+    let n = r.count()?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(r.data[r.at + i]) }
+    r.at += n
+    out
+}
+
+/// What the file's names are looked up in.
+priv struct LoadContext {
+    states: u64,
+    first: Vec<u32>,
+    count: Vec<u32>,
+    biomes: mcgen.Biomes,
+}
+
+/// Reads structures.dat.
+pub fn load_file(path: str, d: mcdata.Dataset) -> Library needs { std.sys.Fs } fails { std.sys.IoError, DataError } {
+    load(std.sys.Fs.read(path)?, d)?
+}
+
+pub fn load(file: [u8], d: mcdata.Dataset) -> Library fails { DataError } {
+    let head = DataReader { data: file[0..if file.len() < 24 { file.len() } else { 24 }].to_vec() }
+    let magic = std.bytes.of_str("BMCSTRUC")
+    for i in 0..8 { if head.u8()? != magic[i] { fail .Damaged } }
+    let version = head.u32()?
+    if version != FORMAT_VERSION { fail .Version(version) }
+    let size = head.u32()?.to_u64()
+    let hash = head.u32()?.to_u64()
+    hash = hash | (head.u32()?.to_u64() << 32)
+    if size > MAX_BODY { fail .Damaged }
+    let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+    let body = std.compress.deflate.inflate_zlib(file[24..], options) catch { _ => fail .Damaged }
+    if body.len() != size || fnv1a(body) != hash { fail .Damaged }
+
+    let cx = LoadContext {
+        states: 0, first: [], count: [], biomes: mcgen.Biomes.new(d) catch { mcgen.Unreadable { .. } => fail .Unknown("biomes") },
+    }
+    cx.states = mcdata.block_states_count(d).to_u64()
+    for b in 0..mcdata.blocks_count(d) {
+        cx.first.push(mcdata.block_min_state(d, b))
+        cx.count.push(mcdata.block_state_count(d, b).to_u32())
+    }
+    let r = DataReader { data: move body }
+    read_library(mut r, cx, Gear.load(d))?
+}
+
+@overflow(wrap)
+priv fn fnv1a(data: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in data { h = (h ^ b.to_u64()) * 0x100_0000_01B3 }
+    h
+}
+
+priv fn read_library(mut r: DataReader, cx: LoadContext, move gear: Gear) -> Library fails { DataError } {
+    let l = Library {
+        names: [], nbts: [], block_sets: [], processors: [], templates: [], elements: [], pools: [], pool_named: [], structures: [], sets: [], coded: empty_coded(),
+        containers: 0, no_mineshafts: BiomeSet.of([]), spawned: [], warm: BiomeSet.of([]), cold: BiomeSet.of([]), drowned: BiomeSet.of([]), coral: BiomeSet.of([]), villagers: [], turns: Turns { right: [], mirror_z: [], mirror_x: [] },
+        gear: gear,
+    }
+    for _ in 0..r.count()? {
+        l.names.push(std.text.from_utf8(r.bytes()?) catch { _ => fail .Damaged })
+    }
+    for _ in 0..r.count()? { l.nbts.push(r.bytes()?) }
+    for _ in 0..r.count()? {
+        let bits: Vec<u64> = Vec.filled(cx.states / 64 + 1, 0u64)
+        for _ in 0..r.count()? {
+            let b = r.index(cx.first.len())?.to_u64()
+            for s in cx.first[b].to_u64()..(cx.first[b] + cx.count[b]).to_u64() { bits[s / 64] = bits[s / 64] | (1u64 << (s % 64)) }
+        }
+        l.block_sets.push(move bits)
+    }
+    let names = l.names.len()
+    for _ in 0..r.count()? {
+        let list: Vec<Processor> = []
+        for _ in 0..r.count()? { list.push(read_processor(mut r, cx, l)?) }
+        l.processors.push(move list)
+    }
+    for _ in 0..r.count()? { l.templates.push(read_template(mut r, cx, l)?) }
+    for _ in 0..r.count()? { l.elements.push(read_element(mut r, l)?) }
+    let pools = r.count()?
+    l.pool_named = Vec.filled(names, NONE)
+    for i in 0..pools {
+        let name = r.index(names)?
+        let p = Pool { name: name, fallback: r.index(pools)?, elements: [], max_height: 0 }
+        for _ in 0..r.count()? {
+            let e = r.index(l.elements.len())?
+            let weight = r.i()?
+            if weight > 150 { fail .Damaged }
+            for _ in 0..weight { p.elements.push(e) }
+        }
+        p.max_height = r.i()?
+        l.pool_named[name.to_u64()] = i.to_u32()
+        l.pools.push(move p)
+    }
+    for _ in 0..r.count()? { l.structures.push(read_structure(mut r, cx, l)?) }
+    let sets = r.count()?
+    for _ in 0..sets { l.sets.push(read_set(mut r, cx, l, sets)?) }
+    l.containers = r.index(l.block_sets.len())?
+    l.no_mineshafts = read_biomes(mut r, cx, l)?
+    for _ in 0..r.count()? { l.spawned.push(r.index(l.nbts.len())?) }
+    if l.spawned.len() != SPAWNED.len() { fail .Damaged }
+    l.warm = read_biomes(mut r, cx, l)?
+    l.cold = read_biomes(mut r, cx, l)?
+    l.drowned = read_biomes(mut r, cx, l)?
+    l.coral = read_biomes(mut r, cx, l)?
+    for _ in VILLAGER_TYPES { l.villagers.push(read_biomes(mut r, cx, l)?) }
+    if r.uv()? != cx.states { fail .Damaged }
+    l.turns = Turns { right: read_turns(mut r, cx.states)?, mirror_z: read_turns(mut r, cx.states)?, mirror_x: read_turns(mut r, cx.states)? }
+    if r.at != r.data.len() { fail .Damaged }
+    l.coded = find_coded(l)?
+    l
+}
+
+/// What each state becomes, each as the step from its own number.
+priv fn read_turns(mut r: DataReader, states: u64) -> Vec<u16> fails { DataError } {
+    let out: Vec<u16> = Vec.with_capacity(states)
+    for i in 0..states {
+        let to = i.to_i64() + r.iv()?.to_i64()
+        if to < 0 || to.to_u64() >= states { fail .Damaged }
+        out.push(to.to_u16())
+    }
+    out
+}
+
+priv fn read_state(mut r: DataReader, cx: LoadContext) -> u16 fails { DataError } { r.index(cx.states)?.to_u16() }
+
+priv fn read_test(mut r: DataReader, cx: LoadContext, l: Library) -> RuleTest fails { DataError } {
+    match r.u8()? {
+        0 => .Always,
+        1 => .Block(r.index(cx.first.len())?.to_u16()),
+        2 => .State(read_state(mut r, cx)?),
+        3 => .Tag(r.index(l.block_sets.len())?),
+        4 => {
+            let b = r.index(cx.first.len())?.to_u16()
+            .RandomBlock(b, r.f32()?)
+        },
+        5 => {
+            let s = read_state(mut r, cx)?
+            .RandomState(s, r.f32()?)
+        },
+        _ => fail .Damaged,
+    }
+}
+
+priv fn read_rules(mut r: DataReader, cx: LoadContext, l: Library) -> Vec<Rule> fails { DataError } {
+    let rules: Vec<Rule> = []
+    for _ in 0..r.count()? {
+        let input = read_test(mut r, cx, l)?
+        let location = read_test(mut r, cx, l)?
+        let kind = r.u8()?
+        let position: PosTest = .Always
+        if kind != 0 {
+            let t = LinearTest { min_chance: r.f32()?, max_chance: r.f32()?, min_dist: r.iv()?, max_dist: r.iv()? }
+            let axis = r.u8()?
+            if kind > 2 || axis > 2 { fail .Damaged }
+            position = if kind == 1 { PosTest.Along(axis, t) } else { PosTest.Linear(t) }
+        }
+        let output = read_state(mut r, cx)?
+        let loot = if r.u8()? == 0 { NONE } else { r.index(l.names.len())? }
+        rules.push(Rule { input: input, location: location, position: position, output: output, loot: loot })
+    }
+    rules
+}
+
+priv fn read_processor(mut r: DataReader, cx: LoadContext, l: Library) -> Processor fails { DataError } {
+    match r.u8()? {
+        0 => .Rules(read_rules(mut r, cx, l)?),
+        1 => {
+            let keep = r.f32()?
+            let set = r.index(l.block_sets.len() + 1)?
+            .Rot(keep, if set == 0 { NONE } else { set - 1 })
+        },
+        2 => .Protect(r.index(l.block_sets.len())?),
+        3 => {
+            let limit = r.i()?.to_u32()
+            if r.u8()? != 0 { fail .Damaged }
+            .Capped(limit, read_rules(mut r, cx, l)?)
+        },
+        _ => fail .Damaged,
+    }
+}
+
+priv fn read_template(mut r: DataReader, cx: LoadContext, l: Library) -> Template fails { DataError } {
+    let names = l.names.len()
+    let t = Template { name: r.index(names)?, size: [r.i()?, r.i()?, r.i()?], palettes: [], jigsaws: [], markers: [], entities: [] }
+    let volume = t.size[0].to_u64()
+    for i in 1..3 {
+        volume = volume * t.size[i].to_u64()
+        if volume > 0x7FFF_FFFF { fail .Damaged }
+    }
+    for _ in 0..r.count()? {
+        let p = Palette { states: [], count: 0, code: [] }
+        for _ in 0..r.count()? { p.states.push(read_state(mut r, cx)?) }
+        p.count = r.uv()?.to_u32()
+        p.code = r.bytes()?
+        check_code(p, volume, l.nbts.len())?
+        t.palettes.push(move p)
+    }
+    for _ in 0..r.count()? {
+        let j = Jigsaw {
+            x: r.i()?, y: r.i()?, z: r.i()?, front: r.u8()?, top: r.u8()?, rollable: r.bool()?, name: r.index(names)?, target: r.index(names)?,
+            pool: r.index(names)?, placement: r.iv()?, selection: r.iv()?, becomes: r.index(cx.states + 1)?,
+        }
+        if j.front > 5 || j.top > 5 { fail .Damaged }
+        j.becomes = if j.becomes == 0 { NONE } else { j.becomes - 1 }
+        t.jigsaws.push(j)
+    }
+    for _ in 0..r.count()? { t.markers.push(Marker { x: r.i()?, y: r.i()?, z: r.i()?, text: r.index(names)? }) }
+    for _ in 0..r.count()? {
+        t.entities.push(TemplateEntity { at: [r.f64()?, r.f64()?, r.f64()?], block: [r.iv()?, r.iv()?, r.iv()?], nbt: r.index(l.nbts.len())? })
+    }
+    t
+}
+
+/// Walks a palette's code once, so that `Template.next` needs no checks of its own.
+priv fn check_code(p: Palette, volume: u64, nbts: u64) fails { DataError } {
+    let r = DataReader { data: p.code.clone() }
+    let place: i64 = -1
+    let n: u32 = 0
+    while r.at < r.data.len() {
+        let head = r.uv()?
+        let step = head >> 2
+        if step > 0xFFFF_FFFF { fail .Damaged }
+        place += ((step >> 1).to_i64() ^ -((step & 1).to_i64())) + 1
+        if place < 0 || place.to_u64() >= volume { fail .Damaged }
+        if head & 1 == 0 { let _ = r.index(p.states.len())? } else if n == 0 { fail .Damaged }
+        if head & 2 != 0 { let _ = r.index(nbts)? }
+        n += 1
+    }
+    if n != p.count { fail .Damaged }
+}
+
+priv fn read_element(mut r: DataReader, l: Library) -> Element fails { DataError } {
+    let kind = r.u8()?
+    let e = Element {
+        kind: .Empty, rigid: r.bool()?, nbt: r.index(l.nbts.len())?, template: NONE, processors: NONE, liquid: .None, feature: NONE, parts: [],
+    }
+    match kind {
+        0 | 1 => {
+            e.kind = if kind == 0 { ElementKind.Single } else { ElementKind.LegacySingle }
+            e.template = r.index(l.templates.len())?
+            e.processors = r.index(l.processors.len())?
+            e.liquid = match r.u8()? { 0 => .None, 1 => .Some(false), 2 => .Some(true), _ => fail .Damaged }
+        },
+        2 => {
+            e.kind = .Feature
+            e.feature = r.index(l.names.len())?
+        },
+        3 => {
+            e.kind = .List
+            for _ in 0..r.count()? { e.parts.push(r.index(l.elements.len())?) }
+            if e.parts.len() == 0 { fail .Damaged }
+        },
+        4 => {},
+        _ => fail .Damaged,
+    }
+    e
+}
+
+priv fn read_biomes(mut r: DataReader, cx: LoadContext, l: Library) -> BiomeSet fails { DataError } {
+    let s = BiomeSet.of([])
+    for _ in 0..r.count()? {
+        let name = r.index(l.names.len())?.to_u64()
+        s.add(cx.biomes.id(l.names[name]) catch { mcgen.Unreadable { .. } => fail .Unknown(l.names[name].clone()) })
+    }
+    s
+}
+
+priv fn read_anchors(mut r: DataReader) -> AnchorRange fails { DataError } {
+    let a = read_anchor(mut r)?
+    AnchorRange { min: a, max: read_anchor(mut r)? }
+}
+
+priv fn read_anchor(mut r: DataReader) -> Anchor fails { DataError } {
+    let kind = r.u8()?
+    let v = r.iv()?
+    match kind { 0 => .Absolute(v), 1 => .AboveBottom(v), 2 => .BelowTop(v), _ => fail .Damaged }
+}
+
+priv fn read_alias(mut r: DataReader, l: Library) -> Alias fails { DataError } {
+    let names = l.names.len()
+    match r.u8()? {
+        0 => {
+            let from = r.index(names)?
+            .Direct(from, r.index(names)?)
+        },
+        1 => {
+            let from = r.index(names)?
+            let targets: Vec<(u32, i32)> = []
+            for _ in 0..r.count()? {
+                let to = r.index(names)?
+                targets.push((to, r.i()?))
+            }
+            .Random(from, move targets)
+        },
+        2 => {
+            let groups: Vec<AliasGroup> = []
+            for _ in 0..r.count()? {
+                let g = AliasGroup { weight: r.i()?, pairs: [] }
+                for _ in 0..r.count()? {
+                    // Vanilla's groups hold direct aliases only, whose lookup draws nothing.
+                    if r.u8()? != 0 { fail .Damaged }
+                    let from = r.index(names)?
+                    g.pairs.push((from, r.index(names)?))
+                }
+                groups.push(move g)
+            }
+            .Group(move groups)
+        },
+        _ => fail .Damaged,
+    }
+}
+
+const KINDS: [Kind; 16] = [
+    .Jigsaw, .BuriedTreasure, .DesertPyramid, .EndCity, .Fortress, .Igloo, .JungleTemple, .Mineshaft, .NetherFossil, .Monument, .OceanRuin,
+    .RuinedPortal, .Shipwreck, .Stronghold, .SwampHut, .Mansion,
+]
+
+priv fn read_structure(mut r: DataReader, cx: LoadContext, l: Library) -> Structure fails { DataError } {
+    let name = r.index(l.names.len())?
+    let kind = r.u8()?.to_u64()
+    if kind >= KINDS.len() { fail .Damaged }
+    let s = Structure { name: name, kind: KINDS[kind], biomes: read_biomes(mut r, cx, l)?, step: r.u8()?, adaptation: r.u8()?, spawns: [], config: .Plain }
+    if s.step > 10 || s.adaptation > 4 { fail .Damaged }
+    for _ in 0..r.count()? {
+        let o = SpawnOverride { category: r.u8()?, full: r.bool()?, mobs: [] }
+        for _ in 0..r.count()? {
+            let entity = r.i()?.to_u32()
+            o.mobs.push(SpawnEntry { entity: entity, weight: r.i()?, min: r.i()?, max: r.i()? })
+        }
+        s.spawns.push(move o)
+    }
+    match s.kind {
+        .Jigsaw => { s.config = .Jigsaw(read_jigsaw_config(mut r, l)?) },
+        .Shipwreck => { s.config = .Beached(r.bool()?) },
+        .Mineshaft => { s.config = .Mesa(r.bool()?) },
+        .OceanRuin => {
+            let warm = r.bool()?
+            let large = r.f32()?
+            s.config = .OceanRuin { warm: warm, large: large, cluster: r.f32()? }
+        },
+        .NetherFossil => { s.config = .Height(read_anchors(mut r)?) },
+        .RuinedPortal => {
+            let setups: Vec<PortalSetup> = []
+            for _ in 0..r.count()? {
+                let p = PortalSetup {
+                    place: r.u8()?, air_pocket: r.f32()?, mossiness: r.f32()?, overgrown: r.bool()?, vines: r.bool()?, can_be_cold: r.bool()?,
+                    blackstone: r.bool()?, weight: r.f32()?,
+                }
+                if p.place > 5 { fail .Damaged }
+                setups.push(p)
+            }
+            if setups.len() == 0 { fail .Damaged }
+            s.config = .Portals(move setups)
+        },
+        .Monument => { s.config = .Around(read_biomes(mut r, cx, l)?) },
+        _ => {},
+    }
+    s
+}
+
+priv fn read_jigsaw_config(mut r: DataReader, l: Library) -> JigsawConfig fails { DataError } {
+    let pool = r.index(l.pools.len())?
+    let start = r.index(l.names.len() + 1)?
+    let depth = r.i()?
+    let height = read_anchors(mut r)?
+    let hack = r.bool()?
+    // `Heightmap.Types` the generator can answer for: the surface or the ocean's floor.
+    let to_surface: Option<bool> = match r.u8()? { 0 => .None, 1 => .Some(false), 3 => .Some(true), _ => fail .Damaged }
+    let c = JigsawConfig {
+        pool: pool, start_name: if start == 0 { NONE } else { start - 1 }, depth: depth, height: height, expansion_hack: hack,
+        to_surface: to_surface, reach: r.i()?, reach_y: r.i()?, aliases: [], pad_bottom: 0, pad_top: 0, waterlog: true,
+    }
+    for _ in 0..r.count()? { c.aliases.push(read_alias(mut r, l)?) }
+    c.pad_bottom = r.i()?
+    c.pad_top = r.i()?
+    c.waterlog = !r.bool()?
+    c
+}
+
+priv fn read_set(mut r: DataReader, cx: LoadContext, l: Library, sets: u64) -> StructureSet fails { DataError } {
+    let name = r.index(l.names.len())?
+    let entries: Vec<(u32, i32)> = []
+    for _ in 0..r.count()? {
+        let s = r.index(l.structures.len())?
+        entries.push((s, r.i()?))
+    }
+    let locate = [r.iv()?, r.iv()?, r.iv()?]
+    let reducer: Reducer = match r.u8()? { 0 => .Default, 1 => .Legacy1, 2 => .Legacy2, 3 => .Legacy3, _ => fail .Damaged }
+    let frequency = r.f32()?
+    let salt = r.i()?
+    let other = r.index(sets + 1)?
+    let chunks = r.i()?
+    let layout: Layout = match r.u8()? {
+        0 => {
+            let spacing = r.i()?
+            let separation = r.i()?
+            if spacing <= separation { fail .Damaged }
+            .Spread { spacing: spacing, separation: separation, triangular: r.bool()? }
+        },
+        1 => {
+            let distance = r.i()?
+            let spread = r.i()?
+            let count = r.i()?
+            .Rings { distance: distance, spread: spread, count: count, preferred: read_biomes(mut r, cx, l)? }
+        },
+        _ => fail .Damaged,
+    }
+    StructureSet {
+        name: name, entries: move entries, locate: locate, reducer: reducer, frequency: frequency, salt: salt,
+        exclusion: if other == 0 { .None } else { .Some((other - 1, chunks)) }, layout: move layout,
+    }
+}

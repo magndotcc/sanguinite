@@ -1,0 +1,175 @@
+// Ported from Slime World Manager (GPL-3.0)
+// Slime versions 3 to 9: a rectangle of chunks as they were before 1.18, with block and biome ids
+// before 1.13. The result is the NBT vanilla had then.
+namespace mcstore
+
+/// The world version since which sections have palettes (1.13).
+priv const PALETTES: u8 = 4
+/// The data version the readers of this format take for each world version, from 1.8 to 1.17.
+priv const DATA_OF_WORLD: [i32; 7] = [99, 184, 922, 1631, 1976, 2586, 2730]
+/// 1.14: chunks say whether they are lit, and `full` replaced `postprocessed`.
+priv const VILLAGE: i32 = 1901
+
+fn read_old_file(mut f: SlimeFile, mut c: SlimeCursor, data: [u8]) fails { StoreError } {
+    let left = MAX_SLIME_BYTES
+    f.world = if f.version >= 6 { c.u8(data)? } else if f.version >= 4 && c.flag(data)? { PALETTES } else { 1 }
+    if f.world == 8 { fail slime_error(.OldVersion, "version ${f.version} with chunks of 1.18, which only a server of that time could write, is not supported") }
+    if f.world == 0 || f.world > 8 { fail slime_error(.CorruptPayload, "the unknown world version ${f.world}") }
+    f.data_version = DATA_OF_WORLD[f.world.to_u64() - 1]
+    let min_x = c.i16(data)?
+    let min_z = c.i16(data)?
+    let width = c.i16(data)? & 0xFFFF
+    let depth = c.i16(data)? & 0xFFFF
+    if width == 0 || depth == 0 { fail slime_error(.CorruptPayload, "a world of no size") }
+    let places = width.to_u64() * depth.to_u64()
+    let mask = c.take((places + 7) / 8)?
+    f.body = c.unpack(data, mut left)?
+    let tiles = c.unpack(data, mut left)?
+    f.tiles = list_of(read_part(tiles, Span { to: tiles.len() })?, "tiles")?
+    if c.flag(data)? {
+        let entities = c.unpack(data, mut left)?
+        f.entities = list_of(read_part(entities, Span { to: entities.len() })?, "entities")?
+    }
+    let extra = c.unpack(data, mut left)?
+    f.extra = read_part(extra, Span { to: extra.len() })?
+    if f.version >= 7 {
+        let maps = c.unpack(data, mut left)?
+        f.maps = list_of(read_part(maps, Span { to: maps.len() })?, "maps")?
+    }
+    if c.at != c.end { fail slime_error(.CorruptPayload, "${c.end - c.at} bytes too many") }
+
+    // The first writers of version 8 put the length of the biomes before those of old worlds too;
+    // later ones did not, and the file does not say. Only the right one ends where the bytes end.
+    if f.version == 8 && f.world < PALETTES {
+        f.old_biome_length = true
+        let fits = try { read_places(mut f, data[mask.from..mask.to], places, width.to_u64(), min_x, min_z)?; true } catch { StoreError { .. } => false }
+        if fits { return }
+        f.old_biome_length = false
+        f.chunks.clear()
+    }
+    read_places(mut f, data[mask.from..mask.to], places, width.to_u64(), min_x, min_z)?
+}
+
+/// Walks the chunks of a rectangle; `mask` has a bit for each place.
+priv fn read_places(mut f: SlimeFile, mask: [u8], places: u64, width: u64, min_x: i32, min_z: i32) fails { StoreError } {
+    let b = SlimeCursor { at: 0, end: f.body.len() }
+    for at in 0..mask.len() {
+        let bits = mask[at]
+        if bits == 0 { continue }
+        for bit in 0..8u64 {
+            let i = at * 8 + bit
+            if (bits >> bit.to_u8()) & 1 == 0 { continue }
+            if i >= places { fail slime_error(.CorruptPayload, "a chunk outside the world's size") }
+            let from = b.at
+            let _ = OldChunk.walk(f, mut b, mut Vec.new())?
+            f.add(SlimeSpot { x: min_x + (i % width).to_i32(), z: min_z + (i / width).to_i32(), at: Span { from, to: b.at }, sections: 16 })?
+        }
+    }
+    if b.at != b.end { fail slime_error(.CorruptPayload, "${b.end - b.at} bytes too many after the chunks") }
+}
+
+/// Where the parts of a chunk are.
+@derive(Copy)
+struct OldChunk {
+    heights: Span
+    biomes: Span
+}
+
+struct OldSection {
+    y: i8
+    lights: (Span, Span)
+    /// Ids and data before 1.13; the palette's compounds and the packed states after.
+    blocks: Span = Span {}
+    data: Span = Span {}
+    palette: u64 = 0
+}
+
+fn OldChunk.walk(f: SlimeFile, mut c: SlimeCursor, mut sections: Vec<OldSection>) -> OldChunk fails { StoreError } {
+    let heights = if f.world >= PALETTES { c.sized(f.body)? } else { c.take(256 * 4)? }
+    if f.old_biome_length && c.i32(f.body)? != 64 { fail slime_error(.CorruptPayload, "biomes of another length") }
+    let biomes = if f.world < PALETTES { c.take(256)? } else {
+        let n = if f.version >= 8 { c.count(f.body, 1 << 16, "biomes")? } else { 256 }
+        c.take(n * 4)?
+    }
+    let mask = c.take(2)?
+    for y in 0..16u64 {
+        if f.body[mask.from + y / 8] >> (y % 8).to_u8() & 1 == 0 { continue }
+        let s = OldSection { y: y.to_i8(), lights: (Span {}, Span {}) }
+        if f.version < 5 || c.flag(f.body)? { s.lights.0 = c.take(LIGHT_BYTES)? }
+        if f.world >= PALETTES {
+            s.palette = c.count(f.body, 4096, "palette entries")?
+            s.blocks.from = c.at
+            for _ in 0..s.palette { let _ = c.sized(f.body)? }
+            s.blocks.to = c.at
+            let longs = c.count(f.body, 4096, "words of blocks")?
+            s.data = c.take(longs * 8)?
+        } else {
+            s.blocks = c.take(4096)?
+            s.data = c.take(2048)?
+        }
+        if f.version < 5 || c.flag(f.body)? { s.lights.1 = c.take(LIGHT_BYTES)? }
+        if f.version < 4 {
+            // Three bytes a block that only one network used.
+            let n = c.i16(f.body)? & 0xFFFF
+            let _ = c.take(n.to_u64())?
+        }
+        sections.push(s)
+    }
+    OldChunk { heights, biomes }
+}
+
+priv fn ints_of(data: [u8], p: Span) -> Vec<i32> {
+    [std.bytes.load_u32_be(data, p.from + i * 4).to_i32() for i in 0..(p.to - p.from) / 4]
+}
+
+/// The NBT vanilla had for a chunk. The entities are given back too.
+fn old_chunk_nbt(f: SlimeFile, spot: SlimeSpot, tiles: Vec<mcnbt.Tag>, entities: Vec<mcnbt.Tag>) -> mcnbt.Compound fails { StoreError } {
+    let c = SlimeCursor { at: spot.at.from, end: spot.at.to }
+    let sections: Vec<OldSection> = Vec.new()
+    let p = OldChunk.walk(f, mut c, mut sections)?
+    let level = mcnbt.Compound.new()
+    level.put_int("xPos", spot.x)
+    level.put_int("zPos", spot.z)
+    let list: Vec<mcnbt.Tag> = Vec.new()
+    let lit = false
+    for s in sections {
+        let t = mcnbt.Compound.new()
+        t.put_byte("Y", s.y)
+        if f.world >= PALETTES {
+            let at = SlimeCursor { at: s.blocks.from, end: s.blocks.to }
+            let palette: Vec<mcnbt.Tag> = Vec.new()
+            for _ in 0..s.palette { palette.push(.Compound(read_part(f.body, at.sized(f.body)?)?)) }
+            t.put_list("Palette", palette)
+            t.put_long_array("BlockStates", [std.bytes.load_u64_be(f.body, s.data.from + i * 8).to_i64() for i in 0..(s.data.to - s.data.from) / 8])
+        } else {
+            t.put("Blocks", byte_tag(f.body, s.blocks))
+            t.put("Data", byte_tag(f.body, s.data))
+        }
+        for (key, at) in [("BlockLight", s.lights.0), ("SkyLight", s.lights.1)] {
+            if at.from == at.to { continue }
+            t.put(key, byte_tag(f.body, at))
+            lit = true
+        }
+        list.push(.Compound(t))
+    }
+    level.put_list("Sections", list)
+    if f.world >= PALETTES {
+        level.put_int_array("Biomes", ints_of(f.body, p.biomes))
+        level.put_compound("Heightmaps", read_part(f.body, p.heights)?)
+        level.put_string("Status", if f.data_version >= VILLAGE { "full" } else { "postprocessed" })
+        if f.data_version >= VILLAGE && lit { level.put_byte("isLightOn", 1) }
+    } else {
+        level.put("Biomes", byte_tag(f.body, p.biomes))
+        level.put_int_array("HeightMap", ints_of(f.body, p.heights))
+        level.put_byte("TerrainPopulated", 1)
+        level.put_byte("LightPopulated", 1)
+    }
+    level.put_list("TileEntities", tiles.clone())
+    level.put_list("Entities", entities.clone())
+    level.put_long("LastUpdate", 0)
+    level.put_long("InhabitedTime", 0)
+    let root = mcnbt.Compound.new()
+    root.put_int("DataVersion", f.data_version)
+    root.put_compound("Level", level)
+    root
+}

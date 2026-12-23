@@ -1,0 +1,158 @@
+// Chat state against vanilla's own classes: $BMC_FIXTURES/bmc/chat.tsv, written by testing/ChatTrace.java.
+namespace bmc
+
+/// Signature number `k`, as in ChatTrace.java.
+fn numbered_signature(k: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for j in 0..SIGNATURE_BYTES { out.push(((k * 131 + j * 17 + (k >> 3) * j) & 255).to_u8()) }
+    out
+}
+
+fn number_list(text: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    if text == "-" { return out }
+    for part in text.split(",") { out.push(std.num.parse_u64(part)?) }
+    out
+}
+
+fn signature_list(text: str) -> Vec<Vec<u8>> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Vec<u8>> = []
+    for k in number_list(text)? { out.push(numbered_signature(k)) }
+    out
+}
+
+fn hex_id(text: str) -> mcwire.Uuid fails { std.Malformed } {
+    let b = std.enc.hex_decode_vec(text)?
+    mcwire.Uuid { high: std.bytes.load_u64_be(b, 0), low: std.bytes.load_u64_be(b, 8) }
+}
+
+/// Fields of a trace line and how many lines of each kind matched.
+struct Replay {
+    window: SeenMessages
+    cache: SignatureCache
+    chain: Option<ChatChain> = .None
+    player: mcwire.Uuid = mcwire.Uuid { high: 0, low: 0 }
+    windows: u64 = 0
+    pushes: u64 = 0
+    keys: u64 = 0
+    messages: u64 = 0
+    wrong: u64 = 0
+}
+
+fn Replay.note(mut r: Replay, right: bool, line: str) {
+    if right { return }
+    r.wrong += 1
+    if r.wrong < 6 { let _ = dbg("differs from vanilla: ${line}") }
+}
+
+fn Replay.take(mut r: Replay, line: str) fails { std.Malformed, std.Overflow } {
+    let c = line.split("\t")
+    match c[0] {
+        "window" => r.window = SeenMessages.new(),
+        "cache" => r.cache = SignatureCache.new(),
+        "add" => {
+            r.windows += 1
+            let tracked = r.window.add_pending(numbered_signature(std.num.parse_u64(c[1])?))
+            r.note(tracked == std.num.parse_u64(c[2])?, line)
+        },
+        "offset" => {
+            r.windows += 1
+            let done = try r.window.advance(std.num.parse_i64(c[1])?.to_i32())
+            r.note(done.is_ok() == (c[2] == "ok"), line)
+        },
+        "update" => {
+            r.windows += 1
+            let update = mcproto.LastSeenUpdate { offset: std.num.parse_i64(c[1])?.to_i32(), acknowledged: std.enc.hex_decode_vec(c[2])?, checksum: std.num.parse_i64(c[3])?.to_i8() }
+            let want = signature_list(c[5])?
+            let outcome = try r.window.apply(update)
+            let right = match outcome {
+                .Ok(seen) => c[4] == "ok" && seen == want,
+                .Err(_) => c[4] == "bad",
+            }
+            r.note(right, line)
+        },
+        "push" => {
+            r.pushes += 1
+            r.cache.push(signature_list(c[1])?, numbered_signature(std.num.parse_u64(c[2])?))
+            let k = std.num.parse_u64(c[3])?
+            let same: bool = true
+            for part in c[4].split(",") {
+                if r.cache.find(numbered_signature(k)).to_i64() != std.num.parse_i64(part)? { same = false }
+                k += 1
+            }
+            r.note(same, "push ${c[1]} ${c[2]}")
+        },
+        "chain" => {
+            r.keys += 1
+            r.player = hex_id(c[2])?
+            let expires_at = std.num.parse_i64(c[4])?
+            let session = mcproto.ChatSession { session_id: hex_id(c[3])?, expires_at, key: std.enc.hex_decode_vec(c[5])?, key_signature: std.enc.hex_decode_vec(c[6])? }
+            let services: Vec<mccrypt.RsaPublicKey> = []
+            if mccrypt.RsaPublicKey.from_der(std.enc.hex_decode_vec(c[1])?) is .Some(k) { services.push(k) }
+            let checked = checked_chain(services, r.player, session)
+            r.note(checked is .Some(_) == (c[7] == "ok"), line)
+            r.chain = checked
+        },
+        "message" => {
+            r.messages += 1
+            let .Some(held) = r.chain else {
+                r.note(false, line)
+                return
+            }
+            let chain = held.clone()
+            let signature: Vec<u8> = if c[1] == "-" { [] } else { std.enc.hex_decode_vec(c[1])? }
+            let content = std.bytes.to_str(std.enc.hex_decode_vec(c[2])?)?
+            let given = ChatMessage { sender: r.player, index: 0, signature, content, time_ms: std.num.parse_i64(c[3])?, salt: std.num.parse_i64(c[4])?, seen: signature_list(c[5])? }
+            let outcome = try chain.unpack(given, 1_766_000_000_000)
+            let got = match outcome {
+                .Ok(m) => "${m.index}",
+                .Err(e) => e.key,
+            }
+            r.chain = .Some(chain)
+            r.note(got == c[6], "message ${c[3]}: got ${got}, not ${c[6]}")
+        },
+        _ => r.note(false, line),
+    }
+}
+
+test "windows, signature numbers and signed chains answer as vanilla's" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? ""
+        if dir.is_empty() {
+            dbg("chat trace skipped: set BMC_FIXTURES, and record it with pkg/bmc/testing/ChatTrace.java")
+            return
+        }
+        let r = Replay { window: SeenMessages.new(), cache: SignatureCache.new() }
+        for line in std.sys.Fs.read_text("${dir}/bmc/chat.tsv")?.lines() { r.take(line)? }
+        dbg("chat trace: ${r.windows} window steps, ${r.pushes} cache steps, ${r.keys} keys, ${r.messages} messages, ${r.wrong} wrong")
+        assert r.windows == 4453 && r.pushes == 1800 && r.keys == 24 && r.messages == 280
+        assert r.wrong == 0
+    }
+}
+
+test "every message costs a second of talk" {
+    let t = Throttle { threshold: 200 }
+    for _ in 0..9 { assert !t.is_spam() }
+    assert t.is_spam()
+    // Ten seconds of silence, and nine more fit again.
+    for _ in 0..200 { t.tick() }
+    assert t.count == 0
+    let free = Throttle { threshold: 0 }
+    for _ in 0..500 { assert !free.is_spam() }
+}
+
+test "chat text holds no control characters and no section sign" {
+    assert is_chat_text("Hello, wörld! 漢字 😀 ~") && is_chat_text("")
+    assert !is_chat_text("a\nb") && !is_chat_text("\u{a7}c") && !is_chat_text("x\u{7f}")
+    // The bytes of the section sign's neighbours are fine: 0xA7 ends other characters too.
+    assert is_chat_text("ç") && is_chat_text("\u{127}")
+}
+
+test "keys are read from the documents authlib reads" {
+    let found = keys_address(b"{\"environment\":\"prod\",\"discovery\":{\"product\":\"x\",\"authentication\":{\"endpoints\":{\"getPublicKeys\":{\"uri\":\"https://a/keys\"}}}}}")?
+    assert found == "https://a/keys"
+    assert (try keys_address(b"{\"discovery\":{\"authentication\":{\"endpoints\":{}}}}")).is_err()
+    assert (try keys_address(b"{\"discovery\":{\"authentication\":{\"endpoints\":{\"getPublicKeys\":{\"uri\":\"file:///etc/passwd\"}}}}}")).is_err()
+    assert certificate_keys(b"{\"playerCertificateKeys\":[]}")?.is_empty()
+    assert (try certificate_keys(b"{\"playerCertificateKeys\":[{\"publicKey\":\"AAAA\"}]}")).is_err()
+}

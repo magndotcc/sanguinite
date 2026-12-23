@@ -1,0 +1,69 @@
+#!/bin/bash
+# Release build of the server: build/bmc, next to build/bmc.dat. Prints its size and the time taken.
+# Like tools/pkgtest it builds in a private workspace, with dependencies from their last version
+# that passed `check`. BMC_LIVE="a b" takes those dependencies as they are now.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+ws=${BMC_WS:-$HOME/.cache/bmc-ws}/build; mkdir -p "$ws/pkg" "$root/build"
+good=$HOME/.cache/bmc-ws/good; mkdir -p "$good"
+# One build at a time in a workspace: a second one waits. BMC_WS=DIR gives you a workspace of your own.
+exec 8> "$ws/.lock"; flock -w 600 8 || { echo "tools/build: another build has not finished" >&2; exit 1; }
+seen=" "; todo=bmc
+while [ -n "$todo" ]; do
+  next=""
+  for p in $todo; do
+    case "$seen" in *" $p "*) continue;; esac
+    seen="$seen$p "; from=$root/pkg/$p
+    if [ "$p" != bmc ] && [ -d "$good/$p" ]; then
+      case " ${BMC_LIVE:-} " in *" $p "*) ;; *) from=$good/$p;; esac
+    fi
+    mkdir -p "$ws/pkg/$p"
+    flock -s "$good/.lock" rsync -a --delete --exclude .blood "$from/" "$ws/pkg/$p/"
+    next="$next $(sed -n 's/.*path: "\.\.\/\([a-z0-9]*\)".*/\1/p' "$ws/pkg/$p/package.blood")"
+  done
+  todo=$(echo $next)
+done
+members=""; for p in $seen; do members="$members\"pkg/$p\", "; done
+printf 'Workspace {\n    members: [%s]\n    toolchain: "0.0.19"\n}\n' "${members%, }" > "$ws/workspace.blood"
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS="${BLOOD_JOBS:-2}"
+cd "$ws"
+start=$(date +%s.%N)
+# Built on the less busy of the rented machines (same system libraries, 8 cores) that can be reached, else here.
+# BMC_HOST=local builds here, BMC_HOST=NAME on that machine.
+remote() {
+  [ "${BMC_HOST:-auto}" != local ] || return 1
+  last=$(cat "$ws/.host" 2>/dev/null || true); best=999999; to=""
+  while read -r h_name h_addr h_user h_alias h_kind h_only; do
+    [ "$h_kind" = vm ] || continue
+    if [ "${BMC_HOST:-auto}" = auto ]; then [ "$h_only" != named ] || continue; else [ "$BMC_HOST" = "$h_name" ] || continue; fi
+    try="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=4 -o HostKeyAlias=$h_alias -i $HOME/.config/vm/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/vm/known_hosts"
+    # The load, with a bonus for the machine whose build cache is warm; a build needs about 4 GB of memory.
+    score=$(timeout 8 $try -n "$h_user@$h_addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' 2>/dev/null |
+      awk -v w="$([ "$h_name" = "$last" ] && echo 60 || echo 0)" '{ printf "%d", 100 * $1 / 8 - w + ($2 < 5000 ? 1000 : 0) + ($3 < 1000 ? 2000 : 0) }')
+    if [ -n "$score" ] && [ "$score" -lt "$best" ]; then best=$score; to="$h_user@$h_addr"; sh=$try; host=$h_name; fi
+  done < "$HOME/.cache/bmc-ws/hosts"
+  [ -n "$to" ] || return 1
+  $sh -n "$to" "mkdir -p '$ws/.tmp'; touch '$ws/.used'" 2>/dev/null || return 1
+  rsync -az --delete --exclude .blood --exclude .lock --exclude .tmp --exclude .used --exclude .host --exclude 'bmc.new*' -e "$sh" "$ws/" "$to:$ws/" || return 1
+  echo "(building on $host)" >&2; echo "$host" > "$ws/.host"
+  rc=0; $sh -n "$to" "export HOME='$HOME' BLOOD_JOBS=8 TMPDIR='$ws/.tmp' PATH='$HOME/.blood/lld:$HOME/.blood/bin':\$PATH; cd '$ws' && timeout ${BMC_TIMEOUT:-300} blood build ${1:+$(printf '%q ' "$@")} -o '$ws/bmc.new' bmc.main" || rc=$?
+  [ $rc != 255 ] || return 1
+  [ $rc = 0 ] || exit $rc
+  rsync -az -e "$sh" "$to:$ws/bmc.new" "$ws/bmc.new"
+}
+remote "$@" || timeout "${BMC_TIMEOUT:-300}" blood build "$@" -o "$ws/bmc.new" bmc.main
+# The program reads only the bmc.dat version it was built for, so both change together.
+want=$(sed -n 's/^pub const FORMAT_VERSION: u16 = //p' "$ws/pkg/mcdata/ids.blood")
+have=$(od -An -tu2 -j8 -N2 "$root/build/bmc.dat" 2>/dev/null | tr -d ' ')
+if [ "$want" != "$have" ]; then
+  echo "build/bmc.dat has version ${have:-none}, the program needs $want: making the data files again" >&2
+  "$root/tools/datagen/all" > "$ws/datagen.log" 2>&1 || { tail -5 "$ws/datagen.log" >&2; exit 1; }
+  have=$(od -An -tu2 -j8 -N2 "$root/build/bmc.dat" | tr -d ' ')
+  [ "$want" = "$have" ] || { echo "tools/datagen makes version $have: publish pkg/mcdata first (tools/pkgtest mcdata)" >&2; exit 1; }
+fi
+cp "$ws/bmc.new" "$root/build/.bmc.$$"; mv "$root/build/.bmc.$$" "$root/build/bmc"
+end=$(date +%s.%N)
+awk -v s="$start" -v e="$end" -v b="$(stat -c %s "$root/build/bmc")" 'BEGIN { printf "build/bmc: %.2f MB in %.1f s\n", b / 1e6, e - s }'
+for f in bmc.dat en_us.dat mcgen.dat structures.dat vanilla.pack; do
+  [ -f "$root/build/$f" ] || echo "build/$f is missing: tools/datagen/all makes it" >&2
+done

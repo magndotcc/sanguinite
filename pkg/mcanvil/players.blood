@@ -1,0 +1,183 @@
+// Ported from Calcite (MIT) storage/players.calx; vanilla's PlayerDataStorage.
+namespace mcanvil
+
+/// A world's `players/data`, vanilla's `PlayerDataStorage`.
+pub struct PlayerFiles {
+    /// The folder, as a path.
+    pub folder: str,
+}
+
+/// Opens the world's `players/data`, making it if it's missing, as vanilla makes it as the
+/// server starts.
+pub fn PlayerFiles.open(world: WorldFolder) -> PlayerFiles needs { std.sys.Fs } {
+    let folder = world.resource("players/data")
+    if !fs_is_dir(folder) {
+        // Vanilla doesn't look whether this worked either: saving says so if it didn't.
+        let _ = try std.sys.Fs.make_dir_all(folder)
+    }
+    PlayerFiles { folder }
+}
+
+/// A player's UUID as a file name, `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub struct PlayerId {
+    /// The 16 bytes of the UUID, in network order.
+    pub bytes: [u8; 16],
+}
+
+/// Parses a UUID string as `UUID.fromString` does, or none if it isn't one.
+pub fn PlayerId.parse(text: str) -> Option<PlayerId> {
+    if text.len() != 36 {
+        return .None
+    }
+    let bytes: [u8; 16] = [0u8; 16]
+    let out = 0u64
+    let hi: u8 = 0
+    let count: u64 = 0
+    for i in 0..36u64 {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                return .None
+            }
+            continue
+        }
+        let d = hex_value(b) ?? return .None
+        if count % 2 == 0 {
+            hi = d
+        } else {
+            bytes[out] = (hi << 4) | d
+            out += 1
+        }
+        count += 1
+    }
+    .Some(PlayerId { bytes })
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+/// The UUID in its usual lowercase form.
+pub fn PlayerId.to_string(p: PlayerId) -> str {
+    let hex = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push("-")
+        }
+        let b = p.bytes[i]
+        out.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}
+
+/// Reads the data of the player `id` as vanilla reads it as they join: `<uuid>.dat`, or if that
+/// isn't a file or can't be read, a copy of it kept as `<uuid>_corrupted_` and the time `now`,
+/// local, and `<uuid>.dat_old` read instead. None for a player new to the world, or whose files
+/// can't be read, who starts afresh. Data an older version saved goes through `fixer`, and what
+/// that throws, a failed join in vanilla, is the error.
+pub fn PlayerFiles.load<F: DataFixer>(
+    p: PlayerFiles,
+    id: PlayerId,
+    name: str,
+    now: std.time.DateTime,
+    fixer: F,
+    mut lines: Vec<LogLine>,
+) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs } {
+    let uuid = id.to_string()
+    let data = p.load_file("${uuid}.dat", name, mut lines)
+    if data is .None {
+        p.backup(uuid, name, now, mut lines)
+        data = p.load_file("${uuid}.dat_old", name, mut lines)
+    }
+    let found = data ?? return .Ok(.None)
+    let version = data_version_or(found, -1)
+    if !needs_nbt_fix(version) {
+        return .Ok(.Some(found))
+    }
+    .Ok(.Some(fixer.fix_nbt(.Player, found, version, mut lines)?))
+}
+
+/// Writes the data of the player `id` as vanilla saves it: to a new file moved over
+/// `<uuid>.dat` with `safe_replace`, the old one kept as `<uuid>.dat_old`. Whether it worked;
+/// what went wrong is in `lines`.
+pub fn PlayerFiles.save(
+    p: PlayerFiles,
+    id: PlayerId,
+    name: str,
+    data: mcnbt.Tag,
+    mut lines: Vec<LogLine>,
+) -> bool needs { std.sys.Fs } {
+    let uuid = id.to_string()
+    // Vanilla makes the folder only as the server starts. If it's gone since, or couldn't be made
+    // then, no player could be saved until the next start.
+    if !fs_is_dir(p.folder) { let _ = try std.sys.Fs.make_dir_all(p.folder) }
+    let temp = write_temp_nbt(p.folder, "${uuid}-", ".dat", data) catch {
+        SaveFailed { .. } => {
+            lines.push(LogLine.warn("Failed to save player data for ${name}"))
+            return false
+        },
+    }
+    safe_replace(path_join(p.folder, "${uuid}.dat"), temp, path_join(p.folder, "${uuid}.dat_old"), false, mut lines)
+}
+
+priv fn PlayerFiles.load_file(
+    p: PlayerFiles,
+    file: str,
+    name: str,
+    mut lines: Vec<LogLine>,
+) -> Option<mcnbt.Compound> needs { std.sys.Fs } {
+    let path = path_join(p.folder, file)
+    if !fs_is_file(path) {
+        return .None
+    }
+    let read: Result<mcnbt.Compound, str> = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => read_gzipped(bytes.view_of(), PLAYER_QUOTA),
+        .Err(e) => .Err(fs_exception(e, path)),
+    }
+    match read {
+        .Ok(c) => .Some(c.clone()),
+        .Err(_) => {
+            lines.push(LogLine.warn("Failed to load player data for ${name}"))
+            .None
+        },
+    }
+}
+
+// `<uuid>.dat`, if it's a file, copied aside. Its modified time isn't kept, which vanilla keeps:
+// the standard library has no call that sets one.
+priv fn PlayerFiles.backup(
+    p: PlayerFiles,
+    uuid: str,
+    name: str,
+    now: std.time.DateTime,
+    mut lines: Vec<LogLine>,
+) needs { std.sys.Fs } {
+    let path = path_join(p.folder, "${uuid}.dat")
+    if !fs_is_file(path) {
+        return
+    }
+    let copy = path_join(p.folder, "${uuid}_corrupted_${file_date(now)}.dat")
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        if !delete_if_exists(copy) {
+            fail std.sys.io(.NotEmpty, copy)
+        }
+        write_new_synced(copy, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => lines.push(LogLine.warn("Failed to copy the player.dat file for ${name}")),
+    }
+}
+
+/// The most player data may take. Vanilla has no limit; this one is far above any real player.
+pub const PLAYER_QUOTA: u64 = 1073741824

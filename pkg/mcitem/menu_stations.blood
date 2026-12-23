@@ -1,0 +1,600 @@
+// What each station does when its inputs change (`slotsChanged`) or its result is taken (`onTake`).
+namespace mcitem
+
+/// `AbstractContainerMenu.slotsChanged`. `own` is false when the player's inventory changed, which
+/// stations that compare the container ignore.
+fn Menu.slots_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules, own: bool) {
+    match m.kind {
+        .Inventory => { m.craft_changed(d, g, .None) },
+        .Crafting => { if !m.placing { m.craft_changed(d, g, .None) } },
+        .Anvil => {
+            m.broadcast(d, g)
+            if own { m.anvil_changed(d, g) }
+        },
+        .Smithing => {
+            m.broadcast(d, g)
+            if own { m.smithing_changed(d, g) }
+            let stuck = m.has_item(0) && m.has_item(1) && m.has_item(2) && !m.has_item(3)
+            m.data[0] = if stuck { 1 } else { 0 }
+        },
+        .Grindstone => {
+            m.broadcast(d, g)
+            if own {
+                m.result[0] = grindstone_result(g, m.own[0], m.own[1])
+                m.broadcast(d, g)
+            }
+        },
+        .Enchantment => { if own { m.enchanting_changed(d, g) } },
+        .Loom => { m.loom_changed(d, g) },
+        .Stonecutter => { m.cutter_changed(d, g) },
+        .Cartography => { m.cartography_changed(d, g) },
+        .Merchant => {
+            m.update_trade(g)
+            m.broadcast(d, g)
+        },
+        _ => { m.broadcast(d, g) },
+    }
+}
+
+// ---------------------------------------------------------------- crafting
+
+fn Menu.grid_width(m: Menu) -> i32 { if m.kind == .Inventory { 2 } else { 3 } }
+
+fn Menu.grid_input(m: Menu) -> CraftInput {
+    let w = m.grid_width()
+    CraftInput.of(w, w, m.own)
+}
+
+/// Recomputes the crafting result and tells the client at once, as vanilla does even mid-click.
+fn Menu.craft_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules, recipe_hint: Option<u32>) {
+    let input = m.grid_input()
+    let found: Option<u32> = .None
+    if recipe_hint is .Some(h) {
+        if input.count > 0 && crafting_matches_recipe(d, g.items, g.recipes, h, input) { found = .Some(h) }
+    }
+    if found is .None { found = match_crafting(d, g.items, g.recipes, input) }
+    let result = mcslot.ItemStack.empty()
+    if found is .Some(r) {
+        let locked = m.p.limited_crafting && !recipe_is_special(g.recipes, r) && !m.p.book.knows(r)
+        if !locked {
+            m.recipe = .Some(r)
+            m.gone_recipe = .None
+            result = assemble_crafting(d, g.items, g.recipes, r, input) ?? mcslot.ItemStack.empty()
+        }
+    }
+    m.result[0] = result.clone()
+    m.remote[0] = Remote { stack: .Some(result.clone()), hash: .None }
+    m.next_state()
+    m.out.push(.Slot { state_id: m.state_id, slot: 0, stack: result })
+}
+
+fn Menu.note_crafted(mut m: Menu, s: mcslot.ItemStack, count: i32) {
+    if count > 0 && !s.is_empty() { m.out.push(.Crafted { item_id: s.item_id, count }) }
+}
+
+/// `RecipeCraftingHolder.awardUsedRecipes`.
+fn Menu.award_recipe(mut m: Menu, g: ItemRules) {
+    if std.mem.replace(mut m.gone_recipe, .None) is .Some(gone) {
+        if gone.1 { m.gone_recipe = .Some(gone.clone()) }
+        m.out.push(.GoneRecipeUsed { name: gone.0, special: gone.1 })
+        return
+    }
+    let r = m.recipe ?? return
+    m.out.push(.RecipeUsed { recipe: r })
+    if !recipe_is_special(g.recipes, r) { m.recipe = .None }
+}
+
+/// `ResultSlot.checkTakeAchievements`.
+fn Menu.craft_award(mut m: Menu, g: ItemRules, mut s: mcslot.ItemStack) {
+    if m.taken > 0 {
+        m.note_crafted(s, m.taken)
+        m.crafted(mut s)
+    }
+    m.award_recipe(g)
+    m.taken = 0
+}
+
+/// `Item.onCraftedBy`: a map marked for scaling or locking becomes a new map.
+fn Menu.crafted(mut m: Menu, mut s: mcslot.ItemStack) {
+    if component_patch_state(s, C_MAP_POST_PROCESSING) != 1 { return }
+    let work = s.component(C_MAP_POST_PROCESSING)
+    unset_component(mut s, C_MAP_POST_PROCESSING)
+    m.follow_swap(s)
+    let id = map_id_of(s) ?? return
+    let info = m.map_info(id) ?? return
+    let lock = work is .Some(.MapPostProcessing(.Lock))
+    let to = m.maps.len().to_i32()
+    let scale = (info & 127) - 1
+    m.maps.push(if lock { info | 128 } else { (if scale < 4 { scale + 1 } else { 4 }) + 1 })
+    m.out.push(.MapMade { from: id, to, lock })
+    set_component(mut s, C_MAP_ID, .MapId(to))
+    m.follow_swap(s)
+}
+
+fn Menu.follow_swap(mut m: Menu, s: mcslot.ItemStack) {
+    if m.swapped >= 0 && !m.p.cells[m.swapped.to_u64()].is_empty() { m.p.cells[m.swapped.to_u64()] = s.clone() }
+}
+
+/// The map id a stack shows.
+pub fn map_id_of(s: mcslot.ItemStack) -> Option<i32> {
+    if component_of(s, C_MAP_ID) is .Some(.MapId(id)) { .Some(id) } else { .None }
+}
+
+fn Menu.map_info(m: Menu, id: i32) -> Option<u8> {
+    if id < 0 || id.to_u64() >= m.maps.len() || m.maps[id.to_u64()] == 0 { return .None }
+    .Some(m.maps[id.to_u64()])
+}
+
+/// `ResultSlot.onTake`: uses one of each ingredient up and puts back what the recipe leaves.
+priv fn craft_taken(d: mcdata.Dataset, g: ItemRules, mut m: Menu, mut s: mcslot.ItemStack) {
+    m.craft_award(g, mut s)
+    let w = m.grid_width()
+    let input = m.grid_input()
+    if input.count <= 0 { return }
+    let left = w
+    let top = w
+    for y in 0..w {
+        for x in 0..w {
+            if !m.own[(x + y * w).to_u64()].is_empty() {
+                if x < left { left = x }
+                if y < top { top = y }
+            }
+        }
+    }
+    let rest = match match_crafting(d, g.items, g.recipes, input) {
+        .Some(r) => remaining_crafting(d, g.items, g.recipes, r, input),
+        .None => input.stacks.clone(),
+    }
+    for y in 0..input.height {
+        for x in 0..input.width {
+            let slot = 1 + x + left + (y + top) * w
+            let back = std.mem.replace(mut rest[(x + y * input.width).to_u64()], mcslot.ItemStack.empty())
+            if m.has_item(slot) {
+                m.split_cell(slot, 1)
+                m.slots_changed(d, g, true)
+            }
+            if back.is_empty() { continue }
+            if !m.has_item(slot) {
+                m.container_set(d, g, slot, back)
+            } else if same_item_components(m.cell(slot), back) {
+                grow_stack(mut back, m.cell(slot).count)
+                m.container_set(d, g, slot, back)
+            } else {
+                m.give(g, mut back)
+                if !back.is_empty() { m.drop_stack(back, false) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- taking a result
+
+/// `Slot.onTake`: what taking `s` out of slot `i` costs and causes. Crafting may change `s`.
+fn Menu.on_take(mut m: Menu, d: mcdata.Dataset, g: ItemRules, i: i32, mut s: mcslot.ItemStack) {
+    match m.rule(i) {
+        .CraftResult => { craft_taken(d, g, mut m, mut s) },
+        .FurnaceResult => {
+            m.furnace_award(s)
+            m.slot_changed(d, g, i)
+        },
+        .Potion => {
+            if has_component(s, C_POTION) { m.out.push(.PotionTaken { stack: s.clone() }) }
+            m.slot_changed(d, g, i)
+        },
+        .AnvilResult => { m.anvil_taken(d, g) },
+        .SmithResult => {
+            m.note_crafted(s, s.count)
+            m.award_recipe(g)
+            for k in 0i32..3 {
+                if m.has_item(k) {
+                    m.set_count(k, m.cell(k).count - 1)
+                    let left = take_stack(mut m.own[k.to_u64()])
+                    m.container_set(d, g, k, left)
+                }
+            }
+            m.out.push(.SmithingUsed)
+        },
+        .GrindResult => {
+            m.out.push(.GrindstoneUsed { experience: grindstone_experience(g, m.own[0], m.own[1]) })
+            m.container_set(d, g, 0, mcslot.ItemStack.empty())
+            m.container_set(d, g, 1, mcslot.ItemStack.empty())
+        },
+        .LoomResult => {
+            m.slot_remove(d, g, 0, 1)
+            m.slot_remove(d, g, 1, 1)
+            if !m.has_item(0) || !m.has_item(1) { m.data[0] = -1 }
+            m.took_result()
+            m.slot_changed(d, g, i)
+        },
+        .CutResult => {
+            m.note_crafted(s, s.count)
+            m.award_recipe(g)
+            if !m.slot_remove(d, g, 0, 1).is_empty() { m.cutter_result(d, g, m.data[0]) }
+            m.took_result()
+            m.slot_changed(d, g, i)
+        },
+        .MapResult => {
+            m.slot_remove(d, g, 0, 1)
+            m.slot_remove(d, g, 1, 1)
+            m.crafted(mut s)
+            m.took_result()
+            m.slot_changed(d, g, i)
+        },
+        .TradeResult => { m.trade_taken(d, g, mut s) },
+        .CrafterResult => {},
+        _ => { m.slot_changed(d, g, i) },
+    }
+}
+
+/// The station's sound plays once however much a shift-click takes.
+fn Menu.took_result(mut m: Menu) {
+    for e in m.out { if e is .ResultTaken { return } }
+    m.out.push(.ResultTaken)
+}
+
+/// `Slot.onQuickCraft(picked, original)`: a shift-click moved `count` items of `original`.
+fn Menu.on_quick_craft(mut m: Menu, g: ItemRules, i: i32, original: mcslot.ItemStack, left: i32) {
+    let count = original.count - left
+    if count <= 0 { return }
+    let s = original.clone()
+    match m.rule(i) {
+        .CraftResult => {
+            m.taken += count
+            m.craft_award(g, mut s)
+        },
+        .FurnaceResult => {
+            m.taken += count
+            m.furnace_award(s)
+        },
+        .TradeResult => {
+            m.taken += count
+            m.note_crafted(s, m.taken)
+            m.taken = 0
+        },
+        _ => {},
+    }
+}
+
+/// `FurnaceResultSlot.checkTakeAchievements`.
+fn Menu.furnace_award(mut m: Menu, s: mcslot.ItemStack) {
+    m.note_crafted(s, m.taken)
+    m.out.push(.FurnaceTaken)
+    m.taken = 0
+}
+
+// ---------------------------------------------------------------- anvil and smithing
+
+fn Menu.anvil_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    let was_input = !m.own[0].is_empty()
+    let o = anvil_offer(d, g, m.own[0], m.own[1], m.name, m.p.creative)
+    if was_input { m.repair_count = o.repair_count }
+    m.only_renaming = o.only_renaming
+    m.data[0] = o.cost
+    let sends = o.computed
+    m.result[0] = o.result
+    if sends { m.broadcast(d, g) }
+}
+
+fn Menu.anvil_taken(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    if !m.p.creative { m.add_levels(-m.data[0]) }
+    if m.repair_count > 0 {
+        let extra = m.own[1].count - m.repair_count
+        let left = if !m.own[1].is_empty() && extra > 0 { copy_with_count(m.own[1], extra) } else { mcslot.ItemStack.empty() }
+        // `shrink` happens before `setItem`; both leave the same stack.
+        m.container_set(d, g, 1, left)
+    } else if !m.only_renaming {
+        m.container_set(d, g, 1, mcslot.ItemStack.empty())
+    }
+    m.data[0] = 0
+    m.container_set(d, g, 0, mcslot.ItemStack.empty())
+    let damage = !m.p.creative && m.p.rand.next_f32() < 0.12f32
+    m.out.push(.AnvilUsed { damage })
+}
+
+/// Changes the player's levels as `giveExperienceLevels` does.
+fn Menu.add_levels(mut m: Menu, by: i32) {
+    if by == 0 { return }
+    let v = m.p.levels.to_i64() + by.to_i64()
+    m.p.levels = if v < 0 { 0 } else if v > 2147483647 { 2147483647 } else { v.to_i32() }
+    m.out.push(.Levels { by })
+}
+
+/// Vanilla's `setItemName`: the anvil's text field. Returns whether the name counted as new.
+fn Menu.rename(mut m: Menu, d: mcdata.Dataset, g: ItemRules, text: str) -> bool {
+    let name = filter_text(text)
+    if utf16_len(name) > 50 { return false }
+    if m.name is .Some(old) { if old == name { return false } }
+    m.name = .Some(name.clone())
+    if m.has_item(2) {
+        if is_blank(name) { unset_component(mut m.result[0], C_CUSTOM_NAME) }
+        else { set_component(mut m.result[0], C_CUSTOM_NAME, .CustomName(literal_nbt(name))) }
+    }
+    m.anvil_changed(d, g)
+    true
+}
+
+/// `StringUtil.filterText`: drops control characters and the section sign.
+pub fn filter_text(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let ch: u32 = c
+        if ch != 167 && ch >= 32 && ch != 127 { out.push(std.text.from_scalar(ch)) }
+    }
+    out
+}
+
+/// A string's length in Java chars.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let ch: u32 = c
+        n += if ch >= 0x10000 { 2 } else { 1 }
+    }
+    n
+}
+
+fn Menu.smithing_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    let r = match_smithing(d, g.items, g.recipes, m.own[0], m.own[1], m.own[2])
+    m.recipe = r
+    m.gone_recipe = .None
+    m.result[0] = match r {
+        .Some(x) => assemble_smithing(d, g.items, g.recipes, x, m.own[0], m.own[1], m.own[2]) ?? mcslot.ItemStack.empty(),
+        .None => mcslot.ItemStack.empty(),
+    }
+}
+
+// ---------------------------------------------------------------- enchanting table
+
+priv fn can_be_enchanted(g: ItemRules, s: mcslot.ItemStack) -> bool {
+    !s.is_empty() && enchantable_value(g.items, s) is .Some(_) && has_component(s, C_ENCHANTMENTS)
+        && enchants_in(s, C_ENCHANTMENTS).is_empty()
+}
+
+fn Menu.enchanting_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    if !can_be_enchanted(g, m.own[0]) {
+        for k in 0u64..3 {
+            m.data[k] = 0
+            m.data[4 + k] = -1
+            m.data[7 + k] = -1
+        }
+        return
+    }
+    let r = Rand.legacy(m.data[3].to_i64())
+    for k in 0i32..3 {
+        let at = k.to_u64()
+        let cost = table_cost(mut r, g.items, k, m.bookcases, m.own[0])
+        m.data[at] = if cost < k + 1 { 0 } else { cost }
+        m.data[4 + at] = -1
+        m.data[7 + at] = -1
+    }
+    for k in 0i32..3 {
+        let at = k.to_u64()
+        if m.data[at] <= 0 { continue }
+        let draw = Rand.legacy(m.data[3].wrapping_add(k).to_i64())
+        let picks = table_picks_from(mut draw, g.enchants, g.items, g.books, m.own[0], m.data[at])
+        if picks.is_empty() { continue }
+        let clue = picks[draw.below(picks.len().to_i32()).to_u64()]
+        m.data[4 + at] = clue.id
+        m.data[7 + at] = clue.level
+    }
+    m.broadcast(d, g)
+}
+
+/// Enchanting with offer `k` (`EnchantmentMenu.clickMenuButton`).
+fn Menu.enchant(mut m: Menu, d: mcdata.Dataset, g: ItemRules, k: i32) -> bool {
+    if k < 0 || k > 2 { return false }
+    let price = k + 1
+    let cost = m.data[k.to_u64()]
+    let have = if m.own[1].is_empty() { 0 } else { m.own[1].count }
+    if have < price && !m.p.creative { return false }
+    if cost <= 0 || m.own[0].is_empty() || ((m.p.levels < price || m.p.levels < cost) && !m.p.creative) { return false }
+    let picks = table_picks(g.enchants, g.items, g.books, m.own[0], m.data[3], k, cost)
+    if picks.is_empty() { return true }
+    let before = m.p.levels
+    m.p.levels = if before < price { 0 } else { before - price }
+    m.p.enchant_seed = m.p.rand.next_i32()
+    if m.own[0].item_id == g.books.book {
+        let book = transmute_copy(m.own[0], g.books.enchanted_book, m.own[0].count, g.items.regs)
+        m.container_set(d, g, 0, book)
+    }
+    for e in picks { enchant_stack(g.books, mut m.own[0], e.id, e.level) }
+    if !m.p.creative { m.set_count(1, have - price) }
+    if m.own[1].is_empty() { m.container_set(d, g, 1, mcslot.ItemStack.empty()) }
+    m.out.push(.Enchanted { stack: m.own[0].clone(), cost: price })
+    m.slots_changed(d, g, true)
+    m.data[3] = m.p.enchant_seed
+    m.slots_changed(d, g, true)
+    true
+}
+
+// ---------------------------------------------------------------- loom
+
+priv fn patterns_for(g: ItemRules, d: mcdata.Dataset, s: mcslot.ItemStack) -> Vec<i32> {
+    if s.is_empty() { return g.ids.free_patterns.clone() }
+    let out: Vec<i32> = Vec.new()
+    if component_in(s, 68, g.items.regs) is .Some(.ProvidesBannerPatterns(set)) {
+        for id in set.ids { out.push(id) }
+        if set.tag is .Some(name) {
+            for id in tag_ids(d, "minecraft:banner_pattern", name) { out.push(id) }
+        }
+    }
+    out
+}
+
+fn Menu.loom_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    if m.own[0].is_empty() || m.own[1].is_empty() {
+        m.slot_set(d, g, 3, mcslot.ItemStack.empty())
+        m.choices = Vec.new()
+        m.data[0] = -1
+        return
+    }
+    let selected = m.data[0]
+    let old = if selected >= 0 && selected.to_u64() < m.choices.len() { m.choices[selected.to_u64()] } else { -1 }
+    m.choices = patterns_for(g, d, m.own[2])
+    let show = -1
+    if m.choices.len() == 1 {
+        m.data[0] = 0
+        show = m.choices[0]
+    } else {
+        m.data[0] = -1
+        if old >= 0 {
+            for i in 0..m.choices.len() {
+                if m.choices[i] == old {
+                    show = old
+                    m.data[0] = i.to_i32()
+                    break
+                }
+            }
+        }
+    }
+    if show >= 0 {
+        let layers = if component_of(m.own[0], 75) is .Some(.BannerPatterns(v)) { v.len() } else { 0u64 }
+        if layers >= 6 {
+            m.data[0] = -1
+            m.slot_set(d, g, 3, mcslot.ItemStack.empty())
+        } else {
+            m.loom_result(d, g, show)
+        }
+    } else {
+        m.slot_set(d, g, 3, mcslot.ItemStack.empty())
+    }
+    m.broadcast(d, g)
+}
+
+fn Menu.loom_result(mut m: Menu, d: mcdata.Dataset, g: ItemRules, pattern: i32) {
+    let out = mcslot.ItemStack.empty()
+    if !m.own[0].is_empty() && !m.own[1].is_empty() {
+        if component_of(m.own[1], 47) is .Some(.Dye(color)) {
+            out = copy_with_count(m.own[0], 1)
+            let layers = if component_of(out, 75) is .Some(.BannerPatterns(v)) { v } else { Vec.new() }
+            layers.push(mcslot.BannerLayer { pattern: .Id(pattern), color })
+            set_component(mut out, 75, .BannerPatterns(move layers))
+        }
+    }
+    if !stacks_match(out, m.result[0]) { m.slot_set(d, g, 3, out) }
+}
+
+// ---------------------------------------------------------------- stonecutter
+
+fn Menu.cutter_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    let id = if m.own[0].is_empty() { 0 } else { m.own[0].item_id }
+    if id == m.cut_item { return }
+    m.cut_item = id
+    m.data[0] = -1
+    m.slot_set(d, g, 1, mcslot.ItemStack.empty())
+    let list: Vec<i32> = Vec.new()
+    for r in stonecutting_recipes(d, g.recipes, m.own[0]) { list.push(r.to_i32()) }
+    m.choices = move list
+    m.kept.clear()
+}
+
+fn Menu.cutter_result(mut m: Menu, d: mcdata.Dataset, g: ItemRules, at: i32) {
+    let out = mcslot.ItemStack.empty()
+    let used: Option<u32> = .None
+    m.gone_recipe = .None
+    if at >= 0 && at.to_u64() < m.choices.len() {
+        let i = at.to_u64()
+        if m.choices[i] >= 0 { used = .Some(m.choices[i].to_u32()) }
+        if i < m.kept.len() {
+            out = m.kept[i].1.clone()
+            if used is .None { m.gone_recipe = .Some((m.kept[i].0.clone(), false)) }
+        } else if used is .Some(r) { out = recipe_result(d, g.items, g.recipes, r) ?? mcslot.ItemStack.empty() }
+    }
+    m.recipe = used
+    m.slot_set(d, g, 1, out)
+    m.broadcast(d, g)
+}
+
+// ---------------------------------------------------------------- cartography table
+
+fn Menu.cartography_changed(mut m: Menu, d: mcdata.Dataset, g: ItemRules) {
+    let both = !m.own[0].is_empty() && !m.own[1].is_empty()
+    if !both {
+        m.result[0] = mcslot.ItemStack.empty()
+        return
+    }
+    let info = m.map_info(map_id_of(m.own[0]) ?? return) ?? return
+    let locked = info >= 128
+    let scale = (info & 127) - 1
+    let extra = m.own[1].item_id
+    let out = mcslot.ItemStack.empty()
+    if extra == g.ids.paper && g.ids.extendable_maps.has(m.own[0].item_id) && !locked && scale < 4 {
+        out = copy_with_count(m.own[0], 1)
+        set_component(mut out, C_MAP_POST_PROCESSING, .MapPostProcessing(.Scale))
+        m.broadcast(d, g)
+    } else if extra == g.ids.glass_pane && !locked {
+        out = copy_with_count(m.own[0], 1)
+        set_component(mut out, C_MAP_POST_PROCESSING, .MapPostProcessing(.Lock))
+        m.broadcast(d, g)
+    } else {
+        if extra != g.ids.map {
+            m.result[0] = mcslot.ItemStack.empty()
+            m.broadcast(d, g)
+            return
+        }
+        out = copy_with_count(m.own[0], 2)
+        m.broadcast(d, g)
+    }
+    if !stacks_match(out, m.result[0]) {
+        m.result[0] = out
+        m.broadcast(d, g)
+    }
+}
+
+// ---------------------------------------------------------------- trading
+
+/// `MerchantContainer.updateSellItem`.
+fn Menu.update_trade(mut m: Menu, g: ItemRules) {
+    m.active_offer = -1
+    let first: u64 = if m.own[0].is_empty() { 1 } else { 0 }
+    if m.own[first].is_empty() {
+        m.own[2] = mcslot.ItemStack.empty()
+        m.trade_xp = 0
+        return
+    }
+    if m.offers.len() > 0 {
+        let b = if first == 1 { mcslot.ItemStack.empty() } else { m.own[1].clone() }
+        let found = find_offer(m.offers, g.items, m.own[first], b, m.hint) ?? -1
+        if found < 0 || m.offers[found.to_u64()].out_of_stock() {
+            m.active_offer = found
+            found = find_offer(m.offers, g.items, b, m.own[first], m.hint) ?? -1
+        }
+        if found >= 0 && !m.offers[found.to_u64()].out_of_stock() {
+            m.active_offer = found
+            let o = m.offers[found.to_u64()]
+            let out = o.result.clone()
+            let max = max_stack_size(g.items, out)
+            if out.count > max { out.count = max }
+            m.trade_xp = o.xp
+            m.own[2] = out
+        } else {
+            m.own[2] = mcslot.ItemStack.empty()
+            m.trade_xp = 0
+        }
+    }
+    m.out.push(.TradeUpdated)
+}
+
+/// `MerchantResultSlot.onTake`: pays for the offer.
+fn Menu.trade_taken(mut m: Menu, d: mcdata.Dataset, g: ItemRules, mut s: mcslot.ItemStack) {
+    m.note_crafted(s, m.taken)
+    m.crafted(mut s)
+    m.taken = 0
+    let at = m.active_offer
+    if at < 0 || at.to_u64() >= m.offers.len() { return }
+    let o = m.offers[at.to_u64()]
+    let price = o.price(g.items)
+    let second = if o.cost_b is .Some(c) { c.count } else { 0 }
+    let straight = o.satisfied(g.items, m.own[0], m.own[1])
+    if straight || o.satisfied(g.items, m.own[1], m.own[0]) {
+        let a = if straight { 0i32 } else { 1i32 }
+        m.set_count(a, m.cell(a).count - price)
+        if second > 0 { m.set_count(1 - a, m.cell(1 - a).count - second) }
+        m.offers[at.to_u64()].uses += 1
+        m.out.push(.Traded { index: at })
+        let one = take_stack(mut m.own[0])
+        m.container_set(d, g, 0, one)
+        let two = take_stack(mut m.own[1])
+        m.container_set(d, g, 1, two)
+    }
+}

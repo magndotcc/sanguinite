@@ -1,0 +1,398 @@
+// What travelling asks of the server and tells it. The server implements `Game` over all its dimensions; tests do so
+// on small worlds in memory.
+//
+// An entity is a `u64` of the server's choosing, the same as in `mcexec`: it stays that entity's own, and the number of
+// one that is gone is known as gone. A player keeps theirs when they change dimension or respawn; anything else becomes
+// a new entity in the other dimension, as in vanilla, and `recreate` gives its number. A dimension is a small number.
+namespace mctravel
+
+/// The dimensions portals know. Others only have what `/tp` does.
+@derive(Copy, Eq)
+pub enum Realm {
+    Overworld
+    Nether
+    End
+    Other
+}
+
+/// What does not change about a dimension.
+@derive(Copy)
+pub struct Dimension {
+    pub realm: Realm = .Overworld,
+    /// Lowest and highest block.
+    pub min_y: i32 = -64,
+    pub max_y: i32 = 319,
+    /// `logical_height`: portals and chorus fruit stay below it.
+    pub logical_height: i32 = 384,
+    /// `coordinate_scale`: 8 for the Nether.
+    pub scale: f64 = 1.0,
+    /// `has_ceiling`.
+    pub ceiling: bool = false,
+    /// `ChunkGenerator.getSpawnHeight`: 64, or the top of a flat world.
+    pub spawn_height: i32 = 64,
+}
+
+/// `DimensionType.logicalHeight` as the highest block portals may use.
+fn Dimension.portal_top(d: Dimension) -> i32 { std.num.min(d.max_y, d.min_y + d.logical_height - 1) }
+
+/// The heightmaps asked for.
+@derive(Copy, Eq)
+pub enum Surface {
+    MotionBlocking
+    WorldSurface
+    OceanFloor
+    MotionBlockingNoLeaves
+}
+
+/// The three portals.
+@derive(Copy, Eq)
+pub enum Portal {
+    Nether
+    End
+    Gateway
+}
+
+/// An entity's stay in a portal (`PortalProcessor`). The server keeps it for each entity that has one, or none.
+@derive(Copy, Eq)
+pub struct Contact {
+    pub portal: Portal,
+    /// The portal block it came into.
+    pub entry: mcblock.Pos,
+    /// How long it has been inside, in ticks.
+    pub time: i32 = 0,
+    /// Whether it was inside since the last tick.
+    pub inside: bool = true,
+    /// It may go, but the chunks on the other side are not there yet.
+    pub waiting: bool = false,
+}
+
+/// What the block entity of an end gateway knows.
+@derive(Copy, Eq)
+pub struct Gateway {
+    pub exit: Option<mcblock.Pos> = .None,
+    pub exact: bool = false,
+    /// `isCoolingDown`.
+    pub cooling: bool = false,
+}
+
+/// Where players spawn: `LevelData.RespawnData`.
+@derive(Copy)
+pub struct Spawn {
+    pub dim: u8 = 0,
+    pub pos: mcblock.Pos = mcblock.Pos { x: 0, y: 0, z: 0 },
+    pub yaw: f32 = 0.0f32,
+    pub pitch: f32 = 0.0f32,
+}
+
+/// A player's own spawn point: `ServerPlayer.RespawnConfig`.
+@derive(Copy)
+pub struct OwnSpawn {
+    pub at: Spawn,
+    /// Set by `/spawnpoint`: no bed or anchor is needed.
+    pub forced: bool = false,
+}
+
+/// `BedRule.canSetSpawn` and `canSleep`.
+@derive(Copy, Eq)
+pub enum BedRule {
+    Always
+    WhenDark
+    Never
+}
+
+/// What an entity is and where.
+@derive(Copy)
+pub struct Who {
+    /// Its number in `minecraft:entity_type`.
+    pub kind: u16,
+    pub dim: u8,
+    pub at: mcphys.Vec3,
+    /// `getKnownMovement`: how it moves. For a player what their client last said, or how the vehicle moves that they do not
+    /// steer; for what a player steers how that player moves. A minecart's x and z are at most 0.4 (`cart_speed`).
+    pub speed: mcphys.Vec3 = mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    pub yaw: f32 = 0.0f32,
+    pub pitch: f32 = 0.0f32,
+    /// Its size in the pose it has.
+    pub width: f32 = 0.6f32,
+    pub height: f32 = 1.8f32,
+    pub on_ground: bool = false,
+    /// `isAlive`.
+    pub alive: bool = true,
+    /// `isRemoved`.
+    pub removed: bool = false,
+    pub sleeping: bool = false,
+    /// `portalCooldown` in ticks.
+    pub cooldown: i32 = 0,
+    /// A creaking that belongs to a heart (`isHeartBound`).
+    pub bound: bool = false,
+    pub silent: bool = false,
+    // Players only:
+    pub spectator: bool = false,
+    /// `isCreative`.
+    pub creative: bool = false,
+    /// `getAbilities().invulnerable`: the creative delay counts in nether portals.
+    pub invulnerable: bool = false,
+    /// `seenCredits`, saved with the player.
+    pub seen_credits: bool = false,
+    /// `wonGame`: they are looking at the credits.
+    pub won: bool = false,
+    /// `isChangingDimension`: their client has not said yet that it is there.
+    pub changing: bool = false,
+}
+
+/// `OldMinecartBehavior.getKnownMovement`.
+pub fn cart_speed(v: mcphys.Vec3) -> mcphys.Vec3 { mcphys.Vec3 { x: mcphys.clamp_f64(v.x, -0.4, 0.4), y: v.y, z: mcphys.clamp_f64(v.z, -0.4, 0.4) } }
+
+fn Who.player(w: Who) -> bool { w.kind == mcentity.PLAYER_TYPE_ID }
+
+/// The number game rules asked for.
+@derive(Copy, Eq)
+pub enum Rule {
+    /// `players_nether_portal_default_delay`, in ticks.
+    PortalDelay
+    /// `players_nether_portal_creative_delay`.
+    PortalCreativeDelay
+    /// `allow_entering_nether_using_portals`, 0 or 1.
+    EnterNether
+    /// `respawn_radius`.
+    RespawnRadius
+    /// `keep_inventory`, 0 or 1.
+    KeepInventory
+    /// `ender_pearls_vanish_on_death`, 0 or 1.
+    PearlsVanish
+}
+
+/// What a player's client is sent, in vanilla's order. The server fills in what only it knows.
+@derive(Copy)
+pub enum Packet {
+    /// `respawn` for a dimension. `keep`: 1 the attributes, 2 the synced data.
+    Respawn { dim: u8, keep: u8 }
+    /// `change_difficulty` of a dimension.
+    Difficulty { dim: u8 }
+    /// The entity event that tells their permission level, and the commands they may use (`sendPlayerPermissionLevel`).
+    Permissions
+    /// `player_position` with a new teleport id; what the client says of its place is ignored until it confirms it.
+    Position { to: Move, relative: u16 }
+    Abilities
+    /// `initialize_border` of a dimension.
+    Border { dim: u8 }
+    /// `createFullSyncPacket`: `set_time` with all clocks.
+    Clocks
+    /// `set_default_spawn_position`.
+    WorldSpawn { spawn: Spawn }
+    /// `game_event`: one of `EVENT_*`.
+    GameEvent { event: u8, value: f32 }
+    /// `TickRateManager.updateJoiningPlayer`: `ticking_state` and `ticking_step`.
+    TickRate
+    /// `inventoryMenu.sendAllDataToRemote`; health, food and experience are sent again too (`resetSentInfo`).
+    Inventory
+    HeldSlot
+    /// `set_experience`.
+    Experience
+    /// `update_mob_effect` for each effect; `fresh`: the client blends it in.
+    Effects { fresh: bool }
+    /// `post_effects`.
+    PostEffects
+    /// `level_event` 1032 at 0 0 0: the sound of a portal.
+    PortalSound
+    /// `teleport_entity`.
+    Entity { entity: u64, to: Move, relative: u16, on_ground: bool }
+    /// `set_camera` to themselves.
+    OwnCamera
+    /// `block.respawn_anchor.deplete` at the corner of a block, volume and pitch 1, source `blocks`.
+    AnchorSound { pos: mcblock.Pos }
+}
+
+/// `ClientboundGameEventPacket`'s events used here.
+pub const EVENT_NO_RESPAWN_BLOCK: u8 = 0
+pub const EVENT_START_RAINING: u8 = 1
+pub const EVENT_WIN_GAME: u8 = 4
+pub const EVENT_RAIN_LEVEL: u8 = 7
+pub const EVENT_THUNDER_LEVEL: u8 = 8
+pub const EVENT_CHUNKS_LOAD_START: u8 = 13
+
+/// Something that happened, beside what clients are sent.
+pub enum News {
+    /// The advancement trigger `changed_dimension`.
+    ChangedDimension { player: u64, from: u8, to: u8 }
+    /// The advancement trigger `nether_travel`, with where they went into the Nether.
+    NetherTravel { player: u64, entered: mcphys.Vec3 }
+    /// `block.minecraft.set_spawn` for the player.
+    SpawnSet { player: u64 }
+    /// `gameEvent(TELEPORT)` where `entity` was.
+    Teleported { entity: u64, from: mcphys.Vec3 }
+    /// `broadcastEntityEvent(46)`: the particles of an enderman or of chorus fruit.
+    Vanished { entity: u64 }
+    /// A sound event by name, without `minecraft:`; volume and pitch 1.
+    Sound { dim: u8, at: mcphys.Vec3, name: str, source: u8 }
+    /// `level_event` 2017 for all near: a trail of particles; `data` holds the way.
+    Trail { dim: u8, from: mcblock.Pos, data: i32 }
+}
+
+/// Everything travelling asks of the game. What has a default is only needed by what its comment names.
+///
+/// Vanilla loads and makes chunks on the spot. A server that does not wait for them answers `false` from `ready` or
+/// `portals`, sees to it that they come, and the entity waits in its portal until they are there.
+pub trait Game {
+    // --- Tables ---
+
+    fn blocks(g: Self) -> view mcblock.Blocks
+    fn shapes(g: Self) -> view mcphys.ShapeTable
+    fn sines(g: Self) -> view mcphys.SinTable
+    /// `isSuffocating` of a state (`mcdata.STATE_MORE_SUFFOCATING`), for beds.
+    fn suffocates(g: Self, state: u32) -> bool { false }
+
+    // --- Dimensions ---
+
+    fn dimension(g: Self, dim: u8) -> Dimension
+    /// The number of the dimension `minecraft:overworld`, `the_nether` or `the_end`; none when the server has none.
+    fn realm(g: Self, r: Realm) -> Option<u8>
+    fn border_of(g: Self, dim: u8) -> view Border
+    fn state_at(g: Self, dim: u8, p: mcblock.Pos) -> u32
+    /// What mcphys asks of a block (`StateTable.info`).
+    fn info_at(g: Self, dim: u8, x: i32, y: i32, z: i32) -> mcphys.BlockInfo
+    /// `Level.getHeight`: the first free height above the surface.
+    fn height(g: Self, dim: u8, what: Surface, x: i32, z: i32) -> i32
+    /// The bottom of a chunk's highest section with a block in it; none for an empty chunk. For gateways.
+    fn top_section(g: Self, dim: u8, cx: i32, cz: i32) -> Option<i32> { .None }
+    /// Whether the chunk is there (`hasChunkAt`), without loading it.
+    fn chunk_there(g: Self, dim: u8, x: i32, z: i32) -> bool { true }
+    /// Whether all chunks of a box of blocks are there, asking for those that are not.
+    fn ready(mut g: Self, dim: u8, low: mcblock.Pos, high: mcblock.Pos) -> bool { true }
+    /// The points of interest `nether_portal` no further than `radius` east or south, as `PoiManager.getInSquare` gives
+    /// them. False while some chunk's points are not read yet.
+    fn portals(mut g: Self, dim: u8, around: mcblock.Pos, radius: i32, mut out: Vec<mcblock.Pos>) -> bool
+    /// `Level.setBlock` with vanilla's update flags.
+    fn set(mut g: Self, dim: u8, p: mcblock.Pos, state: u32, flags: u32)
+    /// `destroyBlock(pos, true)`: with its drops.
+    fn destroy(mut g: Self, dim: u8, p: mcblock.Pos) {}
+    /// The end gateway's block entity here.
+    fn gateway(g: Self, dim: u8, p: mcblock.Pos) -> Option<Gateway> { .None }
+    /// `setExitPosition`.
+    fn set_exit(mut g: Self, dim: u8, p: mcblock.Pos, exit: mcblock.Pos, exact: bool) {}
+    /// `triggerCooldown`: `mctile.use_gateway`.
+    fn rest_gateway(mut g: Self, dim: u8, p: mcblock.Pos) {}
+    /// `addTicketWithRadius(PORTAL, chunk, 3)`.
+    fn portal_ticket(mut g: Self, dim: u8, cx: i32, cz: i32)
+    /// `addTicketWithRadius(ENDER_PEARL, chunk, 2)`, and `resetEmptyTime`.
+    fn pearl_ticket(mut g: Self, dim: u8, cx: i32, cz: i32) {}
+    /// `resetEmptyTime`: the dimension goes on ticking for a while without players.
+    fn wake(mut g: Self, dim: u8) {}
+    fn rule_of(g: Self, rule: Rule) -> i32
+    /// `RESPAWN_ANCHOR_WORKS` here.
+    fn anchor_works(g: Self, dim: u8, p: mcblock.Pos) -> bool { Game.dimension(g, dim).realm == .Nether }
+    /// `bed_rule`, or `straw_bed_rule`, here: whether a bed sets the spawn point.
+    fn bed_sets_spawn(g: Self, dim: u8, p: mcblock.Pos, straw: bool) -> BedRule { if straw || Game.dimension(g, dim).realm != .Overworld { .Never } else { .Always } }
+    /// The same rule's `can_sleep`.
+    fn bed_rest(g: Self, dim: u8, p: mcblock.Pos, straw: bool) -> BedRule { if Game.dimension(g, dim).realm != .Overworld { .Never } else { .WhenDark } }
+    /// Whether a monster in the box keeps this player from sleeping (`isPreventingPlayerRest`).
+    fn monster_in(g: Self, player: u64, box: mcphys.Aabb) -> bool { false }
+    /// `isDarkOutside`, for beds.
+    fn is_dark(g: Self, dim: u8) -> bool { false }
+    /// `isRaining`, and the levels of rain and thunder, for who comes into a dimension.
+    fn weather(g: Self, dim: u8) -> Option<(f32, f32)> { .None }
+    /// Where players spawn, as set (`getRespawnData` of the level data). See `world_spawn`.
+    fn spawn(g: Self) -> Spawn
+    /// The world's default game mode: 0 survival, 1 creative, 2 adventure, 3 spectator.
+    fn default_mode(g: Self) -> u8 { 0 }
+    /// `nextInt(bound)` of a new random source (`createThreadLocalInstance`).
+    fn random_i32(mut g: Self, bound: i32) -> i32
+    /// `nextDouble` of the same.
+    fn random_f64(mut g: Self) -> f64 { 0.5 }
+
+    // --- Entities ---
+
+    fn who(g: Self, e: u64) -> Who
+    /// `CollisionContext.of(entity)`: `mcentity.mover_of`.
+    fn mover(g: Self, e: u64) -> mcphys.Mover { mcphys.Mover { y: Game.who(g, e).at.y } }
+    fn vehicle(g: Self, e: u64) -> Option<u64>
+    /// Its direct riders in their order.
+    fn passengers(g: Self, e: u64, mut out: Vec<u64>)
+    /// `getControllingPassenger`.
+    fn controller(g: Self, e: u64) -> Option<u64> { .None }
+    /// `removeVehicle`: off the vehicle, staying where it is.
+    fn leave_vehicle(mut g: Self, e: u64)
+    /// `stopRiding`: off the vehicle, a living entity to a free place beside it (`mcentity.get_off`).
+    fn stop_riding(mut g: Self, e: u64)
+    /// `startRiding(vehicle, true, false)`, with all that mounting does: horses and camels turn their rider to where they
+    /// looked a tick ago (`getViewYRot(0)`), which for one that has just been made is a yaw of 0.
+    fn start_riding(mut g: Self, e: u64, vehicle: u64)
+    /// Puts it exactly here, its old place too, with this rotation (body `setYRot`, head and pitch) and speed, and forgets
+    /// the way it went this tick: the end of `teleportSetPosition`.
+    fn place(mut g: Self, e: u64, to: Move)
+    /// `snapTo` with the rotation it has: the old place too is this one, speed stays, and its riders come along
+    /// (`teleportPassengers`). For a player among them `hop` resets the checks.
+    fn snap(mut g: Self, e: u64, at: mcphys.Vec3) {}
+    /// `setYHeadRot`.
+    fn set_head(mut g: Self, e: u64, yaw: f32) {}
+    /// `EntityType.create` in another dimension and `restoreFrom`: all that is saved, and the same UUID, portal cooldown
+    /// and contact. It is not in the world yet. None when it can't be.
+    fn recreate(mut g: Self, e: u64, dim: u8) -> Option<u64>
+    /// `removeAfterChangingDimensions`: takes the old one away without a trace; its leash goes without dropping, and the
+    /// empty stacks a mob held do not drop.
+    fn remove(mut g: Self, e: u64)
+    /// `addDuringTeleport`: the new one, or the player, comes into the world of its dimension.
+    fn enter(mut g: Self, e: u64)
+    /// Takes a player out of the world they are in, keeping all they are (`removePlayerImmediately(CHANGED_DIMENSION)`).
+    fn leave(mut g: Self, player: u64)
+    /// `setServerLevel` of a player who left: `who` says so from now on. They are not in the world before `enter`.
+    fn change_dimension(mut g: Self, player: u64, dim: u8)
+    fn contact(g: Self, e: u64) -> Option<Contact>
+    fn set_contact(mut g: Self, e: u64, contact: Option<Contact>)
+    fn set_cooldown(mut g: Self, e: u64, ticks: i32)
+    /// `nextDouble` and `nextFloat` of the entity's own random source, for chorus fruit and ender pearls.
+    fn own_double(mut g: Self, e: u64) -> f64 { 0.5 }
+    fn own_float(mut g: Self, e: u64) -> f32 { 1.0f32 }
+    /// Whether an entity nobody can go through (`canBeCollidedWith`: boats, shulkers) touches the box.
+    fn entity_in(g: Self, dim: u8, box: mcphys.Aabb) -> bool { false }
+    /// What a kind does once it was teleported: an item joins its neighbours (`mergeWithNeighbours`), primed TNT spares
+    /// portals from now on (`setUsedPortal`). For others nothing.
+    fn arrived(mut g: Self, e: u64) {}
+    /// `AbstractVillager.stopTrading`.
+    fn stop_trading(mut g: Self, e: u64) {}
+    /// `FallingBlockEntity.forceTickAfterTeleportToDuplicate` of the old entity.
+    fn duplicate(mut g: Self, e: u64, on: bool) {}
+    /// Navigation stops and it falls from here: `resetFallDistance`, `resetCurrentImpulseContext`.
+    fn stop_path(mut g: Self, e: u64) {}
+    fn reset_fall(mut g: Self, e: u64) {}
+    /// `hurtServer` with `ender_pearl`.
+    fn hurt_by_pearl(mut g: Self, e: u64, amount: f32) {}
+    /// An endermite appears in `dim`, the pearl's dimension, at the place `e` has in its own, if monsters spawn there and it is not peaceful.
+    fn spawn_endermite(mut g: Self, e: u64, dim: u8) {}
+    /// The player who threw this ender pearl, if they are there.
+    fn thrower(g: Self, e: u64) -> Option<u64> { .None }
+
+    // --- Players ---
+
+    /// Players whose camera is this entity, of its dimension, in the order they came.
+    fn watchers(g: Self, e: u64, mut out: Vec<u64>) {}
+    /// Their camera is their own eyes again. True when it was not.
+    fn reset_camera(mut g: Self, player: u64) -> bool { false }
+    fn send(mut g: Self, player: u64, p: Packet)
+    /// Sends it to all who see `e`, without those who ride on it (`sendToTrackingPlayersFiltered`).
+    fn send_near(mut g: Self, e: u64, p: Packet) {}
+    /// `connection.resetPosition` and `resetFlyingTicks`: where the server's checks of their movement begin.
+    fn reset_checks(mut g: Self, player: u64) {}
+    /// A search for a spawn place that waits for chunks. A server that never lets one wait need not keep it.
+    fn search(g: Self, player: u64) -> Option<Search> { .None }
+    fn set_search(mut g: Self, player: u64, s: Option<Search>) {}
+    fn own_spawn(g: Self, player: u64) -> Option<OwnSpawn> { .None }
+    fn set_own_spawn(mut g: Self, player: u64, spawn: Option<OwnSpawn>) {}
+    /// `enteredNetherPosition`, saved with the player.
+    fn nether_entry(g: Self, player: u64) -> Option<mcphys.Vec3> { .None }
+    fn set_nether_entry(mut g: Self, player: u64, at: Option<mcphys.Vec3>) {}
+    /// `isChangingDimension`; the server ends it when the client says that it accepted the teleport.
+    fn set_changing(mut g: Self, player: u64) {}
+    fn stop_using(mut g: Self, player: u64) {}
+    /// `stopSleepInBed(true, true)`.
+    fn wake_up(mut g: Self, player: u64) {}
+    /// `wonGame` and `seenCredits` are true from now on.
+    fn set_won(mut g: Self, player: u64) {}
+    /// A new `ServerPlayer` in place of the old one, in the world of `dim`, not yet in it: with the same number, connection
+    /// and tags, and what `keeps` says of the old one's. It has the place it is given next, and rides nothing: what the
+    /// old one still rode when it had won the game loses it without a word. Gives the yaw of its head, which
+    /// for a new entity is `nextFloat() * 360` of its random source, until its client says where it looks.
+    fn renew(mut g: Self, player: u64, dim: u8, all: bool) -> f32 { 0.0f32 }
+
+    fn told(mut g: Self, n: News) {}
+}

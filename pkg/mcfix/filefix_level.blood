@@ -1,0 +1,337 @@
+// Ported from Calcite (MIT) storage/filefix.calx: the file fixes that read and write level.dat and
+// what's taken out of it.
+namespace mcfix
+
+/// The most a saved file may take as it's read.
+pub const FILE_QUOTA: u64 = 1073741824
+
+/// `NbtUtils.getDataVersion`: `DataVersion` if it's a number, else -1.
+pub fn version_in(m: Fields) -> i32 {
+    if m.contains("DataVersion") { m.at("DataVersion").number_int() ?? -1 } else { -1 }
+}
+
+/// `getCompoundOrEmpty`.
+pub fn compound_in(m: Fields, key: str) -> Fields {
+    if m.contains(key) { if m.at(key) is .Compound(c) { return c.clone() } }
+    Fields.new()
+}
+
+/// What reading a gzipped NBT file threw: an `IOException` aborts the upgrade, but the NBT's own
+/// exceptions go out as they are.
+pub fn read_failure(e: str) -> FileFailure {
+    if e.starts_with("net.minecraft.nbt.") || e.starts_with("java.lang.") { .Other(e.clone()) } else { .Io(e.clone()) }
+}
+
+/// A gzipped NBT file of the tree, or none if it isn't there.
+pub fn Tree.read_nbt(t: Tree, p: [str], quota: u64) -> Result<Option<Fields>, FileFailure> needs { std.sys.Fs } {
+    let .Some(bytes) = t.read(p)? else { return .Ok(.None) }
+    .Ok(.Some(read_gzip(bytes, quota)?))
+}
+
+/// The root of the gzipped NBT file `bytes`, or what `NbtIo.readCompressed` throws for it.
+pub fn read_gzip(bytes: [u8], quota: u64) -> Result<Fields, FileFailure> {
+    match mcanvil.read_gzipped(bytes, quota) {
+        .Ok(root) => .Ok(Fields.from_nbt(root)),
+        .Err(e) => {
+            if quota < FILE_QUOTA && e.starts_with("net.minecraft.nbt.NbtAccounterException") {
+                if mcanvil.read_gzipped(bytes, FILE_QUOTA) is .Ok(root) { if over_quota(root, quota) is .Some(why) { return .Err(.Other(why)) } }
+            }
+            // The root's name, which vanilla skips unread, can be what's wrong, and so can the
+            // stream's CRC, which it doesn't come to.
+            if e.starts_with("java.io.UTFDataFormatException") {
+                if root_of(inflated(bytes, quota), .None) is .Ok(root) { return .Ok(root) }
+            }
+            .Err(gzip_failure(bytes, e))
+        },
+    }
+}
+
+// `readCompressed` reads through a buffer of so many bytes: damage the inflater meets before it has
+// filled one is thrown before the reader sees any of it.
+priv const JAVA_BUFFER: u64 = 8192
+// The most the root's type and name take.
+priv const MOST_HEAD: u64 = 65538
+
+// What the gzipped `bytes` inflate to, at most `most` bytes, up to where they're damaged.
+priv fn inflated(bytes: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if mcanvil.gzip_body(bytes) is .Ok(start) {
+        let options = std.compress.deflate.Options { max_out: most, max_blocks: 1_000_000, size_hint: 0 }
+        let _ = try std.compress.deflate.inflate_prefix_into(bytes[start..], options, 32768, mut out)
+    }
+    out
+}
+
+// What `NbtIo.readCompressed` throws for the damaged file `bytes`, which `read_gzipped` refused with
+// `e`: an `IOException` up to the root's name goes out as it is, one after it as a crash report,
+// which isn't one.
+priv fn gzip_failure(bytes: [u8], e: str) -> FileFailure {
+    let start = match mcanvil.gzip_body(bytes) {
+        .Ok(n) => n,
+        .Err(why) => return .Io(why),
+    }
+    let options = std.compress.deflate.Options { max_out: MOST_HEAD, max_blocks: 1_000_000, size_hint: 0 }
+    let head: Vec<u8> = []
+    let cut: Option<str> = .None
+    match (try std.compress.deflate.inflate_prefix_into(bytes[start..], options, 32768, mut head)) {
+        .Ok(.NeedInput { .. }) => cut = .Some("java.io.EOFException: Unexpected end of ZLIB input stream"),
+        // The stream's end, whose length or CRC may be wrong.
+        .Ok(.Complete { .. }) => { if e.starts_with("java.util.zip.") { cut = .Some(e.clone()) } },
+        .Ok(_) | .Err(.OutputTooLarge) => {},
+        .Err(_) => {
+            cut = .Some("java.util.zip.ZipException: the file is corrupt")
+            head.truncate(head.len() / JAVA_BUFFER * JAVA_BUFFER)
+        },
+    }
+    if e.starts_with("net.minecraft.nbt.") || e.starts_with("java.lang.") { return read_failure(e) }
+    match root_of(head, cut) {
+        .Ok(_) => read_failure(e),
+        .Err(why) => read_failure(why),
+    }
+}
+
+// What `NbtAccounter` throws as a compound is read with `quota` bytes.
+priv fn over_quota(root: mcnbt.Compound, quota: u64) -> Option<str> {
+    let used: u64 = 0
+    let size = account(mcnbt.Tag.Compound(root.clone()), quota, mut used)?
+    .Some("net.minecraft.nbt.NbtAccounterException: Tried to read NBT tag that was too big; tried to allocate: $used + $size bytes where max allowed: $quota")
+}
+
+// Adds the sizes vanilla counts for a tag, in the order it reads it, to `used`; the one that goes
+// over `quota`, if any.
+priv fn account(t: mcnbt.Tag, quota: u64, mut used: u64) -> Option<u64> {
+    let sizes: [u64; 2] = match t {
+        .End => [8, 0],
+        .Byte(_) => [9, 0],
+        .Short(_) => [10, 0],
+        .Int(_) | .Float(_) => [12, 0],
+        .Long(_) | .Double(_) => [16, 0],
+        .String(s) => [36, 2 * mccoll.string_length(s)],
+        .ByteArray(v) => [24, v.len()],
+        .IntArray(v) => [24, 4 * v.len()],
+        .LongArray(v) => [24, 8 * v.len()],
+        .List(items) => [36, 4 * items.len()],
+        .Compound(_) => [48, 0],
+    }
+    for n in sizes {
+        if used + n > quota { return .Some(n) }
+        used += n
+    }
+    match t {
+        .List(items) => {
+            for e in items { if account(e, quota, mut used) is .Some(n) { return .Some(n) } }
+        },
+        .Compound(c) => {
+            for e in c.entries() {
+                for n in [28u64, 2 * mccoll.string_length(e.key)] {
+                    if used + n > quota { return .Some(n) }
+                    used += n
+                }
+                if account(e.value, quota, mut used) is .Some(n) { return .Some(n) }
+                if used + 36 > quota { return .Some(36) }
+                used += 36
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// `LevelDat.read`: level.dat's `Data` upgraded to `target`, or none, logged, if there's no
+/// level.dat.
+pub fn Tree.read_level(t: Tree, target: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<Fields>, FileFailure> needs { std.sys.Fs } {
+    let level = names([], "level.dat")
+    let .Some(root) = t.read_nbt(level, FILE_QUOTA)? else {
+        lines.push(mcanvil.LogLine.error("Missing file: ${shown(level)}"))
+        return .Ok(.None)
+    }
+    let content = compound_in(root, "Data")
+    let from = version_in(content)
+    .Ok(.Some(level_fixed(move content, from, target, mut lines)?))
+}
+
+/// level.dat's `Data` upgraded from `from` to `to`, what the fixer warned of logged.
+pub fn level_fixed(move data: Fields, from: i32, to: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Fields, FileFailure> {
+    let warned: Vec<str> = []
+    let upgraded = upgrade_level_to(move data, from, to, mut warned)
+    for w in warned { lines.push(mcanvil.LogLine.warn(w)) }
+    match move upgraded {
+        .Fixed(c) => .Ok(c),
+        .Threw(e) => .Err(.Other(e)),
+    }
+}
+
+// `SavedDataNbt.write`: `{data: tag, DataVersion: version}`.
+priv fn write_saved(mut t: Tree, path: str, move tag: Tag, version: i32, mut lines: Vec<mcanvil.LogLine>) {
+    let root = Fields.new()
+    root.put("data", move tag)
+    root.put("DataVersion", Tag.Int(version))
+    t.write_nbt(names([], path), move root, mut lines)
+}
+
+/// `LevelDatToSavedDataFileFix`: what's kept as saved data since 26.3 taken out of level.dat.
+pub fn split_level(mut t: Tree, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs } {
+    let .Some(content) = t.read_level(4772, mut lines)? else { return .Ok(()) }
+    extract(mut t, mut content, "dragon_fight", "dimensions/minecraft/the_end/data/minecraft/ender_dragon_fight.dat", mut lines)
+    if content.take("Player") is .Some(p) {
+        let uuid = player_uuid(mut t, move p, mut lines)?
+        content.put("singleplayer_uuid", move uuid)
+    }
+    extract(mut t, mut content, "wandering_trader_migration_data", "data/minecraft/wandering_trader.dat", mut lines)
+    extract(mut t, mut content, "CustomBossEvents", "data/minecraft/custom_boss_events.dat", mut lines)
+    extract(mut t, mut content, "weather_data", "data/minecraft/weather.dat", mut lines)
+    extract(mut t, mut content, "scheduled_events", "data/minecraft/scheduled_events.dat", mut lines)
+    if content.take("world_border") is .Some(border) {
+        for (dim, divider) in [("overworld", 1.0f64), ("the_nether", 8.0), ("the_end", 1.0)] {
+            let own = border.clone()
+            if border is .Compound(m) {
+                let b = m.clone()
+                for key in ["center_x", "center_z"] {
+                    if b.contains(key) {
+                        let v = b.at(key).number_double() ?? 0.0
+                        b.put(key, Tag.Double(v / divider))
+                    }
+                }
+                own = Tag.Compound(b)
+            }
+            write_saved(mut t, "dimensions/minecraft/$dim/data/minecraft/world_border.dat", move own, 4772, mut lines)
+        }
+    }
+    extract(mut t, mut content, "game_rules", "data/minecraft/game_rules.dat", mut lines)
+    if content.take("world_gen_settings") is .Some(w) {
+        let fixed = world_settings(move w, version_in(content), mut lines)?
+        write_saved(mut t, "data/minecraft/world_gen_settings.dat", move fixed, 4772, mut lines)
+    }
+    extract(mut t, mut content, "world_clocks", "data/minecraft/world_clocks.dat", mut lines)
+    // `LevelDat.write`.
+    content.put("DataVersion", Tag.Int(4772))
+    let root = Fields.new()
+    root.put("Data", Tag.Compound(content))
+    t.write_nbt(names([], "level.dat"), move root, mut lines)
+    .Ok(())
+}
+
+// World generation settings of level.dat saved at `from`, upgraded to 4772 as
+// `extractWorldGenSettingsToFile` upgrades them, with what DataFixerUpper logs of parts it can't
+// read: at 2550 before 2551's fix reads them, else once the fixes are done.
+priv fn world_settings(move w: Tag, from: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Tag, FileFailure> {
+    if settings_read_error(w, from, 4772) is .Some(error) { lines.push(mcanvil.LogLine.error(error)) }
+    let unread = dimensions_read_error(w, from, 4772)
+    if from == 2550 { if unread is .Some(error) { lines.push(mcanvil.LogLine.error(error)) } }
+    // Before 2550, whose fix builds the settings from level.dat's old fields, settings that aren't
+    // a map have none of them. From 2550 they're given back as they are, but where 2551's fix
+    // reads them first.
+    let given = match move w {
+        .Compound(m) => m,
+        other => {
+            if from == 2550 { return .Err(.Other(UNREADABLE_2550.clone())) }
+            if from > 2550 {
+                if unread is .Some(error) { lines.push(mcanvil.LogLine.error(error)) }
+                return .Ok(other)
+            }
+            Fields.new()
+        },
+    }
+    let fixed = match fix_world_gen_settings(move given, from, 4772) {
+        .Ok(.Some(f)) => f,
+        .Ok(.None) => return .Err(.Other("net.minecraft.nbt.NbtFormatException: Unable load old custom worlds.")),
+        .Err(e) => return .Err(.Other(e)),
+    }
+    if from != 2550 { if unread is .Some(error) { lines.push(mcanvil.LogLine.error(error)) } }
+    .Ok(Tag.Compound(fixed))
+}
+
+// `extractToFile`: the tag at `key` taken out and written as saved data.
+priv fn extract(mut t: Tree, mut content: Fields, key: str, path: str, mut lines: Vec<mcanvil.LogLine>) {
+    if content.take(key) is .Some(tag) { write_saved(mut t, path, move tag, 4772, mut lines) }
+}
+
+// `extractPlayerDataToFile`: the singleplayer's UUID, from their data upgraded to 4772, or the nil
+// UUID, with their data written to its file, if they have none.
+priv fn player_uuid(mut t: Tree, move p: Tag, mut lines: Vec<mcanvil.LogLine>) -> Result<Tag, FileFailure> {
+    let m = match move p {
+        .Compound(c) => c,
+        other => {
+            let snbt = other.to_snbt()
+            lines.push(mcanvil.LogLine.error("Failed to parse either. First: Not a map: $snbt; Second: Not a map: $snbt"))
+            return .Err(.Other(cast_error(other)))
+        },
+    }
+    let from = version_in(m)
+    let warned: Vec<str> = []
+    let upgraded = upgrade_player_to(move m, from, 4772, mut warned)
+    for w in warned { lines.push(mcanvil.LogLine.warn(w)) }
+    let fixed = match move upgraded {
+        .Fixed(f) => f,
+        .Logged(error, data) => {
+            // The data as it was, or the locator bar icon 4424's fix made its remainder.
+            lines.push(mcanvil.LogLine.error(error))
+            match move data {
+                .Compound(c) => c,
+                other => return .Err(.Other(cast_error(other))),
+            }
+        },
+        .Threw(e) => return .Err(.Other(e)),
+    }
+    if fixed.take("UUID") is .Some(uuid) { return .Ok(uuid) }
+    fixed.put("DataVersion", Tag.Int(4772))
+    t.write_nbt(names([], "players/data/00000000-0000-0000-0000-000000000000.dat"), move fixed, mut lines)
+    .Ok(Tag.IntArray([0, 0, 0, 0]))
+}
+
+/// `ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix`: a hardcore world that was played in
+/// singleplayer lets spectators generate chunks again, if its game rules say otherwise.
+pub fn reenable_spectators(mut t: Tree, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs } {
+    let .Some(content) = t.read_level(4899, mut lines)? else { return .Ok(()) }
+    if !content.contains("singleplayer_uuid") { return .Ok(()) }
+    let settings = compound_in(content, "difficulty_settings")
+    let hardcore = settings.contains("hardcore") && (settings.at("hardcore").number_bool() ?? false)
+    if !hardcore { return .Ok(()) }
+    let path = names([], "data/minecraft/game_rules.dat")
+    let .Some(file) = t.read_nbt(path, FILE_QUOTA)? else {
+        lines.push(mcanvil.LogLine.info("Missing file: ${shown(path)}"))
+        return .Ok(())
+    }
+    // No fix reaches game rules, so what's read is as it was. `get("data").orElseEmptyMap()`
+    // stands in only for a missing `data`: what isn't a map is written back as it is.
+    let rules = file.take("data") ?? Tag.Compound(Fields.new())
+    let set = match move rules {
+        .Compound(m) => {
+            if m.contains("minecraft:spectators_generate_chunks") { m.put("minecraft:spectators_generate_chunks", Tag.Byte(1)) }
+            Tag.Compound(m)
+        },
+        other => other,
+    }
+    write_saved(mut t, "data/minecraft/game_rules.dat", move set, 4899, mut lines)
+    .Ok(())
+}
+
+/// `writeUpdatedLevelData`: level.dat's `Data` upgraded to the game's version, with its versions
+/// and the time.
+pub fn write_updated_level(mut t: Tree, now: i64, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs } {
+    let level = names([], "level.dat")
+    let .Some(root) = t.read_nbt(level, 2097152)? else {
+        return .Err(.Io("net.minecraft.util.filefix.virtualfilesystem.exception.CowFSNoSuchFileException: ${shown(level)}"))
+    }
+    let data = compound_in(root, "Data")
+    let from = version_in(data)
+    let fixed = level_fixed(move data, from, DATA_VERSION, mut lines)?
+    let out = Fields.new()
+    out.put("Data", Tag.Compound(add_versions(move fixed, now)))
+    let .Ok(bytes) = try mcanvil.gzipped(mcnbt.Tag.Compound(out.to_nbt())) else { return .Err(.Io("java.io.IOException: level.dat can't be written")) }
+    t.write(level, bytes)
+}
+
+/// `addVersionsToLevelData`: the game's data version and version, and `now` as `LastPlayed`.
+pub fn add_versions(move data: Fields, now: i64) -> Fields {
+    let d = data
+    d.put("DataVersion", Tag.Int(DATA_VERSION))
+    d.put("LastPlayed", Tag.Long(now))
+    let version = Fields.new()
+    version.put("Name", Tag.Str(mcanvil.GAME_VERSION.clone()))
+    version.put("Id", Tag.Int(DATA_VERSION))
+    version.put("Snapshot", Tag.Byte(0))
+    version.put("Series", Tag.Str("main"))
+    d.put("Version", Tag.Compound(version))
+    d
+}

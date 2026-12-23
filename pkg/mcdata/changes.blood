@@ -1,0 +1,618 @@
+// A dataset with data packs laid over it.
+namespace mcdata
+
+/// All entries of one registry of data, in the order of their IDs.
+pub struct RegistryEntries {
+    /// Such as `minecraft:enchantment`.
+    pub registry: str
+    /// The entries' full names; a name's place is its ID.
+    pub names: Vec<str>
+    /// For a synchronized registry the network NBT of each entry, for others nothing.
+    pub nbt: Vec<Vec<u8>> = []
+}
+
+/// One tag, with the IDs of its entries in order.
+pub struct TagEntries {
+    /// Such as `minecraft:mineable/pickaxe`, without the `#`.
+    pub name: str
+    pub entries: Vec<u16>
+}
+
+/// All tags of one registry.
+pub struct RegistryTags {
+    pub registry: str
+    /// In any order.
+    pub tags: Vec<TagEntries>
+}
+
+/// One data pack file.
+pub struct DataFile {
+    /// Such as `minecraft:blocks/stone`.
+    pub name: str
+    pub json: str
+}
+
+/// All files of one registry: `minecraft:recipe`, `minecraft:loot_table`, `minecraft:advancement`, or one
+/// that `files_count` knows or shall know.
+pub struct RegistryFiles {
+    pub registry: str
+    /// In any order.
+    pub files: Vec<DataFile>
+}
+
+/// What data packs make different. Each list replaces the old one as a whole; a registry that isn't
+/// named keeps what it has.
+pub struct Changes {
+    pub entries: Vec<RegistryEntries> = []
+    pub tags: Vec<RegistryTags> = []
+    pub files: Vec<RegistryFiles> = []
+}
+
+/// Why `with_changes` refused.
+pub struct BadChange {
+    pub why: str
+}
+
+/// The longest name a registry, entry, tag or file may have, in bytes.
+pub const MAX_NAME: u64 = 32767
+
+const RECIPE: str = "minecraft:recipe"
+const LOOT_TABLE: str = "minecraft:loot_table"
+const ADVANCEMENT: str = "minecraft:advancement"
+
+// Whether a registry's files are in a section of their own.
+priv fn has_own_section(registry: str) -> bool { registry == RECIPE || registry == LOOT_TABLE || registry == ADVANCEMENT }
+
+priv fn refuse(move why: str) -> BadChange { BadChange { why } }
+
+/// `d` with `c` laid over it: a dataset like any other, checked as a file is when it's loaded. `d` stays
+/// as it is, so this can run on another thread while `d` is in use.
+///
+/// - Registries that the code defines (`REGISTRY_STATIC`) can't change, but their tags can. A registry
+///   that `d` lacks is added at the end as `REGISTRY_WORLD`, so no registry's ID ever changes.
+/// - When a registry's names or their order change, its tags must come too: they hold IDs.
+/// - A registry of data that has files must have one for each entry, and no others.
+/// - Tags and files may come in any order, but no name may come twice. Files are put in vanilla's order,
+///   by path and then namespace (`compare_ids`).
+/// - The texts must be JSON objects where something is read from them: recipes need a `type`, loot tables
+///   without one get vanilla's `minecraft:generic`, and `environment_json` must still work.
+///
+/// Lay changes over vanilla's own dataset each time, not over an earlier result: names that are no longer
+/// in use stay in memory.
+pub fn with_changes(d: Dataset, c: Changes) -> Dataset fails { BadChange } {
+    if d.brief { fail refuse("The dataset's texts are still packed: call unpacked first") }
+    let plan = Plan.of(d, c)?
+    let sections: Vec<Vec<u8>> = []
+    let flags: Vec<u16> = []
+    let any_env = false
+    for t in c.tags { if t.registry == ENV_TIMELINES { any_env = true } }
+    for e in c.entries { if is_environment(e.registry) { any_env = true } }
+    for f in c.files { if is_environment(f.registry) { any_env = true } }
+    for id in 1..SECTION_COUNT + 1 {
+        let made: Option<Vec<u8>> = match id {
+            SEC_STRINGS => .Some(plan.strings_section(d)?),
+            SEC_META => .Some(plan.meta_section(d)),
+            SEC_REGISTRIES => .Some(plan.registries_section(d, c)?),
+            SEC_SYNCED => .Some(plan.synced_section(d, c)?),
+            SEC_TAGS => .Some(plan.tags_section(d, c)?),
+            SEC_RECIPES => plan.content_section(d, c, RECIPE)?,
+            SEC_LOOT_TABLES => plan.content_section(d, c, LOOT_TABLE)?,
+            SEC_ADVANCEMENTS => plan.content_section(d, c, ADVANCEMENT)?,
+            SEC_FILES => plan.files_section(d, c)?,
+            _ => .None,
+        }
+        if made is .Some(bytes) {
+            flags.push(0)
+            sections.push(bytes)
+        } else {
+            flags.push(section_flags(d, id))
+            sections.push(section_bytes(d, id.to_u16()).to_vec())
+        }
+    }
+    let image = assemble(d, sections, flags)?
+    let out = load(move image) catch { e => fail refuse("The changed data doesn't fit together: ${error_text(e)}") }
+    if any_env { let _ = environment_json(out) catch { _ => fail refuse("The dimension types, timelines and biomes don't fit together") } }
+    out
+}
+
+/// What went wrong, in words.
+pub fn error_text(e: Error) -> str {
+    match e {
+        .BadMagic => "not a bmc.dat file",
+        .UnsupportedVersion => "another version of the file format",
+        .TooSmall => "too short",
+        .SizeMismatch => "not as long as it says",
+        .ChecksumMismatch => "damaged",
+        .BadSection => "a malformed section",
+        .BadOffset => "a place outside its table",
+        .BadUtf8 => "text that isn't UTF-8",
+        .BadData => "a wrong number, ID or order",
+        .BadZlib => "a section that can't be unpacked",
+        .Io => "can't be read",
+    }
+}
+
+priv fn section_flags(d: Dataset, id: u64) -> u16 { u16_le(d.data, HEADER_LEN + (id - 1) * SECTION_ENTRY_LEN + 2) }
+
+// What the sections need to know of each other: the new strings, and what each registry becomes.
+priv struct Plan {
+    // The new strings, sorted; their IDs go on after the old ones.
+    added: Vec<str>
+    // All old strings' IDs in the order of their texts.
+    order: Vec<u32>
+    old_strings: u32
+    // The names of the registries added.
+    registries: Vec<str>
+    // For each registry its place in the changes' `entries` and `tags`.
+    entries: Vec<Option<u64>>
+    tags: Vec<Option<u64>>
+    // The types of recipes and loot tables, by their places in the changes' list of files.
+    recipe_types: Vec<str>
+    loot_types: Vec<str>
+    recipe_count: u32
+    loot_count: u32
+    adv_count: u32
+    tag_count: u32
+}
+
+priv fn Plan.of(d: Dataset, c: Changes) -> Plan fails { BadChange } {
+    let p = Plan {
+        added: [], order: [], old_strings: d.string_count, registries: [], entries: [], tags: [], recipe_types: [], loot_types: [],
+        recipe_count: d.recipe_count, loot_count: d.loot_count, adv_count: d.adv_count, tag_count: d.tag_count,
+    }
+    for _ in 0..d.registry_count {
+        p.entries.push(.None)
+        p.tags.push(.None)
+    }
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        check_name(e.registry)?
+        let at = p.registry(d, e.registry) ?? p.entries.len()
+        if at == p.entries.len() {
+            if at >= 0xffff { fail refuse("Too many registries") }
+            p.registries.push(e.registry.clone())
+            p.entries.push(.None)
+            p.tags.push(.None)
+        }
+        if p.entries[at] is .Some(_) { fail refuse("${e.registry} comes twice") }
+        p.entries[at] = .Some(i)
+        check_entries(d, at, e)?
+    }
+    for i in 0..c.tags.len() {
+        let t = c.tags[i]
+        let .Some(at) = p.registry(d, t.registry) else { fail refuse("No registry ${t.registry} for its tags") }
+        if p.tags[at] is .Some(_) { fail refuse("The tags of ${t.registry} come twice") }
+        p.tags[at] = .Some(i)
+    }
+    p.count_tags(d, c)?
+    for at in 0..d.registry_count.to_u64() {
+        if p.entries[at] is .Some(i) {
+            if p.tags[at] is .None && has_tags(d, at.to_u16()) && !same_names(d, at.to_u16(), c.entries[i].names) {
+                fail refuse("${c.entries[i].registry} has other entries, but its tags didn't come with them")
+            }
+        }
+    }
+    p.read_files(c)?
+    p.collect_names(d, c)?
+    p
+}
+
+priv fn check_name(name: str) fails { BadChange } {
+    if name.is_empty() { fail refuse("An empty name") }
+    if name.len() > MAX_NAME { fail refuse("A name of ${name.len()} bytes") }
+}
+
+// The place of a registry: an old one's ID, or a new one's after them.
+priv fn Plan.registry(p: Plan, d: Dataset, name: str) -> Option<u64> {
+    if registry_find(d, name) is .Some(id) { return .Some(id.to_u64()) }
+    for i in 0..p.registries.len() { if p.registries[i] == name { return .Some(d.registry_count.to_u64() + i) } }
+    .None
+}
+
+priv fn check_entries(d: Dataset, at: u64, e: RegistryEntries) fails { BadChange } {
+    // 0xffff stands for "no entry" in many tables.
+    if e.names.len() >= 0xffff { fail refuse("${e.registry} has ${e.names.len()} entries, and IDs end at 65534") }
+    let kind = if at < d.registry_count.to_u64() { registry_kind(d, at.to_u16()) } else { REGISTRY_WORLD }
+    if kind == REGISTRY_STATIC { fail refuse("${e.registry} is a registry of the code, not of data") }
+    if kind == REGISTRY_WORLD {
+        if !e.nbt.is_empty() { fail refuse("${e.registry} isn't synchronized, but has network data") }
+        return
+    }
+    if e.nbt.len() != e.names.len() { fail refuse("${e.registry} has ${e.names.len()} entries, but network data for ${e.nbt.len()}") }
+    for i in 0..e.nbt.len() {
+        if e.nbt[i].is_empty() { fail refuse("${e.registry} has no network data for ${e.names[i]}") }
+    }
+}
+
+priv fn has_tags(d: Dataset, reg: u16) -> bool {
+    for t in 0..d.tag_count { if tag_registry_id(d, t) == reg { return true } }
+    false
+}
+
+priv fn same_names(d: Dataset, reg: u16, names: Vec<str>) -> bool {
+    if registry_entry_count(d, reg).to_u64() != names.len() { return false }
+    for i in 0..names.len() { if registry_entry_name(d, reg, i.to_u16()) != names[i] { return false } }
+    true
+}
+
+priv fn Plan.count_tags(mut p: Plan, d: Dataset, c: Changes) fails { BadChange } {
+    let count: u64 = 0
+    for t in 0..d.tag_count { if p.tags[tag_registry_id(d, t).to_u64()] is .None { count += 1 } }
+    for t in c.tags { count += t.tags.len() }
+    p.tag_count = narrow(count)?
+}
+
+// A count or place, as wide as the format has it.
+priv fn narrow(n: u64) -> u32 fails { BadChange } {
+    if n > 0xffff_ffff { fail refuse("More data than fits") }
+    n.to_u32()
+}
+
+priv fn files_of(c: Changes, registry: str) -> Option<view RegistryFiles> from { c } {
+    for i in 0..c.files.len() { if c.files[i].registry == registry { return .Some(c.files[i]) } }
+    .None
+}
+
+priv fn Plan.read_files(mut p: Plan, c: Changes) fails { BadChange } {
+    for i in 0..c.files.len() {
+        check_name(c.files[i].registry)?
+        for j in 0..i { if c.files[j].registry == c.files[i].registry { fail refuse("The files of ${c.files[i].registry} come twice") } }
+    }
+    if files_of(c, RECIPE) is .Some(r) {
+        p.recipe_count = narrow(r.files.len())?
+        for f in r.files {
+            let .Some(kind) = file_type(f)? else { fail refuse("The recipe ${f.name} has no type") }
+            p.recipe_types.push(kind)
+        }
+    }
+    if files_of(c, LOOT_TABLE) is .Some(r) {
+        p.loot_count = narrow(r.files.len())?
+        for f in r.files {
+            let kind = file_type(f)? ?? "minecraft:generic"
+            p.loot_types.push(kind)
+        }
+    }
+    if files_of(c, ADVANCEMENT) is .Some(r) { p.adv_count = narrow(r.files.len())? }
+}
+
+// The file's `type`, with its namespace.
+priv fn file_type(f: DataFile) -> Option<str> fails { BadChange } {
+    let all = json_members(f.json) catch { _ => fail refuse("${f.name} isn't a JSON object") }
+    let v = member(all, "type")?
+    if !v.starts_with("\"") { return .None }
+    let name = std.json.decode<str>(v) catch { std.json.Bad { .. } => return .None }
+    if name.is_empty() || name.len() > MAX_NAME { return .None }
+    .Some(full_name(name))
+}
+
+// Finds which names `d` doesn't have as strings yet.
+priv fn Plan.collect_names(mut p: Plan, d: Dataset, c: Changes) fails { BadChange } {
+    for i in 0..d.string_count { p.order.push(i) }
+    let ordered = true
+    for i in 1..d.string_count { if std.text.cmp(string(d, i - 1), string(d, i)) == .Greater { ordered = false } }
+    if !ordered { std.slice.sort_unstable_by(mut p.order, |a, b| std.text.cmp(string(d, a), string(d, b))) }
+    let wanted: Vec<str> = []
+    for e in c.entries {
+        p.want(d, mut wanted, e.registry)?
+        for n in e.names { p.want(d, mut wanted, n)? }
+    }
+    for t in c.tags { for x in t.tags { p.want(d, mut wanted, x.name)? } }
+    for f in c.files {
+        if !has_own_section(f.registry) { p.want(d, mut wanted, f.registry)? }
+        for x in f.files { p.want(d, mut wanted, x.name)? }
+    }
+    for t in p.recipe_types { p.want(d, mut wanted, t)? }
+    for t in p.loot_types { p.want(d, mut wanted, t)? }
+    std.slice.sort_unstable_by(mut wanted, |a, b| std.text.cmp(a, b))
+    for w in wanted {
+        if p.added.is_empty() || p.added[p.added.len() - 1] != w { p.added.push(w.clone()) }
+    }
+}
+
+priv fn Plan.want(p: Plan, d: Dataset, mut wanted: Vec<str>, name: str) fails { BadChange } {
+    check_name(name)?
+    if p.old_sid(d, name) is .None { wanted.push(name.clone()) }
+}
+
+priv fn Plan.old_sid(p: Plan, d: Dataset, name: str) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = p.order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(string(d, p.order[mid]), name) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return .Some(p.order[mid]),
+        }
+    }
+    .None
+}
+
+// The string ID of a name that `collect_names` saw.
+priv fn Plan.sid(p: Plan, d: Dataset, name: str) -> u32 {
+    if p.old_sid(d, name) is .Some(sid) { return sid }
+    let lo: u64 = 0
+    let hi = p.added.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(p.added[mid], name) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    p.old_strings + lo.to_u32()
+}
+
+priv fn Plan.strings_section(p: Plan, d: Dataset) -> Vec<u8> fails { BadChange } {
+    let bytes = d.strings.len()
+    for a in p.added { bytes += a.len() }
+    let count = p.old_strings.to_u64() + p.added.len()
+    let out = std.bytes.Bytes.with_capacity(12 + count * 4 + bytes)
+    out.push_u32_le(narrow(count)?)
+    out.push_u32_le(narrow(bytes)?)
+    let table = d.sec_off[SEC_STRINGS].to_u64() + 8
+    out.push_bytes(d.data[table..table + (p.old_strings.to_u64() + 1) * 4])
+    let end = d.strings.len()
+    for a in p.added {
+        end += a.len()
+        out.push_u32_le(narrow(end)?)
+    }
+    out.push_str(d.strings)
+    for a in p.added { out.push_str(a) }
+    out.into_vec()
+}
+
+priv fn Plan.meta_section(p: Plan, d: Dataset) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(section_bytes(d, SEC_META.to_u16()))
+    out.put_u32_le(3 * 4, p.entries.len().to_u32())
+    out.put_u32_le(4 * 4, p.tag_count)
+    out.put_u32_le(5 * 4, p.recipe_count)
+    out.put_u32_le(6 * 4, p.loot_count)
+    out.put_u32_le(7 * 4, p.adv_count)
+    out.put_u32_le(12 * 4, p.old_strings + p.added.len().to_u32())
+    out.into_vec()
+}
+
+// How names are sorted: as whole texts, which tables searched by text need, or as `compare_ids` has it.
+@derive(Copy, Eq)
+priv enum NameOrder { Whole, Id }
+
+// The places `0..list.len()` in `order` of the names; refuses a name that comes twice.
+priv fn by_name<T>(list: Vec<T>, name: |T| -> view str, what: str, order: NameOrder) -> Vec<u32> fails { BadChange } {
+    let ids: Vec<u32> = Vec.with_capacity(list.len())
+    for i in 0..list.len() { ids.push(i.to_u32()) }
+    match order {
+        .Whole => std.slice.sort_unstable_by(mut ids, |a, b| std.text.cmp(name(list[a.to_u64()]), name(list[b.to_u64()]))),
+        .Id => std.slice.sort_unstable_by(mut ids, |a, b| compare_ids(name(list[a.to_u64()]), name(list[b.to_u64()]))),
+    }
+    for i in 1..ids.len() {
+        if name(list[ids[i - 1].to_u64()]) == name(list[ids[i].to_u64()]) { fail refuse("$what has ${name(list[ids[i].to_u64()])} twice") }
+    }
+    ids
+}
+
+priv fn Plan.registries_section(p: Plan, d: Dataset, c: Changes) -> Vec<u8> fails { BadChange } {
+    let records = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    let sorted = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for at in 0..p.entries.len() {
+        let old = at < d.registry_count.to_u64()
+        let count = registry_entry_count(d, at.to_u16()).to_u64()
+        if p.entries[at] is .Some(i) {
+            let names = c.entries[i].names
+            count = names.len()
+            for j in 0..count {
+                entries.push_u32_le(p.sid(d, names[j]))
+                entries.push_u16_le(j.to_u16())
+            }
+            for id in by_name(names, |n| n, c.entries[i].registry, .Whole)? { sorted.push_u16_le(id.to_u16()) }
+        } else {
+            let from = u32_le(d.data, reg_at(d, at.to_u16()) + 4).to_u64()
+            entries.push_bytes(d.data[d.regs_entries + from * 6..d.regs_entries + (from + count) * 6])
+            sorted.push_bytes(d.data[d.regs_sorted + from * 2..d.regs_sorted + (from + count) * 2])
+        }
+        records.push_u32_le(if old { u32_le(d.data, reg_at(d, at.to_u16())) } else { p.sid(d, p.registries[at - d.registry_count.to_u64()]) })
+        records.push_u32_le(narrow(start)?)
+        records.push_u32_le(narrow(start)?)
+        records.push_u16_le(count.to_u16())
+        if old {
+            records.push_bytes(d.data[reg_at(d, at.to_u16()) + 14..reg_at(d, at.to_u16()) + 22])
+        } else {
+            records.push_u16_le(0xffff)
+            records.push_u16_le(0xffff)
+            records.push_byte(REGISTRY_WORLD)
+            records.push_byte(0)
+            records.push_u16_le(0xffff)
+        }
+        start += count
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + records.len() + entries.len() + sorted.len())
+    out.push_u32_le(p.entries.len().to_u32())
+    out.push_u32_le(narrow(start)?)
+    out.push_bytes(records)
+    out.push_bytes(entries)
+    out.push_bytes(sorted)
+    out.into_vec()
+}
+
+priv fn Plan.synced_section(p: Plan, d: Dataset, c: Changes) -> Vec<u8> fails { BadChange } {
+    let records = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    let blob = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for at in 0..d.synced_count {
+        let count = synced_entry_count(d, at).to_u64()
+        let name = synced_registry_name(d, at)
+        let new: Option<u64> = p.entries[(registry_find(d, name) ?? 0).to_u64()]
+        if new is .Some(i) {
+            let e = c.entries[i]
+            count = e.names.len()
+            for j in 0..count {
+                push_place(mut entries, p.sid(d, e.names[j]), blob.len(), e.nbt[j].len())?
+                blob.push_bytes(e.nbt[j])
+            }
+        } else {
+            let from = u32_le(d.data, synced_reg_at(d, at) + 4).to_u64()
+            for j in 0..count {
+                let nbt = synced_entry_nbt(d, at, j.to_u32()) ?? b""
+                push_place(mut entries, u32_le(d.data, d.synced_entries + (from + j) * 12), blob.len(), nbt.len())?
+                blob.push_bytes(nbt)
+            }
+        }
+        push_place(mut records, u32_le(d.data, synced_reg_at(d, at)), start, count)?
+        start += count
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + records.len() + entries.len() + blob.len())
+    out.push_u32_le(d.synced_count)
+    out.push_u32_le(narrow(start)?)
+    out.push_u32_le(narrow(blob.len())?)
+    out.push_bytes(records)
+    out.push_bytes(entries)
+    out.push_bytes(blob)
+    out.into_vec()
+}
+
+// The record most tables are made of: a name, where its things start, and how many there are.
+priv fn push_place(mut out: std.bytes.Bytes, sid: u32, at: u64, count: u64) fails { BadChange } {
+    out.push_u32_le(sid)
+    out.push_u32_le(narrow(at)?)
+    out.push_u32_le(narrow(count)?)
+}
+
+priv fn Plan.tags_section(p: Plan, d: Dataset, c: Changes) -> Vec<u8> fails { BadChange } {
+    let records = std.bytes.Bytes.new()
+    let ids = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let old: u32 = 0
+    for reg in 0..p.tags.len() {
+        if p.tags[reg] is .Some(i) {
+            while old < d.tag_count && tag_registry_id(d, old).to_u64() == reg { old += 1 }
+            let tags = c.tags[i].tags
+            let entries = if p.entries[reg] is .Some(e) { c.entries[e].names.len() } else { registry_entry_count(d, reg.to_u16()).to_u64() }
+            for at in by_name(tags, |t| t.name, c.tags[i].registry, .Whole)? {
+                let t = tags[at.to_u64()]
+                push_place(mut records, p.sid(d, t.name), start, t.entries.len())?
+                records.push_u16_le(reg.to_u16())
+                records.push_u16_le(0)
+                for id in t.entries {
+                    if id.to_u64() >= entries { fail refuse("The tag ${t.name} of ${c.tags[i].registry} has the ID $id, and there are $entries entries") }
+                    ids.push_u16_le(id)
+                }
+                start += t.entries.len()
+            }
+            continue
+        }
+        while old < d.tag_count && tag_registry_id(d, old).to_u64() == reg {
+            let count = tag_entry_count(d, old).to_u64()
+            let from = d.tags_entries + u32_le(d.data, tag_at(d, old) + 4).to_u64() * 2
+            push_place(mut records, u32_le(d.data, tag_at(d, old)), start, count)?
+            records.push_u16_le(reg.to_u16())
+            records.push_u16_le(0)
+            ids.push_bytes(d.data[from..from + count * 2])
+            start += count
+            old += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + records.len() + ids.len())
+    out.push_u32_le(p.tag_count)
+    out.push_u32_le(narrow(start)?)
+    out.push_bytes(records)
+    out.push_bytes(ids)
+    out.into_vec()
+}
+
+// Recipes, loot tables or advancements, if they change.
+priv fn Plan.content_section(p: Plan, d: Dataset, c: Changes, registry: str) -> Option<Vec<u8>> fails { BadChange } {
+    let r = files_of(c, registry)?
+    let types: [str] = if registry == RECIPE { p.recipe_types } else if registry == LOOT_TABLE { p.loot_types } else { [] }
+    let out = std.bytes.Bytes.new()
+    let bytes: u64 = 0
+    for f in r.files { bytes += f.json.len() }
+    out.push_u32_le(narrow(r.files.len())?)
+    out.push_u32_le(narrow(bytes)?)
+    let order = by_name(r.files, |f| f.name, registry, .Id)?
+    let at: u64 = 0
+    for i in order {
+        let f = r.files[i.to_u64()]
+        out.push_u32_le(p.sid(d, f.name))
+        out.push_u32_le(if types.is_empty() { 0xffff_ffff } else { p.sid(d, types[i.to_u64()]) })
+        out.push_u32_le(narrow(at)?)
+        out.push_u32_le(narrow(f.json.len())?)
+        at += f.json.len()
+    }
+    for i in order { out.push_str(r.files[i.to_u64()].json) }
+    .Some(out.into_vec())
+}
+
+// The files of other registries, if any of them change.
+priv fn Plan.files_section(p: Plan, d: Dataset, c: Changes) -> Option<Vec<u8>> fails { BadChange } {
+    // The registries it will have: the old ones and the changed ones, by name.
+    let names: Vec<str> = []
+    let any = false
+    for i in 0..files_registries(d) { names.push(string(d, u32_le(d.files_meta, files_record(i))).to_owned()) }
+    for f in c.files {
+        if has_own_section(f.registry) { continue }
+        any = true
+        if file_group(d, f.registry) is .None { names.push(f.registry.clone()) }
+    }
+    if !any { return .None }
+    let regs = std.bytes.Bytes.new()
+    let files = std.bytes.Bytes.new()
+    let texts = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for n in by_name(names, |n| n, "The files", .Whole)? {
+        let name = names[n.to_u64()]
+        let count = files_count(d, name).to_u64()
+        if files_of(c, name) is .Some(r) {
+            count = r.files.len()
+            for i in by_name(r.files, |f| f.name, name, .Id)? {
+                let f = r.files[i.to_u64()]
+                push_place(mut files, p.sid(d, f.name), texts.len(), f.json.len())?
+                texts.push_str(f.json)
+            }
+        } else {
+            for i in 0..count.to_u32() {
+                let json = file_json(d, name, i)
+                push_place(mut files, p.sid(d, file_name(d, name, i)), texts.len(), json.len())?
+                texts.push_str(json)
+            }
+        }
+        push_place(mut regs, p.sid(d, name), start, count)?
+        start += count
+    }
+    let out = std.bytes.Bytes.with_capacity(FILES_HEADER_LEN + regs.len() + files.len() + texts.len())
+    out.push_u32_le(narrow(names.len())?)
+    out.push_u32_le(narrow(start)?)
+    out.push_u32_le(narrow(texts.len())?)
+    out.push_bytes(regs)
+    out.push_bytes(files)
+    out.push_bytes(texts)
+    .Some(out.into_vec())
+}
+
+// A whole image from its sections, as the generator lays it out.
+priv fn assemble(d: Dataset, sections: Vec<Vec<u8>>, flags: Vec<u16>) -> Vec<u8> fails { BadChange } {
+    let size = HEADER_LEN + SECTION_COUNT * SECTION_ENTRY_LEN
+    let places: Vec<u64> = []
+    for s in sections {
+        size = (size + 7) & ~7u64
+        places.push(size)
+        size += s.len()
+        let _ = narrow(size)?
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(d.data[0..HEADER_LEN])
+    out.put_u32_le(12, size.to_u32())
+    for i in 0..sections.len() {
+        out.push_u16_le((i + 1).to_u16())
+        out.push_u16_le(flags[i])
+        out.push_u32_le(places[i].to_u32())
+        out.push_u32_le(sections[i].len().to_u32())
+    }
+    for i in 0..sections.len() {
+        while out.len() < places[i] { out.push_byte(0) }
+        out.push_bytes(sections[i])
+    }
+    let sum = fnv1a64(out.view_of()[HEADER_LEN..])
+    out.put_u64_le(32, sum)
+    out.into_vec()
+}

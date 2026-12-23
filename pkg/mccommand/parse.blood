@@ -1,0 +1,273 @@
+// Ported from Calcite (MIT) and Mojang's Brigadier CommandDispatcher semantics.
+namespace mccommand
+
+/// Whether `src` at byte `pos` starts with `name`.
+priv fn starts_with_at(src: view str, pos: u64, name: str) -> bool {
+    if pos + name.len() > src.len() {
+        return false
+    }
+    for i in 0..name.len() {
+        if src.byte(pos + i) != name.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// One context while parsing: where it began and what it has read.
+priv struct ParseCtx {
+    root: u32
+    start: u64
+    nodes: Vec<ParseStep>
+    command: bool
+    command_node: u32
+}
+
+priv fn new_ctx(root: u32, start: u64) -> ParseCtx {
+    ParseCtx { root: root, start: start, nodes: Vec.with_capacity(4), command: false, command_node: 0 }
+}
+
+priv struct ParseFound {
+    contexts: Vec<ParseCtx>
+    at: u64
+    errors: Vec<CommandError>
+}
+
+/// The literal child of `node` that is exactly the word at the reader. When there is one, vanilla
+/// (`CommandNode.getRelevantNodes`) tries nothing else.
+priv fn literal_child(t: Tree, node: u32, r: Reader) -> Option<u32> {
+    let end = r.pos
+    while end < r.src.len() && r.src.byte(end) != ' ' {
+        end += 1
+    }
+    let len = end - r.pos
+    let n = t.nodes[node].children.len()
+    for i in 0..n {
+        let c = t.nodes[node].children[i]
+        if t.nodes[c].kind == .Literal && t.nodes[c].name.len() == len &&
+            starts_with_at(r.src, r.pos, t.nodes[c].name) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// CommandNode.parse plus the required space-or-end boundary check. After an error the step may
+/// already stand in `ctx`; the caller takes it back.
+priv fn read_node<L: RegistryLookup>(t: Tree, at: u32, mut r: Reader, mut ctx: ParseCtx,
+    level: u8, lookup: L) -> Result<(), CommandError> {
+    let start = r.pos
+    let is_arg = t.nodes[at].kind == .Argument
+    let value: ArgValue = .NoValue
+    if is_arg {
+        value = parse_arg_value_lookup(t.nodes[at].parser, mut r, level, lookup)?
+    } else {
+        r.pos += t.nodes[at].name.len()
+    }
+    if r.has() && r.src.byte(r.pos) != ' ' {
+        return .Err(error_at("command.expected.separator", r.pos))
+    }
+    ctx.nodes.push(ParseStep {
+        node: at
+        start: start
+        end: r.pos
+        arg: ParsedArgument { value: move value, start: start, end: r.pos }
+        has_arg: is_arg
+    })
+    ctx.command = t.nodes[at].executable
+    ctx.command_node = if ctx.command { at } else { 0 }
+    .Ok(())
+}
+
+/// How Brigadier ranks attempts: one that read everything, then one without errors.
+priv fn found_rank(f: ParseFound, src_len: u64) -> i32 {
+    let score: i32 = 0
+    if f.at < src_len { score += 2 }
+    if f.errors.len() > 0 { score += 1 }
+    score
+}
+
+/// Keeps the better of two attempts, the earlier one when they rank the same.
+priv fn keep_best(mut best: Option<ParseFound>, move next: ParseFound, src_len: u64) {
+    if best is .Some(b) {
+        if found_rank(next, src_len) >= found_rank(b, src_len) { return }
+    }
+    best = .Some(move next)
+}
+
+/// How deep commands with several readings may nest before the line is refused.
+priv const MAX_BRANCHES: u64 = 512
+
+/// `CommandDispatcher.parseNodes`. Follows a line while each node has one possible child, and tries
+/// the children one by one where it has more.
+priv fn parse_nodes<L: RegistryLookup>(t: Tree, from: u32, mut r: Reader, move begun: ParseCtx,
+    level: u8, lookup: L, depth: u64) -> ParseFound {
+    if depth > MAX_BRANCHES {
+        let e = error_arg("command.exception", r.pos, "command too complex")
+        return ParseFound { contexts: [move begun], at: r.pos, errors: [move e] }
+    }
+    let src_len = r.src.len()
+    let node = from
+    let ctx = move begun
+    let done: Vec<ParseCtx> = []
+    loop {
+        let place = r.pos
+        let errors: Vec<CommandError> = []
+        let best: Option<ParseFound> = .None
+        let literal = literal_child(t, node, r)
+        let children = t.nodes[node].children.len()
+        // The children worth trying: the literal alone, or every argument the source may use.
+        let left: u64 = 0
+        if literal is .Some(c) {
+            if t.nodes[c].permission <= level { left = 1 }
+        } else {
+            for i in 0..children {
+                let c = t.nodes[node].children[i]
+                if t.nodes[c].kind == .Argument && t.nodes[c].permission <= level { left += 1 }
+            }
+        }
+        let next = 0
+        let onward = false
+        while left > 0 {
+            let child: u32 = 0
+            if literal is .Some(c) {
+                child = c
+            } else {
+                loop {
+                    child = t.nodes[node].children[next]
+                    next += 1
+                    if t.nodes[child].kind == .Argument && t.nodes[child].permission <= level { break }
+                }
+            }
+            left -= 1
+            r.pos = place
+            let had = ctx.nodes.len()
+            let had_command = ctx.command
+            let had_node = ctx.command_node
+            if read_node(t, child, mut r, mut ctx, level, lookup) is .Err(e) {
+                errors.push(e.clone())
+                continue
+            }
+            let redirect = t.nodes[child].redirect
+            let need: u64 = if redirect < 0 { 2 } else { 1 }
+            if r.pos + need <= src_len {
+                r.skip()
+                if redirect >= 0 {
+                    done.push(move ctx)
+                    node = redirect.to_u32()
+                    ctx = new_ctx(node, r.pos)
+                    onward = true
+                    break
+                }
+                if best is .None && left == 0 {
+                    node = child
+                    onward = true
+                    break
+                }
+                let branch = ctx.clone()
+                let rec = parse_nodes(t, child, mut r, move branch, level, lookup, depth + 1)
+                keep_best(mut best, move rec, src_len)
+            } else {
+                let whole = ParseFound { contexts: [ctx.clone()], at: r.pos, errors: [] }
+                keep_best(mut best, move whole, src_len)
+            }
+            ctx.nodes.truncate(had)
+            ctx.command = had_command
+            ctx.command_node = had_node
+        }
+        if onward { continue }
+        match move best {
+            .Some(b) => {
+                for c in move b.contexts { done.push(c) }
+                return ParseFound { contexts: move done, at: b.at, errors: move b.errors }
+            },
+            .None => {
+                done.push(move ctx)
+                return ParseFound { contexts: move done, at: place, errors: move errors }
+            },
+        }
+    }
+}
+
+// Every line parsed or completed here is "held text" (mcnbt's surrogate.blood), which may keep half a
+// surrogate pair as Java strings do: pass what a client sends through `mcnbt.from_utf8` first, and
+// what goes back out (names, error arguments) through `mcnbt.to_utf8`. Ordinary text stays the same.
+
+/// Parses with full permission (level 4) and permissive lookups.
+pub fn Tree.parse(t: Tree, input: str) -> ParseResult {
+    t.parse_for(input, 4)
+}
+
+/// Parses a command line for a source with `permission` level 0-4 and permissive lookups.
+pub fn Tree.parse_for(t: Tree, input: str, permission: u8) -> ParseResult {
+    t.parse_for_with_lookup(input, permission, AcceptAll {})
+}
+
+/// Parses with caller-supplied registry/property lookups and full permission.
+pub fn Tree.parse_with_lookup<L: RegistryLookup>(t: Tree, input: str, lookup: L) -> ParseResult {
+    t.parse_for_with_lookup(input, 4, lookup)
+}
+
+/// Parses a command line for a source of `permission` level with caller-supplied lookups.
+pub fn Tree.parse_for_with_lookup<L: RegistryLookup>(t: Tree, input: str, permission: u8,
+    lookup: L) -> ParseResult {
+    let level: u8 = if permission > 4 { 4 } else { permission }
+    let r = Reader.new(input)
+    let found = parse_nodes(t, 0, mut r, new_ctx(0, 0), level, lookup, 0)
+    let at = found.at
+    let first_empty = found.contexts[0].nodes.len() == 0
+    // Bytes to UTF-16: nothing to do for plain text.
+    let plain = is_plain_ascii(input)
+    let cursor = if plain { at } else { utf16_offset(input, at) }
+    let contexts: Vec<ParseContextResult> = Vec.with_capacity(found.contexts.len())
+    let steps: Vec<ParseStep> = Vec.with_capacity(found.contexts[0].nodes.len())
+    for c in move found.contexts {
+        contexts.push(ParseContextResult {
+            root: c.root
+            start: if plain { c.start } else { utf16_offset(input, c.start) }
+            first_step: steps.len()
+            step_count: c.nodes.len()
+            command: c.command
+            command_node: c.command_node
+        })
+        for st in move c.nodes { steps.push(st) }
+    }
+    if !plain {
+        for st in mut steps {
+            st.start = utf16_offset(input, st.start)
+            st.end = utf16_offset(input, st.end)
+            st.arg.start = st.start
+            st.arg.end = st.end
+        }
+    }
+    let last = contexts[contexts.len() - 1]
+    let ok = at >= input.len() && last.command
+    let failure = if ok {
+        error_at("", cursor)
+    } else if at < input.len() && found.errors.len() == 1 {
+        error_utf16(input, found.errors[0])
+    } else if at < input.len() && !first_empty {
+        error_at("command.unknown.argument", cursor)
+    } else {
+        error_at("command.unknown.command", cursor)
+    }
+    let node: u32 = if ok { last.command_node } else if steps.len() > 0 { steps[steps.len() - 1].node } else { 0 }
+    ParseResult {
+        ok: ok
+        node: node
+        handler: t.nodes[node].handler
+        executable: t.nodes[node].executable
+        steps: move steps
+        contexts: move contexts
+        error: move failure
+        consumed: cursor
+        cursor: cursor
+    }
+}
+
+priv fn is_plain_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80 { return false }
+    }
+    true
+}

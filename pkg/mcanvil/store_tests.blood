@@ -1,0 +1,189 @@
+// The store: chunks out and back in, and what a power cut leaves.
+namespace mcanvil
+
+priv fn nbt_of(s: SavedChunk) -> Vec<u8> fails { ChunkError } {
+    let w = ChunkWriter.new()
+    let out = std.bytes.Bytes.new()
+    w.write_chunk(sample_names(), s.chunk, s.rest, mut out)?
+    out.view_of().to_vec()
+}
+
+priv fn overworld_store(folder: str, compression: Compression) -> ChunkStore {
+    ChunkStore.open(folder, .Overworld, -4, 24, compression, true)
+}
+
+test "a chunk comes back from the store as it went in" {
+    provide { std.sys.MemFs } {
+        let names = sample_names()
+        for compression in [Compression.Deflate, Compression.Lz4, Compression.Stored, Compression.Gzip] {
+            let folder = "/world-${compression.id()}"
+            let store = overworld_store(folder, compression)
+            let lines: Vec<LogLine> = Vec.new()
+            assert store.load(names, 0, 0, mut lines)?.is_none()
+            assert store.list(mut lines)?.is_empty()
+            // Four regions, both sides of 0.
+            let places: [(i32, i32); 5] = [(-33, 5), (-1, -1), (0, 0), (31, 31), (32, 0)]
+            for (x, z) in places {
+                let s = sample_chunk(x, z, (x * 100 + z).to_u64())
+                s.rest.opaque = mcnbt.encode_unnamed(mcnbt.parse_snbt("{custom:{a:[I;1,2]},\"bmc:sections\":{\"3\":{mod:7b}}}")?)?.view_of().to_vec()
+                store.save(names, s.chunk, s.rest, 1000, mut lines)?
+            }
+            store.flush()?
+            assert store.list(mut lines)?.view_of() == places
+            store.close()?
+            let again = overworld_store(folder, compression)
+            for (x, z) in places {
+                let want = sample_chunk(x, z, (x * 100 + z).to_u64())
+                let read = again.load(names, x, z, mut lines)?
+                let got = read ?? fail std.Malformed { at: 0 }
+                assert got.to_prime.is_empty()
+                assert got.chunk.x == x && got.chunk.z == z
+                for i in 0..want.chunk.section_count() {
+                    for at in 0..4096u64 {
+                        assert got.chunk.sections[i].blocks.get(at) == want.chunk.sections[i].blocks.get(at)
+                        assert got.chunk.sections[i].biomes.get(at) == want.chunk.sections[i].biomes.get(at)
+                        let (bx, by, bz) = (at & 15, at >> 8, (at >> 4) & 15)
+                        assert got.chunk.sky_light[i].get(bx, by, bz) == want.chunk.sky_light[i].get(bx, by, bz)
+                        assert got.chunk.block_light[i].get(bx, by, bz) == want.chunk.block_light[i].get(bx, by, bz)
+                    }
+                }
+                for kind in [1i32, 3, 4, 5] { assert got.chunk.heightmaps.get_id(kind, 7, 9, -64) == 72 + kind }
+                assert got.chunk.block_ticks.len() == 1 && got.chunk.block_ticks[0].x == 3 && got.chunk.block_ticks[0].z == 15
+                assert got.chunk.fluid_ticks.len() == 1 && got.chunk.fluid_ticks[0].type_id == 2
+                assert got.rest.block_entities.len() == 4 && got.rest.inhabited_time == 4242
+                // Unknown keys, of the root and of a section, are still there.
+                let kept = opaque_compound(got.rest.opaque.view_of())?
+                assert kept.to_snbt() == "{\"bmc:sections\":{\"3\":{mod:7b}},custom:{a:[I;1,2]}}" ||
+                    kept.to_snbt() == "{custom:{a:[I;1,2]},\"bmc:sections\":{\"3\":{mod:7b}}}"
+                want.rest.opaque = got.rest.opaque.clone()
+                assert nbt_of(got)? == nbt_of(want)?
+            }
+            assert again.reader.slow_reads == 0
+            assert again.delete(0, 0, 2000, mut lines)?
+            assert !again.delete(0, 0, 2000, mut lines)?
+            assert !again.delete(500, 500, 2000, mut lines)?
+            assert again.load(names, 0, 0, mut lines)?.is_none()
+            assert again.list(mut lines)?.len() == 4
+            assert lines.is_empty()
+            again.close()?
+        }
+    }
+}
+
+test "a chunk saved in another chunk's place is moved, with vanilla's log line" {
+    provide { std.sys.MemFs } {
+        let names = sample_names()
+        let store = overworld_store("/world", .Deflate)
+        let lines: Vec<LogLine> = Vec.new()
+        let s = sample_chunk(4, 9, 1)
+        store.regions.write(5, -9, nbt_of(s)?.view_of(), 1, mut lines)?
+        let got = store.load(names, 5, -9, mut lines)? ?? fail std.Malformed { at: 0 }
+        assert got.chunk.x == 5 && got.chunk.z == -9 && got.rest.x == 5
+        assert lines.len() == 1
+        assert lines[0].message == "Chunk file at [5, -9] is in the wrong location; relocating. (Expected [5, -9], got [4, 9])"
+    }
+}
+
+test "the store keeps at most 256 regions open and still finds the others" {
+    provide { std.sys.MemFs } {
+        let store = RegionStore.open("/world/entities", .Stored, false)
+        let lines: Vec<LogLine> = Vec.new()
+        for i in 0..300i32 { store.write(i * 32, 0, [10, 0, 0, i.to_u8(), 0], 1, mut lines)? }
+        assert store.open.len() == 256
+        for i in 0..300i32 {
+            let bytes = store.read(i * 32, 0, mut lines)? ?? fail std.Malformed { at: i.to_u64() }
+            assert bytes[3] == i.to_u8()
+        }
+        assert store.list(mut lines)?.len() == 300
+        store.close()?
+        assert lines.is_empty()
+    }
+}
+
+test "names that aren't region files are no regions" {
+    assert region_of_name("r.-1.2.mca") == .Some((-1, 2))
+    for name in ["r.1.mca", "r.01.2.mca", "r.+1.2.mca", "r.-0.2.mca", "r.a.2.mca", "r.1.2.mcc", "c.1.2.mca", "r.99999999999.0.mca", "r.67108864.0.mca", "r.1.2.3.mca", "r..2.mca"] {
+        assert region_of_name(name).is_none()
+    }
+}
+
+// ----- power cuts -----
+
+/// Bytes that don't compress to anything special: `n` of them, told apart by `mark`.
+priv fn marked(mark: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let seed = mark.to_u64()
+    for _ in 0..n { out.push(sample_random(mut seed).to_u8()) }
+    out
+}
+
+/// Chunk 0 grows, 1 shrinks, 2 is new, 3 is deleted, 4 is left alone.
+priv const CUT_OLD: [u64; 5] = [5000, 20000, 0, 3000, 9000]
+priv const CUT_NEW: [u64; 5] = [30000, 100, 7000, 0, 9000]
+
+priv layer std.sim.CutSweepTarget.SmallChunks: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { cut_write(CUT_OLD, 1, false)? }
+    fn run() fails { std.sys.IoError } { cut_write(CUT_NEW, 101, true)? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_whole(CUT_OLD, CUT_NEW) }
+}
+
+/// Chunk 0 goes out of a file of its own, 1 into one.
+priv const BIG_OLD: [u64; 2] = [1045000, 4000]
+priv const BIG_NEW: [u64; 2] = [5000, 1045000]
+
+priv layer std.sim.CutSweepTarget.BigChunks: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { cut_write(BIG_OLD, 1, false)? }
+    fn run() fails { std.sys.IoError } { cut_write(BIG_NEW, 101, true)? }
+    fn verify() -> bool fails { std.sys.IoError } { cut_whole(BIG_OLD, BIG_NEW) }
+}
+
+priv fn cut_write(sizes: [u64], mark: u8, delete: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = RegionStore.open("/w/region", .Stored, true)
+    let lines: Vec<LogLine> = Vec.new()
+    for i in 0..sizes.len() {
+        let x = i.to_i32()
+        let done = try {
+            if sizes[i] > 0 {
+                store.write(x, 0, marked(mark + x.to_u8(), sizes[i]).view_of(), 1, mut lines)?
+            } else if delete {
+                let _ = store.delete(x, 0, 1, mut lines)?
+            }
+        }
+        if done is .Err(e) { fail std.sys.IoError { kind: .Other { code: 0 }, path: e.message.clone() } }
+    }
+    store.close() catch { e => fail std.sys.IoError { kind: .Other { code: 0 }, path: e.message.clone() } }
+}
+
+/// Whether each chunk is exactly its old or its new self.
+priv fn cut_whole(old: [u64], new: [u64]) -> bool needs { std.sys.Fs } {
+    let store = RegionStore.open("/w/region", .Stored, true)
+    let lines: Vec<LogLine> = Vec.new()
+    for i in 0..old.len() {
+        let x = i.to_i32()
+        let got = store.read(x, 0, mut lines) catch { ChunkError { .. } => return false }
+        let fine = match got {
+            .Some(bytes) => (old[i] > 0 && bytes == marked(1 + x.to_u8(), old[i])) || (new[i] > 0 && bytes == marked(101 + x.to_u8(), new[i])),
+            .None => old[i] == 0 || new[i] == 0,
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+test "a power cut at any point leaves every chunk as its old or its new save" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sim.CutSweepTarget.SmallChunks } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        dbg("mcanvil power cuts: ${sweep.edges()} places, ${sweep.checks()} disks checked, first bad ${sweep.first_bad().0}")
+        assert sweep.baseline() && sweep.edges() > 20
+        assert sweep.passed()
+    }
+}
+
+test "a power cut leaves chunks with files of their own whole too" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sim.CutSweepTarget.BigChunks } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        dbg("mcanvil power cuts, big chunks: ${sweep.edges()} places, ${sweep.checks()} disks checked, first bad ${sweep.first_bad().0}")
+        assert sweep.baseline() && sweep.edges() > 15
+        assert sweep.passed()
+    }
+}

@@ -1,0 +1,647 @@
+// The chunks of one dimension that are being made, and which of their steps wait for which.
+//
+// What a step needs follows from where its chunk is, so nothing keeps lists of who waits for whom: a
+// plan visits what the wanted chunks need and counts for each step the ones that aren't done, and a
+// step that gets done takes one off those around it.
+//
+// A field only grows: a chunk that has been handed out leaves its marks behind, which say what is done
+// around it. When it holds too much, the planner starts another, finishes what this one has begun and
+// drops it whole. The new one makes the edge again, the same as before: decorated in the same turns.
+namespace mcchunk
+
+/// Chunks a side whose starts, and whose quarter biomes, one job makes.
+const TILE: i32 = 4
+
+// A chunk's steps, then a tile's.
+const STEP_TERRAIN: u8 = 0
+const STEP_FEATURES: u8 = 1
+const STEP_SEAL: u8 = 2
+const STEP_LIGHT: u8 = 3
+/// Reading a saved chunk's blocks. It may be done more than once, so it's never marked as done.
+const STEP_LOAD: u8 = 4
+const STEP_BIOMES: u8 = 5
+const STEP_STARTS: u8 = 6
+const STEP_LOOK: u8 = 7
+
+/// How far, in chunks, a structure's start reaches into a chunk's terrain.
+const START_REACH: i32 = 8
+
+/// The order the nine kinds of chunk are decorated in, by `x mod 3 * 3 + z mod 3`. Of all orders this
+/// one needs the fewest chunks around one.
+const RANKS: [u8; 9] = [0, 1, 2, 7, 6, 3, 8, 5, 4]
+
+@inline
+fn rank_of(x: i32, z: i32) -> u8 { RANKS[(third(x) * 3 + third(z)).to_u64()] }
+
+@inline
+priv fn third(v: i32) -> i32 { (v % 3 + 3) % 3 }
+
+struct Cell {
+    x: i32
+    z: i32
+    held: Held
+    /// Whether a worker has what is held.
+    out: bool
+    /// Whether what is held is a number for each block, or will be when it's back.
+    raw: bool
+    /// The last plan that needs this chunk.
+    used: u32
+    /// Steps as bits.
+    done: u8
+    running: u8
+    /// By step: the last plan that wants it, what it waits for, and how soon it's wanted.
+    plan: [u32; 5]
+    missing: [u8; 5]
+    order: [u32; 5]
+    /// Whether it was finished before and is saved, or was handed out.
+    full: bool
+    /// Whether its blocks are saved and not here.
+    stored: bool
+    /// Whether what is held is what is saved.
+    unchanged: bool
+    /// Whether its decoration is wanted for its own sake, not only to come before another's.
+    asked: bool
+    /// When it was decorated, counted from 1, in this field or one before it.
+    turn: u32
+    /// The decorations its own waits for, a bit for each of the 25 around it.
+    waits: u32
+}
+
+/// What the decoration of the chunk at `x`, `z` changed about a piece of a start in a tile.
+struct Changed {
+    x: i32
+    z: i32
+    change: mcstruct.PieceChange
+}
+
+@derive(Copy, Eq)
+enum Known { Yes, Soon, No }
+
+struct Tile {
+    x: i32
+    z: i32
+    /// Bit 0 biomes, bit 1 starts, bit 2 whether its chunks are known to be saved or not.
+    done: u8
+    running: u8
+    plan: [u32; 3]
+    order: [u32; 3]
+    /// The 16 chunks' quarter biomes, `x` outermost.
+    quarts: Vec<Vec<u16>>
+    /// The starts as they were made. Placing changes some pieces, but terrain made later, and the chunk
+    /// they start in, must not depend on which chunk happened to be placed first.
+    starts: Vec<ChunkStarts>
+    changes: Vec<Changed>
+    /// Of the plan `light_plan`: chunks that are to be lit but wait, those that are ready, and how soon
+    /// the first of them is wanted.
+    light_plan: u32
+    light_waits: u32
+    light_ready: Vec<u32>
+    light_order: u32
+    /// Whether a light job for this tile is out. It has the chunks beside the tile, too.
+    lighting: bool
+}
+
+struct Field {
+    slot: u8
+    /// Whether chunks wait for structures and for decorating.
+    structures: bool
+    features: bool
+    /// Whether chunks may be saved.
+    saves: bool
+    cells: Vec<Cell>
+    cell_at: Map<u64, u32>
+    tiles: Vec<Tile>
+    tile_at: Map<u64, u32>
+    /// The number of the plan now.
+    plan: u32
+    ready: Vec<u64>
+    /// Tiles with chunks to light, whose others aren't ready.
+    late: Vec<u64>
+    /// Steps done since the planner last looked: the step and its cell or tile.
+    news: Vec<(u8, u32)>
+    /// Chunks held with a number for each block, and those a plan is about to add.
+    raw: u64
+    coming: u64
+    /// Chunks held in any form.
+    kept: u64
+    /// Jobs out.
+    jobs: u64
+    /// Tiles this plan waits to know about. What it needs beyond them only the next plan can say.
+    looks: u64
+    /// Whether any became known since the last plan.
+    learned: bool
+    /// Where `coldest` goes on.
+    cold: u64
+    /// Whether chunks are decorated as they are asked for, see `Limits.as_asked`.
+    as_asked: bool
+    /// Then: when each chunk was decorated, also in the fields before this one, and the last turn.
+    turns: Map<u64, u32>
+    turn: u32
+}
+
+fn Field.new(slot: u8, structures: bool, features: bool, saves: bool) -> Field {
+    Field {
+        slot: slot, structures: structures, features: features, saves: saves, cells: [], cell_at: Map.new(), tiles: [], tile_at: Map.new(), plan: 0, ready: [], late: [],
+        news: [], raw: 0, coming: 0, kept: 0, jobs: 0, looks: 0, learned: false, cold: 0, as_asked: false, turns: Map.new(), turn: 0,
+    }
+}
+
+@inline
+fn place_key(x: i32, z: i32) -> u64 { x.to_u32().to_u64() << 32 | z.to_u32().to_u64() }
+
+/// The place of a chunk's cell, if it has one.
+fn Field.find(f: Field, x: i32, z: i32) -> Option<u64> {
+    let found = try f.cell_at.get(place_key(x, z))
+    if found is .Ok(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// The place of a tile, by its own numbers.
+fn Field.find_tile(f: Field, tx: i32, tz: i32) -> Option<u64> {
+    let found = try f.tile_at.get(place_key(tx, tz))
+    if found is .Ok(i) { .Some(i.to_u64()) } else { .None }
+}
+
+fn Field.cell(mut f: Field, x: i32, z: i32) -> u64 {
+    let key = place_key(x, z)
+    if f.find(x, z) is .Some(i) { return i }
+    let turn: u32 = 0
+    if f.turns.len() != 0 {
+        let known = try f.turns.get(key)
+        if known is .Ok(t) { turn = t }
+    }
+    f.cell_at.insert(key, f.cells.len().to_u32())
+    f.cells.push(Cell {
+        x: x, z: z, held: .Nothing, out: false, raw: false, used: 0, done: 0, running: 0, plan: [0; 5], missing: [0; 5], order: [0; 5], full: false, stored: false, unchanged: false, asked: false, turn: turn, waits: 0,
+    })
+    f.cells.len() - 1
+}
+
+/// The tile of the chunk at `x`, `z`.
+fn Field.tile(mut f: Field, x: i32, z: i32) -> u64 {
+    let tx = x >> 2
+    let tz = z >> 2
+    let key = place_key(tx, tz)
+    if f.find_tile(tx, tz) is .Some(i) { return i }
+    f.tile_at.insert(key, f.tiles.len().to_u32())
+    f.tiles.push(Tile { x: tx, z: tz, done: 0, running: 0, plan: [0; 3], order: [0; 3], quarts: [], starts: [], changes: [], light_plan: 0, light_waits: 0, light_ready: [], light_order: 0, lighting: false })
+    f.tiles.len() - 1
+}
+
+@inline
+fn Field.is_done(f: Field, step: u8, cell: u64) -> bool { f.cells[cell].done >> step & 1 != 0 }
+
+/// Whether a plan wants a step that isn't begun.
+fn Field.wanted(f: Field, step: u8, cell: u64) -> bool {
+    let c: view Cell = f.cells[cell]
+    c.plan[step.to_u64()] == f.plan && (c.done | c.running) >> step & 1 == 0
+}
+
+/// Starts a plan: nothing is wanted.
+fn Field.begin(mut f: Field) {
+    f.plan += 1
+    f.ready.clear()
+    f.late.clear()
+    f.coming = 0
+    f.looks = 0
+}
+
+/// Smaller goes first: the chunk that is wanted sooner, then the step nearer its end.
+fn ready_key(order: u32, step: u8, at: u64) -> u64 {
+    let rank: u64 = if step <= STEP_LIGHT { (STEP_LIGHT - step).to_u64() } else { step.to_u64() }
+    order.to_u64() << 35 | rank << 32 | at
+}
+
+/// Wants a step of a chunk and all it needs. True if it's done.
+fn Field.want(mut f: Field, step: u8, cell: u64, order: u32) -> bool {
+    f.cells[cell].used = f.plan
+    if f.is_done(step, cell) { return true }
+    if f.saves {
+        // Until it's known how far the chunk is, whatever wants it waits.
+        let x = f.cells[cell].x
+        let z = f.cells[cell].z
+        if !f.want_tile(STEP_LOOK, x, z, order) { return false }
+        if f.is_done(step, cell) { return true }
+    }
+    let k = step.to_u64()
+    if f.cells[cell].plan[k] == f.plan { return false }
+    f.cells[cell].plan[k] = f.plan
+    f.cells[cell].order[k] = order
+    let x = f.cells[cell].x
+    let z = f.cells[cell].z
+    let missing: u8 = 0
+    if step == STEP_TERRAIN {
+        f.coming += 1
+        for dx in -1i32..2 {
+            for dz in -1i32..2 {
+                // One of each tile the nine are in.
+                if (dx == 0 || ((x + dx) >> 2) != (x >> 2)) && (dz == 0 || ((z + dz) >> 2) != (z >> 2)) {
+                    if !f.want_tile(STEP_BIOMES, x + dx, z + dz, order) { missing += 1 }
+                }
+            }
+        }
+        missing += f.want_starts(x, z, START_REACH, order)
+    } else if step == STEP_FEATURES {
+        // Terrain made here had them; saved terrain asked for none.
+        if f.saves { missing += f.want_starts(x, z, START_REACH, order) }
+        let waits: u32 = 0
+        for dx in -2i32..3 {
+            for dz in -2i32..3 {
+                let near = dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1
+                if !near && !f.as_asked && rank_of(x + dx, z + dz) >= rank_of(x, z) { continue }
+                let n = f.cell(x + dx, z + dz)
+                if n != cell && f.goes_before(n, cell) && !f.want(STEP_FEATURES, n, order) {
+                    missing += 1
+                    waits |= wait_bit(dx, dz)
+                }
+                if near && !f.want(STEP_TERRAIN, n, order) { missing += 1 }
+                if near && !f.want_blocks(n, order) { missing += 1 }
+            }
+        }
+        f.cells[cell].waits = waits
+    } else {
+        // Sealing needs the nine decorated, or only its own terrain; lighting needs the nine sealed.
+        let below = if step == STEP_LIGHT { STEP_SEAL } else if f.features { STEP_FEATURES } else { STEP_TERRAIN }
+        let reach: i32 = if below == STEP_TERRAIN { 0 } else { 1 }
+        // It is handed out with its own starts.
+        if step == STEP_LIGHT && f.saves { missing += f.want_starts(x, z, 0, order) }
+        for dx in -reach..=reach {
+            for dz in -reach..=reach {
+                let n = f.cell(x + dx, z + dz)
+                if !f.want(below, n, order) { missing += 1 }
+                if (step == STEP_LIGHT || n == cell) && !f.want_blocks(n, order) { missing += 1 }
+            }
+        }
+    }
+    f.cells[cell].missing[k] = missing
+    if f.cells[cell].running >> step & 1 != 0 { return false }
+    if step == STEP_LIGHT {
+        let t = f.light_tile(cell)
+        f.tiles[t].light_waits += 1
+    }
+    if missing == 0 { f.is_ready(step, cell) }
+    false
+}
+
+/// Wants the starts of the chunks up to `reach` from one. Gives how many tiles of them aren't done.
+priv fn Field.want_starts(mut f: Field, x: i32, z: i32, reach: i32, order: u32) -> u8 {
+    let missing: u8 = 0
+    if !f.structures { return missing }
+    for tx in (x - reach) >> 2..=(x + reach) >> 2 {
+        for tz in (z - reach) >> 2..=(z + reach) >> 2 {
+            if !f.want_tile(STEP_STARTS, tx << 2, tz << 2, order) { missing += 1 }
+        }
+    }
+    missing
+}
+
+/// Whether the starts of a chunk's tile are known, being made, or neither. A field without structures
+/// knows there are none.
+fn Field.starts_known(f: Field, x: i32, z: i32) -> Known {
+    if !f.structures { return .Yes }
+    let bit = 1u8 << (STEP_STARTS - STEP_BIOMES)
+    let .Some(t) = f.find_tile(x >> 2, z >> 2) else { return .No }
+    if f.tiles[t].done & bit != 0 { return .Yes }
+    if f.tiles[t].running & bit != 0 { .Soon } else { .No }
+}
+
+/// The bit in `Cell.waits` of the chunk this far away.
+@inline
+priv fn wait_bit(dx: i32, dz: i32) -> u32 { 1u32 << ((dx + 2) * 5 + dz + 2).to_u32() }
+
+/// Whether the chunk at `n` has to be decorated before the one at `cell`, 2 or less from it. By rank; if
+/// as asked, only what is asked for counts, and what was decorated once goes in the turn it had then.
+priv fn Field.goes_before(f: Field, n: u64, cell: u64) -> bool {
+    let a: view Cell = f.cells[n]
+    let b: view Cell = f.cells[cell]
+    if f.as_asked {
+        if b.turn != 0 { return a.turn != 0 && a.turn < b.turn }
+        if a.turn != 0 { return true }
+        if !a.asked { return false }
+    }
+    rank_of(a.x, a.z) < rank_of(b.x, b.z)
+}
+
+/// Asks for the decorations a finished chunk needs, or only its own.
+fn Field.ask(mut f: Field, x: i32, z: i32, reach: i32) {
+    if !f.as_asked { return }
+    for dx in -reach..=reach {
+        for dz in -reach..=reach {
+            let n = f.cell(x + dx, z + dz)
+            f.cells[n].asked = true
+        }
+    }
+}
+
+/// Wants a chunk's blocks here if they're saved. True if they aren't, or not yet made.
+priv fn Field.want_blocks(mut f: Field, cell: u64, order: u32) -> bool {
+    if !f.cells[cell].stored { return true }
+    f.cells[cell].used = f.plan
+    if f.cells[cell].plan[STEP_LOAD.to_u64()] == f.plan { return false }
+    f.cells[cell].plan[STEP_LOAD.to_u64()] = f.plan
+    f.cells[cell].order[STEP_LOAD.to_u64()] = order
+    if f.cells[cell].running >> STEP_LOAD & 1 == 0 { f.is_ready(STEP_LOAD, cell) }
+    false
+}
+
+/// Saved blocks are here.
+fn Field.loaded(mut f: Field, cell: u64) {
+    f.cells[cell].running &= ~(1u8 << STEP_LOAD)
+    f.cells[cell].stored = false
+    let x = f.cells[cell].x
+    let z = f.cells[cell].z
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            f.one_less(STEP_FEATURES, x + dx, z + dz)
+            f.one_less(STEP_LIGHT, x + dx, z + dz)
+        }
+    }
+    f.one_less(STEP_SEAL, x, z)
+}
+
+/// A chunk's blocks are saved and gone from here.
+fn Field.put_away(mut f: Field, cell: u64) {
+    f.keep(cell, .Nothing)
+    f.cells[cell].stored = true
+    // They come back as they were before sealing.
+    if !f.cells[cell].full { f.cells[cell].done &= ~(1u8 << STEP_SEAL) }
+}
+
+/// It's known how far a tile's chunks are saved.
+fn Field.looked(mut f: Field, tile: u64, levels: [u8]) {
+    let x = f.tiles[tile].x << 2
+    let z = f.tiles[tile].z << 2
+    for i in 0..levels.len() {
+        let level = levels[i]
+        if level < SAVED_TERRAIN { continue }
+        let c = f.cell(x + (i / 4).to_i32(), z + (i % 4).to_i32())
+        // What was made here since is further.
+        if f.cells[c].done != 0 { continue }
+        f.cells[c].stored = true
+        f.cells[c].done = 1u8 << STEP_TERRAIN
+        if level >= SAVED_FEATURES { f.cells[c].done |= 1u8 << STEP_FEATURES }
+        if level >= SAVED_FULL {
+            f.cells[c].done |= 1u8 << STEP_SEAL | 1u8 << STEP_LIGHT
+            f.cells[c].full = true
+        }
+    }
+    f.tiles[tile].running &= ~(1u8 << (STEP_LOOK - STEP_BIOMES))
+    f.tiles[tile].done |= 1u8 << (STEP_LOOK - STEP_BIOMES)
+    if f.looks > 0 { f.looks -= 1 }
+}
+
+/// The tile a chunk is lit with.
+priv fn Field.light_tile(mut f: Field, cell: u64) -> u64 {
+    let t = f.tile(f.cells[cell].x, f.cells[cell].z)
+    if f.tiles[t].light_plan != f.plan {
+        f.tiles[t].light_plan = f.plan
+        f.tiles[t].light_waits = 0
+        f.tiles[t].light_ready.clear()
+        f.tiles[t].light_order = u32.MAX
+    }
+    t
+}
+
+/// All a chunk's step needs is done. Chunks are lit by the tile, together if other work allows: they
+/// share the neighbours that have to be lit with them.
+priv fn Field.is_ready(mut f: Field, step: u8, cell: u64) {
+    let order = f.cells[cell].order[step.to_u64()]
+    if step != STEP_LIGHT {
+        f.ready.push(ready_key(order, step, cell))
+        return
+    }
+    let t = f.light_tile(cell)
+    f.tiles[t].light_ready.push(cell.to_u32())
+    f.tiles[t].light_waits -= 1
+    if order < f.tiles[t].light_order { f.tiles[t].light_order = order }
+    let key = ready_key(f.tiles[t].light_order, STEP_LIGHT, t)
+    if f.tiles[t].light_waits == 0 { f.ready.push(key) } else if f.tiles[t].light_ready.len() == 1 { f.late.push(key) }
+}
+
+/// Whether a tile beside this one, or this one itself, is being lit: the job has chunks this one needs.
+fn Field.lit_near(f: Field, tile: u64) -> bool {
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            if f.find_tile(f.tiles[tile].x + dx, f.tiles[tile].z + dz) is .Some(t) && f.tiles[t].lighting { return true }
+        }
+    }
+    false
+}
+
+/// Wants a tile's biomes or starts, by one of its chunks. True if they're done.
+fn Field.want_tile(mut f: Field, step: u8, x: i32, z: i32, order: u32) -> bool {
+    let t = f.tile(x, z)
+    let k = (step - STEP_BIOMES).to_u64()
+    let bit = 1u8 << (step - STEP_BIOMES)
+    if f.tiles[t].done & bit != 0 { return true }
+    if f.tiles[t].plan[k] == f.plan { return false }
+    f.tiles[t].plan[k] = f.plan
+    f.tiles[t].order[k] = order
+    if step == STEP_LOOK { f.looks += 1 }
+    if f.tiles[t].running & bit == 0 { f.ready.push(ready_key(order, step, t)) }
+    false
+}
+
+/// Takes one off what a chunk's step waits for, if a plan wants it.
+priv fn Field.one_less(mut f: Field, step: u8, x: i32, z: i32) {
+    let .Some(i) = f.find(x, z) else { return }
+    let cell = i
+    let k = step.to_u64()
+    if !f.wanted(step, cell) || f.cells[cell].missing[k] == 0 { return }
+    f.cells[cell].missing[k] -= 1
+    if f.cells[cell].missing[k] == 0 { f.is_ready(step, cell) }
+}
+
+/// A chunk's step is done.
+fn Field.finish(mut f: Field, step: u8, cell: u64) {
+    let bit = 1u8 << step
+    f.cells[cell].running &= ~bit
+    if f.cells[cell].done & bit != 0 { return }
+    f.cells[cell].done |= bit
+    f.news.push((step, cell.to_u32()))
+    let x = f.cells[cell].x
+    let z = f.cells[cell].z
+    if step == STEP_TERRAIN {
+        if f.cells[cell].plan[0] == f.plan && f.coming > 0 { f.coming -= 1 }
+        if !f.features {
+            f.one_less(STEP_SEAL, x, z)
+            return
+        }
+        for dx in -1i32..2 {
+            for dz in -1i32..2 { f.one_less(STEP_FEATURES, x + dx, z + dz) }
+        }
+    } else if step == STEP_FEATURES {
+        if f.as_asked && f.cells[cell].turn == 0 {
+            f.turn += 1
+            f.cells[cell].turn = f.turn
+            // What is saved is never made again.
+            if !f.saves { f.turns.insert(place_key(x, z), f.turn) }
+        }
+        for dx in -2i32..3 {
+            for dz in -2i32..3 {
+                if (dx != 0 || dz != 0) && f.find(x + dx, z + dz) is .Some(n) && f.cells[n].waits & wait_bit(-dx, -dz) != 0 {
+                    f.cells[n].waits &= ~wait_bit(-dx, -dz)
+                    f.one_less(STEP_FEATURES, x + dx, z + dz)
+                }
+                if dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1 { f.one_less(STEP_SEAL, x + dx, z + dz) }
+            }
+        }
+    } else if step == STEP_SEAL {
+        for dx in -1i32..2 {
+            for dz in -1i32..2 { f.one_less(STEP_LIGHT, x + dx, z + dz) }
+        }
+    } else if step == STEP_LIGHT {
+        // Whoever took it has it from now on.
+        f.cells[cell].full = f.saves
+        for dx in -1i32..2 {
+            for dz in -1i32..2 { f.let_go(x + dx, z + dz) }
+        }
+    }
+}
+
+/// Drops a chunk's blocks once the nine around it are lit: nothing asks for them any more.
+priv fn Field.let_go(mut f: Field, x: i32, z: i32) {
+    let .Some(i) = f.find(x, z) else { return }
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            let .Some(n) = f.find(x + dx, z + dz) else { return }
+            if !f.is_done(STEP_LIGHT, n) { return }
+        }
+    }
+    f.keep(i, .Nothing)
+}
+
+/// Whether a chunk's blocks are here to be lent.
+fn Field.here(f: Field, x: i32, z: i32) -> Option<u64> {
+    let .Some(i) = f.find(x, z) else { return .None }
+    let c: view Cell = f.cells[i]
+    if c.out || c.held is .Nothing { return .None }
+    .Some(i)
+}
+
+/// Lends a chunk's blocks to a job.
+fn Field.lend(mut f: Field, cell: u64) -> Lent {
+    if !f.cells[cell].full { f.cells[cell].unchanged = false }
+    f.cells[cell].out = true
+    Lent { cell: cell.to_u32(), held: std.mem.replace(mut f.cells[cell].held, .Nothing) }
+}
+
+/// Keeps what came back, or was made.
+fn Field.keep(mut f: Field, cell: u64, move held: Held) {
+    let had = f.cells[cell].out || !(f.cells[cell].held is .Nothing)
+    let raw = held is .Raw(_)
+    let has = !(held is .Nothing)
+    if f.cells[cell].raw && !raw { f.raw -= 1 }
+    if !f.cells[cell].raw && raw { f.raw += 1 }
+    if had && !has { f.kept -= 1 }
+    if !had && has { f.kept += 1 }
+    f.cells[cell].raw = raw
+    f.cells[cell].out = false
+    f.cells[cell].held = held
+}
+
+/// A tile's job is done.
+fn Field.finish_tile(mut f: Field, step: u8, tile: u64) {
+    let k = step - STEP_BIOMES
+    f.tiles[tile].running &= ~(1u8 << k)
+    f.tiles[tile].done |= 1u8 << k
+    f.news.push((step, tile.to_u32()))
+    let x = f.tiles[tile].x << 2
+    let z = f.tiles[tile].z << 2
+    let reach: i32 = if step == STEP_BIOMES { 1 } else { START_REACH }
+    for cx in x - reach..x + TILE + reach {
+        for cz in z - reach..z + TILE + reach {
+            f.one_less(STEP_TERRAIN, cx, cz)
+            if step == STEP_STARTS && f.saves {
+                f.one_less(STEP_FEATURES, cx, cz)
+                if cx >> 2 == x >> 2 && cz >> 2 == z >> 2 { f.one_less(STEP_LIGHT, cx, cz) }
+            }
+        }
+    }
+}
+
+/// The starts that reach into a chunk, out of those within 8 of it. For a decoration, `placing`, with
+/// what the decorations that must come before it changed: those of a lower rank within 2. What others
+/// changed is left out, as they may or may not be done.
+fn Field.starts_near(f: Field, x: i32, z: i32, placing: bool) -> NearStarts {
+    let out = NearStarts { list: [] }
+    if !f.structures { return out }
+    let x0 = x * 16
+    let z0 = z * 16
+    for tx in (x - START_REACH) >> 2..=(x + START_REACH) >> 2 {
+        for tz in (z - START_REACH) >> 2..=(z + START_REACH) >> 2 {
+            let .Some(t) = f.find_tile(tx, tz) else { continue }
+            let changes: Vec<mcstruct.PieceChange> = if placing { f.changes_near(t, x, z, 2, rank_of(x, z)) } else { [] }
+            for i in 0..f.tiles[t].starts.len() {
+                let c: view ChunkStarts = f.tiles[t].starts[i]
+                if (c.x - x).abs() > START_REACH || (c.z - z).abs() > START_REACH { continue }
+                let reaching: Vec<mcstruct.Start> = []
+                for k in 0..c.starts.len() {
+                    let s: view mcstruct.Start = c.starts[k]
+                    if !s.bb.meets_flat(x0, z0, x0 + 15, z0 + 15) { continue }
+                    let one = c.starts[k].clone()
+                    mcstruct.apply_changes(changes, mut one)
+                    reaching.push(one)
+                }
+                if reaching.len() != 0 { out.list.push(ChunkStarts { x: c.x, z: c.z, starts: reaching }) }
+            }
+        }
+    }
+    out
+}
+
+/// The changes to a tile's starts by chunks up to `reach` from `x`, `z` whose rank is below `ranks`, in an
+/// order that doesn't depend on when they were made.
+fn Field.changes_near(f: Field, tile: u64, x: i32, z: i32, reach: i32, ranks: u8) -> Vec<mcstruct.PieceChange> {
+    let out: Vec<mcstruct.PieceChange> = []
+    if f.tiles[tile].changes.len() == 0 { return out }
+    if f.as_asked {
+        // They are kept in the order they were made, and what came later isn't there yet.
+        for i in 0..f.tiles[tile].changes.len() {
+            let c: view Changed = f.tiles[tile].changes[i]
+            if (c.x - x).abs() <= reach && (c.z - z).abs() <= reach { out.push(f.tiles[tile].changes[i].change.clone()) }
+        }
+        return out
+    }
+    for rank in 0u8..ranks {
+        for cx in x - reach..=x + reach {
+            for cz in z - reach..=z + reach {
+                if rank_of(cx, cz) != rank { continue }
+                for i in 0..f.tiles[tile].changes.len() {
+                    let c: view Changed = f.tiles[tile].changes[i]
+                    if c.x == cx && c.z == cz { out.push(f.tiles[tile].changes[i].change.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Keeps what the decoration of a chunk changed about pieces.
+fn Field.note_changes(mut f: Field, cell: u64, move changes: Vec<mcstruct.PieceChange>) {
+    let x = f.cells[cell].x
+    let z = f.cells[cell].z
+    for c in move changes {
+        let .Some(t) = f.find_tile(c.chunk_x >> 2, c.chunk_z >> 2) else { continue }
+        let tile = t
+        f.tiles[tile].changes.push(Changed { x: x, z: z, change: move c })
+    }
+}
+
+/// The starts in a chunk itself, with what the chunk and those beside it changed about them. A chunk is
+/// finished after all of these.
+fn Field.own_starts(f: Field, x: i32, z: i32) -> Vec<mcstruct.Start> {
+    let .Some(t) = f.find_tile(x >> 2, z >> 2) else { return [] }
+    for i in 0..f.tiles[t].starts.len() {
+        let c: view ChunkStarts = f.tiles[t].starts[i]
+        if c.x != x || c.z != z { continue }
+        let changes = f.changes_near(t, x, z, 1, 9)
+        let out: Vec<mcstruct.Start> = []
+        for k in 0..c.starts.len() {
+            let one = c.starts[k].clone()
+            mcstruct.apply_changes(changes, mut one)
+            out.push(one)
+        }
+        return out
+    }
+    []
+}

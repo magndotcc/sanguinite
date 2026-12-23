@@ -1,0 +1,289 @@
+// Ported from Calcite (MIT)
+// Which chunks a dimension's structure sets place in: vanilla's `ChunkGeneratorStructureState` and
+// `StructurePlacement`s.
+namespace mcstruct
+
+/// What structures need of a dimension, made once for its seed and shared by every worker.
+pub struct Sites {
+    pub seed: u64
+    /// The level's lowest y and its height, which can be taller than its terrain.
+    pub min_y: i32
+    pub height: i32
+    /// The sets with a structure whose biomes the biome source can give, in the registry's order.
+    pub possible: Vec<u32>
+    pub biomes: BiomeSet
+    rings: Vec<RingPlaces>
+    // How far from a chunk a set in rings can keep another set away.
+    ring_zone: i32
+}
+
+/// The placed positions of a set in rings, in vanilla's order.
+pub struct RingList {
+    pub set: u32
+    pub chunks: Vec<(i32, i32)>
+}
+
+// A set in rings: vanilla searches for all its positions as the world starts, which takes a second of
+// processor time. Here each search waits until a chunk it could end in is asked for: `Sites.settle`.
+struct RingPlaces {
+    set: u32
+    searches: Vec<RingSearch>
+    // What each search found, as `ring_word`; 0 before it is done.
+    found: Vec<std.sync.Atomic<u64>>
+}
+
+/// How many chunks from its start a search can end: it looks 112 blocks about the middle of a chunk.
+const SEARCH_REACH: i32 = 7
+
+/// One search for a biome that a ring position waits for. They don't depend on each other.
+pub struct RingSearch {
+    pub set: u32
+    pub index: u32
+    /// The chunk it searches about, and where the position stays if it finds nothing.
+    pub x: i32
+    pub z: i32
+    random: mcgen.LegacyRand
+}
+
+/// The dimension's sets. The places of those in rings are found when they are asked for.
+pub fn Sites.new(l: Library, g: mcgen.WorldGen, min_y: i32, height: i32) -> Sites {
+    let biomes = BiomeSet.of(g.source.possible())
+    let possible: Vec<u32> = []
+    for i in 0..l.sets.len() {
+        for e in l.sets[i].entries {
+            if l.structures[e.0.to_u64()].biomes.meets(biomes) {
+                possible.push(i.to_u32())
+                break
+            }
+        }
+    }
+    let rings: Vec<RingPlaces> = []
+    let zone: i32 = 0
+    for i in possible {
+        if l.sets[i.to_u64()].exclusion is .Some(z) {
+            if l.sets[z.0.to_u64()].layout is .Rings { .. } { zone = std.num.max(zone, z.1) }
+        }
+        if !(l.sets[i.to_u64()].layout is .Rings { .. }) { continue }
+        let searches = ring_searches(l, i, g.seed)
+        let found = Vec.zeroed_atomic_u64(searches.len())
+        rings.push(RingPlaces { set: i, searches: move searches, found: move found })
+    }
+    Sites { seed: g.seed, min_y: min_y, height: height, possible: possible, biomes: biomes, rings: move rings, ring_zone: zone }
+}
+
+priv const PI: f64 = 3.141592653589793
+
+/// `generateRingPositions`, up to the searches, for a set in rings.
+priv fn ring_searches(l: Library, set: u32, seed: u64) -> Vec<RingSearch> {
+    let out: Vec<RingSearch> = []
+    let .Rings { distance, spread: first, count, .. } = l.sets[set.to_u64()].layout else { return out }
+    let random = mcgen.LegacyRand.from_seed(seed)
+    let angle = random.next_f64() * PI * 2.0
+    let spread = first
+    let in_circle: i32 = 0
+    let circle: i32 = 0
+    for k in 0..count {
+        let far = (4 * distance + distance * circle * 6).to_f64() + (random.next_f64() - 0.5) * (distance.to_f64() * 2.5)
+        let x = java_round(mcphys.jvm_cos(angle) * far)
+        let z = java_round(mcphys.jvm_sin(angle) * far)
+        out.push(RingSearch { set: set, index: k.to_u32(), x: x, z: z, random: random.fork() })
+        angle += PI * 2.0 / spread.to_f64()
+        in_circle += 1
+        if in_circle == spread {
+            circle += 1
+            in_circle = 0
+            spread += 2 * spread / (circle + 1)
+            spread = std.num.min(spread, count - k)
+            angle += random.next_f64() * PI * 2.0
+        }
+    }
+    out
+}
+
+/// `(int) Math.round(v)`, for the numbers the rings give.
+priv fn java_round(v: f64) -> i32 {
+    let f = v.floor()
+    if v - f >= 0.5 { (f + 1.0).to_i32() } else { f.to_i32() }
+}
+
+/// Where a ring's position goes: a chunk of a preferred biome within 112 blocks, or where it was.
+pub fn ring_search(l: Library, g: mcgen.WorldGen, mut w: mcgen.GenWorker, move search: RingSearch) -> (i32, i32) fails { mcgen.Thrown } {
+    let .Rings { preferred, .. } = l.sets[search.set.to_u64()].layout else { return (search.x, search.z) }
+    let x = search.x * 16 + 8
+    let z = search.z * 16 + 8
+    if g.source is .Fixed { biome } {
+        if !preferred.has(biome) { return (search.x, search.z) }
+        let fx = x - 112 + search.random.next_bounded_i32(225)
+        let fz = z - 112 + search.random.next_bounded_i32(225)
+        return (fx >> 4, fz >> 4)
+    }
+    w.cx.clear()
+    let last = mcgen.ClimateLast.new()
+    let at = (search.x, search.z)
+    let found: i32 = 0
+    for dz in -28i32..=28 {
+        for dx in -28i32..=28 {
+            let qx = (x >> 2) + dx
+            let qz = (z >> 2) + dz
+            let biome = g.source.at(g.climate, g.program, mut w.cx, mut last, qx, 0, qz)?
+            if preferred.has(biome) {
+                if found == 0 || search.random.next_bounded_i32(found + 1) == 0 { at = (qx >> 2, qz >> 2) }
+                found += 1
+            }
+        }
+    }
+    at
+}
+
+// A found position as a number that is never 0, and back.
+fn ring_word(at: (i32, i32)) -> u64 { (1 << 63) | (at.0.wrapping_add(1 << 30).to_u64() << 32) | at.1.cast_unsigned().to_u64() }
+fn ring_chunk(word: u64) -> (i32, i32) { (((word >> 32) & 0x7FFF_FFFF).to_i32().wrapping_sub(1 << 30), (word & 0xFFFF_FFFF).to_u32().cast_signed()) }
+
+/// What search `i` found, or 0.
+@inline
+fn RingPlaces.word(r: RingPlaces, i: u64) -> u64 { word_in(r.found[i]) }
+
+@inline
+fn word_in(cell: std.sync.Atomic<u64>) -> u64 { cell.load(.Relaxed) }
+fn keep_word(cell: std.sync.Atomic<u64>, word: u64) { cell.store(word, .Relaxed) }
+
+/// Where search `i` of a set in rings ends. It is done now if nobody has yet; two threads that ask at
+/// once both do it, and find the same.
+fn RingPlaces.place(r: RingPlaces, l: Library, g: mcgen.WorldGen, mut w: mcgen.GenWorker, i: u64) -> (i32, i32) fails { mcgen.Thrown } {
+    let known = r.word(i)
+    if known != 0 { return ring_chunk(known) }
+    let at = ring_search(l, g, mut w, r.searches[i].clone())?
+    keep_word(r.found[i], ring_word(at))
+    at
+}
+
+/// Finds the places in rings that `places` and `places_near` can meet for this chunk. Call it before them.
+pub fn Sites.settle(s: Sites, l: Library, g: mcgen.WorldGen, mut w: mcgen.GenWorker, x: i32, z: i32) fails { mcgen.Thrown } {
+    let reach = SEARCH_REACH + s.ring_zone
+    for k in 0..s.rings.len() {
+        let r: view RingPlaces = s.rings[k]
+        for i in 0..r.searches.len() {
+            if (r.searches[i].x - x).abs() <= reach && (r.searches[i].z - z).abs() <= reach { let _ = r.place(l, g, mut w, i)? }
+        }
+    }
+}
+
+/// Nothing waits any more: searches are done when a chunk asks. Only for callers from before; goes with the last.
+pub fn Sites.ring_searches(s: Sites, l: Library) -> Vec<RingSearch> { [] }
+pub fn Sites.set_rings(mut s: Sites, set: u32, move chunks: Vec<(i32, i32)>) {}
+
+/// Finds every place in rings here and now.
+pub fn Sites.find_rings(s: Sites, l: Library, g: mcgen.WorldGen, mut w: mcgen.GenWorker) fails { mcgen.Thrown } {
+    for k in 0..s.rings.len() {
+        for i in 0..s.rings[k].searches.len() { let _ = s.rings[k].place(l, g, mut w, i)? }
+    }
+}
+
+/// `getRingPositionsFor`: a set's positions as far as they are found, or none if it isn't placed in rings here.
+pub fn Sites.ring(s: Sites, set: u32) -> Option<RingList> {
+    let r = s.ring_places(set)?
+    let chunks: Vec<(i32, i32)> = []
+    for i in 0..r.found.len() {
+        let word = r.word(i)
+        if word != 0 { chunks.push(ring_chunk(word)) }
+    }
+    .Some(RingList { set: set, chunks: chunks })
+}
+
+fn Sites.ring_places(s: Sites, set: u32) -> Option<view RingPlaces> {
+    for i in 0..s.rings.len() {
+        if s.rings[i].set == set { return s.rings.get_view(i) }
+    }
+    .None
+}
+
+/// A chunk as one number, `x` first.
+@inline
+pub fn chunk_key(x: i32, z: i32) -> i64 { (x.to_i64() << 32) | (z.to_i64() & 0xFFFF_FFFF) }
+
+/// `getPotentialStructureChunk`: the one chunk of a grid cell that may hold the structure.
+pub fn spread_chunk(seed: u64, salt: i32, spacing: i32, separation: i32, triangular: bool, cell_x: i32, cell_z: i32) -> (i32, i32) {
+    let limit = spacing - separation
+    let random = mcgen.LegacyRand.from_seed(mcgen.large_feature_with_salt(seed, cell_x, cell_z, salt))
+    let dx = random.next_bounded_i32(limit)
+    if triangular { dx = (dx + random.next_bounded_i32(limit)) / 2 }
+    let dz = random.next_bounded_i32(limit)
+    if triangular { dz = (dz + random.next_bounded_i32(limit)) / 2 }
+    (cell_x * spacing + dx, cell_z * spacing + dz)
+}
+
+@inline
+fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// `StructurePlacement.isStructureChunk`, after `settle` for this chunk.
+pub fn Sites.places(s: Sites, l: Library, set: u32, x: i32, z: i32) -> bool {
+    let p: view StructureSet = l.sets[set.to_u64()]
+    match p.layout {
+        .Spread { spacing, separation, triangular } => {
+            let at = spread_chunk(s.seed, p.salt, spacing, separation, triangular, floor_div(x, spacing), floor_div(z, spacing))
+            if at.0 != x || at.1 != z { return false }
+        },
+        .Rings { .. } => {
+            let .Some(ring) = s.ring_places(set) else { return false }
+            let word = ring_word((x, z))
+            let here = false
+            for i in 0..ring.found.len() { if ring.word(i) == word { here = true } }
+            if !here { return false }
+        },
+    }
+    s.allowed(l, set, x, z)
+}
+
+/// `applyAdditionalChunkRestrictions`: whether a set's own odds and the sets it keeps away from allow a
+/// chunk its layout picked.
+pub fn Sites.allowed(s: Sites, l: Library, set: u32, x: i32, z: i32) -> bool {
+    let p: view StructureSet = l.sets[set.to_u64()]
+    if p.frequency < 1.0 && !frequency_allows(p, s.seed, x, z) { return false }
+    if p.exclusion is .Some(zone) { return !s.places_near(l, zone.0, x, z, zone.1) }
+    true
+}
+
+/// `hasStructureChunkInRange`: whether a set places within `range` chunks. Only the grid cells the
+/// square touches are looked at.
+pub fn Sites.places_near(s: Sites, l: Library, set: u32, x: i32, z: i32, range: i32) -> bool {
+    if l.sets[set.to_u64()].layout is .Spread { spacing, separation, triangular } {
+        for cx in floor_div(x - range, spacing)..=floor_div(x + range, spacing) {
+            for cz in floor_div(z - range, spacing)..=floor_div(z + range, spacing) {
+                let at = spread_chunk(s.seed, l.sets[set.to_u64()].salt, spacing, separation, triangular, cx, cz)
+                if (at.0 - x).abs() <= range && (at.1 - z).abs() <= range && s.places(l, set, at.0, at.1) { return true }
+            }
+        }
+        return false
+    }
+    let .Some(ring) = s.ring_places(set) else { return false }
+    for i in 0..ring.found.len() {
+        let word = ring.word(i)
+        if word == 0 { continue }
+        let c = ring_chunk(word)
+        if (c.0 - x).abs() <= range && (c.1 - z).abs() <= range && s.places(l, set, c.0, c.1) { return true }
+    }
+    false
+}
+
+/// `FrequencyReductionMethod.shouldGenerate`.
+fn frequency_allows(p: StructureSet, seed: u64, x: i32, z: i32) -> bool {
+    let from = match p.reducer {
+        // Vanilla passes the salt where the chunk's `x` goes.
+        .Default => mcgen.large_feature_with_salt(seed, p.salt, x, z),
+        .Legacy1 => ((x >> 4) ^ ((z >> 4) << 4)).to_i64().to_u64() ^ seed,
+        .Legacy2 => mcgen.large_feature_with_salt(seed, x, z, 10387320),
+        .Legacy3 => mcgen.large_feature_seed(seed, x, z),
+    }
+    let random = mcgen.LegacyRand.from_seed(from)
+    match p.reducer {
+        .Legacy1 => {
+            let _ = random.next_i32()
+            random.next_bounded_i32((1.0f32 / p.frequency).to_i32()) == 0
+        },
+        .Legacy3 => random.next_f64() < p.frequency.to_f64(),
+        _ => random.next_f32() < p.frequency,
+    }
+}

@@ -1,0 +1,658 @@
+// Decides what is made next. It does no work and waits for nothing: jobs and results go through its
+// caller, a thread (threads.blood) or a test that does them in any order.
+//
+// Wanted chunks stand in line by priority, then along a curve that keeps neighbours together. A plan
+// goes down the line and wants what each chunk needs until enough blocks are held or about to be. When
+// the line changes, a new plan is made from its start: what nothing wants any more isn't handed out, and
+// what is wanted sooner goes sooner. What's done stays done.
+namespace mcchunk
+
+/// What a planner may hold.
+@derive(Copy)
+pub struct Limits {
+    /// Chunks with a number for each block, 200 to 400 KB each: past this no more are begun.
+    pub raw: u64
+    /// Chunks held in any form by one dimension, about 30 KB each when packed: past this it starts over.
+    pub kept: u64
+    /// Finished chunks nobody took: past this nothing new is handed out.
+    pub untaken: u64
+    /// Chunks that may be wanted at once.
+    pub wants: u64
+    /// Whether chunks are decorated as they are asked for, as vanilla's are, and not only by where they
+    /// are. Two that overlap still go one after the other, but which goes first depends on what was
+    /// asked for when. It saves the wide edge that a fixed order needs: 1.2 terrains a chunk of a round
+    /// view instead of 1.7. Off, every chunk of a seed is always the same.
+    pub as_asked: bool
+}
+
+/// Room for `workers` threads to be busy.
+pub fn Limits.of(workers: u64) -> Limits { Limits { raw: 384 + workers * 16, kept: 8192, untaken: 256, wants: 65_536, as_asked: false } }
+
+@derive(Copy)
+struct Want {
+    dim: u8
+    x: i32
+    z: i32
+    status: Status
+    priority: u32
+    /// The field it's made in, once a plan has begun it.
+    field: Option<u8>
+    gone: bool
+}
+
+pub struct Planner {
+    limits: Limits
+    /// Two a dimension: one that grows and one that finishes what it has begun.
+    fields: Vec<Field>
+    /// Which of a dimension's two grows.
+    grows: Vec<u8>
+    /// Whether a dimension has to start over: a chunk it handed out is wanted again.
+    stale: Vec<bool>
+    wants: Vec<Want>
+    free: Vec<u32>
+    want_at: Map<(u8, u64), u32>
+    /// Places in `wants`, in the order they're made, and how far the plan has come.
+    line: Vec<u32>
+    planned: u64
+    changed: bool
+    /// Whether a chunk in line waits for a field that isn't there yet.
+    held_up: bool
+    /// Chunks handed out since the last plan from the start.
+    settled: u64
+    /// Chunks wanted from each field that aren't made.
+    begun: Vec<u64>
+    ready: std.BinaryHeap<u64>
+    /// Tiles with chunks ready to be lit, which wait for the rest of the tile while there's other work.
+    late: std.VecDeque<u64>
+    /// Tiles that wait for one beside them to be lit.
+    behind: Vec<u64>
+    /// Steps that are ready but for a chunk that is being packed.
+    blocked: Vec<u64>
+    made: std.VecDeque<Made>
+    /// Jobs out.
+    jobs: u64
+    /// Whether chunks may be saved: then a field never starts over, what it holds too much of is saved.
+    saves: bool
+    /// Everything half-made is to be saved, and then it says so.
+    flushing: bool
+    /// The plan in which nothing was found that could be saved or packed.
+    nothing_cold: u32
+}
+
+pub fn Planner.new(m: Maker, limits: Limits) -> Planner { Planner.with_saves(m, limits, false) }
+
+/// A planner for workers that have `SavedChunks`, if `saves`.
+pub fn Planner.with_saves(m: Maker, limits: Limits, saves: bool) -> Planner {
+    let p = Planner {
+        limits: limits, fields: [], grows: [], stale: [], wants: [], free: [], want_at: Map.new(), line: [], planned: 0, changed: false,
+        held_up: false, settled: 0, begun: [], ready: std.BinaryHeap.new(), late: std.VecDeque.new(), behind: [], blocked: [], made: std.VecDeque.new(), jobs: 0, saves: saves, flushing: false, nothing_cold: 0,
+    }
+    for i in 0..m.worlds.len() {
+        let structures = m.library.is_some() && m.worlds[i].sites.is_some()
+        for k in 0u64..2 { 
+            let f = Field.new((i * 2 + k).to_u8(), structures, m.decorated, saves)
+            f.as_asked = limits.as_asked
+            p.fields.push(move f)
+        }
+        for _ in 0..2 { p.begun.push(0) }
+        p.grows.push(0)
+        p.stale.push(false)
+    }
+    p
+}
+
+/// The place of a wanted chunk in `wants`.
+priv fn Planner.find(p: Planner, dim: u8, x: i32, z: i32) -> Option<u64> {
+    let found = try p.want_at.get((dim, place_key(x, z)))
+    if found is .Ok(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// Wants a chunk, or changes how soon or how far a chunk is wanted. False if too many are.
+pub fn Planner.want(mut p: Planner, dim: u8, x: i32, z: i32, status: Status, priority: u32) -> bool {
+    if dim.to_u64() >= p.grows.len() { return false }
+    // Past these a chunk's neighbours or blocks have no numbers.
+    if x.abs() > 2_000_000 || z.abs() > 2_000_000 { return false }
+    let key = (dim, place_key(x, z))
+    if p.find(dim, x, z) is .Some(i) {
+        let w = i
+        if p.wants[w].priority != priority || p.wants[w].status != status {
+            p.wants[w].priority = priority
+            p.wants[w].status = status
+            p.changed = true
+        }
+        return true
+    }
+    if p.want_at.len() >= p.limits.wants { return false }
+    let w = Want { dim: dim, x: x, z: z, status: status, priority: priority, field: .None, gone: false }
+    let at: u32 = p.wants.len().to_u32()
+    if p.free.len() != 0 {
+        at = p.free[p.free.len() - 1]
+        p.free.truncate(p.free.len() - 1)
+        p.wants[at.to_u64()] = w
+    } else {
+        p.wants.push(w)
+    }
+    p.want_at.insert(key, at)
+    p.changed = true
+    true
+}
+
+/// Gives up a chunk. What is made of it stays, for its neighbours or if it's wanted again.
+pub fn Planner.unwant(mut p: Planner, dim: u8, x: i32, z: i32) {
+    let key = (dim, place_key(x, z))
+    let .Some(i) = p.find(dim, x, z) else { return }
+    p.forget(i)
+    let _ = p.want_at.remove(key)
+    p.changed = true
+}
+
+/// A want is over. Its place is free once the line, which still names it, is made again.
+priv fn Planner.forget(mut p: Planner, at: u64) {
+    if p.wants[at].field is .Some(f) { p.begun[f.to_u64()] -= 1 }
+    if p.held_up { p.changed = true }
+    p.wants[at].field = .None
+    p.wants[at].gone = true
+}
+
+/// How many chunks are wanted and not made.
+pub fn Planner.waiting(p: Planner) -> u64 { p.want_at.len() }
+
+/// How many jobs are out.
+pub fn Planner.jobs_out(p: Planner) -> u64 { p.jobs }
+
+/// The next chunk that is made, or got as far as it was wanted.
+pub fn Planner.take(mut p: Planner) -> Option<Made> { p.made.pop_front() }
+
+/// Puts back a chunk there was no room for.
+pub fn Planner.put_back(mut p: Planner, move m: Made) { p.made.push_front(move m) }
+
+/// Chunks held: those with a number for each block, and all.
+pub fn Planner.held(p: Planner) -> (u64, u64) {
+    let raw: u64 = 0
+    let kept: u64 = 0
+    for f in p.fields {
+        raw += f.raw
+        kept += f.kept
+    }
+    (raw, kept)
+}
+
+/// A place along a curve that keeps what is near in two dimensions near.
+priv fn curve(x: i32, z: i32) -> u64 { spread(x.to_u32() ^ 0x8000_0000) << 1 | spread(z.to_u32() ^ 0x8000_0000) }
+
+priv fn spread(v: u32) -> u64 {
+    let n = v.to_u64()
+    n = (n | n << 16) & 0x0000_FFFF_0000_FFFF
+    n = (n | n << 8) & 0x00FF_00FF_00FF_00FF
+    n = (n | n << 4) & 0x0F0F_0F0F_0F0F_0F0F
+    n = (n | n << 2) & 0x3333_3333_3333_3333
+    (n | n << 1) & 0x5555_5555_5555_5555
+}
+
+/// Chunks handed out before a plan is made again though the line is the same.
+const PLAN_AGAIN: u64 = 32
+
+priv fn Planner.raw_now(p: Planner) -> u64 {
+    let raw: u64 = 0
+    for f in p.fields { raw += f.raw + f.coming }
+    raw
+}
+
+/// Makes the plan again if the line changed, or goes on with it as room allows.
+fn Planner.plan(mut p: Planner) {
+    // Only a new plan knows which chunks nothing needs any more, so that they can be packed.
+    if p.settled >= PLAN_AGAIN && p.raw_now() >= p.limits.raw / 2 { p.changed = true }
+    if p.changed {
+        p.changed = false
+        p.settled = 0
+        for i in 0..p.wants.len() {
+            if !p.wants[i].gone { continue }
+            // Only once: a free place isn't gone.
+            p.wants[i].gone = false
+            p.free.push(i.to_u32())
+        }
+        // A tile goes as soon as the first of its chunks: made together they share their neighbours.
+        let soonest: Map<(u8, u64), u32> = Map.new()
+        for i in p.want_at.values() {
+            let w: view Want = p.wants[i.to_u64()]
+            let tile = (w.dim, place_key(w.x >> 2, w.z >> 2))
+            let first = try soonest.get(tile)
+            if !(first is .Ok(had) && had <= w.priority) { soonest.insert(tile, w.priority) }
+        }
+        let line: Vec<(u32, u64, u32)> = Vec.with_capacity(p.want_at.len())
+        for i in p.want_at.values() {
+            let w: view Want = p.wants[i.to_u64()]
+            let first = try soonest.get((w.dim, place_key(w.x >> 2, w.z >> 2)))
+            line.push((if first is .Ok(had) { had } else { w.priority }, curve(w.x, w.z), i))
+        }
+        line.sort_unstable()
+        p.line.clear()
+        for l in line { p.line.push(l.2) }
+        for f in mut p.fields { f.begin() }
+        p.ready.clear()
+        p.late = std.VecDeque.new()
+        p.behind.clear()
+        p.blocked.clear()
+        p.planned = 0
+        p.held_up = false
+    }
+    p.collect_all()
+    while p.planned < p.line.len() {
+        // Whatever is held, one chunk always goes ahead.
+        if p.raw_now() >= p.limits.raw && p.busy() { break }
+        let at = p.line[p.planned].to_u64()
+        p.planned += 1
+        p.begin_want(at)
+        p.collect_all()
+    }
+}
+
+priv fn Planner.collect_all(mut p: Planner) {
+    for i in 0..p.fields.len() {
+        if p.fields[i].ready.len() != 0 || p.fields[i].news.len() != 0 { p.collect(i) }
+    }
+}
+
+/// Whether anything is out, or ready to go.
+priv fn Planner.busy(p: Planner) -> bool {
+    p.jobs != 0 || p.ready.len() != 0 || p.late.len() != 0 || p.behind.len() != 0 || p.blocked.len() != 0
+}
+
+/// Whether nothing that was begun in a field is still to come.
+priv fn Planner.idle(p: Planner, field: u64) -> bool { p.fields[field].jobs == 0 && p.begun[field] == 0 }
+
+/// Drops all a field holds.
+priv fn Planner.empty(mut p: Planner, field: u64) {
+    let structures = p.fields[field].structures
+    let features = p.fields[field].features
+    p.fields[field] = Field.new(field.to_u8(), structures, features, p.saves)
+    p.fields[field].as_asked = p.limits.as_asked
+    p.fields[field].begin()
+}
+
+/// The field a dimension's next chunk is begun in: a new one when the one that grows holds too much or
+/// is stale. None while that one can't be had because the other still has chunks to finish.
+priv fn Planner.growing(mut p: Planner, dim: u64) -> Option<u64> {
+    let grows = dim * 2 + p.grows[dim].to_u64()
+    let other = dim * 2 + (1 - p.grows[dim]).to_u64()
+    if p.saves || (!p.stale[dim] && p.fields[grows].kept < p.limits.kept) { return .Some(grows) }
+    if !p.idle(other) { return .None }
+    // Two fields at once wouldn't know each other's turns.
+    if p.limits.as_asked && !p.idle(grows) { return .None }
+    p.empty(other)
+    p.fields[other].turn = p.fields[grows].turn
+    p.fields[other].turns = std.mem.take(mut p.fields[grows].turns)
+    p.grows[dim] = 1 - p.grows[dim]
+    p.stale[dim] = false
+    .Some(other)
+}
+
+/// Wants what a chunk in line needs.
+priv fn Planner.begin_want(mut p: Planner, at: u64) {
+    if p.wants[at].gone { return }
+    let dim = p.wants[at].dim.to_u64()
+    let x = p.wants[at].x
+    let z = p.wants[at].z
+    let status = p.wants[at].status
+    if p.wants[at].field.is_none() {
+        let grows = dim * 2 + p.grows[dim].to_u64()
+        if status == .Full && p.fields[grows].find(x, z) is .Some(c) && p.fields[grows].is_done(STEP_LIGHT, c) {
+            if p.saves {
+                let _ = p.settle(dim.to_u8(), x, z, .Saved)
+                return
+            }
+            // It was handed out before, so its blocks are gone: it's made again from the start.
+            p.stale[dim] = true
+        }
+        let .Some(f) = p.growing(dim) else {
+            p.held_up = true
+            return
+        }
+        p.wants[at].field = .Some(f.to_u8())
+        p.begun[f] += 1
+    }
+    let slot = (p.wants[at].field ?? 0).to_u64()
+    let cell = p.fields[slot].cell(x, z)
+    let order = p.planned.to_u32()
+    if status == .Full { p.fields[slot].ask(x, z, 2) } else if status == .Features { p.fields[slot].ask(x, z, 0) }
+    let done = match status {
+        .Full => p.fields[slot].want(STEP_LIGHT, cell, order),
+        .Features => p.fields[slot].want(if p.fields[slot].features { STEP_FEATURES } else { STEP_TERRAIN }, cell, order),
+        .Terrain => p.fields[slot].want(STEP_TERRAIN, cell, order),
+        .Biomes => p.fields[slot].want_tile(STEP_BIOMES, x, z, order),
+        .StructureStarts => !p.fields[slot].structures || p.fields[slot].want_tile(STEP_STARTS, x, z, order),
+    }
+    if done { let _ = p.settle(dim.to_u8(), x, z, if status == .Full { .Saved } else { .Reached }) }
+}
+
+/// Hands a result to whoever wants the chunk. False if nobody does.
+priv fn Planner.settle(mut p: Planner, dim: u8, x: i32, z: i32, move outcome: Outcome) -> bool {
+    let key = (dim, place_key(x, z))
+    let .Some(i) = p.find(dim, x, z) else { return false }
+    let _ = p.want_at.remove(key)
+    p.forget(i)
+    p.settled += 1
+    p.made.push_back(Made { dim: dim, x: x, z: z, outcome: outcome })
+    true
+}
+
+/// Queues what a field has ready, and tells those who wanted a chunk only so far.
+priv fn Planner.collect(mut p: Planner, field: u64) {
+    // A heap gives the greatest first.
+    for key in std.mem.take(mut p.fields[field].ready) { p.ready.push(~(key | field << 26)) }
+    for key in std.mem.take(mut p.fields[field].late) { p.late.push_back(key | field << 26) }
+    let dim = (field / 2).to_u8()
+    for n in std.mem.take(mut p.fields[field].news) {
+        let at = n.1.to_u64()
+        if n.0 == STEP_BIOMES || n.0 == STEP_STARTS {
+            let tx = p.fields[field].tiles[at].x << 2
+            let tz = p.fields[field].tiles[at].z << 2
+            let what: Status = if n.0 == STEP_BIOMES { .Biomes } else { .StructureStarts }
+            for x in tx..tx + TILE {
+                for z in tz..tz + TILE { p.tell(dim, x, z, field, what) }
+            }
+        } else if n.0 == STEP_TERRAIN {
+            p.tell(dim, p.fields[field].cells[at].x, p.fields[field].cells[at].z, field, .Terrain)
+            if !p.fields[field].features { p.tell(dim, p.fields[field].cells[at].x, p.fields[field].cells[at].z, field, .Features) }
+        } else if n.0 == STEP_FEATURES {
+            p.tell(dim, p.fields[field].cells[at].x, p.fields[field].cells[at].z, field, .Features)
+        }
+    }
+}
+
+priv fn Planner.tell(mut p: Planner, dim: u8, x: i32, z: i32, field: u64, status: Status) {
+    let .Some(i) = p.find(dim, x, z) else { return }
+    let w: view Want = p.wants[i]
+    if w.status != status || !(w.field is .Some(f) && f.to_u64() == field) { return }
+    let _ = p.settle(dim, x, z, .Reached)
+}
+
+/// The next job, or none until a result comes back or the wants change.
+fn Planner.next(mut p: Planner) -> Option<Job> {
+    if p.made.len() > p.limits.untaken { return .None }
+    // What was wanted beyond chunks nobody knew about is found by a plan that knows them.
+    if p.saves && p.news_of_saves() { p.changed = true }
+    p.plan()
+    if p.saves && p.put_by() is .Some(job) { return .Some(job) }
+    if p.park() is .Some(job) { return .Some(job) }
+    loop {
+        let key = match p.ready.pop() {
+            .Some(k) => ~k,
+            .None => {
+                let .Some(k) = p.late.pop_front() else { return .None }
+                k
+            },
+        }
+        let field = key >> 26 & 63
+        let at = key & 0x3FF_FFFF
+        let rank = (key >> 32 & 7).to_u8()
+        let step = if rank <= STEP_LIGHT { STEP_LIGHT - rank } else { rank }
+        // What was ready in a field that has been dropped since is void.
+        if at >= (if step == STEP_LIGHT || step >= STEP_BIOMES { p.fields[field].tiles.len() } else { p.fields[field].cells.len() }) { continue }
+        if (step == STEP_FEATURES || step == STEP_SEAL) && p.fields[field].away(step, at) {
+            // One of its chunks is being packed or decorated from beside: it goes out once that's back.
+            p.blocked.push(key)
+            continue
+        }
+        let job = if step == STEP_LIGHT { p.light_job(field, at, key) } else { p.fields[field].job(step, at) }
+        if job is .Some(work) {
+            p.jobs += 1
+            p.fields[field].jobs += 1
+            return .Some(Job { slot: field.to_u8(), dim: (field / 2).to_u8(), work: work })
+        }
+    }
+}
+
+/// Whether a step is ready but for a chunk that is out with another job.
+priv fn Field.away(f: Field, step: u8, at: u64) -> bool {
+    if !f.wanted(step, at) { return false }
+    if step == STEP_SEAL { return f.cells[at].out }
+    !f.all_here(f.cells[at].x, f.cells[at].z)
+}
+
+/// A job for a step other than lighting, if it is still wanted.
+priv fn Field.job(mut f: Field, step: u8, at: u64) -> Option<Work> {
+    if step >= STEP_BIOMES {
+        let k = step - STEP_BIOMES
+        let t: view Tile = f.tiles[at]
+        if (t.done | t.running) >> k & 1 != 0 || t.plan[k.to_u64()] != f.plan { return .None }
+        let x = t.x << 2
+        let z = t.z << 2
+        f.tiles[at].running |= 1u8 << k
+        if step == STEP_LOOK { return .Some(.Look { tile: at.to_u32(), x: x, z: z }) }
+        return .Some(if step == STEP_BIOMES { .Biomes { tile: at.to_u32(), x: x, z: z } } else { .Starts { tile: at.to_u32(), x: x, z: z } })
+    }
+    if !f.wanted(step, at) || f.cells[at].missing[step.to_u64()] != 0 { return .None }
+    f.cells[at].running |= 1u8 << step
+    let x = f.cells[at].x
+    let z = f.cells[at].z
+    if step == STEP_LOAD { return .Some(.Load { cell: at.to_u32(), x: x, z: z }) }
+    if step == STEP_TERRAIN {
+        let quarts: Vec<Vec<u16>> = Vec.with_capacity(9)
+        for dx in -1i32..2 {
+            for dz in -1i32..2 {
+                let t = f.tile(x + dx, z + dz)
+                let place = (((x + dx) & 3) * TILE + ((z + dz) & 3)).to_u64()
+                quarts.push(if place < f.tiles[t].quarts.len() { f.tiles[t].quarts[place].clone() } else { [] })
+            }
+        }
+        return .Some(.Terrain { cell: at.to_u32(), x: x, z: z, quarts: quarts, near: f.starts_near(x, z, false) })
+    }
+    if step == STEP_SEAL { return .Some(.Seal { one: f.lend(at) }) }
+    let nine: Vec<Lent> = Vec.with_capacity(9)
+    for dz in -1i32..2 {
+        for dx in -1i32..2 {
+            let n = f.cell(x + dx, z + dz)
+            nine.push(f.lend(n))
+        }
+    }
+    .Some(.Decorate { nine: nine, near: f.starts_near(x, z, true) })
+}
+
+/// Lights the chunks of a tile that are ready, or lets it wait for a tile beside it.
+priv fn Planner.light_job(mut p: Planner, field: u64, tile: u64, key: u64) -> Option<Work> {
+    if p.fields[field].tiles[tile].light_plan != p.fields[field].plan || p.fields[field].tiles[tile].light_ready.len() == 0 { return .None }
+    if p.fields[field].lit_near(tile) {
+        p.behind.push(key)
+        return .None
+    }
+    p.fields[field].light(tile)
+}
+
+priv fn Field.light(mut f: Field, tile: u64) -> Option<Work> {
+    let targets: Vec<(u32, i32, i32)> = []
+    let starts: Vec<Vec<mcstruct.Start>> = []
+    let area: Vec<u64> = []
+    for c in std.mem.take(mut f.tiles[tile].light_ready) {
+        let cell = c.to_u64()
+        let x = f.cells[cell].x
+        let z = f.cells[cell].z
+        if !f.wanted(STEP_LIGHT, cell) || !f.all_here(x, z) { continue }
+        for dx in -1i32..2 {
+            for dz in -1i32..2 {
+                let n = f.cell(x + dx, z + dz)
+                if !area.contains(n) { area.push(n) }
+            }
+        }
+        targets.push((c, x, z))
+        starts.push(f.own_starts(x, z))
+    }
+    if targets.len() == 0 { return .None }
+    let lent: Vec<Lent> = Vec.with_capacity(area.len())
+    for n in area { lent.push(f.lend(n)) }
+    for t in targets { f.cells[t.0.to_u64()].running |= 1u8 << STEP_LIGHT }
+    f.tiles[tile].lighting = true
+    .Some(.Light { tile: tile.to_u32(), targets: targets, starts: starts, area: lent })
+}
+
+/// Whether the nine chunks around a place are here to be lent.
+priv fn Field.all_here(f: Field, x: i32, z: i32) -> bool {
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            if f.here(x + dx, z + dz).is_none() { return false }
+        }
+    }
+    true
+}
+
+/// When too many blocks are held, a job that packs a chunk the plan doesn't need.
+priv fn Planner.park(mut p: Planner) -> Option<Job> {
+    let raw: u64 = 0
+    for f in p.fields { raw += f.raw }
+    if raw < p.limits.raw * 3 / 4 { return .None }
+    for i in 0..p.fields.len() {
+        let .Some(cell) = p.fields[i].coldest(false) else { continue }
+        p.jobs += 1
+        p.fields[i].jobs += 1
+        return .Some(Job { slot: i.to_u8(), dim: (i / 2).to_u8(), work: .Park { one: p.fields[i].lend(cell) } })
+    }
+    .None
+}
+
+/// A chunk that the plan doesn't need: one with a number for each block, or, if `any`, one held at all.
+priv fn Field.coldest(mut f: Field, any: bool) -> Option<u64> {
+    if (if any { f.kept } else { f.raw }) == 0 { return .None }
+    for _ in 0..f.cells.len() {
+        f.cold = if f.cold + 1 < f.cells.len() { f.cold + 1 } else { 0 }
+        let c: view Cell = f.cells[f.cold]
+        if !(c.raw || (any && !(c.held is .Nothing))) || c.out || c.used == f.plan { continue }
+        // It is saved with its starts, so it stays until they are here.
+        if any && f.starts_known(c.x, c.z) == .Soon { continue }
+        return .Some(f.cold)
+    }
+    .None
+}
+
+/// Whether every tile a plan asked about is known by now, and there were some.
+priv fn Planner.news_of_saves(mut p: Planner) -> bool {
+    let known = false
+    for f in p.fields {
+        if f.looks != 0 { return false }
+    }
+    for f in mut p.fields {
+        known = known || f.learned
+        f.learned = false
+    }
+    known
+}
+
+/// When too many chunks are held, or all are to be saved, a job that saves one the plan doesn't need.
+priv fn Planner.put_by(mut p: Planner) -> Option<Job> {
+    let kept: u64 = 0
+    for f in p.fields { kept += f.kept }
+    if !p.flushing && kept < p.limits.kept { return .None }
+    for i in 0..p.fields.len() {
+        loop {
+            let .Some(cell) = p.fields[i].coldest(true) else { break }
+            let c: view Cell = p.fields[i].cells[cell]
+            let x = c.x
+            let z = c.z
+            let from_disk = c.full && c.done >> STEP_LIGHT & 1 != 0 && c.unchanged
+            if from_disk {
+                p.fields[i].put_away(cell)
+                continue
+            }
+            // A chunk that was read here may have come without them; saving none would lose them.
+            if p.fields[i].starts_known(x, z) == .No {
+                let tile = p.fields[i].tile(x, z)
+                p.fields[i].tiles[tile].running |= 1u8 << (STEP_STARTS - STEP_BIOMES)
+                p.jobs += 1
+                p.fields[i].jobs += 1
+                return .Some(Job { slot: i.to_u8(), dim: (i / 2).to_u8(), work: .Starts { tile: tile.to_u32(), x: x >> 2 << 2, z: z >> 2 << 2 } })
+            }
+            let status = if c.full { SAVED_FULL } else if c.done >> STEP_FEATURES & 1 != 0 { SAVED_FEATURES } else { SAVED_TERRAIN }
+            let starts = p.fields[i].own_starts(x, z)
+            p.jobs += 1
+            p.fields[i].jobs += 1
+            return .Some(Job { slot: i.to_u8(), dim: (i / 2).to_u8(), work: .Save { one: p.fields[i].lend(cell), x: x, z: z, status: status, starts: starts } })
+        }
+    }
+    if p.flushing && p.jobs == 0 {
+        p.flushing = false
+        p.made.push_back(Made { dim: 0, x: 0, z: 0, outcome: .Flushed })
+    }
+    .None
+}
+
+/// Gives up every wanted chunk and has everything half-made saved; `.Flushed` comes when that's done.
+pub fn Planner.flush(mut p: Planner) {
+    for i in 0..p.wants.len() {
+        if !p.wants[i].gone && p.find(p.wants[i].dim, p.wants[i].x, p.wants[i].z) is .Some(k) && k == i { p.unwant(p.wants[i].dim, p.wants[i].x, p.wants[i].z) }
+    }
+    p.changed = true
+    if p.saves { p.flushing = true } else { p.made.push_back(Made { dim: 0, x: 0, z: 0, outcome: .Flushed }) }
+}
+
+/// Takes in what a worker made.
+fn Planner.done(mut p: Planner, move d: Done) {
+    let Done { slot, result } = move d
+    let field = slot.to_u64()
+    p.jobs -= 1
+    p.fields[field].jobs -= 1
+    match move result {
+        .Starts { tile, starts } => {
+            p.fields[field].tiles[tile.to_u64()].starts = starts
+            p.fields[field].finish_tile(STEP_STARTS, tile.to_u64())
+        },
+        .Biomes { tile, quarts } => {
+            p.fields[field].tiles[tile.to_u64()].quarts = quarts
+            p.fields[field].finish_tile(STEP_BIOMES, tile.to_u64())
+        },
+        .Chunks { cell, step, back, changes } => {
+            p.take_back(field, move back)
+            p.fields[field].note_changes(cell.to_u64(), move changes)
+            p.fields[field].finish(step, cell.to_u64())
+            if step == STEP_FEATURES {
+                for key in std.mem.take(mut p.blocked) { p.ready.push(~key) }
+            }
+        },
+        .Looked { tile, levels } => {
+            p.fields[field].looked(tile.to_u64(), levels)
+            p.fields[field].learned = true
+        },
+        .Loaded { back } => {
+            let cell = back.cell.to_u64()
+            p.take_back(field, [move back])
+            p.fields[field].cells[cell].unchanged = true
+            p.fields[field].loaded(cell)
+        },
+        .Saved { cell } => {
+            p.fields[field].put_away(cell.to_u64())
+            // Something may have come to want it meanwhile.
+            p.changed = true
+        },
+        .Parked { back } => {
+            p.take_back(field, [move back])
+            for key in std.mem.take(mut p.blocked) { p.ready.push(~key) }
+        },
+        .Lit { tile, made, back } => {
+            p.fields[field].tiles[tile.to_u64()].lighting = false
+            for key in std.mem.take(mut p.behind) { p.ready.push(~key) }
+            p.take_back(field, move back)
+            for m in move made {
+                let cell = m.0.to_u64()
+                let outcome = move m.1
+                let x = p.fields[field].cells[cell].x
+                let z = p.fields[field].cells[cell].z
+                if p.settle((field / 2).to_u8(), x, z, move outcome) {
+                    p.fields[field].finish(STEP_LIGHT, cell)
+                } else {
+                    // Nobody wants it any more. Its neighbours are kept, so it can be lit again.
+                    p.fields[field].cells[cell].running &= ~(1u8 << STEP_LIGHT)
+                }
+            }
+        },
+    }
+    p.collect(field)
+    if p.idle(field) {
+        if field % 2 != p.grows[field / 2].to_u64() && p.fields[field].cells.len() != 0 { p.empty(field) }
+        if p.held_up { p.changed = true }
+    }
+}
+
+priv fn Planner.take_back(mut p: Planner, field: u64, move back: Vec<Lent>) {
+    for one in move back {
+        let Lent { cell, held } = move one
+        p.fields[field].keep(cell.to_u64(), move held)
+    }
+}

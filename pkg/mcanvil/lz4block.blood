@@ -1,0 +1,96 @@
+// The stream lz4-java's `LZ4BlockOutputStream` writes, which vanilla's `lz4` region files hold:
+// blocks of up to 64 KiB, each with a 21-byte header, and an empty one at the end.
+namespace mcanvil
+
+/// Why an LZ4Block stream can't be read.
+@derive(Copy, Eq)
+pub enum Lz4BlockError {
+    /// The stream ended before a block or its header was complete.
+    Truncated
+    /// The stream's magic, method, sizes, data or checksum is wrong.
+    Corrupt
+    /// The data is larger than the caller allows.
+    OutputTooLarge
+}
+
+priv const LZ4_MAGIC: [u8; 8] = b"LZ4Block"
+priv const LZ4_HEADER: u64 = 21
+priv const LZ4_BLOCK: u64 = 65536
+/// The method byte's halves: how the block is stored, and how large blocks are, as a power of 2
+/// over 1024.
+priv const LZ4_RAW: u8 = 0x10
+priv const LZ4_PACKED: u8 = 0x20
+priv const LZ4_LEVEL: u8 = 6
+
+/// The checksum lz4-java writes: XXH32, less its top four bits.
+priv fn lz4_checksum(data: [u8]) -> u32 { xxh32(data, 0x9747b28c) & 0x0fff_ffff }
+
+/// Decompresses a stream into `out`, clearing it first, and gives how much came out. It takes and
+/// refuses what lz4-java's `LZ4BlockInputStream` does.
+pub fn decompress_block_stream(data: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Lz4BlockError } {
+    out.clear()
+    let at: u64 = 0
+    loop {
+        if data.len() - at < LZ4_HEADER { fail .Truncated }
+        if !std.bytes.eq(data[at..at + 8], LZ4_MAGIC) { fail .Corrupt }
+        let method = data[at + 8] & 0xf0
+        let largest: u64 = 1024u64 << (data[at + 8] & 0x0f).to_u64()
+        // Sizes are Java ints: one over 2^31 is negative there, and wrong.
+        let packed = std.bytes.load_u32_le(data, at + 9).to_u64()
+        let original = std.bytes.load_u32_le(data, at + 13).to_u64()
+        let checksum = std.bytes.load_u32_le(data, at + 17)
+        at += LZ4_HEADER
+        if method != LZ4_RAW && method != LZ4_PACKED { fail .Corrupt }
+        if original > largest || packed > 0x7fff_ffff || (original == 0) != (packed == 0) { fail .Corrupt }
+        if method == LZ4_RAW && packed != original { fail .Corrupt }
+        // Even an end marker of the packed kind is wrong: nothing is smaller than nothing.
+        if method == LZ4_PACKED && (packed >= original || original > packed * 255) { fail .Corrupt }
+        if original == 0 {
+            if checksum != 0 { fail .Corrupt }
+            return out.len()
+        }
+        if packed > data.len() - at { fail .Truncated }
+        if original > max_out - out.len() { fail .OutputTooLarge }
+        let start = out.len()
+        let block = data[at..at + packed]
+        if method == LZ4_RAW {
+            out.push_bytes(block)
+        } else {
+            if !unpack_lz4_block(block, original, mut out) { fail .Corrupt }
+        }
+        if lz4_checksum(out.view_of()[start..]) != checksum { fail .Corrupt }
+        at += packed
+    }
+}
+
+/// Compresses `src` as lz4-java does: a block that doesn't get smaller is stored as it is.
+pub fn compress_block_stream(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() / 2 + 64)
+    let table = new_lz4_table()
+    let room: Vec<u8> = Vec.with_capacity(LZ4_BLOCK)
+    let at: u64 = 0
+    while at < src.len() {
+        let n = std.num.min(LZ4_BLOCK, src.len() - at)
+        let part = src[at..at + n]
+        room.clear()
+        pack_lz4_block(part, mut table, mut room)
+        if room.len() < n {
+            put_lz4_header(mut out, LZ4_PACKED, room.len(), n, lz4_checksum(part))
+            out.push_bytes(room.view_of())
+        } else {
+            put_lz4_header(mut out, LZ4_RAW, n, n, lz4_checksum(part))
+            out.push_bytes(part)
+        }
+        at += n
+    }
+    put_lz4_header(mut out, LZ4_RAW, 0, 0, 0)
+    out
+}
+
+priv fn put_lz4_header(mut out: Vec<u8>, method: u8, packed: u64, original: u64, checksum: u32) {
+    out.push_bytes(LZ4_MAGIC)
+    out.push(method | LZ4_LEVEL)
+    out.push_u32_le(packed.to_u32())
+    out.push_u32_le(original.to_u32())
+    out.push_u32_le(checksum)
+}

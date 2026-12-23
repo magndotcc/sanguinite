@@ -1,0 +1,256 @@
+// Ported from Calcite (MIT) storage/world.calx: vanilla's `LevelStorageSource` and its access.
+namespace mcanvil
+
+/// Maximum bytes reading a `level.dat` NBT root may account (vanilla's 100 MiB quota).
+pub const LEVEL_QUOTA: u64 = 104857600
+
+/// A world's folder, held with the lock on its `session.lock` until `close`.
+pub struct WorldFolder {
+    /// Folder path, as `universe/name`.
+    pub path: str
+    /// World name.
+    pub name: str
+    /// Where links in the folder may lead, which data packs are checked against too.
+    pub allow: AllowList,
+    // The descriptor that holds the lock, -1 once it is let go. If a folder is dropped without
+    // `close`, the lock ends with the process.
+    priv lock: i32,
+}
+
+/// Opens the world folder `name` in `universe` as `LevelStorageSource.validateAndCreateAccess`
+/// does: read `allowed_symlinks.txt`, reject forbidden links, make the folder, write and lock
+/// `session.lock`. Fails with the exception vanilla's `Main` logs.
+pub fn WorldFolder.open(universe: str, name: str, mut lines: Vec<LogLine>) -> Result<WorldFolder, str> needs { std.sys.Fs } {
+    let allow = read_allow_list(path_join(universe, "allowed_symlinks.txt"), mut lines)
+    let path = path_join(universe, name)
+    validate_directory(path, mut allow, mut lines)?
+    make_dirs_safe(path)?
+    let lock = lock_session(path)?
+    .Ok(WorldFolder { path, name: name.clone(), allow, lock })
+}
+
+// `DirectoryLock.create`: writes the snowman at the start of `session.lock`, on the disk, and
+// takes the lock Java's `FileChannel.tryLock` takes, so vanilla and bmc keep each other out.
+priv fn lock_session(folder: str) -> Result<i32, str> needs { std.sys.Fs } {
+    let path = path_join(folder, "session.lock")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => return .Err(fs_exception(e, path)) }
+    let failed: Option<str> = .None
+    try {
+        let snowman: [u8; 3] = [226, 152, 131]
+        let _ = std.sys.Fs.write_at(fd, 0, snowman)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: LOCK_LEN })?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            let shown = absolute_path(path)
+            failed = .Some("net.minecraft.util.DirectoryLock$$LockException: ${shown}: already locked (possibly by other Minecraft instance?)")
+        },
+        e => failed = .Some(fs_exception(e, path)),
+    }
+    if failed is .Some(message) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(message.clone())
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+// `Long.MAX_VALUE`, the length Java's whole-file lock has.
+const LOCK_LEN: u64 = 0x7fff_ffff_ffff_ffff
+
+/// Lets the folder go. A second call does nothing.
+pub fn WorldFolder.close(mut w: WorldFolder) needs { std.sys.Fs } {
+    if w.lock >= 0 {
+        std.sys.Fs.close_quiet(std.os.from_raw(w.lock))
+        w.lock = -1
+    }
+}
+
+/// Whether there is a `level.dat` or `level.dat_old`.
+pub fn WorldFolder.has_level(w: WorldFolder) -> bool needs { std.sys.Fs } {
+    fs_exists(w.resource("level.dat")) || fs_exists(w.resource("level.dat_old"))
+}
+
+/// A path in the world folder, such as `level.dat` or `players/data`.
+pub fn WorldFolder.resource(w: WorldFolder, rel: str) -> str {
+    path_join(w.path, rel)
+}
+
+/// Reads the `Data` of `level.dat`, or, if it can't be read, of `level.dat_old`, which is then
+/// moved over it, the broken one kept as `level.dat_corrupted_` and the time `now`, local. None
+/// if neither can be read, which stops vanilla's server.
+pub fn WorldFolder.load_level(
+    w: WorldFolder,
+    now: std.time.DateTime,
+    mut lines: Vec<LogLine>,
+) -> Option<mcnbt.Compound> needs { std.sys.Fs } {
+    let main = w.resource("level.dat")
+    let old = w.resource("level.dat_old")
+    if read_level_file(main) is .Ok(data) {
+        return .Some(data.clone())
+    }
+    lines.push(LogLine.warn("Failed to load world data from ${main}"))
+    lines.push(LogLine.info("Attempting to use fallback ${old}"))
+    let data = match read_level_file(old) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let corrupted = w.resource("level.dat_corrupted_${file_date(now)}")
+    // Whether the move worked is in the lines; the data is good either way.
+    let _ = safe_replace(main, old, corrupted, true, mut lines)
+    .Some(data)
+}
+
+/// Writes `data` as the world's `level.dat` (under `Data`), keeping the old as
+/// `level.dat_old`. Whether it worked; what went wrong is in `lines`.
+pub fn WorldFolder.save_level(w: WorldFolder, data: mcnbt.Tag, mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } {
+    let root = mcnbt.Compound.new()
+    root.put("Data", data.clone())
+    let temp = write_temp_nbt(w.path, "level", ".dat", .Compound(root)) catch {
+        SaveFailed { .. } => {
+            lines.push(LogLine.error("Failed to save level ${w.path}"))
+            return false
+        },
+    }
+    safe_replace(w.resource("level.dat"), temp, w.resource("level.dat_old"), false, mut lines)
+}
+
+/// A file that couldn't be written, and why.
+pub struct SaveFailed {
+    /// What went wrong.
+    pub why: str,
+}
+
+/// Writes `root` gzipped to a new file in `folder`, `prefix`, a random number, then `suffix`, on
+/// the disk, and gives its path.
+pub fn write_temp_nbt(
+    folder: str,
+    prefix: str,
+    suffix: str,
+    root: mcnbt.Tag,
+) -> str needs { std.sys.Fs } fails { SaveFailed } {
+    let path = temp_path(path_join(folder, prefix), suffix)
+    let bytes = gzipped(root) catch { e => fail SaveFailed { why: nbt_error_string(e) } }
+    write_new_synced(path, bytes.view_of()) catch { e => fail SaveFailed { why: fs_exception(e, path) } }
+    path
+}
+
+priv fn read_level_file(path: str) -> Result<mcnbt.Compound, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { e => return .Err(fs_exception(e, path)) }
+    let root = read_gzipped(bytes.view_of(), LEVEL_QUOTA)?
+    // Without a compound there, vanilla goes on with an empty one.
+    match root.get_compound("Data") {
+        .Some(c) => .Ok(c.to_owned()),
+        .None => .Ok(mcnbt.Compound.new()),
+    }
+}
+
+/// Moves `new_path` over `target`, keeping the old as `backup`, as `Util.safeReplaceOrMoveFile`
+/// does, each step tried 10 times, with vanilla's log lines. If the new file can't be moved, the
+/// backup is moved back unless `no_rollback`. Whether it worked.
+pub fn safe_replace(
+    target: str,
+    new_path: str,
+    backup: str,
+    no_rollback: bool,
+    mut lines: Vec<LogLine>,
+) -> bool needs { std.sys.Fs } {
+    if fs_exists(target) {
+        let steps = [Step.Delete(backup.clone()), Step.Rename(target.clone(), backup.clone()), Step.Present(backup.clone())]
+        if !with_retries("create backup ${backup}", steps, mut lines) {
+            return false
+        }
+    }
+    let removing = [Step.Delete(target.clone()), Step.Deleted(target.clone())]
+    if !with_retries("remove old ${target}", removing, mut lines) {
+        return false
+    }
+    let moving = [Step.Rename(new_path.clone(), target.clone()), Step.Present(target.clone())]
+    if !with_retries("replace ${target} with ${new_path}", moving, mut lines) && !no_rollback {
+        let restoring = [Step.Rename(backup.clone(), target.clone()), Step.Present(target.clone())]
+        // The save failed whether or not this works, and the lines say which.
+        let _ = with_retries("restore ${target} from ${backup}", restoring, mut lines)
+        return false
+    }
+    true
+}
+
+priv enum Step {
+    Delete(str)
+    Rename(str, str)
+    Present(str)
+    Deleted(str)
+}
+
+priv fn step_text(s: Step) -> str {
+    match s {
+        .Delete(p) => "delete old ${p}",
+        .Rename(from, to) => "rename ${from} to ${to}",
+        .Present(p) => "verify that ${p} is present",
+        .Deleted(p) => "verify that ${p} is deleted",
+    }
+}
+
+priv fn run_step(s: Step, mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } {
+    match s {
+        .Delete(p) => {
+            let gone = delete_if_exists(p)
+            if !gone {
+                lines.push(LogLine.warn("Failed to delete"))
+            }
+            gone
+        },
+        .Rename(from, to) => {
+            // `Files.move` doesn't replace what is there.
+            let moved = fs_kind(to) is .None
+            if moved {
+                rename_synced(from, to) catch { std.sys.IoError { .. } => moved = false }
+            }
+            if !moved {
+                lines.push(LogLine.error("Failed to rename"))
+            }
+            moved
+        },
+        .Present(p) => fs_is_file(p),
+        .Deleted(p) => !fs_exists(p),
+    }
+}
+
+// `Util.runWithRetries`: the steps in order, 10 times at most, until each works.
+priv fn with_retries(description: str, steps: [Step], mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } {
+    for attempt in 0..10u64 {
+        let all = true
+        for s in steps {
+            if !run_step(s, mut lines) {
+                lines.push(LogLine.warn("Failed to execute ${step_text(s)}"))
+                all = false
+                break
+            }
+        }
+        if all {
+            return true
+        }
+        lines.push(LogLine.error("Failed to ${description}, retrying ${attempt}/10"))
+    }
+    lines.push(LogLine.error("Failed to ${description}, aborting, progress might be lost"))
+    false
+}
+
+/// `Files.deleteIfExists`: a file, a link or an empty folder. Whether nothing is there after.
+pub fn delete_if_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound,
+    }
+    try {
+        if st.kind is .Dir {
+            if std.sys.Fs.list(path)?.len() > 0 {
+                return false
+            }
+            std.sys.Fs.remove_tree(path)?
+        } else {
+            std.sys.Fs.remove(path)?
+        }
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}

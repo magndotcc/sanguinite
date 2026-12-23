@@ -1,0 +1,541 @@
+// The world features and structures see: the chunk being decorated and its eight neighbours, all of
+// them writable, as vanilla's `WorldGenRegion` is for the `features` step.
+//
+// State of this file: complete. `Region` implements `mcblock.World`, so `mcblock.can_survive` and
+// `mcblock.update_shape` run on it. A worker keeps one `Decorator` (decorator.blood) around it.
+namespace mcfeat
+
+/// What a write needs to know of a block state.
+const LOOK_AIR: u16 = 1
+const LOOK_FLOOR: u16 = 2
+const LOOK_BLOCKING: u16 = 4
+const LOOK_NO_LEAVES: u16 = 8
+const LOOK_BLOCK_ENTITY: u16 = 16
+const LOOK_POI: u16 = 32
+const LOOK_POST_SELF: u16 = 64
+const LOOK_POST_ABOVE: u16 = 128
+
+/// The heightmaps, numbered as vanilla's `Heightmap.Types`.
+pub const WORLD_SURFACE_WG: u8 = 0
+/// Highest block that isn't air.
+pub const WORLD_SURFACE: u8 = 1
+/// `OCEAN_FLOOR` as terrain generation left it.
+pub const OCEAN_FLOOR_WG: u8 = 2
+/// Highest block that blocks motion.
+pub const OCEAN_FLOOR: u8 = 3
+/// Highest block that blocks motion or holds a fluid.
+pub const MOTION_BLOCKING: u8 = 4
+/// The same without leaves.
+pub const MOTION_BLOCKING_NO_LEAVES: u8 = 5
+
+/// The final heightmaps in the order a chunk keeps them here.
+const FINAL_MAPS: [u16; 4] = [LOOK_AIR, LOOK_FLOOR, LOOK_BLOCKING, LOOK_NO_LEAVES]
+
+/// Facts about block states that never change. Each region has its own.
+pub struct RegionFacts {
+    look: Vec<u16>,
+    poi: Vec<(u32, u32, i32)>,
+    cave_air: u32,
+    void_air: u32,
+}
+
+/// Works out the facts from the block tables.
+pub fn RegionFacts.new(b: mcblock.Blocks) -> RegionFacts {
+    let look: Vec<u16> = Vec.with_capacity(b.states.to_u64())
+    for s in 0u32..b.states {
+        let bits: u16 = 0
+        if b.air(s) { bits |= LOOK_AIR }
+        let wet = b.fluid(s) != 0
+        if b.tag(s, mcblock.T_BLOCKS_MOTION_IN_HEIGHTMAP) { bits |= LOOK_FLOOR | LOOK_BLOCKING }
+        if b.tag(s, mcblock.T_BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES) { bits |= LOOK_NO_LEAVES }
+        if wet { bits |= LOOK_BLOCKING | LOOK_NO_LEAVES }
+        if b.is(s, mcblock.F_BLOCK_ENTITY) { bits |= LOOK_BLOCK_ENTITY }
+        if b.of(s, mcblock.B_BROWN_MUSHROOM) || b.of(s, mcblock.B_RED_MUSHROOM) { bits |= LOOK_POST_SELF }
+        if b.of(s, mcblock.B_SOUL_SAND) || b.of(s, mcblock.B_MAGMA_BLOCK) { bits |= LOOK_POST_ABOVE }
+        look.push(bits)
+    }
+    let poi: Vec<(u32, u32, i32)> = []
+    for run in POI_RUNS {
+        poi.push(run)
+        for s in run.0..run.0 + run.1 {
+            if s < b.states { look[s.to_u64()] |= LOOK_POI }
+        }
+    }
+    RegionFacts { look, poi, cave_air: b.dflt(mcblock.B_CAVE_AIR), void_air: b.dflt(mcblock.B_VOID_AIR) }
+}
+
+/// The point-of-interest type of a state, -1 for none.
+pub fn RegionFacts.poi_of(f: RegionFacts, state: u32) -> i32 {
+    if f.look[state.to_u64()] & LOOK_POI == 0 { return -1 }
+    for run in f.poi {
+        if state >= run.0 && state - run.0 < run.1 { return run.2 }
+    }
+    -1
+}
+
+/// A block entity: its data, or none while it is only the `DUMMY` marker a write leaves.
+pub struct BlockEntity {
+    pub pos: mcblock.Pos,
+    pub data: Option<mcnbt.Compound>,
+}
+
+/// A scheduled tick; `kind` is a block's or a fluid's registry id. Generation keeps no delay.
+@derive(Copy, Eq)
+pub struct GenTick {
+    pub kind: u32,
+    pub pos: mcblock.Pos,
+    pub priority: i32,
+}
+
+/// A point of interest that came or went; -1 for no type.
+@derive(Copy, Eq)
+pub struct PoiChange {
+    pub pos: mcblock.Pos,
+    pub old: i32,
+    pub new: i32,
+}
+
+/// A chunk being decorated: what terrain generation made of it, and what features add.
+pub struct FeatChunk {
+    pub terrain: mcgen.GenChunk,
+    /// `WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`: the first free y, by map, z, x.
+    pub heights: Vec<i32>,
+    /// By section: how many blocks aren't air.
+    pub filled: Vec<u16>,
+    pub block_entities: Vec<BlockEntity>,
+    pub block_ticks: Vec<GenTick>,
+    pub fluid_ticks: Vec<GenTick>,
+    pub entities: Vec<mcnbt.Compound>,
+    /// Every biome a block of the chunk has.
+    pub biomes: Vec<u16>,
+}
+
+/// Wraps a chunk whose terrain is done.
+pub fn FeatChunk.new(move terrain: mcgen.GenChunk, f: RegionFacts) -> FeatChunk {
+    let c = FeatChunk {
+        terrain, heights: Vec.filled(1024, 0), filled: [], block_entities: [], block_ticks: [], fluid_ticks: [], entities: [], biomes: [],
+    }
+    c.prime(f)
+    c.list_biomes()
+    c
+}
+
+fn FeatChunk.list_biomes(mut c: FeatChunk) {
+    c.biomes.clear()
+    for s in c.terrain.biomes {
+        if s.all != mcgen.NO_BIOME {
+            if !c.biomes.contains(s.all) { c.biomes.push(s.all) }
+            continue
+        }
+        let last = mcgen.NO_BIOME
+        for b in s.blocks {
+            if b == last { continue }
+            last = b
+            if !c.biomes.contains(b) { c.biomes.push(b) }
+        }
+    }
+}
+
+/// Works out the final heightmaps and block counts again from the blocks.
+pub fn FeatChunk.prime(mut c: FeatChunk, f: RegionFacts) {
+    let sections = c.terrain.blocks.len() / 4096
+    c.filled.clear()
+    for s in 0..sections {
+        let n: u16 = 0
+        for i in s * 4096..(s + 1) * 4096 {
+            if f.look[c.terrain.blocks[i].to_u64()] & LOOK_AIR == 0 { n += 1 }
+        }
+        c.filled.push(n)
+    }
+    for i in 0..1024 { c.heights[i] = c.terrain.min_y }
+    for column in 0u64..256 {
+        // Bits of the maps still looking, as `FINAL_MAPS` numbers them.
+        let left: u64 = 15
+        let y = c.terrain.blocks.len() / 256
+        while y > 0 && left != 0 {
+            y -= 1
+            if c.filled[y >> 4] == 0 {
+                y = y & ~15u64
+                continue
+            }
+            let look = f.look[c.terrain.blocks[(y << 8) | column].to_u64()]
+            if look & (LOOK_AIR | LOOK_FLOOR | LOOK_BLOCKING | LOOK_NO_LEAVES) == LOOK_AIR { continue }
+            for m in 0u64..4 {
+                if left >> m & 1 != 0 && opaque(look, m) {
+                    c.heights[(m << 8) | column] = c.terrain.min_y + y.to_i32() + 1
+                    left &= ~(1u64 << m)
+                }
+            }
+        }
+    }
+}
+
+/// Whether a state counts for final heightmap `m`.
+@inline
+priv fn opaque(look: u16, m: u64) -> bool { if m == 0 { look & LOOK_AIR == 0 } else { look & FINAL_MAPS[m] != 0 } }
+
+/// The 3x3 chunks around the one being decorated.
+pub struct Region {
+    pub facts: RegionFacts,
+    /// The middle chunk.
+    pub cx: i32,
+    pub cz: i32,
+    pub min_y: i32,
+    pub height: i32,
+    pub sea_level: i32,
+    pub seed: u64,
+    pub sky_light: bool,
+    /// The nine chunks, z then x from the lowest corner. Empty until `fill`.
+    pub chunks: Vec<FeatChunk>,
+    pub poi: Vec<PoiChange>,
+    /// `WorldGenRegion.getRandom`: the region's own random, which few things draw from.
+    pub random: mcgen.AnyRandom,
+}
+
+/// A region with no chunks yet.
+pub fn Region.new(move facts: RegionFacts, seed: u64, sea_level: i32, sky_light: bool) -> Region {
+    Region {
+        facts: move facts, cx: 0, cz: 0, min_y: 0, height: 0, sea_level, seed, sky_light, chunks: Vec.with_capacity(9), poi: [],
+        random: mcgen.AnyRandom.of(false, 0),
+    }
+}
+
+/// Takes nine chunks, z then x from the lowest corner. `random` is the world's random factory
+/// (`mcgen.WorldGen.random`), from which the region's own random is made.
+pub fn Region.fill(mut r: Region, move chunks: Vec<FeatChunk>, random: mcgen.AnyFactory) {
+    r.chunks = move chunks
+    r.poi.clear()
+    if r.chunks.len() < 9 { return }
+    r.cx = r.chunks[4].terrain.x
+    r.cz = r.chunks[4].terrain.z
+    r.min_y = r.chunks[4].terrain.min_y
+    r.height = r.chunks[4].terrain.height
+    r.random = region_random(random, r.cx, r.cz)
+}
+
+/// Gives the nine chunks back.
+pub fn Region.take(mut r: Region) -> Vec<FeatChunk> { std.mem.replace(mut r.chunks, []) }
+
+/// `getOrCreateRandomFactory("worldgen_region_random").at(chunk's lowest block)`.
+priv fn region_random(random: mcgen.AnyFactory, cx: i32, cz: i32) -> mcgen.AnyRandom {
+    let named = random.from_hash_of("minecraft:worldgen_region_random")
+    let factory = named.fork_positional()
+    factory.at(cx.wrapping_mul(16), 0, cz.wrapping_mul(16))
+}
+
+/// The index of the chunk a column lies in, 9 when it is outside.
+@inline
+priv fn Region.chunk_at(r: Region, x: i32, z: i32) -> u64 {
+    let dx = (x >> 4).wrapping_sub(r.cx).wrapping_add(1).to_u32()
+    let dz = (z >> 4).wrapping_sub(r.cz).wrapping_add(1).to_u32()
+    if dx > 2 || dz > 2 { 9 } else { (dz * 3 + dx).to_u64() }
+}
+
+/// `ensureCanWrite`: whether a block can be written.
+pub fn Region.may_write(r: Region, p: mcblock.Pos) -> bool {
+    let c = r.chunk_at(p.x, p.z)
+    if c >= r.chunks.len() { return false }
+    if !r.chunks[c].terrain.upgrading { return true }
+    let low = r.chunks[c].terrain.generated()
+    p.y >= low.0 && p.y < low.0 + low.1
+}
+
+/// The block as its section holds it; air outside of the nine chunks and of the world.
+@inline
+fn Region.raw(r: Region, p: mcblock.Pos) -> u32 {
+    let c = r.chunk_at(p.x, p.z)
+    let up = p.y.wrapping_sub(r.min_y).to_u32()
+    if c >= r.chunks.len() || up >= r.height.to_u32() { return 0 }
+    r.chunks[c].terrain.blocks[((up << 8) | ((p.z & 15) << 4 | (p.x & 15)).to_u32()).to_u64()].to_u32()
+}
+
+/// `LevelChunkSection.setBlockState`: writes only the block, as ores do. No heightmap, point of interest or
+/// block entity changes.
+fn Region.set_raw(mut r: Region, p: mcblock.Pos, state: u32) {
+    let c = r.chunk_at(p.x, p.z)
+    let up = p.y.wrapping_sub(r.min_y).to_u32()
+    if c >= r.chunks.len() || up >= r.height.to_u32() || state.to_u64() >= r.facts.look.len() { return }
+    let at = ((up << 8) | ((p.z & 15) << 4 | (p.x & 15)).to_u32()).to_u64()
+    let section = (up >> 4).to_u64()
+    let old = r.chunks[c].terrain.blocks[at].to_u64()
+    r.chunks[c].terrain.blocks[at] = state.to_u16()
+    if r.facts.look[old] & LOOK_AIR == 0 { r.chunks[c].filled[section] -= 1 }
+    if r.facts.look[state.to_u64()] & LOOK_AIR == 0 { r.chunks[c].filled[section] += 1 }
+}
+
+/// `anyHeightMatches` for `OCEAN_FLOOR_WG`: whether a column of a square is at least this high.
+fn Region.floor_reaches(r: Region, x0: i32, z0: i32, width: i32, least: i32) -> bool {
+    // Nearly all ores are deep below the ground, so the first column says it.
+    if r.height_at(OCEAN_FLOOR_WG, x0, z0) >= least { return true }
+    let want = std.simd.i32x8.splat(least)
+    for z in z0..z0 + width {
+        let x = x0
+        while x < x0 + width {
+            let end = if (x | 15) + 1 < x0 + width { (x | 15) + 1 } else { x0 + width }
+            let c = r.chunk_at(x, z)
+            if c >= r.chunks.len() {
+                if r.min_y >= least { return true }
+                x = end
+                continue
+            }
+            let floor = r.chunks[c].terrain.ocean_floor[((z & 15) << 4).to_u64()..((z & 15) << 4).to_u64() + 16]
+            let i = (x & 15).to_u64()
+            let n = i + (end - x).to_u64()
+            while i + 8 <= n {
+                if std.simd.boolx8.any(std.simd.i32x8.load_slice(floor, i) >= want) { return true }
+                i += 8
+            }
+            while i < n {
+                if floor[i] >= least { return true }
+                i += 1
+            }
+            x = end
+        }
+    }
+    false
+}
+
+/// Whether a column can be written.
+pub fn Region.can_write(r: Region, x: i32, z: i32) -> bool { r.chunk_at(x, z) < r.chunks.len() }
+
+/// Whether a height is inside the world (`isInsideBuildHeight`).
+@inline
+pub fn Region.has_y(r: Region, y: i32) -> bool { y >= r.min_y && y < r.min_y + r.height }
+
+/// `getBlockState`. Void air above and below the world, plain air outside of the nine chunks (vanilla's are empty
+/// there) and in a section of only air.
+@inline
+pub fn Region.get(r: Region, p: mcblock.Pos) -> u32 {
+    let c = r.chunk_at(p.x, p.z)
+    let up = p.y.wrapping_sub(r.min_y).to_u32()
+    if up >= r.height.to_u32() { return r.facts.void_air }
+    if c >= r.chunks.len() { return 0 }
+    let s = r.chunks[c].terrain.blocks[((up << 8) | ((p.z & 15) << 4 | (p.x & 15)).to_u32()).to_u64()].to_u32()
+    if (s == r.facts.cave_air || s == r.facts.void_air) && r.chunks[c].filled[(up >> 4).to_u64()] == 0 { return 0 }
+    s
+}
+
+/// `getHeight(type, x, z)`: the first free y of a column in a heightmap.
+pub fn Region.height_at(r: Region, map: u8, x: i32, z: i32) -> i32 {
+    let c = r.chunk_at(x, z)
+    if c >= r.chunks.len() { return r.min_y }
+    let column = ((z & 15) << 4 | (x & 15)).to_u64()
+    match map {
+        WORLD_SURFACE_WG => r.chunks[c].terrain.world_surface[column]
+        OCEAN_FLOOR_WG => r.chunks[c].terrain.ocean_floor[column]
+        WORLD_SURFACE => r.chunks[c].heights[column]
+        OCEAN_FLOOR => r.chunks[c].heights[256 + column]
+        MOTION_BLOCKING => r.chunks[c].heights[512 + column]
+        _ => r.chunks[c].heights[768 + column]
+    }
+}
+
+/// `getBiome`: the biome of a block, by `mcgen.Biomes` number.
+pub fn Region.biome(r: Region, p: mcblock.Pos) -> u16 {
+    let c = r.chunk_at(p.x, p.z)
+    if c >= r.chunks.len() { return mcgen.NO_BIOME }
+    r.chunks[c].terrain.biome_at(p.x & 15, p.y, p.z & 15)
+}
+
+/// `WorldGenRegion.setBlock`: false outside of the nine chunks. `flags` are `mcblock.UPDATE_*`.
+pub fn Region.set(mut r: Region, p: mcblock.Pos, state: u32, flags: u32) -> bool {
+    let c = r.chunk_at(p.x, p.z)
+    if c >= r.chunks.len() || state.to_u64() >= r.facts.look.len() { return false }
+    let low = r.chunks[c].terrain.generated()
+    if r.chunks[c].terrain.upgrading && (p.y < low.0 || p.y >= low.0 + low.1) { return false }
+    let look = r.facts.look[state.to_u64()]
+    let old = r.store(c, p, state, look)
+    let old_look = r.facts.look[old.to_u64()]
+    if (look | old_look) & LOOK_POI != 0 {
+        let before = r.facts.poi_of(old)
+        let after = r.facts.poi_of(state)
+        if before != after { r.poi.push(PoiChange { pos: p, old: before, new: after }) }
+    }
+    if look & LOOK_BLOCK_ENTITY != 0 {
+        // `setBlockEntityNbt`: the marker, unless there is a block entity already, which stays.
+        if block_entity_at(r.chunks[c], p).is_none() { r.put_block_entity(c, p, .None) }
+    } else if old_look & LOOK_BLOCK_ENTITY != 0 {
+        r.drop_block_entity(c, p)
+    }
+    if (flags & mcblock.UPDATE_KNOWN_SHAPE) == 0 && look & (LOOK_POST_SELF | LOOK_POST_ABOVE) != 0 {
+        r.mark(if look & LOOK_POST_SELF != 0 { p } else { p.above() })
+    }
+    true
+}
+
+/// `ProtoChunk.setBlockState`: writes the block and its heightmaps, and gives the block that was there.
+priv fn Region.store(mut r: Region, c: u64, p: mcblock.Pos, state: u32, look: u16) -> u32 {
+    let up = p.y.wrapping_sub(r.min_y).to_u32()
+    if up >= r.height.to_u32() { return r.facts.void_air }
+    let section = (up >> 4).to_u64()
+    if state == 0 && r.chunks[c].filled[section] == 0 { return 0 }
+    let column = ((p.z & 15) << 4 | (p.x & 15)).to_u64()
+    let at = (up.to_u64() << 8) | column
+    let old = r.chunks[c].terrain.blocks[at].to_u32()
+    r.chunks[c].terrain.blocks[at] = state.to_u16()
+    let was_air = r.facts.look[old.to_u64()] & LOOK_AIR != 0
+    let is_air = look & LOOK_AIR != 0
+    if was_air && !is_air { r.chunks[c].filled[section] += 1 }
+    if !was_air && is_air { r.chunks[c].filled[section] -= 1 }
+    for m in 0u64..4 {
+        let slot = (m << 8) | column
+        let free = r.chunks[c].heights[slot]
+        if p.y <= free - 2 { continue }
+        if opaque(look, m) {
+            if p.y >= free { r.chunks[c].heights[slot] = p.y + 1 }
+        } else if free - 1 == p.y {
+            let y = up.to_u64()
+            let found = r.min_y
+            while y > 0 {
+                y -= 1
+                if opaque(r.facts.look[r.chunks[c].terrain.blocks[(y << 8) | column].to_u64()], m) {
+                    found = r.min_y + y.to_i32() + 1
+                    break
+                }
+            }
+            r.chunks[c].heights[slot] = found
+        }
+    }
+    old
+}
+
+/// `markPosForPostProcessing`.
+pub fn Region.mark(mut r: Region, p: mcblock.Pos) {
+    let c = r.chunk_at(p.x, p.z)
+    if c < r.chunks.len() { r.chunks[c].terrain.mark(p.x & 15, p.y, p.z & 15) }
+}
+
+priv fn block_entity_at(c: FeatChunk, p: mcblock.Pos) -> Option<u64> {
+    let i = c.block_entities.len()
+    while i > 0 {
+        i -= 1
+        if c.block_entities[i].pos == p { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Region.put_block_entity(mut r: Region, c: u64, p: mcblock.Pos, move data: Option<mcnbt.Compound>) {
+    if block_entity_at(r.chunks[c], p) is .Some(i) {
+        r.chunks[c].block_entities[i].data = move data
+    } else {
+        r.chunks[c].block_entities.push(BlockEntity { pos: p, data: move data })
+    }
+}
+
+priv fn Region.drop_block_entity(mut r: Region, c: u64, p: mcblock.Pos) {
+    if block_entity_at(r.chunks[c], p) is .Some(i) {
+        let _ = r.chunks[c].block_entities.swap_remove(i) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// Whether there is a block entity here, a `DUMMY` or a real one.
+pub fn Region.has_block_entity(r: Region, p: mcblock.Pos) -> bool {
+    let c = r.chunk_at(p.x, p.z)
+    c < r.chunks.len() && block_entity_at(r.chunks[c], p).is_some()
+}
+
+/// Gives the block entity here its data, whole as a chunk saves it (`id`, `x`, `y` and `z` included).
+/// Does nothing where the block has none.
+pub fn Region.set_block_entity(mut r: Region, p: mcblock.Pos, move data: mcnbt.Compound) {
+    let c = r.chunk_at(p.x, p.z)
+    if c < r.chunks.len() && block_entity_at(r.chunks[c], p).is_some() { r.put_block_entity(c, p, .Some(move data)) }
+}
+
+/// A copy of the block entity's data; none where there is none or only the marker.
+pub fn Region.block_entity(r: Region, p: mcblock.Pos) -> Option<mcnbt.Compound> {
+    let c = r.chunk_at(p.x, p.z)
+    if c >= r.chunks.len() { return .None }
+    let i = block_entity_at(r.chunks[c], p) ?? return .None
+    r.chunks[c].block_entities[i].data.clone()
+}
+
+/// Adds an entity, whose data is whole, to the chunk its block position lies in.
+pub fn Region.add_entity(mut r: Region, x: f64, z: f64, move data: mcnbt.Compound) {
+    let c = r.chunk_at(x.floor().to_i32(), z.floor().to_i32())
+    if c < r.chunks.len() { r.chunks[c].entities.push(move data) }
+}
+
+priv fn add_tick(mut list: Vec<GenTick>, t: GenTick) {
+    for old in list {
+        if old.kind == t.kind && old.pos == t.pos { return }
+    }
+    list.push(t)
+}
+
+/// `scheduleTick` of a block; a block waits once at a place.
+pub fn Region.tick_block(mut r: Region, p: mcblock.Pos, block: u32, priority: i32) {
+    let c = r.chunk_at(p.x, p.z)
+    if c < r.chunks.len() { add_tick(mut r.chunks[c].block_ticks, GenTick { kind: block, pos: p, priority }) }
+}
+
+/// Water by vanilla's registry id of fluids.
+pub const WATER: u32 = 1
+/// Lava.
+pub const LAVA: u32 = 2
+
+/// The registry id of a fluid as `mcblock` packs it, 0 for none.
+pub fn fluid_registry_id(f: u8) -> u32 {
+    if mcblock.is_water(f) { return WATER }
+    if mcblock.is_lava(f) { return LAVA }
+    0
+}
+
+/// `scheduleTick` of a fluid, by registry id.
+pub fn Region.tick_fluid(mut r: Region, p: mcblock.Pos, fluid: u32) {
+    let c = r.chunk_at(p.x, p.z)
+    if c < r.chunks.len() && fluid != 0 { add_tick(mut r.chunks[c].fluid_ticks, GenTick { kind: fluid, pos: p, priority: 0 }) }
+}
+
+/// The region as block behaviour sees it: no clock, no entities, no neighbour updates.
+impl mcblock.World for Region {
+    fn state(s: Region, p: mcblock.Pos) -> u32 { s.get(p) }
+    fn write(mut s: Region, p: mcblock.Pos, state: u32, flags: u32) -> bool { s.set(p, state, flags) }
+    fn min_y(s: Region) -> i32 { s.min_y }
+    fn max_y(s: Region) -> i32 { s.min_y + s.height - 1 }
+    fn loaded(s: Region, p: mcblock.Pos) -> bool { s.can_write(p.x, p.z) }
+    fn time(s: Region) -> i64 { 0 }
+    fn random_bits(mut s: Region, bits: u32) -> i32 {
+        match s.random {
+            .Xoroshiro(x) => {
+                let r = x
+                let v = r.next_bits(bits.to_i32())
+                s.random = .Xoroshiro(r)
+                v
+            }
+            .Legacy(x) => {
+                let r = x
+                let v = r.next_bits(bits.to_i32())
+                s.random = .Legacy(r)
+                v
+            }
+        }
+    }
+    // Xoroshiro makes these from whole 64-bit draws, not from `random_bits`.
+    fn random_int(mut s: Region, bound: i32) -> i32 { s.random.next_bounded_i32(bound) }
+    fn random_bool(mut s: Region) -> bool { s.random.next_bool() }
+    fn random_long(mut s: Region) -> i64 { s.random.next_i64() }
+    fn random_double(mut s: Region) -> f64 { s.random.next_f64() }
+    fn schedule_block(mut s: Region, p: mcblock.Pos, block: u32, delay: i32, priority: i32) { s.tick_block(p, block, priority) }
+    fn schedule_fluid(mut s: Region, p: mcblock.Pos, fluid: u8, delay: i32) {
+        s.tick_fluid(p, if fluid == mcblock.FLUID_LAVA { LAVA } else { WATER })
+    }
+    fn is_scheduled(s: Region, p: mcblock.Pos, block: u32) -> bool {
+        let c = s.chunk_at(p.x, p.z)
+        if c >= s.chunks.len() { return false }
+        for t in s.chunks[c].block_ticks {
+            if t.kind == block && t.pos == p { return true }
+        }
+        false
+    }
+    fn ticks_now(s: Region, p: mcblock.Pos, block: u32) -> bool { false }
+    fn queue_event(mut s: Region, p: mcblock.Pos, block: u32, a: i32, b: i32) {}
+    fn env(s: Region, p: mcblock.Pos, what: mcblock.Env) -> i32 {
+        match what {
+            .SkyLight => if s.sky_light { 15 } else { 0 }
+            _ => 0
+        }
+    }
+    fn has_entity(s: Region, p: mcblock.Pos) -> bool { s.has_block_entity(p) }
+    fn moving(s: Region, p: mcblock.Pos) -> Option<mcblock.Moving> { .None }
+    fn set_moving(mut s: Region, p: mcblock.Pos, m: mcblock.Moving) {}
+}

@@ -1,0 +1,274 @@
+// What the commands of `command_world.blood` do to the running game, and running them.
+namespace bmc
+
+/// A signed message inside a command, by the name of its argument.
+struct SignedArgument {
+    name: str
+    message: ChatMessage
+}
+
+/// What commands work with, made at the start.
+pub struct Engine {
+    commands: mcexec.Commands
+    sequences: mcexec.Sequences
+}
+
+/// Files that a command changed, or wants to be read again.
+@derive(Copy, Eq)
+pub enum Changed {
+    Ops
+    Bans
+    IpBans
+    Whitelist
+    WhitelistAgain
+    /// `white-list` in server.properties.
+    Settings
+}
+
+/// What commands caused that needs the threads' wires: sent on when the command is over.
+pub struct Aftermath {
+    /// Lines for the log: the level and the text.
+    lines: Vec<(str, str)>
+    /// Players to disconnect, and why.
+    drops: Vec<(u64, mctext.Component)>
+    files: Vec<Changed>
+    stop: bool
+}
+
+pub fn Aftermath.new() -> Aftermath { Aftermath { lines: [], drops: [], files: [], stop: false } }
+
+fn Aftermath.save(mut a: Aftermath, what: Changed) { if !a.files.contains(what) { a.files.push(what) } }
+
+/// The console's place, `createCommandSourceStack`: the corner of the spawn block.
+fn Game.source(g: Game, to: mcexec.Sender) -> mcexec.Source { mcexec.Source.of(to, 4, g.spawn_dim, g.spawn.x.to_f64(), g.spawn.y.to_f64(), g.spawn.z.to_f64()) }
+
+/// Lends the engine to `use`, with the game it works on, and tells everybody what became of it.
+fn Game.with_engine(mut g: Game, w: Wires, use: |mut mcexec.Commands, mut Game| -> ()) needs { std.sys.Clock } {
+    // None while a command runs already: nothing a command does may start another one this way.
+    let .Some(engine) = std.mem.replace(mut g.engine, .None) else { return }
+    use(mut engine, mut g)
+    g.send_scores(mut engine)
+    g.engine = .Some(engine)
+    g.finish_command(w)
+}
+
+/// The scoreboard's packets, which everybody gets.
+priv fn Game.send_scores(mut g: Game, mut c: mcexec.Commands) {
+    if c.state.scores.out.list.is_empty() { return }
+    for f in c.state.scores.out.list { for p in mut g.players { p.out.put(f.id, c.state.scores.out.bytes.view_of()[f.start..f.end]) } }
+    c.state.scores.out.clear()
+}
+
+/// The tick's part of commands: `#minecraft:tick`, and before it `#minecraft:load` when the functions are new.
+fn Game.tick_functions(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let src = g.source(.Server)
+    g.with_engine(w, { mut c, mut g => c.tick(mut g, src) })
+}
+
+/// What `/schedule` left for this game time.
+fn Game.run_scheduled_functions(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let src = g.source(.Server)
+    let now = g.time
+    g.with_engine(w, { mut c, mut g => c.run_due(mut g, src, now) })
+}
+
+/// Teams, objectives and boss bars for `g.players[i]`, who joins.
+fn Game.show_scores(mut g: Game, i: u64) {
+    let .Some(c) = std.mem.replace(mut g.engine, .None) else { return }
+    let frames = c.state.scores.for_new_player()
+    for f in frames.list { g.players[i].out.put(f.id, frames.bytes.view_of()[f.start..f.end]) }
+    g.engine = .Some(c)
+}
+
+fn Game.show_bars(mut g: Game, i: u64) {
+    let .Some(c) = std.mem.replace(mut g.engine, .None) else { return }
+    let conn = g.players[i].conn
+    c.state.bars.joined(mut g, conn)
+    g.engine = .Some(c)
+}
+
+/// Someone left; the bars stay meant for them.
+fn Game.forget_bars(mut g: Game, conn: u64) {
+    let .Some(c) = std.mem.replace(mut g.engine, .None) else { return }
+    c.state.bars.left(conn)
+    g.engine = .Some(c)
+}
+
+fn Game.rule_place(g: Game, name: str) -> Option<u64> {
+    let short = if name.starts_with("minecraft:") { name[10..] } else { name[..] }
+    for i in 0..g.rule_list.len() { if g.rule_list[i].name == short { return .Some(i) } }
+    .None
+}
+
+/// `kickUnlistedPlayers`: with `enforce-whitelist` only. Being an operator does not help.
+fn Game.kick_unlisted(mut g: Game) {
+    if !g.rules.enforce_whitelist || !g.rules.whitelist { return }
+    for p in g.players {
+        if !g.access.whitelist.contains(std.Uuid { hi: p.profile.id.high, lo: p.profile.id.low }) { g.after.drops.push((p.conn, mctext.Component.translatable("multiplayer.disconnect.not_whitelisted", []))) }
+    }
+}
+
+/// `ServerPlayer.lookAt`.
+fn Game.look_at(mut g: Game, i: u64, look: mcexec.Look) {
+    let (x, y, z) = (look.x, look.y, look.z)
+    let other: Option<u64> = if look.entity == mcexec.NOBODY { .None } else { g.find(look.entity) }
+    if other is .Some(o) {
+        let e = if look.to_eyes { g.players[o].eye() } else { (g.players[o].at.x, g.players[o].at.y, g.players[o].at.z) }
+        x = e.0
+        y = e.1
+        z = e.2
+    }
+    let from = if look.from_eyes { g.players[i].eye() } else { (g.players[i].at.x, g.players[i].at.y, g.players[i].at.z) }
+    let (dx, dy, dz) = (x - from.0, y - from.1, z - from.2)
+    let flat = (dx * dx + dz * dz).sqrt()
+    g.players[i].at.pitch = wrap_degrees((-((mcphys.atan2(dy, flat) catch { _ => 0.0 }) * 57.2957763671875)).to_f32())
+    g.players[i].at.yaw = wrap_degrees(((mcphys.atan2(dz, dx) catch { _ => 0.0 }) * 57.2957763671875).to_f32() - 90.0f32)
+    let entity = if other is .Some(o) { g.players[o].entity } else { 0 }
+    g.players[i].out.begin(mcplay.ID_PLAYER_LOOK_AT)
+    mcplay.encode_player_look_at(mut g.players[i].out.bytes, if look.from_eyes { 1 } else { 0 }, x, y, z, other is .Some(_), entity, if look.to_eyes { 1 } else { 0 })
+    g.players[i].out.finish()
+}
+
+/// Sends on what a command left behind.
+priv fn Game.finish_command(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    g.send_effects()
+    if g.after.is_nothing() { return }
+    let after = std.mem.replace(mut g.after, Aftermath.new())
+    for (level, text) in after.lines { w.log_as(level, text) }
+    for (conn, why) in after.drops { if g.find(conn) is .Some(i) { g.drop_with(w, i, why.clone()) } }
+    for what in after.files { g.save_list(w, what) }
+    if !after.files.is_empty() { let _ = w.tell_net(.Access { lists: g.access.clone(), whitelist_on: g.rules.whitelist }) }
+    if after.stop { let _ = w.tell_net(.Stop) }
+}
+
+priv fn Aftermath.is_nothing(a: Aftermath) -> bool { a.lines.is_empty() && a.drops.is_empty() && a.files.is_empty() && !a.stop }
+
+priv fn Game.save_list(g: Game, w: Wires, what: Changed) needs { std.sys.Clock } {
+    let job: FileJob = match what {
+        .Ops => .Ops(g.access.ops.clone()),
+        .Bans => .Bans(g.access.bans.clone()),
+        .IpBans => .IpBans(g.access.ip_bans.clone()),
+        .Whitelist => .Whitelist(g.access.whitelist.clone()),
+        .WhitelistAgain => .ReadWhitelist,
+        .Settings => .WhitelistSetting(g.rules.whitelist),
+    }
+    if w.files.try_send(job).is_err() { w.log_as("WARN", "Too many files to write: a change was not saved") }
+}
+
+/// whitelist.json as it is on the disk now, after `/whitelist reload`.
+fn Game.take_whitelist(mut g: Game, w: Wires, move list: mcconf.Whitelist) needs { std.sys.Clock } {
+    g.access.whitelist = list
+    let _ = w.tell_net(.Access { lists: g.access.clone(), whitelist_on: g.rules.whitelist })
+    g.kick_unlisted()
+    g.finish_command(w)
+}
+
+/// `modifyClock`: everybody is told of one clock.
+fn Game.clock_changed(mut g: Game, clock: i32) {
+    let c = g.sky.clocks.all[clock.to_u64()]
+    let update = mcplay.ClockUpdate { clock, total_ticks: c.total_ticks, partial_tick: c.partial_tick, rate: g.sky.clocks.sent_rate(clock.to_u8(), g.sky.advance_time) }
+    let time = g.time
+    for p in mut g.players {
+        p.out.begin(mcplay.ID_SET_TIME)
+        mcplay.encode_set_time(mut p.out.bytes, time, [update])
+        p.out.finish()
+    }
+}
+
+/// `MinecraftServer.onGameRuleChanged`, and the rules the server keeps at hand.
+fn Game.rule_changed(mut g: Game, rule: u64, value: mcexec.Rule) {
+    let on = value != mcexec.Rule.On(false)
+    let name = g.rule_list[rule].name.clone()
+    if name == "advance_time" {
+        g.sky.advance_time = on
+        for p in mut g.players { p.out.full_time(g.time, g.sky) }
+    } else if name == "advance_weather" {
+        g.sky.advance_weather = on
+    } else if name == "respawn_radius" {
+        if value is .Number(n) { g.spawn_radius = n }
+    } else if name == "reduced_debug_info" {
+        for p in mut g.players {
+            p.out.begin(mcplay.ID_ENTITY_EVENT)
+            mcplay.encode_entity_event(mut p.out.bytes, p.entity, if on { 22 } else { 23 })
+            p.out.finish()
+        }
+    } else if name == "limited_crafting" || name == "immediate_respawn" {
+        for p in mut g.players { p.out.game_event(if name == "limited_crafting" { 12 } else { 11 }, if on { 1.0 } else { 0.0 }) }
+    }
+}
+
+/// `ServerPlayer.setGameMode`.
+fn Game.change_mode(mut g: Game, i: u64, mode: i32) -> bool {
+    if g.players[i].mode == mode { return false }
+    let was_flying = g.players[i].flying
+    g.players[i].mode = mode
+    g.players[i].flying = mode == 3 || (mode == 1 && was_flying && !g.near_ground(i))
+    g.players[i].items.creative = mode == 1
+    g.players[i].items.may_build = mode < 2
+    g.players[i].send_abilities()
+    if (try g.players[i].info_entry(mcplay.PLAYER_INFO_UPDATE_GAME_MODE)) is .Ok(body) { for p in mut g.players { p.out.put(mcplay.ID_PLAYER_INFO_UPDATE, body) } }
+    g.players[i].out.game_event(CHANGE_GAME_MODE, mode.to_f32())
+    g.players[i].send_abilities()
+    true
+}
+
+const CHANGE_GAME_MODE: u8 = 3
+
+/// `isInRangeOfGround`: whether something to stand on is within a block below.
+priv fn Game.near_ground(g: Game, i: u64) -> bool {
+    let at = g.players[i].at
+    let body = mcphys.Aabb.of(at.x - HALF_WIDTH, at.y - 1.0, at.z - HALF_WIDTH, at.x + HALF_WIDTH, at.y + g.players[i].height(), at.z + HALF_WIDTH)
+    mcphys.has_collider(g.level.w.states.shapes, g.level.w, body, mcphys.Mover { y: at.y })
+}
+
+/// `Entity.teleportTo` for a player: parts of the way may be relative to where they are.
+fn Game.teleport_by(mut g: Game, i: u64, to: mcexec.Move) {
+    if to.dim != g.players[i].dim || g.players[i].trip.away {
+        let _ = g.travel_to(i, to.dim, mctravel.Move { at: mcphys.Vec3 { x: to.x, y: to.y, z: to.z }, yaw: to.yaw, pitch: to.pitch }, to.relative)
+        return
+    }
+    let at = g.players[i].at
+    let r = to.relative
+    let next = Place {
+        x: if r & 1 != 0 { at.x + to.x } else { to.x }, y: if r & 2 != 0 { at.y + to.y } else { to.y }, z: if r & 4 != 0 { at.z + to.z } else { to.z },
+        yaw: wrap_degrees(if r & 8 != 0 { at.yaw + to.yaw } else { to.yaw }), pitch: std.num.clamp(if r & 16 != 0 { at.pitch + to.pitch } else { to.pitch }, -90.0, 90.0), on_ground: at.on_ground,
+    }
+    g.players[i].teleport_as(next, (to.x, to.y, to.z, to.yaw, to.pitch), r.to_i32())
+    let old = g.visit(to.dim)
+    g.follow_chunk(i)
+    let _ = g.visit(old)
+}
+
+/// `sendChatMessage` and `broadcastChatMessage` of a line said with a command.
+fn Game.chat_line(mut g: Game, src: mcexec.Source, line: mcexec.ChatLine, to: Option<u64>) {
+    let target: Vec<u8> = []
+    if line.target is .Some(t) { target = t.to_nbt_bytes() ?? [] }
+    let from = ChatFrom { kind: kind_of(line.kind), name: line.sender.to_nbt_bytes() ?? [], target }
+    let content = line.content.to_nbt_bytes() ?? []
+    // Only players say something in their own name, `PlayerChatMessage.isSystem`.
+    let message: Option<ChatMessage> = .None
+    for s in g.signed { if s.name == line.argument && src.to is .Player(_) { message = .Some(s.message.clone()) } }
+    if message is .Some(m) {
+        if content != (mctext.Component.literal(m.content).to_nbt_bytes() ?? []) { message = .Some(m.shown_as(content)) }
+    }
+    let hearers: Vec<u64> = []
+    match to {
+        .Some(e) => if g.find(e) is .Some(i) { hearers.push(i) },
+        .None => {
+            let trusted: bool = false
+            if message is .Some(m) { trusted = !m.signature.is_empty() && !m.is_expired(g.wall_ms) }
+            let text = console_chat(from.kind, line.sender.get_string(g.texts), line.content.get_string(g.texts))
+            g.after.lines.push(("INFO", if trusted { text } else { "[Not Secure] ${text}" }))
+            for i in 0..g.players.len() { hearers.push(i) }
+        },
+    }
+    for i in hearers {
+        if message is .Some(m) {
+            if g.send_chat(i, m, from) { g.after.drops.push((g.players[i].conn, mctext.Component.translatable("multiplayer.disconnect.too_many_pending_chats", []))) }
+        } else if g.players[i].info.chat_visibility is .Full {
+            g.players[i].out.begin(mcplay.ID_DISGUISED_CHAT)
+            mcplay.encode_disguised_chat(mut g.players[i].out.bytes, content, g.rules.chat_types[from.kind], !from.target.is_empty(), from.name, from.target)
+            g.players[i].out.finish()
+        }
+    }
+}

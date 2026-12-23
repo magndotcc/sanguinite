@@ -1,0 +1,157 @@
+// When things are saved, as vanilla's `ChunkMap` and `MinecraftServer` decide it. The tick asks;
+// nothing here reads or writes, and with nothing to save it costs next to nothing.
+namespace mcsave
+
+/// Chunks saved in one tick at most, `saveChunksEagerly`'s limit.
+pub const CHUNKS_A_TICK: u64 = 20
+/// The same while an autosave or `save-all` is worked off. Vanilla does that in a single tick.
+pub const CHUNKS_A_TICK_SAVING_ALL: u64 = 100
+/// Saves that may wait before the tick holds back, vanilla's limit of `activeChunkWrites`.
+pub const MOST_WAITING: u64 = 128
+/// Milliseconds before a chunk is saved again.
+pub const REST_MS: i64 = 10_000
+
+@derive(Copy)
+struct Resting { chunk: i64, until: i64 }
+
+/// What to do with a chunk that is about to be unloaded.
+@derive(Copy, Eq)
+pub enum Unload {
+    /// Nothing changed since its last save: drop it.
+    Drop
+    /// Put it into the store, then drop it.
+    SaveFirst
+    /// `save-off`: vanilla unloads nothing then. Ask again after `save-on`.
+    Keep
+}
+
+/// Which chunks of one dimension have to be saved, and when.
+pub struct SavePlan {
+    /// `save-off`, vanilla's `ServerLevel.noSave`.
+    pub off: bool
+    /// Chunks that differ from their save.
+    dirty: mcticket.LongMap<u8>
+    /// Dirty chunks that may be saved, oldest change first. Some may have been unloaded since.
+    ready: std.VecDeque<i64>
+    /// Chunks saved a moment ago, and when they may be saved again. An entry of `rests` with
+    /// another time is a leftover.
+    resting: mcticket.LongMap<i64>
+    rests: std.VecDeque<Resting>
+    /// Chunks picked in this tick, and how many `save_all` still wants.
+    picked: u64
+    rush: u64
+}
+
+pub fn SavePlan.new() -> SavePlan {
+    SavePlan {
+        off: false, dirty: mcticket.LongMap.new(256), ready: std.VecDeque.new(), resting: mcticket.LongMap.new(256),
+        rests: std.VecDeque.new(), picked: 0, rush: 0,
+    }
+}
+
+/// The chunk differs from its save now, `ChunkAccess.markUnsaved`. Cheap to call again and again.
+pub fn SavePlan.changed(mut p: SavePlan, chunk: i64) {
+    if p.dirty.contains(chunk) { return }
+    p.dirty.insert(chunk, 1)
+    if !p.resting.contains(chunk) { p.ready.push_back(chunk) }
+}
+
+/// Whether the chunk has to be saved before it may be forgotten.
+pub fn SavePlan.is_dirty(p: SavePlan, chunk: i64) -> bool { p.dirty.contains(chunk) }
+
+/// How many chunks have to be saved, now or later.
+pub fn SavePlan.dirty_count(p: SavePlan) -> u64 { p.dirty.len() }
+
+/// Call it once a tick, before `next`.
+pub fn SavePlan.begin_tick(mut p: SavePlan) { p.picked = 0 }
+
+/// The next chunk to put into the store in this tick, or none for now. `now` is in milliseconds,
+/// `waiting` is `Store.waiting()`. The chunk counts as saved from here on, so take its copy
+/// before anything changes it.
+pub fn SavePlan.next(mut p: SavePlan, now: i64, waiting: u64) -> Option<i64> {
+    if p.off || p.dirty.is_empty() && p.rests.is_empty() { return .None }
+    while p.rests.front() is .Some(r) {
+        if r.until > now { break }
+        let (chunk, until) = (r.chunk, r.until)
+        let _ = p.rests.pop_front()
+        // `save_all` and unloading end a rest early.
+        if p.resting.get_cloned(chunk) != .Some(until) { continue }
+        let _ = p.resting.remove(chunk)
+        if p.dirty.contains(chunk) { p.ready.push_back(chunk) }
+    }
+    let most = if p.rush > 0 { CHUNKS_A_TICK_SAVING_ALL } else { CHUNKS_A_TICK }
+    if p.picked >= most || waiting >= MOST_WAITING { return .None }
+    while p.ready.pop_front() is .Some(chunk) {
+        if p.rush > 0 { p.rush -= 1 }
+        // A leftover of a chunk that was unloaded; its rest puts it back if need be.
+        if p.resting.contains(chunk) || !p.dirty.remove(chunk) { continue }
+        p.picked += 1
+        p.resting.insert(chunk, now + REST_MS)
+        p.rests.push_back(Resting { chunk, until: now + REST_MS })
+        return .Some(chunk)
+    }
+    .None
+}
+
+/// An autosave or `save-all`: every dirty chunk may be saved at once, however short ago it was.
+pub fn SavePlan.save_all(mut p: SavePlan) {
+    while p.rests.pop_front() is .Some(r) {
+        if p.resting.remove(r.chunk) && p.dirty.contains(r.chunk) { p.ready.push_back(r.chunk) }
+    }
+    p.rush = p.ready.len()
+}
+
+/// The chunk is about to be unloaded.
+pub fn SavePlan.unload(mut p: SavePlan, chunk: i64) -> Unload {
+    if p.off { return .Keep }
+    // Its place in `rests` stays and does nothing.
+    let _ = p.resting.remove(chunk)
+    if p.dirty.remove(chunk) { .SaveFirst } else { .Drop }
+}
+
+/// Every chunk that has to be saved, for the shutdown and `save-all flush`, whatever `save-off`
+/// says. They count as saved from here on.
+pub fn SavePlan.take_all(mut p: SavePlan) -> Vec<i64> {
+    let all = p.dirty.keys_order()
+    p.dirty.clear()
+    p.ready.clear()
+    p.resting.clear()
+    p.rests.clear()
+    p.rush = 0
+    all
+}
+
+/// When the server saves everything by itself, `MinecraftServer.autoSave`.
+@derive(Copy)
+pub struct Autosave { left: i32 }
+
+pub fn Autosave.new() -> Autosave { Autosave { left: 6000 } }
+
+/// `computeNextAutosaveInterval`: 300 seconds of ticks at `rate` ticks a second, at least 100.
+/// While the game sprints, `rate` is a thousand million by the mean tick's nanoseconds.
+fn autosave_interval(rate: f32) -> i32 { std.num.max(100, (rate * 300.0).to_i32()) }
+
+/// Counts a tick. True: put the players, their statistics and advancements, the saved data that
+/// changed and level.dat into the store now, and call `SavePlan.save_all` for every dimension.
+pub fn Autosave.tick(mut a: Autosave, rate: f32) -> bool {
+    a.left = a.left.wrapping_sub(1)
+    if a.left > 0 { return false }
+    a.left = autosave_interval(rate)
+    true
+}
+
+/// `onTickRateChanged`.
+pub fn Autosave.rate_changed(mut a: Autosave, rate: f32) { a.left = std.num.min(a.left, autosave_interval(rate)) }
+
+/// `setAutoSave`, for `save-on` and `save-off`: false if every dimension was so already, where the
+/// command fails with `commands.save.alreadyOn` or `alreadyOff`.
+pub fn set_autosave(mut plans: Vec<SavePlan>, on: bool) -> bool {
+    let changed = false
+    for i in 0..plans.len() {
+        if plans[i].off == on {
+            plans[i].off = !on
+            changed = true
+        }
+    }
+    changed
+}

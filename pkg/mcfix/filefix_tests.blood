@@ -1,0 +1,293 @@
+// Vanilla's recorded answers of the `filefix` probe: a world an older game saved, built in a folder
+// of its own, upgraded as the server starts, and every line, the level data and every file after.
+namespace mcfix
+
+pub struct Differs {
+    pub why: str
+}
+
+priv fn each_of_array(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(a) => a.len(),
+        .None => 0,
+    }
+}
+
+priv fn element(v: std.json.Value, key: str, i: u64) -> view std.json.Value {
+    match v.get_view(key) {
+        .Some(a) => mcanvil.elem(a, i),
+        .None => v,
+    }
+}
+
+// A region file of a case's chunks, one after another from the third sector.
+priv fn region_bytes(file: std.json.Value) -> Vec<u8> fails { Differs } {
+    let header: Vec<u8> = Vec.filled(8192, 0u8)
+    let body: Vec<u8> = []
+    for i in 0..each_of_array(file, "chunks") {
+        let c = element(file, "chunks", i)
+        let x = (c.get_view("x") ?? c).as_i64() ?? 0
+        let z = (c.get_view("z") ?? c).as_i64() ?? 0
+        let data: Vec<u8> = []
+        if c.get_view("raw") is .Some(raw) {
+            let text = raw.as_str() ?? ""
+            let bytes = std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Differs { why: "bad base64" } }
+            let n = bytes.len()
+            data = [(n >> 24).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()]
+            data.append_cloned(bytes)
+        } else {
+            let root = parse_fields(mcanvil.get_str(c, "snbt")) ?? { fail Differs { why: "bad chunk snbt" } }
+            let out = std.bytes.Bytes.new()
+            mcnbt.write_file(mcnbt.Tag.Compound(root.to_nbt()), mcnbt.WriteOptions {}, mut out) catch { _ => fail Differs { why: "bad chunk" } }
+            data = mcanvil.encode_chunk(out.view_of(), .Deflate)
+        }
+        let sector = 2 + body.len() / 4096
+        let count = (data.len() + 4095) / 4096
+        let at = (((x & 31) + (z & 31) * 32) * 4).to_u64()
+        header[at] = (sector >> 16).to_u8()
+        header[at + 1] = (sector >> 8).to_u8()
+        header[at + 2] = sector.to_u8()
+        header[at + 3] = count.to_u8()
+        body.append_cloned(data)
+        while body.len() % 4096 != 0 { body.push(0) }
+    }
+    header.append_cloned(body)
+    header
+}
+
+pub fn build(input: std.json.Value, world: str) needs { std.sys.Fs } fails { Differs, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(world)?
+    for i in 0..each_of_array(input, "dirs") { std.sys.Fs.make_dir_all(mcanvil.path_join(world, element(input, "dirs", i).as_str() ?? ""))? }
+    for i in 0..each_of_array(input, "files") {
+        let f = element(input, "files", i)
+        let path = mcanvil.path_join(world, mcanvil.get_str(f, "path"))
+        std.sys.Fs.make_dir_all(mcanvil.parent_path(path))?
+        if f.get_view("chunks").is_some() {
+            std.sys.Fs.write(path, region_bytes(f)?)?
+        } else if f.get_view("snbt").is_some() {
+            let root = parse_fields(mcanvil.get_str(f, "snbt")) ?? { fail Differs { why: "bad snbt" } }
+            std.sys.Fs.write(path, mcanvil.gzipped(mcnbt.Tag.Compound(root.to_nbt())) catch { _ => fail Differs { why: "bad NBT" } })?
+        } else {
+            let out = std.bytes.Bytes.new()
+            out.push_str(mcanvil.get_str(f, "text"))
+            std.sys.Fs.write(path, out.into_vec())?
+        }
+    }
+}
+
+// What's in the folder afterwards, sorted by path: `path`, a tab, and what's there.
+priv fn seen(universe: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(mcanvil.path_join(universe, rel))? {
+        let name = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            out.push("$name\tdir")
+            seen(universe, name, mut out)?
+            continue
+        }
+        let path = mcanvil.path_join(universe, name)
+        let bytes = std.sys.Fs.read(path)?
+        if name.ends_with(".mca") {
+            let held = chunks_seen(path)?
+            out.push("$name\t$held")
+        } else if mcanvil.read_gzipped(bytes, FILE_QUOTA) is .Ok(root) {
+            let r = Fields.from_nbt(root)
+            if name.ends_with("/level.dat") {
+                let data = compound_in(r, "Data")
+                if data.contains("LastPlayed") {
+                    data.put("LastPlayed", Tag.Long(0))
+                    r.put("Data", Tag.Compound(data))
+                }
+            }
+            out.push("$name\tsnbt ${Tag.Compound(r).to_snbt()}")
+        } else {
+            out.push("$name\ttext ${std.text.from_utf8_lossy(bytes)}")
+        }
+    }
+}
+
+priv fn chunks_seen(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "chunks"
+    let ignored: Vec<mcanvil.LogLine> = []
+    // The header as it is on the disk: the class drops the places it finds wrong.
+    let bytes = std.sys.Fs.read(path)?
+    let folder: str = mcanvil.parent_path(path).clone()
+    let mca = mcanvil.RegionFile.open(path, folder, mut ignored)?
+    for i in 0u64..1024 {
+        if i * 4 + 4 > bytes.len() || (bytes[i * 4] | bytes[i * 4 + 1] | bytes[i * 4 + 2] | bytes[i * 4 + 3]) == 0 { continue }
+        let x = (i % 32).to_i32()
+        let z = (i / 32).to_i32()
+        let read: Option<Vec<u8>> = mca.read_chunk(x, z, mut ignored) catch { mcanvil.ReadError { .. } => .None }
+        let shown_ = "unreadable"
+        if read is .Some(raw) {
+            if root_of(raw, .None) is .Ok(c) { shown_ = Tag.Compound(c).to_snbt() }
+        }
+        out.push("\n($x, $z) $shown_")
+    }
+    out
+}
+
+// The same of what vanilla left.
+priv fn expected_tree(output: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..each_of_array(output, "tree") {
+        let e = element(output, "tree", i)
+        let path = mcanvil.get_str(e, "path")
+        if e.get_view("dir").is_some() {
+            out.push("$path\tdir")
+        } else if e.get_view("chunks").is_some() {
+            let s = "$path\tchunks"
+            for k in 0..each_of_array(e, "chunks") {
+                let c = element(e, "chunks", k)
+                let x = (c.get_view("x") ?? c).as_i64() ?? 0
+                let z = (c.get_view("z") ?? c).as_i64() ?? 0
+                s.push("\n($x, $z) ${if c.get_view("snbt").is_some() { mcanvil.get_str(c, "snbt") } else { "unreadable" }}")
+            }
+            out.push(s)
+        } else if e.get_view("snbt").is_some() {
+            out.push("$path\tsnbt ${mcanvil.get_str(e, "snbt")}")
+        } else {
+            out.push("$path\ttext ${mcanvil.get_str(e, "text")}")
+        }
+    }
+    out.sort()
+    out
+}
+
+// Runs a case and says where it differs from vanilla's answer; without `links`, where the world does.
+priv fn check_case(row: std.json.Value, universe: str, links: bool) needs { std.sys.Fs, std.sys.Clock } fails { Differs, std.sys.IoError } {
+    let input = row.get_view("input") ?? row
+    let output = row.get_view("output") ?? row
+    build(input, mcanvil.path_join(universe, "world"))?
+    let lines: Vec<mcanvil.LogLine> = []
+    let world = match mcanvil.WorldFolder.open(universe, "world", mut lines) {
+        .Ok(w) => w,
+        .Err(e) => fail Differs { why: "didn't open: $e" },
+    }
+    let level = ""
+    let threw = ""
+    if world.load_level(std.time.utc(std.time.Timestamp { ns: 1767225600000000000 }), mut lines) is .Some(data) {
+        let notes: Vec<UpgradeNote> = []
+        match fix_world_with(mut world, data, 0, links, mut lines, mut notes) {
+            .Ok(fixed) => {
+                let f = Fields.from_nbt(fixed)
+                if f.contains("LastPlayed") { f.put("LastPlayed", Tag.Long(0)) }
+                level = Tag.Compound(f).to_snbt()
+            },
+            .Err(e) => threw = e,
+        }
+    }
+    world.close()
+    let want_level = mcanvil.get_str(output, "level")
+    let want_threw: str = mcanvil.get_str(output, "threw")
+    let prefix = "$universe/"
+    threw = threw.replace(prefix, "")
+    // Moving a file that isn't there fails in other words than linking it.
+    if !links && !want_threw.is_empty() && !threw.is_empty() { want_threw = threw.clone() }
+    if threw != want_threw { fail Differs { why: "threw ${parted(threw, want_threw)}" } }
+    if level != want_level { fail Differs { why: "level ${parted(level, want_level)}" } }
+    let said: Vec<str> = []
+    for l in lines {
+        let kind = match l.level { .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
+        if !l.message.starts_with("Upgrading progress: ") { said.push("$kind ${l.message.replace(prefix, "")}") }
+    }
+    let want_said: Vec<str> = []
+    for i in 0..each_of_array(output, "lines") { want_said.push(element(output, "lines", i).as_str() ?? "") }
+    let a = std.text.join(said, "\n")
+    let b = std.text.join(want_said, "\n")
+    // How the files are moved is logged, which vanilla's answers have for links.
+    if links && a != b { fail Differs { why: "lines ${parted(a, b)}" } }
+    let tree: Vec<str> = []
+    seen(universe, "", mut tree)?
+    tree.sort()
+    let c = std.text.join(tree, "\n")
+    let d = std.text.join(expected_tree(output), "\n")
+    if c != d { fail Differs { why: "tree ${parted(c, d)}" } }
+}
+
+priv fn count_worlds(dir: str, part: u64, of: u64, links: bool) -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let text = (try std.sys.Fs.read_text("$dir/filefix.jsonl")).ok() ?? ""
+    let tmp = std.r#test.TempDir.with_prefix("mcfix-world")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = tmp.path().clone()
+    let total: u64 = 0
+    let passed: u64 = 0
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        n += 1
+        if n % of != part { continue }
+        total += 1
+        let .Ok(row) = (try std.json.Value.parse(line)) else { continue }
+        let why = ""
+        check_case(row, mcanvil.path_join(base, "u$n"), links) catch {
+            Differs { why: w } => why = w,
+            std.sys.IoError { path, .. } => why = "a file error at $path",
+        }
+        if why.is_empty() { passed += 1 } else { dbg("FILEFIX ${mcanvil.get_str(row, "id")}: $why") }
+    }
+    dbg("mcfix filefix ${if links { "" } else { "without links " }}($part of $of) passed $passed of $total")
+    (total, passed)
+}
+
+priv fn run_worlds(part: u64, of: u64, expected: u64, links: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(dir) = mcanvil.golden_dir() else {
+        dbg("mcfix filefix goldens skipped: BMC_GOLDENS is not set")
+        return
+    }
+    let (total, passed) = count_worlds(dir, part, of, links)?
+    assert total == expected
+    assert passed == total
+}
+
+test "filefix 0" { provide { std.sys.Host } { run_worlds(0, 3, 58, true)? } }
+test "filefix 1" { provide { std.sys.Host } { run_worlds(1, 3, 59, true)? } }
+test "filefix 2" { provide { std.sys.Host } { run_worlds(2, 3, 58, true)? } }
+
+test "filefix without links 0" { provide { std.sys.Host } { run_worlds(0, 3, 58, false)? } }
+test "filefix without links 1" { provide { std.sys.Host } { run_worlds(1, 3, 59, false)? } }
+test "filefix without links 2" { provide { std.sys.Host } { run_worlds(2, 3, 58, false)? } }
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+// What `tryRevertMoves` and the exchange of the folders leave where a move fails, and what they say.
+priv fn failed_moves(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(mcanvil.path_join(dir, "new"))?
+    put_text(mcanvil.path_join(dir, "a"), "A")?
+    put_text(mcanvil.path_join(dir, "b"), "B")?
+    let moves = [(mcanvil.path_join(dir, "a"), mcanvil.path_join(dir, "new/a")), (mcanvil.path_join(dir, "b"), mcanvil.path_join(dir, "missing/b"))]
+    let failed = make_moves(moves)
+    assert failed.contains("NoSuchFileException")
+    assert !mcanvil.fs_exists(mcanvil.path_join(dir, "a")) && mcanvil.fs_exists(mcanvil.path_join(dir, "new/a"))
+    let lines: Vec<mcanvil.LogLine> = []
+    assert revert(moves, mut lines)
+    assert std.sys.Fs.read_text(mcanvil.path_join(dir, "a"))? == "A" && std.sys.Fs.read_text(mcanvil.path_join(dir, "b"))? == "B"
+    assert lines.len() == 2 && lines[1].message == "Successfully reverted back to previous world state"
+    // A file that's nowhere can't be put back.
+    lines.clear()
+    assert !revert([(mcanvil.path_join(dir, "gone"), mcanvil.path_join(dir, "new/gone"))], mut lines)
+    assert lines.len() == 2 && lines[1].message == "Completed reverting with errors"
+    assert make_moves([(mcanvil.path_join(dir, "new"), mcanvil.path_join(dir, "other"))]) == "java.io.IOException: Not a regular file: ${mcanvil.path_join(dir, "new")}"
+    // The old world can't be moved away, so it's deleted, and the new one goes in.
+    std.sys.Fs.make_dir_all(mcanvil.path_join(dir, "world"))?
+    std.sys.Fs.make_dir_all(mcanvil.path_join(dir, "world upgraded"))?
+    put_text(mcanvil.path_join(dir, "world/old"), "old")?
+    put_text(mcanvil.path_join(dir, "world upgraded/fresh"), "fresh")?
+    lines.clear()
+    assert exchange(mcanvil.path_join(dir, "world"), mcanvil.path_join(dir, "world upgraded"), mcanvil.path_join(dir, "missing/old"), mut lines).is_empty()
+    assert mcanvil.fs_exists(mcanvil.path_join(dir, "world/fresh")) && !mcanvil.fs_exists(mcanvil.path_join(dir, "world/old"))
+    // There's no new world to move in.
+    assert !exchange(mcanvil.path_join(dir, "world"), mcanvil.path_join(dir, "nothing"), mcanvil.path_join(dir, "out"), mut lines).is_empty()
+}
+
+test "failed moves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcfix-moves")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        failed_moves(dir)?
+    }
+}

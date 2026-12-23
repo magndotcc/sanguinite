@@ -1,0 +1,425 @@
+// The character sets of a Java pattern: `[..]`, `\p{..}`, `\d` and single characters, each
+// worked out to sorted ranges when the pattern is compiled.
+namespace mcanvil
+
+@derive(Copy, Eq)
+priv enum NamedSet {
+    Anything
+    Dot
+    UnixDot
+    Digit
+    Word
+    Space
+    UnicodeDigit
+    UnicodeWord
+    UnicodeSpace
+    // `\h` and `\v`.
+    Flat
+    Tall
+}
+
+@derive(Eq)
+priv enum SetKey {
+    Named(NamedSet)
+    Family { name: str, any_case: bool, unicode: bool }
+    Not(u32)
+}
+
+// A set that was worked out already.
+priv struct KnownSet {
+    key: SetKey,
+    set: u32,
+}
+
+// A character that `toUpperCase` or that and `toLowerCase` change.
+@derive(Copy)
+priv struct CasedChar {
+    c: u32,
+    upper: u32,
+    fold: u32,
+}
+
+const TOO_LARGE: str = "The pattern's character sets are too large"
+
+priv fn add_set(mut p: PatternParser, set: [CharRange], basic: bool) -> u32 {
+    let at = p.ranges.len()
+    p.work += set.len() + 1
+    for r in set { p.ranges.push(r) }
+    p.sets.push(SetSpan { at, len: set.len(), basic })
+    p.sets.len().to_u32() - 1
+}
+
+priv fn set_view(p: PatternParser, set: u32) -> [CharRange] {
+    let s = p.sets[set.to_u64()]
+    p.ranges[s.at..s.at + s.len]
+}
+
+priv fn find_known(p: PatternParser, key: SetKey) -> Option<u32> {
+    for k in p.known_sets { if k.key == key { return .Some(k.set) } }
+    .None
+}
+
+priv fn known_set(mut p: PatternParser, which: NamedSet) -> u32 {
+    let key: SetKey = .Named(which)
+    if find_known(p, key) is .Some(set) { return set }
+    let some = match which {
+        .Anything => some_chars([(0, 0x10ffff)]),
+        .Dot => all_but(some_chars([(10, 10), (13, 13), (0x85, 0x85), (0x2028, 0x2029)])),
+        .UnixDot => all_but(some_chars([(10, 10)])),
+        .Digit => some_chars([('0', '9')]),
+        .Word => some_chars([('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]),
+        .Space => some_chars([(9, 13), (32, 32)]),
+        .UnicodeDigit => of_categories(CAT_DIGIT),
+        .UnicodeWord => unicode_word(),
+        .UnicodeSpace => unicode_space(),
+        .Flat => some_chars([(9, 9), (32, 32), (0xa0, 0xa0), (0x1680, 0x1680), (0x180e, 0x180e), (0x2000, 0x200a), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000)]),
+        .Tall => some_chars([(10, 13), (0x85, 0x85), (0x2028, 0x2029)]),
+    }
+    let basic = match which {
+        .Digit | .Word | .Space | .Flat | .Tall => true,
+        _ => false,
+    }
+    let set = add_set(mut p, some, basic)
+    p.known_sets.push(KnownSet { key, set })
+    set
+}
+
+priv fn opposite_set(mut p: PatternParser, set: u32) -> u32 {
+    let key: SetKey = .Not(set)
+    if find_known(p, key) is .Some(done) { return done }
+    let other = all_but(set_view(p, set))
+    let out = add_set(mut p, other, false)
+    p.known_sets.push(KnownSet { key, set: out })
+    out
+}
+
+// Every character whose case may matter, read once.
+priv fn need_cases(mut p: PatternParser) {
+    if p.cased.len() > 0 { return }
+    let table = CaseTable.new()
+    let all: Vec<u32> = Vec.new()
+    for runs in 0..2 {
+        for r in if runs == 0 { table.upper.view_of() } else { table.lower.view_of() } {
+            let c = r.lo
+            while c <= r.hi {
+                all.push(c)
+                c += r.step
+            }
+        }
+    }
+    all.sort_unstable()
+    let last: u32 = 0xffff_ffff
+    for c in all {
+        if c == last { continue }
+        last = c
+        let upper = upper_of(table, c)
+        p.cased.push(CasedChar { c, upper, fold: lower_of(table, upper) })
+    }
+}
+
+/// `c` as Java compares it with the flags `i` and `u`.
+priv fn fold_char(mut p: PatternParser, c: u32) -> u32 {
+    if c < 128 { return ascii_lower(c) }
+    need_cases(mut p)
+    let lo: u64 = 0
+    let hi = p.cased.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.cased[mid].c < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.cased.len() && p.cased[lo].c == c { p.cased[lo].fold } else { c }
+}
+
+// Whether `c` has a capital and a small form, as Java's `single` asks.
+priv fn has_two_forms(mut p: PatternParser, c: u32) -> bool {
+    need_cases(mut p)
+    for k in p.cased { if k.c == c { return k.upper != k.fold } }
+    false
+}
+
+// The set of one character, and of its other forms where case doesn't matter.
+priv fn single_set(mut p: PatternParser, c: u32) -> u32 {
+    let fold = folding(p)
+    let key = c * 4 + (match fold {
+        .Exact => 0,
+        .Ascii => 1,
+        .Unicode => 2,
+    })
+    if p.folded.get_cloned(key) is .Some(set) { return set }
+    let some: Vec<CharRange> = Vec.new()
+    let basic = !paired(c)
+    if fold is .Unicode && has_two_forms(mut p, c) {
+        let same = fold_char(mut p, c)
+        some.push(CharRange { lo: same, hi: same })
+        for k in p.cased { if k.fold == same { some.push(CharRange { lo: k.c, hi: k.c }) } }
+        some = in_order(some)
+        basic = false
+    } else if fold is .Ascii && ascii_letter(c) {
+        some = some_chars([(ascii_upper(c), ascii_upper(c)), (ascii_lower(c), ascii_lower(c))])
+    } else {
+        some = some_chars([(c, c)])
+    }
+    let set = add_set(mut p, some, basic)
+    p.folded.insert(key, set)
+    set
+}
+
+// `\p` or `\P` at the next character, and its name.
+priv fn parse_family(mut p: PatternParser) -> u32 fails { Refused, PastEnd } {
+    let not = char_of(p, p.at + 1)? == 'P'
+    p.at += 1
+    let braces = step(mut p)? == '{'
+    if !braces { p.at -= 1 }
+    let _ = step(mut p)?
+    let name: str = ""
+    if braces {
+        let from = p.at
+        // Java puts a brace at the end while it looks for one.
+        p.text[p.len] = '}'
+        loop {
+            let c = read(mut p) catch { PastEnd { at, len } => {
+                p.text[p.len] = 0
+                fail PastEnd { at, len }
+            } }
+            if c == '}' { break }
+        }
+        p.text[p.len] = 0
+        if p.at > p.len { fail refused(p, "Unclosed character family") }
+        if from + 1 >= p.at { fail refused(p, "Empty character family") }
+        for i in from..p.at - 1 { name.push_scalar(p.text[i]) }
+    } else {
+        name.push_scalar(char_of(p, p.at)?)
+        let _ = read(mut p)?
+    }
+    if has_flag(p, FLAG_CANONICAL) { fail refused(p, "Sets under the flag c are not supported") }
+    let any_case = has_flag(p, FLAG_ANY_CASE)
+    let unicode = has_flag(p, FLAG_UNICODE_SETS)
+    let key: SetKey = .Family { name: name.clone(), any_case, unicode }
+    let set = find_known(p, key) ?? {
+        let some = match family_chars(name, any_case, unicode) {
+            .Ok(some) => some,
+            .Err(why) => fail refused(p, why),
+        }
+        let made = add_set(mut p, some, false)
+        p.known_sets.push(KnownSet { key, set: made })
+        made
+    }
+    if not { opposite_set(mut p, set) } else { set }
+}
+
+// The parts of a `[..]` in the order Java joins them. The plain characters are one part, `.Plain`,
+// that grows until the set is closed, wherever it was joined.
+@derive(Copy)
+priv enum SetPart {
+    Plain
+    Of(u32)
+}
+
+@derive(Copy)
+priv struct SetStep {
+    op: SetOp,
+    part: SetPart,
+}
+
+priv struct OpenSet {
+    steps: Vec<SetStep>,
+    plain: Vec<CharRange>,
+}
+
+fn OpenSet.join(mut s: OpenSet, op: SetOp, part: SetPart) { s.steps.push(SetStep { op, part }) }
+
+// A set in square brackets; `whole` is false for what is on the right of `&&`, whose end is the
+// end of the set around it.
+priv fn parse_set(mut p: PatternParser, whole: bool) -> u32 fails { Refused, PastEnd } {
+    p.depth += 1
+    if p.depth > DEEPEST { fail refused(p, "Too many nested sets") }
+    if has_flag(p, FLAG_CANONICAL) { fail refused(p, "Sets under the flag c are not supported") }
+    let s = OpenSet { steps: Vec.new(), plain: Vec.new() }
+    let part: Option<SetPart> = .None
+    let has_plain = false
+    let not = false
+    let c = step(mut p)?
+    if c == '^' && p.text[p.at - 1] == '[' {
+        c = step(mut p)?
+        not = true
+    }
+    loop {
+        if c == 0 && p.at >= p.len { fail refused(p, "Unclosed character class") }
+        if c == '[' {
+            let inner = parse_set(mut p, true)?
+            part = .Some(.Of(inner))
+            s.join(.Or, .Of(inner))
+            c = peek(mut p)?
+            continue
+        }
+        if c == ']' && (s.steps.len() > 0 || has_plain) {
+            if whole { let _ = step(mut p)? }
+            break
+        }
+        if c == '&' {
+            c = step(mut p)?
+            if c == '&' {
+                c = step(mut p)?
+                parse_both(mut p, mut s, mut part, mut has_plain, c)?
+                c = peek(mut p)?
+                continue
+            }
+            p.at -= 1
+        }
+        match parse_range(mut p, mut s)? {
+            .Some(set) => {
+                part = .Some(.Of(set))
+                s.join(.Or, .Of(set))
+            },
+            .None => {
+                part = .None
+                has_plain = true
+            },
+        }
+        c = peek(mut p)?
+    }
+    if has_plain { s.join(.Or, .Plain) }
+    p.depth -= 1
+    let set = close_set(mut p, s)
+    if p.ranges.len() > MOST_RANGES || p.work > MOST_WORK { fail refused(p, TOO_LARGE.clone()) }
+    if not { opposite_set(mut p, set) } else { set }
+}
+
+// What follows `&&`, whose first character is `first`.
+priv fn parse_both(mut p: PatternParser, mut s: OpenSet, mut part: Option<SetPart>, mut has_plain: bool, first: u32) fails { Refused, PastEnd } {
+    let right: Option<u32> = .None
+    let c = first
+    while c != ']' && c != '&' {
+        if c != '[' { p.at -= 1 }
+        let more = parse_set(mut p, c == '[')?
+        right = .Some(match right {
+            .None => more,
+            .Some(have) => {
+                let both = combine(set_view(p, have), set_view(p, more), .Or)
+                let basic = p.sets[have.to_u64()].basic && p.sets[more.to_u64()].basic
+                add_set(mut p, both, basic)
+            },
+        })
+        c = peek(mut p)?
+    }
+    if has_plain {
+        if s.steps.len() == 0 { part = .Some(.Plain) }
+        s.join(.Or, .Plain)
+        has_plain = false
+    }
+    if right is .Some(set) { part = .Some(.Of(set)) }
+    if s.steps.len() == 0 {
+        let set = right ?? { fail refused(p, "Bad class syntax") }
+        s.join(.Or, .Of(set))
+    } else {
+        let other = part ?? { fail refused(p, "Bad intersection syntax") }
+        s.join(.And, other)
+    }
+}
+
+// One character, range or escape in a set. None if it was one of the plain characters.
+priv fn parse_range(mut p: PatternParser, mut s: OpenSet) -> Option<u32> fails { Refused, PastEnd } {
+    let c = peek(mut p)?
+    if c == '\\' {
+        let d = char_of(p, p.at + 1)?
+        if d == 'p' || d == 'P' { return .Some(parse_family(mut p)?) }
+        let ranged = char_of(p, p.at + 2)? == '-'
+        match parse_escape(mut p, .InSet(ranged))? {
+            .Letter(e) => c = e,
+            .Other => return .Some(p.escaped),
+        }
+    } else {
+        let _ = step(mut p)?
+    }
+    if peek(mut p)? != '-' { return plain_char(mut p, mut s, c) }
+    let end = char_of(p, p.at + 1)?
+    if end == '[' || end == ']' { return plain_char(mut p, mut s, c) }
+    let _ = step(mut p)?
+    let last = peek(mut p)?
+    let bad = false
+    if last == '\\' {
+        match parse_escape(mut p, .RangeEnd)? {
+            .Letter(e) => last = e,
+            .Other => bad = true,
+        }
+    } else {
+        let _ = step(mut p)?
+    }
+    if bad || last < c { fail refused(p, "Illegal character range") }
+    .Some(range_set(mut p, c, last))
+}
+
+// Notes a single character of a set, or gives it as a set of its own where Java does.
+priv fn plain_char(mut p: PatternParser, mut s: OpenSet, c: u32) -> Option<u32> {
+    let fold = folding(p)
+    let l = c | 32
+    let odd = c == 255 || c == 181 || c == 197 || c == 229 || l == 'i' || l == 's' || l == 'k'
+    if c >= 256 || (fold is .Unicode && odd) { return .Some(single_set(mut p, c)) }
+    s.plain.push(CharRange { lo: c, hi: c })
+    if fold is .Exact { return .None }
+    if c < 128 {
+        s.plain.push(CharRange { lo: ascii_upper(c), hi: ascii_upper(c) })
+        s.plain.push(CharRange { lo: ascii_lower(c), hi: ascii_lower(c) })
+    } else if fold is .Unicode {
+        need_cases(mut p)
+        // The Latin letters past 128 have both forms among these.
+        for k in p.cased {
+            if k.c > 255 { break }
+            if k.fold == c || k.upper == c || (k.c == c && k.upper < 256) {
+                s.plain.push(CharRange { lo: k.c, hi: k.c })
+                s.plain.push(CharRange { lo: k.upper, hi: k.upper })
+            }
+        }
+    }
+    .None
+}
+
+priv fn range_set(mut p: PatternParser, lo: u32, hi: u32) -> u32 {
+    let some: Vec<CharRange> = Vec.new()
+    some.push(CharRange { lo, hi })
+    let fold = folding(p)
+    let basic = fold is .Exact && (hi < 0xd800 || (lo > 0xdfff && hi < 0x10000))
+    if fold is .Ascii {
+        for c in 65u32..91 {
+            if (c >= lo && c <= hi) || (c + 32 >= lo && c + 32 <= hi) {
+                some.push(CharRange { lo: c, hi: c })
+                some.push(CharRange { lo: c + 32, hi: c + 32 })
+            }
+        }
+    } else if fold is .Unicode {
+        need_cases(mut p)
+        p.work += p.cased.len()
+        for k in p.cased {
+            if (k.upper >= lo && k.upper <= hi) || (k.fold >= lo && k.fold <= hi) { some.push(CharRange { lo: k.c, hi: k.c }) }
+        }
+    }
+    let set = in_order(some)
+    add_set(mut p, set, basic)
+}
+
+priv fn close_set(mut p: PatternParser, s: OpenSet) -> u32 {
+    if s.steps.len() == 1 && s.steps[0].part is .Of(only) { return only }
+    let plain = in_order(s.plain.clone())
+    let now: Vec<CharRange> = Vec.new()
+    let basic = true
+    let i: u64 = 0
+    while i < s.steps.len() {
+        // Those joined one after another are put together at once.
+        let adding = s.steps[i].op is .Or
+        let more: Vec<CharRange> = Vec.new()
+        loop {
+            match s.steps[i].part {
+                .Plain => for r in plain { more.push(r) },
+                .Of(set) => {
+                    for r in set_view(p, set) { more.push(r) }
+                    basic = basic && p.sets[set.to_u64()].basic
+                },
+            }
+            i += 1
+            if !adding || i == s.steps.len() || !(s.steps[i].op is .Or) { break }
+        }
+        p.work += more.len() + now.len()
+        now = combine(now, in_order(more), if adding { .Or } else { .And })
+    }
+    add_set(mut p, now, basic)
+}

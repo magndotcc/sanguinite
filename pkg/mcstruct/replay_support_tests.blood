@@ -1,0 +1,502 @@
+// Shared by the tests of placing: vanilla's recorded chunks, and a world of our own that makes the same.
+//
+// The recordings are in `fixtures/mcstruct/bare`, by tools/record-bare.sh, features left out: the case's
+// JSON, then the packed blob of what each step left. features_goldens_tests.blood has those with features.
+namespace mcstruct
+
+/// Reads a buffer from its start; what lies past the end reads as 0 and marks it bad.
+@derive(Copy)
+struct Cur {
+    at: u64 = 0
+    bad: bool = false
+}
+
+fn Cur.take(mut c: Cur, b: [u8], n: u64) -> [u8] from { b } {
+    if n > b.len() - c.at {
+        c.bad = true
+        return b[0..0]
+    }
+    c.at += n
+    b[c.at - n..c.at]
+}
+
+fn Cur.byte(mut c: Cur, b: [u8]) -> u8 {
+    let p = c.take(b, 1)
+    if p.len() < 1 { 0 } else { p[0] }
+}
+
+fn Cur.i32(mut c: Cur, b: [u8]) -> i32 {
+    let p = c.take(b, 4)
+    if p.len() < 4 { 0 } else { std.bytes.load_i32_be(p, 0) }
+}
+
+fn Cur.varint(mut c: Cur, b: [u8]) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 63 {
+        let x = c.byte(b).to_u64()
+        v = v | (x & 127) << shift
+        if x < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+/// Adds vanilla's features and the templates they name, from what mcfeat's tests read.
+fn add_features(mut c: mcfeat.Reader, packed: [u8]) -> str fails { std.Malformed } {
+    let .Ok(b) = try std.compress.deflate.inflate_zlib(packed[4..], std.compress.deflate.Options { max_out: 1 << 28 }) else { return "mcfeat's pack is damaged" }
+    let q = Cur {}
+    let count = q.varint(b)
+    for _ in 0..count {
+        let part: Vec<str> = []
+        for _ in 0..3 {
+            let n = q.varint(b)
+            part.push(std.text.from_utf8_slice(q.take(b, n))?.clone())
+        }
+        c.pack.add(part[0].clone(), part[1].clone(), part[2].clone())
+    }
+    let templates = q.varint(b)
+    for _ in 0..templates {
+        let n = q.varint(b)
+        let id = std.text.from_utf8_slice(q.take(b, n))?.clone()
+        let size = q.varint(b)
+        let .Ok(root) = try mcnbt.read_named(q.take(b, size), 1 << 28) else { return "a template of mcfeat's is no NBT" }
+        if root.tag.as_compound() is .Some(tag) {
+            let t = mcfeat.read_template(c.b, c.blocks, tag)
+            c.templates.insert(id, t)
+        }
+    }
+    if q.bad { "mcfeat's pack is cut short" } else { "" }
+}
+
+/// Moves past the value of an NBT tag.
+fn Cur.skip_tag(mut c: Cur, b: [u8], kind: u8) {
+    match kind {
+        0 => {}
+        1 => { let _ = c.take(b, 1) }
+        2 => { let _ = c.take(b, 2) }
+        3 | 5 => { let _ = c.take(b, 4) }
+        4 | 6 => { let _ = c.take(b, 8) }
+        7 => {
+            let n = c.i32(b).to_u64()
+            let _ = c.take(b, n)
+        }
+        8 => {
+            let high = c.byte(b).to_u64()
+            let n = high << 8 | c.byte(b).to_u64()
+            let _ = c.take(b, n)
+        }
+        9 => {
+            let inner = c.byte(b)
+            let n = c.i32(b)
+            for _ in 0..n { c.skip_tag(b, inner) }
+        }
+        10 => while !c.bad {
+            let inner = c.byte(b)
+            if inner == 0 { break }
+            c.skip_tag(b, 8)
+            c.skip_tag(b, inner)
+        }
+        11 => {
+            let n = c.i32(b).to_u64()
+            let _ = c.take(b, n * 4)
+        }
+        _ => {
+            let n = c.i32(b).to_u64()
+            let _ = c.take(b, n * 8)
+        }
+    }
+}
+
+fn Cur.tag(mut c: Cur, b: [u8]) -> mcnbt.Tag {
+    let from = c.at
+    let kind = c.byte(b)
+    c.skip_tag(b, kind)
+    let read = try mcnbt.read_unnamed(b[from..c.at], 1 << 20)
+    if read is .Ok(t) { return t }
+    c.bad = true
+    .End
+}
+
+/// Where two tags differ, or nothing; compounds have no order.
+fn tag_difference(got: mcnbt.Tag, want: mcnbt.Tag) -> str {
+    if got is .Compound(x) && want is .Compound(y) {
+        for e in y.entries() {
+            let mine = x.get(e.key) ?? return "no `${e.key}`, vanilla ${e.value.to_snbt()}"
+            let why = tag_difference(mine, e.value)
+            if !why.is_empty() { return "`${e.key}`: $why" }
+        }
+        for e in x.entries() {
+            if !y.contains(e.key) { return "`${e.key}` ${e.value.to_snbt()} is not vanilla's" }
+        }
+        return ""
+    }
+    if got is .List(x) && want is .List(y) && x.len() == y.len() {
+        for i in 0..x.len() {
+            let why = tag_difference(x[i], y[i])
+            if !why.is_empty() { return "$i: $why" }
+        }
+        return ""
+    }
+    let a = got.to_snbt()
+    let b = want.to_snbt()
+    if a == b { "" } else { "$a, vanilla $b" }
+}
+
+fn ticks_difference(got: [mcfeat.GenTick], mut r: Cur, b: [u8]) -> str {
+    let n = r.i32(b).to_u64()
+    let why = if n == got.len() { "" } else { "${got.len()} ticks, vanilla $n" }
+    for k in 0..n {
+        let kind = r.i32(b).to_u32()
+        let p = mcblock.pos(r.i32(b), r.i32(b), r.i32(b))
+        let priority = r.i32(b)
+        if k < got.len() && why.is_empty() && (got[k].kind != kind || got[k].pos != p || got[k].priority != priority) {
+            why = "tick $k is ${got[k].kind} at ${got[k].pos.x} ${got[k].pos.y} ${got[k].pos.z}, vanilla $kind at ${p.x} ${p.y} ${p.z}"
+        }
+    }
+    why
+}
+
+/// Reads one recorded chunk and says where ours differs. It always reads the whole of it.
+fn chunk_difference(l: mcblock.Level<mcfeat.Region>, at: u64, mut r: Cur, b: [u8]) -> str {
+    let c: view mcfeat.FeatChunk = l.w.chunks[at]
+    let out = ""
+    let runs = r.i32(b)
+    let i: u64 = 0
+    let wrong: u64 = 0
+    for _ in 0..runs {
+        let state = r.i32(b).to_u32()
+        let n = r.i32(b).to_u64()
+        for k in i..i + n {
+            let p = mcblock.pos(c.terrain.x * 16 + (k & 15).to_i32(), c.terrain.min_y + (k >> 8).to_i32(), c.terrain.z * 16 + (k >> 4 & 15).to_i32())
+            let mine = l.w.get(p)
+            if mine != state {
+                if wrong < 6 { out.push(" [${p.x} ${p.y} ${p.z}: $mine, vanilla $state]") }
+                wrong += 1
+            }
+        }
+        i += n
+    }
+    if wrong > 0 { out.push(" $wrong blocks;") }
+    if i != c.terrain.blocks.len() { out.push(" $i blocks recorded;") }
+    let maps: u64 = 0
+    for k in 0u64..256 { if r.i32(b) != c.terrain.ocean_floor[k] { maps += 1 } }
+    for k in 0u64..256 { if r.i32(b) != c.terrain.world_surface[k] { maps += 1 } }
+    let marks: u64 = 0
+    for list in c.terrain.marks {
+        let n = r.i32(b).to_u64()
+        if n != list.len() { marks += 1 }
+        for k in 0..n {
+            let m = r.i32(b)
+            if k < list.len() && m != list[k].to_i32() { marks += 1 }
+        }
+    }
+    if marks > 0 { out.push(" $marks marks;") }
+    for k in 0u64..1024 { if r.i32(b) != c.heights[k] { maps += 1 } }
+    if maps > 0 { out.push(" $maps heights;") }
+    let count = r.i32(b).to_u64()
+    if count != c.block_entities.len() { out.push(" ${c.block_entities.len()} block entities, vanilla $count;") }
+    for _ in 0..count {
+        let p = mcblock.pos(r.i32(b), r.i32(b), r.i32(b))
+        let want = r.tag(b)
+        let mine: Option<mcnbt.Compound> = .None
+        for e in c.block_entities {
+            if e.pos == p { mine = .Some(e.data.clone() ?? untouched(p)) }
+        }
+        let why = if mine is .Some(m) { tag_difference(.Compound(m.clone()), want) } else { "missing" }
+        if !why.is_empty() && out.len() < 2000 { out.push(" block entity ${p.x} ${p.y} ${p.z}: $why;") }
+    }
+    let blocks = ticks_difference(c.block_ticks, mut r, b)
+    if !blocks.is_empty() { out.push(" block $blocks;") }
+    let fluids = ticks_difference(c.fluid_ticks, mut r, b)
+    if !fluids.is_empty() { out.push(" fluid $fluids;") }
+    let entities = r.i32(b).to_u64()
+    if entities != c.entities.len() { out.push(" ${c.entities.len()} entities, vanilla $entities;") }
+    for k in 0..entities {
+        let want = r.tag(b)
+        if k >= c.entities.len() { continue }
+        let mine = c.entities[k].clone()
+        let id = (mine.get_string("id") ?? "").to_owned()
+        // Whoever adds the entity gives it a UUID, which the recorder writes as zeros.
+        mine.put_int_array("UUID", [0, 0, 0, 0])
+        // The recorder keeps only these of the types it can't save the same way twice.
+        if want is .Compound(w) && w.len() == 3 {
+            let part = mcnbt.Compound.new()
+            for key in ["id", "Pos", "Rotation"] {
+                if mine.get(key) is .Some(v) { part.put(key, v.to_owned()) }
+            }
+            mine = part
+        }
+        let why = own_draws(mut mine)
+        let theirs = want.clone()
+        if theirs is .Compound(w) {
+            let tag = w.clone()
+            why.push(own_draws(mut tag))
+            theirs = .Compound(tag)
+        }
+        why.push(tag_difference(.Compound(mine), theirs))
+        if !why.is_empty() && out.len() < 2000 { out.push(" entity $k $id: $why;") }
+    }
+    out
+}
+
+/// Takes out what a mob draws from its own random, which vanilla seeds from the clock, so that no two
+/// runs give the same; says so where a number is out of its range.
+fn own_draws(mut tag: mcnbt.Compound) -> str {
+    let why = ""
+    let id = (tag.get_string("id") ?? "").to_owned()
+    if id == "minecraft:chicken" {
+        let time = tag.get_int("EggLayTime") ?? -1
+        if time < 6000 || time >= 12000 { why.push("EggLayTime $time ") }
+        let _ = tag.remove("EggLayTime")
+    }
+    if id == "minecraft:zombie_villager" || id == "minecraft:drowned" {
+        let list: Vec<mcnbt.Tag> = match tag.remove("attributes") { .Some(.List(items)) => items, _ => [] }
+        let leader = false
+        let kept: Vec<mcnbt.Tag> = []
+        for one in list {
+            let .Compound(c) = one else { continue }
+            let a = c.clone()
+            let name = (a.get_string("id") ?? "").to_owned()
+            if name == "minecraft:spawn_reinforcements" {
+                let base = a.get_double("base") ?? -1.0
+                if !(base >= 0.0 && base < 0.1001) { why.push("reinforcements $base ") }
+                let _ = a.remove("base")
+            }
+            let rest: Vec<mcnbt.Tag> = []
+            for m in a.get_list("modifiers") ?? [] {
+                let .Compound(q) = m else { continue }
+                let which = (q.get_string("id") ?? "").to_owned()
+                let amount = q.get_double("amount") ?? -1.0
+                let most = if which == "minecraft:leader_zombie_bonus" {
+                    leader = true
+                    if name == "minecraft:max_health" { 4.0 } else { 0.75 }
+                } else if which == "minecraft:zombie_random_spawn_bonus" { 1.5 } else if name == "minecraft:knockback_resistance" { 0.0501 } else {
+                    rest.push(m.clone())
+                    continue
+                }
+                if !(amount >= 0.0 && amount < most) { why.push("$which $amount ") }
+            }
+            a.put_list("modifiers", rest)
+            if name != "minecraft:max_health" { kept.push(.Compound(a)) }
+        }
+        if leader {
+            if (tag.get_bool("CanBreakDoors") ?? false) == false || (tag.get_float("Health") ?? 0.0) < 40.0 { why.push("a leader's health or doors ") }
+            tag.put_float("Health", 20.0)
+            tag.put_bool("CanBreakDoors", false)
+        }
+        // The recorder sorts these by id, but not those of riders.
+        tag.put_list("attributes", [])
+        for one in move kept {
+            if one is .Compound(a) { give_attribute(mut tag, a) }
+        }
+        if why.is_empty() && tag.get_list("Passengers") is .None { return "" }
+    }
+    if tag.remove("Passengers") is .Some(.List(riders)) {
+        let list: Vec<mcnbt.Tag> = []
+        for one in riders {
+            if one is .Compound(c) {
+                let rider = c.clone()
+                let _ = rider.remove("UUID")
+                why.push(own_draws(mut rider))
+                list.push(.Compound(rider))
+            }
+        }
+        tag.put_list("Passengers", list)
+    }
+    why
+}
+
+fn untouched(p: mcblock.Pos) -> mcnbt.Compound {
+    let tag = mcnbt.Compound.new()
+    tag.put_string("id", "DUMMY")
+    tag.put_int("x", p.x)
+    tag.put_int("y", p.y)
+    tag.put_int("z", p.z)
+    tag
+}
+
+/// The starts of every chunk asked for so far, as a server's chunks keep them.
+struct StartStore {
+    slots: Map<i64, u32>
+    list: Vec<Vec<Start>>
+}
+
+impl StartsNear for StartStore {
+    fn starts_at(s: StartStore, x: i32, z: i32) -> Option<view Vec<Start>> {
+        let i = s.slots.get_cloned(pack_chunk(x, z)) ?? return .None
+        s.list.get_view(i.to_u64())
+    }
+}
+
+/// What the cases share.
+struct Replay {
+    pack: mcgen.PackFiles
+    d: mcdata.Dataset
+    l: Library
+    b: mcblock.Blocks
+    f: mcfeat.Features
+    pools: PoolFeatures
+}
+
+fn replay_load() -> Replay needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, mcdata.Error, DataError, mcgen.Unreadable, mcblock.BadBlocks } {
+    let pack = mcgen.PackFiles.load("${home()}/.cache/bmc-ref/fixtures/mcgen/data")?
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let l = load_library(d)?
+    let b = mcblock.Blocks.new(d)?
+    let c = mcfeat.Reader.new(pack.clone(), mcgen.GenBlocks.new(d)?, b.clone(), mcgen.Biomes.new(d)?)
+    let why = add_features(mut c, std.sys.Fs.read("${home()}/.cache/bmc-ref/fixtures/mcfeat/pack.bin")?)?
+    if !why.is_empty() { fail mcgen.Unreadable { why: why } }
+    let f = mcfeat.Features.load(d, mut c)?
+    let pools = PoolFeatures.load(l, mut f, mut c)?
+    Replay { pack: pack, d: d, l: l, b: b, f: f, pools: pools }
+}
+
+/// Works out the quarter biomes of 5x5 chunks as the recorder does, which decides ties between biomes:
+/// anew for every op, and for a chunk kept from an earlier op from its blocks' biomes.
+fn quarts_around(g: mcgen.WorldGen, mut w: mcgen.GenWorker, s: Sites, kept: Map<i64, u32>, chunks: [Option<mcfeat.FeatChunk>], cx: i32, cz: i32) fails { mcgen.Thrown } {
+    let size = (s.height * 4).to_u64()
+    for z in cz - 2..=cz + 2 {
+        for x in cx - 2..=cx + 2 {
+            // Another chunk in the same place of the worker's cache, so that it forgets this one.
+            let quarts: Vec<u16> = Vec.filled(size, 0u16)
+            w.give_quarts(x + 64, z, s.min_y, s.height, quarts)
+            let slot = kept.get_cloned(pack_chunk(x, z)) ?? {
+                let _ = g.make_quarts(mut w, x, z, s.min_y, s.height)?
+                continue
+            }
+            let one: view Option<mcfeat.FeatChunk> = chunks[slot.to_u64()]
+            if one is .Some(c) {
+                for i in 0..size {
+                    let q = i.to_i32()
+                    quarts[i] = c.terrain.biome_at((q & 3) * 4, s.min_y + (q >> 4) * 4, (q >> 2 & 3) * 4)
+                }
+                w.give_quarts(x, z, s.min_y, s.height, quarts)
+            }
+        }
+    }
+}
+
+/// Replays a recorded case and says what differs; nothing if all of it is the same.
+fn replay(r: Replay, folder: str, name: str, mut done: u64) -> str needs { std.sys.Fs, std.sys.Env } fails {
+    std.sys.IoError, std.Malformed, mcgen.Unreadable, mcgen.Thrown, std.json.Bad, std.NotFound, mcblock.BadBlocks
+} {
+    let raw = std.sys.Fs.read("${home()}/.cache/bmc-ref/fixtures/mcstruct/$folder/$name.bin")?
+    let c = Cur {}
+    let head = c.i32(raw).to_u64()
+    let line = std.text.from_utf8_slice(c.take(raw, head))?.clone()
+    let _ = c.i32(raw)
+    let .Ok(want) = try std.compress.deflate.inflate_zlib(raw[c.at..], std.compress.deflate.Options { max_out: 1 << 28 }) else { return "the fixture is damaged" }
+    let doc = std.json.Doc.parse(line)?
+    let input = mcgen.field_of(doc.root(), "input")?
+    let digits = mcgen.read_str(mcgen.field_of(input, "seed")?)?.clone()
+    let parsed: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(seed) = parsed else { return "seed" }
+    let settings = mcgen.read_id(mcgen.field_of(input, "settings")?)?
+    let from = line.find("\"source\":")? + 9
+    let source = line[from..line.find_from("\"ops\":", from)?].clone()
+    source = source[0..source.rfind(",")?].clone()
+    let g = mcgen.WorldGen.create(r.pack, mcgen.GenBlocks.new(r.d)?, mcgen.Biomes.new(r.d)?, settings, source, seed.to_u64())?
+    let level = mcgen.field_of(input, "level")?
+    let s = Sites.new(r.l, g, number(level, 0), number(level, 1))
+    let w = StartWorker.new()
+    s.find_rings(r.l, g, mut w.gen)?
+    let store = StartStore { slots: Map.new(), list: [] }
+    let world = mcfeat.Region.new(mcfeat.RegionFacts.new(r.b), seed.to_u64(), g.settings.sea_level, settings != "minecraft:nether")
+    let d = mcfeat.Decorator.new(r.b.clone(), world, mcgen.Heights { min_y: g.settings.min_y, height: g.settings.height, sea_level: g.settings.sea_level })
+    let order = r.f.order(g.source.possible())?
+    let kept: Map<i64, u32> = Map.new()
+    let chunks: Vec<Option<mcfeat.FeatChunk>> = []
+    let shared = if input.get("shared") is .Some(v) { mcgen.read_bool(v)? } else { false }
+    let placing = Placing.new()
+    // The chunks recorded in an old world at hard difficulty.
+    if folder == "old" { placing.season = Season.of(3, 2_000_000, 1.0, false) }
+    let q = Cur {}
+    for op in read_ops(line)? {
+        done += 1
+        if !shared {
+            kept.clear()
+            chunks.clear()
+        }
+        // The recorder makes the starts anew for every op, x outside.
+        store.slots.clear()
+        store.list.clear()
+        for x in op.a - 9..=op.a + 9 {
+            for z in op.b - 9..=op.b + 9 {
+                store.slots.insert(pack_chunk(x, z), store.list.len().to_u32())
+                store.list.push(create_starts(r.l, g, s, mut w, x, z)?)
+            }
+        }
+        quarts_around(g, mut w.gen, s, kept, chunks, op.a, op.b)?
+        let nine: Vec<mcfeat.FeatChunk> = []
+        for z in op.b - 1..=op.b + 1 {
+            for x in op.a - 1..=op.a + 1 {
+                if kept.get_cloned(pack_chunk(x, z)) is .Some(i) {
+                    if std.mem.replace(mut chunks[i.to_u64()], .None) is .Some(one) { nine.push(one) }
+                    continue
+                }
+                let refs = create_references(store, x, z)
+                w.gen.cx.beard.clear()
+                fill_beard(r.l, store, refs, x, z, mut w.gen.cx.beard)
+                let t = mcgen.GenChunk.new(x, z, s.min_y, s.height)
+                g.fill_biomes(mut w.gen, mut t)?
+                g.fill_terrain(mut w.gen, mut t)?
+                w.gen.cx.beard.clear()
+                nine.push(mcfeat.FeatChunk.new(t, d.l.w.facts))
+            }
+        }
+        d.l.w.fill(nine, g.random)
+        let refs = create_references(store, op.a, op.b)
+        placing.changes.clear()
+        let decoration = mcfeat.decorate_start(order, mut d)
+        for step in 0u32..11 {
+            place_step(r.l, r.f, r.pools, store, refs, mut d, mut placing, decoration, step)
+        }
+        for i in 0..store.list.len() {
+            for k in 0..store.list[i].len() { apply_changes(placing.changes, mut store.list[i][k]) }
+        }
+        let why = ""
+        for at in 0u64..9 {
+            let one = chunk_difference(d.l, at, mut q, want)
+            if !one.is_empty() { why.push(" chunk $at:$one") }
+        }
+        let n = q.i32(want).to_u64()
+        if n != d.l.w.poi.len() { why.push(" ${d.l.w.poi.len()} poi changes, vanilla $n") }
+        for k in 0..n {
+            let one = mcfeat.PoiChange { pos: mcblock.pos(q.i32(want), q.i32(want), q.i32(want)), old: q.i32(want), new: q.i32(want) }
+            if k < d.l.w.poi.len() && one != d.l.w.poi[k] && why.len() < 3000 { why.push(" poi change $k at ${one.pos.x} ${one.pos.y} ${one.pos.z}") }
+        }
+        if q.bad { return "the recording doesn't read;$why" }
+        if !why.is_empty() { return "${op.a}, ${op.b}:$why" }
+        let done_with = d.l.w.take()
+        for one in move done_with {
+            let key = pack_chunk(one.terrain.x, one.terrain.z)
+            let slot = kept.get_cloned(key) ?? chunks.len().to_u32()
+            if slot.to_u64() == chunks.len() {
+                kept.insert(key, slot)
+                chunks.push(.None)
+            }
+            chunks[slot.to_u64()] = .Some(one)
+        }
+    }
+    if q.at != want.len() { return "${want.len() - q.at} bytes were left" }
+    ""
+}
+
+fn check_replays(folder: str, names: [str], ops: u64) needs { std.sys.Fs, std.sys.Env } fails {
+    std.sys.IoError, std.Malformed, mcdata.Error, DataError, mcgen.Unreadable, mcgen.Thrown, std.json.Bad, std.NotFound, mcblock.BadBlocks
+} {
+    let r = replay_load() catch { mcgen.Unreadable { why } => {
+        dbg("unreadable: $why")
+        fail mcgen.Unreadable { why: why }
+    }, _ => ? }
+    let passed: u64 = 0
+    let done: u64 = 0
+    for name in names {
+        let why = replay(r, folder, name, mut done) catch { mcgen.Unreadable { why } => "unreadable: $why", mcgen.Thrown { exception, message } => "$exception: $message", _ => ? }
+        if why.is_empty() { passed += 1 } else { dbg("$name at $why") }
+    }
+    dbg("$folder: $passed / ${names.len()} cases, $done ops")
+    assert passed == names.len()
+    assert done == ops
+}

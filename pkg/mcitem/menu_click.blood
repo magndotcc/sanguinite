@@ -1,0 +1,316 @@
+// Vanilla's `AbstractContainerMenu.doClick`, and the packets that lead to it.
+namespace mcitem
+
+/// How a click acts (`ContainerInput`, in network order).
+@derive(Copy, Eq)
+pub enum ClickMode {
+    Pickup
+    QuickMove
+    Swap
+    Clone
+    Throw
+    QuickCraft
+    PickupAll
+}
+
+/// The click mode of a network id; vanilla reads an unknown one as the first.
+pub fn ClickMode.from_id(id: i32) -> ClickMode {
+    match id {
+        1 => .QuickMove,
+        2 => .Swap,
+        3 => .Clone,
+        4 => .Throw,
+        5 => .QuickCraft,
+        6 => .PickupAll,
+        _ => .Pickup,
+    }
+}
+
+const OUTSIDE: i32 = -999
+
+/// One slot the client says it changed.
+pub struct ChangedSlot {
+    pub slot: i32
+    pub hash: mcslot.HashedStack
+}
+
+/// Handles a `container_click` packet for this menu: does the click, then corrects whatever the
+/// client predicted wrongly, or sends everything when its `state_id` was stale. Nothing in the
+/// packet is trusted.
+pub fn Menu.click(mut m: Menu, d: mcdata.Dataset, g: ItemRules, mut player: PlayerItems, state_id: i32, slot: i32, button: i32, mode: ClickMode, changed: [ChangedSlot], carried: mcslot.HashedStack) {
+    if slot >= m.slot_count() || !m.still_valid() { return }
+    m.lend(mut player)
+    let stale = state_id != m.state_id
+    m.suppress = true
+    m.do_click(d, g, slot, button, mode)
+    for c in changed {
+        if c.slot >= 0 && c.slot < m.slot_count() {
+            m.remote[c.slot.to_u64()] = Remote { stack: .None, hash: .Some(c.hash.clone()) }
+        }
+    }
+    m.remote_carried = Remote { stack: .None, hash: .Some(carried.clone()) }
+    m.suppress = false
+    if stale { m.send_full(d, g) } else { m.broadcast(d, g) }
+    m.lend(mut player)
+}
+
+fn Menu.end_drag(mut m: Menu) {
+    m.drag_status = 0
+    m.drag_slots.clear()
+}
+
+/// Whether `s` could join slot `i` (`canItemQuickReplace` with `ignoreSize`).
+fn Menu.can_join(m: Menu, g: ItemRules, i: i32, s: mcslot.ItemStack) -> bool {
+    let c = m.cell(i)
+    if c.is_empty() { return true }
+    same_item_components(s, c) && c.count <= max_stack_size(g.items, s)
+}
+
+/// `getQuickCraftPlaceCount`.
+priv fn drag_share(slots: i32, kind: i32, s: mcslot.ItemStack, max: i32) -> i32 {
+    match kind {
+        0 => (s.count.to_f32() / slots.to_f32()).floor().to_i32(),
+        1 => 1,
+        2 => max,
+        _ => s.count,
+    }
+}
+
+priv fn drag(d: mcdata.Dataset, g: ItemRules, mut m: Menu, i: i32, button: i32) {
+    let expected = m.drag_status
+    m.drag_status = button & 3
+    if ((expected != 1 || m.drag_status != 2) && expected != m.drag_status) || m.carried.is_empty() {
+        m.end_drag()
+        return
+    }
+    match m.drag_status {
+        0 => {
+            m.drag_type = (button >> 2) & 3
+            if m.drag_type == 0 || m.drag_type == 1 || (m.drag_type == 2 && m.p.creative) {
+                m.drag_status = 1
+                m.drag_slots.clear()
+            } else {
+                m.end_drag()
+            }
+        },
+        1 => {
+            if i < 0 {
+                m.out.push(.Invalid)
+                return
+            }
+            if m.drag_fits(d, g, i, m.drag_slots.len().to_i32() + 1) && !m.drag_slots.contains(i) {
+                m.drag_slots.push(i)
+            }
+        },
+        2 => {
+            let slots = std.mem.replace(mut m.drag_slots, Vec.new())
+            if slots.len() == 1 {
+                let only = slots[0]
+                let kind = m.drag_type
+                m.end_drag()
+                m.do_click(d, g, only, kind, .Pickup)
+                return
+            }
+            if slots.len() > 1 {
+                let source = m.carried.clone()
+                let left = source.count
+                let n = slots.len().to_i32()
+                let max = max_stack_size(g.items, source)
+                for at in slots {
+                    if !m.drag_fits(d, g, at, n) { continue }
+                    let have = if m.has_item(at) { m.cell(at).count } else { 0 }
+                    let most = m.slot_max(g, at, source)
+                    let count = drag_share(n, m.drag_type, source, max) + have
+                    if count > most { count = most }
+                    left -= count - have
+                    m.put_by_player(d, g, at, copy_with_count(source, count))
+                }
+                m.carried = copy_with_count(source, left)
+            }
+            m.end_drag()
+        },
+        _ => { m.end_drag() },
+    }
+}
+
+/// Whether a dragged stack may go into slot `i` when `n` slots share it.
+fn Menu.drag_fits(m: Menu, d: mcdata.Dataset, g: ItemRules, i: i32, n: i32) -> bool {
+    m.can_join(g, i, m.carried) && m.may_place(d, g, i, m.carried) && (m.drag_type == 2 || m.carried.count >= n)
+}
+
+fn Menu.do_click(mut m: Menu, d: mcdata.Dataset, g: ItemRules, i: i32, button: i32, mode: ClickMode) {
+    if mode == .QuickCraft {
+        drag(d, g, mut m, i, button)
+        return
+    }
+    if m.drag_status != 0 {
+        m.end_drag()
+        return
+    }
+    match mode {
+        .Pickup | .QuickMove => {
+            if button != 0 && button != 1 { return }
+            if i == OUTSIDE {
+                if m.carried.is_empty() { return }
+                if button == 0 {
+                    let all = take_stack(mut m.carried)
+                    m.drop_stack(all, true)
+                } else {
+                    let one = copy_with_count(m.carried, 1)
+                    grow_stack(mut m.carried, -1)
+                    m.drop_stack(one, true)
+                }
+                return
+            }
+            if i < 0 { return }
+            if mode == .QuickMove {
+                if !m.may_pickup(g, i) { return }
+                // Ends when the slot runs out; the bound only guards against a recipe that never would.
+                for _ in 0..10_000 {
+                    let moved = m.quick_move(d, g, i)
+                    if moved <= 0 || !m.has_item(i) || m.cell(i).item_id != moved { return }
+                }
+            } else {
+                m.pick_up(d, g, i, button == 0)
+                m.slot_changed(d, g, i)
+            }
+        },
+        .Swap => {
+            if (button < 0 || button > 8) && button != CELL_OFFHAND { return }
+            if i < 0 {
+                m.out.push(.Invalid)
+                return
+            }
+            // Vanilla's lectern ignores what is put in, so a forged key press there copies the book.
+            if m.kind == .Lectern { return }
+            m.swap_with(d, g, i, button.to_u64())
+        },
+        .Clone => {
+            if !m.p.creative || !m.carried.is_empty() || i < 0 || !m.has_item(i) { return }
+            let c = m.cell(i)
+            let copy = copy_with_count(c, max_stack_size(g.items, c))
+            if m.rule(i) == .CraftResult || m.rule(i) == .MapResult { m.crafted(mut copy) }
+            m.carried = copy
+        },
+        .Throw => {
+            if !m.carried.is_empty() || i < 0 { return }
+            let amount = if button == 0 { 1 } else if m.has_item(i) { m.cell(i).count } else { 0 }
+            for _ in 0..10_000 {
+                let s = m.safe_take(d, g, i, amount, 2147483647)
+                let id = s.item_id
+                let none = s.is_empty()
+                m.drop_stack(s, true)
+                if button != 1 || none || !m.has_item(i) || m.cell(i).item_id != id { return }
+            }
+        },
+        .PickupAll => {
+            if i < 0 || m.carried.is_empty() || (m.has_item(i) && m.may_pickup(g, i)) { return }
+            let max = max_stack_size(g.items, m.carried)
+            let n = m.slot_count()
+            for pass in 0..2 {
+                for k in 0i32..n {
+                    if m.carried.count >= max { break }
+                    let at = if button == 0 { k } else { n - 1 - k }
+                    if !m.has_item(at) || !m.can_join(g, at, m.carried) || !m.may_pickup(g, at) || !m.collects(at) { continue }
+                    let have = m.cell(at).count
+                    if pass == 0 && have == max_stack_size(g.items, m.cell(at)) { continue }
+                    let got = m.safe_take(d, g, at, have, max - m.carried.count)
+                    if !got.is_empty() { m.carried.count += got.count }
+                }
+            }
+        },
+        .QuickCraft => {},
+    }
+}
+
+/// `canTakeItemForPickAll`: result slots of most stations are left alone by a double click.
+fn Menu.collects(m: Menu, i: i32) -> bool {
+    match m.kind {
+        .Merchant => false,
+        .Inventory | .Crafting | .Smithing | .Cartography | .Stonecutter => m.slots[i.to_u64()].store != .Result,
+        _ => true,
+    }
+}
+
+fn Menu.pick_up(mut m: Menu, d: mcdata.Dataset, g: ItemRules, i: i32, primary: bool) {
+    if m.bundle_click(d, g, i, primary) { return }
+    let held = !m.carried.is_empty()
+    if !m.has_item(i) {
+        if held {
+            let s = take_stack(mut m.carried)
+            let n = if primary { s.count } else { 1 }
+            m.safe_insert(d, g, i, mut s, n)
+            m.carried = s
+        }
+        return
+    }
+    if !m.may_pickup(g, i) { return }
+    let have = m.cell(i).count
+    if !held {
+        let got = m.try_remove(d, g, i, if primary { have } else { (have + 1) / 2 }, 2147483647) ?? return
+        m.on_take(d, g, i, mut got)
+        m.carried = got
+    } else if m.may_place(d, g, i, m.carried) {
+        if same_item_components(m.cell(i), m.carried) {
+            let s = take_stack(mut m.carried)
+            let n = if primary { s.count } else { 1 }
+            m.safe_insert(d, g, i, mut s, n)
+            m.carried = s
+        } else if m.carried.count <= m.slot_max(g, i, m.carried) {
+            let old = m.cell(i).to_owned()
+            let s = std.mem.replace(mut m.carried, old)
+            m.put_by_player(d, g, i, s)
+        }
+    } else if same_item_components(m.cell(i), m.carried) {
+        let room = max_stack_size(g.items, m.carried) - m.carried.count
+        let got = m.try_remove(d, g, i, have, room) ?? return
+        m.carried.count += got.count
+        m.on_take(d, g, i, mut got)
+    }
+}
+
+/// Number key or offhand key over slot `i`.
+fn Menu.swap_with(mut m: Menu, d: mcdata.Dataset, g: ItemRules, i: i32, key: u64) {
+    let has_source = !m.p.cells[key].is_empty()
+    let has_target = m.has_item(i)
+    if !has_source && !has_target { return }
+    if !has_source {
+        if !m.may_pickup(g, i) { return }
+        let s = m.cell(i).to_owned()
+        if m.rule(i) == .CraftResult { m.taken += s.count }
+        // The slot and the hotbar cell may be the same place: write the hotbar first, as vanilla does.
+        m.p.cells[key] = s.clone()
+        m.put_by_player(d, g, i, mcslot.ItemStack.empty())
+        m.swapped = key.to_i32()
+        m.on_take(d, g, i, mut s)
+        m.swapped = -1
+        return
+    }
+    let max = m.slot_max(g, i, m.p.cells[key])
+    if !has_target {
+        if !m.may_place(d, g, i, m.p.cells[key]) { return }
+        let part = if m.p.cells[key].count > max {
+            let x = copy_with_count(m.p.cells[key], max)
+            grow_stack(mut m.p.cells[key], -max)
+            x
+        } else { take_stack(mut m.p.cells[key]) }
+        m.put_by_player(d, g, i, part)
+        return
+    }
+    if !m.may_pickup(g, i) || !m.may_place(d, g, i, m.p.cells[key]) { return }
+    let s = m.cell(i).to_owned()
+    if m.p.cells[key].count > max {
+        let part = copy_with_count(m.p.cells[key], max)
+        grow_stack(mut m.p.cells[key], -max)
+        // A cell swapped with itself: what is over a full stack moves on, not the whole.
+        let def = m.slots[i.to_u64()]
+        if def.store == .Player && def.ix.to_u64() == key { s = m.p.cells[key].clone() }
+        m.put_by_player(d, g, i, part)
+        m.on_take(d, g, i, mut s)
+        if !m.give(g, mut s) { m.drop_stack(s, true) }
+    } else {
+        let part = std.mem.replace(mut m.p.cells[key], s.clone())
+        m.put_by_player(d, g, i, part)
+        m.on_take(d, g, i, mut s)
+    }
+}

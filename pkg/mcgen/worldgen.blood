@@ -1,0 +1,360 @@
+// `NoiseBasedChunkGenerator`: a dimension's generator, shared by every worker, and what each worker
+// keeps of its own from chunk to chunk.
+namespace mcgen
+
+/// A dimension's generator for one seed. Nothing in it changes once it's made.
+pub struct WorldGen {
+    pub seed: u64
+    pub settings: NoiseSettings
+    pub blocks: GenBlocks
+    pub program: DfProgram
+    pub random: AnyFactory
+    aquifer_random: AnyFactory
+    pub aquifers: Option<AquiferSamplers>
+    pub final_density: u32
+    hull: Option<Hull>
+    /// Whether what a worker keeps from chunk to chunk holds in every chunk.
+    keeps: bool
+    /// The spawn targets' samplers, as in `settings.spawn_targets`.
+    spawn_samplers: Vec<Vec<u32>>
+    /// `chunk_surface_estimate` of the router.
+    chunk_surface: u32
+    pub biomes: Biomes
+    pub source: BiomeSource
+    pub climate: ClimateSamplers
+    pub biome_info: Vec<BiomeInfo>
+    biome_noises: BiomeNoises
+    zoom_seed: u64
+    special: SpecialBiomes
+    rules: RuleProgram
+    surface: SurfaceNoises
+    bands: Vec<u16>
+    pub carvers: Carvers
+    carver_seeds: Vec<CarverSeed>
+    /// Whether the caves that don't come near a chunk can be left out.
+    skips_caves: bool
+    sines: SineTable
+    /// `min(-54, sea level)`: the global fluid is lava below it.
+    lava_below: i32
+}
+
+/// The biomes whose surface is extended.
+@derive(Copy)
+struct SpecialBiomes {
+    eroded_badlands: u16
+    frozen_ocean: u16
+    deep_frozen_ocean: u16
+}
+
+/// A worker's own buffers. Keep one for each thread and generator.
+pub struct GenWorker {
+    pub cx: DfContext
+    aquifers: Aquifers
+    density: Vec<f32>
+    /// The chunk's noise blocks, y fastest, then z, then x: `NO_BLOCK` for rock.
+    noise: Vec<u16>
+    flows: Vec<bool>
+    /// The highest block that isn't air in each column, z fastest: its place from the bottom, or -1.
+    tops: Vec<i32>
+    /// `tops` before the badlands' pillars.
+    first_tops: Vec<i32>
+    biomes: BiomeScratch
+    last: ClimateLast
+    rule: RuleContext
+    work: ColumnWork
+    carve: CarveTarget
+    carver_biomes: Vec<CarverBiome>
+    caves: Vec<ChunkCaves>
+}
+
+pub fn GenWorker.new() -> GenWorker {
+    GenWorker {
+        cx: DfContext.new(true), aquifers: Aquifers.new(), density: [], noise: [], flows: [], tops: [], first_tops: [],
+        biomes: BiomeScratch.new(), last: ClimateLast.new(), rule: RuleContext.new(), work: ColumnWork.new(), carve: CarveTarget.new(),
+        carver_biomes: Vec.filled((BIOME_WINDOW * BIOME_WINDOW).to_u64(), CarverBiome { x: 0, z: 0, biome: NO_BIOME }),
+        caves: Vec.filled((CAVE_WINDOW * CAVE_WINDOW).to_u64(), NO_CAVES),
+    }
+}
+
+/// Drops what was kept from other chunks.
+fn GenWorker.forget(mut w: GenWorker) {
+    w.aquifers.forget()
+    std.slice.fill(mut w.carver_biomes, CarverBiome { x: 0, z: 0, biome: NO_BIOME })
+    for q in mut w.biomes.chunks { q.height = 0 }
+    std.slice.fill(mut w.caves, NO_CAVES)
+}
+
+/// A dimension as it's read, before a seed is given.
+pub struct GenParts {
+    pub graph: DfGraph
+    pub settings: NoiseSettings
+    pub source: BiomeSource
+    pub rules: RuleTree
+    pub carvers: Carvers
+}
+
+/// Reads the noise settings named `id`, with their material rule, and a biome source's JSON.
+pub fn GenParts.read(pack: PackFiles, blocks: GenBlocks, biomes: Biomes, id: str, source: std.json.DocNode) -> GenParts fails { Unreadable } {
+    let text = read_registered(pack, "worldgen/noise_settings", id)?
+    let doc = parse_doc(text)?
+    let graph = DfGraph.new()
+    let settings = read_noise_settings(mut graph, pack, blocks, doc.root())?
+    let rules = read_rules(pack, blocks, biomes, mut graph, settings.heights(), field_of(doc.root(), "material_rule")?)?
+    GenParts { graph: graph, settings: settings, source: read_biome_source(biomes, pack, source)?, rules: rules, carvers: Carvers.read(pack, biomes)? }
+}
+
+pub fn NoiseSettings.heights(s: NoiseSettings) -> Heights { Heights { min_y: s.min_y, height: s.height, sea_level: s.sea_level } }
+
+/// Makes the generator of the noise settings named `id` with a biome source's JSON.
+pub fn WorldGen.create(pack: PackFiles, move blocks: GenBlocks, move biomes: Biomes, id: str, source: str, seed: u64) -> WorldGen fails { Unreadable, Thrown } {
+    let doc = parse_doc(source)?
+    let parts = GenParts.read(pack, blocks, biomes, id, doc.root())?
+    WorldGen.build(pack, move blocks, move biomes, move parts, seed)?
+}
+
+/// Makes the generator of a dimension for a seed.
+pub fn WorldGen.build(pack: PackFiles, move blocks: GenBlocks, move biomes: Biomes, move parts: GenParts, seed: u64) -> WorldGen fails { Unreadable, Thrown } {
+    let GenParts { graph, settings, source, rules, carvers } = move parts
+    let keeps = !(settings.aquifers is .Some(a) && (graph.reads_beard(a.surface) || graph.reads_beard(a.floodedness) || graph.reads_beard(a.spread) || graph.reads_beard(a.lava) || graph.reads_beard(a.exclusion)))
+    for i in 0..6 { keeps = keeps && !graph.reads_beard(settings.router[i]) }
+    let c = DfCompiler.new(move graph, seed, settings.legacy, settings.heights())
+    let final_density = c.sampler(settings.router[ROUTE_FINAL_DENSITY])?
+    let chunk_surface = c.sampler(settings.router[ROUTE_CHUNK_SURFACE])?
+    let aquifers: Option<AquiferSamplers> = .None
+    if settings.aquifers is .Some(a) {
+        aquifers = .Some(AquiferSamplers {
+            barrier: c.sampler(a.barrier)?, floodedness: c.sampler(a.floodedness)?, spread: c.sampler(a.spread)?,
+            lava: c.sampler(a.lava)?, exclusion: c.sampler(a.exclusion)?, surface: c.sampler(a.surface)?,
+        })
+    }
+    let climate = ClimateSamplers.of(mut c, settings)?
+    let spawn_samplers: Vec<Vec<u32>> = []
+    for point in settings.spawn_targets {
+        let samplers: Vec<u32> = []
+        for t in point { samplers.push(c.sampler(t.function)?) }
+        spawn_samplers.push(samplers)
+    }
+    let r = c.random.from_hash_of("minecraft:aquifer")
+    let aquifer_random = r.fork_positional()
+    let random = c.random
+    let rule_program = c.rules(pack, biomes, move rules)?
+    let surface = c.surface_noises(pack)?
+    let info: Vec<BiomeInfo> = []
+    for name in biomes.names {
+        let text = read_registered(pack, "worldgen/biome", name)?
+        let doc = parse_doc(text)?
+        info.push(read_biome_info(doc.root())?)
+    }
+    let special = SpecialBiomes {
+        eroded_badlands: biomes.id("minecraft:eroded_badlands")?, frozen_ocean: biomes.id("minecraft:frozen_ocean")?,
+        deep_frozen_ocean: biomes.id("minecraft:deep_frozen_ocean")?,
+    }
+    let most = if carvers.every is .Some(list) { list.len() } else { 0 }
+    for list in carvers.by_biome {
+        if list.len() > most { most = list.len() }
+    }
+    let skips_caves = true
+    for i in 0..carvers.all.len() { skips_caves = skips_caves && !carvers.all[i].pairs_normals() }
+    let sea = settings.sea_level
+    let bands = clay_bands(blocks, random)
+    let DfCompiler { program, .. } = move c
+    let hull = program.find_hull(final_density)
+    program.mark_banded()
+    WorldGen {
+        seed: seed, settings: settings, blocks: blocks, program: program, random: random, aquifer_random: aquifer_random,
+        aquifers: aquifers, final_density: final_density, hull: hull, keeps: keeps, spawn_samplers: spawn_samplers, chunk_surface: chunk_surface, biomes: biomes, source: source, climate: climate,
+        biome_info: info, biome_noises: BiomeNoises.new(), zoom_seed: biome_zoom_seed(seed), special: special, rules: rule_program,
+        surface: surface, bands: bands, carvers: carvers, carver_seeds: carver_seeds(seed, most), skips_caves: skips_caves, sines: SineTable.new(),
+        lava_below: if sea < -54 { sea } else { -54 },
+    }
+}
+
+/// `clampToHeightAccessor`: the lowest block and height generated in a level.
+pub fn WorldGen.clamped(g: WorldGen, level_min: i32, level_height: i32) -> (i32, i32) {
+    let min_y = if g.settings.min_y > level_min { g.settings.min_y } else { level_min }
+    let top = g.settings.min_y + g.settings.height
+    let level_top = level_min + level_height
+    (min_y, (if top < level_top { top } else { level_top }) - min_y)
+}
+
+/// How much of a chunk along x is sampled at a time.
+const SLAB: i32 = 2
+
+/// `NoiseChunk`: the noise blocks of a volume, every one worked out.
+fn WorldGen.sample_noise(g: WorldGen, mut w: GenWorker, v: Volume) fails { Thrown } {
+    w.cx.clear()
+    if !g.keeps { w.forget() }
+    if g.aquifers is .Some(s) { g.start_aquifers(s, mut w, v)? }
+    let n = v.size().to_u64()
+    if w.density.len() != n {
+        w.density = Vec.filled(n, 0.0f32)
+        w.noise = Vec.filled(n, 0u16)
+        w.flows = Vec.filled(n, false)
+    }
+    // Above this a hole is always air.
+    let sea = g.settings.sea_level
+    let open = if g.aquifers.is_some() && w.aquifers.skip_above > sea { w.aquifers.skip_above } else { sea }
+    // What's sampled of it: no more than the highest rock and `open`.
+    let short = v
+    let density = std.mem.take(mut w.density)
+    if v.step_x == 1 && v.size_x > SLAB {
+        // Slabs small enough for the processor's caches.
+        w.cx.begin_slabs(v)
+        if v.step_y == 1 && !w.cx.plain && w.cx.beard.is_empty() && g.hull is .Some(hull) {
+            if g.program.hull_top(mut w.cx, hull, v, open)? is .Some(rock) {
+                let need = (if rock > open { rock } else { open }) - v.min_y + 1
+                // Whole cells.
+                need = if need < 16 { 16 } else { (need + 15) & -16 }
+                if need < v.size_y {
+                    short.size_y = need
+                    w.cx.whole = .Some(short)
+                }
+            }
+        }
+        let size = (SLAB * short.size_y * v.size_z).to_u64()
+        let x: i32 = 0
+        while x < v.size_x {
+            let part = short
+            part.min_x = v.block_x(x)
+            part.size_x = if v.size_x - x < SLAB { v.size_x - x } else { SLAB }
+            let from = (x / SLAB).to_u64() * size
+            let end = from + part.size().to_u64()
+            g.program.volume(mut w.cx, g.final_density, mut density.slice_mut(from, end), part)?
+            x += SLAB
+        }
+        w.cx.end_slabs()
+    } else {
+        g.program.volume(mut w.cx, g.final_density, mut density, v)?
+    }
+    w.tops.clear()
+    let all_air = if open < v.min_y { 0 } else { open - v.min_y + 1 }
+    let height = v.size_y.to_u64()
+    let sampled = short.size_y.to_u64()
+    let i: u64 = 0
+    let from: u64 = 0
+    for ix in 0..v.size_x {
+        let x = v.block_x(ix)
+        for iz in 0..v.size_z {
+            let z = v.block_z(iz)
+            let top: i32 = -1
+            if sampled < height {
+                std.slice.fill(mut w.noise.slice_mut(i + sampled, i + height), 0u16)
+                std.slice.fill(mut w.flows.slice_mut(i + sampled, i + height), false)
+            }
+            top = sort_column(density[from..from + sampled], mut w.noise[i..i + sampled])
+            std.slice.fill(mut w.flows[i..i + sampled], false)
+            // The holes a fluid may be in.
+            let deep = if v.step_y == 1 && all_air.to_u64() < sampled { all_air.to_u64() } else { sampled }
+            for iy in 0..deep {
+                if w.noise[i + iy] == NO_BLOCK { continue }
+                let block = g.substance(mut w, x, v.block_y(iy.to_i32()), z, density[from + iy].to_f64())?
+                if block == 0 { continue }
+                w.noise[i + iy] = block
+                w.flows[i + iy] = w.aquifers.flows
+                if iy.to_i32() > top { top = iy.to_i32() }
+            }
+            i += height
+            from += sampled
+            w.tops.push(top)
+        }
+    }
+    w.density = density
+}
+
+/// Rock where a density is above 0 and air elsewhere: answers the place of the highest rock, or -1.
+fn sort_column(density: [f32], mut noise: [u16]) -> i32 {
+    let n = noise.len()
+    let d = density[0..n]
+    for i in 0..n { noise[i] = if d[i] > 0.0 { NO_BLOCK } else { 0 } }
+    while n > 0 && noise[n - 1] == 0 { n -= 1 }
+    n.to_i32() - 1
+}
+
+/// `buildTerrain`: a chunk whose biomes are in gets its blocks and heightmaps, from the noise through
+/// the material rules, cut by the carvers.
+pub fn WorldGen.fill_terrain(g: WorldGen, mut w: GenWorker, mut c: GenChunk) fails { Thrown } {
+    g.build_terrain(mut w, mut c, true)?
+    c.prime_heightmaps(g.blocks)
+}
+
+/// `fill_terrain` without the carvers.
+pub fn WorldGen.fill_surface(g: WorldGen, mut w: GenWorker, mut c: GenChunk) fails { Thrown } {
+    g.build_terrain(mut w, mut c, false)?
+    c.prime_heightmaps(g.blocks)
+}
+
+/// `fill_terrain` for an old chunk made again below zero, whose `upgrading` is set: `missing` are the
+/// columns that had no bedrock, by `z * 16 + x`.
+pub fn WorldGen.fill_below_zero(g: WorldGen, mut w: GenWorker, mut c: GenChunk, missing: [u64; 4]) fails { Thrown } {
+    g.build_terrain(mut w, mut c, true)?
+    c.replace_old_bedrock(g.blocks)
+    c.empty_columns(missing)
+    c.prime_heightmaps(g.blocks)
+}
+
+@overflow(wrap)
+fn WorldGen.build_terrain(g: WorldGen, mut w: GenWorker, mut c: GenChunk, carved: bool) fails { Thrown } {
+    let own = c.generated()
+    let bounds = g.clamped(own.0, own.1)
+    if bounds.1 <= 0 { return }
+    let v = volume_of(16, bounds.1, 16, c.x << 4, bounds.0, c.z << 4, 1, 1, 1)?
+    g.sample_noise(mut w, v)?
+    if carved { g.carve_chunk(mut w, c)? }
+    let any = carved && w.carve.mask.any
+    g.build_chunk(mut w, mut c, v, any)?
+}
+
+/// Fills a chunk with the noise's blocks, rock as stone: the generator without its surface and carvers.
+@overflow(wrap)
+pub fn WorldGen.fill_noise(g: WorldGen, mut w: GenWorker, mut c: GenChunk) fails { Thrown } {
+    let bounds = g.clamped(c.min_y, c.height)
+    if bounds.1 > 0 {
+        let v = volume_of(16, bounds.1, 16, c.x << 4, bounds.0, c.z << 4, 1, 1, 1)?
+        g.sample_noise(mut w, v)?
+        for x in 0i32..16 {
+            for z in 0i32..16 { g.fill_column(mut w, mut c, v, x, z) }
+        }
+    }
+    c.prime_heightmaps(g.blocks)
+}
+
+/// `ChunkTerrainBuilder.fillColumn`.
+fn WorldGen.fill_column(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volume, x: i32, z: i32) {
+    let from = v.index(x, 0, z).to_u64()
+    let y = w.tops[(x * v.size_z + z).to_u64()]
+    while y >= 0 {
+        let block = w.noise[from + y.to_u64()]
+        let block_y = v.min_y + y
+        if block == NO_BLOCK {
+            c.set(x, block_y, z, g.blocks.stone)
+        } else if block != 0 {
+            c.set(x, block_y, z, block)
+            if w.flows[from + y.to_u64()] { c.mark(x, block_y, z) }
+        }
+        y -= 1
+    }
+}
+
+/// `getBaseColumn`: one column's noise blocks from the bottom up, `NO_BLOCK` for rock, and the lowest y.
+pub struct BaseColumn {
+    pub min_y: i32
+    pub blocks: Vec<u16>
+}
+
+pub fn WorldGen.base_column(g: WorldGen, mut w: GenWorker, x: i32, z: i32, level_min: i32, level_height: i32) -> BaseColumn fails { Thrown } {
+    let bounds = g.clamped(level_min, level_height)
+    if bounds.1 <= 0 { return BaseColumn { min_y: bounds.0, blocks: [] } }
+    let v = volume_of(1, bounds.1, 1, x, bounds.0, z, 1, 1, 1)?
+    g.sample_noise(mut w, v)?
+    BaseColumn { min_y: bounds.0, blocks: w.noise.clone() }
+}
+
+/// `getBaseHeight`: the first free y above the column's highest block, or its highest rock if `floor`.
+pub fn BaseColumn.free_height(b: BaseColumn, floor: bool) -> i32 {
+    let i = b.blocks.len()
+    while i > 0 {
+        i -= 1
+        if b.blocks[i] == NO_BLOCK || (!floor && b.blocks[i] != 0) { return b.min_y + i.to_i32() + 1 }
+    }
+    b.min_y
+}

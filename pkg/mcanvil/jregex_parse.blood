@@ -1,0 +1,437 @@
+// Reads a Java pattern into nodes. It keeps to Java's own way of reading, one place at a time
+// with two zeros after the end, because that decides what odd patterns mean and where Java says
+// a bad one goes wrong.
+namespace mcanvil
+
+// What is wrong, and at which character by Java's count.
+priv struct Refused {
+    why: str,
+    at: i64,
+}
+
+// Java read past its own array, which it doesn't call a bad pattern.
+priv struct PastEnd {
+    at: u64,
+    len: u64,
+}
+
+const FLAG_UNIX_LINES: u32 = 1
+const FLAG_ANY_CASE: u32 = 2
+const FLAG_COMMENTS: u32 = 4
+const FLAG_LINES: u32 = 8
+const FLAG_DOT_ALL: u32 = 32
+const FLAG_UNICODE_CASE: u32 = 64
+const FLAG_CANONICAL: u32 = 128
+const FLAG_UNICODE_SETS: u32 = 256
+
+priv struct PatternParser {
+    text: Vec<u32>,
+    len: u64,
+    at: u64,
+    flags: u32,
+    depth: u64,
+    nodes: Vec<Node>,
+    choices: Vec<Vec<i32>>,
+    letters: Vec<u32>,
+    // The last node of what was read last.
+    root: i32,
+    // The set the last escape stood for.
+    escaped: u32,
+    groups: u64,
+    names: std.SecureMap<str, u64>,
+    locals: u64,
+    seen: u64,
+    pairs: bool,
+    refers: bool,
+    // Greedy endless loops that aren't in another.
+    top_loops: Vec<i32>,
+    sets: Vec<SetSpan>,
+    ranges: Vec<CharRange>,
+    known_sets: Vec<KnownSet>,
+    folded: std.Map<u32, u32>,
+    cased: Vec<CasedChar>,
+    work: u64,
+}
+
+fn PatternParser.new(pattern: str) -> PatternParser {
+    let text = without_quoting(code_points(pattern))
+    let len = text.len()
+    text.push(0)
+    text.push(0)
+    let nodes: Vec<Node> = Vec.new()
+    nodes.push(Node { kind: .Accept, next: -1 })
+    nodes.push(Node { kind: .Last, next: ACCEPT })
+    nodes.push(Node { kind: .BehindEnd, next: ACCEPT })
+    PatternParser {
+        text, len, at: 0, flags: 0, depth: 0, nodes, choices: Vec.new(), letters: Vec.new(), root: -1, escaped: 0,
+        groups: 1, names: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bmc pattern name")), locals: 0, seen: 0,
+        pairs: false, refers: false, top_loops: Vec.new(), sets: Vec.new(), ranges: Vec.new(), known_sets: Vec.new(),
+        folded: std.Map.new(), cased: Vec.new(), work: 0,
+    }
+}
+
+priv fn code_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() { out.push(c.to_u64().to_u32()) }
+    out
+}
+
+// Java takes `\Q` and `\E` out before it reads a pattern, and escapes each character between
+// them, so `\Qab\E*` repeats only the `b`.
+priv fn without_quoting(text: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len() + 2)
+    let quoted = false
+    let first = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let next = if i + 1 < text.len() { text[i + 1] } else { 0 }
+        i += 1
+        if quoted {
+            if c == '\\' && next == 'E' {
+                quoted = false
+                i += 1
+                continue
+            }
+            if c >= '0' && c <= '9' {
+                // After a back reference a plain digit would belong to its number.
+                if first {
+                    out.push('\\')
+                    out.push('x')
+                    out.push('3')
+                }
+            } else if c < 128 && !ascii_letter(c) {
+                out.push('\\')
+            }
+            out.push(c)
+            first = false
+        } else if c == '\\' && next == 'Q' {
+            quoted = true
+            first = true
+            i += 1
+        } else {
+            out.push(c)
+            if c == '\\' && i < text.len() {
+                out.push(next)
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn ascii_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn ascii_space(c: u32) -> bool { (c >= 9 && c <= 13) || c == ' ' }
+priv fn ascii_lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn ascii_upper(c: u32) -> u32 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+/// Whether Java takes `c` for one it needs two places for, which a half of one is too.
+priv fn paired(c: u32) -> bool { c >= 0x10000 || (c >= 0xd800 && c <= 0xdfff) }
+
+priv fn refused(p: PatternParser, move why: str) -> Refused { Refused { why, at: p.at.to_i64() - 1 } }
+
+priv fn has_flag(p: PatternParser, flag: u32) -> bool { p.flags & flag != 0 }
+
+priv fn char_of(p: PatternParser, i: u64) -> u32 fails { PastEnd } {
+    if i >= p.text.len() { fail PastEnd { at: i, len: p.text.len() } }
+    p.text[i]
+}
+
+priv fn line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+// With the flag `x`, goes past white space and comments that start at the next character.
+priv fn skip_blank(mut p: PatternParser) fails { PastEnd } {
+    if !has_flag(p, FLAG_COMMENTS) { return }
+    loop {
+        let c = char_of(p, p.at)?
+        if ascii_space(c) {
+            p.at += 1
+        } else if c == '#' {
+            p.at += 1
+            loop {
+                let d = char_of(p, p.at)?
+                if d == 0 || (if has_flag(p, FLAG_UNIX_LINES) { d == 10 } else { line_end(d) }) { break }
+                p.at += 1
+            }
+            if p.text[p.at] == 0 {
+                if p.at > p.len { p.at = p.len }
+                return
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn peek(mut p: PatternParser) -> u32 fails { PastEnd } {
+    skip_blank(mut p)?
+    char_of(p, p.at)?
+}
+
+priv fn read(mut p: PatternParser) -> u32 fails { PastEnd } {
+    skip_blank(mut p)?
+    let c = char_of(p, p.at)?
+    p.at += 1
+    c
+}
+
+priv fn step(mut p: PatternParser) -> u32 fails { PastEnd } {
+    p.at += 1
+    peek(mut p)?
+}
+
+// The next character but one, and past it: what follows a backslash.
+priv fn skip_two(mut p: PatternParser) -> u32 fails { PastEnd } {
+    let c = char_of(p, p.at + 1)?
+    p.at += 2
+    c
+}
+
+priv fn add_node(mut p: PatternParser, kind: NodeKind) -> i32 {
+    p.nodes.push(Node { kind, next: ACCEPT })
+    p.nodes.len().to_i32() - 1
+}
+
+priv fn link(mut p: PatternParser, from: i32, to: i32) { p.nodes[from.to_u64()].next = to }
+
+priv fn set_node(mut p: PatternParser, set: u32) -> i32 {
+    if !p.sets[set.to_u64()].basic { p.pairs = true }
+    add_node(mut p, .One(set))
+}
+
+priv fn parse_whole(mut p: PatternParser) -> i32 fails { Refused, PastEnd } {
+    for i in 0..p.len { if paired(p.text[i]) { p.pairs = true } }
+    let start = parse_either(mut p, LAST)?
+    if p.at != p.len {
+        if peek(mut p)? == ')' { fail refused(p, "Unmatched closing ')'") }
+        if p.at == p.len + 1 && p.text[p.len - 1] == '\\' { fail refused(p, "Unescaped trailing backslash") }
+        fail refused(p, "Unexpected internal error")
+    }
+    // Where a group's text decides, the same place may lead somewhere the next time.
+    if !p.refers {
+        for at in p.top_loops {
+            let kind = p.nodes[at.to_u64()].kind
+            if kind is .Loop { body, turns, start: begun, least, most, lazy, .. } {
+                p.nodes[at.to_u64()].kind = .Loop { body, turns, start: begun, least, most, lazy, seen: p.seen.to_i32() }
+                p.seen += 1
+            }
+        }
+    }
+    start
+}
+
+priv fn parse_either(mut p: PatternParser, end: i32) -> i32 fails { Refused, PastEnd } {
+    p.depth += 1
+    if p.depth > DEEPEST { fail refused(p, "Too many nested groups") }
+    let before: i32 = -1
+    let first_tail: i32 = -1
+    let join: i32 = -1
+    let branch: i32 = -1
+    let list: u64 = 0
+    loop {
+        let node = parse_sequence(mut p, end)?
+        let tail = p.root
+        if before == -1 {
+            before = node
+            first_tail = tail
+        } else {
+            if join == -1 {
+                join = add_node(mut p, .Join)
+                link(mut p, join, end)
+            }
+            if node == end { node = -1 } else { link(mut p, tail, join) }
+            if branch == -1 {
+                if before == end { before = -1 } else { link(mut p, first_tail, join) }
+                list = p.choices.len()
+                p.choices.push([before, node])
+                branch = add_node(mut p, .Branch { list, join })
+                before = branch
+            } else {
+                p.choices[list].push(node)
+            }
+        }
+        if peek(mut p)? != '|' {
+            p.depth -= 1
+            return before
+        }
+        let _ = step(mut p)?
+    }
+}
+
+priv fn parse_sequence(mut p: PatternParser, end: i32) -> i32 fails { Refused, PastEnd } {
+    let head: i32 = -1
+    let tail: i32 = -1
+    loop {
+        let c = peek(mut p)?
+        if c == ')' || c == '|' || (c == 0 && p.at >= p.len) { break }
+        if c == '(' {
+            let group = parse_group(mut p)?
+            if group == -1 { continue }
+            if head == -1 { head = group } else { link(mut p, tail, group) }
+            tail = p.root
+            continue
+        }
+        let node = parse_piece(mut p, c)?
+        node = parse_repeat(mut p, node)?
+        if head == -1 { head = node } else { link(mut p, tail, node) }
+        tail = node
+    }
+    if head == -1 { return end }
+    link(mut p, tail, end)
+    p.root = tail
+    head
+}
+
+// One thing that can be repeated and is no group; `c` is its first character.
+priv fn parse_piece(mut p: PatternParser, c: u32) -> i32 fails { Refused, PastEnd } {
+    if c == '[' {
+        let set = parse_set(mut p, true)?
+        return set_node(mut p, set)
+    }
+    if c == '\\' {
+        let d = char_of(p, p.at + 1)?
+        if d == 'p' || d == 'P' {
+            let set = parse_family(mut p)?
+            return set_node(mut p, set)
+        }
+        return parse_letters(mut p)?
+    }
+    if !(c == '$' || c == '^' || c == '.' || c == '*' || c == '+' || c == '?') { return parse_letters(mut p)? }
+    let _ = step(mut p)?
+    if c == '$' {
+        let lines = has_flag(p, FLAG_LINES)
+        return add_node(mut p, if has_flag(p, FLAG_UNIX_LINES) { .UnixDollar(lines) } else { .Dollar(lines) })
+    }
+    if c == '^' {
+        return add_node(mut p, if !has_flag(p, FLAG_LINES) { .Begin } else if has_flag(p, FLAG_UNIX_LINES) { .UnixLineBegin } else { .LineBegin })
+    }
+    if c == '.' {
+        let set = if has_flag(p, FLAG_DOT_ALL) {
+            known_set(mut p, .Anything)
+        } else if has_flag(p, FLAG_UNIX_LINES) {
+            known_set(mut p, .UnixDot)
+        } else {
+            known_set(mut p, .Dot)
+        }
+        return set_node(mut p, set)
+    }
+    let mark: str = ""
+    mark.push_scalar(c)
+    fail refused(p, "Dangling meta character '${mark}'")
+}
+
+// A run of plain characters, all but the last where that is repeated, or one escape.
+priv fn parse_letters(mut p: PatternParser) -> i32 fails { Refused, PastEnd } {
+    let found: Vec<u32> = Vec.new()
+    let before: u64 = 0
+    let c = peek(mut p)?
+    loop {
+        if c == '*' || c == '+' || c == '?' || c == '{' {
+            if found.len() > 1 {
+                p.at = before
+                found.truncate(found.len() - 1)
+            }
+            break
+        }
+        if c == '$' || c == '(' || c == ')' || c == '.' || c == '[' || c == '^' || c == '|' { break }
+        if c == 0 && p.at >= p.len { break }
+        if c == '\\' {
+            let d = char_of(p, p.at + 1)?
+            if d == 'p' || d == 'P' { break }
+            before = p.at
+            match parse_escape(mut p, .Outside(found.len() == 0))? {
+                .Letter(e) => {
+                    found.push(e)
+                    c = peek(mut p)?
+                    continue
+                },
+                .Other => {
+                    if found.len() == 0 { return p.root }
+                    p.at = before
+                    break
+                },
+            }
+        }
+        before = p.at
+        found.push(c)
+        c = step(mut p)?
+    }
+    if found.len() == 1 {
+        let set = single_set(mut p, found[0])
+        return set_node(mut p, set)
+    }
+    let at = p.letters.len()
+    let fold = folding(p)
+    for l in found {
+        let kept = match fold {
+            .Exact => l,
+            .Ascii => ascii_lower(l),
+            .Unicode => fold_char(mut p, l),
+        }
+        p.letters.push(kept)
+    }
+    add_node(mut p, .Slice { at, len: found.len().to_i32(), fold })
+}
+
+priv fn folding(p: PatternParser) -> Folding {
+    if !has_flag(p, FLAG_ANY_CASE) { return .Exact }
+    if has_flag(p, FLAG_UNICODE_CASE) { .Unicode } else { .Ascii }
+}
+
+priv fn how_many(mut p: PatternParser) -> HowMany fails { PastEnd } {
+    let c = step(mut p)?
+    if c != '?' && c != '+' { return .Greedy }
+    let _ = step(mut p)?
+    if c == '?' { .Lazy } else { .Possessive }
+}
+
+priv fn endless(mut p: PatternParser, atom: i32, least: i32) -> i32 fails { PastEnd } {
+    let how = how_many(mut p)?
+    if how is .Greedy && p.nodes[atom.to_u64()].kind is .One(set) { return add_node(mut p, .Run { set, least }) }
+    add_node(mut p, .Curly(Repeat { atom, least, most: std.i32.MAX, how }))
+}
+
+// One more digit, or none where the number is too big for an `int`.
+priv fn more_digits(n: i64, c: u32) -> Option<i64> {
+    let out = n * 10 + (c - '0').to_i64()
+    if out > std.i32.MAX.to_i64() { .None } else { .Some(out) }
+}
+
+// `atom` as often as what follows says.
+priv fn parse_repeat(mut p: PatternParser, atom: i32) -> i32 fails { Refused, PastEnd } {
+    let c = peek(mut p)?
+    if c == '*' { return endless(mut p, atom, 0)? }
+    if c == '+' { return endless(mut p, atom, 1)? }
+    if c == '?' {
+        let how = how_many(mut p)?
+        return add_node(mut p, .Maybe { atom, how })
+    }
+    if c != '{' { return atom }
+    c = skip_two(mut p)?
+    if !ascii_digit(c) { fail refused(p, "Illegal repetition") }
+    let least: i64 = 0
+    while ascii_digit(c) {
+        least = more_digits(least, c) ?? { fail refused(p, "Illegal repetition range") }
+        c = read(mut p)?
+    }
+    let most = least
+    if c == ',' {
+        c = read(mut p)?
+        if c == '}' {
+            p.at -= 1
+            return endless(mut p, atom, least.to_i32())?
+        }
+        most = 0
+        while ascii_digit(c) {
+            most = more_digits(most, c) ?? { fail refused(p, "Illegal repetition range") }
+            c = read(mut p)?
+        }
+    }
+    if c != '}' { fail refused(p, "Unclosed counted closure") }
+    if most < least { fail refused(p, "Illegal repetition range") }
+    p.at -= 1
+    let how = how_many(mut p)?
+    if least == 0 && most == 1 { return add_node(mut p, .Maybe { atom, how }) }
+    add_node(mut p, .Curly(Repeat { atom, least: least.to_i32(), most: most.to_i32(), how }))
+}

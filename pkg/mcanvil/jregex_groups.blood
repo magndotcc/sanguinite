@@ -1,0 +1,180 @@
+// The groups of a Java pattern: plain, named, looking around, atomic, and with flags.
+namespace mcanvil
+
+@derive(Copy)
+priv struct GroupEnds {
+    head: i32,
+    tail: i32,
+}
+
+priv fn new_group(mut p: PatternParser, captures: bool) -> GroupEnds {
+    let local = p.locals
+    p.locals += 1
+    let group: u64 = 0
+    if captures {
+        group = p.groups * 2
+        p.groups += 1
+    }
+    let head = add_node(mut p, .GroupHead(local))
+    let tail = add_node(mut p, .GroupTail { local, group })
+    GroupEnds { head, tail }
+}
+
+// Reads what is in the group up to its end.
+priv fn fill_group(mut p: PatternParser, g: GroupEnds) fails { Refused, PastEnd } {
+    let inside = parse_either(mut p, g.tail)?
+    link(mut p, g.head, inside)
+}
+
+priv fn is_name_char(c: u32) -> bool { ascii_letter(c) || ascii_digit(c) }
+
+/// A group's name up to its `>`; `first` is its first character.
+priv fn group_name(mut p: PatternParser, first: u32) -> str fails { Refused, PastEnd } {
+    if !ascii_letter(first) { fail refused(p, "capturing group name does not start with a Latin letter") }
+    let name: str = ""
+    let c = first
+    while is_name_char(c) {
+        name.push_scalar(c)
+        c = read(mut p)?
+    }
+    if c != '>' { fail refused(p, "named capturing group is missing trailing '>'") }
+    name
+}
+
+// Turns on, or off after a `-`, the flags that follow.
+priv fn parse_flags(mut p: PatternParser) fails { PastEnd } {
+    let on = true
+    let c = peek(mut p)?
+    loop {
+        let flag = if c == 'i' { FLAG_ANY_CASE } else if c == 'm' { FLAG_LINES } else if c == 's' { FLAG_DOT_ALL }
+            else if c == 'd' { FLAG_UNIX_LINES } else if c == 'u' { FLAG_UNICODE_CASE } else if c == 'c' { FLAG_CANONICAL }
+            else if c == 'x' { FLAG_COMMENTS } else if c == 'U' { FLAG_UNICODE_SETS | FLAG_UNICODE_CASE } else { 0 }
+        if c == '-' && on {
+            on = false
+        } else if flag == 0 {
+            return
+        } else if on {
+            p.flags |= flag
+        } else {
+            p.flags &= flag ^ 0xffff_ffff
+        }
+        c = step(mut p)?
+    }
+}
+
+// A group and how often it is repeated; `p.root` is then its last node. -1 for only flags.
+priv fn parse_group(mut p: PatternParser) -> i32 fails { Refused, PastEnd } {
+    let flags = p.flags
+    let loops = p.top_loops.len()
+    let captures = false
+    p.root = -1
+    let g = GroupEnds { head: -1, tail: -1 }
+    if step(mut p)? == '?' {
+        let c = skip_two(mut p)?
+        if c == ':' {
+            g = new_group(mut p, false)
+            fill_group(mut p, g)?
+        } else if c == '=' || c == '!' {
+            g = new_group(mut p, false)
+            fill_group(mut p, g)?
+            let node = add_node(mut p, .Ahead { cond: g.head, wanted: c == '=' })
+            g = GroupEnds { head: node, tail: node }
+        } else if c == '>' {
+            g = new_group(mut p, false)
+            fill_group(mut p, g)?
+            let node = add_node(mut p, .Maybe { atom: g.head, how: .Atomic })
+            g = GroupEnds { head: node, tail: node }
+        } else if c == '$' || c == '@' {
+            fail refused(p, "Unknown group type")
+        } else if c == '<' {
+            let d = read(mut p)?
+            if d == '=' || d == '!' {
+                let node = parse_behind(mut p, d == '=')?
+                g = GroupEnds { head: node, tail: node }
+                p.top_loops.truncate(std.num.min(loops, p.top_loops.len()))
+            } else {
+                let name = group_name(mut p, d)?
+                if p.names.contains(name) { fail refused(p, "Named capturing group <${name}> is already defined") }
+                captures = true
+                g = new_group(mut p, true)
+                p.names.insert(name, p.groups - 1)
+                fill_group(mut p, g)?
+            }
+        } else {
+            p.at -= 1
+            parse_flags(mut p)?
+            let d = read(mut p)?
+            if d == ')' { return -1 }
+            if d != ':' { fail refused(p, "Unknown inline modifier") }
+            g = new_group(mut p, false)
+            fill_group(mut p, g)?
+        }
+    } else {
+        captures = true
+        g = new_group(mut p, true)
+        fill_group(mut p, g)?
+    }
+    if read(mut p)? != ')' { fail refused(p, "Unclosed group") }
+    p.flags = flags
+    repeat_group(mut p, g, captures, loops)?
+}
+
+priv fn parse_behind(mut p: PatternParser, wanted: bool) -> i32 fails { Refused, PastEnd } {
+    let from = p.at
+    let g = new_group(mut p, false)
+    fill_group(mut p, g)?
+    link(mut p, g.tail, BEHIND_END)
+    let info = Lengths.new()
+    let _ = study(p.nodes, p.choices, g.head, mut info)
+    if !info.known { fail refused(p, "Look-behind group does not have an obvious maximum length") }
+    let pairs = false
+    for i in from..std.num.max(p.len, from) { pairs = pairs || paired(p.text[i]) }
+    add_node(mut p, .Behind { cond: g.head, most: info.most, least: info.least, wanted, pairs })
+}
+
+priv fn repeat_group(mut p: PatternParser, g: GroupEnds, captures: bool, loops: u64) -> i32 fails { Refused, PastEnd } {
+    let node = parse_repeat(mut p, g.head)?
+    if node == g.head {
+        p.root = g.tail
+        return node
+    }
+    p.root = node
+    if g.head == g.tail { return node }
+    p.top_loops.truncate(std.num.min(loops, p.top_loops.len()))
+    let kind = p.nodes[node.to_u64()].kind
+    if kind is .Maybe { how, .. } {
+        if how is .Possessive { return node }
+        // The group or nothing is a choice, so what is inside can still match in another way.
+        let join = add_node(mut p, .Join)
+        link(mut p, g.tail, join)
+        let list = p.choices.len()
+        p.choices.push(if how is .Greedy { [g.head, -1] } else { [-1, g.head] })
+        p.root = join
+        return add_node(mut p, .Branch { list, join })
+    }
+    let c = match kind {
+        .Curly(c) => c,
+        _ => fail refused(p, "Internal logic error"),
+    }
+    if c.how is .Possessive { return node }
+    let spot = match p.nodes[g.tail.to_u64()].kind {
+        .GroupTail { local, group } => (local, group),
+        _ => fail refused(p, "Internal logic error"),
+    }
+    let info = Lengths.new()
+    if study(p.nodes, p.choices, g.head, mut info) {
+        // Every turn can match in one way only.
+        let atom = p.nodes[g.head.to_u64()].next
+        let out = add_node(mut p, .GroupCurly { loop_of: Repeat { atom, least: c.least, most: c.most, how: c.how }, local: spot.0, group: if captures { spot.1 } else { 0 } })
+        p.root = out
+        return out
+    }
+    let turns = p.locals
+    p.locals += 1
+    let around = add_node(mut p, .Loop { body: g.head, turns, start: spot.0, least: c.least, most: c.most, seen: -1, lazy: c.how is .Lazy })
+    if c.how is .Greedy && c.most == std.i32.MAX { p.top_loops.push(around) }
+    let start = add_node(mut p, .LoopStart(around))
+    link(mut p, g.tail, around)
+    p.root = around
+    start
+}

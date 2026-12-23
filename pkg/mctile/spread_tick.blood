@@ -1,0 +1,373 @@
+// Ported from Calcite (MIT)
+// Sculk catalysts: the charge a death leaves wanders over the blocks and turns them to sculk (`SculkSpreader`).
+namespace mctile
+
+const GROWTH_COST: i32 = 10
+const NO_GROWTH_NEAR: i32 = 4
+const CHARGE_DECAY: i32 = 10
+const MORE_DECAY: i32 = 5
+const MAX_CHARGE: i32 = 1000
+
+const SIDE_NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+/// Whose rules hold for a block (`SculkBehaviour`).
+@derive(Copy, Eq)
+enum Rules {
+    Plain
+    Sculk
+    Vein
+}
+
+/// What spreads: the level, and the facts of its blocks.
+fn rules_of(t: Tiles, state: u32) -> Rules {
+    let m = t.facts.marks_of(state)
+    if (m & IS_SCULK) != 0 { .Sculk } else if (m & IS_VEIN) != 0 { .Vein } else { .Plain }
+}
+
+/// Blocks change with the block entities in place.
+fn put_block<L: Level>(mut l: L, mut t: Tiles, p: Pos, state: u32) { let _ = tell_state(mut l, mut t, p, state, 3) }
+
+fn Tiles.lend_cursors(mut t: Tiles, i: u32) -> Vec<Cursor> {
+    let data = std.mem.take(mut t.cells[i.to_u64()].e.data)
+    if move data is .Catalyst(list) { return list }
+    []
+}
+
+/// Somebody with so much experience died within 8 blocks of the catalyst here, at `at`
+/// (`CatalystListener.handleGameEvent`). `charge` is 0 for one that drops none.
+@overflow(wrap)
+pub fn feed_catalyst<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, at: Vec3, charge: i32) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) {
+        if spare.cells[i.to_u64()].e.kind == .SculkCatalyst {
+            let list = spare.lend_cursors(i)
+            let left = charge
+            while left > 0 && list.len() < MAX_CURSORS {
+                let part = if left < MAX_CHARGE { left } else { MAX_CHARGE }
+                list.push(Cursor { pos: block_of(Vec3 { y: at.y + 0.5, ..at }), charge: part })
+                left -= part
+            }
+            spare.cells[i.to_u64()].e.data = .Catalyst(move list)
+            spare.wake(i)
+            let state = spare.cells[i.to_u64()].e.state
+            put_block(mut l, mut spare, p, with_flag(d, state, "bloom", true))
+            Level.schedule(mut l, p, spare.facts.block_of(state), 8)
+            Level.particles(mut l, "sculk_soul", Vec3 { x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 1.15, z: p.z.to_f64() + 0.5 }, 2, Vec3 { x: 0.2, y: 0.0, z: 0.2 }, 0.0)
+            Level.sound(mut l, p.middle(), "block.sculk_catalyst.bloom", 2.0f32, 0.6f32 + next_float(mut l) * 0.4f32)
+        }
+    }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+impl mccoll.OpenKey for Pos {
+    fn mix(k: Pos) -> u64 { mccoll.mix_i32(k.y.wrapping_add(k.z.wrapping_mul(31)).wrapping_mul(31).wrapping_add(k.x)) }
+    fn is_vacant(k: Pos) -> bool { k.x == -2147483648 && k.y == -2147483648 && k.z == -2147483648 }
+    fn vacant() -> Pos { Pos { x: -2147483648, y: -2147483648, z: -2147483648 } }
+}
+
+/// `SculkSpreader.updateCursors`.
+@overflow(wrap)
+fn tick_catalyst<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let p = t.cells[i.to_u64()].e.pos
+    let list = t.lend_cursors(i)
+    let kept: Vec<Cursor> = []
+    // Which of `kept` stands for each place, and how much charge there is.
+    let places: Vec<(Pos, u64)> = []
+    let charges: mccoll.OpenMap<Pos, i32> = mccoll.OpenMap.new()
+    for old in list {
+        let c = old
+        if (c.pos.x.to_i64() - p.x.to_i64()).abs() > 1024 || (c.pos.y.to_i64() - p.y.to_i64()).abs() > 1024 || (c.pos.z.to_i64() - p.z.to_i64()).abs() > 1024 { continue }
+        move_cursor(mut l, d, mut t, mut c, p)
+        if c.charge <= 0 {
+            Level.level_event(mut l, 3006, c.pos, 0)
+            continue
+        }
+        let sum = charges.get_cloned(c.pos) ?? 0
+        let _ = charges.insert(c.pos, sum + c.charge)
+        let at: Option<u64> = .None
+        for k in 0..places.len() { if places[k].0 == c.pos { at = .Some(k) } }
+        let .Some(k) = at else {
+            places.push((c.pos, kept.len()))
+            kept.push(c)
+            continue
+        }
+        let first = places[k].1
+        if c.charge + kept[first].charge <= MAX_CHARGE {
+            kept[first].charge += c.charge
+            if c.update_delay < kept[first].update_delay { kept[first].update_delay = c.update_delay }
+        } else {
+            if c.charge < kept[first].charge { places[k].1 = kept.len() }
+            kept.push(c)
+        }
+    }
+    let walk = charges.cursor()
+    while charges.advance(mut walk) {
+        let (at, charge) = (charges.keys[walk.at], charges.vals[walk.at])
+        for x in places {
+            if x.0 != at || charge <= 0 { continue }
+            let faces = kept[x.1].facings ?? continue
+            let souls = (log1p(charge.to_f64()) / 2.3f32.to_f64()).to_i32() + 1
+            Level.level_event(mut l, 3006, at, (souls << 6) + faces.to_i32())
+        }
+    }
+    let rests = kept.is_empty()
+    if t.holds(i, p) { t.cells[i.to_u64()].e.data = .Catalyst(move kept) }
+    rests
+}
+
+/// `ChargeCursor.update`.
+@overflow(wrap)
+fn move_cursor<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, mut c: Cursor, origin: Pos) {
+    if c.charge <= 0 || !Level.ticking(l, origin) { return }
+    if c.update_delay > 0 {
+        c.update_delay -= 1
+        return
+    }
+    let state = Level.state(l, c.pos)
+    let rules = rules_of(t, state)
+    if spread_veins(mut l, d, mut t, c, state, rules) {
+        if rules != .Sculk {
+            state = Level.state(l, c.pos)
+            rules = rules_of(t, state)
+        }
+        sound_at(mut l, c.pos, "block.sculk.spread")
+    }
+    c.charge = use_charge(mut l, d, mut t, c, origin, rules)
+    if c.charge <= 0 {
+        if rules == .Vein { discharge(mut l, d, mut t, state, c.pos) }
+        return
+    }
+    if next_place(mut l, d, t, c.pos) is .Some(to) {
+        if rules == .Vein { discharge(mut l, d, mut t, state, c.pos) }
+        c.pos = to
+        state = Level.state(l, to)
+    }
+    match rules_of(t, state) {
+        .Plain => {},
+        .Sculk => c.facings = .Some(0),
+        .Vein => c.facings = .Some(faces_of(d, state)),
+    }
+    c.decay_delay = if rules != .Plain { 1 } else if c.decay_delay > 1 { c.decay_delay - 1 } else { 0 }
+    c.update_delay = 1
+}
+
+fn has_face(d: mcdata.Dataset, state: u32, dir: u8) -> bool { is_on(d, state, SIDE_NAMES[dir.to_u64()]) }
+
+fn faces_of(d: mcdata.Dataset, state: u32) -> u8 {
+    let bits: u8 = 0
+    for dir in 0u8..6 { if has_face(d, state, dir) { bits |= 1u8 << dir } }
+    bits
+}
+
+/// `MultifaceBlock.canAttachTo` the block beside `p` in direction `dir`.
+fn can_cling<L: Level>(l: L, d: mcdata.Dataset, p: Pos, dir: u8) -> bool {
+    let state = Level.state(l, p.step(dir, 1))
+    mcdata.state_is_face_sturdy(d, state, opposite(dir), mcdata.SUPPORT_FULL) || Level.full_block(l, p.step(dir, 1), state)
+}
+
+/// `attemptSpreadVein`.
+fn spread_veins<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, c: Cursor, state: u32, rules: Rules) -> bool {
+    if rules != .Plain { return spread_all(mut l, d, mut t, state, c.pos, false) }
+    let faces = c.facings ?? return spread_all(mut l, d, mut t, state, c.pos, true)
+    if faces == 0 { return spread_all(mut l, d, mut t, state, c.pos, false) }
+    if !mcdata.state_is_air(d, state) && !is_water_source(d, state) { return false }
+    // `SculkVeinBlock.regrow`.
+    let new = vein_state(d)
+    let any = false
+    for dir in 0u8..6 {
+        if (faces >> dir) & 1 == 1 && can_cling(l, d, c.pos, dir) {
+            new = with_flag(d, new, SIDE_NAMES[dir.to_u64()], true)
+            any = true
+        }
+    }
+    if !any { return false }
+    if mcdata.state_fluid(d, state).id != 0 { new = with_flag(d, new, "waterlogged", true) }
+    put_block(mut l, mut t, c.pos, new)
+    true
+}
+
+fn block_default(d: mcdata.Dataset, name: str) -> u32 { if mcdata.block_find(d, name) is .Some(b) { mcdata.block_default_state(d, b) } else { 0 } }
+
+fn vein_state(d: mcdata.Dataset) -> u32 { block_default(d, "minecraft:sculk_vein") }
+
+/// `MultifaceSpreader.spreadAll` with the rules of sculk veins, `same` in the same place only: whether any face was added.
+fn spread_all<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, state: u32, p: Pos, same: bool) -> bool {
+    let any = false
+    let vein = rules_of(t, state) == .Vein
+    for face in 0u8..6 {
+        if vein && !has_face(d, state, face) { continue }
+        for dir in 0u8..6 {
+            if dir / 2 == face / 2 || vein && has_face(d, state, dir) { continue }
+            let to = p
+            let on = dir
+            if !vein_fits(l, d, t, p, to, on) {
+                if same { continue }
+                to = p.step(dir, 1)
+                on = face
+                if !vein_fits(l, d, t, p, to, on) {
+                    to = to.step(face, 1)
+                    on = opposite(dir)
+                    if !vein_fits(l, d, t, p, to, on) { continue }
+                }
+            }
+            let old = Level.state(l, to)
+            let new = if rules_of(t, old) == .Vein { old } else { with_flag(d, vein_state(d), "waterlogged", is_water_source(d, old)) }
+            if tell_state(mut l, mut t, to, with_flag(d, new, SIDE_NAMES[on.to_u64()], true), 2) { any = true }
+        }
+    }
+    any
+}
+
+/// `SculkVeinSpreaderConfig.canSpreadInto`.
+@overflow(wrap)
+fn vein_fits<L: Level>(l: L, d: mcdata.Dataset, t: Tiles, from: Pos, p: Pos, dir: u8) -> bool {
+    let old = Level.state(l, p)
+    let against = t.facts.marks_of(Level.state(l, p.step(dir, 1)))
+    if (against & (IS_SCULK | NO_VEINS)) != 0 { return false }
+    if (from.x - p.x).abs() + (from.y - p.y).abs() + (from.z - p.z).abs() == 2 {
+        if mcdata.state_is_face_sturdy(d, Level.state(l, from.step(opposite(dir), 1)), dir, mcdata.SUPPORT_FULL) { return false }
+    }
+    let marks = t.facts.marks_of(old)
+    if mcdata.state_fluid(d, old).id != 0 && !is_water_source(d, old) || (marks & FIRE) != 0 { return false }
+    let is_vein = (marks & IS_VEIN) != 0
+    if !mcdata.state_is_replaceable(d, old) && !mcdata.state_is_air(d, old) && !is_vein && !((marks & IS_WATER) != 0 && is_water_source(d, old)) { return false }
+    !(is_vein && has_face(d, old, dir)) && can_cling(l, d, p, dir)
+}
+
+/// `attemptUseCharge`: the charge left.
+@overflow(wrap)
+fn use_charge<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, c: Cursor, origin: Pos, rules: Rules) -> i32 {
+    match rules {
+        .Plain => if c.decay_delay > 0 { c.charge } else { 0 },
+        .Vein => {
+            if vein_makes_sculk(mut l, d, mut t, c.pos) { return c.charge - 1 }
+            if next_int(mut l, CHARGE_DECAY) == 0 { (c.charge.to_f32() * 0.5f32).floor().to_i32() } else { c.charge }
+        },
+        .Sculk => use_charge_on_sculk(mut l, d, mut t, c, origin),
+    }
+}
+
+/// `SculkBlock.attemptUseCharge`.
+@overflow(wrap)
+fn use_charge_on_sculk<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, c: Cursor, origin: Pos) -> i32 {
+    if c.charge == 0 || next_int(mut l, CHARGE_DECAY) != 0 { return c.charge }
+    let far = c.pos.square_to(origin)
+    let near = far < (NO_GROWTH_NEAR * NO_GROWTH_NEAR).to_f64()
+    if !near && has_growth_room(l, d, t, c.pos) {
+        if next_int(mut l, GROWTH_COST) < c.charge {
+            let up = c.pos.step(UP, 1)
+            let shrieker = next_int(mut l, 11) == 0
+            let new = block_default(d, if shrieker { "minecraft:sculk_shrieker" } else { "minecraft:sculk_sensor" })
+            if mcdata.state_fluid(d, Level.state(l, up)).id != 0 { new = with_flag(d, new, "waterlogged", true) }
+            put_block(mut l, mut t, up, new)
+            sound_at(mut l, c.pos, if shrieker { "block.sculk_shrieker.place" } else { "block.sculk_sensor.place" })
+        }
+        return if c.charge > GROWTH_COST { c.charge - GROWTH_COST } else { 0 }
+    }
+    if next_int(mut l, MORE_DECAY) != 0 { return c.charge }
+    if near { return c.charge - 1 }
+    let beyond = far.sqrt().to_f32() - NO_GROWTH_NEAR.to_f32()
+    let part = beyond * beyond / 400.0f32
+    let lost = (c.charge.to_f32() * (if part < 1.0f32 { part } else { 1.0f32 }) * 0.5f32).to_i32()
+    c.charge - (if lost > 1 { lost } else { 1 })
+}
+
+/// `canPlaceGrowth`.
+@overflow(wrap)
+fn has_growth_room<L: Level>(l: L, d: mcdata.Dataset, t: Tiles, p: Pos) -> bool {
+    let above = Level.state(l, p.step(UP, 1))
+    if !mcdata.state_is_air(d, above) && !((t.facts.marks_of(above) & IS_WATER) != 0 && is_water_source(d, above)) { return false }
+    let near = 0i32
+    for y in 0i32..3 {
+        for z in -4i32..5 {
+            for x in -4i32..5 {
+                if (t.facts.marks_of(Level.state(l, p.plus(x, y, z))) & STOPS_GROWTH) != 0 {
+                    near += 1
+                    if near > 2 { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// `SculkVeinBlock.attemptPlaceSculk`.
+fn vein_makes_sculk<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, p: Pos) -> bool {
+    let state = Level.state(l, p)
+    let order = shuffled(mut l, 6)
+    for k in 0..6u64 {
+        let dir = order[k]
+        if !has_face(d, state, dir) { continue }
+        let to = p.step(dir, 1)
+        let old = Level.state(l, to)
+        if (t.facts.marks_of(old) & TURNS_TO_SCULK) == 0 { continue }
+        let sculk = block_default(d, "minecraft:sculk")
+        put_block(mut l, mut t, to, sculk)
+        Level.lift_entities(mut l, to, old, sculk)
+        sound_at(mut l, to, "block.sculk.spread")
+        let _ = spread_all(mut l, d, mut t, sculk, to, false)
+        for way in 0u8..6 {
+            if way == opposite(dir) { continue }
+            let beside = Level.state(l, to.step(way, 1))
+            if rules_of(t, beside) == .Vein { discharge(mut l, d, mut t, beside, to.step(way, 1)) }
+        }
+        return true
+    }
+    false
+}
+
+/// `SculkVeinBlock.onDischarged`: a vein loses the faces that lie on sculk.
+fn discharge<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, old: u32, p: Pos) {
+    if rules_of(t, old) != .Vein { return }
+    let state = old
+    for dir in 0u8..6 {
+        if has_face(d, state, dir) && rules_of(t, Level.state(l, p.step(dir, 1))) == .Sculk { state = with_flag(d, state, SIDE_NAMES[dir.to_u64()], false) }
+    }
+    if faces_of(d, state) == 0 { state = if mcdata.state_fluid(d, Level.state(l, p)).id == 0 { 0 } else { block_default(d, "minecraft:water") } }
+    put_block(mut l, mut t, p, state)
+}
+
+/// The 18 blocks around one without corners, as x, y, z + 1 in two bits each: x first, then y, then z.
+const NEAR_OFFSETS: [u8; 18] = [1, 4, 5, 6, 9, 16, 17, 18, 20, 22, 24, 25, 26, 33, 36, 37, 38, 41]
+
+/// `getValidMovementPos`: where a charge goes next.
+@overflow(wrap)
+fn next_place<L: Level>(mut l: L, d: mcdata.Dataset, t: Tiles, p: Pos) -> Option<Pos> {
+    let order = shuffled(mut l, 18)
+    let found: Option<Pos> = .None
+    for k in 0..18u64 {
+        let packed = NEAR_OFFSETS[order[k].to_u64()]
+        let dx = (packed & 3).to_i32() - 1
+        let dy = ((packed >> 2) & 3).to_i32() - 1
+        let dz = (packed >> 4).to_i32() - 1
+        let to = p.plus(dx, dy, dz)
+        let state = Level.state(l, to)
+        if rules_of(t, state) == .Plain || !passes(l, d, p, dx, dy, dz) { continue }
+        found = .Some(to)
+        if vein_reaches(l, d, t, state, to) { break }
+    }
+    found
+}
+
+/// `hasSubstrateAccess`.
+fn vein_reaches<L: Level>(l: L, d: mcdata.Dataset, t: Tiles, state: u32, p: Pos) -> bool {
+    if rules_of(t, state) != .Vein { return false }
+    for dir in 0u8..6 { if has_face(d, state, dir) && (t.facts.marks_of(Level.state(l, p.step(dir, 1))) & TURNS_TO_SCULK) != 0 { return true } }
+    false
+}
+
+/// `isMovementUnobstructed`.
+@overflow(wrap)
+fn passes<L: Level>(l: L, d: mcdata.Dataset, p: Pos, dx: i32, dy: i32, dz: i32) -> bool {
+    if dx.abs() + dy.abs() + dz.abs() == 1 { return true }
+    let x = if dx < 0 { 4u8 } else { 5u8 }
+    let y = if dy < 0 { 0u8 } else { 1u8 }
+    let z = if dz < 0 { 2u8 } else { 3u8 }
+    if dx == 0 { return is_open(l, d, p, y) || is_open(l, d, p, z) }
+    is_open(l, d, p, x) || is_open(l, d, p, if dy == 0 { z } else { y })
+}
+
+fn is_open<L: Level>(l: L, d: mcdata.Dataset, p: Pos, dir: u8) -> bool { !mcdata.state_is_face_sturdy(d, Level.state(l, p.step(dir, 1)), opposite(dir), mcdata.SUPPORT_FULL) }
+
+/// `StrictMath.log1p` is near enough here: only the whole part of the result counts.
+fn log1p(v: f64) -> f64 { (1.0 + v).ln() }

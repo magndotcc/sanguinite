@@ -1,0 +1,180 @@
+namespace bmc
+
+/// A setup failure with a message for the console.
+pub struct SetupFailed {
+    pub message: str
+}
+
+/// Configuration packets shared by every joining player, already framed and compressed for the
+/// server's threshold. Encryption is per connection and is the only remaining step.
+pub struct PreparedConfig {
+    /// Brand, server links if any, enabled features.
+    pub opening: Vec<std.bytes.Bytes>
+    /// select_known_packs.
+    pub offer: std.bytes.Bytes
+    /// registry_data without contents, for clients that have the core pack.
+    pub known: Vec<std.bytes.Bytes>
+    /// registry_data with contents; as many as `known`.
+    pub full: Vec<std.bytes.Bytes>
+    /// update_tags.
+    pub tags: std.bytes.Bytes
+}
+
+/// An empty configuration cache for state-machine tests.
+pub fn PreparedConfig.empty() -> PreparedConfig {
+    PreparedConfig { opening: [], offer: std.bytes.Bytes.new(), known: [], full: [], tags: std.bytes.Bytes.new() }
+}
+
+/// Frames one configuration packet for connections that use compression `threshold`.
+pub fn frame_packet(id: i32, payload: [u8], threshold: i32) -> std.bytes.Bytes fails { SetupFailed } {
+    let enc = if threshold >= 0 {
+        mcwire.Encoder.with_compression(threshold.to_u64())
+    } else {
+        mcwire.Encoder.new()
+    }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 16)
+    try {
+        mcwire.Encoder.encode(mut enc, id, payload, mut out)?
+    } catch {
+        _ => fail SetupFailed { message: "failed to frame configuration packet ${id}" },
+    }
+    out
+}
+
+priv fn put_string(mut b: std.bytes.Bytes, s: str) fails { SetupFailed } {
+    try {
+        mcwire.write_string(mut b, s, 32767)?
+    } catch {
+        _ => fail SetupFailed { message: "invalid configuration string" },
+    }
+}
+
+priv fn brand_payload() -> std.bytes.Bytes fails { SetupFailed } {
+    let p = std.bytes.Bytes.with_capacity(48)
+    put_string(mut p, "minecraft:brand")?
+    put_string(mut p, "bmc")?
+    p
+}
+
+priv fn links_payload(url: str) -> std.bytes.Bytes fails { SetupFailed } {
+    let p = std.bytes.Bytes.with_capacity(url.len() + 16)
+    mcwire.write_var_int(mut p, 1)
+    // Either encoded as a bool then known link id; KnownLinkType.BUG_REPORT is id 0.
+    p.push_byte(1)
+    mcwire.write_var_int(mut p, 0)
+    put_string(mut p, url)?
+    p
+}
+
+priv fn features_payload() -> std.bytes.Bytes fails { SetupFailed } {
+    let p = std.bytes.Bytes.with_capacity(32)
+    mcwire.write_var_int(mut p, 1)
+    put_string(mut p, "minecraft:vanilla")?
+    p
+}
+
+priv fn known_packs_payload() -> std.bytes.Bytes fails { SetupFailed } {
+    let p = std.bytes.Bytes.with_capacity(64)
+    mcwire.write_var_int(mut p, 1)
+    put_string(mut p, "minecraft")?
+    put_string(mut p, "core")?
+    put_string(mut p, "26.4.1")?
+    p
+}
+
+priv fn registry_payload(d: mcdata.Dataset, index: u32, include_data: bool) -> std.bytes.Bytes fails { SetupFailed } {
+    let p = std.bytes.Bytes.with_capacity(4096)
+    put_string(mut p, mcdata.synced_registry_name(d, index))?
+    let count = mcdata.synced_entry_count(d, index)
+    mcwire.write_var_int(mut p, count.to_i32())
+    for e in 0..count {
+        put_string(mut p, mcdata.synced_entry_name(d, index, e))?
+        if include_data {
+            match mcdata.synced_entry_nbt(d, index, e) {
+                .Some(nbt) => {
+                    p.push_byte(1)
+                    p.push_bytes(nbt)
+                },
+                .None => p.push_byte(0),
+            }
+        } else {
+            p.push_byte(0)
+        }
+    }
+    p
+}
+
+/// update_tags for `RegistrySynchronization.networkSafeRegistries`: the built-in registries and
+/// the synchronized ones. Tags of world registries stay on the server.
+priv fn tags_payload(d: mcdata.Dataset) -> std.bytes.Bytes fails { SetupFailed } {
+    let total = mcdata.tags_count(d)
+    let groups: i32 = 0
+    let body = std.bytes.Bytes.with_capacity(65_536)
+    let i: u64 = 0
+    while i < total {
+        let reg = mcdata.tag_registry_id(d, i.to_u32())
+        let start = i
+        while i < total && mcdata.tag_registry_id(d, i.to_u32()) == reg { i += 1 }
+        if mcdata.registry_kind(d, reg) == mcdata.REGISTRY_WORLD { continue }
+        groups += 1
+        put_string(mut body, mcdata.registry_name(d, reg))?
+        mcwire.write_var_int(mut body, (i - start).to_i32())
+        for t in start..i {
+            put_string(mut body, mcdata.tag_name(d, t.to_u32()))?
+            let n = mcdata.tag_entry_count(d, t.to_u32())
+            mcwire.write_var_int(mut body, n.to_i32())
+            for k in 0..n {
+                let .Some(id) = mcdata.tag_entry(d, t.to_u32(), k) else { fail SetupFailed { message: "the data file has a broken tag" } }
+                mcwire.write_var_int(mut body, id.to_i32())
+            }
+        }
+    }
+    let p = std.bytes.Bytes.with_capacity(body.len() + 4)
+    mcwire.write_var_int(mut p, groups)
+    p.push_bytes(body)
+    p
+}
+
+/// Builds every configuration packet for the dataset at compression `threshold` (negative
+/// disables compression). `bug_link` is server.properties' bug-report-link if it is an http(s)
+/// URL, else empty.
+pub fn build_config(d: mcdata.Dataset, threshold: i32, bug_link: str) -> PreparedConfig fails { SetupFailed } {
+    let opening: Vec<std.bytes.Bytes> = []
+    opening.push(frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_CUSTOM_PAYLOAD.to_i32(), brand_payload()?, threshold)?)
+    if !bug_link.is_empty() {
+        opening.push(frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_SERVER_LINKS.to_i32(), links_payload(bug_link)?, threshold)?)
+    }
+    opening.push(frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_UPDATE_ENABLED_FEATURES.to_i32(), features_payload()?, threshold)?)
+    let offer = frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_SELECT_KNOWN_PACKS.to_i32(), known_packs_payload()?, threshold)?
+    let known: Vec<std.bytes.Bytes> = []
+    let full: Vec<std.bytes.Bytes> = []
+    let id = mcdata.PACKET_CONFIGURATION_CLIENTBOUND_REGISTRY_DATA.to_i32()
+    for i in 0..mcdata.synced_registries_count(d) {
+        known.push(frame_packet(id, registry_payload(d, i, false)?, threshold)?)
+        full.push(frame_packet(id, registry_payload(d, i, true)?, threshold)?)
+    }
+    let tags = frame_packet(mcdata.PACKET_CONFIGURATION_CLIENTBOUND_UPDATE_TAGS.to_i32(), tags_payload(d)?, threshold)?
+    PreparedConfig { opening, offer, known, full, tags }
+}
+
+/// Whether a server bug-report link is one vanilla accepts (http or https URI).
+pub fn valid_bug_link(url: str) -> bool {
+    if url.is_empty() { return false }
+    if !(url.starts_with("http://") || url.starts_with("https://")) { return false }
+    for ch in url.chars() {
+        if ch <= 32 || ch == 127 { return false }
+    }
+    true
+}
+
+test "small config frames are deterministic" {
+    let d = std.bytes.Bytes.new()
+    mcwire.write_var_int(mut d, 5)
+    let f1 = frame_packet(7, d.view_of(), -1) catch { _ => std.bytes.Bytes.new() }
+    assert f1.view_of()[0] == 2
+    assert f1.view_of()[1] == 7
+    let f2 = frame_packet(7, d.view_of(), 256) catch { _ => std.bytes.Bytes.new() }
+    assert f2.view_of()[0] == 3
+    assert f2.view_of()[1] == 0
+    assert f2.view_of()[2] == 7
+}

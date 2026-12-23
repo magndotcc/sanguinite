@@ -1,0 +1,358 @@
+// Ported from Calcite (MIT) storage/filefix.calx: the world's folder as the file fixes change it,
+// vanilla's `CopyOnWriteFileSystem`. The world isn't touched: a fix moves, deletes and writes in
+// this tree, and what it wrote is kept in memory or, a region file, in a folder of its own.
+namespace mcfix
+
+/// What went wrong in a file fix: an `IOException`, on which vanilla puts the world back and
+/// says the fix was aborted, or anything else, which it lets through.
+pub enum FileFailure {
+    Io(str)
+    Other(str)
+}
+
+@derive(Copy, Eq)
+priv enum NodeKind {
+    Dir
+    // A file of the world, `text` its path there.
+    Old
+    // A file a fix wrote, `bytes`.
+    New
+    // A file a fix wrote that's on the disk at `text`.
+    Spilled
+}
+
+priv struct Node {
+    pub kind: NodeKind
+    pub children: mccoll.HashMap<str, u64>
+    pub text: str
+    pub bytes: Vec<u8>
+    // The world's file a written one took the place of, or "": it keeps that one's mode.
+    pub origin: str
+}
+
+/// The world's folder as the fixes see it. A path in it is a list of names.
+pub struct Tree {
+    /// The world's folder.
+    pub world: str
+    /// The folder for files too big to keep in memory.
+    pub scratch: str
+    priv nodes: Vec<Node>
+    /// How many operations there are, and how many are done.
+    pub total: i32
+    pub finished: i32
+    priv logged_at: Option<u64>
+    /// Each progress that was logged, from 0 to 1.
+    pub progress: Vec<f32>
+    priv spills: u64
+}
+
+priv fn dir_node() -> Node { Node { kind: .Dir, children: mccoll.HashMap.new(), text: "", bytes: [], origin: "" } }
+
+/// `path`'s names after `base`'s, from the top if it starts with `/`, with `.` left out and `..`
+/// going up.
+pub fn names(base: [str], path: str) -> Vec<str> {
+    let out: Vec<str> = if path.starts_with("/") { [] } else { base.to_vec() }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = pop_last(mut out) } else { out.push(part.clone()) }
+    }
+    out
+}
+
+/// A path of the tree as vanilla shows it, from `/`.
+pub fn shown(p: [str]) -> str {
+    let out = if p.is_empty() { "/" } else { "" }
+    for name in p {
+        out.push("/")
+        out.push(name)
+    }
+    out
+}
+
+/// A tree of nothing but its top.
+pub fn Tree.empty(world: str, scratch: str) -> Tree {
+    Tree { world: world.clone(), scratch: scratch.clone(), nodes: [dir_node()], total: 0, finished: 0, logged_at: .None, progress: [], spills: 0 }
+}
+
+/// `CopyOnWriteFileSystem.buildFileTreeFrom`: the world's folder but for its `filefix`. A symbolic
+/// link in it, or a file or folder the server can't write to, fails.
+pub fn Tree.of(world: str, scratch: str) -> Result<Tree, str> needs { std.sys.Fs } {
+    let t = Tree.empty(world, scratch)
+    if !can_write_dir(world) { return .Err(not_writable(world)) }
+    // The folders still to be read: their place in the tree and their path.
+    let left: Vec<(u64, str)> = [(0, "")]
+    while pop_last(mut left) is .Some((at, rel)) {
+        // `path_join` of the world and nothing is the world with a slash, which an error would name.
+        let path = "$world${if rel.is_empty() { "" } else { "/" }}$rel"
+        let found = std.sys.Fs.list(path) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+        for e in found {
+            let name = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+            let full = mcanvil.path_join(world, name)
+            match e.kind {
+                .Dir => {
+                    if !can_write_dir(full) { return .Err(not_writable(full)) }
+                    // `SKIP_SUBTREE`.
+                    if name == "filefix" { continue }
+                    left.push((t.add(at, e.name, dir_node()), name))
+                },
+                .File => {
+                    if !can_write_file(full) { return .Err(not_writable(full)) }
+                    if name == "filefix" { continue }
+                    let node = dir_node()
+                    node.kind = .Old
+                    node.text = name
+                    let _ = t.add(at, e.name, move node)
+                },
+                _ => return .Err("net.minecraft.util.filefix.virtualfilesystem.exception.CowFSSymlinkException: Cannot build copy-on-write file system when symlink is present: $full"),
+            }
+        }
+    }
+    .Ok(t)
+}
+
+priv fn not_writable(path: str) -> str {
+    "net.minecraft.util.filefix.virtualfilesystem.exception.CowFSCreationException: Cannot build copy-on-write file system, missing write access for file: $path"
+}
+
+// `Files.isWritable`, which is `access(path, W_OK)`: std has no such call, so by doing it.
+priv fn can_write_file(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .WriteOnly) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+priv fn can_write_dir(path: str) -> bool needs { std.sys.Fs } {
+    let probe = mcanvil.temp_path(mcanvil.path_join(path, ".filefix-"), "")
+    std.sys.Fs.create_dir(probe) catch { std.sys.IoError { .. } => return false }
+    let _ = try std.sys.Fs.remove_tree(probe)
+    true
+}
+
+priv fn Tree.add(mut t: Tree, dir: u64, name: str, move node: Node) -> u64 {
+    t.nodes.push(move node)
+    let at = t.nodes.len() - 1
+    let _ = t.nodes[dir].children.insert(name.clone(), at)
+    at
+}
+
+// The place of the node at a path.
+priv fn Tree.place(t: Tree, p: [str]) -> Option<u64> {
+    let at: u64 = 0
+    for name in p {
+        if t.nodes[at].kind != NodeKind.Dir { return .None }
+        at = t.nodes[at].children.get_cloned(name)?
+    }
+    .Some(at)
+}
+
+/// Whether anything is at the path.
+pub fn Tree.exists(t: Tree, p: [str]) -> bool { t.place(p).is_some() }
+
+/// Whether a folder is at the path.
+pub fn Tree.is_dir(t: Tree, p: [str]) -> bool {
+    let .Some(at) = t.place(p) else { return false }
+    t.nodes[at].kind == NodeKind.Dir
+}
+
+/// The names in a folder, in the order its `HashMap` keeps them.
+pub fn Tree.list(t: Tree, p: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(at) = t.place(p) else { return out }
+    let c = t.nodes[at].children.cursor()
+    while t.nodes[at].children.advance(mut c) { out.push(t.nodes[at].children.entries[c.at].key.clone()) }
+    out
+}
+
+/// The folders in a folder, `FileRelation.directoriesInPath`.
+pub fn Tree.folders(t: Tree, p: [str]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for n in t.list(p) {
+        let c = child(p, n)
+        if t.is_dir(c) { out.push(c) }
+    }
+    out
+}
+
+/// `p` with `name` after it.
+pub fn child(p: [str], name: str) -> Vec<str> {
+    let out = p.to_vec()
+    out.push(name.clone())
+    out
+}
+
+/// What a file holds, or none if it isn't there.
+pub fn Tree.read(t: Tree, p: [str]) -> Result<Option<Vec<u8>>, FileFailure> needs { std.sys.Fs } {
+    let .Some(at) = t.place(p) else { return .Ok(.None) }
+    let path = match t.nodes[at].kind {
+        .Dir => return .Ok(.None),
+        .New => return .Ok(.Some(t.nodes[at].bytes.clone())),
+        .Old => mcanvil.path_join(t.world, t.nodes[at].text),
+        .Spilled => t.nodes[at].text.clone(),
+    }
+    let bytes = std.sys.Fs.read(path) catch { e => return .Err(.Io(mcanvil.fs_exception(e, path))) }
+    .Ok(.Some(bytes))
+}
+
+// The place of a folder, made with those above it where they aren't there; none where a file is
+// in the way.
+priv fn Tree.make_dirs(mut t: Tree, p: [str]) -> Option<u64> {
+    let at: u64 = 0
+    for name in p {
+        if t.nodes[at].kind != NodeKind.Dir { return .None }
+        at = t.nodes[at].children.get_cloned(name) ?? t.add(at, name, dir_node())
+    }
+    if t.nodes[at].kind == NodeKind.Dir { .Some(at) } else { .None }
+}
+
+// The place of a file to be written, made with the folders above it.
+priv fn Tree.file_place(mut t: Tree, p: [str]) -> Result<u64, FileFailure> {
+    if p.is_empty() { return .Err(.Io("java.nio.file.FileAlreadyExistsException: /")) }
+    let above = p[..p.len() - 1]
+    let .Some(dir) = t.make_dirs(above) else { return .Err(.Io("java.nio.file.FileAlreadyExistsException: ${shown(above)}")) }
+    let name = p[p.len() - 1].clone()
+    let .Some(at) = t.nodes[dir].children.get_cloned(name) else {
+        return .Ok(t.add(dir, name, Node { kind: .New, children: mccoll.HashMap.new(), text: "", bytes: [], origin: "" }))
+    }
+    if t.nodes[at].kind == NodeKind.Dir {
+        return .Err(.Io("net.minecraft.util.filefix.virtualfilesystem.exception.CowFSFileSystemException: ${shown(p)}: not a regular file"))
+    }
+    if t.nodes[at].kind == NodeKind.Old { t.nodes[at].origin = t.nodes[at].text.clone() }
+    .Ok(at)
+}
+
+/// A file made to hold `bytes`, with the folders above it.
+pub fn Tree.write(mut t: Tree, p: [str], move bytes: Vec<u8>) -> Result<(), FileFailure> {
+    let at = t.file_place(p)?
+    t.nodes[at].kind = .New
+    t.nodes[at].text = ""
+    t.nodes[at].bytes = move bytes
+    .Ok(())
+}
+
+/// A file made to be the one on the disk at `path`, which the tree takes over.
+pub fn Tree.write_spilled(mut t: Tree, p: [str], path: str) -> Result<(), FileFailure> {
+    let at = t.file_place(p)?
+    t.nodes[at].kind = .Spilled
+    t.nodes[at].text = path.clone()
+    t.nodes[at].bytes = []
+    .Ok(())
+}
+
+/// A copy of the file at `p` in the folder `dir` of the disk, with its mode, or false if there's
+/// none.
+pub fn Tree.copy_out(t: Tree, p: [str], dir: str) -> Result<bool, FileFailure> needs { std.sys.Fs } {
+    let .Some(at) = t.place(p) else { return .Ok(false) }
+    let to = mcanvil.path_join(dir, p[p.len() - 1])
+    let from = match t.nodes[at].kind {
+        .Dir => return .Ok(false),
+        .New => {
+            let _ = try std.sys.Fs.write(to, t.nodes[at].bytes)
+            return .Ok(true)
+        },
+        .Old => mcanvil.path_join(t.world, t.nodes[at].text),
+        .Spilled => t.nodes[at].text.clone(),
+    }
+    let _ = std.sys.Fs.copy_file(from, to) catch { e => return .Err(.Io(mcanvil.fs_exception(e, from))) }
+    .Ok(true)
+}
+
+/// A new folder on the disk for one file's copy.
+pub fn Tree.scratch_folder(mut t: Tree) -> Result<str, FileFailure> needs { std.sys.Fs } {
+    t.spills += 1
+    let dir = mcanvil.path_join(t.scratch, "${t.spills}")
+    std.sys.Fs.make_dir_all(dir) catch { e => return .Err(.Io(mcanvil.fs_exception(e, dir))) }
+    .Ok(dir)
+}
+
+/// `CompressedNbt.writeFile`: a gzipped NBT file, or a line where it can't be written, without
+/// which the fix goes on.
+pub fn Tree.write_nbt(mut t: Tree, p: [str], move root: Fields, mut lines: Vec<mcanvil.LogLine>) {
+    if (try mcanvil.gzipped(mcnbt.Tag.Compound(root.to_nbt()))) is .Ok(bytes) {
+        if t.write(p, bytes.clone()) is .Ok(_) { return }
+    }
+    lines.push(mcanvil.LogLine.error("Failed to write to ${shown(p)}"))
+}
+
+/// Takes out what's at the path.
+pub fn Tree.take(mut t: Tree, p: [str]) -> Option<u64> {
+    if p.is_empty() { return .None }
+    let dir = t.place(p[..p.len() - 1])?
+    if t.nodes[dir].kind != NodeKind.Dir { return .None }
+    t.nodes[dir].children.remove(p[p.len() - 1])
+}
+
+/// `FileFixUtil.moveFile`: what's at `from` moved to `to`, both after `base`, if it's there.
+pub fn Tree.move_to(mut t: Tree, base: [str], from: str, to: str) -> Result<(), FileFailure> {
+    let src = names(base, from)
+    if !t.exists(src) { return .Ok(()) }
+    let dst = names(base, to)
+    if t.exists(dst) { return .Err(.Io("java.nio.file.FileAlreadyExistsException: Cannot move file from $from to $to: Target already exists")) }
+    let above = dst[..dst.len() - 1]
+    let .Some(dir) = t.make_dirs(above) else { return .Err(.Io("java.nio.file.FileAlreadyExistsException: ${shown(above)}")) }
+    if t.take(src) is .Some(at) { let _ = t.nodes[dir].children.insert(dst[dst.len() - 1].clone(), at) }
+    .Ok(())
+}
+
+/// `FileFixUtil.deleteFileOrEmptyDirectory`: a file, or a folder if it's empty, but for a
+/// `.DS_Store`, which goes first.
+pub fn Tree.delete(mut t: Tree, base: [str], target: str, mut lines: Vec<mcanvil.LogLine>) {
+    let p = names(base, target)
+    if t.is_dir(p) {
+        let left = t.list(p)
+        if left.len() == 1 && left[0] == ".DS_Store" {
+            let _ = t.take(child(p, ".DS_Store"))
+            left = []
+        }
+        if !left.is_empty() {
+            let content: Vec<str> = []
+            for n in left { content.push(shown(child(p, n))) }
+            lines.push(mcanvil.LogLine.warn("Failed to delete directory '${shown(p)}', as it's not empty. Content: [${std.text.join(content, ", ")}]"))
+            return
+        }
+    }
+    let _ = t.take(p)
+}
+
+/// Counts an operation as done, and logs how far the fixes are, at most once a second.
+pub fn Tree.finish(mut t: Tree, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Clock } {
+    t.finished += 1
+    if t.total <= 0 { return }
+    let now = std.sys.Clock.now()
+    if t.logged_at is .Some(last) { if now < last + 1000000000 { return } }
+    t.logged_at = .Some(now)
+    let progress = t.finished.to_f32() / t.total.to_f32()
+    lines.push(mcanvil.LogLine.info("Upgrading progress: ${(progress * 100.0f32).to_i32()}%"))
+    t.progress.push(progress)
+}
+
+/// `collectMoveOperations`, and the folders made and the written files put in: the tree put in the
+/// folder `to`, and the moves of the world's own files into it.
+pub fn Tree.stage(t: Tree, to: str, mut moves: Vec<(str, str)>) -> Result<(), str> needs { std.sys.Fs } {
+    let left: Vec<(u64, str)> = [(0, to.clone())]
+    while pop_last(mut left) is .Some((at, dir)) {
+        std.sys.Fs.create_dir(dir) catch { e => return .Err(mcanvil.fs_exception(e, dir)) }
+        let c = t.nodes[at].children.cursor()
+        while t.nodes[at].children.advance(mut c) {
+            let i = t.nodes[at].children.entries[c.at].val
+            let target = mcanvil.path_join(dir, t.nodes[at].children.entries[c.at].key)
+            match t.nodes[i].kind {
+                .Dir => left.push((i, target)),
+                .Old => moves.push((mcanvil.path_join(t.world, t.nodes[i].text), target)),
+                .Spilled => std.sys.Fs.rename(t.nodes[i].text, target) catch { e => return .Err(mcanvil.fs_exception(e, target)) },
+                .New => write_as(target, t.nodes[i].bytes, if t.nodes[i].origin.is_empty() { "" } else { mcanvil.path_join(t.world, t.nodes[i].origin) })?,
+            }
+        }
+    }
+    .Ok(())
+}
+
+// A file written, with the mode of `origin` if it isn't "": a copy of it, then written over, as
+// `FileNode.ensureCopy` does.
+priv fn write_as(path: str, bytes: [u8], origin: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !origin.is_empty() { let _ = std.sys.Fs.copy_file(origin, path) catch { e => return .Err(mcanvil.fs_exception(e, origin)) } }
+    let fd = std.sys.Fs.open(path, if origin.is_empty() { .CreateNew } else { .Truncate }) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+    std.sys.Fs.sync(fd, .Stable) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+    .Ok(())
+}

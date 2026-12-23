@@ -1,0 +1,254 @@
+// Between a chunk being made, which has a number for each block, and a finished one, whose sections
+// are palettes with packed places.
+namespace mcchunk
+
+const SECTION: u64 = 4096
+
+/// The final heightmaps, by vanilla's ids, and what counts for each.
+const FINAL_KINDS: [i32; 4] = [1, 3, 4, 5]
+const FINAL_FLAGS: [u8; 4] = [mcworld.HM_WORLD_SURFACE, mcworld.HM_OCEAN_FLOOR, mcworld.HM_MOTION_BLOCKING, mcworld.HM_MOTION_BLOCKING_NO_LEAVES]
+
+/// Distinct values of a section, how often each comes, and each block's place among them.
+struct Tally {
+    values: Vec<u16>
+    counts: Vec<u32>
+    places: Vec<u8>
+    /// By value, its place, if `values` has it there: what's left from other sections doesn't matter.
+    found: Vec<u8>
+}
+
+fn Tally.new() -> Tally { Tally { values: [], counts: [], places: Vec.filled(SECTION, 0u8), found: Vec.filled(65536, 0u8) } }
+
+/// Counts a section. False if it has more than 256 different values.
+fn Tally.count(mut t: Tally, cells: [u16]) -> bool {
+    t.values.clear()
+    t.counts.clear()
+    let i: u64 = 0
+    while i < SECTION {
+        let v = cells[i]
+        let end = run_end(cells, i, v)
+        let place = t.found[v.to_u64()].to_u64()
+        if place >= t.values.len() || t.values[place] != v {
+            place = t.values.len()
+            if place == 256 { return false }
+            t.found[v.to_u64()] = place.to_u8()
+            t.values.push(v)
+            t.counts.push(0)
+        }
+        t.counts[place] += (end - i).to_u32()
+        if end - i == 1 { t.places[i] = place.to_u8() } else { std.slice.fill(mut t.places[i..end], place.to_u8()) }
+        i = end
+    }
+    true
+}
+
+/// The place after the last of the values from `i` on that are `v`.
+@inline
+priv fn run_end(cells: [u16], i: u64, v: u16) -> u64 {
+    let end = i + 1
+    while end + 16 <= SECTION {
+        let other: u16 = 0
+        for x in cells[end..end + 16] { other |= x ^ v }
+        if other != 0 { break }
+        end += 16
+    }
+    while end < SECTION && cells[end] == v { end += 1 }
+    end
+}
+
+/// The width of a place among `n` values, at least `least`.
+priv fn width_of(n: u64, least: u8) -> u8 {
+    let bits: u8 = least
+    while (1u64 << bits.to_u64()) < n { bits += 1 }
+    bits
+}
+
+/// The places as a container's words.
+priv fn Tally.words(t: Tally, bits: u8) -> Vec<u64> {
+    let width = bits.to_u64()
+    let per = 64 / width
+    let out: Vec<u64> = Vec.with_capacity((SECTION + per - 1) / per)
+    let i: u64 = 0
+    if bits == 4 {
+        // Nearly every section: sixteen places a word.
+        let places = t.places[0..SECTION]
+        while i < SECTION {
+            out.push(four_bits(places, i) | four_bits(places, i + 8) << 32)
+            i += 16
+        }
+        return out
+    }
+    while i < SECTION {
+        let end = if i + per < SECTION { i + per } else { SECTION }
+        let word: u64 = 0
+        let shift: u64 = 0
+        while i < end {
+            word |= t.places[i].to_u64() << shift
+            shift += width
+            i += 1
+        }
+        out.push(word)
+    }
+    out
+}
+
+/// Eight places below 16, from `i` on, in four bits each.
+@inline
+priv fn four_bits(places: [u8], i: u64) -> u64 {
+    let eight = places[i..i + 8]
+    let v: u64 = 0
+    for k in 0..8 { v |= eight[k].to_u64() << (k * 8) }
+    v = (v | v >> 4) & 0x00FF_00FF_00FF_00FF
+    v = (v | v >> 8) & 0x0000_FFFF_0000_FFFF
+    (v | v >> 16) & 0xFFFF_FFFF
+}
+
+/// A section's blocks as a container.
+fn Tally.pack_blocks(mut t: Tally, cells: [u16]) -> mcworld.BlockPalette {
+    if !t.count(cells) { return mcworld.BlockPalette.from_values(cells) }
+    if t.values.len() == 1 { return mcworld.BlockPalette.new(t.values[0]) }
+    let bits = width_of(t.values.len(), 4)
+    mcworld.BlockPalette.from_packed(t.values.clone(), t.words(bits), bits, mcworld.BLOCK_STATE_COUNT.to_u32()) ?? mcworld.BlockPalette.from_values(cells)
+}
+
+fn Tally.pack_biomes(mut t: Tally, s: mcgen.SectionBiomes, biomes: u32) -> mcworld.BiomePalette {
+    if s.all != mcgen.NO_BIOME { return mcworld.BiomePalette.new_with_registry(s.all, biomes) }
+    if !t.count(s.blocks) { return mcworld.BiomePalette.from_values_with_registry(s.blocks, biomes) }
+    if t.values.len() == 1 { return mcworld.BiomePalette.new_with_registry(t.values[0], biomes) }
+    let bits = width_of(t.values.len(), 1)
+    mcworld.BiomePalette.from_packed(t.values.clone(), t.words(bits), bits, biomes) ?? mcworld.BiomePalette.from_values_with_registry(s.blocks, biomes)
+}
+
+/// Makes the finished chunk of one all of whose neighbours have put into it what they will, and gives
+/// back its buffers.
+fn seal_chunk(facts: Facts, mut t: Tally, dim: mcworld.Dimension, move p: Proto) -> (Sealed, mcgen.GenChunk) {
+    let Proto { feat, references, fault } = move p
+    let mcfeat.FeatChunk { terrain: g, heights, block_entities, block_ticks, fluid_ticks, entities, .. } = move feat
+    let c = mcworld.Chunk.new_sized(g.x, g.z, g.min_y, g.height, dim)
+    let sections = g.blocks.len() / SECTION
+    for s in 0..sections {
+        let cells = g.blocks[s * SECTION..(s + 1) * SECTION]
+        c.sections[s].blocks = t.pack_blocks(cells)
+        if t.values.len() <= 256 && c.sections[s].blocks.is_direct() {
+            c.sections[s].recount(facts.tables())
+        } else {
+            let filled: u32 = 0
+            let wet: u32 = 0
+            let ticking: u32 = 0
+            let wet_ticking: u32 = 0
+            for i in 0..t.values.len() {
+                let state = t.values[i].to_u64()
+                if facts.air[state] != 0 { continue }
+                filled += t.counts[i]
+                if facts.fluid[state] != 0 { wet += t.counts[i] }
+                if facts.rand_tick[state] != 0 { ticking += t.counts[i] }
+                if facts.fluid_rand_tick[state] != 0 { wet_ticking += t.counts[i] }
+            }
+            c.sections[s].non_air_count = filled.to_u16()
+            c.sections[s].fluid_count = wet.to_u16()
+            c.sections[s].ticking_count = ticking.to_u16()
+            c.sections[s].ticking_fluid_count = wet_ticking.to_u16()
+        }
+        c.sections[s].biomes = t.pack_biomes(g.biomes[s], facts.biomes)
+    }
+    if heights.len() == 1024 { kept_heights(heights, mut c) } else { final_heights(facts, g, mut c) }
+    let extras = Extras { marks: std.mem.take(mut g.marks), block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, entities: entities }
+    // A chunk without marks isn't one `reset` can use again.
+    g.height = 0
+    (Sealed { chunk: move c, extras: move extras, references: references, fault: fault }, move g)
+}
+
+/// The final heightmaps features kept up as they went.
+priv fn kept_heights(heights: [i32], mut c: mcworld.Chunk) {
+    for m in 0..4 {
+        for i in 0..256 { c.heightmaps.set_id(FINAL_KINDS[m], (i & 15).to_i32(), (i >> 4).to_i32(), heights[m << 8 | i] - 1, c.world_min_y) }
+    }
+}
+
+/// `Heightmap.primeHeightmaps` for the final four.
+priv fn final_heights(facts: Facts, g: mcgen.GenChunk, mut c: mcworld.Chunk) {
+    for column in 0u64..256 {
+        let x = (column & 15).to_i32()
+        let z = (column >> 4).to_i32()
+        let left: u8 = mcworld.HM_WORLD_SURFACE | mcworld.HM_OCEAN_FLOOR | mcworld.HM_MOTION_BLOCKING | mcworld.HM_MOTION_BLOCKING_NO_LEAVES
+        let y = g.blocks.len() / 256
+        while y > 0 && left != 0 {
+            y -= 1
+            if y & 15 == 15 && c.sections[y >> 4].non_air_count == 0 {
+                y -= 15
+                continue
+            }
+            let hit = facts.heightmap[g.blocks[(y << 8) | column].to_u64()] & left
+            if hit == 0 { continue }
+            for m in 0..4 {
+                if hit & FINAL_FLAGS[m] != 0 { c.heightmaps.set_id(FINAL_KINDS[m], x, z, g.min_y + y.to_i32(), g.min_y) }
+            }
+            left &= ~hit
+        }
+    }
+}
+
+fn clone_extras(e: Extras) -> Extras {
+    let entities: Vec<mcfeat.BlockEntity> = []
+    for b in e.block_entities { entities.push(mcfeat.BlockEntity { pos: b.pos, data: b.data.clone() }) }
+    Extras { marks: e.marks.clone(), block_entities: entities, block_ticks: e.block_ticks.clone(), fluid_ticks: e.fluid_ticks.clone(), entities: e.entities.clone() }
+}
+
+fn clone_references(from: [mcstruct.References]) -> Vec<mcstruct.References> {
+    let out: Vec<mcstruct.References> = []
+    for r in from { out.push(mcstruct.References { structure: r.structure, chunks: r.chunks.clone() }) }
+    out
+}
+
+/// Packs a chunk nothing needs for now, and gives back its buffers.
+fn pack_proto(facts: Facts, mut t: Tally, move p: Proto) -> (Packed, mcgen.GenChunk) {
+    let Proto { feat, references, fault } = move p
+    let husk = move feat
+    let g = std.mem.replace(mut husk.terrain, mcgen.GenChunk.new(0, 0, 0, 0))
+    let blocks: Vec<mcworld.BlockPalette> = []
+    let biomes: Vec<mcworld.BiomePalette> = []
+    for s in 0..g.blocks.len() / SECTION {
+        blocks.push(t.pack_blocks(g.blocks[s * SECTION..(s + 1) * SECTION]))
+        biomes.push(t.pack_biomes(g.biomes[s], facts.biomes))
+    }
+    let packed = Packed {
+        x: g.x, z: g.z, min_y: g.min_y, blocks: blocks, biomes: biomes, ocean_floor: g.ocean_floor.clone(), world_surface: g.world_surface.clone(),
+        marks: g.marks.clone(), husk: move husk, references: references, fault: fault,
+    }
+    (move packed, move g)
+}
+
+/// The chunk `pack_proto` packed, in a chunk that isn't needed any more. Its quarter biomes, which
+/// nothing after the terrain reads, stay behind.
+fn unpack_proto(move p: Packed, move into: mcgen.GenChunk) -> Proto {
+    let Packed { x, z, min_y, blocks, biomes, ocean_floor, world_surface, marks, husk, references, fault } = move p
+    let g = move into
+    g.reset(x, z, min_y, (blocks.len() * 16).to_i32())
+    g.quarts.clear()
+    for s in 0..blocks.len() { open_section(mut g, s, blocks[s], biomes[s]) }
+    g.ocean_floor = ocean_floor
+    g.world_surface = world_surface
+    g.marks = marks
+    let feat = move husk
+    feat.terrain = move g
+    Proto { feat: move feat, references: references, fault: fault }
+}
+
+/// Writes a section's blocks and biomes into a chunk that was just reset.
+fn open_section(mut g: mcgen.GenChunk, s: u64, blocks: mcworld.BlockPalette, biomes: mcworld.BiomePalette) {
+    let from = s * SECTION
+    if blocks.is_single() {
+        let one = blocks.get(0)
+        if one != 0 { std.slice.fill(mut g.blocks.slice_mut(from, from + SECTION), one) }
+    } else {
+        let cells: Vec<u16> = Vec.with_capacity(SECTION)
+        blocks.decode_into(mut cells)
+        let _ = std.slice.copy_from(mut g.blocks.slice_mut(from, from + SECTION), cells)
+    }
+    if biomes.is_single() {
+        g.biomes[s].all = biomes.get(0)
+    } else {
+        g.biomes[s].all = mcgen.NO_BIOME
+        biomes.decode_into(mut g.biomes[s].blocks)
+    }
+}

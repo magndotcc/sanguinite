@@ -1,0 +1,1356 @@
+// Ported from Calcite (MIT) world/distance.calx and Mojang vanilla 26.4.1 DistanceManager.
+namespace mcticket
+
+pub const PLAYER_TICKET_LEVEL: i32 = 31
+pub const MAX_CHUNK_COORDINATE: i32 = 2097061
+pub const SPAWN_DISTANCE: i32 = 8
+pub const PLAYER_DISTANCE: i32 = 32
+const SURE_SPAWN_DISTANCE: i32 = 5
+const NOT_SIMULATED: i32 = 33
+const MAX_IN_EXECUTION: u64 = 4
+const QUEUE_LEVELS: i32 = 46
+
+/// What `NearLevels.get` gives for a chunk with no level.
+const NEAR_NONE: i32 = -1
+/// What `NearLevels.get` gives for a chunk whose level must be read from its table.
+const NEAR_UNKNOWN: i32 = -2
+
+const NEAR_SLOTS: u64 = 16384
+const NEAR_TAG: u64 = 0x3FFFFFFFFFFFF
+
+fn near_slot(chunk: i64) -> u64 {
+    let x = unpack_chunk_x(chunk)
+    let z = unpack_chunk_z(chunk)
+    (((z & 127) << 7) | (x & 127)).to_u64()
+}
+
+fn near_tag(chunk: i64) -> u64 {
+    let x = unpack_chunk_x(chunk)
+    let z = unpack_chunk_z(chunk)
+    let xx = ((x >> 7).to_i64().to_u64()) & 0x1FFFFFF
+    let zz = ((z >> 7).to_i64().to_u64()) & 0x1FFFFFF
+    xx | (zz << 25)
+}
+
+/// A tracker's levels as a 128×128 direct table keyed on chunk coordinates, with a fallback
+/// set for chunks whose slot is displaced; order still lives in the tracker's own table.
+pub struct NearLevels {
+    pub slots: Vec<u64>
+    pub displaced: LongMap<u8>
+}
+
+pub fn NearLevels.new() -> NearLevels {
+    NearLevels { slots: Vec.new(), displaced: LongMap.new(16) }
+}
+
+pub fn NearLevels.get(n: NearLevels, chunk: i64) -> i32 {
+    if n.slots.is_empty() {
+        return NEAR_NONE
+    }
+    let s = n.slots[near_slot(chunk)]
+    if s != 0u64 && (s & NEAR_TAG) == near_tag(chunk) {
+        return (s >> 50).to_i32() - 1
+    }
+    if n.displaced.is_empty() {
+        return NEAR_NONE
+    }
+    NEAR_UNKNOWN
+}
+
+pub fn NearLevels.set(mut n: NearLevels, chunk: i64, level: i32) {
+    if n.slots.is_empty() {
+        n.slots = Vec.filled(NEAR_SLOTS, 0u64)
+    }
+    let at = near_slot(chunk)
+    let tag = near_tag(chunk)
+    let s = n.slots[at]
+    if s == 0u64 || (s & NEAR_TAG) == tag {
+        if level >= 0 && level <= 8190 {
+            let lv = (level + 1).to_i64().to_u64()
+            n.slots[at] = tag | (lv << 50)
+            if !n.displaced.is_empty() {
+                let _ = n.displaced.remove(chunk)
+            }
+            return
+        }
+        n.slots[at] = 0u64
+    }
+    n.displaced.insert(chunk, 1u8)
+}
+
+pub fn NearLevels.remove(mut n: NearLevels, chunk: i64) {
+    if n.slots.is_empty() {
+        return
+    }
+    let at = near_slot(chunk)
+    let s = n.slots[at]
+    if s != 0u64 && (s & NEAR_TAG) == near_tag(chunk) {
+        n.slots[at] = 0u64
+    }
+    if !n.displaced.is_empty() {
+        let _ = n.displaced.remove(chunk)
+    }
+}
+
+/// A chunk's full status, as `ChunkLevel.fullStatus` derives it from its ticket level.
+@derive(Copy, Eq)
+pub enum ChunkStatus {
+    Inaccessible
+    Full
+    BlockTicking
+    EntityTicking
+}
+
+pub fn chunk_status(level: i32) -> ChunkStatus {
+    if level <= PLAYER_TICKET_LEVEL {
+        return ChunkStatus.EntityTicking
+    }
+    if level <= TICKING_LEVEL {
+        return ChunkStatus.BlockTicking
+    }
+    if level <= FULL_LEVEL {
+        return ChunkStatus.Full
+    }
+    ChunkStatus.Inaccessible
+}
+
+fn status_rank(s: ChunkStatus) -> i32 {
+    match s {
+        .Inaccessible => 0,
+        .Full => 1,
+        .BlockTicking => 2,
+        .EntityTicking => 3,
+    }
+}
+
+/// The chunks to load, promote, demote and unload from the last update.
+pub struct ChunkUpdate {
+    pub load: Vec<i64>
+    pub promote: Vec<i64>
+    pub demote: Vec<i64>
+    pub unload: Vec<i64>
+}
+
+pub fn ChunkUpdate.new() -> ChunkUpdate {
+    ChunkUpdate { load: Vec.new(), promote: Vec.new(), demote: Vec.new(), unload: Vec.new() }
+}
+
+/// Where a holder's chunk is in ticking its entities.
+@derive(Copy, Eq)
+pub enum Ticking {
+    Unloaded
+    Waiting
+    Ready
+}
+
+pub fn Ticking.code(t: Ticking) -> u8 {
+    match t {
+        .Unloaded => 0u8,
+        .Waiting => 1u8,
+        .Ready => 2u8,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Holder {
+    pub serial: i64
+    pub ticket_level: i32
+    pub old_ticket_level: i32 = NO_TICKET
+    pub ticking: Ticking = Ticking.Unloaded
+    pub waiting: i32 = 0
+}
+
+@derive(Copy, Eq)
+struct Unload {
+    chunk: i64
+    serial: i64
+}
+
+pub struct ChunkHolders {
+    pub updating: LinkedLongMap<Holder>
+    pub pending_unloads: LinkedLongMap<Holder>
+    pub to_drop: LongMap<u8>
+    pub unloads: std.VecDeque<Unload>
+    pub changed: LinkedLongSet
+    pub modified: bool
+    pub visible_count: u64
+    serials: i64
+    pub unloaded: Vec<i64>
+    near: NearLevels
+    ugrid: Vec<u32>
+}
+
+pub fn ChunkHolders.new() -> ChunkHolders {
+    ChunkHolders {
+        updating: LinkedLongMap.new(),
+        pending_unloads: LinkedLongMap.new(),
+        to_drop: LongMap.new(16),
+        unloads: std.VecDeque.new(),
+        changed: LinkedLongSet.new(),
+        modified: false,
+        visible_count: 0,
+        serials: 0,
+        unloaded: Vec.new(),
+        near: NearLevels.new(),
+        ugrid: Vec.new(),
+    }
+}
+
+fn ChunkHolders.ugrid_ensure(mut h: ChunkHolders) {
+    if h.ugrid.is_empty() {
+        h.ugrid = Vec.filled(GRID_SLOTS, 0u32)
+    }
+}
+
+pub fn ChunkHolders.u_idx(h: ChunkHolders, chunk: i64) -> Option<u64> {
+    if tracker_grid_index(chunk) is .Some(gi) {
+        if h.ugrid.is_empty() {
+            return .None
+        }
+        let v = h.ugrid[gi]
+        if v == 0u32 {
+            return .None
+        }
+        return .Some((v - 1u32).to_u64())
+    }
+    h.updating.node_index(chunk)
+}
+
+fn ChunkHolders.u_contains(h: ChunkHolders, chunk: i64) -> bool {
+    ChunkHolders.u_idx(h, chunk).is_some()
+}
+
+fn ChunkHolders.u_get(h: ChunkHolders, chunk: i64) -> Option<Holder> {
+    if ChunkHolders.u_idx(h, chunk) is .Some(idx) {
+        return .Some(h.updating.entries[idx].val)
+    }
+    .None
+}
+
+fn ChunkHolders.u_insert(mut h: ChunkHolders, chunk: i64, holder: Holder) {
+    h.updating.insert(chunk, holder)
+    if tracker_grid_index(chunk) is .Some(gi) {
+        h.ugrid_ensure()
+        let idx = h.updating.node_index(chunk) ?? 0
+        h.ugrid[gi] = (idx + 1u64).to_u32()
+    }
+}
+
+fn ChunkHolders.u_remove(mut h: ChunkHolders, chunk: i64) -> Option<Holder> {
+    if tracker_grid_index(chunk) is .Some(gi) {
+        if !h.ugrid.is_empty() {
+            h.ugrid[gi] = 0u32
+        }
+    }
+    h.updating.remove(chunk)
+}
+
+pub fn ChunkHolders.holder(h: ChunkHolders, chunk: i64) -> Option<Holder> {
+    ChunkHolders.u_get(h, chunk)
+}
+
+pub fn ChunkHolders.unloading(h: ChunkHolders, chunk: i64) -> Option<Holder> {
+    h.pending_unloads.get_cloned(chunk)
+}
+
+pub fn ChunkHolders.chunks(h: ChunkHolders) -> Vec<i64> {
+    h.updating.keys_order()
+}
+
+pub fn ChunkHolders.unloading_chunks(h: ChunkHolders) -> Vec<i64> {
+    h.pending_unloads.keys_order()
+}
+
+pub fn ChunkHolders.dropping_chunks(h: ChunkHolders) -> Vec<i64> {
+    h.to_drop.keys_order()
+}
+
+pub fn ChunkHolders.unloads_queued(h: ChunkHolders) -> u64 {
+    h.unloads.len()
+}
+
+pub fn ChunkHolders.is_modified(h: ChunkHolders) -> bool {
+    h.modified
+}
+
+pub fn ChunkHolders.drop_unloaded(mut h: ChunkHolders) -> Vec<i64> {
+    let keys = h.to_drop.keys_order()
+    let marks = Vec.filled(keys.len(), true)
+    let order = h.to_drop.remove_marked(marks)
+    let moved: Vec<i64> = Vec.new()
+    for oi in order {
+        let chunk = keys[oi]
+        if ChunkHolders.u_idx(h, chunk) is .Some(idx) {
+            let holder = h.updating.entries[idx].val
+            let _ = ChunkHolders.u_remove(mut h, chunk)
+            h.near.remove(chunk)
+            let serial = holder.serial
+            h.pending_unloads.insert(chunk, holder)
+            h.modified = true
+            h.unloads.push_back(Unload { chunk: chunk, serial: serial })
+            moved.push(chunk)
+        }
+    }
+    moved
+}
+
+pub fn ChunkHolders.unload_next(mut h: ChunkHolders) -> bool {
+    let next = h.unloads.pop_front()
+    if next is .Some(u) {
+        if h.pending_unloads.contains(u.chunk) {
+            let holder = h.pending_unloads.get_cloned(u.chunk) ?? Holder { serial: -1, ticket_level: 0 }
+            if holder.serial == u.serial {
+                let _ = h.pending_unloads.remove(u.chunk)
+                h.unloaded.push(u.chunk)
+            }
+        }
+        return true
+    }
+    false
+}
+
+pub fn ChunkHolders.promote(mut h: ChunkHolders) -> bool {
+    if !h.modified {
+        return false
+    }
+    h.modified = false
+    h.visible_count = h.updating.len()
+    true
+}
+
+fn loaded(level: i32) -> bool {
+    level <= MAX_LEVEL
+}
+
+fn java_abs(v: i32) -> i32 {
+    if v < 0 {
+        return (0i64 - v.to_i64()).to_i32()
+    }
+    v
+}
+
+fn ChunkHolders.schedule(mut h: ChunkHolders, chunk: i64, level: i32, old: i32) -> bool {
+    let had = ChunkHolders.u_contains(h, chunk)
+    if !loaded(old) && !loaded(level) {
+        return had
+    }
+    if had {
+        let idx = ChunkHolders.u_idx(h, chunk) ?? 0
+        h.updating.entries[idx].val.ticket_level = level
+        if loaded(level) {
+            let _ = h.to_drop.remove(chunk)
+            h.near.set(chunk, level)
+        } else {
+            h.to_drop.insert(chunk, 1u8)
+            h.near.remove(chunk)
+        }
+        return true
+    }
+    if !loaded(level) {
+        return false
+    }
+    if h.pending_unloads.node_index(chunk) is .Some(pidx) {
+        let back = h.pending_unloads.entries[pidx].val
+        let _ = h.pending_unloads.remove(chunk)
+        let holder = Holder { serial: back.serial, ticket_level: level, old_ticket_level: back.old_ticket_level, ticking: back.ticking, waiting: back.waiting }
+        ChunkHolders.u_insert(mut h, chunk, holder)
+    } else {
+        let x = unpack_chunk_x(chunk)
+        let z = unpack_chunk_z(chunk)
+        if java_abs(x) > MAX_CHUNK_COORDINATE || java_abs(z) > MAX_CHUNK_COORDINATE {
+            return false
+        }
+        h.serials += 1
+        ChunkHolders.u_insert(mut h, chunk, Holder { serial: h.serials, ticket_level: level })
+    }
+    h.near.set(chunk, level)
+    h.modified = true
+    true
+}
+
+fn ChunkHolders.update_futures(mut h: ChunkHolders, chunk: i64, mut main: std.VecDeque<MainTask>) {
+    let idx = ChunkHolders.u_idx(h, chunk) ?? 0
+    let old_level = h.updating.entries[idx].val.old_ticket_level
+    let level = h.updating.entries[idx].val.ticket_level
+    let was = old_level <= PLAYER_TICKET_LEVEL
+    let is = level <= PLAYER_TICKET_LEVEL
+    if !was && is {
+        h.updating.entries[idx].val.ticking = Ticking.Waiting
+    }
+    if was && !is {
+        let waiting = h.updating.entries[idx].val.waiting
+        for _ in 0..waiting {
+            main.push_back(MainTask.Release(chunk))
+        }
+        h.updating.entries[idx].val.waiting = 0
+        h.updating.entries[idx].val.ticking = Ticking.Unloaded
+    }
+    h.updating.entries[idx].val.old_ticket_level = level
+}
+
+impl ChunkLevels for ChunkHolders {
+    fn level(h: ChunkHolders, chunk: i64) -> i32 {
+        let near = NearLevels.get(h.near, chunk)
+        if near >= 0 {
+            return near
+        }
+        if near == NEAR_NONE {
+            return NO_TICKET
+        }
+        if !h.to_drop.contains(chunk) && ChunkHolders.u_contains(h, chunk) {
+            let idx = ChunkHolders.u_idx(h, chunk) ?? 0
+            return h.updating.entries[idx].val.ticket_level
+        }
+        NO_TICKET
+    }
+    fn set_level(mut h: ChunkHolders, chunk: i64, level: i32) {
+        let old = if ChunkHolders.u_idx(h, chunk) is .Some(idx) {
+            h.updating.entries[idx].val.ticket_level
+        } else {
+            NO_TICKET
+        }
+        if old != level && ChunkHolders.schedule(mut h, chunk, level, old) {
+            let _ = h.changed.insert(chunk)
+        }
+    }
+}
+
+impl LevelSources<TicketStorage> for ChunkHolders {
+    fn source_level(h: ChunkHolders, sources: TicketStorage, chunk: i64) -> i32 {
+        let _ = h
+        TicketStorage.level_at(sources, chunk, false)
+    }
+}
+
+pub struct Simulated {
+    pub chunks: LongMap<i32>
+    near: NearLevels
+    pub entered_block_ticking: Vec<i64>
+    pub entity_ticking_count: u64
+    pub entity_ticking_dirty: bool
+    pub entity_ticking_cache: Vec<i64>
+}
+
+pub fn Simulated.new() -> Simulated {
+    Simulated { chunks: LongMap.new(16), near: NearLevels.new(), entered_block_ticking: Vec.new(), entity_ticking_count: 0, entity_ticking_dirty: false, entity_ticking_cache: Vec.new() }
+}
+
+fn Simulated.refresh_entity_ticking(mut s: Simulated) {
+    if !s.entity_ticking_dirty {
+        return
+    }
+    s.entity_ticking_cache.clear()
+    for k in s.chunks.keys_order() {
+        let lv = s.chunks.get_cloned(k) ?? NOT_SIMULATED
+        if lv <= PLAYER_TICKET_LEVEL {
+            s.entity_ticking_cache.push(k)
+        }
+    }
+    s.entity_ticking_dirty = false
+}
+
+impl ChunkLevels for Simulated {
+    fn level(s: Simulated, chunk: i64) -> i32 {
+        let near = NearLevels.get(s.near, chunk)
+        if near >= 0 {
+            return near
+        }
+        if near == NEAR_NONE {
+            return NOT_SIMULATED
+        }
+        s.chunks.get_cloned(chunk) ?? NOT_SIMULATED
+    }
+    fn set_level(mut s: Simulated, chunk: i64, level: i32) {
+        let old_opt = s.chunks.get_cloned(chunk)
+        let old_lv = old_opt ?? NOT_SIMULATED
+        let was_ticking = old_opt is .Some(v) && v <= PLAYER_TICKET_LEVEL
+        let now_ticking = level <= PLAYER_TICKET_LEVEL
+        let structure_changed = false
+        if level >= NOT_SIMULATED {
+            if old_opt is .Some(_) {
+                let _ = s.chunks.remove(chunk)
+                s.near.remove(chunk)
+                structure_changed = true
+            }
+        } else {
+            if level <= PLAYER_TICKET_LEVEL + 1 && old_lv > PLAYER_TICKET_LEVEL + 1 {
+                s.entered_block_ticking.push(chunk)
+            }
+            if old_opt is .None {
+                structure_changed = true
+            }
+            s.chunks.insert(chunk, level)
+            s.near.set(chunk, level)
+        }
+        if was_ticking && !now_ticking {
+            s.entity_ticking_count -= 1
+            s.entity_ticking_dirty = true
+        } else if !was_ticking && now_ticking {
+            s.entity_ticking_count += 1
+            s.entity_ticking_dirty = true
+        } else if structure_changed {
+            s.entity_ticking_dirty = true
+        }
+    }
+}
+
+impl LevelSources<TicketStorage> for Simulated {
+    fn source_level(s: Simulated, sources: TicketStorage, chunk: i64) -> i32 {
+        let _ = s
+        TicketStorage.level_at(sources, chunk, true)
+    }
+}
+
+pub struct Trackers {
+    pub loading_tracker: ChunkTracker
+    pub holders: ChunkHolders
+    pub simulation_tracker: ChunkTracker
+    pub simulated: Simulated
+}
+
+pub fn Trackers.new() -> Trackers {
+    Trackers {
+        loading_tracker: ChunkTracker.new(MAX_LEVEL + 2),
+        holders: ChunkHolders.new(),
+        simulation_tracker: ChunkTracker.new(NOT_SIMULATED + 1),
+        simulated: Simulated.new(),
+    }
+}
+
+impl TicketListener for Trackers {
+    fn loading(mut t: Trackers, chunk: i64, level: i32, only_decreased: bool) {
+        ChunkTracker.update(mut t.loading_tracker, chunk, level, only_decreased, t.holders)
+    }
+    fn simulation(mut t: Trackers, chunk: i64, level: i32, only_decreased: bool) {
+        ChunkTracker.update(mut t.simulation_tracker, chunk, level, only_decreased, t.simulated)
+    }
+}
+
+fn Trackers.simulation_updates(mut t: Trackers, tickets: TicketStorage) -> bool {
+    ChunkTracker.run_updates(mut t.simulation_tracker, i32.MAX, mut t.simulated, tickets) != i32.MAX
+}
+
+fn Trackers.loading_updates(mut t: Trackers, tickets: TicketStorage) -> bool {
+    ChunkTracker.run_updates(mut t.loading_tracker, i32.MAX, mut t.holders, tickets) != i32.MAX
+}
+
+pub struct Players {
+    pub at: LongMap<Vec<i32>>
+}
+
+pub fn Players.new() -> Players {
+    Players { at: LongMap.new(16) }
+}
+
+pub struct PlayerLevels {
+    pub chunks: LongMap<i32>
+    pub max_distance: i32
+    pub notes: bool
+    pub changed: LongMap<i32>
+    near: NearLevels
+}
+
+pub fn PlayerLevels.new(max_distance: i32, notes: bool) -> PlayerLevels {
+    PlayerLevels { chunks: LongMap.new(16), max_distance: max_distance, notes: notes, changed: LongMap.new(16), near: NearLevels.new() }
+}
+
+impl ChunkLevels for PlayerLevels {
+    fn level(p: PlayerLevels, chunk: i64) -> i32 {
+        let near = NearLevels.get(p.near, chunk)
+        if near >= 0 {
+            return near
+        }
+        if near == NEAR_NONE {
+            return p.max_distance + 2
+        }
+        p.chunks.get_cloned(chunk) ?? (p.max_distance + 2)
+    }
+    fn set_level(mut p: PlayerLevels, chunk: i64, level: i32) {
+        let old = if level > p.max_distance {
+            let prev = p.chunks.get_cloned(chunk)
+            let _ = p.chunks.remove(chunk)
+            p.near.remove(chunk)
+            prev ?? (p.max_distance + 2)
+        } else {
+            let prev = p.chunks.get_cloned(chunk) ?? (p.max_distance + 2)
+            p.chunks.insert(chunk, level)
+            p.near.set(chunk, level)
+            prev
+        }
+        if p.notes && !p.changed.contains(chunk) {
+            p.changed.insert(chunk, old)
+        }
+    }
+}
+
+impl LevelSources<Players> for PlayerLevels {
+    fn source_level(p: PlayerLevels, sources: Players, chunk: i64) -> i32 {
+        let _ = p
+        if sources.at.entry_index(chunk) is .Some(idx) {
+            if !sources.at.entries[idx].val.is_empty() {
+                return 0
+            }
+        }
+        i32.MAX
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Job {
+    Resort(i64, i32)
+    Release(i64, bool, bool)
+    Submit(i64)
+    Poll
+}
+
+@derive(Copy, Eq)
+pub enum MainTask {
+    Hand(i64, bool)
+    Check(i64)
+    RemoveTicket(i64)
+    Release(i64)
+    Free(i64)
+}
+
+pub struct TaskQueue {
+    pub levels: Vec<LinkedLongMap<i32>>
+    pub top: i32
+}
+
+pub fn TaskQueue.new() -> TaskQueue {
+    let levels: Vec<LinkedLongMap<i32>> = Vec.with_capacity(QUEUE_LEVELS.to_u64())
+    for _ in 0..QUEUE_LEVELS.to_u64() {
+        levels.push(LinkedLongMap.new())
+    }
+    TaskQueue { levels: levels, top: QUEUE_LEVELS }
+}
+
+pub fn TaskQueue.has_work(q: TaskQueue) -> bool {
+    q.top < QUEUE_LEVELS
+}
+
+fn TaskQueue.skip_empty(mut q: TaskQueue) {
+    while q.top < QUEUE_LEVELS && q.levels[q.top.to_u64()].is_empty() {
+        q.top += 1
+    }
+}
+
+fn TaskQueue.resort(mut q: TaskQueue, old: i32, chunk: i64, new: i32) {
+    if old >= QUEUE_LEVELS {
+        return
+    }
+    let tasks = q.levels[old.to_u64()].remove(chunk) ?? 0
+    if old == q.top {
+        q.skip_empty()
+    }
+    if tasks > 0 {
+        q.add(chunk, new, tasks)
+    }
+}
+
+fn TaskQueue.add(mut q: TaskQueue, chunk: i64, level: i32, tasks: i32) {
+    let at = level.to_u64()
+    if q.levels[at].contains(chunk) {
+        let prev = q.levels[at].get_cloned(chunk) ?? 0
+        q.levels[at].insert(chunk, prev + tasks)
+    } else {
+        q.levels[at].insert(chunk, tasks)
+    }
+    if level < q.top {
+        q.top = level
+    }
+}
+
+fn TaskQueue.release(mut q: TaskQueue, chunk: i64, clear: bool) {
+    if clear {
+        for lv in mut q.levels {
+            let _ = lv.remove(chunk)
+        }
+    }
+    q.skip_empty()
+}
+
+fn TaskQueue.pop(mut q: TaskQueue) -> Option<(i64, i32)> {
+    if !q.has_work() {
+        return .None
+    }
+    let first = q.levels[q.top.to_u64()].pop_first()
+    q.skip_empty()
+    first
+}
+
+pub struct Dispatcher {
+    pub jobs: Vec<std.VecDeque<Job>>
+    pub queue: TaskQueue
+    pub in_execution: LongMap<u8>
+    pub sleeping: bool
+    pub most: u64
+}
+
+pub fn Dispatcher.new() -> Dispatcher {
+    let jobs: Vec<std.VecDeque<Job>> = Vec.with_capacity(4)
+    for _ in 0..4 {
+        jobs.push(std.VecDeque.new())
+    }
+    Dispatcher { jobs: jobs, queue: TaskQueue.new(), in_execution: LongMap.new(16), sleeping: true, most: MAX_IN_EXECUTION }
+}
+
+fn Dispatcher.schedule(mut d: Dispatcher, job: Job) {
+    let p: u64 = match job {
+        .Resort(_, _) => 0,
+        .Release(_, _, _) => 1,
+        .Submit(_) => 2,
+        .Poll => 3,
+    }
+    d.jobs[p].push_back(job)
+}
+
+fn Dispatcher.has_jobs(d: Dispatcher) -> bool {
+    for q in d.jobs {
+        if !q.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+fn Dispatcher.next_job(mut d: Dispatcher) -> Option<Job> {
+    for i in 0..4 {
+        if d.jobs[i].pop_front() is .Some(job) {
+            return .Some(job)
+        }
+    }
+    .None
+}
+
+fn Dispatcher.wake(mut d: Dispatcher) {
+    if d.sleeping {
+        d.sleeping = false
+        d.schedule(Job.Poll)
+    }
+}
+
+/// Whether there are players near a chunk for mobs to spawn.
+@derive(Copy, Eq)
+pub enum Nearby {
+    Yes
+    Check
+    No
+}
+
+pub struct DistanceManager {
+    pub tickets: TicketStorage
+    pub trackers: Trackers
+    pub players: Players
+    pub spawn: ChunkTracker
+    pub spawn_levels: PlayerLevels
+    pub player: ChunkTracker
+    pub player_levels: PlayerLevels
+    pub view_range: i32
+    pub queue_levels: LongMap<i32>
+    pub dispatcher: Dispatcher
+    pub to_release: LongMap<u8>
+    pub simulation_range: i32
+    pub main: std.VecDeque<MainTask>
+    pub changes: Vec<i64>
+    pub holding: bool
+    pub held: Vec<i64>
+    pub last_update: ChunkUpdate
+}
+
+pub fn DistanceManager.new(move tickets: TicketStorage) -> DistanceManager {
+    DistanceManager {
+        tickets: tickets,
+        trackers: Trackers.new(),
+        players: Players.new(),
+        spawn: ChunkTracker.new(SPAWN_DISTANCE + 2),
+        spawn_levels: PlayerLevels.new(SPAWN_DISTANCE, false),
+        player: ChunkTracker.new(PLAYER_DISTANCE + 2),
+        player_levels: PlayerLevels.new(PLAYER_DISTANCE, true),
+        view_range: 0,
+        queue_levels: LongMap.new(16),
+        dispatcher: Dispatcher.new(),
+        to_release: LongMap.new(16),
+        simulation_range: 10,
+        main: std.VecDeque.new(),
+        changes: Vec.new(),
+        holding: false,
+        held: Vec.new(),
+        last_update: ChunkUpdate.new(),
+    }
+}
+
+pub fn DistanceManager.holder(dm: DistanceManager, chunk: i64) -> Option<Holder> {
+    dm.trackers.holders.holder(chunk)
+}
+
+pub fn DistanceManager.unloading(dm: DistanceManager, chunk: i64) -> Option<Holder> {
+    dm.trackers.holders.unloading(chunk)
+}
+
+pub fn DistanceManager.holder_chunks(dm: DistanceManager) -> Vec<i64> {
+    dm.trackers.holders.chunks()
+}
+
+pub fn DistanceManager.unloading_chunks(dm: DistanceManager) -> Vec<i64> {
+    dm.trackers.holders.unloading_chunks()
+}
+
+pub fn DistanceManager.dropping_chunks(dm: DistanceManager) -> Vec<i64> {
+    dm.trackers.holders.dropping_chunks()
+}
+
+pub fn DistanceManager.unloads_queued(dm: DistanceManager) -> u64 {
+    dm.trackers.holders.unloads_queued()
+}
+
+pub fn DistanceManager.holders_modified(dm: DistanceManager) -> bool {
+    dm.trackers.holders.is_modified()
+}
+
+pub fn DistanceManager.drop_unloaded(mut dm: DistanceManager) -> Vec<i64> {
+    ChunkHolders.drop_unloaded(mut dm.trackers.holders)
+}
+
+pub fn DistanceManager.unload_next(mut dm: DistanceManager) -> bool {
+    ChunkHolders.unload_next(mut dm.trackers.holders)
+}
+
+pub fn DistanceManager.take_changed(mut dm: DistanceManager) -> Vec<i64> {
+    std.mem.take(mut dm.changes)
+}
+
+pub fn DistanceManager.take_unloaded(mut dm: DistanceManager) -> Vec<i64> {
+    std.mem.take(mut dm.trackers.holders.unloaded)
+}
+
+pub fn DistanceManager.take_entered_block_ticking(mut dm: DistanceManager) -> Vec<i64> {
+    std.mem.take(mut dm.trackers.simulated.entered_block_ticking)
+}
+
+pub fn DistanceManager.promote(mut dm: DistanceManager) -> bool {
+    ChunkHolders.promote(mut dm.trackers.holders)
+}
+
+pub fn DistanceManager.add_ticket(mut dm: DistanceManager, chunk: i64, ticket: Ticket) -> bool {
+    TicketStorage.add(mut dm.tickets, chunk, ticket, mut dm.trackers)
+}
+
+pub fn DistanceManager.remove_ticket(mut dm: DistanceManager, chunk: i64, ticket: Ticket) -> bool {
+    TicketStorage.remove(mut dm.tickets, chunk, ticket, mut dm.trackers)
+}
+
+pub fn DistanceManager.update_forced(mut dm: DistanceManager, x: i32, z: i32, forced: bool) -> bool {
+    TicketStorage.update_forced(mut dm.tickets, x, z, forced, mut dm.trackers)
+}
+
+pub fn DistanceManager.activate_saved(mut dm: DistanceManager) {
+    TicketStorage.activate_all_deactivated(mut dm.tickets, mut dm.trackers)
+}
+
+pub fn DistanceManager.deactivate_on_closing(mut dm: DistanceManager) {
+    TicketStorage.deactivate_on_closing(mut dm.tickets, mut dm.trackers)
+}
+
+pub fn DistanceManager.purge_stale<H: Holders>(mut dm: DistanceManager, holders: H) {
+    TicketStorage.purge_stale(mut dm.tickets, holders, mut dm.trackers)
+}
+
+fn DistanceManager.sync_spawn_levels(mut dm: DistanceManager) {
+    let _ = ChunkTracker.run_updates(mut dm.spawn, i32.MAX, mut dm.spawn_levels, dm.players)
+}
+
+pub fn DistanceManager.run_all_updates(mut dm: DistanceManager) -> bool {
+    dm.last_update = ChunkUpdate.new()
+    dm.sync_spawn_levels()
+    if dm.trackers.simulation_updates(dm.tickets) {
+        if dm.trackers.simulated.entity_ticking_dirty {
+            Simulated.refresh_entity_ticking(mut dm.trackers.simulated)
+        }
+    }
+    dm.run_player_updates()
+    let updated = dm.trackers.loading_updates(dm.tickets)
+    if !dm.trackers.holders.changed.is_empty() {
+        while dm.trackers.holders.changed.pop_first() is .Some(chunk) {
+            let holder = ChunkHolders.u_get(dm.trackers.holders, chunk) ?? Holder { serial: 0, ticket_level: NO_TICKET }
+            let old_level = holder.old_ticket_level
+            let new_level = holder.ticket_level
+            let was_loaded = old_level <= MAX_LEVEL
+            let now_loaded = new_level <= MAX_LEVEL
+            if !was_loaded && now_loaded {
+                dm.last_update.load.push(chunk)
+            } else if was_loaded && !now_loaded {
+                dm.last_update.unload.push(chunk)
+            } else if was_loaded && now_loaded {
+                let was_rank = status_rank(chunk_status(old_level))
+                let now_rank = status_rank(chunk_status(new_level))
+                if now_rank > was_rank {
+                    dm.last_update.promote.push(chunk)
+                } else if now_rank < was_rank {
+                    dm.last_update.demote.push(chunk)
+                }
+            }
+            ChunkHolders.update_futures(mut dm.trackers.holders, chunk, mut dm.main)
+            dm.changes.push(chunk)
+        }
+        return true
+    }
+    if !dm.to_release.is_empty() {
+        let chunks = dm.to_release.keys_order()
+        for chunk in chunks {
+            if !dm.has_player_ticket(chunk) {
+                continue
+            }
+            if !ChunkHolders.u_contains(dm.trackers.holders, chunk) {
+                continue
+            }
+            let idx = ChunkHolders.u_idx(dm.trackers.holders, chunk) ?? 0
+            if dm.trackers.holders.updating.entries[idx].val.ticking == Ticking.Waiting {
+                dm.trackers.holders.updating.entries[idx].val.waiting += 1
+            } else {
+                dm.main.push_back(MainTask.Free(chunk))
+            }
+        }
+        dm.to_release.clear()
+    }
+    updated
+}
+
+pub fn DistanceManager.add_player(mut dm: DistanceManager, chunk: i64, player: i32) {
+    if dm.players.at.entry_index(chunk) is .Some(idx) {
+        let list = dm.players.at.entries[idx].val.view_of()
+        let found = false
+        for p in list {
+            if p == player { found = true }
+        }
+        if !found {
+            dm.players.at.entries[idx].val.push(player)
+        }
+    } else {
+        let list: Vec<i32> = Vec.with_capacity(2)
+        list.push(player)
+        dm.players.at.insert(chunk, list)
+    }
+    ChunkTracker.update(mut dm.spawn, chunk, 0, true, dm.spawn_levels)
+    ChunkTracker.update(mut dm.player, chunk, 0, true, dm.player_levels)
+    let level = dm.player_ticket_level()
+    let _ = DistanceManager.add_ticket(mut dm, chunk, Ticket.new(TicketType.PlayerSimulation, level))
+}
+
+pub fn DistanceManager.remove_player(mut dm: DistanceManager, chunk: i64, player: i32) {
+    if dm.players.at.entry_index(chunk) is .None {
+        return
+    }
+    let idx = dm.players.at.entry_index(chunk) ?? 0
+    let n = dm.players.at.entries[idx].val.len()
+    let at = u64.MAX
+    for i in 0..n {
+        if dm.players.at.entries[idx].val[i] == player {
+            at = i
+            break
+        }
+    }
+    if at != u64.MAX {
+        let _ = dm.players.at.entries[idx].val.remove(at) ?? 0
+    }
+    if dm.players.at.entries[idx].val.is_empty() {
+        let _ = dm.players.at.remove(chunk)
+        ChunkTracker.update(mut dm.spawn, chunk, i32.MAX, false, dm.spawn_levels)
+        ChunkTracker.update(mut dm.player, chunk, i32.MAX, false, dm.player_levels)
+        let level = dm.player_ticket_level()
+        let _ = DistanceManager.remove_ticket(mut dm, chunk, Ticket.new(TicketType.PlayerSimulation, level))
+    }
+}
+
+pub fn DistanceManager.update_player_tickets(mut dm: DistanceManager, view_distance: i32) {
+    let range = if view_distance < PLAYER_DISTANCE { view_distance } else { PLAYER_DISTANCE }
+    let chunks: Vec<i64> = Vec.new()
+    let levels: Vec<i32> = Vec.new()
+    for k in dm.player_levels.chunks.keys_order() {
+        chunks.push(k)
+        levels.push(dm.player_levels.chunks.get_cloned(k) ?? (PLAYER_DISTANCE + 2))
+    }
+    let old = dm.view_range
+    for i in 0..chunks.len() {
+        dm.on_level_change(chunks[i], levels[i] <= old, levels[i] <= range)
+    }
+    dm.view_range = range
+}
+
+pub fn DistanceManager.update_simulation_distance(mut dm: DistanceManager, distance: i32) {
+    if distance != dm.simulation_range {
+        dm.simulation_range = distance
+        let level = dm.player_ticket_level()
+        TicketStorage.replace_level_of_type(mut dm.tickets, level, TicketType.PlayerSimulation, mut dm.trackers)
+    }
+}
+
+pub fn DistanceManager.view_distance(dm: DistanceManager) -> i32 {
+    dm.view_range
+}
+
+pub fn DistanceManager.simulation_distance(dm: DistanceManager) -> i32 {
+    dm.simulation_range
+}
+
+pub fn DistanceManager.chunk_level(dm: DistanceManager, chunk: i64, simulation: bool) -> i32 {
+    if simulation {
+        return ChunkLevels.level(dm.trackers.simulated, chunk)
+    }
+    ChunkLevels.level(dm.trackers.holders, chunk)
+}
+
+pub fn DistanceManager.natural_spawn_chunk_count(mut dm: DistanceManager) -> u64 {
+    dm.sync_spawn_levels()
+    dm.spawn_levels.chunks.len()
+}
+
+pub fn DistanceManager.players_nearby(mut dm: DistanceManager, chunk: i64) -> Nearby {
+    dm.sync_spawn_levels()
+    let distance = ChunkLevels.level(dm.spawn_levels, chunk)
+    if distance <= SURE_SPAWN_DISTANCE {
+        return Nearby.Yes
+    }
+    if distance > SPAWN_DISTANCE {
+        return Nearby.No
+    }
+    Nearby.Check
+}
+
+pub fn DistanceManager.debug_status(dm: DistanceManager) -> str {
+    let rest: Vec<i64> = Vec.new()
+    let has_zero = false
+    for k in dm.dispatcher.in_execution.keys_order() {
+        if k == 0 {
+            has_zero = true
+        } else {
+            rest.push(k)
+        }
+    }
+    let s = "player ticket throttler=["
+    if has_zero {
+        s.push("0:[0, 0]")
+    }
+    let i = rest.len()
+    while i > 0 {
+        i -= 1
+        let k = rest[i]
+        if has_zero || i + 1 < rest.len() {
+            s.push(",")
+        }
+        s.push("${k}:[${unpack_chunk_x(k)}, ${unpack_chunk_z(k)}]")
+    }
+    s.push("], s=${dm.dispatcher.sleeping}")
+    s
+}
+
+pub fn DistanceManager.releasing_chunks(dm: DistanceManager) -> Vec<i64> {
+    dm.to_release.keys_order()
+}
+
+pub fn DistanceManager.dispatcher_sleeping(dm: DistanceManager) -> bool {
+    dm.dispatcher.sleeping
+}
+
+pub fn DistanceManager.executing_chunks(dm: DistanceManager) -> Vec<i64> {
+    dm.dispatcher.in_execution.keys_order()
+}
+
+pub fn DistanceManager.task_queue_top(dm: DistanceManager) -> i32 {
+    dm.dispatcher.queue.top
+}
+
+pub fn DistanceManager.queued_tasks(dm: DistanceManager, level: i32) -> Vec<(i64, i32)> {
+    dm.dispatcher.queue.levels[level.to_u64()].pairs_order()
+}
+
+pub fn DistanceManager.queued_jobs(dm: DistanceManager) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(4)
+    for q in dm.dispatcher.jobs {
+        out.push(q.len())
+    }
+    out
+}
+
+fn map_pairs(m: LongMap<i32>) -> Vec<(i64, i32)> {
+    let out: Vec<(i64, i32)> = Vec.with_capacity(m.len())
+    for k in m.keys_order() {
+        out.push((k, m.get_cloned(k) ?? 0))
+    }
+    out
+}
+
+pub fn DistanceManager.simulation_levels(dm: DistanceManager) -> Vec<(i64, i32)> {
+    map_pairs(dm.trackers.simulated.chunks)
+}
+
+pub fn DistanceManager.spawn_distances(dm: DistanceManager) -> Vec<(i64, i32)> {
+    map_pairs(dm.spawn_levels.chunks)
+}
+
+pub fn DistanceManager.player_distances(dm: DistanceManager) -> Vec<(i64, i32)> {
+    map_pairs(dm.player_levels.chunks)
+}
+
+pub fn DistanceManager.queued_levels(dm: DistanceManager) -> Vec<(i64, i32)> {
+    map_pairs(dm.queue_levels)
+}
+
+fn DistanceManager.player_ticket_level(dm: DistanceManager) -> i32 {
+    let level = PLAYER_TICKET_LEVEL - dm.simulation_range
+    if level < 0 { 0 } else { level }
+}
+
+fn DistanceManager.has_player_ticket(dm: DistanceManager, chunk: i64) -> bool {
+    if dm.tickets.tickets.entry_index(chunk) is .Some(idx) {
+        for t in dm.tickets.tickets.entries[idx].val.view_of() {
+            if t.kind == TicketType.PlayerLoading {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn DistanceManager.run_player_updates(mut dm: DistanceManager) {
+    let _ = ChunkTracker.run_updates(mut dm.player, i32.MAX, mut dm.player_levels, dm.players)
+    if dm.player_levels.changed.is_empty() {
+        return
+    }
+    let chunks: Vec<i64> = Vec.new()
+    let olds: Vec<i32> = Vec.new()
+    for k in dm.player_levels.changed.keys_order() {
+        chunks.push(k)
+        olds.push(dm.player_levels.changed.get_cloned(k) ?? 0)
+    }
+    dm.player_levels.changed.clear()
+    let view = dm.view_range
+    for i in 0..chunks.len() {
+        let chunk = chunks[i]
+        let old = olds[i]
+        let level = ChunkLevels.level(dm.player_levels, chunk)
+        dm.dispatcher.schedule(Job.Resort(chunk, level))
+        dm.on_level_change(chunk, old <= view, level <= view)
+    }
+}
+
+priv fn DistanceManager.on_level_change(mut dm: DistanceManager, chunk: i64, saw: bool, sees: bool) {
+    if saw == sees {
+        return
+    }
+    if sees {
+        dm.dispatcher.schedule(Job.Submit(chunk))
+    } else {
+        dm.dispatcher.schedule(Job.Release(chunk, true, true))
+    }
+}
+
+pub fn DistanceManager.run_dispatcher(mut dm: DistanceManager) -> bool {
+    let .Some(job) = dm.dispatcher.next_job() else { return false }
+    match job {
+        .Resort(chunk, level) => {
+            let old = dm.queue_levels.get_cloned(chunk) ?? (PLAYER_DISTANCE + 2)
+            if level != old {
+                dm.dispatcher.queue.resort(old, chunk, level)
+                if level >= PLAYER_DISTANCE + 2 {
+                    let _ = dm.queue_levels.remove(chunk)
+                } else {
+                    dm.queue_levels.insert(chunk, level)
+                }
+            }
+        }
+        .Release(chunk, clear, remove_ticket) => {
+            dm.dispatcher.queue.release(chunk, clear)
+            let _ = dm.dispatcher.in_execution.remove(chunk)
+            dm.dispatcher.wake()
+            if remove_ticket {
+                dm.main.push_back(MainTask.RemoveTicket(chunk))
+            }
+        }
+        .Submit(chunk) => {
+            let level = dm.queue_levels.get_cloned(chunk) ?? (PLAYER_DISTANCE + 2)
+            dm.dispatcher.queue.add(chunk, level, 1)
+            dm.dispatcher.wake()
+        }
+        .Poll => {
+            if dm.dispatcher.in_execution.len() >= dm.dispatcher.most {
+                dm.dispatcher.sleeping = true
+            } else {
+                let popped = dm.dispatcher.queue.pop()
+                if popped is .Some(pair) {
+                    let (chunk, tasks) = pair
+                    dm.dispatcher.in_execution.insert(chunk, 1u8)
+                    for i in 0..tasks.to_u64() {
+                        dm.main.push_back(MainTask.Hand(chunk, i + 1 == tasks.to_u64()))
+                    }
+                } else {
+                    dm.dispatcher.sleeping = true
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn DistanceManager.run_main(mut dm: DistanceManager) -> bool {
+    let .Some(task) = dm.main.pop_front() else { return false }
+    match task {
+        .Hand(chunk, last) => {
+            dm.main.push_back(MainTask.Check(chunk))
+            if last {
+                dm.dispatcher.schedule(Job.Poll)
+            }
+        }
+        .Check(chunk) => {
+            if ChunkLevels.level(dm.player_levels, chunk) <= dm.view_range {
+                let _ = DistanceManager.add_ticket(mut dm, chunk, Ticket.new(TicketType.PlayerLoading, PLAYER_TICKET_LEVEL))
+                dm.to_release.insert(chunk, 1u8)
+            } else {
+                dm.dispatcher.schedule(Job.Release(chunk, false, false))
+            }
+        }
+        .RemoveTicket(chunk) => {
+            let _ = DistanceManager.remove_ticket(mut dm, chunk, Ticket.new(TicketType.PlayerLoading, PLAYER_TICKET_LEVEL))
+        }
+        .Release(chunk) => {
+            if dm.holding {
+                dm.held.push(chunk)
+            } else {
+                dm.dispatcher.schedule(Job.Release(chunk, false, false))
+            }
+        }
+        .Free(chunk) => {
+            dm.dispatcher.schedule(Job.Release(chunk, false, false))
+        }
+    }
+    true
+}
+
+fn DistanceManager.ticking_ready(mut dm: DistanceManager, chunk: i64, at_once: bool) -> bool {
+    if ChunkHolders.u_idx(dm.trackers.holders, chunk) is .Some(idx) {
+        if dm.trackers.holders.updating.entries[idx].val.ticking != Ticking.Waiting {
+            return false
+        }
+        let waiting = dm.trackers.holders.updating.entries[idx].val.waiting
+        for _ in 0..waiting {
+            if at_once {
+                dm.main.push_back(MainTask.Free(chunk))
+            } else {
+                dm.main.push_back(MainTask.Release(chunk))
+            }
+        }
+        dm.trackers.holders.updating.entries[idx].val.waiting = 0
+        dm.trackers.holders.updating.entries[idx].val.ticking = Ticking.Ready
+        return true
+    }
+    if dm.trackers.holders.pending_unloads.node_index(chunk) is .Some(idx) {
+        if dm.trackers.holders.pending_unloads.entries[idx].val.ticking != Ticking.Waiting {
+            return false
+        }
+        let waiting = dm.trackers.holders.pending_unloads.entries[idx].val.waiting
+        for _ in 0..waiting {
+            if at_once {
+                dm.main.push_back(MainTask.Free(chunk))
+            } else {
+                dm.main.push_back(MainTask.Release(chunk))
+            }
+        }
+        dm.trackers.holders.pending_unloads.entries[idx].val.waiting = 0
+        dm.trackers.holders.pending_unloads.entries[idx].val.ticking = Ticking.Ready
+        return true
+    }
+    false
+}
+
+pub fn DistanceManager.entity_ticking_ready(mut dm: DistanceManager, chunk: i64) -> bool {
+    dm.ticking_ready(chunk, false)
+}
+
+pub fn DistanceManager.entity_ticking_ready_at_once(mut dm: DistanceManager, chunk: i64) -> bool {
+    dm.ticking_ready(chunk, true)
+}
+
+pub fn DistanceManager.ready_first(mut dm: DistanceManager, most: i64) -> i64 {
+    let readied: i64 = 0
+    let cur = dm.trackers.holders.updating.head
+    while cur >= 0 {
+        if readied >= most {
+            break
+        }
+        let idx = cur.to_u64()
+        let next = dm.trackers.holders.updating.entries[idx].next
+        let chunk = dm.trackers.holders.updating.entries[idx].key
+        if dm.ticking_ready(chunk, false) {
+            readied += 1
+        }
+        cur = next
+    }
+    readied
+}
+
+pub fn DistanceManager.hold_releases(mut dm: DistanceManager, hold: bool) {
+    dm.holding = hold
+}
+
+pub fn DistanceManager.releases_held(dm: DistanceManager) -> bool {
+    !dm.held.is_empty()
+}
+
+pub fn DistanceManager.let_releases_go(mut dm: DistanceManager) {
+    let held = dm.held.clone()
+    for chunk in held {
+        dm.dispatcher.schedule(Job.Release(chunk, false, false))
+    }
+    dm.held.clear()
+}
+
+pub fn DistanceManager.set_most_in_execution(mut dm: DistanceManager, most: u64) {
+    dm.dispatcher.most = if most < 1 { 1 } else { most }
+}
+
+pub fn DistanceManager.queued_level(dm: DistanceManager, chunk: i64) -> i32 {
+    dm.queue_levels.get_cloned(chunk) ?? (PLAYER_DISTANCE + 2)
+}
+
+pub fn DistanceManager.holder_at_level(dm: DistanceManager, chunk: i64) -> i32 {
+    dm.trackers.holders.level(chunk)
+}
+
+pub fn DistanceManager.simulation_level(dm: DistanceManager, chunk: i64) -> i32 {
+    dm.trackers.simulated.level(chunk)
+}
+
+
+pub fn DistanceManager.holder_status(dm: DistanceManager, chunk: i64) -> ChunkStatus {
+    chunk_status(dm.trackers.holders.level(chunk))
+}
+
+pub fn DistanceManager.simulated_status(dm: DistanceManager, chunk: i64) -> ChunkStatus {
+    chunk_status(dm.trackers.simulated.level(chunk))
+}
+
+pub fn DistanceManager.take_update(mut dm: DistanceManager) -> ChunkUpdate {
+    let load = dm.last_update.load.clone()
+    let promote = dm.last_update.promote.clone()
+    let demote = dm.last_update.demote.clone()
+    let unload = dm.last_update.unload.clone()
+    dm.last_update = ChunkUpdate.new()
+    ChunkUpdate { load: load, promote: promote, demote: demote, unload: unload }
+}
+
+pub fn DistanceManager.take_update_lists(mut dm: DistanceManager) -> ChunkUpdate {
+    let load = dm.last_update.load.clone()
+    let promote = dm.last_update.promote.clone()
+    let demote = dm.last_update.demote.clone()
+    let unload = dm.last_update.unload.clone()
+    dm.last_update = ChunkUpdate.new()
+    ChunkUpdate { load: load, promote: promote, demote: demote, unload: unload }
+}
+
+pub fn DistanceManager.force_loaded_chunks(dm: DistanceManager) -> Vec<i64> {
+    TicketStorage.forced_chunks(dm.tickets)
+}
+
+pub fn DistanceManager.is_force_loaded(dm: DistanceManager, chunk: i64) -> bool {
+    TicketStorage.is_forced(dm.tickets, chunk)
+}

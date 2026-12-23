@@ -1,0 +1,177 @@
+// What the net thread knows about the server while it talks to clients: the settings, the prepared
+// configuration packets, who is online, and the scratch state every connection shares.
+namespace bmc
+
+/// One player who finished configuration, as the status answer and the duplicate check see them.
+pub struct OnlinePlayer {
+    pub conn: u64
+    pub id: std.Uuid
+    pub name: str
+    pub listing: bool
+}
+
+/// The server resource pack of server.properties.
+pub struct ResourcePack {
+    pub required: bool
+    /// The framed resource_pack_push packet.
+    pub frame: std.bytes.Bytes
+}
+
+/// One code of conduct text, framed for a client whose language is `language`.
+pub struct Conduct {
+    pub language: str
+    pub frame: std.bytes.Bytes
+}
+
+/// Settings and prepared data. Only `start` writes it.
+pub struct Host {
+    pub online_mode: bool
+    pub compression_threshold: i32
+    pub max_players: i32
+    pub whitelist_on: bool
+    pub prevent_proxy_connections: bool
+    pub accepts_transfers: bool
+    pub hide_online_players: bool
+    pub enable_status: bool
+    pub enable_legacy_status: bool
+    pub enforce_secure_profile: bool
+    /// `rate-limit`: packets per second before a kick, 0 for none.
+    pub rate_limit: i32
+    /// `allowed-connection-ids`, split; empty accepts everybody.
+    pub allowed_ids: Vec<str>
+    pub motd: str
+    pub status_contact: str
+    pub favicon: Option<str>
+    pub session_id: mcwire.Uuid
+    pub config: PreparedConfig
+    pub conducts: Vec<Conduct>
+    pub resource_pack: Option<ResourcePack>
+    pub access: AccessData
+}
+
+/// What every connection's code shares on the net thread.
+pub struct Ctx {
+    pub host: Host
+    pub online: Vec<OnlinePlayer>
+    pub factory: mccrypt.ServerSideFactory
+    /// One encoder for every connection: its scratch buffers are the only state it keeps.
+    pub enc: mcwire.Encoder
+    /// The packet body being written; cleared by each writer.
+    pub body: std.bytes.Bytes
+    /// What connections ask the net loop to do.
+    pub events: Vec<ConnEvent>
+    /// The status answer, rebuilt when players change or every five seconds, like vanilla.
+    pub status_json: str
+    pub status_ms: u64
+    /// Play packets the tick's queue still has room for in this pass.
+    pub play_room: u64
+    /// Monotonic milliseconds, set once per pass.
+    pub now_ms: u64
+    /// Wall clock milliseconds, for ban expiry.
+    pub wall_ms: i64
+}
+
+/// The net thread's context for `host`.
+pub fn Ctx.new(move host: Host, move factory: mccrypt.ServerSideFactory) -> Ctx {
+    Ctx {
+        host,
+        online: [],
+        factory,
+        enc: mcwire.Encoder.new(),
+        body: std.bytes.Bytes.with_capacity(1024),
+        events: [],
+        status_json: "",
+        status_ms: 0,
+        play_room: 0,
+        now_ms: 0,
+        wall_ms: 0,
+    }
+}
+
+/// The connection that plays as `id`.
+pub fn Ctx.playing(x: Ctx, id: std.Uuid) -> Option<u64> {
+    for p in x.online {
+        if p.id == id { return .Some(p.conn) }
+    }
+    .None
+}
+
+/// Whether vanilla's `DedicatedServer.acceptsConnection` lets a client in that asked for
+/// `host_name`: with `allowed-connection-ids` set, the `_id` query property must be on it.
+pub fn Host.accepts(h: Host, host_name: str) -> bool {
+    if h.allowed_ids.is_empty() { return true }
+    let .Some(id) = connection_id(host_name) else { return false }
+    h.allowed_ids.contains(id)
+}
+
+/// The `_id` property of a handshake host name (`host?_id=x&_o=y`); the last one counts.
+priv fn connection_id(host_name: str) -> Option<str> {
+    let q = host_name.find("?") catch { std.NotFound => return .None }
+    let found: Option<str> = .None
+    let query = host_name[q + 1..].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        let key = part[..eq].clone()
+        if url_decode(key) != "_id" { continue }
+        let value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
+        found = .Some(url_decode(value))
+    }
+    found
+}
+
+/// Java's `URLDecoder.decode`; text it would refuse comes back unchanged.
+priv fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+        } else if b == '%' {
+            if i + 2 >= s.len() { return s.clone() }
+            let .Some(hi) = hex_value(s.byte(i + 1)) else { return s.clone() }
+            let .Some(lo) = hex_value(s.byte(i + 2)) else { return s.clone() }
+            out.push_byte(hi * 16 + lo)
+            i += 2
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Client settings before the client sends any (vanilla's `ClientInformation.createDefault`).
+pub fn default_client_info() -> mcproto.ClientInformation {
+    mcproto.ClientInformation {
+        language: "en_us",
+        view_distance: 2,
+        chat_visibility: .Full,
+        chat_colors: true,
+        model_customisation: 0,
+        main_hand: .Right,
+        text_filtering_enabled: false,
+        allows_listing: false,
+        particle_status: .All,
+    }
+}
+
+test "allowed connection ids read the last _id of the query" {
+    let h = test_host()
+    assert h.accepts("play.example.org")
+    h.allowed_ids = ["abc", "x y"]
+    assert !h.accepts("play.example.org")
+    assert !h.accepts("play.example.org?_o=a")
+    assert !h.accepts("play.example.org?_id=zzz")
+    assert h.accepts("play.example.org?_o=a&_id=abc")
+    assert h.accepts("play.example.org?_id=zzz&_id=x+y")
+    assert h.accepts("play.example.org?%5Fid=x%20y")
+    assert !h.accepts("play.example.org?_id=abc&_id=")
+}

@@ -1,0 +1,148 @@
+namespace mcslot
+
+// Strings that need more than the 65,535 bytes NBT has room for. Vanilla keeps them in memory,
+// hashes them in full, writes `""` in their place to files, and cannot send them. `RawNbt` holds
+// its tag as bytes, so the bytes have a short mark where such a string belongs.
+
+/// The longest string NBT can hold, in bytes of modified UTF-8.
+const MAX_NBT_TEXT: u64 = 65535
+
+/// The strings the marks in a tag's bytes stand for.
+struct LongTexts {
+    /// What a mark starts with; the index in `texts` follows. No other string starts with it.
+    mark: str
+    /// In the order they would be written.
+    texts: Vec<str>
+}
+
+priv fn mutf8_size(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c == 0 { 2 } else if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 * mcnbt.held_units(c) }
+    }
+    n
+}
+
+priv fn too_long(s: str) -> bool { s.len() * 2 > MAX_NBT_TEXT && mutf8_size(s) > MAX_NBT_TEXT }
+
+/// How many `~` the strings of a tag start with at most.
+priv fn tildes(t: mcnbt.Tag) -> u64 {
+    match t {
+        .String(s) => lead_of(s),
+        .List(xs) => {
+            let most: u64 = 0
+            for x in xs { most = std.num.max(most, tildes(x)) }
+            most
+        },
+        .Compound(c) => {
+            let most: u64 = 0
+            for x in c.entries() { most = std.num.max(most, std.num.max(lead_of(x.key), tildes(x.value))) }
+            most
+        },
+        _ => 0,
+    }
+}
+
+priv fn lead_of(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == '~' { n += 1 }
+    n
+}
+
+/// `s`, or a mark for it once it is in `texts`.
+priv fn marked(s: str, mark: str, mut texts: Vec<str>) -> str {
+    if !too_long(s) { return s.clone() }
+    texts.push(s.clone())
+    "$mark${texts.len() - 1}"
+}
+
+/// The tag with marks for its long strings, which go to `texts`.
+priv fn take_out(t: mcnbt.Tag, mark: str, mut texts: Vec<str>) -> mcnbt.Tag {
+    match t {
+        .String(s) => mcnbt.Tag.String(marked(s, mark, mut texts)),
+        .List(xs) => {
+            let out: Vec<mcnbt.Tag> = Vec.with_capacity(xs.len())
+            for x in xs { out.push(take_out(x, mark, mut texts)) }
+            mcnbt.Tag.List(out)
+        },
+        .Compound(c) => {
+            let out = mcnbt.Compound.with_capacity(c.len())
+            let es = c.entries()
+            for i in c.java_order() {
+                let key = marked(es[i].key, mark, mut texts)
+                out.put_owned(key, take_out(es[i].value, mark, mut texts))
+            }
+            mcnbt.Tag.Compound(out)
+        },
+        other => other.clone(),
+    }
+}
+
+/// The string a mark stands for.
+fn LongTexts.get(l: LongTexts, s: str) -> Option<view str> from { l } {
+    if !s.starts_with(l.mark) { return .None }
+    let at: u64 = 0
+    for i in l.mark.len()..s.len() { at = at * 10 + (s.byte(i) - '0').to_u64() }
+    if at < l.texts.len() { .Some(l.texts[at]) } else { .None }
+}
+
+/// The tag with the long strings back in their places.
+fn LongTexts.put_back(l: LongTexts, t: mcnbt.Tag) -> mcnbt.Tag {
+    match t {
+        .String(s) => mcnbt.Tag.String(l.whole(s)),
+        .List(xs) => {
+            let out: Vec<mcnbt.Tag> = Vec.with_capacity(xs.len())
+            for x in xs { out.push(l.put_back(x)) }
+            mcnbt.Tag.List(out)
+        },
+        .Compound(c) => {
+            let out = mcnbt.Compound.with_capacity(c.len())
+            for x in c.entries() { out.put_owned(l.whole(x.key), l.put_back(x.value)) }
+            mcnbt.Tag.Compound(out)
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn LongTexts.whole(l: LongTexts, s: str) -> str {
+    if l.get(s) is .Some(t) { t.to_owned() } else { s.clone() }
+}
+
+/// The network form of a tag that has a string too long for it.
+fn raw_with_long_texts(t: mcnbt.Tag) -> Option<RawNbt> {
+    let mark = std.text.repeat("~", tildes(t) + 1)
+    let texts: Vec<str> = []
+    let short = take_out(t, mark, mut texts)
+    let out = std.bytes.Bytes.new()
+    let how = mcnbt.WriteOptions { empty_long_strings: false, java_order: false }
+    if write_tag(short, how, mut out) is .Some(_) { return .None }
+    .Some(RawNbt { bytes: std.bytes.Bytes.into_vec(move out), long: [LongTexts { mark, texts }], twice: false, json: [] })
+}
+
+/// Java's message when such a string is to be sent: its size, and its first and last characters.
+fn LongTexts.write_error(l: LongTexts) -> str {
+    if l.texts.len() == 0 { return "" }
+    let s = l.texts[0]
+    let units: Vec<u32> = Vec.with_capacity(s.len())
+    for ch in s.chars() {
+        let c: u32 = ch
+        if mcnbt.held_half(c) != 0 {
+            units.push(mcnbt.held_half(c))
+        } else if c > 0xFFFF {
+            units.push(0xD800 + ((c - 0x10000) >> 10))
+            units.push(0xDC00 + ((c - 0x10000) & 0x3FF))
+        } else {
+            units.push(c)
+        }
+    }
+    let n = units.len()
+    "io.netty.handler.codec.EncoderException: java.io.UTFDataFormatException: encoded string (${units_text(units, 0, 8)}...${units_text(units, n - 8, n)}) too long: ${mutf8_size(s)} bytes"
+}
+
+priv fn units_text(units: Vec<u32>, from: u64, to: u64) -> str {
+    let held = ""
+    for i in from..to {
+        if units[i] >= 0xD800 && units[i] < 0xE000 { mcnbt.push_half(mut held, units[i]) } else { held.push_scalar(units[i]) }
+    }
+    mcnbt.to_utf8(held)
+}

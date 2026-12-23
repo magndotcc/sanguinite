@@ -1,0 +1,234 @@
+// The same chunks in mcstore's format.
+namespace mcsave
+
+/// How many region files stay open, as many as in vanilla's format.
+const OPEN_FILES: u64 = 256
+
+struct OpenFile { x: i32, z: i32, used: u64, file: mcstore.RegionFile }
+
+/// A folder of `.mcs` files.
+struct CompactFolder {
+    folder: str
+    sync: bool
+    open: Vec<OpenFile>
+    count: u64
+}
+
+/// Why a chunk couldn't be read or written.
+enum Trouble {
+    /// Its bytes are broken: it can be made again once a copy of them is kept.
+    Broken(str)
+    /// It may well be whole: nothing may take its place.
+    Unread(str)
+}
+
+fn Trouble.why(t: Trouble) -> str { match t { .Broken(w) | .Unread(w) => w.clone() } }
+
+/// Whether an error says that the bytes are broken, and not that they couldn't be got or are of
+/// a newer or unknown kind.
+fn trouble(e: mcstore.StoreError) -> Trouble {
+    match e.kind {
+        .ChecksumMismatch | .Truncated | .Compression | .CorruptPayload | .InvalidHeader | .TooLarge | .InvalidChunk | .UnknownString | .BadName => .Broken(e.detail.clone()),
+        _ => .Unread(e.detail.clone()),
+    }
+}
+
+/// The file with a chunk's region, or none if there is none and `create` is false.
+fn CompactFolder.file(mut f: CompactFolder, x: i32, z: i32, create: bool) -> Option<u64> needs { std.sys.Fs } fails { mcstore.StoreError } {
+    let (rx, rz) = mcstore.region_coords_of(x, z)
+    f.count += 1
+    for i in 0..f.open.len() {
+        if f.open[i].x == rx && f.open[i].z == rz {
+            f.open[i].used = f.count
+            return .Some(i)
+        }
+    }
+    let path = mcanvil.path_join(f.folder, mcstore.region_file_name(x, z))
+    if !mcanvil.fs_exists(path) {
+        if !create { return .None }
+        let top = mcanvil.existing_folder(f.folder)
+        if mcanvil.make_dirs_safe(f.folder) is .Err(why) { fail mcstore.StoreError.new(.Io, why) }
+        if f.sync { mcanvil.sync_folders(f.folder, top) catch { e => fail mcstore.StoreError.new(.Io, mcanvil.fs_exception(e, f.folder)) } }
+    }
+    let file = mcstore.RegionFile.open_with_options(path, rx, rz, mcstore.RegionOptions { sync: f.sync })?
+    if f.open.len() >= OPEN_FILES {
+        // Nothing is staged between two calls, so a file can simply be forgotten.
+        let oldest: u64 = 0
+        for i in 1..f.open.len() { if f.open[i].used < f.open[oldest].used { oldest = i } }
+        f.open.swap(oldest, f.open.len() - 1)
+        f.open.truncate(f.open.len() - 1)
+    }
+    f.open.push(OpenFile { x: rx, z: rz, used: f.count, file })
+    .Some(f.open.len() - 1)
+}
+
+/// The keys of `extra` that `ChunkNbt` keeps in fields of its own.
+const STRUCTURES: str = "structures"
+const ENTITIES: str = "entities"
+
+/// A saved chunk in mcstore's form. The quick way takes full chunks of bmc and vanilla; anything
+/// unusual goes through its NBT, which mcstore keeps whatever it holds.
+fn to_stored(mut w: Worker, names: Names, compact: mcstore.GameNames, move save: ChunkSave, saved_at: u32) -> mcstore.StoredChunk fails { mcanvil.ChunkError, mcstore.StoreError } {
+    if quick_block_entities(save, names) is .Some(entities) {
+        if quick_extra(save.rest) is .Some(extra) { return stored_quickly(move save, move entities, move extra, saved_at) }
+    }
+    w.bytes.clear()
+    w.writer.write_chunk(names.anvil, save.chunk, save.rest, mut w.bytes)?
+    let root = compound_of(w.bytes.view_of())?
+    let shape = mcstore.WorldShape { dimension: save.chunk.dimension, min_section: save.chunk.min_y() >> 4, sections: save.chunk.section_count() }
+    let keep = mcstore.KeepNames.new(compact.clone())
+    let c = mcstore.from_nbt(root, mut keep, shape, (save.rest.x, save.rest.z))?
+    c.saved_at = saved_at
+    c
+}
+
+fn compound_of(bytes: [u8]) -> mcnbt.Compound fails { mcanvil.ChunkError } {
+    let named = mcnbt.read_named(bytes, mcanvil.CHUNK_QUOTA) catch { e => fail mcanvil.ChunkError { exception: "IOException", message: mcanvil.nbt_error_string(e) } }
+    match move named.tag {
+        .Compound(c) => c,
+        _ => fail mcanvil.ChunkError { exception: "IOException", message: "Root tag must be a named compound tag" },
+    }
+}
+
+/// The block entities if each has a known type and a place in the chunk.
+fn quick_block_entities(save: ChunkSave, names: Names) -> Option<Vec<mcworld.BlockEntity>> {
+    let out: Vec<mcworld.BlockEntity> = Vec.with_capacity(save.rest.block_entities.len())
+    for t in save.rest.block_entities {
+        let .Compound(c) = t else { return .None }
+        let type_id = names.block_entities.find_full(c.get_string("id")?)?
+        let x = c.get_int("x")?
+        let y = c.get_int("y")?
+        let z = c.get_int("z")?
+        if x >> 4 != save.rest.x || z >> 4 != save.rest.z { return .None }
+        let data = mcnbt.Compound.with_capacity(c.len())
+        for e in c.entries() {
+            if e.key != "id" && e.key != "x" && e.key != "y" && e.key != "z" { data.put(e.key, e.value.clone()) }
+        }
+        out.push(mcworld.BlockEntity { x: x & 15, y, z: z & 15, type_id, data: unnamed(.Compound(move data))? })
+    }
+    .Some(out)
+}
+
+fn unnamed(tag: mcnbt.Tag) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    mcnbt.write_unnamed(tag, mut out) catch { _ => return .None }
+    .Some(out.into_vec())
+}
+
+fn quick_extra(rest: mcanvil.ChunkNbt) -> Option<Vec<u8>> {
+    if rest.status != FULL || !rest.entities.is_empty() { return .None }
+    let extra = if rest.opaque.is_empty() { mcnbt.Compound.new() } else {
+        match (try mcnbt.read_unnamed(rest.opaque.view_of(), mcanvil.CHUNK_QUOTA)) {
+            .Ok(.Compound(c)) => c.clone(),
+            _ => return .None,
+        }
+    }
+    if extra.contains(mcanvil.SECTION_EXTRAS) { return .None }
+    extra.put_compound(STRUCTURES, rest.structures.clone())
+    unnamed(.Compound(move extra))
+}
+
+fn stored_quickly(move save: ChunkSave, move entities: Vec<mcworld.BlockEntity>, move extra: Vec<u8>, saved_at: u32) -> mcstore.StoredChunk {
+    let ChunkSave { chunk, rest } = move save
+    let n = chunk.section_count()
+    let absent: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { absent.push(if leave_out(mut chunk.block_light[i]) { 1 } else { 0 }) }
+    for i in 0..n { if leave_out(mut chunk.sky_light[i]) { absent[i] |= 2 } }
+    let border = std.mem.replace(mut chunk.border_light, mcworld.BorderLight.none())
+    let c = mcstore.StoredChunk.new(move chunk)
+    c.light_absent = absent
+    c.chunk.block_entities = entities
+    c.last_update = rest.last_update
+    c.inhabited_time = rest.inhabited_time
+    c.light_correct = rest.light_correct
+    c.heightmaps = 0
+    for k in 0..6u64 { if rest.heightmaps[k].is_some() { c.heightmaps |= 1u8 << k.to_u8() } }
+    c.light_below = (saved_light(border.block_below), saved_light(border.sky_below))
+    c.light_above = (saved_light(border.block_above), saved_light(border.sky_above))
+    c.post_processing = marks_of(rest)
+    c.extra = extra
+    c.saved_at = saved_at
+    c
+}
+
+/// Whether vanilla doesn't save this light. What a reader fills in there is taken out.
+fn leave_out(mut l: mcworld.LightSection) -> bool {
+    if mcanvil.light_saved(l) { return false }
+    l = mcworld.LightSection.zero()
+    true
+}
+
+fn saved_light(l: mcworld.LightSection) -> Option<mcworld.LightSection> { if mcanvil.light_saved(l) { .Some(l.clone()) } else { .None } }
+
+/// Light as it was read, or that there is none.
+fn or_implied(l: Option<mcworld.LightSection>) -> mcworld.LightSection {
+    match l {
+        .Some(l) => l.clone(),
+        .None => mcworld.LightSection.zero().as_implied(),
+    }
+}
+
+/// The other way. Chunks that aren't full, or that hold what vanilla wouldn't write, go through
+/// their NBT and vanilla's reader.
+fn from_stored(names: Names, compact: mcstore.GameNames, move c: mcstore.StoredChunk, mut lines: Vec<mcanvil.LogLine>) -> Option<mcanvil.SavedChunk> fails { mcanvil.ChunkError, mcstore.StoreError } {
+    if c.status == "minecraft:full" && c.light_absent.len() == c.chunk.section_count() && c.exact.is_empty() && !c.partial && c.save_light && c.data_version == mcanvil.DATA_VERSION {
+        if loaded_quickly(c, names) is .Some(rest) {
+            let to_prime: Vec<i32> = []
+            for kind in [1i32, 3, 4, 5] {
+                if rest.heightmaps[kind.to_u64()].is_none() {
+                    to_prime.push(kind)
+                    rest.heightmaps[kind.to_u64()] = .Some([])
+                }
+            }
+            let chunk = move c.chunk
+            chunk.block_entities.clear()
+            for i in 0..c.light_absent.len() {
+                if c.light_absent[i] & 1 != 0 { chunk.block_light[i] = mcworld.LightSection.zero().as_implied() }
+                if c.light_absent[i] & 2 != 0 { chunk.sky_light[i] = mcworld.LightSection.zero().as_implied() }
+            }
+            chunk.border_light = mcworld.BorderLight {
+                block_below: or_implied(c.light_below.0), sky_below: or_implied(c.light_below.1),
+                block_above: or_implied(c.light_above.0), sky_above: or_implied(c.light_above.1),
+            }
+            return .Some(mcanvil.SavedChunk { chunk, rest, to_prime })
+        }
+    }
+    let root = mcstore.to_nbt(c, compact)?
+    parsed(names, root, c.chunk.x, c.chunk.z, c.chunk.dimension, c.chunk.min_y() >> 4, c.chunk.section_count().to_i32(), mut lines)?
+}
+
+/// A chunk's NBT read as vanilla reads it, whatever its version.
+fn parsed(names: Names, root: mcnbt.Compound, x: i32, z: i32, dimension: mcworld.Dimension, min_section: i32, sections: i32, mut lines: Vec<mcanvil.LogLine>) -> Option<mcanvil.SavedChunk> fails { mcanvil.ChunkError } {
+    let nbt = mcanvil.parse_chunk_any_version(names.anvil.blocks, names.anvil.biomes, names.anvil.statuses, names.anvil.fluids, min_section, sections, root, mut lines)? ?? return .None
+    mcanvil.place_chunk(mut nbt, x, z, mut lines)
+    .Some(mcanvil.SavedChunk.from_nbt(nbt, dimension, FULL, TERRAIN)?)
+}
+
+fn loaded_quickly(c: mcstore.StoredChunk, names: Names) -> Option<mcanvil.ChunkNbt> {
+    let all = if c.extra.is_empty() { mcnbt.Compound.new() } else {
+        match (try mcnbt.read_unnamed(c.extra.view_of(), mcanvil.CHUNK_QUOTA)) {
+            .Ok(.Compound(e)) => e.clone(),
+            _ => return .None,
+        }
+    }
+    if all.contains(ENTITIES) || all.contains("mcstore:sections") { return .None }
+    let rest = mcanvil.ChunkNbt.beside(c.chunk, FULL)
+    rest.structures = match all.remove(STRUCTURES) { .Some(.Compound(s)) => s.clone(), _ => return .None }
+    if !all.is_empty() { rest.opaque = unnamed(.Compound(move all))? }
+    rest.last_update = c.last_update
+    rest.inhabited_time = c.inhabited_time
+    rest.light_correct = c.light_correct
+    for k in 0..6u64 { rest.heightmaps[k] = if (c.heightmaps >> k.to_u8()) & 1 != 0 { .Some([]) } else { .None } }
+    set_marks(mut rest, c.post_processing)
+    if c.post_processing.len() != rest.post_processing.len() { return .None }
+    for b in c.chunk.block_entities {
+        let .Ok(.Compound(data)) = (try mcnbt.read_unnamed(b.data.view_of(), mcanvil.CHUNK_QUOTA)) else { return .None }
+        let tag = data.clone()
+        tag.put_string("id", names.block_entities.name(b.type_id))
+        tag.put_int("x", (c.chunk.x << 4) | b.x)
+        tag.put_int("y", b.y)
+        tag.put_int("z", (c.chunk.z << 4) | b.z)
+        rest.block_entities.push(.Compound(move tag))
+    }
+    .Some(rest)
+}

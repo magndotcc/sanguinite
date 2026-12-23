@@ -1,0 +1,345 @@
+// Decodes the blocks or the biomes of a chunk column. FORMAT.md, "Cell layers".
+namespace mcstore
+
+/// Buffers of the layer decoder, reused from chunk to chunk.
+struct LayerDec {
+    /// `STRIDE` bytes a section: context, then cells, as places in the section's palette.
+    cells: Vec<u8>,
+    /// 256 bytes a section: palette place to entry of `entries`' group.
+    to_group: Vec<u8>,
+    /// Kind byte of each section.
+    kind: Vec<u8>,
+    /// First entry in `entries` of each section's group.
+    group_at: Vec<u64>,
+    /// How many entries that group has.
+    group_size: Vec<u64>,
+    /// Registry ids of the groups' entries, in order.
+    entries: Vec<u16>,
+    flat: Vec<u8>,
+    flat_n: u64,
+    flat_at: u64,
+    mixed: Vec<u8>,
+    mixed_n: u64,
+    mixed_at: u64,
+    lits: Vec<u8>,
+    lits_n: u64,
+    lits_at: u64,
+    below: Vec<u8>,
+    /// Every group.
+    groups: Vec<GroupIn>,
+}
+
+@derive(Copy)
+struct GroupIn {
+    sections: u64,
+    entry: u64,
+    entries: u64,
+    plain: bool,
+}
+
+fn LayerDec.new() -> LayerDec {
+    LayerDec {
+        cells: Vec.new(), to_group: Vec.new(), kind: Vec.new(), group_at: Vec.new(), group_size: Vec.new(),
+        entries: Vec.new(), flat: Vec.new(), flat_n: 0, flat_at: 0, mixed: Vec.new(), mixed_n: 0,
+        mixed_at: 0, lits: Vec.new(), lits_n: 0, lits_at: 0, below: Vec.filled(CONTEXT, OUTSIDE),
+        groups: Vec.new(),
+    }
+}
+
+fn LayerDec.begin(mut d: LayerDec, sections: u64) {
+    if d.cells.len() < sections * STRIDE {
+        d.cells.resize_u8(sections * STRIDE, 0)
+        d.to_group.resize_u8(sections * 256, 0)
+        d.flat.resize_u8(sections * 512 + 512, 0)
+        d.mixed.resize_u8(sections * 512 + 512, 0)
+        d.lits.resize_u8(sections * CELLS + 64, 0)
+    }
+    d.kind.clear()
+    d.group_at.clear()
+    d.group_size.clear()
+    d.entries.clear()
+    d.groups.clear()
+    d.flat_at = 0
+    d.mixed_at = 0
+    d.lits_at = 0
+}
+
+/// Rebuilds one two-level suppressed stream of `n` bytes into `dst`, which must hold `n` rounded
+/// up to 64.
+@overflow(wrap)
+fn read_masks(data: [u8], mut c: Cursor, n: u64, mut dst: [u8], mut flags: [u8]) {
+    let level1 = (n + 7) / 8
+    let level2 = (level1 + 7) / 8
+    let f2 = c.take(data, level2)
+    if c.bad { return }
+    let n1 = flagged(data[f2..f2 + level2])
+    let k1 = c.take(data, n1)
+    if c.bad { return }
+    expand(data[f2..f2 + level2], data[k1..k1 + n1], mut flags)
+    let n0 = flagged(flags[0..level1])
+    let k0 = c.take(data, n0)
+    if c.bad { return }
+    expand(flags[0..level1], data[k0..k0 + n0], mut dst)
+}
+
+@overflow(wrap)
+fn count_bits(v: [u8], n: u64) -> u64 {
+    let t: u64 = 0
+    for i in 0..(n + 7) / 8 {
+        t += std.bytes.load_u64_le(v, i * 8).popcount()
+    }
+    t
+}
+
+/// Reads the layer's streams; `flat_n` and `mixed_n` are set and bounded by the caller.
+@overflow(wrap)
+fn LayerDec.read_streams(mut d: LayerDec, data: [u8], mut c: Cursor, sparse_lits: bool, mut flags: Vec<u8>) {
+    read_masks(data, mut c, d.flat_n, mut d.flat, mut flags)
+    if c.bad { return }
+    let level1 = (d.mixed_n + 7) / 8
+    let f1 = c.take(data, level1)
+    if c.bad { return }
+    let n0 = flagged(data[f1..f1 + level1])
+    let k0 = c.take(data, n0)
+    if c.bad { return }
+    expand(data[f1..f1 + level1], data[k0..k0 + n0], mut d.mixed)
+    d.lits_n = count_bits(d.flat, d.flat_n) + count_bits(d.mixed, d.mixed_n)
+    if d.lits_n + 64 > d.lits.len() {
+        c.bad = true
+        return
+    }
+    if !sparse_lits {
+        let from = c.take(data, d.lits_n)
+        if c.bad { return }
+        d.lits.items.copy_from_slice(0, data, from, d.lits_n)
+        return
+    }
+    let bits_n = (d.lits_n + 7) / 8
+    let bits1 = (bits_n + 7) / 8
+    let fb = c.take(data, bits1)
+    if c.bad { return }
+    let nb = flagged(data[fb..fb + bits1])
+    let kb = c.take(data, nb)
+    if c.bad { return }
+    expand(data[fb..fb + bits1], data[kb..kb + nb], mut flags)
+    let escaped = flagged(flags[0..bits_n])
+    let from = c.take(data, escaped)
+    if c.bad { return }
+    // Bits past the last literal would write past it: they make the counts disagree.
+    if d.lits_n & 7 != 0 && (flags[bits_n - 1] >> (d.lits_n & 7).to_u8()) != 0 {
+        c.bad = true
+        return
+    }
+    expand(flags[0..bits_n], data[from..from + escaped], mut d.lits)
+}
+
+/// Decodes section `s`, coded in group `g`. `entry_count` bounds literals. Returns the size of its
+/// palette, or 0 when the data makes no sense.
+@overflow(wrap)
+fn LayerDec.section(mut d: LayerDec, s: u64, entry_count: u64, data: [u8], mut c: Cursor) -> u64 {
+    let base = s * STRIDE + CONTEXT
+    let local: [u8; 256] = [OUTSIDE; 256]
+    let around: [u8; 256] = [0u8; 256]
+    let kinds = layer_values(d.below, mut around)
+    let spare: u8 = OUTSIDE - 1
+    let used: u64 = 0
+    let bit: u64 = 0
+    let bits: u64 = 0
+    for i in 0..kinds {
+        let g = around[i].to_u64()
+        if g == OUTSIDE.to_u64() { continue }
+        if bit & 7 == 0 {
+            bits = c.byte(data)
+        }
+        if (bits >> (bit & 7)) & 1 != 0 {
+            local[g] = spare
+            spare -= 1
+        } else {
+            local[g] = used.to_u8()
+            d.to_group[s * 256 + used] = g.to_u8()
+            used += 1
+        }
+        bit += 1
+    }
+    map_layer(d.below, local, mut d.cells.items.slice_mut(base - CONTEXT, base))
+    let (count, f, m, l) = fill_cells(
+        mut d.cells.items.slice_mut(base - CONTEXT, base + CELLS),
+        d.flat.view_of()[d.flat_at..],
+        d.mixed.view_of()[d.mixed_at..],
+        d.lits.view_of()[d.lits_at..],
+        mut local,
+        mut d.to_group.items.slice_mut(s * 256, s * 256 + 256),
+        used,
+        entry_count,
+    )
+    d.flat_at += f
+    d.mixed_at += m
+    d.lits_at += l
+    if count == 0 || !cells_below(d.cells.view_of()[base..base + CELLS], count) {
+        return 0
+    }
+    map_layer(
+        d.cells.view_of()[base + CELLS - CONTEXT..base + CELLS],
+        d.to_group.view_of()[s * 256..s * 256 + 256],
+        mut d.below.items.slice_mut(0, CONTEXT),
+    )
+    count
+}
+
+/// 0x80 in each byte where `a` and `b` agree.
+@inline(always)
+@overflow(wrap)
+fn same_bytes(a: u64, b: u64) -> u64 {
+    let x = a ^ b
+    ~(((x & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f) | x | 0x7f7f_7f7f_7f7f_7f7f)
+}
+
+/// Whether `n` bytes at `a` and at `b` are the same.
+@inline
+@overflow(wrap)
+fn same_run(v: [u8], a: u64, b: u64, n: u64) -> bool {
+    let i: u64 = 0
+    while i + 8 <= n {
+        if std.bytes.load_u64_le(v, a + i) != std.bytes.load_u64_le(v, b + i) { return false }
+        i += 8
+    }
+    while i < n {
+        if v[a + i] != v[b + i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Carries each byte marked 0xff in `keep` over the unmarked bytes after it; `w` comes before.
+@inline(always)
+@overflow(wrap)
+fn fill_forward(x: u64, keep: u64, w: u64) -> u64 {
+    let first = ~keep & 255
+    let m = keep | first
+    let v = (x & keep) | (w & first)
+    v |= (v << 8) & ~m
+    m |= m << 8
+    v |= (v << 16) & ~m
+    m |= m << 16
+    v | ((v << 32) & ~m)
+}
+
+/// Rebuilds 4096 cells from masks and literals, eight at a time. Returns the palette size (0 for
+/// a literal outside the group) and how many flat masks, mixed masks and literals it used.
+@overflow(wrap)
+@inline(never)
+fn fill_cells(
+    mut c: [u8],
+    flat: [u8],
+    mixed: [u8],
+    lits: [u8],
+    mut local: [u8],
+    mut to_group: [u8],
+    used: u64,
+    entry_count: u64,
+) -> (u64, u64, u64, u64) {
+    // Each section reads at most 512 masks of both kinds together and one literal a cell.
+    if flat.len() < 512 || mixed.len() < 512 {
+        return (0, 0, 0, 0)
+    }
+    let fi: u64 = 0
+    let mi: u64 = 0
+    let li: u64 = 0
+    let count: u64 = used
+    let w: u64 = c[CONTEXT - 1].to_u64()
+    // Where the masks and literals of the layer before started.
+    let f0: u64 = 0
+    let m0: u64 = 0
+    let l0: u64 = 0
+    let k: u64 = 0
+    while k < 512 {
+        let i = CONTEXT + k * 8
+        if k & 31 == 0 {
+            // A layer follows from the one below it, its masks and its literals alone. So when
+            // those repeat too, the layer does.
+            let nf = fi - f0
+            let nm = mi - m0
+            let nl = li - l0
+            if k != 0 && fi + 512 <= flat.len() && mi + 512 <= mixed.len() && li + 256 <= lits.len() &&
+                same_layer(c, i - 256, i - 512) && same_run(flat, f0, fi, nf) &&
+                same_run(mixed, m0, mi, nm) && same_run(lits, l0, li, nl) {
+                for j in 0..8u64 {
+                    let row = std.simd.u8x32.load_slice(c, i - 256 + j * 32)
+                    std.simd.u8x32.store_slice(row, mut c, i + j * 32)
+                }
+                f0 = fi
+                m0 = mi
+                l0 = li
+                fi += nf
+                mi += nm
+                li += nl
+                k += 32
+                continue
+            }
+            f0 = fi
+            m0 = mi
+            l0 = li
+        }
+        // Sixteen cells as predicted, where the row and the layer before agree: most rows.
+        if k & 1 == 0 {
+            let n0 = std.bytes.load_u64_le(c, i - 16)
+            let n1 = std.bytes.load_u64_le(c, i - 8)
+            if n0 == std.bytes.load_u64_le(c, i - 256) && n1 == std.bytes.load_u64_le(c, i - 248) &&
+                fi + 2 <= flat.len() && std.bytes.load_u16_le(flat, fi) == 0 {
+                std.bytes.store_u64_le_slice(mut c, i, n0)
+                std.bytes.store_u64_le_slice(mut c, i + 8, n1)
+                w = n1 >> 56
+                fi += 2
+                k += 2
+                continue
+            }
+        }
+        k += 1
+        let n8 = std.bytes.load_u64_le(c, i - 16)
+        let d8 = std.bytes.load_u64_le(c, i - 256)
+        let is_flat: u64 = if n8 == d8 { 1 } else { 0 }
+        let mask = (if is_flat != 0 { flat[fi] } else { mixed[mi] }).to_u64()
+        fi += is_flat
+        mi += 1 - is_flat
+        let keep = (same_bytes(n8, d8) >> 7) * 255
+        let x = fill_forward(n8, keep, w)
+        while mask != 0 {
+            let sh = mask.trailing_zeros() * 8
+            mask &= mask - 1
+            if li >= lits.len() {
+                return (0, fi, mi, li)
+            }
+            let code = lits[li].to_u64()
+            li += 1
+            let nb = (n8 >> sh) & 255
+            let v: u64 = nb
+            if code == 0 {
+                // The first of d, n and w that was not predicted.
+                let db = (d8 >> sh) & 255
+                let before = (((x << 8) | w) >> sh) & 255
+                let other = if db != before { db } else { nb }
+                v = if (keep >> sh) & 1 != 0 { before } else { other }
+            } else if code > 1 {
+                let g = code - 2
+                if g >= entry_count {
+                    return (0, fi, mi, li)
+                }
+                v = local[g].to_u64()
+                if v == 255 {
+                    v = count
+                    local[g] = count.to_u8()
+                    to_group[count] = g.to_u8()
+                    count += 1
+                }
+            }
+            // This cell and those after it that repeat it, up to the next one that is kept.
+            let from = 0xffff_ffff_ffff_ffff << sh
+            let next = keep & ((from << 7) << 1)
+            let run = from & ((next & (0 - next)) - 1)
+            x = (x & ~run) | ((v * 0x0101_0101_0101_0101) & run)
+        }
+        std.bytes.store_u64_le_slice(mut c, i, x)
+        w = x >> 56
+    }
+    (count, fi, mi, li)
+}

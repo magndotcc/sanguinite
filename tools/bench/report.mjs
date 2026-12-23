@@ -1,0 +1,101 @@
+// Turns the raw results of measure.mjs into tables: report.mjs RESULTS.jsonl[,MORE.jsonl] [docs/BENCHMARKS.md]
+// Every cell is the median of the runs with the lowest and highest in brackets. With a document given, the
+// part between its two "measured" marks is replaced. What bmc loses at comes first.
+import fs from 'fs'
+
+const rows = process.argv[2].split(',').flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)))
+const machine = rows.find(r => r.what === 'machine'); const servers = rows.filter(r => r.what === 'server')
+const names = [...new Set(servers.map(s => s.name))]; const US = 'bmc'
+const median = v => { const s = [...v].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2 }
+const digits = x => x === 0 ? '0' : Math.abs(x) >= 100 ? Math.round(x).toLocaleString('en-US') : Math.abs(x) >= 10 ? x.toFixed(1) : x.toFixed(2)
+
+// [group, label, better ('less', 'more' or '' for neither), which rows, value, where it counts as a loss]
+const MB = 1 << 20
+const load = (n, mode) => r => r.what === 'load' && r.bots === n && r.mode === mode
+const measures = [
+  ['Size and start', 'Program and data files, MB', 'less', r => r.what === 'server', r => r.bytes / MB],
+  ['Size and start', 'First start in an empty folder until it answers, ms', 'less', r => r.what === 'start', r => r.freshMs],
+  ['Size and start', 'Start with the world there, ms', 'less', r => r.what === 'start', r => r.againMs],
+  ['Nobody online', 'Memory (PSS), MB', 'less', r => r.what === 'idle', r => r.memory.pss],
+  ['Nobody online', 'CPU, % of one processor', 'less', r => r.what === 'idle', r => r.cpuPercent],
+  ['200 bots join at once', 'Joins per second', 'more', r => r.what === 'join', r => r.joinsPerSecond],
+  ['200 bots join at once', 'Median time to be in the world, ms', 'less', r => r.what === 'join', r => r.joinMsMedian],
+  ['200 bots join at once', 'Until the last one has every chunk, ms', 'less', r => r.what === 'join', r => r.allChunksMs],
+  ['200 bots join at once', 'CPU per join with its chunks, ms', 'less', r => r.what === 'join', r => r.cpuMsPerJoin],
+  ['200 bots join at once', 'KB sent per join with its chunks', 'less', r => r.what === 'join', r => r.kbEach],
+  ['200 bots join at once', 'Peak memory, MB', 'less', r => r.what === 'join', r => r.peakMb],
+  ['One chunk of the flat world on the wire', 'Bytes sent', 'less', r => r.what === 'packets', r => r.chunkBytes],
+  ['One chunk of the flat world on the wire', 'Bytes before compression', '', r => r.what === 'packets', r => r.chunkWhole],
+  ['One chunk of the flat world on the wire', 'Layers of sky light in it (2,048 bytes each)', '', r => r.what === 'packets', r => r.skyLayers],
+  ['Generating normal terrain for one player, view 32', 'Chunks per second', 'more', r => r.what === 'chunks', r => r.perSecond],
+  ['Generating normal terrain for one player, view 32', 'CPU per chunk, ms', 'less', r => r.what === 'chunks', r => r.cpuMsPerChunk],
+  ['Generating normal terrain for one player, view 32', 'KB sent per chunk', 'less', r => r.what === 'chunks', r => r.kbPerChunk],
+  ['Generating normal terrain for one player, view 32', 'Peak memory, MB', 'less', r => r.what === 'chunks', r => r.peakMb]
+]
+const loads = [...new Map(rows.filter(r => r.what === 'load' && !r.broke).map(r => [`${r.bots} ${r.mode}`, r])).values()].sort((a, b) => a.bots - b.bots || b.mode.localeCompare(a.mode))
+for (const { bots, mode } of loads) {
+  const g = `${bots} bot${bots > 1 ? 's' : ''} ${mode === 'spread' ? 'walking away from each other' : 'walking in one crowd'}`
+  const is = load(bots, mode)
+  // Below 19 ticks a second a server does less for everyone, so its use per tick and its traffic say nothing good.
+  const keeps = r => is(r) && r.tps >= 19
+  measures.push(
+    [g, 'CPU, % of one processor', 'less', is, r => r.cpuPercent],
+    [g, 'CPU of all threads per tick, ms', 'less', keeps, r => r.cpuMsPerTick],
+    [g, 'Tick, ms (not the same measure, see below)', '', is, r => r.tickMs],
+    [g, 'Tick, 99th percentile, ms (same)', '', is, r => r.tickP99],
+    [g, 'Ticks per second', 'tps', is, r => r.tps],
+    [g, 'Memory (PSS), MB', 'less', is, r => r.memory.pss],
+    [g, 'KB per second per bot, of servers that keep up', 'less', keeps, r => r.kbPerBotSecond],
+    [g, 'Packets per second per bot, of servers that keep up', '', keeps, r => r.framesPerBotSecond],
+    [g, 'Bots thrown out', 'less', is, r => r.failed])
+}
+
+const lost = []; const won = []; let group; const body = []
+for (const [g, label, better, is, value] of measures) {
+  const of = Object.fromEntries(names.map(n => [n, rows.filter(r => r.name === n && !r.broke && !r.skipped && is(r)).map(value).filter(x => x !== null && x !== undefined && Number.isFinite(x))]))
+  if (!names.some(n => of[n].length)) continue
+  if (g !== group) { body.push('', `### ${g}`, '', `| | ${names.join(' | ')} |`, `|---|${names.map(() => '---:|').join('')}`); group = g }
+  const show = v => !v.length ? '–' : v.length === 1 || Math.min(...v) === Math.max(...v) ? digits(median(v)) : `${digits(median(v))} (${digits(Math.min(...v))}–${digits(Math.max(...v))})`
+  body.push(`| ${label} | ${names.map(n => show(of[n])).join(' | ')} |`)
+  if (!better || !of[US]?.length) continue
+  for (const n of names) {
+    if (n === US || !of[n].length) continue
+    const a = median(of[US]); const b = median(of[n])
+    if (better === 'tps' ? Math.abs(a - b) < 0.2 : a === b) continue
+    const worse = better === 'less' ? a > b : a < b
+    const apart = better === 'less' ? Math.min(...of[US]) > Math.max(...of[n]) : Math.max(...of[US]) < Math.min(...of[n])
+    const line = { text: `${g}: ${/^[A-Z][a-z]/.test(label) ? label[0].toLowerCase() + label.slice(1) : label}: ${US} ${digits(a)}, ${n} ${digits(b)}`, by: worse ? (better === 'less' ? a / b : b / a) : 0, apart }
+    ;(worse ? lost : won).push(line)
+  }
+}
+lost.sort((a, b) => b.by - a.by)
+
+const slow = loads.flatMap(({ bots, mode }) => names.flatMap(n => {
+  const v = rows.filter(r => load(bots, mode)(r) && r.name === n && !r.broke && !(r.tps >= 19))
+  return v.length ? [`- ${n} did not keep up with ${bots} bots (${mode}) in ${v.length} runs: ${v[0].tps ? digits(median(v.map(r => r.tps ?? 0))) + ' ticks a second' : 'too few time packets reached the bots to count its ticks'}, ${digits(median(v.map(r => r.tickMs)))} ms a tick by ${v[0].tickFrom === 'thread' ? 'its thread' : 'its own report'}`] : []
+}))
+const limits = loads.map(({ bots, mode }) => { const v = rows.filter(r => load(bots, mode)(r) && !r.broke); return [bots, mode, Math.max(...v.map(r => r.botCpuPercent)), Math.max(...v.map(r => r.botLagP99))] })
+const stolen = rows.map(r => r.stolenPercent).filter(x => x !== undefined)
+const broke = rows.filter(r => r.broke || r.unfinished || r.failed)
+const text = [
+  `Measured ${machine.time.slice(0, 16).replace('T', ' ')} UTC on ${machine.cpu}, server on 4 processors, ${Math.round(machine.memoryMb / 1024)} GB, Linux ${machine.kernel}; ${machine.options.runs} runs each, ${rows.filter(r => r.what === 'machine').at(-1).options.seconds} s per load.`,
+  '', '| Server | Version | Files, MB |', '|---|---|---|',
+  ...servers.map(s => `| ${s.name} | ${s.version} (says ${s.says?.name}, protocol ${s.says?.protocol}) | ${s.files.map(([f, b]) => `${f} ${digits(b / MB)}`).join(', ')} |`),
+  '', '### Where bmc is behind', '',
+  ...(lost.length ? lost.map(l => `- ${l.text} (${l.by.toFixed(2)} times worse${l.apart ? '' : '; the runs overlap'})`) : ['- nothing measured here']),
+  '', `Against ${names.filter(n => n !== US).join(' and ')} bmc is ahead in ${won.length} of ${won.length + lost.length} comparisons that have a better side.`,
+  ...body,
+  '', '### Were the bots the limit?', '',
+  '| Bots | | Highest CPU of the bots, % (of 400) | 99th percentile of their lateness, ms |', '|---:|---|---:|---:|',
+  ...limits.map(([n, m, c, l]) => `| ${n} | ${m} | ${digits(c)} | ${digits(l)} |`),
+  ...(stolen.length ? ['', `The host took ${digits(median(stolen))}% (${digits(Math.min(...stolen))}–${digits(Math.max(...stolen))}) of this rented machine's processor time for others while it measured, which moves every time and rate in here.`] : []),
+  '', '### What went wrong', '',
+  ...slow, ...(broke.length ? broke.map(r => `- ${r.name}, ${r.what}${r.bots ? ` with ${r.bots} bots${r.mode ? ' ' + r.mode : ''}` : ''}, run ${r.run}: ${(r.broke ?? (r.failed ? `${r.failed} bots failed: ${r.why?.join('; ')}` : `chunks stopped coming or were late: the bot with the fewest had ${r.fewestChunks}`)).replace(/\s+/g, ' ').slice(0, 220)}`) : slow.length ? [] : ['- nothing'])
+].join('\n')
+
+console.log(text)
+if (process.argv[3]) {
+  const doc = fs.readFileSync(process.argv[3], 'utf8'); const [a, b] = ['<!-- measured: written by tools/bench/run -->', '<!-- end of measured -->']
+  if (!doc.includes(a) || !doc.includes(b)) { console.error('the document has no marks for the measured part'); process.exit(1) }
+  fs.writeFileSync(process.argv[3], doc.slice(0, doc.indexOf(a) + a.length) + '\n' + text + '\n' + doc.slice(doc.indexOf(b)))
+}

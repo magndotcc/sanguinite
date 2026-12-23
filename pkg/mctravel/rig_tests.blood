@@ -1,0 +1,577 @@
+// A small game in memory for the replays: three dimensions, entities, and a list of all that travelling does to them.
+namespace mctravel
+
+fn hex(v: u64) -> str {
+    let out = ""
+    for k in 0u32..16 {
+        let digit = v >> (60 - k * 4) & 15
+        if digit != 0 || out != "" || k == 15 { out = "${out}${HEX[digit]}" }
+    }
+    out
+}
+const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+/// Takes out what is at `k`.
+fn drop_at<T: std.Copy>(mut v: Vec<T>, k: u64) { let _ = try { v.remove_copy(k)? } catch { _ => return } }
+fn h64(v: f64) -> str { hex(v.to_bits()) }
+fn h32(v: f32) -> str { hex(v.to_bits().to_u64()) }
+fn v3(v: mcphys.Vec3) -> str { "${h64(v.x)} ${h64(v.y)} ${h64(v.z)}" }
+fn p3(p: mcblock.Pos) -> str { "${p.x} ${p.y} ${p.z}" }
+fn one(b: bool) -> str { if b { "1" } else { "0" } }
+fn move_str(m: Move) -> str { "${v3(m.at)} ${v3(m.speed)} ${h32(m.yaw)} ${h32(m.pitch)}" }
+fn spawn_str(s: Spawn) -> str { "${s.dim} ${p3(s.pos)} ${h32(s.yaw)} ${h32(s.pitch)}" }
+fn border_str(b: Border) -> str { "${h64(b.center_x)} ${h64(b.center_z)} ${h64(b.size())} ${h64(b.target())} ${b.time_left()} ${b.warning_blocks} ${b.warning_time}" }
+
+const NOWHERE: mcphys.Vec3 = mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// An entity of the small game. Its number is its place in the list plus one; `label` stays when it changes dimension.
+struct Being {
+    label: u64
+    who: Who
+    /// `getDeltaMovement`, and for players `lastKnownClientMovement`.
+    speed: mcphys.Vec3 = NOWHERE
+    known: mcphys.Vec3 = NOWHERE
+    head: f32 = 0.0f32
+    living: bool = false
+    solid: bool = false
+    /// Its first rider steers it when that is a player.
+    steered: bool = false
+    effects: i32 = 0
+    vehicle: u64 = 0
+    riders: Vec<u64>
+    contact: Option<Contact> = .None
+    inside: bool = true
+    /// When it came into the world of its dimension.
+    since: u64 = 0
+    camera: u64 = 0
+    own: Option<OwnSpawn> = .None
+    nether: Option<mcphys.Vec3> = .None
+    search: Option<Search> = .None
+    random: mcentity.JavaRandom = mcentity.JavaRandom {}
+    level: i32 = 7
+    food: i32 = 5
+}
+
+@derive(Copy)
+struct Gate {
+    dim: u8
+    pos: mcblock.Pos
+    is: Gateway
+}
+
+/// Blocks of one dimension, by section.
+struct Ground {
+    sections: Vec<Vec<u16>>
+    index: Map<u64, u64>
+    /// The highest block ever set.
+    top: i32 = -999
+    points: Vec<mcblock.Pos>
+    gone: Vec<(i32, i32)>
+    border: Border
+    rain: bool = false
+    dark: bool = false
+}
+
+struct Tables {
+    blocks: mcblock.Blocks
+    states: mcphys.StateTable
+    sines: mcphys.SinTable
+    suffocating: Vec<bool>
+}
+
+struct Rig {
+    t: Tables
+    grounds: Vec<Ground>
+    beings: Vec<Being>
+    gates: Vec<Gate>
+    lines: Vec<str>
+    /// Lines that vanilla's recording has after all others.
+    late: Vec<str>
+    /// Told beforehand: where who gets off stands, where riders sit, seeds.
+    offs: Vec<(u64, mcphys.Vec3)>
+    seats: Vec<(u64, mcphys.Vec3, f32, f32)>
+    draws: Vec<i64>
+    random: mcentity.JavaRandom
+    spawn: Spawn
+    mode: u8 = 0
+    spawn_height: i32 = 64
+    rules: [i32; 6]
+    clock: u64 = 0
+    monsters: Vec<u64>
+    owner: u64 = 0
+    /// How often chunks are not there yet when asked for, in each `tick` of the recording, and how often still.
+    slow: i32 = 0
+    missing: i32 = 0
+    waits: u64 = 0
+    /// The rule `spawn_monsters`.
+    monsters_come: bool = true
+    /// The yaw of the head vanilla's next new player had.
+    fresh_head: f32 = 0.0f32
+    mite: Option<(u8, mcphys.Vec3)> = .None
+}
+
+const DEFAULT_RULES: [i32; 6] = [80, 0, 1, 10, 0, 1]
+
+fn section_key(x: i32, y: i32, z: i32) -> u64 { ((x >> 4).to_i64().cast_unsigned() & 0x3ffffff) << 34 | ((z >> 4).to_i64().cast_unsigned() & 0x3ffffff) << 8 | ((y >> 4) + 128).to_u64() }
+fn cell_of(x: i32, y: i32, z: i32) -> u64 { ((y & 15) << 8 | (z & 15) << 4 | x & 15).to_u64() }
+
+fn Tables.new(d: mcdata.Dataset) -> Tables fails { mcblock.BadBlocks } {
+    let suffocating: Vec<bool> = []
+    let states = mcphys.StateTable.from_mcdata(d)
+    for s in 0u32..states.infos.len().to_u32() { suffocating.push(mcdata.state_has_more(d, s, mcdata.STATE_MORE_SUFFOCATING)) }
+    Tables { blocks: mcblock.Blocks.new(d)?, states, sines: mcphys.SinTable.new(), suffocating }
+}
+
+fn Rig.new(move t: Tables) -> Rig {
+    let g = Rig { t, grounds: [], beings: [], gates: [], lines: [], late: [], offs: [], seats: [], draws: [], random: mcentity.JavaRandom {}, spawn: Spawn {}, rules: DEFAULT_RULES, monsters: [] }
+    g.clear()
+    g
+}
+
+fn Rig.clear(mut g: Rig) {
+    g.grounds.clear()
+    for _ in 0..3 { g.grounds.push(Ground { sections: [], index: Map.new(), points: [], gone: [], border: Border.new(BorderSettings {}, 29999984) }) }
+    g.beings.clear()
+    g.gates.clear()
+    g.offs.clear()
+    g.seats.clear()
+    g.draws.clear()
+    g.monsters.clear()
+    g.spawn = Spawn { pos: mcblock.pos(0, 64, 0) }
+    g.mode = 0
+    g.spawn_height = 64
+    g.rules = DEFAULT_RULES
+    g.clock = 0
+    g.owner = 0
+    g.monsters_come = true
+    g.mite = .None
+}
+
+fn Rig.put(mut g: Rig, dim: u8, p: mcblock.Pos, state: u32) {
+    let d = g.dimension(dim)
+    if p.y < d.min_y || p.y > d.max_y { return }
+    let is_portal = g.t.blocks.of(state, mcblock.B_NETHER_PORTAL)
+    let is_gate = g.t.blocks.of(state, mcblock.B_END_GATEWAY)
+    let i = dim.to_u64()
+    let key = section_key(p.x, p.y, p.z)
+    let at = g.grounds[i].sections.len()
+    if g.grounds[i].index.get_view(key) is .Some(n) { at = n.to_owned() } else {
+        let fresh: Vec<u16> = Vec.with_capacity(4096)
+        for _ in 0..4096 { fresh.push(0) }
+        g.grounds[i].sections.push(fresh)
+        g.grounds[i].index.insert(key, at)
+    }
+    g.grounds[i].sections[at][cell_of(p.x, p.y, p.z)] = state.to_u16()
+    if state != 0 && p.y > g.grounds[i].top { g.grounds[i].top = p.y }
+    let k: u64 = 0
+    while k < g.grounds[i].points.len() && g.grounds[i].points[k] != p { k += 1 }
+    if is_portal { if k == g.grounds[i].points.len() { g.grounds[i].points.push(p) } } else if k < g.grounds[i].points.len() { drop_at(mut g.grounds[i].points, k) }
+    k = 0
+    while k < g.gates.len() && !(g.gates[k].dim == dim && g.gates[k].pos == p) { k += 1 }
+    if is_gate { if k == g.gates.len() { g.gates.push(Gate { dim, pos: p, is: Gateway {} }) } } else if k < g.gates.len() { drop_at(mut g.gates, k) }
+}
+
+fn Rig.log(mut g: Rig, move s: str) { g.lines.push(s) }
+fn Rig.label(g: Rig, e: u64) -> u64 { if e == 0 { 0 } else { g.beings[e - 1].label } }
+/// The entity that has this label now.
+fn Rig.now(g: Rig, label: u64) -> u64 {
+    let k = g.beings.len()
+    while k > 0 {
+        if g.beings[k - 1].label == label { return k }
+        k -= 1
+    }
+    0
+}
+
+/// Off its vehicle, with what a player's client hears of it.
+fn Rig.release(mut g: Rig, e: u64) {
+    let v = g.beings[e - 1].vehicle
+    if v == 0 { return }
+    g.beings[e - 1].vehicle = 0
+    let k: u64 = 0
+    while k < g.beings[v - 1].riders.len() && g.beings[v - 1].riders[k] != e { k += 1 }
+    if k < g.beings[v - 1].riders.len() { drop_at(mut g.beings[v - 1].riders, k) }
+    if !g.beings[e - 1].who.player() { return }
+    let (own, its) = (g.label(e), g.label(v))
+    for _ in 0..g.beings[v - 1].effects { g.log("to ${own} ? ClientboundRemoveMobEffectPacket") }
+    g.log("to ${own} passengers ${its}")
+}
+
+/// Its riders get off when it leaves the world.
+fn Rig.empty(mut g: Rig, e: u64) {
+    let riders = g.beings[e - 1].riders.clone()
+    for r in riders { g.stop_riding(r) }
+}
+
+/// The seat vanilla gave this rider next.
+fn Rig.take_seat(mut g: Rig, e: u64) {
+    let label = g.label(e)
+    for k in 0..g.seats.len() {
+        if g.seats[k].0 != label { continue }
+        let s = g.seats[k]
+        drop_at(mut g.seats, k)
+        g.beings[e - 1].who.at = s.1
+        g.beings[e - 1].who.yaw = s.2
+        g.beings[e - 1].who.pitch = s.3
+        return
+    }
+    g.log("no seat told for ${label}")
+}
+
+impl Game for Rig {
+    fn blocks(g: Rig) -> view mcblock.Blocks { g.t.blocks }
+    fn shapes(g: Rig) -> view mcphys.ShapeTable { g.t.states.shapes }
+    fn sines(g: Rig) -> view mcphys.SinTable { g.t.sines }
+    fn suffocates(g: Rig, state: u32) -> bool { g.t.suffocating[state.to_u64()] }
+
+    fn dimension(g: Rig, dim: u8) -> Dimension {
+        match dim {
+            0 => Dimension { spawn_height: g.spawn_height },
+            1 => Dimension { realm: .Nether, min_y: 0, max_y: 255, logical_height: 128, scale: 8.0, ceiling: true, spawn_height: g.spawn_height },
+            _ => Dimension { realm: .End, min_y: 0, max_y: 255, logical_height: 256, spawn_height: g.spawn_height },
+        }
+    }
+    fn realm(g: Rig, r: Realm) -> Option<u8> { match r { .Overworld => .Some(0), .Nether => .Some(1), .End => .Some(2), .Other => .None } }
+    fn border_of(g: Rig, dim: u8) -> view Border { g.grounds[dim.to_u64()].border }
+    fn state_at(g: Rig, dim: u8, p: mcblock.Pos) -> u32 {
+        let i = dim.to_u64()
+        if p.y > g.grounds[i].top || p.y < -64 { return 0 }
+        let .Some(n) = g.grounds[i].index.get_view(section_key(p.x, p.y, p.z)) else { return 0 }
+        let k = n.to_owned()
+        let cell = cell_of(p.x, p.y, p.z)
+        g.grounds[i].sections[k][cell].to_u32()
+    }
+    fn info_at(g: Rig, dim: u8, x: i32, y: i32, z: i32) -> mcphys.BlockInfo { g.t.states.info(g.state_at(dim, mcblock.pos(x, y, z)), x, y, z) }
+    fn height(g: Rig, dim: u8, what: Surface, x: i32, z: i32) -> i32 {
+        let y = g.grounds[dim.to_u64()].top
+        let low = g.dimension(dim).min_y
+        while y >= low {
+            let s = g.state_at(dim, mcblock.pos(x, y, z))
+            let counts = match what {
+                .WorldSurface => !g.t.blocks.air(s),
+                .OceanFloor => g.t.blocks.tag(s, mcblock.T_BLOCKS_MOTION_IN_HEIGHTMAP),
+                .MotionBlocking => g.t.blocks.tag(s, mcblock.T_BLOCKS_MOTION_IN_HEIGHTMAP) || g.t.blocks.fluid(s) != 0,
+                .MotionBlockingNoLeaves => g.t.blocks.tag(s, mcblock.T_BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES) || g.t.blocks.fluid(s) != 0,
+            }
+            if counts { return y + 1 }
+            y -= 1
+        }
+        low
+    }
+    fn top_section(g: Rig, dim: u8, cx: i32, cz: i32) -> Option<i32> {
+        let y = g.dimension(dim).max_y - 15
+        while y >= g.dimension(dim).min_y {
+            let .Some(w) = g.grounds.get_view(dim.to_u64()) else { return .None }
+            if w.index.get_view(section_key(cx * 16, y, cz * 16)) is .Some(n) { for s in w.sections[n.to_owned()] { if !g.t.blocks.air(s.to_u32()) { return .Some(y) } } }
+            y -= 16
+        }
+        .None
+    }
+    fn chunk_there(g: Rig, dim: u8, x: i32, z: i32) -> bool {
+        for c in g.grounds[dim.to_u64()].gone { if c.0 == x >> 4 && c.1 == z >> 4 { return false } }
+        true
+    }
+    fn ready(mut g: Rig, dim: u8, low: mcblock.Pos, high: mcblock.Pos) -> bool {
+        if g.missing == 0 { return true }
+        g.missing -= 1
+        false
+    }
+    fn portals(mut g: Rig, dim: u8, around: mcblock.Pos, radius: i32, mut out: Vec<mcblock.Pos>) -> bool {
+        if g.missing > 0 {
+            g.missing -= 1
+            return false
+        }
+        for p in g.grounds[dim.to_u64()].points { if (p.x - around.x).abs() <= radius && (p.z - around.z).abs() <= radius { out.push(p) } }
+        true
+    }
+    fn set(mut g: Rig, dim: u8, p: mcblock.Pos, state: u32, flags: u32) {
+        let d = g.dimension(dim)
+        if p.y < d.min_y || p.y > d.max_y || g.state_at(dim, p) == state { return }
+        g.put(dim, p, state)
+        g.log("set ${dim} ${p3(p)} ${state} ${flags}")
+    }
+    fn destroy(mut g: Rig, dim: u8, p: mcblock.Pos) {
+        if g.t.blocks.air(g.state_at(dim, p)) { return }
+        // Water in a block stays: the recordings have none in the End but these.
+        g.put(dim, p, left_over(g.t.blocks, g.state_at(dim, p)))
+        g.log("break ${dim} ${p3(p)}")
+    }
+    fn gateway(g: Rig, dim: u8, p: mcblock.Pos) -> Option<Gateway> {
+        for k in 0..g.gates.len() { if g.gates[k].dim == dim && g.gates[k].pos == p { return .Some(g.gates[k].is) } }
+        .None
+    }
+    fn set_exit(mut g: Rig, dim: u8, p: mcblock.Pos, exit: mcblock.Pos, exact: bool) {
+        for k in 0..g.gates.len() {
+            if g.gates[k].dim != dim || g.gates[k].pos != p { continue }
+            g.gates[k].is.exit = .Some(exit)
+            g.gates[k].is.exact = exact
+        }
+    }
+    fn rest_gateway(mut g: Rig, dim: u8, p: mcblock.Pos) {
+        for k in 0..g.gates.len() { if g.gates[k].dim == dim && g.gates[k].pos == p { g.gates[k].is.cooling = true } }
+        g.log("rest ${dim} ${p3(p)}")
+    }
+    fn portal_ticket(mut g: Rig, dim: u8, cx: i32, cz: i32) { g.log("ticket portal ${dim} ${cx} ${cz} 3") }
+    fn pearl_ticket(mut g: Rig, dim: u8, cx: i32, cz: i32) {
+        g.log("wake ${dim}")
+        g.log("ticket pearl ${dim} ${cx} ${cz} 2")
+    }
+    fn wake(mut g: Rig, dim: u8) { g.log("wake ${dim}") }
+    fn rule_of(g: Rig, rule: Rule) -> i32 {
+        match rule { .PortalDelay => g.rules[0], .PortalCreativeDelay => g.rules[1], .EnterNether => g.rules[2], .RespawnRadius => g.rules[3], .KeepInventory => g.rules[4], .PearlsVanish => g.rules[5] }
+    }
+    fn is_dark(g: Rig, dim: u8) -> bool { g.grounds[dim.to_u64()].dark }
+    fn weather(g: Rig, dim: u8) -> Option<(f32, f32)> { if g.grounds[dim.to_u64()].rain { .Some((0.75f32, 0.25f32)) } else { .None } }
+    fn spawn(g: Rig) -> Spawn { g.spawn }
+    fn default_mode(g: Rig) -> u8 { g.mode }
+    fn random_i32(mut g: Rig, bound: i32) -> i32 {
+        g.next_source()
+        g.random.below(bound)
+    }
+    fn random_f64(mut g: Rig) -> f64 {
+        if g.draws.len() > 0 { g.next_source() }
+        g.random.next_double()
+    }
+    fn monster_in(g: Rig, player: u64, box: mcphys.Aabb) -> bool {
+        for m in g.monsters {
+            let w = g.beings[m - 1].who
+            if body(w.at, w.width, w.height).overlaps(box, 0.0) { return true }
+        }
+        false
+    }
+
+    fn who(g: Rig, e: u64) -> Who {
+        let w = g.beings[e - 1].who
+        w.speed = g.movement(e)
+        w.removed = !g.beings[e - 1].inside
+        w
+    }
+    fn vehicle(g: Rig, e: u64) -> Option<u64> { if g.beings[e - 1].vehicle == 0 { .None } else { .Some(g.beings[e - 1].vehicle) } }
+    fn passengers(g: Rig, e: u64, mut out: Vec<u64>) { for r in g.beings[e - 1].riders { out.push(r) } }
+    fn controller(g: Rig, e: u64) -> Option<u64> {
+        if !g.beings[e - 1].steered || g.beings[e - 1].riders.is_empty() { return .None }
+        let r = g.beings[e - 1].riders[0]
+        if g.beings[r - 1].who.player() { .Some(r) } else { .None }
+    }
+    fn leave_vehicle(mut g: Rig, e: u64) { g.release(e) }
+    fn stop_riding(mut g: Rig, e: u64) {
+        if g.beings[e - 1].vehicle == 0 { return }
+        g.release(e)
+        if !g.beings[e - 1].living { return }
+        let label = g.label(e)
+        for k in 0..g.offs.len() {
+            if g.offs[k].0 != label { continue }
+            let at = g.offs[k].1
+            drop_at(mut g.offs, k)
+            hop(mut g, e, at)
+            return
+        }
+        g.log("no place beside its vehicle told for ${label}")
+    }
+    fn start_riding(mut g: Rig, e: u64, vehicle: u64) {
+        let player = g.beings[e - 1].who.player()
+        g.beings[e - 1].vehicle = vehicle
+        let first = player && g.beings[vehicle - 1].riders.len() > 0 && !g.beings[g.beings[vehicle - 1].riders[0] - 1].who.player()
+        if first { g.beings[vehicle - 1].riders.insert(0, e) catch { _ => {} } } else { g.beings[vehicle - 1].riders.push(e) }
+        if g.beings[vehicle - 1].who.kind == mcentity.TYPE_HORSE || g.beings[vehicle - 1].who.kind == mcentity.TYPE_CAMEL {
+            g.beings[e - 1].who.yaw = 0.0f32
+            g.beings[e - 1].who.pitch = g.beings[vehicle - 1].who.pitch
+        }
+        if !player { return }
+        g.take_seat(e)
+        let at = g.beings[e - 1].who.at
+        move_player(mut g, e, Move { at }, REL_ROTATION)
+        let (own, its) = (g.label(e), g.label(vehicle))
+        for _ in 0..g.beings[vehicle - 1].effects { g.log("to ${own} effect 0") }
+        g.log("to ${own} passengers ${its}")
+    }
+    fn place(mut g: Rig, e: u64, to: Move) {
+        let i = e - 1
+        g.beings[i].who.at = settled(g.beings[i].who.kind, to.at)
+        g.beings[i].who.yaw = to.yaw
+        g.beings[i].who.pitch = to.pitch
+        g.beings[i].speed = to.speed
+        if g.beings[i].living { g.beings[i].head = to.yaw }
+    }
+    fn snap(mut g: Rig, e: u64, at: mcphys.Vec3) {
+        g.beings[e - 1].who.at = settled(g.beings[e - 1].who.kind, at)
+        let riders: Vec<u64> = []
+        all_riders(g, e, mut riders, 0)
+        for r in riders { g.take_seat(r) }
+    }
+    fn set_head(mut g: Rig, e: u64, yaw: f32) { g.beings[e - 1].head = yaw }
+    fn recreate(mut g: Rig, e: u64, dim: u8) -> Option<u64> {
+        let .Some(b) = g.beings.get_view(e - 1) else { return .None }
+        let new = Being { label: b.label, who: b.who, speed: b.speed, head: b.head, living: b.living, solid: b.solid, steered: b.steered, effects: b.effects, riders: [], contact: b.contact, inside: false }
+        new.who.dim = dim
+        g.beings.push(new)
+        .Some(g.beings.len())
+    }
+    fn remove(mut g: Rig, e: u64) {
+        g.beings[e - 1].inside = false
+        g.empty(e)
+    }
+    fn enter(mut g: Rig, e: u64) {
+        g.clock += 1
+        g.beings[e - 1].inside = true
+        g.beings[e - 1].since = g.clock
+        g.log("enter ${g.label(e)} ${g.beings[e - 1].who.dim}")
+    }
+    fn leave(mut g: Rig, player: u64) {
+        g.beings[player - 1].inside = false
+        g.empty(player)
+    }
+    fn change_dimension(mut g: Rig, player: u64, dim: u8) { g.beings[player - 1].who.dim = dim }
+    fn contact(g: Rig, e: u64) -> Option<Contact> { g.beings[e - 1].contact }
+    fn set_contact(mut g: Rig, e: u64, contact: Option<Contact>) { g.beings[e - 1].contact = contact }
+    fn set_cooldown(mut g: Rig, e: u64, ticks: i32) { g.beings[e - 1].who.cooldown = ticks }
+    fn own_double(mut g: Rig, e: u64) -> f64 { g.beings[e - 1].random.next_double() }
+    fn own_float(mut g: Rig, e: u64) -> f32 { g.beings[e - 1].random.next_float() }
+    fn entity_in(g: Rig, dim: u8, box: mcphys.Aabb) -> bool {
+        for k in 0..g.beings.len() {
+            if !g.beings[k].inside || !g.beings[k].solid || g.beings[k].who.dim != dim { continue }
+            let w = g.beings[k].who
+            if body(w.at, w.width, w.height).overlaps(box, 0.0) { return true }
+        }
+        false
+    }
+    fn duplicate(mut g: Rig, e: u64, on: bool) { if on { g.late.push("double ${g.label(e)}") } }
+    fn spawn_endermite(mut g: Rig, e: u64, dim: u8) { if g.monsters_come { g.mite = .Some((dim, g.beings[e - 1].who.at)) } }
+    fn thrower(g: Rig, e: u64) -> Option<u64> { if g.owner == 0 { .None } else { .Some(g.now(g.owner)) } }
+
+    fn watchers(g: Rig, e: u64, mut out: Vec<u64>) {
+        let last: u64 = 0
+        loop {
+            let next: u64 = 0
+            for k in 1..=g.beings.len() {
+                if g.beings[k - 1].camera != e || !g.beings[k - 1].inside || k == e || g.beings[k - 1].who.dim != g.beings[e - 1].who.dim { continue }
+                let since = g.beings[k - 1].since * 1000 + k
+                if since > last && (next == 0 || since < g.beings[next - 1].since * 1000 + next) { next = k }
+            }
+            if next == 0 { return }
+            out.push(next)
+            last = g.beings[next - 1].since * 1000 + next
+        }
+    }
+    fn reset_camera(mut g: Rig, player: u64) -> bool {
+        if g.beings[player - 1].camera == player { return false }
+        g.beings[player - 1].camera = player
+        true
+    }
+    fn send(mut g: Rig, player: u64, p: Packet) {
+        let to = "to ${g.label(player)}"
+        match p {
+            .Respawn { dim, keep } => g.log("${to} respawn ${dim} ${keep}"),
+            .Difficulty { .. } => g.log("${to} difficulty"),
+            .Permissions => g.log("${to} permissions"),
+            .Position { to: at, relative } => g.log("${to} position ${move_str(at)} ${relative}"),
+            .Abilities => g.log("${to} abilities"),
+            .Border { dim } => {
+                let b = g.grounds[dim.to_u64()].border
+                g.log("${to} border ${border_str(b)}")
+            }
+            .Clocks => g.log("${to} clocks"),
+            .WorldSpawn { spawn } => g.log("${to} spawn ${spawn_str(spawn)}"),
+            .GameEvent { event, value } => g.log("${to} event ${event} ${h32(value)}"),
+            .TickRate => g.log("${to} tickrate"),
+            .Inventory => g.log("${to} inventory"),
+            .HeldSlot => g.log("${to} slot"),
+            .Experience => g.log("${to} experience"),
+            .Effects { fresh } => { for _ in 0..g.beings[player - 1].effects { g.log("${to} effect ${one(fresh)}") } }
+            .PostEffects => g.log("${to} posteffects"),
+            .PortalSound => g.log("${to} portalsound"),
+            .Entity { entity, to: at, relative, on_ground } => g.log("${to} entity ${g.label(entity)} ${move_str(at)} ${relative} ${one(on_ground)}"),
+            .OwnCamera => g.log("${to} camera"),
+            .AnchorSound { pos } => g.log("${to} anchor ${p3(pos)}"),
+        }
+    }
+    fn send_near(mut g: Rig, e: u64, p: Packet) {
+        if p is .Entity { to, relative, on_ground, .. } { g.log("near ${g.label(e)} ${move_str(to)} ${relative} ${one(on_ground)}") }
+    }
+    fn reset_checks(mut g: Rig, player: u64) { g.log("checks ${g.label(player)}") }
+    fn search(g: Rig, player: u64) -> Option<Search> { g.beings[player - 1].search }
+    fn set_search(mut g: Rig, player: u64, s: Option<Search>) { g.beings[player - 1].search = s }
+    fn own_spawn(g: Rig, player: u64) -> Option<OwnSpawn> { g.beings[player - 1].own }
+    fn set_own_spawn(mut g: Rig, player: u64, spawn: Option<OwnSpawn>) { g.beings[player - 1].own = spawn }
+    fn nether_entry(g: Rig, player: u64) -> Option<mcphys.Vec3> { g.beings[player - 1].nether }
+    fn set_nether_entry(mut g: Rig, player: u64, at: Option<mcphys.Vec3>) { g.beings[player - 1].nether = at }
+    fn set_changing(mut g: Rig, player: u64) { g.beings[player - 1].who.changing = true }
+    fn set_won(mut g: Rig, player: u64) {
+        g.beings[player - 1].who.won = true
+        g.beings[player - 1].who.seen_credits = true
+    }
+    fn renew(mut g: Rig, player: u64, dim: u8, all: bool) -> f32 {
+        let (belongings, condition) = (keeps(g, .Belongings, all, g.beings[player - 1].who.spectator), keeps(g, .Condition, all, g.beings[player - 1].who.spectator))
+        let i = player - 1
+        g.beings[i].who.dim = dim
+        g.beings[i].who.won = false
+        g.beings[i].who.changing = false
+        g.beings[i].who.alive = true
+        g.beings[i].who.sleeping = false
+        g.beings[i].who.on_ground = false
+        g.beings[i].who.cooldown = 0
+        g.beings[i].speed = NOWHERE
+        g.beings[i].known = NOWHERE
+        g.beings[i].camera = player
+        g.beings[i].own = .None
+        let v = g.beings[i].vehicle
+        g.beings[i].vehicle = 0
+        if v != 0 { for k in 0..g.beings[v - 1].riders.len() { if g.beings[v - 1].riders[k] == player { drop_at(mut g.beings[v - 1].riders, k); break } } }
+        if !condition {
+            g.beings[i].contact = .None
+            g.beings[i].effects = 0
+            g.beings[i].food = 20
+        }
+        if !belongings { g.beings[i].level = 0 }
+        g.fresh_head
+    }
+    fn told(mut g: Rig, n: News) {
+        match n {
+            .ChangedDimension { player, .. } => g.log("trigger ${g.label(player)} changed_dimension"),
+            .NetherTravel { player, .. } => g.log("trigger ${g.label(player)} nether_travel"),
+            .SpawnSet { player } => g.log("to ${g.label(player)} chat"),
+            .Teleported { entity, from } => g.log("jumped ${g.label(entity)} ${v3(from)}"),
+            .Vanished { entity } => g.log("vanish ${g.label(entity)}"),
+            .Sound { dim, at, name, source } => g.log("sound ${dim} ${v3(at)} ${name} ${source}"),
+            .Trail { dim, from, data } => g.log("trail ${dim} ${p3(from)} ${data}"),
+        }
+    }
+}
+
+/// `setPos` of what holds on to blocks; frames look to the south here, as new ones do.
+fn settled(kind: u16, at: mcphys.Vec3) -> mcphys.Vec3 {
+    let p = floor_of(block_at(at))
+    match kind {
+        mcentity.TYPE_SHULKER => mcphys.Vec3 { x: p.x, y: mcphys.floor(at.y + 0.5).to_f64(), z: p.z },
+        mcentity.TYPE_ITEM_FRAME | mcentity.TYPE_GLOW_ITEM_FRAME => mcphys.Vec3 { x: p.x, y: p.y + 0.5, z: p.z - 0.46875 },
+        mcentity.TYPE_LEASH_KNOT => mcphys.Vec3 { x: p.x, y: p.y + 0.375, z: p.z },
+        _ => at,
+    }
+}
+
+/// `getFluidState().createLegacyBlock()`.
+fn left_over(b: mcblock.Blocks, s: u32) -> u32 {
+    if b.fluid(s) == 0 { return 0 }
+    if b.is(s, mcblock.F_LIQUID) { s } else { b.dflt(mcblock.B_WATER) }
+}
+
+/// The next seed vanilla made for a source of its own.
+fn Rig.next_source(mut g: Rig) {
+    if g.draws.is_empty() {
+        g.log("no seed told")
+        return
+    }
+    g.random = mcentity.JavaRandom.of(g.draws[0])
+    drop_at(mut g.draws, 0)
+}
+
+/// `getKnownMovement`.
+fn Rig.movement(g: Rig, e: u64) -> mcphys.Vec3 {
+    let v = g.beings[e - 1].vehicle
+    if g.beings[e - 1].who.player() {
+        if v != 0 { if !(g.controller(v) is .Some(c) && c == e) { return g.movement(v) } }
+        return g.beings[e - 1].known
+    }
+    let v = if g.controller(e) is .Some(c) { g.beings[c - 1].known } else { g.beings[e - 1].speed }
+    if mcentity.is_minecart(g.beings[e - 1].who.kind) { cart_speed(v) } else { v }
+}

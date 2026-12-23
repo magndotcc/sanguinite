@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Writes scenes of random commands for CommandOps.java: gen_scenes.py OUT_DIR [SEED]. The same seed gives the same scenes.
+
+Each group has templates; a word in <angle brackets> is made anew each time. Most commands make sense, some have limits
+crossed, targets that are not there, or a sender without the right level."""
+import random, sys, os
+
+out, seed = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1
+r = random.Random(seed)
+pick = r.choice
+
+NAMES = ["Alice", "Bob", "Carol", "Dave"]
+OBJ = ["x", "y", "kills", "a.b"]
+TEAMS = ["red", "blue", "t3"]
+BARS = ["a:b", "c", "minecraft:d"]
+STORES = ["a:s", "b", "a:t"]
+FUNCS = ["a:one", "a:two", "a:macro", "a:ret", "a:fail", "a:deep", "a:cond", "a:fork", "#a:all", "#a:none", "a:nothere"]
+PATHS = ["a", "b", "a.b", "a.b.c", "l", "l[0]", "l[-1]", "l[]", "l[{k:1}]", "l[{k:1}].v", "{}", "a{b:1}", "\"q w\"", "s", "n", "l[5]", "ia", "ia[1]", "deep.er.path"]
+VALUES = ["1", "2b", "3.5d", "-4L", "1.5f", "7s", "\"txt\"", "{b:1}", "{b:{c:2}}", "[1,2,3]", "[{k:1},{k:2,v:3}]", "[I;1,2,3]", "[B;1b,2b]", "[L;5L]", "{k:1,v:\"z\"}", "[]", "{}", "true", "'it\"s'"]
+COMP = ["\"plain\"", "{text:\"red\",color:\"red\"}", "[\"a\",{text:\"b\",bold:true}]", "{selector:\"@a\"}", "{score:{name:\"Alice\",objective:\"x\"}}", "{score:{name:\"*\",objective:\"x\"}}", "{nbt:\"a\",storage:\"a:s\"}",
+        "{nbt:\"l[]\",storage:\"a:s\",separator:\"; \"}", "{translate:\"a.b\",with:[\"q\",{selector:\"@s\"}]}", "{keybind:\"key.jump\"}", "{nbt:\"Tags\",entity:\"@e[type=pig,limit=1]\"}", "{nbt:\"Items\",block:\"1 0 5\"}", "\"\"",
+        "{text:\"click\",click_event:{action:\"run_command\",command:\"/say hi\"},hover_event:{action:\"show_text\",value:{selector:\"@p\"}}}", "{selector:\"@e[type=pig]\",separator:{text:\"|\",color:\"blue\"}}"]
+MOBS = ["minecraft:pig", "minecraft:zombie", "minecraft:armor_stand", "minecraft:marker", "minecraft:cow", "minecraft:villager"]
+BLOCKS = ["stone", "dirt", "glass", "air", "oak_log[axis=x]", "oak_log", "barrel", "barrel[facing=up,open=true]", "furnace", "gold_block"]
+EFFECTS = ["speed", "minecraft:strength", "poison", "instant_health", "saturation", "invisibility", "regeneration"]
+RULES = ["send_command_feedback", "log_admin_commands", "minecraft:keep_inventory", "random_tick_speed", "max_command_forks", "command_block_output", "players_sleeping_percentage", "respawn_radius"]
+COLORS = ["red", "dark_blue", "gold", "reset", "white"]
+
+def n(lo, hi): return str(r.randint(lo, hi))
+def f1(lo, hi): return pick([str(r.randint(int(lo), int(hi))), f"{r.uniform(lo, hi):.2f}", f"{r.uniform(lo, hi):.1f}"])
+def coord(lo=-6, hi=6): return pick(["~", "~" + f1(-3, 3), f1(lo, hi), n(lo, hi)])
+def vec(): return pick([lambda: " ".join(coord() for _ in range(3)), lambda: " ".join(coord() for _ in range(3)), lambda: "^" + " ^".join(pick(["", n(-3, 3), "1.5"]) for _ in range(3))])()
+def bpos(): return pick([lambda: f"{n(-3, 4)} {n(0, 3)} {n(-3, 5)}", lambda: f"{n(-3, 4)} {n(0, 3)} {n(-3, 5)}", lambda: " ".join(pick(["~", "~" + n(-2, 2)]) for _ in range(3)), lambda: pick(["1 0 5", "2 0 5", "0 400 0", "300 0 0", "0 0 5"])])()
+def rot(): return pick([f"{n(-200, 200)} {n(-90, 90)}", "~ ~", f"~{n(-90, 90)} ~5", "0 0", f"{f1(-180, 180)} ~"])
+def rng(lo=-5, hi=20):
+    a, b = sorted((r.randint(lo, hi), r.randint(lo, hi)))
+    return pick([f"{a}..{b}", f"{a}..", f"..{b}", str(a)])
+
+def option():
+    return pick([
+        lambda: "type=" + pick(["pig", "!pig", "zombie", "minecraft:player", "!player", "#minecraft:undead", "!#undead", "marker"]),
+        lambda: "limit=" + pick(["1", "2", "3", "0"]), lambda: "sort=" + pick(["nearest", "furthest", "arbitrary", "random"]),
+        lambda: "distance=" + pick(["..5", "3..", "..10.5", "2..8", "-1.."]), lambda: "tag=" + pick(["a", "!a", "b", "", "!"]), lambda: "name=" + pick(["Alice", "!Bob", "Zed", "\"Zed\"", "Pig"]),
+        lambda: "scores={" + pick(OBJ) + "=" + rng() + "}", lambda: "team=" + pick(["red", "!red", "", "!", "blue"]), lambda: "gamemode=" + pick(["creative", "!creative", "survival"]), lambda: "level=" + rng(0, 9),
+        lambda: "nbt={" + pick(["Tags:[\"a\"]", "Health:20f", "OnGround:1b", "Air:300s"]) + "}", lambda: "nbt=!{Tags:[\"b\"]}", lambda: f"x={n(-4, 4)},y=0,z={n(-4, 4)}", lambda: f"dx={n(-6, 6)}", lambda: f"dx={n(0, 6)},dy=3,dz={n(-6, 6)}",
+        lambda: "x_rotation=" + rng(-90, 90), lambda: "y_rotation=" + pick(["-90..90", "170..-170", "..0"])])()
+def selector(kinds="aeespnr"):
+    k = pick(kinds)
+    if r.random() < 0.45: return "@" + k
+    opts, seen = [], set()
+    for _ in range(r.randint(1, 3)):
+        o = option(); key = o.split("=")[0]
+        if key in seen: continue
+        seen.add(key); opts.append(o)
+    return f"@{k}[{','.join(opts)}]"
+def one(kinds="aes"): return pick([lambda: "@s", lambda: "@p", lambda: pick(NAMES), lambda: "@e[type=pig,limit=1]", lambda: "@e[type=zombie,limit=1,sort=nearest]", lambda: "@n[type=!player]", lambda: "@e", lambda: "@e[type=marker,limit=1]", lambda: "Nobody", lambda: "0-0-0-0-1"])()
+def ents(): return pick([selector, selector, one])()
+def players(): return pick([lambda: "@a", lambda: "@s", lambda: "@p", lambda: pick(NAMES), lambda: selector("apr"), lambda: "@a[limit=2]", lambda: "Nobody", lambda: "@e[type=player]", lambda: "@r"])()
+def holder(): return pick([ents, lambda: "*", lambda: "#fake", lambda: "some.one", lambda: pick(NAMES)])()
+def num(): return pick([n(-20, 20), n(0, 9), n(0, 9), "2147483647", "-2147483648", "0"])
+def store_target():
+    return pick([lambda: f"score {holder()} {pick(OBJ)}", lambda: f"storage {pick(STORES)} {pick(PATHS)} {pick(['int', 'byte', 'short', 'long', 'float', 'double'])} {pick(['1', '0.5', '-2', '1000', '0.1'])}", lambda: f"bossbar {pick(BARS)} {pick(['value', 'max'])}",
+                 lambda: f"entity {one()} {pick(['Air', 'Health', 'data.v', 'PortalCooldown'])} {pick(['short', 'float', 'int'])} {pick(['1', '2.5'])}", lambda: "block 1 0 5 Items[0].count int 1"])()
+def target(): return pick([lambda: "storage " + pick(STORES), lambda: "storage a:s", lambda: "entity " + one(), lambda: "block " + pick(["1 0 5", "2 0 5", "0 0 5"])])()
+def condition():
+    return pick([lambda: f"entity {ents()}", lambda: f"score {holder()} {pick(OBJ)} matches {rng()}", lambda: f"score {holder()} {pick(OBJ)} {pick(['<', '<=', '=', '>=', '>'])} {holder()} {pick(OBJ)}", lambda: f"block {bpos()} {pick(BLOCKS + ['#minecraft:logs', 'barrel{Items:[]}', '#air'])}",
+                 lambda: f"data {target()} {pick(PATHS)}", lambda: f"dimension {pick(['overworld', 'the_nether', 'the_end'])}", lambda: f"loaded {pick(['0 0 0', '100 0 0', '~ ~ ~', '500 0 0'])}", lambda: f"biome {pick(['0 0 0', '70 0 0', '~ ~ ~'])} {pick(['plains', 'desert', '#minecraft:is_overworld', '#is_nether'])}",
+                 lambda: f"blocks {n(-2, 1)} 0 {n(4, 5)} {n(1, 3)} 1 6 {n(-2, 3)} 1 {n(3, 5)} {pick(['all', 'masked'])}", lambda: f"function {pick(FUNCS)}", lambda: f"stopwatch {pick(['a:w', 'b:w'])} {pick(['0..', '..3', '1.5..200'])}"])()
+def sub():
+    return pick([lambda: "as " + ents(), lambda: "as " + ents(), lambda: "at " + ents(), lambda: "at @s", lambda: "positioned " + vec(), lambda: "positioned as " + ents(), lambda: "positioned over " + pick(["world_surface", "motion_blocking", "ocean_floor"]), lambda: "rotated " + rot(), lambda: "rotated as " + ents(),
+                 lambda: "facing " + vec(), lambda: f"facing entity {ents()} {pick(['eyes', 'feet'])}", lambda: "align " + pick(["xyz", "x", "zy", "xx"]), lambda: "anchored " + pick(["eyes", "feet"]), lambda: "in " + pick(["the_nether", "overworld", "the_end"]),
+                 lambda: "on " + pick(["vehicle", "passengers", "owner", "target", "attacker", "controller", "leasher", "origin"]), lambda: pick(["if ", "if ", "unless "]) + condition(), lambda: "if " + condition(), lambda: f"store {pick(['result', 'success'])} {store_target()}", lambda: "summon " + pick(["pig", "marker"])])()
+def leaf(): return pick([lambda: "say hi", lambda: f"scoreboard players add @s x {num()}", lambda: "tp @s " + vec(), lambda: "data get " + target(), lambda: f"scoreboard players get {one()} x", lambda: "tag @s add z", lambda: "function " + pick(FUNCS), lambda: "seed", lambda: "bogus", lambda: "return " + num(),
+                 lambda: "data modify storage a:s a set value " + pick(VALUES), lambda: "setblock ~ ~ ~ stone", lambda: "tellraw @a " + pick(COMP), lambda: "random value 1..6", lambda: "kill @e[type=cow]"])()
+def execute(): return "execute " + " ".join(sub() for _ in range(r.randint(1, 4))) + pick([lambda: " run " + leaf()] * 7 + [lambda: " " + pick(["if", "unless"]) + " " + condition()] * 2 + [lambda: ""])()
+def source(): return pick([lambda: "value " + pick(VALUES), lambda: f"from {target()} {pick(PATHS)}", lambda: f"from {target()}", lambda: f"string {target()} {pick(PATHS)}", lambda: f"string {target()} {pick(PATHS)} {n(-3, 3)}", lambda: f"string {target()} s {n(0, 2)} {n(0, 5)}"])()
+def style(): return pick(["add", "set"])
+def fmt(): return pick(["", "blank", "fixed " + pick(COMP), "styled {color:\"red\",bold:true}", "styled {}"])
+
+SOUNDS = ["a:b", "minecraft:block.anvil.land", "entity.pig.ambient"]
+SOURCES = ["master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice", "ui"]
+EFFECT_IDS = ["a:b", "invert", "minecraft:creeper"]
+DIALOGS = ["minecraft:server_links", "quick_actions", "custom_options", "a:none", "{type:\"minecraft:notice\",title:\"T\"}", "{type:\"minecraft:confirmation\",title:{text:\"Q\",color:\"red\"},yes:{label:\"y\"},no:{label:\"n\",width:100}}", "{type:\"notice\"}"]
+DIMS = ["overworld", "the_nether", "the_end", "overworld"]
+BIOMES = ["plains", "desert", "nether_wastes", "minecraft:the_void", "bogus"]
+def column(): return f"{pick([n(-60, 60), n(-60, 60), '~', '~' + n(-9, 9)])} {pick([n(-60, 60), '~', '30000000' if r.random() < 0.1 else '5'])}"
+def mode(): return pick(["", "", "strict "]) + pick(["", "replace", "masked", "filtered stone", "filtered #minecraft:logs", "filtered barrel", "replace force", "masked move", "filtered dirt move", "replace move", "masked normal", "masked force"])
+def rgb(): return pick([str(r.randint(-16777216, 16777215)), "[1.0,0.5,0.2]", "[0.0,0.0,1.0]"])
+def argb(): return pick([str(r.randint(-2147483648, 2147483647)), "[1.0,0.5,0.2,0.25]", "[0f,1f,1f,1f]"])
+def state(): return pick(["dirt", "minecraft:oak_log", "{id:\"minecraft:oak_log\",properties:{axis:\"x\"}}", "{id:\"barrel\",properties:{facing:\"up\",open:\"nope\",q:\"1\"}}", "{id:\"stone\"}"])
+PARTS = ["flame", "minecraft:heart", "cloud", "bogus", lambda: f"{pick(['block', 'block_marker', 'falling_dust', 'dust_pillar', 'block_crumble'])}{{block_state:{state()}}}", lambda: f"dust{{color:{rgb()},scale:{pick(['1', '0.01', '4f', '2.5', '5'])}}}", lambda: f"dust_color_transition{{from_color:{rgb()},to_color:{rgb()},scale:2}}", lambda: f"{pick(['geyser', 'geyser_plume'])}{{water_blocks:{pick(['3', '0'])}}}", lambda: f"{pick(['geyser_base', 'geyser_poof'])}{{water_blocks:3,burst_impulse_base:0.5}}",
+  lambda: "dragon_breath" + pick(["", "{power:2.5}"]), lambda: pick(["effect", "instant_effect"]) + pick(["", "{color:" + rgb() + "}", "{power:0.5,color:" + rgb() + "}"]), lambda: f"{pick(['entity_effect', 'tinted_leaves', 'flash'])}{{color:{argb()}}}", "sculk_charge{roll:1.5}", "shriek{delay:300}", "shriek{delay:-1}", "item{item:diamond}", "item{item:{id:\"minecraft:egg\",count:5,components:{\"minecraft:damage\":3,\"!minecraft:rarity\":{}}}}",
+  "vibration{destination:{type:\"block\",pos:[1,2,-3]},arrival_in_ticks:20}", "vibration{destination:{type:\"minecraft:block\",pos:[I;-1,64,3]},arrival_in_ticks:5}", lambda: f"trail{{target:[1.5,2.0,-3.25],color:{rgb()},duration:{pick(['5', '0'])}}}", "current_down{radius:1.5}", "bubble_column_up", "bubble_column_up{pop_chance:0.5}", "dust"]
+def particle():
+    x = pick(PARTS)
+    return x() if callable(x) else x
+GROUPS = {
+ "scores": [
+  lambda: f"scoreboard objectives add {pick(OBJ)} {pick(['dummy', 'dummy', 'trigger', 'playerKillCount', 'health', 'level', 'teamkill.red', 'minecraft.killed:minecraft.pig'])} {pick(['', '', pick(COMP)])}".strip(),
+  lambda: "scoreboard objectives list", lambda: f"scoreboard objectives remove {pick(OBJ)}", lambda: f"scoreboard objectives setdisplay {pick(['sidebar', 'list', 'below_name', 'sidebar.team.red'])} {pick(OBJ + [''])}".strip(),
+  lambda: f"scoreboard objectives modify {pick(OBJ)} displayname {pick(COMP)}", lambda: f"scoreboard objectives modify {pick(OBJ)} rendertype {pick(['hearts', 'integer'])}", lambda: f"scoreboard objectives modify {pick(OBJ)} displayautoupdate {pick(['true', 'false'])}",
+  lambda: f"scoreboard objectives modify {pick(OBJ)} numberformat {fmt()}".strip(), lambda: "scoreboard players list", lambda: f"scoreboard players list {holder()}",
+  lambda: f"scoreboard players {pick(['set', 'add', 'remove'])} {holder()} {pick(OBJ)} {num()}", lambda: f"scoreboard players {pick(['set', 'add', 'remove'])} {holder()} {pick(OBJ)} {num()}", lambda: f"scoreboard players get {holder()} {pick(OBJ)}", lambda: f"scoreboard players reset {holder()} {pick(OBJ + [''])}".strip(),
+  lambda: f"scoreboard players enable {players()} {pick(OBJ)}", lambda: f"scoreboard players operation {holder()} {pick(OBJ)} {pick(['=', '+=', '-=', '*=', '/=', '%=', '<', '>', '><'])} {holder()} {pick(OBJ)}", lambda: f"scoreboard players display name {holder()} {pick(OBJ)} {pick(COMP + [''])}".strip(),
+  lambda: f"scoreboard players display numberformat {holder()} {pick(OBJ)} {fmt()}".strip(), lambda: f"trigger {pick(OBJ)}", lambda: f"trigger {pick(OBJ)} {pick(['add', 'set'])} {num()}"],
+ "teams": [
+  lambda: f"team add {pick(TEAMS)}", lambda: f"team add {pick(TEAMS)} {pick(COMP)}", lambda: f"team remove {pick(TEAMS)}", lambda: "team list", lambda: f"team list {pick(TEAMS)}", lambda: f"team empty {pick(TEAMS)}", lambda: f"team join {pick(TEAMS)}", lambda: f"team join {pick(TEAMS)} {holder()}", lambda: f"team join {pick(TEAMS)} {holder()}", lambda: f"team leave {holder()}",
+  lambda: f"team modify {pick(TEAMS)} {pick(['displayName', 'prefix', 'suffix'])} {pick(COMP)}", lambda: f"team modify {pick(TEAMS)} color {pick(COLORS)}", lambda: f"team modify {pick(TEAMS)} {pick(['friendlyFire', 'seeFriendlyInvisibles'])} {pick(['true', 'false'])}", lambda: f"team modify {pick(TEAMS)} {pick(['nametagVisibility', 'deathMessageVisibility'])} {pick(['always', 'never', 'hideForOtherTeams', 'hideForOwnTeam'])}",
+  lambda: f"team modify {pick(TEAMS)} collisionRule {pick(['always', 'never', 'pushOtherTeams', 'pushOwnTeam'])}", lambda: "teammsg hello @a", lambda: "tm psst", lambda: f"tag {ents()} add {pick(['a', 'b', 'c d', 'new'])}", lambda: f"tag {ents()} remove {pick(['a', 'b', 'q'])}", lambda: f"tag {ents()} list",
+  lambda: f"bossbar add {pick(BARS)} {pick(COMP)}", lambda: f"bossbar add {pick(BARS)} {pick(COMP)}", lambda: "bossbar list", lambda: f"bossbar remove {pick(BARS)}", lambda: f"bossbar get {pick(BARS)} {pick(['max', 'players', 'value', 'visible'])}", lambda: f"bossbar set {pick(BARS)} color {pick(['blue', 'pink', 'white'])}", lambda: f"bossbar set {pick(BARS)} max {n(1, 5)}",
+  lambda: f"bossbar set {pick(BARS)} value {n(0, 9)}", lambda: f"bossbar set {pick(BARS)} players {pick([players(), ''])}".strip(), lambda: f"bossbar set {pick(BARS)} style {pick(['progress', 'notched_6'])}", lambda: f"bossbar set {pick(BARS)} visible {pick(['true', 'false'])}", lambda: f"bossbar set {pick(BARS)} name {pick(COMP)}",
+  lambda: f"stopwatch create {pick(['a:w', 'b:w'])}", lambda: f"stopwatch query {pick(['a:w', 'b:w'])} {pick(['', '2.5', '-1'])}".strip(), lambda: f"stopwatch restart {pick(['a:w', 'b:w'])}", lambda: f"stopwatch remove {pick(['a:w', 'b:w'])}"],
+ "data": [
+  lambda: f"data get {target()}", lambda: f"data get {target()} {pick(PATHS + ['Tags', 'Items[0]', 'data', 'Pos[1]', 'Health'])}", lambda: f"data get {target()} {pick(PATHS + ['Pos[0]', 'Air'])} {pick(['1', '0.5', '-10', '1e3'])}", lambda: f"data merge {target()} {pick(['{a:{b:1}}', '{l:[{k:1},{k:2}],s:\"text\"}', '{Tags:[\"n\"]}', '{}', '{ia:[I;1,2]}', '{data:{v:3}}', '{Items:[]}'])}",
+  lambda: f"data remove {target()} {pick(PATHS + ['Tags[0]', 'data'])}", lambda: f"data modify {target()} {pick(PATHS)} {pick(['set', 'append', 'prepend', 'merge', 'insert 0', 'insert -1', 'insert 9'])} {source()}", lambda: f"data modify storage a:s {pick(PATHS)} {pick(['set', 'append', 'prepend', 'merge', 'insert 1'])} {source()}", lambda: f"data modify storage a:s {pick(['l', 'a', 's'])} set value {pick(VALUES)}",
+  lambda: f"data modify entity {one()} {pick(['Tags', 'data.x', 'Air', 'CustomName', 'Motion'])} {pick(['set', 'append'])} value {pick(VALUES + ['\"t\"', '[0.1d,0.0d,0.0d]'])}", lambda: "data modify block 1 0 5 Items append value {Slot:" + n(0, 30) + "b,id:\"minecraft:" + pick(["stone", "dirt", "bogus"]) + "\",count:" + n(1, 9) + "}"],
+ "execute": [execute] * 8 + [lambda: f"scoreboard players set {holder()} {pick(OBJ)} {num()}", lambda: f"tag {ents()} add {pick(['a', 'b'])}", lambda: f"data modify storage a:s {pick(['a', 'l', 's'])} set value {pick(VALUES)}", lambda: f"gamerule max_command_forks {pick(['3', '10', '65536', '0'])}"],
+ "functions": [
+  lambda: f"function {pick(FUNCS)}", lambda: f"function {pick(FUNCS)}", lambda: "function a:macro {x:" + pick(["1", "\"say 1\"", "2.50d", "3b", "[1,2]"]) + ",y:" + pick(["\"@s\"", "\"Alice\"", "7L"]) + "}", lambda: "function a:macro {x:1}", lambda: f"function a:macro with storage {pick(STORES)}{pick(['', ' a', ' m'])}", lambda: "function a:one {}",
+  lambda: "function a:macro with entity @e[type=marker,limit=1] data", lambda: "data modify storage a:s m set value {x:" + pick(["1", "\"w\""]) + ",y:\"@p\"}", lambda: f"execute as {ents()} run function {pick(FUNCS)}", lambda: f"execute store {pick(['result', 'success'])} score #r x run function {pick(FUNCS)}", lambda: f"execute if function {pick(FUNCS)} run say yes",
+  lambda: f"schedule function {pick(FUNCS)} {pick(['1t', '5t', '2s', '0t', '0.5d'])} {pick(['append', 'replace', ''])}".strip(), lambda: f"schedule clear {pick(FUNCS)}", lambda: f"return {num()}", lambda: "return fail", lambda: "return run say x", lambda: f"scoreboard players get #r x", lambda: f"gamerule max_command_sequence_length {pick(['5', '20', '65536'])}", lambda: "!time"],
+ "players": [
+  lambda: f"tp {vec()}", lambda: f"tp {one()}", lambda: f"tp {ents()} {vec()}", lambda: f"teleport {ents()} {one()}", lambda: f"tp {ents()} {vec()} {rot()}", lambda: f"tp {ents()} {vec()} facing {vec()}", lambda: f"tp {ents()} {vec()} facing entity {one()} {pick(['', 'eyes', 'feet'])}".strip(), lambda: "tp @s 30000001 0 0",
+  lambda: f"gamemode {pick(['survival', 'creative', 'adventure', 'spectator'])} {pick([players(), ''])}".strip(), lambda: f"kill {pick(['@e[type=pig,limit=1]', '@e[type=marker]', '@e[type=zombie,sort=nearest,limit=1]', '@e[type=cow]'])}", lambda: "list", lambda: "list uuids", lambda: f"give {players()} {pick(['stone', 'diamond_sword', 'stone[custom_name=\"N\"]', 'egg'])} {pick(['', '1', '70', '6400', '6401', '5'])}".strip(),
+  lambda: f"experience {pick(['add', 'set'])} {players()} {n(-30, 60)} {pick(['', 'points', 'levels'])}".strip(), lambda: f"xp query {one()} {pick(['levels', 'points'])}", lambda: f"effect give {ents()} {pick(EFFECTS)} {pick(['', '5', '0', '1000000', 'infinite', '1000001'])} {pick(['', '1', '255', '256', '2 true'])}".strip(), lambda: f"effect clear {ents()} {pick(EFFECTS + [''])}".strip(), lambda: "effect clear",
+  lambda: f"damage {one()} {pick(['1', '0', '0.5', '3.25'])} {pick(['', 'minecraft:magic', 'fall', 'out_of_world', 'magic at ' + vec(), 'mob_attack by ' + one(), 'arrow by ' + one() + ' from ' + one()])}".strip(), lambda: f"ride {one()} mount {one()}", lambda: "ride @e[type=armor_stand,limit=1] mount @e[type=pig,limit=1]", lambda: f"ride {one()} dismount", lambda: f"rotate {one()} {rot()}", lambda: f"rotate {one()} facing {vec()}", lambda: f"rotate {one()} facing entity {one()} {pick(['', 'eyes'])}".strip(),
+  lambda: f"summon {pick(MOBS)}", lambda: f"summon {pick(MOBS)} {vec()}", lambda: f"summon {pick(MOBS)} {vec()} {pick(['{}', '{Tags:[a]}', '{CustomName:\"Q\"}', '{Passengers:[{id:\"minecraft:pig\"}]}', '{UUID:[I;1,2,3,4]}', '{Health:3f,NoAI:1b}'])}", lambda: "summon player", lambda: "summon pig 0 20000001 0",
+  lambda: f"spawnpoint {players()} {bpos()} {pick(['', rot()])}".strip(), lambda: "spawnpoint", lambda: f"spawnpoint {players()}", lambda: "setworldspawn", lambda: f"setworldspawn {bpos()} {pick(['', rot()])}".strip(), lambda: f"tag {ents()} add a"],
+ "blocks": [
+  lambda: f"setblock {bpos()} {pick(BLOCKS)} {pick(['', '', 'keep', 'destroy', 'replace', 'strict'])}".strip(), lambda: "setblock " + bpos() + " barrel{Items:[{Slot:" + n(0, 20) + "b,id:\"minecraft:stone\",count:" + n(1, 64) + "}]}", lambda: "setblock " + bpos() + " barrel{CustomName:\"B\"} " + pick(["", "replace", "keep"]),
+  lambda: f"fill {bpos()} {bpos()} {pick(BLOCKS)} {pick(['', '', 'hollow', 'outline', 'destroy', 'keep', 'strict', 'replace', 'replace stone', 'replace #minecraft:logs hollow', 'replace oak_log[axis=x] outline', 'replace dirt destroy', 'replace stone strict'])}".strip(), lambda: "fill 0 0 0 40 40 40 stone", lambda: f"gamerule max_block_modifications {pick(['10', '32768', '1'])}",
+  lambda: f"data get block {bpos()}", lambda: f"execute if block {bpos()} {pick(BLOCKS + ['#logs', 'barrel{Items:[]}'])}", lambda: "execute if blocks -3 0 -3 1 2 1 " + bpos() + " " + pick(["all", "masked"]), lambda: "execute if blocks -40 -60 -40 40 60 40 0 0 0 all"],
+ "server": [
+  lambda: f"gamerule {pick(RULES)} {pick(['true', 'false', '3', '100', '-1'])}", lambda: f"gamerule {pick(RULES)}", lambda: f"difficulty {pick(['peaceful', 'easy', 'normal', 'hard', ''])}".strip(), lambda: f"defaultgamemode {pick(['survival', 'creative', 'spectator'])}", lambda: "seed", lambda: "save-all", lambda: "save-all flush", lambda: "save-on", lambda: "save-off", lambda: "stop",
+  lambda: f"op {players()}", lambda: f"deop {players()}", lambda: f"op {pick(['Eve', 'Nobody2'])}", lambda: "whitelist " + pick(["on", "off", "list", "reload", "add " + players(), "add Eve", "remove " + pick(NAMES), "remove Eve"]), lambda: f"ban {pick([players(), 'Eve', 'Fay'])} {pick(['', 'bad manners', '@p did it'])}".strip(), lambda: f"pardon {pick(NAMES + ['Eve'])}",
+  lambda: f"ban-ip {pick(['1.2.3.4', '10.0.0.7', '300.1.1.1', 'Alice', 'nope', '::1'])} {pick(['', 'spam'])}".strip(), lambda: f"pardon-ip {pick(['1.2.3.4', '10.0.0.7', 'x', '1.2.3'])}", lambda: f"banlist {pick(['', 'ips', 'players'])}".strip(), lambda: f"kick {players()} {pick(['', 'bye @s', 'now'])}".strip(),
+  lambda: f"weather {pick(['clear', 'rain', 'thunder'])} {pick(['', '100', '5s', '0', '1d'])}".strip(), lambda: f"time {pick(['set', 'add'])} {pick(['100', '1d', '5s', '2.5d', '-5', '0'])}", lambda: f"time set {pick(['day', 'noon', 'night', 'midnight', 'bogus'])}", lambda: f"time query {pick(['gametime', 'time', 'day', 'day repetition', 'minecraft:day', 'moon repetition'])}", lambda: f"time {pick(['pause', 'resume', 'rate 2', 'rate 0.5'])}", lambda: f"time of {pick(['overworld', 'the_end'])} {pick(['set 5', 'add 10', 'pause', 'resume', 'rate 3', 'query time', 'set noon'])}",
+  lambda: f"worldborder set {pick(['100', '5.5', '0.5', '59999969', '60000000'])} {pick(['', '10', '0', '5s'])}".strip(), lambda: f"worldborder add {pick(['10', '-5', '-100000000', '0'])} {pick(['', '3'])}".strip(), lambda: "worldborder get", lambda: f"worldborder center {pick(['0 0', '1.5 -3', '~ ~', '30000000 0', '10 10'])}", lambda: f"worldborder damage {pick(['amount', 'buffer'])} {pick(['1', '0.2', '5', '0'])}", lambda: f"worldborder warning {pick(['distance', 'time'])} {pick(['5', '15', '0', '3'])}",
+  lambda: f"tick {pick(['query', 'freeze', 'unfreeze', 'rate 20', 'rate 40.5', 'rate 1', 'rate 0.5', 'step', 'step 5', 'step stop', 'sprint 100', 'sprint 5s', 'sprint stop', 'rate 10001'])}", lambda: f"random {pick(['value', 'roll'])} {pick(['1..6', '0..100', '5..5', '1..', '..5', '-3..3', '0..2147483647', '-2147483648..5'])} {pick(['', 'a:seq', 'b', 'minecraft:c'])}".strip(), lambda: f"random value 1..1000 {pick(['a:seq', 'b'])}", lambda: f"random reset {pick(['*', 'a:seq', 'b'])} {pick(['', '5', '-7 false', '9 true false', '0 false false'])}".strip(),
+  lambda: "help", lambda: f"help {pick(['say', 'tp', 'execute as', 'nope', 'scoreboard players'])}"],
+ "chat": [
+  lambda: f"say {pick(['hi', 'hello @a', '@e[type=pig] oinks', '@s', '@bogus x', 'a @e[limit=1', 'mail@a.b', '@e[type=nope]'])}", lambda: f"me {pick(['waves', 'looks at @p', '@r'])}", lambda: f"msg {players()} {pick(['hi', 'to @s', '@a'])}", lambda: f"tell {players()} hey", lambda: f"w {players()} x @e[type=pig]", lambda: f"tellraw {players()} {pick(COMP)}", lambda: f"tellraw @a {pick(COMP)}",
+  lambda: f"title {players()} {pick(['title', 'subtitle', 'actionbar'])} {pick(COMP)}", lambda: f"title {players()} {pick(['clear', 'reset', 'times 1 2 3', 'times 1s 0 5t'])}", lambda: "teammsg hi", lambda: f"scoreboard players set {holder()} x {num()}", lambda: f"data modify storage a:s {pick(['a', 'l'])} set value {pick(VALUES)}", lambda: f"tag {ents()} add a"],
+ "show": [
+  lambda: f"particle {particle()}", lambda: f"particle {particle()} {vec()}", lambda: f"particle {particle()} {vec()} {n(0, 2)} 0.5 ~ {pick(['0', '0.1', '2'])} {pick(['0', '1', '50'])} {pick(['', 'normal', 'force', 'force ' + players(), 'normal ' + players()])}".strip(),
+  lambda: f"particle flame {pick(['40 0 0', '32 0 0', '200 0 0', '1000 0 0', '0.5 32 0.5'])} 0 0 0 0 1 {pick(['', 'force', 'normal @a', 'force @a[limit=1]'])}".strip(),
+  lambda: f"playsound {pick(SOUNDS)}", lambda: f"playsound {pick(SOUNDS)} {pick(SOURCES)} {players()}", lambda: f"playsound {pick(SOUNDS)} {pick(SOURCES)} {players()} {pick([vec(), '40 0 0', '17 0 0'])} {pick(['', '1', '0.1', '3.5', '0'])}".strip(), lambda: f"playsound {pick(SOUNDS)} {pick(SOURCES)} @a {pick(['40 0 0', '17 3 0', vec()])} {pick(['1', '2'])} {pick(['1', '0.5', '2'])} {pick(['', '0.5', '0', '1'])}".strip(),
+  lambda: f"stopsound {players()}", lambda: f"stopsound {players()} {pick(SOURCES + ['*'])} {pick(['', pick(SOUNDS)])}".strip(),
+  lambda: f"transfer {pick(['example.org', 'localhost', chr(34) + 'a b' + chr(34)])} {pick(['', '25566', '1', '65536', '80 ' + players(), '80 ' + players()])}".strip(), lambda: f"swing {pick(['', ents(), ents() + ' offhand', ents() + ' mainhand ' + pick(['none', 'whack', 'stab', 'slap']), ents() + ' offhand stab ' + pick(['5', '2s', '0'])])}".strip(),
+  lambda: "gamemode spectator " + players(), lambda: f"spectate {pick(['', one(), one() + ' ' + players(), one() + ' Bob'])}".strip(), lambda: f"spectate {one()} {pick(NAMES)}",
+  lambda: f"posteffect {pick(['add', 'add', 'remove'])} {players()} {pick(EFFECT_IDS)}", lambda: f"posteffect add {players()} {pick(EFFECT_IDS)}", lambda: f"posteffect clear {players()}", lambda: f"posteffect list {players()}", lambda: f"posteffect list {pick(NAMES)}",
+  lambda: f"dialog show {players()} {pick(DIALOGS)}", lambda: f"dialog clear {players()}", lambda: "waypoint list", lambda: f"waypoint modify {one()} color {pick(COLORS + ['hex F00', 'hex 12abCD', 'hex 12', 'reset'])}", lambda: f"waypoint modify {one()} color {pick(COLORS + ['hex 0F9', 'hex 000001', 'reset'])}", lambda: f"waypoint modify {one()} style {pick(['reset', 'set a:b', 'set bowtie'])}",
+  lambda: "version", lambda: f"setidletimeout {pick(['0', '5', '-1'])}", lambda: "execute as @a run " + pick(["playsound a:b", "swing", "version", "transfer x", "spectate @e[type=pig,limit=1]", "particle flame"]), lambda: f"execute in {pick(['the_nether', 'the_end'])} run {pick(['waypoint list', 'particle flame', 'playsound a:b master @a', 'waypoint modify @e[type=cow,limit=1] color red'])}"],
+ "area": [
+  lambda: f"clone {bpos()} {bpos()} {bpos()} {mode()}".strip(), lambda: f"clone 0 0 5 3 1 6 {n(-3, 6)} {n(0, 4)} {n(-3, 6)} {mode()}".strip(), lambda: f"clone from {pick(DIMS)} {bpos()} {bpos()} {bpos()} {mode()}".strip(), lambda: f"clone from {pick(DIMS)} 0 0 5 3 0 5 to {pick(DIMS)} {bpos()} {mode()}".strip(), lambda: f"clone {bpos()} {bpos()} to {pick(DIMS)} {bpos()} {mode()}".strip(),
+  lambda: "clone -20 0 -20 20 40 20 0 0 0", lambda: "clone 0 0 0 1 1 1 127 0 127", lambda: "clone 0 0 0 1 1 1 0 319 0", lambda: f"setblock {bpos()} {pick(BLOCKS + ['oak_slab', 'oak_stairs[facing=west]', 'glass', 'oak_fence', 'water', 'chest', 'torch', 'snow[layers=8]', 'leaf_litter', 'short_grass'])}", lambda: "setblock " + bpos() + " barrel{CustomName:\"B\",Items:[{Slot:3b,id:\"minecraft:egg\",count:2}]}", lambda: f"fill {bpos()} {bpos()} {pick(BLOCKS)}",
+  lambda: f"fillbiome {bpos()} {bpos()} {pick(BIOMES)}", lambda: f"fillbiome {n(-20, 0)} {n(-4, 0)} {n(-20, 0)} {n(1, 20)} {n(1, 9)} {n(1, 5)} {pick(BIOMES)} {pick(['', 'replace plains', 'replace #minecraft:is_nether', 'replace desert', 'replace #is_overworld', 'replace #a:b'])}".strip(), lambda: f"fillbiome 60 0 0 70 3 3 {pick(BIOMES)}", lambda: "fillbiome -40 0 -40 40 40 40 desert", lambda: f"execute if biome {bpos()} {pick(['plains', 'desert', '#is_nether', 'nether_wastes'])}", lambda: "fillbiome 0 0 0 200 0 0 desert",
+  lambda: f"forceload add {column()}", lambda: f"forceload add {column()} {column()}", lambda: f"forceload remove {column()}", lambda: f"forceload remove {column()} {column()}", lambda: "forceload remove all", lambda: "forceload query", lambda: "forceload query", lambda: f"forceload query {column()}", lambda: "forceload add 0 0 4000 4000", lambda: f"execute in {pick(DIMS)} run forceload {pick(['add 5 5', 'query', 'remove all', 'add 1 1 -40 40'])}",
+  lambda: f"spreadplayers {n(-5, 5)} {pick(['~', '0.5', '3'])} {pick(['0', '1', '3', '2.5'])} {pick(['5', '8', '4.5'])} {pick(['true', 'false'])} {ents()}", lambda: f"spreadplayers 0 0 {pick(['1', '3'])} 8 {pick(['', 'under ' + pick(['0', '3', '10', '-65', '-64', '400'])])} {pick(['true', 'false'])} {pick(['@a', '@e', '@e[type=pig]'])}".replace("  ", " "), lambda: "spreadplayers 0 0 20 5 false @a", lambda: "spreadplayers 0 0 0 5 false @s", lambda: "spreadplayers ~100 0 0 5 false @a",
+  lambda: f"team join {pick(TEAMS)} {holder()}", lambda: f"gamerule max_block_modifications {pick(['10', '32768', '100', '32768'])}"],
+}
+SETUP = {
+ "scores": ["scoreboard objectives add x dummy", "scoreboard objectives add y trigger"], "teams": ["team add red", "bossbar add a:b \"Bar\"", "scoreboard objectives add x dummy"],
+ "data": ["data merge storage a:s {a:{b:{c:5}},l:[{k:1,v:2},{k:3}],s:\"string\",n:4.7d,ia:[I;4,5,6]}", "scoreboard objectives add x dummy"],
+ "execute": ["scoreboard objectives add x dummy", "scoreboard objectives add y dummy", "scoreboard players set @a x 3", "bossbar add a:b \"Bar\"", "stopwatch create a:w", "data merge storage a:s {a:{b:1},l:[1,2,3]}", "ride @e[type=armor_stand,limit=1] mount @e[type=pig,limit=1]"],
+ "area": ["team add red", "team add blue", "team join red Alice", "team join blue Bob"],
+ "functions": ["scoreboard objectives add x dummy", "data merge storage a:s {a:{x:\"stored\",y:\"@a\"},x:9,y:\"Bob\"}"], "chat": ["scoreboard objectives add x dummy", "team add red", "team join red Alice", "team join red Bob"],
+}
+FUNCTIONS = ["function a:one say one|scoreboard players add @s x 1|tellraw @a \"f\"", "function a:two function a:one|return 7|say never", "function a:macro $say $(x) and $(y)|say plain|$scoreboard players set $(y) x 4", "function a:ret return run scoreboard players set #v x 12", "function a:fail say before|return fail",
+             "function a:deep execute as @a run function a:two|execute if score #v x matches 1.. run return 5|function a:nil", "function a:cond execute unless entity @e[type=cow] run return 0|return 3", "function a:fork execute as @e run scoreboard players add #n x 1|execute as @a store result score @s x run function a:ret|execute as @e run return 6", "function a:nil # nothing", "function a:bad say ok|no such command", "functiontag a:all a:one a:two a:ret", "functiontag a:none"]
+
+def scene(group, i):
+    out = [f"scene {group}{i} {seed * 1000 + i}"]
+    out += ["player Alice 0 1.5 0 2.5 30 10 0 4", f"player Bob 0 -3.5 0 2.5 -90 0 {pick('0123')} 2", f"player Carol {pick('001')} 0.5 {pick(['0', '3', '12'])} 0.5 0 0 0 0"]
+    if r.random() < 0.4: out.append("player Dave 2 5 5 5 0 0 2 0")
+    out += ["entity minecraft:pig 0 4.5 0 4.5 {Tags:[\"a\",\"b\"]}", "entity minecraft:zombie 0 5.5 0 -4.5 {CustomName:\"Zed\"}", "entity minecraft:armor_stand 0 0.5 0 -4.5 {}", "entity minecraft:marker 0 0.5 0 0.5 {data:{x:1b,y:\"Alice\",b:[1,2,3]}}", "entity minecraft:cow 1 0.5 0 0.5 {}", "entity minecraft:pig 0 -20.5 0 40.5 {Health:2f}"]
+    out += ["block 0 0 0 5 minecraft:stone", "block 0 1 0 5 minecraft:barrel", "block 0 2 0 5 minecraft:oak_log[axis=x]", "block 0 3 0 5 minecraft:furnace"]
+    if group == "area" and r.random() < 0.6: out.append("floor 0 -6 -6 6 6 0 minecraft:stone")
+    if r.random() < 0.3: out.append("set tellops true")
+    if r.random() < 0.3: out.append("set rconops true")
+    if r.random() < 0.15: out.append("set forced 1")
+    if r.random() < 0.1: out.append("set saves false")
+    out += FUNCTIONS
+    out += ["as server - " + c for c in SETUP.get(group, [])]
+    for _ in range(60):
+        c = pick(GROUPS[group])()
+        if r.random() < 0.06: c = "gamerule " + pick(["send_command_feedback", "log_admin_commands"]) + " " + pick(["true", "false"])
+        if c == "!time" or r.random() < 0.04: out.append(f"time {pick('1159')} {pick(['50', '1234', '3000'])}"); continue
+        who = pick(["server"] * 6 + ["0"] * 6 + ["1", "1", "2", "rcon"])
+        level = "-" if r.random() < 0.85 else pick("0234")
+        out.append(f"as {who} {level} {c}")
+    return out
+
+os.makedirs(out, exist_ok=True)
+count = int(os.environ.get("SCENES", "20"))
+for g in os.environ.get("ONLY", " ".join(GROUPS)).split():
+    r.seed(f"{seed} {g}")
+    lines = []
+    for i in range(count): lines += scene(g, i)
+    open(f"{out}/{g}.txt", "w").write("\n".join(lines) + "\n")
+    print(g, sum(l.startswith("as ") for l in lines))

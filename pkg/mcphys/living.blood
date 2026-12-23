@@ -1,0 +1,393 @@
+// Ported from Calcite (MIT) world/living.calx, on vanilla 26.4.1's LivingEntity and Player: the fluids,
+// jumping and ways of travelling of one tick.
+namespace mcphys
+
+/// `Entity.baseTick` as far as it moves: the fluids it is in, what they push, and swimming.
+pub fn body_base_tick<B: BlockAccess>(mut b: Body, blocks: B, fast_lava: bool) {
+    b.was_in_powder_snow = b.in_powder_snow
+    b.in_powder_snow = false
+    let pushed = if b.player { !b.flying } else { b.pushed_by_fluid }
+    let (water, lava) = fluids_touched(blocks, b.bounding_box(), b.x, b.y, b.z, b.eyes, !pushed, b.water, b.lava)
+    b.water = water
+    b.lava = lava
+    if pushed && (water.kept || lava.kept) {
+        let push = fluid_push(water, lava, b.vx, b.vz, b.player, fast_lava)
+        b.vx += push.x
+        b.vy += push.y
+        b.vz += push.z
+    }
+    if b.player && b.flying {
+        b.swimming = false
+    } else if b.swimming {
+        b.swimming = b.sprinting && b.in_water()
+    } else {
+        b.swimming = b.sprinting && b.water.eyes && fluid_at(blocks, floor(b.x), floor(b.y), floor(b.z)) is .Water
+    }
+}
+
+/// The first part of `LivingEntity.aiStep`, up to where a mob thinks: leftover motion and steering
+/// fade. The caller then sets `xxa`, `zza`, `jumping` and `speed` for this tick.
+pub fn body_begin_step(mut b: Body) {
+    if b.player && b.flying {
+        b.fall = 0.0
+    }
+    if b.no_jump_delay > 0 {
+        b.no_jump_delay -= 1
+    }
+    if !b.simulates() {
+        b.vx *= 0.98
+        b.vy *= 0.98
+        b.vz *= 0.98
+    }
+    if b.player {
+        if b.vx * b.vx + b.vz * b.vz < 9.0e-6 {
+            b.vx = 0.0
+            b.vz = 0.0
+        }
+    } else {
+        if b.vx.abs() < 0.003 {
+            b.vx = 0.0
+        }
+        if b.vz.abs() < 0.003 {
+            b.vz = 0.0
+        }
+    }
+    if b.vy.abs() < 0.003 {
+        b.vy = 0.0
+    }
+    b.xxa *= 0.98f32
+    b.zza *= 0.98f32
+    if b.immobile {
+        b.jumping = false
+        b.xxa = 0.0f32
+        b.zza = 0.0f32
+    }
+}
+
+/// The rest of `LivingEntity.aiStep`: jumps, travels and meets the blocks on the way.
+pub fn body_finish_step<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch) {
+    b.wall_hit = 0.0f32
+    if b.jumping && !(b.player && b.flying) {
+        let deep = if b.on_ground { b.jump_threshold() } else { 0.0 }
+        if b.water.height > deep || b.lava.height > deep {
+            b.push(0.0, 0.04f32.to_f64(), 0.0)
+        } else if b.on_ground && b.no_jump_delay == 0 {
+            body_jump_from_ground(mut b, blocks, table)
+            b.no_jump_delay = 10
+        }
+    } else {
+        b.no_jump_delay = 0
+    }
+    if b.gliding {
+        if b.vy > -0.5 && b.fall > 1.0 {
+            b.fall = 1.0
+        }
+        b.gliding = b.can_glide && !b.on_ground && b.levitation < 0 && !(b.player && b.flying)
+    }
+    if b.slow_falling || b.levitation >= 0 {
+        b.fall = 0.0
+    }
+    if b.simulates() {
+        if b.player {
+            body_player_travel(mut b, shapes, blocks, table, mut scratch)
+        } else {
+            body_travel(mut b, shapes, blocks, table, mut scratch)
+        }
+    }
+    body_apply_effects(mut b, shapes, blocks, mut scratch)
+}
+
+/// One game tick of a living entity that steers itself with what is already in `xxa` and `zza`:
+/// `body_base_tick`, `body_begin_step` and `body_finish_step`.
+pub fn Body.tick<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch, fast_lava: bool) {
+    b.xo = b.x
+    b.yo = b.y
+    b.zo = b.z
+    body_base_tick(mut b, blocks, fast_lava)
+    body_begin_step(mut b)
+    body_finish_step(mut b, shapes, blocks, table, mut scratch)
+    if b.player {
+        b.x = clamp_f64(b.x, -2.9999999e7, 2.9999999e7)
+        b.z = clamp_f64(b.z, -2.9999999e7, 2.9999999e7)
+    }
+}
+
+/// `LivingEntity.getJumpPower(multiplier)`.
+pub fn body_jump_power<B: BlockAccess>(b: Body, blocks: B, multiplier: f32) -> f32 {
+    return b.jump_strength * multiplier * body_jump_factor(b, blocks) + jump_boost_power(b.jump_boost)
+}
+
+/// `LivingEntity.jumpFromGround`.
+pub fn body_jump_from_ground<B: BlockAccess>(mut b: Body, blocks: B, table: SinTable) {
+    let power = body_jump_power(b, blocks, 1.0f32)
+    if power <= 1.0e-5f32 {
+        return
+    }
+    b.vy = java_max_f64(power.to_f64(), b.vy)
+    if b.sprinting {
+        let angle = (b.y_rot * DEG_TO_RAD).to_f64()
+        b.vx += (-table.sin(angle)).to_f64() * 0.2
+        b.vy += 0.0
+        b.vz += table.cos(angle).to_f64() * 0.2
+    }
+}
+
+/// `LivingEntity.onClimbable`: on a ladder, vine or the like, or a trapdoor open over a ladder.
+pub fn body_on_climbable<B: BlockAccess>(b: Body, blocks: B) -> bool {
+    if b.player && b.flying {
+        return false
+    }
+    let (x, y, z) = b.block()
+    let f = blocks.flags(x, y, z)
+    if b.gliding && f & BLOCK_GLIDE_THROUGH != 0 {
+        return false
+    }
+    if f & BLOCK_CLIMBABLE != 0 {
+        return true
+    }
+    if f & BLOCK_OPEN_TRAPDOOR == 0 {
+        return false
+    }
+    let below = blocks.flags(x, y - 1, z)
+    return below & BLOCK_LADDER != 0 && below >> BLOCK_FACING_SHIFT & 3 == f >> BLOCK_FACING_SHIFT & 3
+}
+
+// `handleOnClimbable`.
+priv fn body_climb<B: BlockAccess>(mut b: Body, blocks: B) {
+    if !body_on_climbable(b, blocks) {
+        return
+    }
+    let most = 0.15f32.to_f64()
+    b.fall = 0.0
+    b.vx = clamp_f64(b.vx, -most, most)
+    b.vz = clamp_f64(b.vz, -most, most)
+    b.vy = java_max_f64(b.vy, -most)
+    if b.vy < 0.0 && b.shift && b.player && blocks.flags(floor(b.x), floor(b.y), floor(b.z)) & BLOCK_SCAFFOLDING == 0 {
+        b.vy = 0.0
+    }
+}
+
+// `getFrictionInfluencedSpeed`.
+priv fn body_steer_speed(b: Body, friction: f32) -> f32 {
+    if b.on_ground {
+        return if friction.to_f64() > 0.6 { b.speed * (0.21600002f32 / (friction * friction * friction)) } else { b.speed }
+    }
+    if !b.player {
+        return b.air_speed
+    }
+    if b.flying {
+        return if b.sprinting { b.fly_speed * 2.0f32 } else { b.fly_speed }
+    }
+    return if b.sprinting { 0.025999999f32 } else { 0.02f32 }
+}
+
+priv fn body_move_own<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch) {
+    let dx = b.vx
+    let dy = b.vy
+    let dz = b.vz
+    body_move(mut b, shapes, blocks, mut scratch, .Own, dx, dy, dz)
+}
+
+// `travelInAir`.
+priv fn body_travel_in_air<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch) {
+    let friction = 1.0f32
+    if b.on_ground {
+        let p = body_on_pos(b, blocks, 0.500001f32)
+        let own = if blocks.flags(p.0, p.1, p.2) & BLOCK_PLAIN != 0 { 0.6f32 } else { blocks.block(p.0, p.1, p.2).friction }
+        friction = modified_friction(own, b.friction_modifier)
+    }
+    let speed = body_steer_speed(b, friction)
+    let (x, y, z) = (b.xxa.to_f64(), b.yya.to_f64(), b.zza.to_f64())
+    body_move_relative(mut b, table, speed, x, y, z)
+    body_climb(mut b, blocks)
+    body_move_own(mut b, shapes, blocks, mut scratch)
+    if (b.horizontal_collision || b.jumping) && (body_on_climbable(b, blocks) || b.was_in_powder_snow && b.walks_on_snow) {
+        b.vy = 0.2
+    }
+    let vy = b.vy
+    if b.levitation >= 0 {
+        vy += (0.05 * (b.levitation + 1).to_f64() - b.vy) * 0.2
+    } else {
+        vy -= b.effective_gravity()
+    }
+    if b.discards_friction {
+        b.vy = vy
+        return
+    }
+    let drag = modified_friction(0.91f32, b.air_drag_modifier)
+    let across = (friction * drag).to_f64()
+    b.vx *= across
+    b.vy = vy * (if b.omni_air { drag } else { modified_friction(0.98f32, b.air_drag_modifier) }).to_f64()
+    b.vz *= across
+}
+
+/// `getFluidFallingAdjustedMovement`'s up and down.
+pub fn fluid_falling_velocity(gravity: f64, falling: bool, y: f64) -> f64 {
+    if falling && (y - 0.005).abs() >= 0.003 && (y - gravity / 16.0).abs() < 0.003 {
+        return -0.003
+    }
+    return y - gravity / 16.0
+}
+
+priv fn body_sink(mut b: Body, gravity: f64, falling: bool) {
+    if gravity != 0.0 && !b.sprinting {
+        b.vy = fluid_falling_velocity(gravity, falling, b.vy)
+    }
+}
+
+// `travelInWater`.
+priv fn body_travel_in_water<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch, gravity: f64, falling: bool, old_y: f64) {
+    let slow = if b.sprinting { 0.9f32 } else { b.water_slow_down }
+    let speed = 0.02f32
+    let walker = if b.on_ground { b.water_efficiency } else { b.water_efficiency * 0.5f32 }
+    if walker > 0.0f32 {
+        slow += (0.54600006f32 - slow) * walker
+        speed += (b.speed - speed) * walker
+    }
+    if b.dolphins_grace {
+        slow = 0.96f32
+    }
+    let (x, y, z) = (b.xxa.to_f64(), b.yya.to_f64(), b.zza.to_f64())
+    body_move_relative(mut b, table, speed, x, y, z)
+    body_move_own(mut b, shapes, blocks, mut scratch)
+    if b.horizontal_collision && body_on_climbable(b, blocks) {
+        b.vy = 0.2
+    }
+    b.vx *= slow.to_f64()
+    b.vy *= 0.8f32.to_f64()
+    b.vz *= slow.to_f64()
+    body_sink(mut b, gravity, falling)
+    body_jump_out(mut b, shapes, blocks, mut scratch, old_y)
+}
+
+// `travelInLava`.
+priv fn body_travel_in_lava<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch, gravity: f64, falling: bool, old_y: f64) {
+    let (x, y, z) = (b.xxa.to_f64(), b.yya.to_f64(), b.zza.to_f64())
+    body_move_relative(mut b, table, 0.02f32, x, y, z)
+    body_move_own(mut b, shapes, blocks, mut scratch)
+    b.vx *= 0.5
+    b.vz *= 0.5
+    if b.lava.height > b.jump_threshold() {
+        b.vy *= 0.5
+    } else {
+        b.vy *= 0.8f32.to_f64()
+        body_sink(mut b, gravity, falling)
+    }
+    if gravity != 0.0 {
+        b.push(0.0, -gravity / 4.0, 0.0)
+    }
+    body_jump_out(mut b, shapes, blocks, mut scratch, old_y)
+}
+
+// `jumpOutOfFluid`: a hop over the edge it swims against.
+priv fn body_jump_out<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, mut scratch: CollisionScratch, old_y: f64) {
+    if !(b.jumping || b.swimming) || !b.horizontal_collision {
+        return
+    }
+    let free = b.bounding_box().moved(b.vx, b.vy + 0.6f32.to_f64() - b.y + old_y, b.vz)
+    if no_collision(shapes, blocks, free, b.mover(), b.x, b.z, mut scratch) && !any_liquid(blocks, free) {
+        b.vy = 0.3f32.to_f64()
+    }
+}
+
+/// `updateFallFlyingMovement`: a tick of gliding for motion `v`, looking along `look`.
+pub fn glide_motion(v: Vec3, look: Vec3, x_rot: f32, gravity: f64, table: SinTable) -> Vec3 {
+    let lean = x_rot * DEG_TO_RAD
+    let look_across = (look.x * look.x + look.z * look.z).sqrt()
+    let across = (v.x * v.x + v.z * v.z).sqrt()
+    let c = jvm_cos(lean.to_f64())
+    let lift = c * c
+    let x = v.x + 0.0
+    let y = v.y + gravity * (-1.0 + lift * 0.75)
+    let z = v.z + 0.0
+    if y < 0.0 && look_across > 0.0 {
+        let turned = y * -0.1 * lift
+        x += look.x * turned / look_across
+        y += turned
+        z += look.z * turned / look_across
+    }
+    if lean < 0.0f32 && look_across > 0.0 {
+        let turned = across * (-table.sin(lean.to_f64())).to_f64() * 0.04
+        x += -look.x * turned / look_across
+        y += turned * 3.2
+        z += -look.z * turned / look_across
+    }
+    if look_across > 0.0 {
+        x += (look.x / look_across * across - x) * 0.1
+        y += 0.0
+        z += (look.z / look_across * across - z) * 0.1
+    }
+    return Vec3 { x: x * 0.99f32.to_f64(), y: y * 0.98f32.to_f64(), z: z * 0.99f32.to_f64() }
+}
+
+// `travelFallFlying`.
+priv fn body_travel_gliding<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch) {
+    if body_on_climbable(b, blocks) {
+        body_travel_in_air(mut b, shapes, blocks, table, mut scratch)
+        b.gliding = false
+        return
+    }
+    let before = (b.vx * b.vx + b.vz * b.vz).sqrt()
+    let look = view_vector_sin_cos(table, b.x_rot, b.y_rot)
+    let v = glide_motion(Vec3 { x: b.vx, y: b.vy, z: b.vz }, look, b.x_rot, b.effective_gravity(), table)
+    b.vx = v.x
+    b.vy = v.y
+    b.vz = v.z
+    body_move_own(mut b, shapes, blocks, mut scratch)
+    if b.horizontal_collision {
+        b.wall_hit = ((before - (b.vx * b.vx + b.vz * b.vz).sqrt()) * 10.0 - 3.0).to_f32()
+    }
+}
+
+/// `LivingEntity.travel`: one tick of moving through whatever it is in, steered by `xxa`, `yya`, `zza`.
+pub fn body_travel<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch) {
+    let wet = b.water.height > 0.0 || b.lava.height > 0.0
+    if wet && b.stands_on_lava {
+        wet = !(fluid_at(blocks, floor(b.x), floor(b.y), floor(b.z)) is .Lava)
+    }
+    if !wet || b.player && b.flying {
+        if b.gliding {
+            body_travel_gliding(mut b, shapes, blocks, table, mut scratch)
+        } else {
+            body_travel_in_air(mut b, shapes, blocks, table, mut scratch)
+        }
+        return
+    }
+    let falling = b.vy <= 0.0
+    let old_y = b.y
+    let gravity = b.effective_gravity()
+    if b.in_water() {
+        body_travel_in_water(mut b, shapes, blocks, table, mut scratch, gravity, falling, old_y)
+    } else {
+        body_travel_in_lava(mut b, shapes, blocks, table, mut scratch, gravity, falling, old_y)
+    }
+}
+
+/// `Player.travel`: swimming follows the look, and flying keeps most of its rise.
+pub fn body_player_travel<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch) {
+    if b.swimming {
+        let look = view_vector_sin_cos(table, b.x_rot, b.y_rot).y
+        if look <= 0.0 || b.jumping || !(fluid_at(blocks, floor(b.x), floor(b.y + 1.0 - 0.1), floor(b.z)) is .None) {
+            let rise = (look - b.vy) * (if look < -0.2 { 0.085 } else { 0.06 })
+            b.push(0.0, rise, 0.0)
+        }
+    }
+    let vy = b.vy
+    body_travel(mut b, shapes, blocks, table, mut scratch)
+    if b.flying {
+        b.vy = vy * 0.6
+    }
+}
+
+/// `LivingEntity.travelFlying(input, fluidSpeed, airSpeed)`: how ghasts, phantoms and other flyers move.
+pub fn body_travel_flying<B: BlockAccess>(mut b: Body, shapes: ShapeTable, blocks: B, table: SinTable, mut scratch: CollisionScratch, fluid_speed: f32, air_speed: f32) {
+    // `EntityFluidInteraction.getDrag`: the least of the fluids it is in.
+    let wet = b.water.height > 0.0 || b.lava.height > 0.0
+    let drag = if b.lava.height > 0.0 { 0.5f32.to_f64() } else if wet { 0.8f32.to_f64() } else { 0.91f32.to_f64() }
+    let (x, y, z) = (b.xxa.to_f64(), b.yya.to_f64(), b.zza.to_f64())
+    body_move_relative(mut b, table, if wet { fluid_speed } else { air_speed }, x, y, z)
+    body_move_own(mut b, shapes, blocks, mut scratch)
+    b.vx *= drag
+    b.vy *= drag
+    b.vz *= drag
+}

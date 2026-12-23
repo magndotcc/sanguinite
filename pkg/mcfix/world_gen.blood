@@ -1,0 +1,836 @@
+// Ported from Calcite (MIT)
+// Vanilla's data fixes of a world's generation settings, `DataFixTypes.WORLD_GEN_SETTINGS`, as
+// level.dat kept them before 26.3 moved them to saved data: 1.16's settings built from level.dat's
+// own fields (2550), the renamed biomes (2552, 2553), the dimensions of settings with none
+// (2558), 1.18's raised height and multi-noise Overworld (2832), the refusal of 1.16's custom
+// worlds (2833, 2852), the flattened structure settings (2967), and the renames of the biomes,
+// blocks and biome presets they name.
+//
+// DataFixerUpper reads the settings with the schema of the version they were saved at, and only
+// what that schema types is fixed and namespaced: 1.17's schema (2551) types no multi-noise
+// biome source, 1.18's (2832) only one with a `preset`. A biome source either can't read is left
+// as it was by 2832's fix, and read again with 2832's schema after it. A dimension that doesn't
+// read, one that isn't a compound among them, stays as it was, and those after it in the map are
+// lost, where the settings are first read and again where 2832 reads them.
+// The 2967 structure fix works on raw settings, not the typed fields used by renames. It
+// flattens structure settings even in an unreadable generator, leaving unrelated fields alone.
+namespace mcfix
+
+// The keys of the fixes that reach the settings once they're typed, from 2551 on.
+priv const KEYS: [i32; 18] = [25520, 25530, 25580, 26800, 26900, 26910, 26960, 27000, 27170, 28320, 28330, 28380, 28430, 28520, 29670, 34400, 36920, 45410]
+
+/// Whether a fix reaches world generation settings typed as of `from`, 2551 or later, as they're
+/// upgraded to `to`, so that DataFixerUpper reads them: with none it gives them back as they are,
+/// and with one it can't read settings that aren't a map, and logs `Not a map`.
+pub fn settings_fixed_between(from: i32, to: i32) -> bool {
+    for key in [26930i32, 27070, 28250] {
+        if from * 10 < key && key <= to * 10 { return true }
+    }
+    for key in KEYS {
+        if from * 10 < key && key <= to * 10 { return true }
+    }
+    false
+}
+
+/// What DataFixerUpper logs at ERROR reading world generation settings `settings`, saved at data
+/// version `from`, as they're upgraded to `to`, where it can't read them as a map with a map of
+/// dimensions: `Not a map` for settings or dimensions that aren't a compound, `No key
+/// dimensions` for settings without them. `none` where they read, where no fix reaches them, and
+/// before 2550, whose fix builds them from level.dat's old fields whatever they are.
+/// From 2550, 2551's `WriteAndReadFix` reads them first, and throws where this is something.
+pub fn settings_read_error(settings: Tag, from: i32, to: i32) -> Option<str> {
+    if from < 2550 { return .None }
+    if !(from == 2550 && to >= 2551) && !settings_fixed_between(from, to) { return .None }
+    match settings {
+        .Compound(m) => {
+            if !m.contains("dimensions") { return .Some("No key dimensions in MapLike[${settings.to_snbt()}]") }
+            match m.at("dimensions") {
+                .Compound(_) => .None,
+                other => Option.Some("Not a map: ${other.to_snbt()}"),
+            }
+        },
+        other => Option.Some("Not a map: ${other.to_snbt()}"),
+    }
+}
+
+/// What DataFixerUpper logs at ERROR reading the dimensions of world generation settings
+/// `settings` that read as a map with a map of dimensions, saved at `from`, as they're upgraded to
+/// `to`: each dimension's that `CompoundListCodec` can't read, `Not a map: 5`, `No key generator
+/// in MapLike[{...}]`, `No key type in MapLike[{...}]`, `Not a string` or `Unsupported key: foo`,
+/// the last read first, joined with `; `, as `DataResult.apply2stable` joins them.
+/// `none` where they all read, or where `settings_read_error` has a line or none. From 2551 it's
+/// logged once the fixes are done, so not where one throws; at 2550, 2551's `WriteAndReadFix` logs
+/// it as it reads them, before 2833's check throws.
+pub fn dimensions_read_error(settings: Tag, from: i32, to: i32) -> Option<str> {
+    if from < 2550 { return .None }
+    if !(from == 2550 && to >= 2551) && !settings_fixed_between(from, to) { return .None }
+    let .Compound(m) = settings else { return .None }
+    if !m.contains("dimensions") { return .None }
+    let .Compound(dims) = m.at("dimensions") else { return .None }
+    let out: Option<str> = .None
+    for at in dims.order() {
+        let value: view Tag = dims.value_at(at)
+        if dimension_error(value.to_owned()) is .Some(e) {
+            out = Option.Some(match out {
+                .Some(before) => "${e}; ${before}",
+                .None => e,
+            })
+        }
+    }
+    out
+}
+
+// Why `CompoundListCodec` can't read the dimension `value` as the schemas'
+// `fields("generator", taggedChoice("type", ...))`, as DataFixerUpper says it, or none where it
+// reads.
+priv fn dimension_error(value: Tag) -> Option<str> {
+    let .Compound(e) = value else { return .Some("Not a map: ${value.to_snbt()}") }
+    if !e.contains("generator") { return .Some("No key generator in MapLike[${value.to_snbt()}]") }
+    let generator = e.at("generator").to_owned()
+    let .Compound(g) = generator else { return .Some("Not a map: ${generator.to_snbt()}") }
+    if !g.contains("type") { return .Some("No key type in MapLike[${generator.to_snbt()}]") }
+    let .Str(t) = g.at("type") else { return .Some("Not a string") }
+    if t == "minecraft:debug" || t == "minecraft:flat" || t == "minecraft:noise" { return .None }
+    .Some("Unsupported key: ${t}")
+}
+
+/// What 2551's `WriteAndReadFix` throws on settings saved at 2550 that its schema can't read,
+/// after `settings_read_error`'s line.
+pub const UNREADABLE_2550: str = "java.lang.RuntimeException: Could not read the new object in add types to WorldGenData"
+
+// What a string in the settings is to the schema.
+@derive(Copy)
+priv enum Kind {
+    Biome
+    Block
+    Preset
+}
+
+/// World generation settings saved at data version `from`, upgraded as
+/// `DataFixTypes.WORLD_GEN_SETTINGS` upgrades them to data version `to`. `none` where vanilla's
+/// fixer throws, as 2833's and 2852's do for a dimension with no `type`.
+pub fn fix_world_gen_settings(move given: Fields, version: i32, to: i32) -> Result<Option<Fields>, str> {
+    if version >= to { return .Ok(.Some(given)) }
+    let from = schema_version(version)
+    // No fix before 2550 reaches them, so data from before 1.9's first schema is upgraded as
+    // DataFixerUpper reads it, as of that schema.
+    let c = given
+    // Until 2551 the settings aren't typed: 2550 builds them from level.dat's old fields, and
+    // 2551's `WriteAndReadFix` reads them with its schema.
+    if from * 10 < 25500 && 25500 <= to * 10 { c = built_settings(c) }
+    // Settings saved at 2550 that 2551's schema can't read, with no map of dimensions, throw.
+    if from == 2550 && settings_read_error(Tag.Compound(c.clone()), from, to).is_some() { return .Err(UNREADABLE_2550.clone()) }
+    // Without dimensions the settings don't read at all, and stay as they were.
+    let dims: Fields = if c.take("dimensions") is .Some(held) {
+        match move held {
+            .Compound(d) => d,
+            other => {
+                c.put("dimensions", move other)
+                return .Ok(.Some(c))
+            },
+        }
+    } else { return .Ok(.Some(c)) }
+    // 2693's, 2707's and 2825's `AddFlagIfNotPresentFix`es: settings from before 2693 aren't raised
+    // yet, those from 2693 to 2706 are, and those from 2707 to 2824 aren't.
+    if from * 10 < 26930 && 26930 <= to * 10 && !c.contains("has_increased_height_already") { c.put("has_increased_height_already", Tag.Byte(0)) }
+    if from * 10 < 27070 && 27070 <= to * 10 && !c.contains("has_increased_height_already") { c.put("has_increased_height_already", Tag.Byte(1)) }
+    if from * 10 < 28250 && 28250 <= to * 10 && !c.contains("has_increased_height_already") { c.put("has_increased_height_already", Tag.Byte(0)) }
+    let schema: i32 = if from < 2832 { 2551 } else { 2832 }
+    // Where no fix reaches them DataFixerUpper doesn't read them, and gives them back as they
+    // are.
+    if from >= 2551 && !settings_fixed_between(from, to) {
+        c.put("dimensions", Tag.Compound(dims))
+        return .Ok(.Some(c))
+    }
+    // The dimensions as `CompoundListCodec` reads them, its partial value, which the fixes run
+    // on: those DataFixerUpper types before the first it can't, by their namespaced names, and
+    // each it can't, a dimension that isn't a compound among them, as it was.
+    let (typed, unread) = read_dims(dims)
+    all_strings(mut typed, schema, 0)
+    for key in KEYS {
+        if key <= from * 10 || key > to * 10 { continue }
+        let now: i32 = if key <= 28320 { 2551 } else { 2832 }
+        if key == 28320 {
+            world_gen_height_and_biome(mut c, mut typed)
+            // `writeAndReadTypedOrThrow`: written with what wasn't read, and read again with
+            // 1.18's schema.
+            let (again, still) = read_dims(world_gen_merged(typed, unread))
+            typed = again
+            unread = still
+            all_strings(mut typed, 2832, 0)
+        } else if key == 28330 || key == 28520 {
+            // `WorldGenSettingsDisallowOldCustomWorldsFix`: "Unable load old custom worlds.", for
+            // a dimension with no type among those it writes, those it read and those it didn't,
+            // one that isn't a compound among them.
+            for at in world_gen_merged(typed, unread).order() {
+                let value: view Tag = world_gen_merged(typed, unread).value_at(at)
+                if !has_type(value) { return .Ok(.None) }
+            }
+        } else if key == 29670 {
+            flatten_structures(mut typed)
+            // Vanilla fixes the raw data, so a dimension the schema doesn't read is flattened
+            // too.
+            flatten_structures(mut unread)
+        } else if key == 25580 {
+            // `MissingDimensionFix`: settings with no dimensions read get the three vanilla
+            // ones, of the settings' seed.
+            if typed.is_empty() {
+                let seed = world_gen_long_or(c, "seed", 0)
+                typed = vanilla_levels(seed, default_overworld(seed), false)
+            }
+        } else {
+            all_strings(mut typed, now, key)
+        }
+    }
+    c.put("dimensions", Tag.Compound(world_gen_merged(typed, unread)))
+    .Ok(.Some(c))
+}
+
+// The dimensions as `CompoundListCodec` writes them: those it read over what it didn't, as they
+// were, the codec's prefix.
+priv fn world_gen_merged(typed: Fields, unread: Fields) -> Fields {
+    let out = unread.clone()
+    // `NbtRecordBuilder.build` puts them onto a copy of the prefix.
+    if !out.is_empty() { copy_map(mut out) }
+    for at in typed.order() {
+        let name: view str = typed.key_at(at)
+        let value: view Tag = typed.value_at(at)
+        out.put(name.to_owned(), value.to_owned())
+    }
+    out
+}
+
+// The dimensions as `CompoundListCodec` reads them, in the compound's order: those read before
+// the first that can't be, by their namespaced names; each that can't be, as it was; and those
+// that could be after it lost, as the codec stops adding to its list at the first failure.
+priv fn read_dims(dims: Fields) -> (Fields, Fields) {
+    let typed: Fields = Fields.new()
+    let unread: Fields = Fields.new()
+    let failed = false
+    for at in dims.order() {
+        let name: view str = dims.key_at(at)
+        let value: view Tag = dims.value_at(at)
+        if reads(value) {
+            if !failed { typed.put(namespaced(name.to_owned()), value.to_owned()) }
+        } else {
+            unread.put(name.to_owned(), value.to_owned())
+            failed = true
+        }
+    }
+    (typed, unread)
+}
+
+// Whether a dimension has a string `type`, as `value.get("type").asString()` reads one.
+priv fn has_type(value: Tag) -> bool {
+    match value.fields() {
+        .Some(e) => string_at(e, "type").is_some(),
+        _ => false,
+    }
+}
+
+// Whether a dimension reads as the schemas' `fields("generator", taggedChoice("type", ...))`:
+// a generator with a type the schemas know, `dimension_error`.
+priv fn reads(value: Tag) -> bool {
+    dimension_error(value).is_none()
+}
+
+// Each string the schema types in each dimension, as `transform` leaves it for fix `key`, 0
+// for namespacing them as they're read.
+priv fn all_strings(mut dims: Fields, schema: i32, key: i32) {
+    let names: Vec<str> = []
+    for at in dims.order() {
+        let name: view str = dims.key_at(at)
+        names.push(name.to_owned())
+    }
+    for name in names {
+        if dims.take(name) is .Some(held) {
+            match move held {
+                .Compound(e) => {
+                    let ec = e
+                    if ec.take("generator") is .Some(held_) {
+                        match move held_ {
+                            .Compound(g) => {
+                                let gc = g
+                                generator_strings(mut gc, schema, key)
+                                ec.put("generator", Tag.Compound(gc))
+                            },
+                            other => ec.put("generator", move other),
+                        }
+                    }
+                    dims.put(name, Tag.Compound(ec))
+                },
+                other => dims.put(name, move other),
+            }
+        }
+    }
+}
+
+priv fn generator_strings(mut g: Fields, schema: i32, key: i32) {
+    let t = string_at(g, "type") ?? ""
+    if t == "minecraft:flat" {
+        if g.take("settings") is .Some(held) {
+            match move held {
+                .Compound(s) => {
+                    let sc = s
+                    string_field(mut sc, "biome", Kind.Biome, key)
+                    // A list of compounds, each `block` a block's name if it's a string; anything
+                    // else in it leaves the list unread.
+                    if sc.contains("layers") {
+                        if sc.take("layers") is .Some(held_) {
+                            match move held_ {
+                                .List(layers) => {
+                                    let all = true
+                                    for l in layers {
+                                        match l {
+                                            .Compound(_) => {},
+                                            _ => { all = false },
+                                        }
+                                    }
+                                    if all {
+                                        let out: Vec<Tag> = []
+                                        for l in layers {
+                                            match l {
+                                                .Compound(m) => {
+                                                    let lc = m.clone()
+                                                    string_field(mut lc, "block", Kind.Block, key)
+                                                    out.push(Tag.Compound(lc))
+                                                },
+                                                other => out.push(other.clone()),
+                                            }
+                                        }
+                                        sc.put("layers", Tag.List(out))
+                                    } else {
+                                        sc.put("layers", Tag.List(layers))
+                                    }
+                                },
+                                other => sc.put("layers", move other),
+                            }
+                        }
+                    }
+                    g.put("settings", Tag.Compound(sc))
+                },
+                other => g.put("settings", move other),
+            }
+        }
+    } else if t == "minecraft:noise" {
+        if g.take("biome_source") is .Some(held) {
+            match move held {
+                .Compound(b) => {
+                    let bc = b
+                    source_strings(mut bc, schema, key)
+                    g.put("biome_source", Tag.Compound(bc))
+                },
+                other => g.put("biome_source", move other),
+            }
+        }
+        if g.take("settings") is .Some(held) {
+            match move held {
+                .Compound(s) => {
+                    let sc = s
+                    string_field(mut sc, "default_block", Kind.Block, key)
+                    string_field(mut sc, "default_fluid", Kind.Block, key)
+                    g.put("settings", Tag.Compound(sc))
+                },
+                other => g.put("settings", move other),
+            }
+        }
+    }
+}
+
+// A noise generator's biome source, by its type, if the schema reads it.
+priv fn source_strings(mut b: Fields, schema: i32, key: i32) {
+    if !source_reads(b, schema) { return }
+    let t = string_at(b, "type") ?? ""
+    if t == "minecraft:fixed" {
+        string_field(mut b, "biome", Kind.Biome, key)
+    } else if t == "minecraft:multi_noise" {
+        string_field(mut b, "preset", Kind.Preset, key)
+    } else if t == "minecraft:checkerboard" {
+        if b.take("biomes") is .Some(held) {
+            match move held {
+                .List(l) => {
+                    let out: Vec<Tag> = []
+                    for v in l {
+                        match v {
+                            .Str(s) => out.push(Tag.Str(transform(Kind.Biome, key, s))),
+                            other => out.push(other.clone()),
+                        }
+                    }
+                    b.put("biomes", Tag.List(out))
+                },
+                other => b.put("biomes", move other),
+            }
+        }
+    }
+}
+
+// Whether the schema reads a biome source: `fixed` with a `biome` string, `checkerboard` with
+// a list of strings, `the_end` and `vanilla_layered` as they are, and `multi_noise` only in
+// 1.18's schema, with a `preset` string; 1.17's reads it as a list, which it never is.
+priv fn source_reads(b: Fields, schema: i32) -> bool {
+    let .Some(t) = string_at(b, "type") else { return false }
+    if t == "minecraft:fixed" { return string_at(b, "biome").is_some() }
+    if t == "minecraft:checkerboard" {
+        if !b.contains("biomes") { return false }
+        return match b.at("biomes").list() {
+            .Some(l) => {
+                let all = true
+                for v in l {
+                    match v {
+                        .Str(_) => {},
+                        _ => { all = false },
+                    }
+                }
+                all
+            },
+            _ => false,
+        }
+    }
+    if t == "minecraft:multi_noise" { return schema >= 2832 && string_at(b, "preset").is_some() }
+    t == "minecraft:the_end" || t == "minecraft:vanilla_layered"
+}
+
+// The string at `field` as `transform` leaves it, if it's a string.
+priv fn string_field(mut m: Fields, field: str, kind: Kind, key: i32) {
+    if string_at(m, field) is .Some(s) { m.put(field, Tag.Str(transform(kind, key, s))) }
+}
+
+// A typed string as fix `key` leaves it: namespaced as it's read for 0, else renamed if the fix
+// renames its kind.
+priv fn transform(kind: Kind, key: i32, s: str) -> str {
+    if key == 0 { return namespaced(s) }
+    match kind {
+        .Biome => rename_biome(key, s),
+        .Block => rename_block_between(s, key - 1, key),
+        .Preset => if key == 34400 && s == "minecraft:overworld_update_1_20" { "minecraft:overworld" } else { s.clone() },
+    }
+}
+
+// `WorldGenSettingsHeightAndBiomeFix`: the Overworld's layered biomes become the multi-noise
+// preset, large biomes moving to its noise settings, and a flat world not raised yet gets 64 of
+// air under its layers. Only what 1.17's schema read is seen: a biome source it couldn't stays.
+priv fn world_gen_height_and_biome(mut c: Fields, mut dims: Fields) {
+    let exp_snap = !c.contains("has_increased_height_already")
+    // `asBoolean(true)`: settings that don't say, saved from 2825 on, are raised already, and the
+    // flag is a number that isn't 0 as a double.
+    let increased = if c.contains("has_increased_height_already") {
+        c.at("has_increased_height_already").number_bool() ?? true
+    } else {
+        true
+    }
+    c.drop("has_increased_height_already")
+    let e: Fields = if dims.take("minecraft:overworld") is .Some(held) {
+        match move held {
+            .Compound(m) => m,
+            other => {
+                dims.put("minecraft:overworld", move other)
+                return
+            },
+        }
+    } else { return }
+    let ec = e
+    if ec.take("generator") is .Some(held) {
+        match move held {
+            .Compound(g) => {
+                let gc = g
+                let t = string_at(gc, "type") ?? ""
+                if t == "minecraft:noise" {
+                    let large = false
+                    if gc.take("biome_source") is .Some(held_) {
+                        match move held_ {
+                            .Compound(b) => {
+                                let bt = string_at(b, "type") ?? ""
+                                let seen = source_reads(b, 2551)
+                                if seen && (bt == "minecraft:vanilla_layered" || (exp_snap && bt == "minecraft:multi_noise")) {
+                                    large = bool_or(b, "large_biomes", false)
+                                    let fresh: Fields = Fields.new()
+                                    fresh.put("preset", Tag.Str("minecraft:overworld"))
+                                    fresh.put("type", Tag.Str("minecraft:multi_noise"))
+                                    gc.put("biome_source", Tag.Compound(fresh))
+                                } else {
+                                    gc.put("biome_source", Tag.Compound(b))
+                                }
+                            },
+                            other => gc.put("biome_source", move other),
+                        }
+                    }
+                    if large && string_at(gc, "settings") == Option.Some("minecraft:overworld") { gc.put("settings", Tag.Str("minecraft:large_biomes")) }
+                } else if t == "minecraft:flat" && !increased {
+                    if gc.take("settings") is .Some(held_) {
+                        match move held_ {
+                            .Compound(s) => {
+                                let sc = s
+                                if sc.take("layers") is .Some(layers) {
+                                    let air: Fields = Fields.new()
+                                    air.put("height", Tag.Int(64))
+                                    air.put("block", Tag.Str("minecraft:air"))
+                                    let out: Vec<Tag> = [Tag.Compound(air)]
+                                    match layers.list() {
+                                        .Some(l) => {
+                                            for v in l {
+                                                out.push(v.clone())
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                    sc.put("layers", Tag.List(out))
+                                }
+                                gc.put("settings", Tag.Compound(sc))
+                            },
+                            other => gc.put("settings", move other),
+                        }
+                    }
+                }
+                ec.put("generator", Tag.Compound(gc))
+            },
+            other => ec.put("generator", move other),
+        }
+    }
+    dims.put("minecraft:overworld", Tag.Compound(ec))
+}
+
+// `StructureSettingsFlattenFix`: each generator's `settings.structures` flattened, its
+// structures given `random_spread` and its stronghold `concentric_rings` among them.
+priv fn flatten_structures(mut dims: Fields) {
+    let names: Vec<str> = []
+    for at in dims.order() {
+        let name: view str = dims.key_at(at)
+        names.push(name.to_owned())
+    }
+    for name in names {
+        if dims.take(name) is .Some(held) {
+            match move held {
+                .Compound(e) => {
+                    let ec = e
+                    if ec.take("generator") is .Some(held_) {
+                        match move held_ {
+                            .Compound(g) => {
+                                let gc = g
+                                if gc.take("settings") is .Some(held__) {
+                                    match move held__ {
+                                        .Compound(s) => {
+                                            let sc = s
+                                            if sc.take("structures") is .Some(old) { sc.put("structures", flattened(old)) }
+                                            gc.put("settings", Tag.Compound(sc))
+                                        },
+                                        other => gc.put("settings", move other),
+                                    }
+                                }
+                                ec.put("generator", Tag.Compound(gc))
+                            },
+                            other => ec.put("generator", move other),
+                        }
+                    }
+                    dims.put(name, Tag.Compound(ec))
+                },
+                other => dims.put(name, move other),
+            }
+        }
+    }
+}
+
+// `fixStructures`: `structures` (an empty compound if it's missing or `input` isn't one), each
+// compound in it given its type, with the stronghold beside them. `set` on what isn't a
+// compound leaves it.
+priv fn flattened(input: Tag) -> Tag {
+    let inner = Tag.Compound(Fields.new())
+    let stronghold: Option<Tag> = .None
+    match input.fields() {
+        .Some(m) => {
+            if m.contains("structures") { inner = m.at("structures").to_owned() }
+            if m.contains("stronghold") { stronghold = Option.Some(m.at("stronghold").to_owned()) }
+        },
+        _ => {},
+    }
+    let structures = match move inner {
+        .Compound(s) => {
+            let out: Fields = Fields.new()
+            for at in s.order() {
+                let k: view str = s.key_at(at)
+                let v: view Tag = s.value_at(at)
+                out.put(k.to_owned(), with_type(v.to_owned(), "minecraft:random_spread"))
+            }
+            Tag.Compound(out)
+        },
+        other => other,
+    }
+    if move stronghold is .Some(st) {
+        return match move structures {
+            .Compound(s) => {
+                let sc = s
+                sc.put("minecraft:stronghold", with_type(move st, "minecraft:concentric_rings"))
+                Tag.Compound(sc)
+            },
+            other => other,
+        }
+    }
+    structures
+}
+
+priv fn with_type(move t: Tag, kind: str) -> Tag {
+    match move t {
+        .Compound(m) => {
+            let mc = m
+            mc.put("type", Tag.Str(kind.clone()))
+            Tag.Compound(mc)
+        },
+        other => other,
+    }
+}
+
+// --- 1.16's settings, from level.dat's own fields (2550), and its missing dimensions (2558) ---
+// `Dynamic.asLong(fallback)` of the number at `key`.
+priv fn world_gen_long_or(m: Fields, key: str, fallback: i64) -> i64 {
+    if !m.contains(key) { return fallback }
+    m.at(key).number_long() ?? fallback
+}
+
+priv fn map_of(move entries: Vec<(str, Tag)>) -> Tag {
+    let m: Fields = Fields.new()
+    for (k, v) in entries {
+        m.put(k, v.clone())
+    }
+    Tag.Compound(m)
+}
+
+priv fn text(s: str) -> Tag {
+    Tag.Str(s.clone())
+}
+
+priv fn truth(b: bool) -> Tag {
+    Tag.Byte(if b { 1i8 } else { 0i8 })
+}
+
+// `noise`: a noise generator of `settings` and `source`.
+priv fn noise(seed: i64, move settings: Tag, move source: Tag) -> Tag {
+    map_of([("type", text("minecraft:noise")), ("biome_source", source), ("seed", Tag.Long(seed)), ("settings", settings)])
+}
+
+// `vanillaBiomeSource`: the layered biomes, `legacy_biome_init_layer` only where it's set.
+priv fn layered(seed: i64, legacy: bool, large: bool) -> Tag {
+    let m: Fields = Fields.new()
+    m.put("type", text("minecraft:vanilla_layered"))
+    m.put("seed", Tag.Long(seed))
+    m.put("large_biomes", truth(large))
+    if legacy { m.put("legacy_biome_init_layer", truth(legacy)) }
+    Tag.Compound(m)
+}
+
+// `defaultOverworld`.
+priv fn default_overworld(seed: i64) -> Tag {
+    noise(seed, text("minecraft:overworld"), layered(seed, false, false))
+}
+
+// `vanillaLevels`: the Overworld of `overworld`, the Nether and the End.
+priv fn vanilla_levels(seed: i64, move overworld: Tag, caves: bool) -> Fields {
+    let dims: Fields = Fields.new()
+    let kind = if caves { "minecraft:overworld_caves" } else { "minecraft:overworld" }
+    dims.put("minecraft:overworld", map_of([("type", text(kind)), ("generator", overworld)]))
+    let nether_source = map_of([("type", text("minecraft:multi_noise")), ("seed", Tag.Long(seed)), ("preset", text("minecraft:nether"))])
+    dims.put("minecraft:the_nether", map_of([("type", text("minecraft:the_nether")), ("generator", noise(seed, text("minecraft:nether"), move nether_source))]))
+    let end_source = map_of([("type", text("minecraft:the_end")), ("seed", Tag.Long(seed))])
+    dims.put("minecraft:the_end", map_of([("type", text("minecraft:the_end")), ("generator", noise(seed, text("minecraft:end"), move end_source))]))
+    dims
+}
+
+// `WorldGenSettingsFix`: the settings 2538 gathered from level.dat's `RandomSeed`,
+// `generatorName`, `generatorOptions`, `generatorVersion`, `legacy_custom_options`, `MapFeatures`
+// and `BonusChest`, built into 1.16's seed, features, bonus chest and three dimensions; anything
+// else in them is dropped.
+priv fn built_settings(input: Fields) -> Fields {
+    let seed = world_gen_long_or(input, "RandomSeed", 0)
+    let name: Option<str> = match string_at(input, "generatorName") {
+        .Some(n) => Option.Some(ascii_lower(n)),
+        .None => .None,
+    }
+    let custom = string_at(input, "legacy_custom_options")
+    if custom.is_none() && name == Option.Some("customized") { custom = string_at(input, "generatorOptions") }
+    let caves = false
+    let options: Option<Tag> = if input.contains("generatorOptions") { Option.Some(input.at("generatorOptions").to_owned()) } else { .None }
+    let generator = default_overworld(seed)
+    if name is .Some(n) {
+        if n == "customized" {
+            // The default Overworld, its options kept as `legacy_custom_options`.
+        } else if n == "flat" {
+            generator = flat_generator(options)
+        } else if n == "debug_all_block_states" {
+            generator = map_of([("type", text("minecraft:debug"))])
+        } else if n == "buffet" {
+            let (g, in_caves) = buffet_generator(seed, options)
+            generator = g
+            caves = in_caves
+        } else {
+            let normal = n == "default"
+            let legacy = n == "default_1_1" || (normal && int_or(input, "generatorVersion", 0) == 0)
+            let settings = if n == "amplified" { "minecraft:amplified" } else { "minecraft:overworld" }
+            generator = noise(seed, text(settings), layered(seed, legacy, n == "largebiomes"))
+        }
+    }
+    let out: Fields = Fields.new()
+    out.put("seed", Tag.Long(seed))
+    out.put("generate_features", truth(bool_or(input, "MapFeatures", true)))
+    out.put("bonus_chest", truth(bool_or(input, "BonusChest", false)))
+    out.put("dimensions", Tag.Compound(vanilla_levels(seed, move generator, caves)))
+    if move custom is .Some(o) { out.put("legacy_custom_options", Tag.Str(o)) }
+    out
+}
+
+// A flat world's generator: its structures, its layers as they were or the default three, and
+// its biome, plains where it isn't a string.
+priv fn flat_generator(options: Option<Tag>) -> Tag {
+    let layers: Option<Tag> = .None
+    let biome = "minecraft:plains"
+    if options is .Some(.Compound(o)) {
+        if o.contains("layers") { layers = Option.Some(o.at("layers").to_owned()) }
+        if string_at(o, "biome") is .Some(b) { biome = b }
+    }
+    let given = layers ?? Tag.List([
+        map_of([("height", Tag.Int(1)), ("block", text("minecraft:bedrock"))]),
+        map_of([("height", Tag.Int(2)), ("block", text("minecraft:dirt"))]),
+        map_of([("height", Tag.Int(1)), ("block", text("minecraft:grass_block"))]),
+    ])
+    let settings = map_of([("structures", Tag.Compound(flat_structures(options))), ("layers", given), ("biome", Tag.Str(biome))])
+    map_of([("type", text("minecraft:flat")), ("settings", settings)])
+}
+
+// `StructureFeatureConfiguration`'s defaults: spacing, separation and salt.
+priv fn structure_default(name: str) -> (i32, i32, i32) {
+    match name {
+        "minecraft:village" => (32, 8, 10387312),
+        "minecraft:desert_pyramid" => (32, 8, 14357617),
+        "minecraft:igloo" => (32, 8, 14357618),
+        "minecraft:jungle_pyramid" => (32, 8, 14357619),
+        "minecraft:swamp_hut" => (32, 8, 14357620),
+        "minecraft:pillager_outpost" => (32, 8, 165745296),
+        "minecraft:monument" => (32, 5, 10387313),
+        "minecraft:endcity" => (20, 11, 10387313),
+        _ => (80, 20, 10387319),
+    }
+}
+
+// `getInt(input, fallback, least)`: `NumberUtils.toInt`, at least `least`.
+priv fn int_at_least(input: str, fallback: i32, least: i32) -> i32 {
+    let v = parse_i32(input) ?? fallback
+    if v > least { v } else { least }
+}
+
+// The configuration `config` has for `name`, or its default.
+priv fn config_of(config: Fields, name: str) -> (i32, i32, i32) {
+    if config.contains(name) { if config.at(name) is .IntArray(v) { return (v[0], v[1], v[2]) } }
+    structure_default(name)
+}
+
+// `setSpacing`.
+priv fn set_spacing(mut config: Fields, name: str, value: str, least: i32) {
+    let (spacing, separation, salt) = config_of(config, name)
+    config.put(name, Tag.IntArray([int_at_least(value, spacing, least), separation, salt]))
+}
+
+// `fixFlatStructures`: the flat world's options' structures, each option a string, made the
+// spacing of the structures they set and the stronghold's rings.
+priv fn flat_structures(options: Option<Tag>) -> Fields {
+    let distance: i32 = 32
+    let spread: i32 = 3
+    let count: i32 = 128
+    let stronghold = false
+    let config: Fields = Fields.new()
+    if options.is_none() {
+        stronghold = true
+        config.put("minecraft:village", Tag.IntArray([32, 8, 10387312]))
+    }
+    if options is .Some(.Compound(o)) {
+        if o.contains("structures") {
+            if o.at("structures").fields() is .Some(structures) {
+                for at in structures.order() {
+                    let structure: view str = structures.key_at(at)
+                    let value: view Tag = structures.value_at(at)
+                    let .Compound(entries) = value else { continue }
+                    for at_ in entries.order() {
+                        let option: view str = entries.key_at(at_)
+                        let v: view Tag = entries.value_at(at_)
+                        let given = match v.text() {
+                            .Some(s) => s.to_owned(),
+                            _ => "",
+                        }
+                        if structure == "stronghold" {
+                            stronghold = true
+                            if option == "distance" {
+                                distance = int_at_least(given, distance, 1)
+                            } else if option == "spread" {
+                                spread = int_at_least(given, spread, 1)
+                            } else if option == "count" {
+                                count = int_at_least(given, count, 1)
+                            }
+                        } else if option == "distance" {
+                            if structure == "village" {
+                                set_spacing(mut config, "minecraft:village", given, 9)
+                            } else if structure == "biome_1" {
+                                for s in ["minecraft:desert_pyramid", "minecraft:igloo", "minecraft:jungle_pyramid", "minecraft:swamp_hut", "minecraft:pillager_outpost"] {
+                                    set_spacing(mut config, s, given, 9)
+                                }
+                            } else if structure == "endcity" {
+                                set_spacing(mut config, "minecraft:endcity", given, 1)
+                            } else if structure == "mansion" {
+                                set_spacing(mut config, "minecraft:mansion", given, 1)
+                            }
+                        } else if option == "separation" && structure == "oceanmonument" {
+                            // As vanilla has it: the separation is read into the spacing.
+                            let (_, separation, salt) = config_of(config, "minecraft:monument")
+                            config.put("minecraft:monument", Tag.IntArray([int_at_least(given, separation, 1), separation, salt]))
+                        } else if option == "spacing" && structure == "oceanmonument" {
+                            set_spacing(mut config, "minecraft:monument", given, 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let configured: Fields = Fields.new()
+    for at in config.order() {
+        let name: view str = config.key_at(at)
+        let (spacing, separation, salt) = config_of(config, name)
+        configured.put(name.to_owned(), map_of([("spacing", Tag.Int(spacing)), ("separation", Tag.Int(separation)), ("salt", Tag.Int(salt))]))
+    }
+    let out: Fields = Fields.new()
+    out.put("structures", Tag.Compound(configured))
+    if stronghold {
+        out.put("stronghold", map_of([("distance", Tag.Int(distance)), ("spread", Tag.Int(spread)), ("count", Tag.Int(count))]))
+    }
+    out
+}
+
+// A buffet world's generator: caves, floating islands or the Overworld's noise, and its biome
+// source, a fixed one given the first of its options' biomes; and whether it's caves.
+priv fn buffet_generator(seed: i64, options: Option<Tag>) -> (Tag, bool) {
+    let kind: Option<str> = .None
+    let source = map_of([("type", text("minecraft:fixed"))])
+    if options is .Some(.Compound(o)) {
+        if o.contains("chunk_generator") { if o.at("chunk_generator").fields() is .Some(g) { kind = string_at(g, "type") } }
+        if o.contains("biome_source") { source = o.at("biome_source").to_owned() }
+    }
+    let caves = false
+    let settings = text("minecraft:overworld")
+    if kind == Option.Some("minecraft:caves") {
+        settings = text("minecraft:caves")
+        caves = true
+    } else if kind == Option.Some("minecraft:floating_islands") {
+        settings = text("minecraft:floating_islands")
+    }
+    if source.clone().fields() is .Some(s) {
+        if string_at(s, "type") == Option.Some("minecraft:fixed") {
+            let biome = "minecraft:ocean"
+            if s.contains("options") {
+                if s.at("options").fields() is .Some(o) {
+                    if o.contains("biomes") {
+                        if stream_of(o.at("biomes").to_owned()) is .Some(items) { if !items.is_empty() { if items[0] is .Str(b) { biome = b.clone() } } }
+                    }
+                }
+            }
+            let fixed = s.to_owned()
+            fixed.drop("options")
+            fixed.put("biome", Tag.Str(biome))
+            source = Tag.Compound(fixed)
+        }
+    }
+    (noise(seed, move settings, move source), caves)
+}

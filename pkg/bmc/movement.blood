@@ -1,0 +1,195 @@
+// Where players are: their clients' movement packets, checked by move_checks.blood, and teleports.
+namespace bmc
+
+/// A position and where it looks.
+@derive(Copy)
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+}
+
+/// The chunk coordinate of a block coordinate.
+pub fn block_chunk(v: f64) -> i32 {
+    (v / 16.0).floor().to_i32()
+}
+
+pub fn Place.chunk(p: Place) -> i64 {
+    mcticket.pack_chunk(block_chunk(p.x), block_chunk(p.z))
+}
+
+/// `Mth.wrapDegrees`: into -180..180.
+pub fn wrap_degrees(v: f32) -> f32 {
+    let r = v % 360.0
+    if r >= 180.0 { r - 360.0 } else if r < -180.0 { r + 360.0 } else { r }
+}
+
+/// The body movement is worked out on. Its place is `Player.at`; it keeps the motion, the fall and what it touches.
+pub fn new_mover(at: Place, spectator: bool) -> mcphys.Body {
+    let b = mcphys.Body.new(at.x, at.y, at.z, 0.6, 1.8, 1.62)
+    b.player = true
+    b.authoritative = false
+    b.no_physics = spectator
+    b
+}
+
+/// Brings the body to where the player is and how they stand.
+fn Player.wake_mover(mut p: Player) {
+    p.mover.x = p.at.x
+    p.mover.y = p.at.y
+    p.mover.z = p.at.z
+    p.mover.y_rot = p.at.yaw
+    p.mover.x_rot = p.at.pitch
+    p.mover.on_ground = p.at.on_ground
+    p.mover.shift = p.sneaking
+    p.mover.flying = p.flying
+    p.mover.no_physics = p.is_spectator()
+    // Poses by their sizes: `Avatar.POSES`.
+    let low = p.sneaking && !p.flying
+    p.mover.height = if low { 1.5 } else { 1.8 }
+    p.mover.eyes = if low { 1.27 } else { 1.62 }
+}
+
+/// What the body came to is where the player is.
+fn Player.rest_mover(mut p: Player) {
+    p.at = Place { x: p.mover.x, y: p.mover.y, z: p.mover.z, yaw: p.mover.y_rot, pitch: p.mover.x_rot, on_ground: p.mover.on_ground }
+}
+
+/// Sends the player to `to`; its movement is ignored until the client confirms.
+pub fn Player.teleport(mut p: Player, to: Place) { p.teleport_as(to, (to.x, to.y, to.z, to.yaw, to.pitch), 0) }
+
+/// The same, telling the client with `sent`, of which the bits of `relative` are relative to where it is.
+pub fn Player.teleport_as(mut p: Player, to: Place, sent: (f64, f64, f64, f32, f32), relative: i32) {
+    p.wake_mover()
+    p.motion.teleport_to(mut p.mover, mcphys.Vec3 { x: to.x, y: to.y, z: to.z }, to.yaw, to.pitch)
+    p.at = to
+    p.send_teleport(sent, relative)
+}
+
+fn Player.send_teleport(mut p: Player, sent: (f64, f64, f64, f32, f32), relative: i32) {
+    p.out.begin(mcplay.ID_PLAYER_POSITION)
+    mcplay.encode_player_position(mut p.out.bytes, p.motion.teleport, sent.0, sent.1, sent.2, 0.0, 0.0, 0.0, sent.3, sent.4, relative)
+    p.out.finish()
+}
+
+/// `hasClientLoaded`.
+pub fn Player.is_loaded(p: Player) -> bool { p.motion.is_loaded() }
+
+/// What the listener has to know of the player and the server.
+fn Game.move_facts(g: Game, i: u64) -> MoveFacts {
+    let creative = g.players[i].is_creative()
+    let spectator = g.players[i].is_spectator()
+    MoveFacts {
+        creative, spectator, may_fly: creative || spectator, changing_dimension: g.players[i].trip.changing, allow_flight: g.rules.allow_flight,
+        check_way: g.level.w.rules.on(GR_PLAYER_MOVEMENT_CHECK), check_gliding: g.level.w.rules.on(GR_ELYTRA_MOVEMENT_CHECK),
+        portals_at_once: g.level.w.rules.number(GR_PORTAL_DELAY) == 0,
+    }
+}
+
+/// `ServerGamePacketListenerImpl.tickPlayer`: the part of a player's tick that moves them, then the listener's own.
+pub fn Game.tick_movement(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    if g.players[i].dropped { return }
+    let _ = g.visit(g.players[i].dim)
+    if g.players[i].motion.load_timer > 0 { g.players[i].motion.load_timer -= 1 }
+    let f = g.move_facts(i)
+    g.players[i].wake_mover()
+    g.players[i].motion.settle(g.players[i].mover.position())
+    tick_player_body(mut g.players[i].mover, g.level.w.states.shapes, g.level.w, g.sines, mut g.touch, f.sleeping, false)
+    let kicked = g.players[i].motion.tick(mut g.players[i].mover, f)
+    g.players[i].rest_mover()
+    if kicked {
+        w.log_as("WARN", "${g.players[i].profile.name} was kicked for floating too long!")
+        g.drop_player(w, i, "multiplayer.disconnect.flying")
+    }
+}
+
+/// `handleAcceptTeleportPacket`.
+pub fn Game.accept_teleport(mut g: Game, w: Wires, i: u64, a: mcproto.ServerboundAcceptTeleportation) needs { std.sys.Clock } {
+    let f = g.move_facts(i)
+    // `hasChangedDimension`: the client is there.
+    if a.teleport_id == g.players[i].motion.teleport { g.players[i].trip.changing = false }
+    g.players[i].wake_mover()
+    let to = mcphys.Vec3 { x: a.x, y: a.y, z: a.z }
+    let out = g.players[i].motion.accept_teleport(mut g.players[i].mover, f, g.level.w.states.shapes, g.level.w, g.sines, mut g.touch, a.teleport_id, to, a.y_rot, a.x_rot)
+    g.moved(w, i, out)
+}
+
+/// `handleMovePlayer`. `flags` bit 0 is on ground, bit 1 against a wall.
+pub fn Game.move_player(mut g: Game, w: Wires, i: u64, to: Option<(f64, f64, f64)>, look: Option<(f32, f32)>, flags: u8) needs { std.sys.Clock } {
+    let f = g.move_facts(i)
+    let r = MoveRequest { look, on_ground: (flags & 1) != 0, against_wall: (flags & 2) != 0 }
+    if to is .Some((x, y, z)) { r.to = .Some(mcphys.Vec3 { x, y, z }) }
+    g.players[i].wake_mover()
+    let out = g.players[i].motion.move_player(mut g.players[i].mover, f, g.level.w.states.shapes, g.level.w, g.sines, mut g.touch, r)
+    g.moved(w, i, out)
+}
+
+/// Carries out what the listener decided.
+fn Game.moved(mut g: Game, w: Wires, i: u64, out: Moved) needs { std.sys.Clock } {
+    if out.verdict is .Invalid {
+        g.drop_player(w, i, "multiplayer.disconnect.invalid_player_movement")
+        return
+    }
+    if out.verdict is .TooQuick { w.log_as("WARN", "${g.players[i].profile.name} moved too quickly! ${out.went.x},${out.went.y},${out.went.z}") }
+    if out.wrong { w.log_as("WARN", "${g.players[i].profile.name} moved wrongly!") }
+    if out.resend_ground { g.send_ground(w, i) }
+    if out.sent_back {
+        let b = g.players[i].mover.position()
+        g.players[i].send_teleport((b.x, b.y, b.z, g.players[i].mover.y_rot, g.players[i].mover.x_rot), 0)
+    }
+    if out.fall_on is .Some(_) {
+        let was = g.players[i].mover.on_ground
+        g.players[i].mover.on_ground = out.lands
+        mcphys.body_fall(mut g.players[i].mover, out.went.y)
+        g.players[i].mover.on_ground = was
+    }
+    if out.rose { g.players[i].mover.fall = 0.0 }
+    g.players[i].rest_mover()
+    g.follow_chunk(i)
+}
+
+/// `forceSendPlayerSupportBlocks`: the client stands on nothing the server knows of, so it is told again what
+/// is there, under the corners of the body where it stood.
+fn Game.send_ground(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    w.log("Player ${g.players[i].profile.name} standing on air - force-sending blocks below")
+    let half = (g.players[i].mover.width / 2.0).to_f64()
+    let y = mcphys.floor(g.players[i].mover.y - 1.0e-5f32.to_f64())
+    let told: Vec<mcblock.Pos> = []
+    for (dx, dz) in [(-half, -half), (half, -half), (-half, half), (half, half)] {
+        let p = mcblock.Pos { x: mcphys.floor(g.players[i].mover.x + dx), y, z: mcphys.floor(g.players[i].mover.z + dz) }
+        if told.contains(p) { continue }
+        told.push(p)
+        g.players[i].out.begin(mcplay.ID_BLOCK_UPDATE)
+        mcplay.encode_block_update(mut g.players[i].out.bytes, mcwire.BlockPos { x: p.x, y: p.y, z: p.z }, mcblock.at(g.level, p).to_i32())
+        g.players[i].out.finish()
+    }
+}
+
+/// `ServerGamePacketListenerImpl.teleport`: to another place in the same world.
+pub fn Game.teleport_player(mut g: Game, i: u64, to: Place) {
+    g.players[i].teleport(to)
+    g.follow_chunk(i)
+}
+
+/// `ChunkMap.move`: the chunks around the player go with them.
+pub fn Game.follow_chunk(mut g: Game, i: u64) {
+    let chunk = g.players[i].at.chunk()
+    if chunk == g.players[i].chunk { return }
+    g.chunks.tickets.remove_player(g.players[i].chunk, g.players[i].entity)
+    g.chunks.tickets.add_player(chunk, g.players[i].entity)
+    g.players[i].chunk = chunk
+    g.players[i].retrack(g.rules.view_distance)
+}
+
+test "degrees wrap as Mth.wrapDegrees does" {
+    assert wrap_degrees(0.0) == 0.0 && wrap_degrees(180.0) == -180.0 && wrap_degrees(-180.0) == -180.0
+    assert wrap_degrees(540.0) == -180.0 && wrap_degrees(-190.0) == 170.0 && wrap_degrees(725.0) == 5.0
+}
+
+test "positions belong to the chunk below them, also left of zero" {
+    assert block_chunk(0.0) == 0 && block_chunk(15.99) == 0 && block_chunk(16.0) == 1 && block_chunk(-0.01) == -1 && block_chunk(-16.0) == -1
+    assert block_chunk(3.0e7) == 1_875_000
+}

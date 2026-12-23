@@ -1,0 +1,347 @@
+// Java String.hashCode and HashMap/HashSet iteration order, for reproducing vanilla saves
+// byte for byte. Ported from Calcite (MIT) java collections ordering.
+namespace mcanvil
+
+/// Java's `String.hashCode` over UTF-16 code units, as a 32-bit pattern.
+pub fn java_string_hash(s: str) -> u32 {
+    let h: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x80 {
+            h = h.wrapping_mul(31).wrapping_add(b.to_u32())
+            i += 1
+        } else {
+            let pair = decode_utf8_at(s, i)
+            let cp = pair.0
+            let n = pair.1
+            if cp <= 0xffff {
+                h = h.wrapping_mul(31).wrapping_add(cp)
+            } else {
+                let w = cp - 0x10000
+                let hi = 0xd800 + (w >> 10)
+                let lo = 0xdc00 + (w & 0x3ff)
+                h = h.wrapping_mul(31).wrapping_add(hi)
+                h = h.wrapping_mul(31).wrapping_add(lo)
+            }
+            i += n
+        }
+    }
+    h
+}
+
+/// Java `Identifier.hashCode`: `31 * namespace.hashCode() + path.hashCode()`.
+pub fn java_identifier_hash(full: str) -> u32 {
+    let colon: u64 = full.len()
+    for i in 0..full.len() {
+        if full.byte(i) == ':' {
+            colon = i
+            break
+        }
+    }
+    let ns: str = if colon < full.len() { full[0..colon] } else { "minecraft" }
+    let path: str = if colon < full.len() { full[colon + 1..] } else { full[0..] }
+    java_string_hash(ns).wrapping_mul(31).wrapping_add(java_string_hash(path))
+}
+
+priv fn decode_utf8_at(s: str, at: u64) -> (u32, u64) {
+    let b0 = s.byte(at)
+    if (b0 & 0xe0) == 0xc0 && at + 1 < s.len() {
+        let b1 = s.byte(at + 1)
+        return ((((b0 & 0x1f).to_u32()) << 6) | (b1 & 0x3f).to_u32(), 2)
+    }
+    if (b0 & 0xf0) == 0xe0 && at + 2 < s.len() {
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        return ((((b0 & 0x0f).to_u32()) << 12) | (((b1 & 0x3f).to_u32()) << 6) | (b2 & 0x3f).to_u32(), 3)
+    }
+    if at + 3 < s.len() {
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        let b3 = s.byte(at + 3)
+        return ((((b0 & 0x07).to_u32()) << 18) | (((b1 & 0x3f).to_u32()) << 12) |
+            (((b2 & 0x3f).to_u32()) << 6) | (b3 & 0x3f).to_u32(), 4)
+    }
+    (b0.to_u32(), 1)
+}
+
+/// The iteration order of a Java `HashMap`/`HashSet` (default initial capacity 16, load
+/// factor 0.75) holding `keys` inserted in the given order. Duplicate keys keep their first
+/// insertion and their original position, as `HashSet.add` does. When `identifier_hash` is
+/// true the keys are `Identifier`s hashed with [`java_identifier_hash`].
+pub fn java_hash_order(keys: [str], identifier_hash: bool) -> Vec<str> {
+    if !identifier_hash { return walked(keys, mccoll.HashMap.new()) }
+    let m: mccoll.HashMap<IdentifierKey, ()> = mccoll.HashMap.new()
+    for k in keys { m.insert(IdentifierKey { id: k.clone() }, ()) }
+    let out = Vec.with_capacity(m.len())
+    let c = m.cursor()
+    while m.advance(mut c) { out.push(m.entries[c.at].key.id.clone()) }
+    out
+}
+
+priv fn walked(keys: [str], move m: mccoll.HashMap<str, ()>) -> Vec<str> {
+    for k in keys { m.insert(k.clone(), ()) }
+    let out = Vec.with_capacity(m.len())
+    let c = m.cursor()
+    while m.advance(mut c) { out.push(m.entries[c.at].key.clone()) }
+    out
+}
+
+/// A whole identifier as Java's `Identifier` is hashed and compared.
+@derive(Eq)
+priv struct IdentifierKey { id: str }
+
+impl mccoll.JavaHash for IdentifierKey {
+    fn java_hash(k: IdentifierKey) -> i32 { java_identifier_hash(k.id).to_i32() }
+}
+
+impl mccoll.JavaOrd for IdentifierKey {
+    fn java_cmp(a: IdentifierKey, b: IdentifierKey) -> Ordering {
+        let i = find_char(a.id, ':') ?? 0
+        let j = find_char(b.id, ':') ?? 0
+        match mccoll.string_cmp(a.id[i..], b.id[j..]) {
+            .Equal => mccoll.string_cmp(a.id[..i], b.id[..j]),
+            other => other,
+        }
+    }
+}
+
+fn fastutil_array_size(expected: u64) -> u64 {
+    let need = (expected * 4 + 2) / 3
+    let n: u64 = 2
+    while n < need {
+        n *= 2
+    }
+    n
+}
+
+// --- fastutil Short2ObjectOpenHashMap (8.5.19) order -----------------------------------------
+
+fn fastutil_mix_short(k: i16) -> u32 {
+    let h = k.to_i32().to_u32().wrapping_mul(0x9E37_79B9)
+    h ^ (h >> 16)
+}
+
+/// An open-addressed short-to-u64 map matching fastutil's `Short2ObjectOpenHashMap` (default
+/// expected size 16, load factor 0.75), including its removal shift and resize rules. Its
+/// `entries_saved` gives the order `PoiSection`'s records are saved in: the zero key first, then
+/// slots from the first up.
+pub struct ShortOpenMap {
+    keys: Vec<i16>,
+    values: Vec<u64>,
+    n: u64,
+    mask: u64,
+    max_fill: u64,
+    min_n: u64,
+    size: u64,
+    contains_zero: bool,
+    zero_value: u64,
+}
+
+/// A new fastutil `Short2ObjectOpenHashMap` with default expected size 16.
+pub fn ShortOpenMap.new() -> ShortOpenMap {
+    let n = fastutil_array_size(16)
+    let keys = Vec.filled(n, 0i16)
+    let values = Vec.filled(n, 0u64)
+    ShortOpenMap {
+        keys,
+        values,
+        n,
+        mask: n - 1,
+        max_fill: (n * 3) / 4,
+        min_n: n,
+        size: 0,
+        contains_zero: false,
+        zero_value: 0,
+    }
+}
+
+/// Number of keys, including the zero key.
+pub fn ShortOpenMap.len(m: ShortOpenMap) -> u64 {
+    m.size
+}
+
+/// The value for `k`, or none.
+pub fn ShortOpenMap.get(m: ShortOpenMap, k: i16) -> Option<u64> {
+    if k == 0 {
+        return if m.contains_zero { .Some(m.zero_value) } else { .None }
+    }
+    let slot = fastutil_mix_short(k).to_u64() & m.mask
+    let p = slot
+    while true {
+        let cur = m.keys[p]
+        if cur == 0 {
+            return .None
+        }
+        if cur == k {
+            return .Some(m.values[p])
+        }
+        p = (p + 1) & m.mask
+        if p == slot {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Whether `k` is in the map.
+pub fn ShortOpenMap.contains(m: ShortOpenMap, k: i16) -> bool {
+    m.get(k) is .Some(_)
+}
+
+/// Inserts or replaces `k`.
+pub fn ShortOpenMap.put(mut m: ShortOpenMap, k: i16, v: u64) {
+    if k == 0 {
+        if !m.contains_zero {
+            m.contains_zero = true
+            let old_size = m.size
+            m.size += 1
+            if old_size >= m.max_fill {
+                m.rehash(fastutil_array_size(m.size + 1))
+            }
+        }
+        m.zero_value = v
+        return
+    }
+    let slot = fastutil_mix_short(k).to_u64() & m.mask
+    let p = slot
+    while true {
+        let cur = m.keys[p]
+        if cur == 0 {
+            m.keys[p] = k
+            m.values[p] = v
+            let old_size = m.size
+            m.size += 1
+            if old_size >= m.max_fill {
+                m.rehash(fastutil_array_size(m.size + 1))
+            }
+            return
+        }
+        if cur == k {
+            m.values[p] = v
+            return
+        }
+        p = (p + 1) & m.mask
+        if p == slot {
+            return
+        }
+    }
+}
+
+/// Removes `k`, returning its value.
+pub fn ShortOpenMap.remove(mut m: ShortOpenMap, k: i16) -> Option<u64> {
+    if k == 0 {
+        if !m.contains_zero {
+            return .None
+        }
+        let old = m.zero_value
+        m.contains_zero = false
+        m.size -= 1
+        m.maybe_shrink()
+        return .Some(old)
+    }
+    let slot = fastutil_mix_short(k).to_u64() & m.mask
+    let p = slot
+    while true {
+        let cur = m.keys[p]
+        if cur == 0 {
+            return .None
+        }
+        if cur == k {
+            let old = m.values[p]
+            m.size -= 1
+            m.shift_keys(p)
+            m.maybe_shrink()
+            return .Some(old)
+        }
+        p = (p + 1) & m.mask
+        if p == slot {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn ShortOpenMap.maybe_shrink(mut m: ShortOpenMap) {
+    if m.n > m.min_n && m.size < m.max_fill / 4 && m.n > 16 {
+        m.rehash(m.n / 2)
+    }
+}
+
+priv fn ShortOpenMap.shift_keys(mut m: ShortOpenMap, pos: u64) {
+    let p = pos
+    while true {
+        let last = p
+        p = (last + 1) & m.mask
+        while true {
+            let curr = m.keys[p]
+            if curr == 0 {
+                m.keys[last] = 0
+                m.values[last] = 0
+                return
+            }
+            let slot = fastutil_mix_short(curr).to_u64() & m.mask
+            let stay = if last <= p {
+                last >= slot || slot > p
+            } else {
+                last >= slot && slot > p
+            }
+            if stay {
+                break
+            }
+            p = (p + 1) & m.mask
+        }
+        let k = m.keys[p]
+        let v = m.values[p]
+        m.keys[last] = k
+        m.values[last] = v
+    }
+}
+
+priv fn ShortOpenMap.rehash(mut m: ShortOpenMap, new_n: u64) {
+    let new_mask = new_n - 1
+    let new_keys = Vec.filled(new_n, 0i16)
+    let new_values = Vec.filled(new_n, 0u64)
+    let i = m.n
+    let left = m.size - (if m.contains_zero { 1 } else { 0 })
+    let done: u64 = 0
+    while done < left {
+        i -= 1
+        let k = m.keys[i]
+        if k == 0 {
+            continue
+        }
+        let p = fastutil_mix_short(k).to_u64() & new_mask
+        let q = p
+        while new_keys[q] != 0 {
+            q = (q + 1) & new_mask
+        }
+        new_keys[q] = k
+        new_values[q] = m.values[i]
+        done += 1
+    }
+    m.n = new_n
+    m.mask = new_mask
+    m.max_fill = (new_n * 3) / 4
+    m.keys = new_keys
+    m.values = new_values
+}
+
+/// Entries in `PoiSection.records` saved order: the zero key first, then slots from the first
+/// to the last.
+pub fn ShortOpenMap.entries_saved(m: ShortOpenMap) -> Vec<(i16, u64)> {
+    let out = Vec.with_capacity(m.size)
+    if m.contains_zero {
+        out.push((0i16, m.zero_value))
+    }
+    for i in 0..m.n {
+        if m.keys[i] != 0 {
+            out.push((m.keys[i], m.values[i]))
+        }
+    }
+    out
+}
+
+/// Java `HashMap` iteration order for `keys` inserted in order, built with an initial capacity
+/// hint of `expected` (as `new HashMap<>(expected)` / `reserve` does), and load factor 0.75.
+pub fn java_hash_order_sized(keys: [str], expected: u64) -> Vec<str> { walked(keys, mccoll.HashMap.with_capacity(expected)) }

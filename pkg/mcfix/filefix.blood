@@ -1,0 +1,246 @@
+// Ported from Calcite (MIT) storage/filefix.calx: vanilla's file fixer, `FileFixerUpper`. A world
+// saved before 26.3's layout of folders (data version 4899) is moved into it as the server starts,
+// before its level data is read.
+//
+// The fixes run on a tree of the world's folder (`Tree`), so the world isn't touched until the end.
+// The new tree is then staged in `filefix/new_world`: the files a fix wrote are written there and
+// the rest hard-linked to the world's own, or, where the file system has no hard links, moved there
+// with a record of the moves, from which a server that was stopped part way goes on. The staged
+// world takes the old one's place, and the old one is deleted.
+namespace mcfix
+
+/// The newest file fix's version: a world saved before it is moved.
+pub const LATEST_FILE_FIX: i32 = 4899
+
+// The first file fix's version: a world saved before it is moved from the start.
+priv const FIRST_FILE_FIX: i32 = 4772
+
+/// `FileFixerUpper.requiresFileFixing`: whether a world saved at data version `version` is moved.
+pub fn requires_file_fixing(version: i32) -> bool { version < LATEST_FILE_FIX }
+
+/// What `fix_world` tells the management server's clients as it goes.
+pub enum UpgradeNote {
+    /// The upgrade began.
+    Started
+    /// How far it is, from 0 to 1.
+    Progress(f32)
+    /// The new world is in place.
+    Finished
+    /// It failed, and why.
+    Failed(str)
+}
+
+/// The level data `data`, the `Data` of the world's `level.dat`, as `DataFixers.getFileFixer().fix`
+/// gives it to `Main`: the world moved into the current layout first if it was saved before it, then
+/// upgraded and given the game's data version, `now` as `LastPlayed`, in milliseconds since 1970,
+/// and the game's version. What's logged goes into `lines`. Fails with what vanilla throws, which
+/// stops the server; the world is then as it was, unless the line says otherwise.
+pub fn fix_world(mut folder: mcanvil.WorldFolder, data: mcnbt.Compound, now: i64, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<UpgradeNote>) -> Result<mcnbt.Compound, str> needs { std.sys.Fs, std.sys.Clock } {
+    fix_world_with(mut folder, data, now, true, mut lines, mut notes)
+}
+
+/// `fix_world`, which where `links` is false moves the world's files as on a disk without hard links.
+pub fn fix_world_with(mut folder: mcanvil.WorldFolder, data: mcnbt.Compound, now: i64, links: bool, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<UpgradeNote>) -> Result<mcnbt.Compound, str> needs { std.sys.Fs, std.sys.Clock } {
+    let level = Fields.from_nbt(data)
+    if requires_file_fixing(version_in(level)) { level = move_world(mut folder, version_in(level), now, links, mut lines, mut notes)? }
+    let from = version_in(level)
+    match level_fixed(move level, from, DATA_VERSION, mut lines) {
+        .Ok(fixed) => .Ok(add_versions(move fixed, now).to_nbt()),
+        .Err(.Io(e) | .Other(e)) => .Err(e),
+    }
+}
+
+// The world moved into the current layout, and its level data.
+priv fn move_world(mut folder: mcanvil.WorldFolder, loaded: i32, now: i64, links: bool, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<UpgradeNote>) -> Result<Fields, str> needs { std.sys.Fs, std.sys.Clock } {
+    lines.push(mcanvil.LogLine.info("Starting upgrade for world \"${folder.name}\""))
+    notes.push(.Started)
+    let fix_dir = mcanvil.path_join(folder.path, "filefix")
+    let temp = mcanvil.path_join(fix_dir, "new_world")
+    let moves = match start_or_continue(folder.path, fix_dir, temp, loaded, now, mut lines, mut notes) {
+        .Ok(m) => m,
+        .Err(.Io(e)) => {
+            notes.push(.Failed("The world upgrade failed during file fixing"))
+            return .Err("net.minecraft.util.filefix.AbortedFileFixException: $e")
+        },
+        .Err(.Other(e)) => return .Err(e),
+    }
+    match swap_world(mut folder, moves, fix_dir, temp, links, mut lines) {
+        .Ok(_) => {},
+        .Err(.Aborted(e, reverted)) => {
+            if reverted { clean_up(fix_dir, mut lines) }
+            notes.push(.Failed(if reverted { "The world upgrade failed while swapping in the file-fixed world" } else { "The world upgrade failed while swapping in the file-fixed world and some moves were not reverted" }))
+            return .Err("net.minecraft.util.filefix.AbortedFileFixException: $e")
+        },
+        .Err(.Failed(e)) => return .Err("net.minecraft.util.filefix.FailedCleanupFileFixException: $e"),
+        .Err(.Other(e)) => return .Err(e),
+    }
+    notes.push(.Finished)
+    let main = folder.resource("level.dat")
+    let read: Result<Fields, str> = match (try std.sys.Fs.read(main)) {
+        .Ok(bytes) => match mcanvil.read_gzipped(bytes, mcanvil.LEVEL_QUOTA) {
+            .Ok(root) => .Ok(compound_in(Fields.from_nbt(root), "Data")),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(mcanvil.fs_exception(e, main)),
+    }
+    match move read {
+        .Ok(level) => .Ok(level),
+        .Err(e) => {
+            notes.push(.Failed("The world upgrade failed while reading level.dat"))
+            .Err("java.io.UncheckedIOException: $e")
+        },
+    }
+}
+
+// `startOrContinueFileFixing`: the moves of the world's files that are left to make.
+priv fn start_or_continue(world: str, fix_dir: str, temp: str, loaded: i32, now: i64, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<UpgradeNote>) -> Result<Vec<(str, str)>, FileFailure> needs { std.sys.Fs, std.sys.Clock } {
+    let record = mcanvil.path_join(fix_dir, "upgrade_in_progress.json")
+    if mcanvil.fs_exists(record) {
+        lines.push(mcanvil.LogLine.warn("Found previously interrupted world upgrade, attempting to continue it"))
+        return read_moves(world, temp, record)
+    }
+    let _ = try std.sys.Fs.remove_tree(fix_dir)
+    std.sys.Fs.create_dir(fix_dir) catch { e => return .Err(.Io(mcanvil.fs_exception(e, fix_dir))) }
+    let moves = fix_on_copy(world, fix_dir, temp, loaded, now, mut lines, mut notes)
+    if moves is .Err(_) { clean_up(fix_dir, mut lines) }
+    moves
+}
+
+// `cleanup`: the folder deleted, with vanilla's line if it can't be.
+priv fn clean_up(dir: str, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+    if mcanvil.fs_exists(dir) { lines.push(mcanvil.LogLine.error("Failed to clean up")) }
+}
+
+// `applyFileFixersOnCow`: the fixes run on the tree, the files they wrote staged in `temp`, and the
+// moves of the rest of the world's files into it.
+priv fn fix_on_copy(world: str, fix_dir: str, temp: str, loaded: i32, now: i64, mut lines: Vec<mcanvil.LogLine>, mut notes: Vec<UpgradeNote>) -> Result<Vec<(str, str)>, FileFailure> needs { std.sys.Fs, std.sys.Clock } {
+    let tree = match Tree.of(world, mcanvil.path_join(fix_dir, "cow")) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Io(e)),
+    }
+    let done = apply_fixes(mut tree, loaded, now, mut lines)
+    for p in tree.progress { notes.push(.Progress(p)) }
+    if move done is .Err(e) { return .Err(e) }
+    let moves: Vec<(str, str)> = []
+    if tree.stage(temp, mut moves) is .Err(e) { return .Err(.Io(e)) }
+    .Ok(moves)
+}
+
+// `applyFileFixers`: each fix past the world's version, in vanilla's order, then
+// `writeUpdatedLevelData`, and `level.dat_old` and `session.lock` deleted.
+priv fn apply_fixes(mut t: Tree, loaded: i32, now: i64, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Fs, std.sys.Clock } {
+    let from = if loaded < FIRST_FILE_FIX { 0 } else { loaded }
+    // `countFileOperations` of each fix that runs.
+    if from < 1493 { t.total += 1 }
+    if from < 4772 { t.total += 34 }
+    if from < 4773 { t.total += 1 }
+    t.total += 1
+    if from < 1493 {
+        legacy_structures(mut t, (now / 1000).to_i32(), mut lines)?
+        t.finish(mut lines)
+    }
+    if from < 4772 {
+        step(mut t, "resources.zip", "resourcepacks/resources.zip", mut lines)?
+        dimension_storage(mut t, mut lines)?
+        step(mut t, "advancements", "players/advancements", mut lines)?
+        step(mut t, "playerdata", "players/data", mut lines)?
+        step(mut t, "stats", "players/stats", mut lines)?
+        split_level(mut t, mut lines)?
+        t.finish(mut lines)
+        // `RemoveObsoleteFilesFileFix`.
+        for path in ["data/villages.dat", "data/villages_end.dat", "data/villages_nether.dat", "data/advancements", "data/functions"] { remove(mut t, path, mut lines) }
+        for s in ["Monument", "Stronghold", "Mineshaft", "Temple", "Mansion", "Village", "Fortress", "EndCity"] {
+            remove(mut t, "data/$s.dat", mut lines)
+            remove(mut t, "data/${s}_index.dat", mut lines)
+        }
+    }
+    if from < 4773 {
+        // `GeneratedStructuresRenameFileFix`.
+        for space in t.folders(names([], "generated")) { t.move_to(space, "structures", "structure")? }
+        t.finish(mut lines)
+    }
+    reenable_spectators(mut t, mut lines)?
+    t.finish(mut lines)
+    write_updated_level(mut t, now, mut lines)?
+    let _ = t.take(names([], "level.dat_old"))
+    let _ = t.take(names([], "session.lock"))
+    .Ok(())
+}
+
+// One move from the top, counted.
+priv fn step(mut t: Tree, from: str, to: str, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Clock } {
+    t.move_to([], from, to)?
+    t.finish(mut lines)
+    .Ok(())
+}
+
+// One deletion from the top, counted.
+priv fn remove(mut t: Tree, path: str, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Clock } {
+    t.delete([], path, mut lines)
+    t.finish(mut lines)
+}
+
+// `DimensionStorageFileFix`.
+priv fn dimension_storage(mut t: Tree, mut lines: Vec<mcanvil.LogLine>) -> Result<(), FileFailure> needs { std.sys.Clock } {
+    for d in dimensions(t, mut lines) {
+        let data = child(d, "data")
+        t.move_to(data, "chunks.dat", "minecraft/chunk_tickets.dat")?
+        t.move_to(data, "raids.dat", "minecraft/raids.dat")?
+        t.move_to(data, "world_border.dat", "minecraft/world_border.dat")?
+    }
+    t.finish(mut lines)
+    for (from, to) in [("data", "overworld"), ("DIM-1/data", "the_nether"), ("DIM1/data", "the_end")] {
+        for (a, b) in [("chunks.dat", "chunk_tickets.dat"), ("raids.dat", "raids.dat"), ("raids_end.dat", "raids.dat"), ("world_border.dat", "world_border.dat")] {
+            t.move_to([], "$from/$a", "dimensions/minecraft/$to/data/minecraft/$b")?
+        }
+    }
+    t.finish(mut lines)
+    remove(mut t, "DIM1/data", mut lines)
+    remove(mut t, "DIM-1/data", mut lines)
+    let data = names([], "data")
+    t.move_to(data, "scoreboard.dat", "minecraft/scoreboard.dat")?
+    t.move_to(data, "stopwatches.dat", "minecraft/stopwatches.dat")?
+    move_matching(mut t, data, true)?
+    t.move_to(data, "idcounts.dat", "minecraft/maps/last_id.dat")?
+    move_matching(mut t, data, false)?
+    t.move_to(data, "random_sequences.dat", "minecraft/random_sequences.dat")?
+    t.finish(mut lines)
+    for (from, to) in [("", "overworld"), ("DIM-1", "the_nether"), ("DIM1", "the_end")] {
+        for f in ["region", "entities", "poi"] { t.move_to([], "$from/$f", "dimensions/minecraft/$to/$f")? }
+    }
+    t.finish(mut lines)
+    remove(mut t, "DIM-1", mut lines)
+    remove(mut t, "DIM1", mut lines)
+    .Ok(())
+}
+
+// `FileRelation.DIMENSIONS`: each folder in each namespace's folder in `dimensions`, or the game's
+// three if there's none.
+priv fn dimensions(t: Tree, mut lines: Vec<mcanvil.LogLine>) -> Vec<Vec<str>> {
+    let top = names([], "dimensions")
+    if t.exists(top) && !t.is_dir(top) {
+        lines.push(mcanvil.LogLine.warn("Failed to discover dimensions, assuming default: net.minecraft.util.filefix.virtualfilesystem.exception.CowFSNotDirectoryException: ${shown(top)} was a file, expected directory"))
+    }
+    let found: Vec<Vec<str>> = []
+    for space in t.folders(top) { for d in t.folders(space) { found.push(d.clone()) } }
+    if found.is_empty() { for d in ["overworld", "the_nether", "the_end"] { found.push(names(top, "minecraft/$d")) } }
+    found
+}
+
+// `RegexMove` in `data`: `command_storage_([a-z0-9_.-]+)\.dat` to `$1/command_storage.dat`, or
+// `map_(\d+)\.dat` to `minecraft/maps/$1.dat`.
+priv fn move_matching(mut t: Tree, dir: [str], storage: bool) -> Result<(), FileFailure> {
+    let start = if storage { "command_storage_" } else { "map_" }
+    for name in t.list(dir) {
+        if !name.starts_with(start) || !name.ends_with(".dat") || name.len() <= start.len() + 4 { continue }
+        let id = name[start.len()..name.len() - 4].clone()
+        let fits = true
+        for i in 0..id.len() {
+            let c = id.byte(i)
+            if !std.text.is_ascii_digit(c) && !(storage && (std.text.is_ascii_lower(c) || c == '_' || c == '.' || c == '-')) { fits = false }
+        }
+        if fits { t.move_to(dir, name, if storage { "$id/command_storage.dat" } else { "minecraft/maps/$id.dat" })? }
+    }
+    .Ok(())
+}

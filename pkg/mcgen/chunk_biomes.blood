@@ -1,0 +1,304 @@
+// A chunk's biomes: by quarter blocks, as the noise gives them, then by blocks, `BiomeManager`'s
+// zoom between the quarters.
+namespace mcgen
+
+/// `CachedChunkBiomeResolver.MARGIN` and `SIZE`.
+const QUART_SIZE: i32 = 6
+
+/// One section's biomes by block.
+pub struct SectionBiomes {
+    /// The biome of all of it, or `NO_BIOME` if it has several.
+    pub all: u16
+    /// By block, y, then z, then x fastest, when it has several.
+    pub blocks: Vec<u16>
+}
+
+pub const NO_BIOME: u16 = 0xFFFF
+
+/// The quarter biomes of one chunk, kept by a worker for the chunks around it.
+struct QuartBiomes {
+    x: i32
+    z: i32
+    min_y: i32
+    height: i32
+    biomes: Vec<u16>
+}
+
+/// A worker's own for the biome steps.
+pub struct BiomeScratch {
+    chunks: Vec<QuartBiomes>
+    /// The chunk's quarters and those beside it, y fastest, then z, then x, and how far each one's
+    /// place is moved, once it's known.
+    quarts: Vec<u16>
+    moved: Vec<[f64; 3]>
+    known: Vec<bool>
+    cell: NearQuarts
+    layers: i32
+}
+
+const NEAR_CHUNKS: i32 = 16
+
+fn BiomeScratch.new() -> BiomeScratch {
+    let s = BiomeScratch { chunks: [], quarts: [], moved: [], known: [], cell: NearQuarts.none(), layers: 0 }
+    for _ in 0..NEAR_CHUNKS * NEAR_CHUNKS { s.chunks.push(QuartBiomes { x: 0, z: 0, min_y: 0, height: 0, biomes: [] }) }
+    s
+}
+
+/// `BiomeManager.obfuscateSeed`.
+pub fn biome_zoom_seed(seed: u64) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(seed)
+    let digest = std.crypto.sha256(b.view_of())
+    let out: u64 = 0
+    for i in 0..8 { out |= digest[i].to_u64() << (i * 8) }
+    out
+}
+
+/// `LinearCongruentialGenerator.next`.
+@inline
+@overflow(wrap)
+fn lcg_next(seed: u64, add: u64) -> u64 { seed * (seed * 6364136223846793005 + 1442695040888963407) + add }
+
+
+fn quart_moved(seed: u64, x: i32, y: i32, z: i32) -> [f64; 3] {
+    let xs = x.to_i64().to_u64()
+    let ys = y.to_i64().to_u64()
+    let zs = z.to_i64().to_u64()
+    let s = lcg_next(lcg_next(lcg_next(lcg_next(lcg_next(lcg_next(seed, xs), ys), zs), xs), ys), zs)
+    let mx = fiddle_of(s)
+    s = lcg_next(s, seed)
+    let my = fiddle_of(s)
+    s = lcg_next(s, seed)
+    [mx, my, fiddle_of(s)]
+}
+
+@inline
+fn fiddle_of(seed: u64) -> f64 { (((seed.to_i64() >> 24) & 1023).to_f64() / 1024.0 - 0.5) * 0.9 }
+
+/// The place in the worker's cache of a chunk's quarter biomes, worked out if they aren't there.
+fn WorldGen.quart_biomes(g: WorldGen, mut w: GenWorker, x: i32, z: i32, min_y: i32, height: i32) -> u64 fails { Thrown } {
+    let slot = ((x & (NEAR_CHUNKS - 1)) * NEAR_CHUNKS + (z & (NEAR_CHUNKS - 1))).to_u64()
+    let q: view QuartBiomes = w.biomes.chunks[slot]
+    if q.height == height && q.x == x && q.z == z && q.min_y == min_y { return slot }
+    let made = std.mem.take(mut w.biomes.chunks[slot].biomes)
+    w.cx.clear()
+    w.biomes.chunks[slot].height = 0
+    g.source.fill(g.climate, g.program, mut w.cx, mut w.last, x, z, min_y, height, mut made)?
+    w.biomes.chunks[slot] = QuartBiomes { x: x, z: z, min_y: min_y, height: height, biomes: made }
+    slot
+}
+
+/// A chunk's quarter biomes, y, then z, then x fastest, for `GenWorker.give_quarts` of another worker.
+pub fn WorldGen.make_quarts(g: WorldGen, mut w: GenWorker, x: i32, z: i32, min_y: i32, height: i32) -> Vec<u16> fails { Thrown } {
+    let slot = g.quart_biomes(mut w, x, z, min_y, height)?
+    w.biomes.chunks[slot].biomes.clone()
+}
+
+/// Hands a worker the quarter biomes `make_quarts` made, so that `fill_biomes` of a chunk beside
+/// them needn't work them out again.
+pub fn GenWorker.give_quarts(mut w: GenWorker, x: i32, z: i32, min_y: i32, height: i32, quarts: [u16]) {
+    if quarts.len() != (height * 4).to_u64() { return }
+    let slot = ((x & (NEAR_CHUNKS - 1)) * NEAR_CHUNKS + (z & (NEAR_CHUNKS - 1))).to_u64()
+    let q: view QuartBiomes = w.biomes.chunks[slot]
+    if q.height == height && q.x == x && q.z == z && q.min_y == min_y { return }
+    let buffer = std.mem.take(mut w.biomes.chunks[slot].biomes)
+    buffer.clear()
+    buffer.append_copy(quarts.to_vec())
+    w.biomes.chunks[slot] = QuartBiomes { x: x, z: z, min_y: min_y, height: height, biomes: buffer }
+}
+
+/// `ChunkGenerator.createNoiseBiomes` and `createBiomes`: fills in the chunk's biomes, by quarter and by block.
+@overflow(wrap)
+pub fn WorldGen.fill_biomes(g: WorldGen, mut w: GenWorker, mut c: GenChunk) fails { Thrown } {
+    let layers = c.height / 4 + 2
+    let size = (QUART_SIZE * QUART_SIZE * layers).to_u64()
+    w.biomes.layers = layers
+    if w.biomes.quarts.len() != size {
+        w.biomes.quarts = Vec.filled(size, 0u16)
+        w.biomes.moved = Vec.filled(size, [0.0, 0.0, 0.0])
+        w.biomes.known = Vec.filled(size, false)
+    } else {
+        std.slice.fill(mut w.biomes.known, false)
+    }
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            let slot = g.quart_biomes(mut w, c.x + dx, c.z + dz, c.min_y, c.height)?
+            w.biomes.take_quarts(slot, dx, dz)
+        }
+    }
+    let own = g.quart_biomes(mut w, c.x, c.z, c.min_y, c.height)?
+    copy_biomes(mut c.quarts, w.biomes.chunks[own].biomes)
+    for section in 0..c.height / 16 { g.fill_section_biomes(mut w.biomes, mut c, section)? }
+}
+
+fn copy_biomes(mut to: Vec<u16>, from: Vec<u16>) {
+    to.clear()
+    to.append_copy(from)
+}
+
+/// Copies what the 6 by 6 columns need of the chunk `dx`, `dz` away. Above and below the level are
+/// its top and bottom quarters.
+fn BiomeScratch.take_quarts(mut s: BiomeScratch, slot: u64, dx: i32, dz: i32) {
+    let layers = s.layers
+    for x in 0..QUART_SIZE {
+        if (x + 3) / 4 - 1 != dx { continue }
+        for z in 0..QUART_SIZE {
+            if (z + 3) / 4 - 1 != dz { continue }
+            let to = (x * QUART_SIZE + z) * layers
+            let from = ((((z + 3) & 3) << 2) | ((x + 3) & 3)).to_u64()
+            for y in 0..layers {
+                let at = if y == 0 { 0 } else if y > layers - 2 { layers - 3 } else { y - 1 }
+                s.quarts[(to + y).to_u64()] = s.chunks[slot].biomes[(at.to_u64() << 4) | from]
+            }
+        }
+    }
+}
+
+@inline
+fn BiomeScratch.quart(s: BiomeScratch, x: i32, y: i32, z: i32) -> u16 { s.quarts[((x * QUART_SIZE + z) * s.layers + y).to_u64()] }
+
+/// `CachedChunkBiomeResolver.fillSection`.
+fn WorldGen.fill_section_biomes(g: WorldGen, mut s: BiomeScratch, mut c: GenChunk, section: i32) fails { Thrown } {
+    let at = section.to_u64()
+    let low = section * 4
+    let first = s.quart(1, low + 1, 1)
+    let several = false
+    for x in 0..QUART_SIZE {
+        for z in 0..QUART_SIZE {
+            for y in 0..QUART_SIZE { several = several || s.quart(x, low + y, z) != first }
+        }
+    }
+    if !several {
+        c.biomes[at].all = first
+        return
+    }
+    c.biomes[at].all = NO_BIOME
+    if c.biomes[at].blocks.len() == 0 { c.biomes[at].blocks = Vec.filled(4096, 0u16) }
+    for qx in 0i32..5 {
+        for qz in 0i32..5 {
+            for qy in 0i32..5 {
+                let one = s.quart(qx, low + qy, qz)
+                let uniform = true
+                for i in 1i32..8 { uniform = uniform && s.quart(qx + (i >> 2), low + qy + ((i >> 1) & 1), qz + (i & 1)) == one }
+                g.fill_cell_biomes(mut s, mut c, section, qx, qy, qz, uniform, one)?
+            }
+        }
+    }
+}
+
+@inline
+fn cell_start(quart: i32) -> i32 { if quart == 0 { 0 } else { quart * 4 - 2 } }
+
+@inline
+fn cell_end(quart: i32) -> i32 { if quart == 4 { 16 } else { quart * 4 + 2 } }
+
+/// One of a section's cells, the blocks nearest to eight quarters.
+fn WorldGen.fill_cell_biomes(g: WorldGen, mut s: BiomeScratch, mut c: GenChunk, section: i32, qx: i32, qy: i32, qz: i32, uniform: bool, one: u16) fails { Thrown } {
+    if !uniform { g.move_quarts(mut s, c, qx, section * 4 + qy, qz)? }
+    s.cell.fill(mut c.biomes[section.to_u64()].blocks, qx, qy, qz, uniform, one)
+}
+
+/// Writes a cell's blocks: all `one`, or each the biome of the quarter nearest to it.
+fn NearQuarts.fill(q: NearQuarts, mut blocks: [u16], qx: i32, qy: i32, qz: i32, uniform: bool, one: u16) {
+    let from_x = cell_start(qx)
+    let to_x = cell_end(qx)
+    for y in cell_start(qy)..cell_end(qy) {
+        for z in cell_start(qz)..cell_end(qz) {
+            let row = (y << 8 | z << 4).to_u64()
+            if uniform {
+                for x in from_x.to_u64()..to_x.to_u64() { blocks[row + x] = one }
+                continue
+            }
+            let four = q.zoomed((y + 2) & 3, (z + 2) & 3)
+            for x in from_x..to_x { blocks[row + x.to_u64()] = four[((x + 2) & 3).to_u64()].to_u16() }
+        }
+    }
+}
+
+/// Works out how far the eight quarters around a cell are moved, those not known yet.
+@overflow(wrap)
+fn WorldGen.move_quarts(g: WorldGen, mut s: BiomeScratch, c: GenChunk, qx: i32, qy: i32, qz: i32) fails { Thrown } {
+    let min_x = (c.x << 2) - 1
+    let min_y = (c.min_y >> 2) - 1
+    let min_z = (c.z << 2) - 1
+    // At the edge of what an `int` holds vanilla's subtraction of 2 wraps, and it looks outside its table.
+    let from_x = if qx == 0 { (((c.x << 4) - 2) >> 2) - min_x } else { qx }
+    let from_z = if qz == 0 { (((c.z << 4) - 2) >> 2) - min_z } else { qz }
+    if from_x != qx || from_z != qz {
+        let index = ((from_x * QUART_SIZE + from_z) * s.layers + qy) * 3
+        fail Thrown { exception: "CompletionException", message: "java.lang.ArrayIndexOutOfBoundsException: Index $index out of bounds for length ${s.quarts.len() * 3}" }
+    }
+    for i in 0i32..8 {
+        let x = qx + (i >> 2)
+        let y = qy + ((i >> 1) & 1)
+        let z = qz + (i & 1)
+        let at = ((x * QUART_SIZE + z) * s.layers + y).to_u64()
+        if !s.known[at] {
+            s.moved[at] = quart_moved(g.zoom_seed, min_x + x, min_y + y, min_z + z)
+            s.known[at] = true
+        }
+    }
+    s.near_quarts(qx, qy, qz)
+}
+
+/// The eight quarters about a cell: how far, squared, each is along each axis from each of the
+/// cell's four places on it, by quarter and then by place.
+struct NearQuarts {
+    x: [f64; 32]
+    y: [f64; 32]
+    z: [f64; 32]
+    biomes: [f64; 8]
+}
+
+fn NearQuarts.none() -> NearQuarts { NearQuarts { x: [0.0; 32], y: [0.0; 32], z: [0.0; 32], biomes: [0.0; 8] } }
+
+fn BiomeScratch.near_quarts(mut s: BiomeScratch, qx: i32, qy: i32, qz: i32) {
+    for i in 0i32..8 {
+        let x = i >> 2
+        let y = (i >> 1) & 1
+        let z = i & 1
+        let at = (((qx + x) * QUART_SIZE + qz + z) * s.layers + qy + y).to_u64()
+        let m = s.moved[at]
+        s.cell.biomes[i.to_u64()] = s.quarts[at].to_f64()
+        for k in 0i32..4 {
+            let part = k.to_f64() / 4.0
+            let dx = part - x.to_f64() + m[0]
+            let dy = part - y.to_f64() + m[1]
+            let dz = part - z.to_f64() + m[2]
+            let place = (i * 4 + k).to_u64()
+            s.cell.x[place] = dx * dx
+            s.cell.y[place] = dy * dy
+            s.cell.z[place] = dz * dz
+        }
+    }
+}
+
+/// `getBiome` for the four places along x of a row in the cell: the biome of the quarter nearest to
+/// each, the first of those as near.
+@inline
+fn NearQuarts.zoomed(q: NearQuarts, in_y: i32, in_z: i32) -> [f64; 4] {
+    let y = in_y.to_u64()
+    let z = in_z.to_u64()
+    let least = std.simd.f64x4.splat(1.0e300)
+    let biomes = std.simd.f64x4.splat(0.0)
+    for i in 0..8 {
+        // Vanilla adds them in this order, x first.
+        let away = std.simd.f64x4.load_slice(q.x, i * 4) + std.simd.f64x4.splat(q.y[i * 4 + y]) + std.simd.f64x4.splat(q.z[i * 4 + z])
+        let nearer = least > away
+        least = std.simd.f64x4.select(nearer, away, least)
+        biomes = std.simd.f64x4.select(nearer, std.simd.f64x4.splat(q.biomes[i]), biomes)
+    }
+    let out: [f64; 4] = [0.0; 4]
+    std.simd.f64x4.store_slice(biomes, mut out, 0)
+    out
+}
+
+/// `ChunkAccess.getBiome`: the biome of a block of the chunk, of its lowest or highest if it's outside.
+@inline
+pub fn GenChunk.biome_at(c: GenChunk, x: i32, y: i32, z: i32) -> u16 {
+    let at = y - c.min_y
+    if at < 0 { at = 0 }
+    if at >= c.height { at = c.height - 1 }
+    let s: view SectionBiomes = c.biomes[(at >> 4).to_u64()]
+    if s.all != NO_BIOME { s.all } else { s.blocks[((at & 15) << 8 | z << 4 | x).to_u64()] }
+}

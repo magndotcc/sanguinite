@@ -1,0 +1,621 @@
+// Reading JSON with the shapes of a schema, as vanilla's codecs read it: what was read, every
+// error in vanilla's words and order, and the entries and tags of other registries it names.
+// Ported from Calcite (MIT) registry/codec.calx.
+namespace mcpack
+
+// Error messages don't grow past this, though each level a file nests may repeat what is in it.
+const MAX_ERROR: u64 = 1_048_576
+
+/// What reading gave: a value, an error, or an error with what could still be read.
+struct Got {
+    value: Option<mcnbt.Tag>
+    error: Option<str>
+    // Whether vanilla throws the error, which ends the read at once.
+    thrown: bool = false
+}
+
+fn Got.ok(move t: mcnbt.Tag) -> Got { Got { value: .Some(t), error: .None } }
+fn Got.bad(move why: str) -> Got { Got { value: .None, error: .Some(why) } }
+fn Got.is_ok(g: Got) -> bool { g.error is .None }
+
+fn cut(mut text: str) {
+    if text.len() <= MAX_ERROR { return }
+    let at = MAX_ERROR
+    while at > 0 && (text.byte(at) & 0xC0) == 0x80 { at -= 1 }
+    text = "${text[..at]}..."
+}
+
+// `first; second`.
+fn joined(move first: Option<str>, move second: Option<str>) -> Option<str> {
+    let .Some(a) = move first else { return second }
+    let .Some(b) = move second else { return .Some(a) }
+    if a.len() < MAX_ERROR {
+        a.push("; ")
+        a.push(b)
+        cut(mut a)
+    }
+    .Some(a)
+}
+
+/// Where a registry's entries come from.
+@derive(Copy, Eq)
+enum Class {
+    // From the packs being loaded: what is named is only looked up when all of it is there.
+    Loading
+    // Built into the game: the registry's place in the data set.
+    BuiltIn(u16)
+    // Loaded before: the names are in `Codecs.names`.
+    Frozen
+    // Loaded after the world's, which can't name its entries.
+    Reloadable
+    Unknown
+}
+
+/// What the entries that were read name, by the registry's place in the schema, and what vanilla
+/// logs on the way.
+struct Refs {
+    values: Vec<(u32, str)>
+    tags: Vec<(u32, str)>
+    logged: Vec<str>
+    items: mcslot.Registries
+    // Whether `items` is complete, so that a name it lacks is an error at once.
+    whole: bool
+    // Whether what is read was NBT, whose booleans are numbers.
+    nbt: bool = false
+}
+
+/// The codecs and what they look names up in.
+struct Codecs {
+    schema: Schema
+    classes: Vec<Class>
+    // The tags of each built-in registry the schema names.
+    tags: Vec<mccoll.HashSet<Id>>
+    // The entries of each registry that was loaded before, by the registry's place in the schema.
+    names: Vec<mccoll.HashSet<Id>>
+    data: view mcdata.Dataset
+}
+
+// Vanilla's words for a value of the wrong kind, which differ between JSON and NBT.
+fn not_map(v: mctext.Json, nbt: bool) -> str { if nbt { "Not a map: ${snbt_text(v)}" } else { "Not a JSON object: ${json_text(v)}" } }
+fn not_string(v: mctext.Json, nbt: bool) -> str { if nbt { "Not a string" } else { "Not a string: ${json_text(v)}" } }
+fn not_number(v: mctext.Json, nbt: bool) -> str { if nbt { "Not a number" } else { "Not a number: ${json_text(v)}" } }
+fn not_list(v: mctext.Json, nbt: bool) -> str { if nbt { "Not a list: ${snbt_text(v)}" } else { "Not a json array: ${json_text(v)}" } }
+fn shown_value(v: mctext.Json, nbt: bool) -> str { if nbt { snbt_text(v) } else { json_text(v) } }
+
+// Whether two values are the same to the bit; a compound's order doesn't count.
+fn same(a: mcnbt.Tag, b: mcnbt.Tag) -> bool {
+    match a {
+        .Float(x) => match b { .Float(y) => x.to_bits() == y.to_bits(), _ => false },
+        .Double(x) => match b { .Double(y) => x.to_bits() == y.to_bits(), _ => false },
+        .List(x) => match b {
+            .List(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+                true
+            },
+            _ => false,
+        },
+        .Compound(x) => match b {
+            .Compound(y) => {
+                if x.len() != y.len() { return false }
+                for e in x.entries() {
+                    let .Some(w) = y.get(e.key) else { return false }
+                    if !same(e.value, w) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .String(x) => match b { .String(y) => x == y, _ => false },
+        .Byte(x) => match b { .Byte(y) => x == y, _ => false },
+        .Short(x) => match b { .Short(y) => x == y, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Long(x) => match b { .Long(y) => x == y, _ => false },
+        .ByteArray(x) => match b { .ByteArray(y) => x == y, _ => false },
+        .LongArray(x) => match b { .LongArray(y) => x == y, _ => false },
+        .IntArray(x) => match b { .IntArray(y) => x == y, _ => false },
+        .End => b is .End,
+    }
+}
+
+fn Codecs.read(c: Codecs, mut refs: Refs, at: u32, v: mctext.Json) -> Got {
+    match c.schema.shapes[at.to_u64()] {
+        .Alias(next) => c.read(mut refs, next, v),
+        .Pending => Got.bad("nothing describes this"),
+        .Bool => match v {
+            .Bool(b) => Got.ok(.Byte(if b { 1 } else { 0 })),
+            .Number(t) => if refs.nbt { Got.ok(.Byte(if (nbt_int(t) ?? 0) % 256 == 0 { 0 } else { 1 })) } else { Got.bad("Not a boolean: ${json_text(v)}") },
+            _ => Got.bad(if refs.nbt { "Not a number" } else { "Not a boolean: ${json_text(v)}" }),
+        },
+        .Str => match v { .Str(s) => Got.ok(.String(s.clone())), _ => Got.bad(not_string(v, refs.nbt)) },
+        .Ident => match v {
+            .Str(s) => match Id.parse(s) { .Ok(id) => Got.ok(.String(id.text())), .Err(e) => Got.bad(e) },
+            _ => Got.bad(not_string(v, refs.nbt)),
+        },
+        .Int(r) => read_int(r, v, refs.nbt),
+        .Long => match v {
+            .Number(t) => match (if refs.nbt { nbt_long(t) } else { mcanvil.long_value(t) }) { .Some(n) => Got.ok(.Long(n)), .None => Got.bad(not_number(v, refs.nbt)) },
+            _ => Got.bad(not_number(v, refs.nbt)),
+        },
+        .Float(r) => read_float(r, v, refs.nbt),
+        .Double(r) => read_double(r, v, refs.nbt),
+        .Names(names) => match v {
+            .Str(s) => if names.contains(s) { Got.ok(.String(s.clone())) } else { Got.bad("Unknown element name: $s") },
+            _ => Got.bad(not_string(v, refs.nbt)),
+        },
+        .List { of, least, most } => c.read_list(mut refs, of, least, most, v),
+        .Record(_) | .Dispatch(_) | .Chain { .. } => {
+            let out = mcnbt.Compound.new()
+            let g = c.read_into(mut refs, at, v, mut out)
+            if !g.thrown && g.value.is_some() { g.value = .Some(.Compound(out)) }
+            g
+        },
+        .Pick(k) => c.read_pick(mut refs, k, v),
+        .MapOf { key, value, strict, .. } => if strict { c.read_strict_map(mut refs, key, value, v) } else { c.read_map(mut refs, at, key, value, v) },
+        .Either { first, second } => {
+            let a = c.read(mut refs, first, v)
+            if a.is_ok() || a.thrown { return a }
+            let b = c.read(mut refs, second, v)
+            either(move a, move b)
+        },
+        .Compact(of) => {
+            let a = compact(c.read_list(mut refs, of, 0, 2147483647, v))
+            if a.is_ok() || a.thrown { return a }
+            let b = c.read(mut refs, of, v)
+            either(move a, move b)
+        },
+        .Xor { first, second } => c.read_xor(mut refs, first, second, v),
+        .Holder { registry, inline, way } => c.read_holder(mut refs, registry, inline, way, v),
+        .Holders { registry, inline, list_only, each } => c.read_holders(mut refs, registry, inline, list_only, each, v),
+        .Check { of, check, with } => {
+            let g = c.read(mut refs, of, v)
+            if g.thrown { return g }
+            let .Some(t) = g.value.take() else { return g }
+            c.then(move g.error, check, move t, with)
+        },
+        .Promote { of, prefix } => {
+            let g = c.read(mut refs, of, v)
+            if g.error is .Some(e) {
+                refs.logged.push("$prefix$e")
+                if g.value.is_some() { g.error = .None }
+            }
+            g
+        },
+        .Hand { reader, with } => c.by_hand(mut refs, reader, with, v),
+    }
+}
+
+// Hands a value to a check, `before` being the error it was read with.
+fn Codecs.then(c: Codecs, move before: Option<str>, check: str, move t: mcnbt.Tag, with: mcnbt.Tag) -> Got {
+    let g = c.check(check, move t, with)
+    if !g.thrown { g.error = joined(move before, g.error.take()) }
+    g
+}
+
+fn read_int(r: WholeRange, v: mctext.Json, nbt: bool) -> Got {
+    let n = match v {
+        .Number(t) => (if nbt { nbt_int(t) } else { mcanvil.int_value(t) }) ?? return Got.bad(not_number(v, nbt)),
+        _ => return Got.bad(not_number(v, nbt)),
+    }
+    if n.to_i64() < r.low || n.to_i64() > r.high { return Got.bad("${r.before}$n${r.after}") }
+    Got.ok(.Int(n))
+}
+
+fn outside(r: Range, v: f64, least: f64) -> bool {
+    if r.before.is_empty() { return false }
+    // As Java orders them: `-0.0` below `0.0` and NaN above everything.
+    let low = java_order(v, least)
+    low is .Less || (r.above && low is .Equal) || java_order(v, r.high) is .Greater
+}
+
+fn read_float(r: Range, v: mctext.Json, nbt: bool) -> Got {
+    let n = match v {
+        .Number(t) => std.num.parse_f32(if nbt { nbt_digits(t) } else { t.clone() }) ?? return Got.bad(not_number(v, nbt)),
+        _ => return Got.bad(not_number(v, nbt)),
+    }
+    if outside(r, n.to_f64(), r.low.to_f32().to_f64()) { return Got.bad("${r.before}${mctext.java_f32_text(n)}${r.after}") }
+    Got.ok(.Float(n))
+}
+
+fn read_double(r: Range, v: mctext.Json, nbt: bool) -> Got {
+    let n = match v {
+        .Number(t) => std.num.parse_f64(if nbt { nbt_digits(t) } else { t.clone() }) ?? return Got.bad(not_number(v, nbt)),
+        _ => return Got.bad(not_number(v, nbt)),
+    }
+    if outside(r, n, r.low) { return Got.bad("${r.before}${mctext.java_f64_text(n)}${r.after}") }
+    Got.ok(.Double(n))
+}
+
+// `Codec.either`, once the first has failed.
+fn either(move a: Got, move b: Got) -> Got {
+    if b.is_ok() || b.thrown { return b }
+    if a.value.is_some() { return a }
+    if b.value.is_some() { return b }
+    let why = "Failed to parse either. First: ${a.error ?? ""}; Second: ${b.error ?? ""}"
+    cut(mut why)
+    Got.bad(why)
+}
+
+// A list of one as its only value, as `compactListCodec` writes it.
+fn compact(move g: Got) -> Got {
+    if g.value is .Some(t) {
+        if t is .List(items) {
+            if items.len() == 1 {
+                let only = items[0].clone()
+                g.value = .Some(only)
+            }
+        }
+    }
+    g
+}
+
+fn Codecs.read_xor(c: Codecs, mut refs: Refs, first: u32, second: u32, v: mctext.Json) -> Got {
+    let a = c.read(mut refs, first, v)
+    if a.thrown { return a }
+    let b = c.read(mut refs, second, v)
+    if b.thrown { return b }
+    if a.is_ok() && b.is_ok() {
+        let left = a.value.take() ?? mcnbt.Tag.End
+        let right = b.value.take() ?? mcnbt.Tag.End
+        let both = "first: ${left.to_snbt()} second: ${right.to_snbt()}"
+        return Got { value: .Some(left), error: .Some("Both alternatives read successfully, can not pick the correct one; $both") }
+    }
+    if a.is_ok() { return a }
+    if b.is_ok() { return b }
+    // `apply2` puts the second's error first, and has a value only where both have.
+    let value: Option<mcnbt.Tag> = if a.value.is_some() { b.value.take() } else { .None }
+    Got { value, error: joined(b.error.take(), a.error.take()) }
+}
+
+fn Codecs.read_list(c: Codecs, mut refs: Refs, of: u32, least: u64, most: u64, v: mctext.Json) -> Got {
+    let .Array(items) = v else { return Got.bad(not_list(v, refs.nbt)) }
+    let out: Vec<mcnbt.Tag> = []
+    let error: Option<str> = .None
+    for item in items {
+        if out.len() >= most { break }
+        let g = c.read(mut refs, of, item)
+        if g.thrown { return g }
+        if g.error.is_some() { error = joined(g.error.take(), error.take()) }
+        if g.value.take() is .Some(t) { out.push(t) }
+    }
+    if out.len() < least { return Got.bad("List is too short: ${out.len()}, expected range [$least-$most]") }
+    if items.len() > most { error = .Some("List is too long: ${items.len()}, expected range [$least-$most]") }
+    Got { value: .Some(.List(out)), error }
+}
+
+// Reads the fields of a record, or of the kind a dispatch picks, into `out`. The value it gives
+// says only whether there is one.
+fn Codecs.read_into(c: Codecs, mut refs: Refs, at: u32, v: mctext.Json, mut out: mcnbt.Compound) -> Got {
+    match c.schema.shapes[at.to_u64()] {
+        .Alias(next) => return c.read_into(mut refs, next, v, mut out),
+        .Hand { reader, with } => {
+            let g = c.by_hand(mut refs, reader, with, v)
+            if g.value.take() is .Some(t) {
+                if t is .Compound(m) { for e in m.entries() { out.put(e.key, e.value.clone()) } }
+                g.value = .Some(.End)
+            }
+            return g
+        },
+        .Check { of, check, with } => {
+            let mine = mcnbt.Compound.new()
+            let g = c.read_into(mut refs, of, v, mut mine)
+            if g.thrown || g.value.is_none() { return g }
+            let next = c.then(g.error.take(), check, .Compound(mine), with)
+            if next.value.take() is .Some(t) {
+                if t is .Compound(m) { for e in m.entries() { out.put(e.key, e.value.clone()) } }
+                next.value = .Some(.End)
+            }
+            return next
+        },
+        .Either { first, second } => {
+            // `Codec.mapEither`, which says what is wrong with both, the second's first.
+            let a = c.read_apart(mut refs, first, v)
+            if !a.is_ok() && !a.thrown {
+                let b = c.read_apart(mut refs, second, v)
+                if !b.is_ok() && !b.thrown {
+                    b.error = joined(b.error.take(), a.error.take())
+                    if a.value.is_none() { b.value = .None }
+                }
+                a = b
+            }
+            if a.value.take() is .Some(t) {
+                if t is .Compound(m) { for e in m.entries() { out.put(e.key, e.value.clone()) } }
+                a.value = .Some(.End)
+            }
+            return a
+        },
+        .Chain { first, second } => {
+            let a = c.read_into(mut refs, first, v, mut out)
+            if a.thrown || a.value.is_none() { return a }
+            let b = c.read_into(mut refs, second, v, mut out)
+            if !b.thrown { b.error = joined(a.error.take(), b.error.take()) }
+            return b
+        },
+        _ => {},
+    }
+    if !(v is .Object(_)) { return Got.bad(not_map(v, refs.nbt)) }
+    match c.schema.shapes[at.to_u64()] {
+        .Record(fields) => c.read_fields(mut refs, fields, v, mut out),
+        .Dispatch(k) => c.read_kind(mut refs, k, v, mut out),
+        _ => Got.bad("not a record"),
+    }
+}
+
+// The fields of a record in a compound of their own.
+fn Codecs.read_apart(c: Codecs, mut refs: Refs, at: u32, v: mctext.Json) -> Got {
+    let mine = mcnbt.Compound.new()
+    let g = c.read_into(mut refs, at, v, mut mine)
+    if g.value.is_some() { g.value = .Some(.Compound(mine)) }
+    g
+}
+
+fn Codecs.read_fields(c: Codecs, mut refs: Refs, fields: Vec<Field>, v: mctext.Json, mut out: mcnbt.Compound) -> Got {
+    let error: Option<str> = .None
+    // A record has a partial value when every field that must be there has one.
+    let whole = true
+    for f in fields {
+        if f.need is .Inline {
+            let g = c.read_into(mut refs, f.of, v, mut out)
+            if g.thrown { return g }
+            if g.value.is_none() { whole = false }
+            if g.error.is_some() { error = joined(g.error.take(), error.take()) }
+            continue
+        }
+        let .Some(given) = member(v, f.name) else {
+            match f.need {
+                .Required => {
+                    error = joined(.Some("No key ${f.name} in MapLike[${shown_value(v, refs.nbt)}]"), error.take())
+                    whole = false
+                },
+                .Always(d) => out.put(f.name, d.clone()),
+                .Sure(d) => out.put(f.name, d.clone()),
+                _ => {},
+            }
+            continue
+        }
+        let g = c.read(mut refs, f.of, given)
+        if g.thrown { return g }
+        let lenient = f.need is .Loose || f.need is .Lenient(_)
+        if lenient && !g.is_ok() { continue }
+        if f.need is .Sure(d) { if !g.is_ok() { out.put(f.name, d.clone()); continue } }
+        if g.error.is_some() { error = joined(g.error.take(), error.take()) }
+        let .Some(t) = g.value.take() else {
+            match f.need {
+                .Required => whole = false,
+                .Always(d) => out.put(f.name, d.clone()),
+                _ => {},
+            }
+            continue
+        }
+        let plain = match f.need {
+            .Default(d) => same(t, d),
+            .Lenient(d) => same(t, d),
+            _ => false,
+        }
+        if !plain { out.put(f.name, t) }
+    }
+    Got { value: if whole { .Some(.End) } else { .None }, error }
+}
+
+fn Kinds.of(k: Kinds, name: str) -> Option<u32> {
+    for x in k.kinds { if x.name == name { return .Some(x.of) } }
+    k.rest
+}
+
+fn Codecs.read_kind(c: Codecs, mut refs: Refs, k: Kinds, v: mctext.Json, mut out: mcnbt.Compound) -> Got {
+    let name = k.default.clone()
+    // An optional kind that doesn't read still has its default, and the fields are read as that one's.
+    let before: Option<str> = .None
+    match member(v, k.key) {
+        .Some(given) => {
+            let g = c.read(mut refs, k.by, given)
+            if g.thrown { return g }
+            if g.error.take() is .Some(e) {
+                if name.is_empty() { return Got.bad(e) }
+                before = .Some(e)
+            } else {
+                name = text_of(g.value ?? mcnbt.Tag.End)
+            }
+        },
+        .None => if !k.inside.is_empty() {
+            return Got.bad("Missing \"${k.key}\" in: MapLike[${shown_value(v, refs.nbt)}]")
+        } else if name.is_empty() { return Got.bad("No key ${k.key} in MapLike[${shown_value(v, refs.nbt)}]") },
+    }
+    let .Some(of) = k.of(name) else { return Got.bad("no codec for the kind $name") }
+    if !k.inside.is_empty() {
+        let g = c.read(mut refs, of, match member(v, k.inside) { .Some(x) => x.to_owned(), .None => .Object([]) })
+        out.put(k.key, .String(name))
+        if g.value.take() is .Some(t) {
+            if count_in(t) > 0 || !(t is .Compound(_)) { out.put(k.inside, t) }
+            g.value = .Some(.End)
+        }
+        return g
+    }
+    let g = c.read_into(mut refs, of, v, mut out)
+    if name != k.default { out.put(k.key, .String(name)) }
+    if !g.thrown && before.is_some() { g.error = joined(before.take(), g.error.take()) }
+    g
+}
+
+fn text_of(t: mcnbt.Tag) -> str { match t { .String(s) => s.clone(), _ => "" } }
+
+// What vanilla's maps keep of the entries that failed, for their message.
+struct Failed {
+    error: Option<str>
+    members: Vec<mctext.JsonMember>
+}
+
+fn Failed.add(mut f: Failed, move why: str, m: mctext.JsonMember) {
+    f.members.push(m.clone())
+    f.error = joined(.Some(why), f.error.take())
+}
+
+fn Failed.done(move f: Failed, move out: mcnbt.Compound, nbt: bool) -> Got {
+    let .Some(e) = f.error.take() else { return Got.ok(.Compound(out)) }
+    if e.len() < MAX_ERROR {
+        e.push(" missed input: ")
+        e.push(shown_value(.Object(f.members), nbt))
+        cut(mut e)
+    }
+    Got { value: .Some(.Compound(out)), error: .Some(e) }
+}
+
+// `DispatchedMapCodec`: a key that doesn't read is said twice, as its value fails with its error.
+fn Codecs.read_pick(c: Codecs, mut refs: Refs, k: Kinds, v: mctext.Json) -> Got {
+    let .Object(members) = v else { return Got.bad(not_map(v, refs.nbt)) }
+    let out = mcnbt.Compound.new()
+    let failed = Failed { error: .None, members: [] }
+    for m in members {
+        let key = c.read(mut refs, k.by, .Str(m.key.clone()))
+        if key.thrown { return key }
+        if key.error is .Some(e) {
+            failed.add("$e; $e", m)
+            continue
+        }
+        let name = text_of(key.value ?? mcnbt.Tag.End)
+        let .Some(of) = k.of(name) else { return Got.bad("no codec for the key $name") }
+        let g = c.read(mut refs, of, m.value)
+        if g.thrown { return g }
+        if g.value.take() is .Some(t) {
+            if out.contains(name) {
+                failed.add("Duplicate entry for key: '$name'", m)
+                continue
+            }
+            out.put(name, t)
+        }
+        if g.error.take() is .Some(e) { failed.add(e, m) }
+    }
+    failed.done(out, refs.nbt)
+}
+
+// `BaseMapCodec`.
+fn Codecs.read_map(c: Codecs, mut refs: Refs, at: u32, key_shape: u32, value_shape: u32, v: mctext.Json) -> Got {
+    let .Object(members) = v else { return Got.bad(not_map(v, refs.nbt)) }
+    let out = mcnbt.Compound.new()
+    let failed = Failed { error: .None, members: [] }
+    for m in members {
+        let key = c.read(mut refs, key_shape, .Str(m.key.clone()))
+        if key.thrown { return key }
+        let g = c.read(mut refs, value_shape, m.value)
+        if g.thrown { return g }
+        let error = joined(g.error.take(), key.error.take())
+        if key.value.take() is .Some(k) {
+            let name = text_of(k)
+            if g.value.take() is .Some(t) {
+                if out.contains(name) {
+                    failed.add("Duplicate entry for key: '${c.shown_key(at, name)}'", m)
+                    continue
+                }
+                out.put(name, t)
+            }
+        }
+        if error is .Some(e) { failed.add(e.clone(), m) }
+    }
+    failed.done(out, refs.nbt)
+}
+
+// `ExtraCodecs.StrictUnboundedMapCodec`: nothing is kept once an entry doesn't read.
+fn Codecs.read_strict_map(c: Codecs, mut refs: Refs, key_shape: u32, value_shape: u32, v: mctext.Json) -> Got {
+    let .Object(members) = v else { return Got.bad(not_map(v, refs.nbt)) }
+    let out = mcnbt.Compound.new()
+    for m in members {
+        let key = c.read(mut refs, key_shape, .Str(m.key.clone()))
+        if key.thrown { return key }
+        let g = c.read(mut refs, value_shape, m.value)
+        if g.thrown { return g }
+        let named = key.is_ok()
+        if joined(g.error.take(), key.error.take()) is .Some(e) { return Got.bad(if named { "Map entry '${m.key}' : $e" } else { e.clone() }) }
+        out.put(text_of(key.value ?? mcnbt.Tag.End), g.value ?? mcnbt.Tag.End)
+    }
+    Got.ok(.Compound(out))
+}
+
+// A map's key as the `toString` of what vanilla makes of it shows it.
+fn Codecs.shown_key(c: Codecs, at: u32, name: str) -> str {
+    match c.schema.shapes[at.to_u64()] {
+        .MapOf { before, after, upper, dotted, .. } => {
+            let shown = name.clone()
+            if upper { shown = in_capitals(shown) }
+            if dotted { shown = shown.replace(":", ".").replace("/", ".") }
+            "$before$shown$after"
+        },
+        _ => name.clone(),
+    }
+}
+
+fn unknown_entry(way: Way, registry: str, id: str) -> Got {
+    Got.bad(if way == .Name { "Unknown registry key in ResourceKey[minecraft:root / $registry]: $id" } else { "Failed to get element $id from registry $registry" })
+}
+
+fn Codecs.read_holder(c: Codecs, mut refs: Refs, registry: u32, inline: Option<u32>, way: Way, v: mctext.Json) -> Got {
+    let id = match v {
+        .Str(s) => match Id.parse(s) {
+            .Ok(id) => id.text(),
+            .Err(e) => {
+                if way != .File { return Got.bad(e) }
+                let .Some(of) = inline else { return Got.bad("Inline definitions not allowed here") }
+                return c.read(mut refs, of, v)
+            },
+        },
+        _ => {
+            if way != .File { return Got.bad(not_string(v, refs.nbt)) }
+            let .Some(of) = inline else { return Got.bad("Inline definitions not allowed here") }
+            return c.read(mut refs, of, v)
+        },
+    }
+    let name: view str = c.schema.registries[registry.to_u64()]
+    match c.classes[registry.to_u64()] {
+        .Loading => refs.values.push((registry, id.clone())),
+        .Reloadable => return Got.bad(if way == .File { "Registry does not exist: $name" } else { "Can't access registry $name" }),
+        .BuiltIn(r) => if mcdata.registry_find_entry(c.data, r, id) is .None { return unknown_entry(way, name, id) },
+        .Frozen => if !c.names[registry.to_u64()].contains(Id.from_full(id)) { return unknown_entry(way, name, id) },
+        .Unknown => return Got.bad(if way == .File { "Registry does not exist: $name" } else { "Can't access registry $name" }),
+    }
+    Got.ok(.String(id))
+}
+
+// `HolderSetCodec`: a tag, else a list of entries, else one alone.
+fn Codecs.read_holders(c: Codecs, mut refs: Refs, registry: u32, inline: Option<u32>, list_only: bool, each: Option<u32>, v: mctext.Json) -> Got {
+    let tag = match v {
+        .Str(s) => if s.starts_with("#") {
+            match Id.parse(s[1..]) {
+                .Ok(id) => return c.read_tag(mut refs, registry, move id),
+                .Err(e) => Got.bad(e),
+            }
+        } else {
+            Got.bad("Not a tag id")
+        },
+        _ => Got.bad(not_string(v, refs.nbt)),
+    }
+    let way: Way = if inline.is_some() { .File } else { .Fixed }
+    let list = match v {
+        .Array(items) => {
+            let out: Vec<mcnbt.Tag> = []
+            let error: Option<str> = .None
+            for item in items {
+                let g = match each { .Some(of) => c.read(mut refs, of, item), .None => c.read_holder(mut refs, registry, inline, way, item) }
+                if g.thrown { return g }
+                if g.error.is_some() { error = joined(g.error.take(), error.take()) }
+                if g.value.take() is .Some(t) { out.push(t) }
+            }
+            compact(Got { value: .Some(.List(out)), error })
+        },
+        _ => Got.bad(not_list(v, refs.nbt)),
+    }
+    if list.is_ok() { return list }
+    if !list_only {
+        let one = match each { .Some(of) => c.read(mut refs, of, v), .None => c.read_holder(mut refs, registry, inline, way, v) }
+        list = either(move list, move one)
+    }
+    either(move tag, move list)
+}
+
+fn Codecs.read_tag(c: Codecs, mut refs: Refs, registry: u32, move id: Id) -> Got {
+    let name: view str = c.schema.registries[registry.to_u64()]
+    match c.classes[registry.to_u64()] {
+        .Loading => refs.tags.push((registry, id.text())),
+        .BuiltIn(_) | .Frozen => if !c.tags[registry.to_u64()].contains(id) { return Got.bad("Missing tag: '${id.text()}' in '$name'") },
+        _ => return Got.bad("Registry $name is not available in this context"),
+    }
+    Got.ok(.String("#${id.text()}"))
+}

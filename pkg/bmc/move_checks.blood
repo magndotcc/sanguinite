@@ -1,0 +1,413 @@
+// What a player's own movement may do: the decisions of vanilla's `ServerGamePacketListenerImpl`
+// about positions a client sends. They work on a `mcphys.Body` and ask nothing of the game, so that
+// recordings of vanilla's listener can be replayed against them.
+namespace bmc
+
+/// `MAXIMUM_FLYING_TICKS`.
+const FLYING_TICKS: f64 = 80.0
+/// Ticks a client may take to load the world before its movement counts anyway.
+const LOAD_TICKS: i32 = 60
+/// How long an unconfirmed teleport waits before it is sent again, in ticks.
+const TELEPORT_RETRY_TICKS: i32 = 20
+/// `MIN_SUPPORTED_BLOCKS_RESEND_TICKS`.
+const SUPPORT_RESEND_TICKS: i32 = 200
+/// Squared way a client may go for each packet, on foot and gliding.
+const FAR_ON_FOOT: f32 = 100.0
+const FAR_GLIDING: f32 = 300.0
+/// Vanilla walks through every block on the way, however far a client says it went, when the game rule
+/// `player_movement_check` is off. Farther than this on one axis is refused all the same: it would stop the server.
+const FARTHEST_WAY: f64 = 256.0
+/// `0.0625F` squared distance between where a client says it is and where it can be.
+const WRONG_BY: f64 = 0.0625
+
+/// The listener's memory of one player's movement.
+@derive(Copy)
+pub struct Listener {
+    /// `tickCount`.
+    pub ticks: i32 = 0
+    /// Where the player was when the tick began, and after the last move that counted.
+    first: mcphys.Vec3
+    last: mcphys.Vec3
+    /// Where the last teleport goes, while the client has not confirmed it, its id, and when it was sent.
+    pub awaiting: Option<mcphys.Vec3> = .None
+    pub teleport: i32 = 0
+    awaiting_since: i32 = 0
+    /// Whether it hangs in the air without a reason, and for how many ticks.
+    pub floating: bool = false
+    pub floated: i32 = 0
+    received: i32 = 0
+    known: i32 = 0
+    /// A position came since the last `client_tick_end`: vanilla allows one.
+    pub had_position: bool = false
+    /// Counts down to 0, when the client counts as loaded.
+    pub load_timer: i32 = LOAD_TICKS
+    /// Dead, and not asked to come back yet.
+    pub waiting_respawn: bool = false
+    support_sent: i32 = 0
+}
+
+/// What the game knows of the player and the listener has to know.
+@derive(Copy)
+pub struct MoveFacts {
+    pub creative: bool = false
+    pub spectator: bool = false
+    /// `abilities.mayfly`.
+    pub may_fly: bool = false
+    pub sleeping: bool = false
+    pub passenger: bool = false
+    /// Whether the end poem runs.
+    pub won: bool = false
+    pub dead: bool = false
+    pub changing_dimension: bool = false
+    /// `isAutoSpinAttack`: a riptide trident pulls it.
+    pub spinning: bool = false
+    /// `isInPostImpulseGraceTime`.
+    pub thrown: bool = false
+    /// `allow-flight` of the server.
+    pub allow_flight: bool = false
+    /// The game rules `player_movement_check` and `elytra_movement_check`.
+    pub check_way: bool = true
+    pub check_gliding: bool = true
+    /// Whether nether portals work without a wait (`players_nether_portal_default_delay` is 0): they then end a fall.
+    pub portals_at_once: bool = false
+    /// Whether the tick rate manager runs normally: a frozen game does not check the speed.
+    pub runs: bool = true
+}
+
+/// What a movement packet asks for; what it leaves out stays.
+@derive(Copy)
+pub struct MoveRequest {
+    pub to: Option<mcphys.Vec3> = .None
+    pub look: Option<(f32, f32)> = .None
+    pub on_ground: bool = false
+    pub against_wall: bool = false
+}
+
+/// What became of a movement packet.
+@derive(Copy, Eq, std.Show)
+pub enum Verdict {
+    /// Nothing happens.
+    Ignored
+    /// Only the direction counted.
+    Turned
+    /// The connection ends with `invalid_player_movement`.
+    Invalid
+    /// Sent back to where the player is: they went too far.
+    TooQuick
+    /// Sent back to where the packet found them: something is in the way.
+    Blocked
+    Went
+}
+
+/// The outcome of a movement packet, for the caller to carry out in the order of the fields.
+@derive(Copy)
+pub struct Moved {
+    pub verdict: Verdict = .Ignored
+    /// A teleport was made and must be sent: `Listener.teleport` is its id, the body has its place.
+    pub sent_back: bool = false
+    /// `jumpFromGround` ran: statistics and hunger are to follow.
+    pub jumped: bool = false
+    /// "moved wrongly!" is logged.
+    pub wrong: bool = false
+    /// The blocks below are to be sent again.
+    pub resend_ground: bool = false
+    /// The way that counts: none when sent back.
+    pub went: mcphys.Vec3 = mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// The fall is to be counted with `went.y`, on this block; none beside chunks that are not loaded.
+    pub fall_on: Option<(i32, i32, i32)> = .None
+    /// Whether that fall ends: what the packet says, even when the player is sent back.
+    pub lands: bool = false
+    /// `resetFallDistance` once the fall is counted: it went up.
+    pub rose: bool = false
+    /// `tryResetCurrentImpulseContext`.
+    pub settled: bool = false
+}
+
+/// Until the first tick or move, both places are the world's origin, as in vanilla: who confirms a teleport
+/// before that is sent back once more.
+pub fn Listener.new() -> Listener { Listener { first: mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, last: mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 } } }
+
+/// The part of `Player.tick` that moves the body between its client's packets: gravity and drag act on its motion
+/// and it touches blocks and fluids. Where it gets to does not count: `Listener.tick` puts it back.
+pub fn tick_player_body<B: mcphys.BlockAccess>(mut b: mcphys.Body, shapes: mcphys.ShapeTable, blocks: B, table: mcphys.SinTable, mut scratch: mcphys.CollisionScratch, sleeping: bool, fast_lava: bool) {
+    // `doTick`: spectators wait at the edge of what is loaded.
+    if b.no_physics && beside_nothing(b, blocks) { return }
+    b.xo = b.x
+    b.yo = b.y
+    b.zo = b.z
+    if sleeping { b.x_rot = 0.0f32 }
+    if b.no_physics { mcphys.body_set_on_ground(mut b, shapes, blocks, mut scratch, false, .None) }
+    mcphys.body_base_tick(mut b, blocks, fast_lava)
+    mcphys.body_begin_step(mut b)
+    mcphys.body_finish_step(mut b, shapes, blocks, table, mut scratch)
+}
+
+/// `hasClientLoaded`.
+pub fn Listener.is_loaded(l: Listener) -> bool { !l.waiting_respawn && l.load_timer <= 0 }
+
+/// `restartClientLoadTimerAfterRespawn`.
+pub fn Listener.restart_loading(mut l: Listener) {
+    l.waiting_respawn = false
+    l.load_timer = LOAD_TICKS
+}
+
+/// `resetPosition`.
+pub fn Listener.settle(mut l: Listener, at: mcphys.Vec3) {
+    l.first = at
+    l.last = at
+}
+
+/// `teleport` to a place in the same world. The caller sends the packet.
+pub fn Listener.teleport_to(mut l: Listener, mut b: mcphys.Body, to: mcphys.Vec3, yaw: f32, pitch: f32) {
+    l.awaiting_since = l.ticks
+    l.teleport = if l.teleport == i32.MAX - 1 { 0 } else { l.teleport + 1 }
+    b.x = to.x
+    b.y = to.y
+    b.z = to.z
+    b.xo = to.x
+    b.yo = to.y
+    b.zo = to.z
+    b.vx = 0.0
+    b.vy = 0.0
+    b.vz = 0.0
+    b.forget_moves()
+    b.y_rot = yaw
+    b.x_rot = mcphys.clamp_f32(pitch % 360.0, -90.0, 90.0)
+    l.awaiting = .Some(to)
+}
+
+/// `absSnapRotationTo`.
+fn snap_look(mut b: mcphys.Body, yaw: f32, pitch: f32) {
+    b.y_rot = yaw % 360.0
+    b.x_rot = mcphys.clamp_f32(pitch, -90.0, 90.0) % 360.0
+}
+
+/// `absSnapTo`.
+fn snap_to(mut b: mcphys.Body, x0: f64, y: f64, z0: f64) {
+    let x = mcphys.clamp_f64(x0, -3.0e7, 3.0e7)
+    let z = mcphys.clamp_f64(z0, -3.0e7, 3.0e7)
+    b.xo = x
+    b.yo = y
+    b.zo = z
+    // `setPosRaw` keeps what is equal: -0.0 does not replace 0.0.
+    if b.x == x && b.y == y && b.z == z { return }
+    b.x = x
+    b.y = y
+    b.z = z
+}
+
+/// `containsInvalidValues`, of what a packet names.
+fn is_invalid(r: MoveRequest) -> bool {
+    if r.to is .Some(p) { if p.x.is_nan() || p.y.is_nan() || p.z.is_nan() { return true } }
+    if r.look is .Some((yaw, pitch)) { return !yaw.is_finite() || !pitch.is_finite() }
+    false
+}
+
+/// `updateAwaitingTeleport`: whether the client still has to confirm one. It is sent again when it takes long.
+fn Listener.awaits(mut l: Listener, mut b: mcphys.Body, mut out: Moved) -> bool {
+    let .Some(to) = l.awaiting else {
+        l.awaiting_since = l.ticks
+        return false
+    }
+    if l.ticks.wrapping_sub(l.awaiting_since) > TELEPORT_RETRY_TICKS {
+        l.teleport_to(mut b, to, b.y_rot, b.x_rot)
+        out.sent_back = true
+    }
+    true
+}
+
+/// `handleMovePlayer`.
+pub fn Listener.move_player<B: mcphys.BlockAccess>(mut l: Listener, mut b: mcphys.Body, f: MoveFacts, shapes: mcphys.ShapeTable, blocks: B, table: mcphys.SinTable, mut scratch: mcphys.CollisionScratch, r: MoveRequest) -> Moved {
+    let out = Moved {}
+    if is_invalid(r) {
+        out.verdict = .Invalid
+        return out
+    }
+    if r.to is .Some(_) {
+        if l.had_position {
+            out.verdict = .Invalid
+            return out
+        }
+        l.had_position = true
+    }
+    if f.won { return out }
+    if l.ticks == 0 { l.settle(b.position()) }
+    if !l.is_loaded() { return out }
+    let (yaw, pitch) = r.look ?? (b.y_rot, b.x_rot)
+    if l.awaits(mut b, mut out) {
+        snap_look(mut b, mcphys.wrap_degrees(yaw), mcphys.wrap_degrees(pitch))
+        out.verdict = .Turned
+        return out
+    }
+    l.change_position(mut b, f, shapes, blocks, table, mut scratch, r.to ?? b.position(), yaw, pitch, r.on_ground, r.against_wall)
+}
+
+/// `handleAcceptTeleportPacket`.
+pub fn Listener.accept_teleport<B: mcphys.BlockAccess>(mut l: Listener, mut b: mcphys.Body, f: MoveFacts, shapes: mcphys.ShapeTable, blocks: B, table: mcphys.SinTable, mut scratch: mcphys.CollisionScratch, id: i32, to: mcphys.Vec3, yaw: f32, pitch: f32) -> Moved {
+    if id != l.teleport { return Moved {} }
+    let goal = l.awaiting
+    if goal is .None || is_invalid(MoveRequest { to: .Some(to), look: .Some((yaw, pitch)) }) { return Moved { verdict: .Invalid } }
+    if goal is .Some(p) {
+        snap_to(mut b, p.x, p.y, p.z)
+        snap_look(mut b, b.y_rot, b.x_rot)
+        l.last = p
+    }
+    l.awaiting = .None
+    let now = f
+    now.changing_dimension = false
+    l.change_position(mut b, now, shapes, blocks, table, mut scratch, to, yaw, pitch, false, false)
+}
+
+/// `shouldCheckPlayerMovement`.
+fn checks_way(f: MoveFacts, gliding: bool) -> bool { !f.changing_dimension && f.check_way && (!gliding || f.check_gliding) }
+
+/// `handlePlayerPositionChange`.
+fn Listener.change_position<B: mcphys.BlockAccess>(mut l: Listener, mut b: mcphys.Body, f: MoveFacts, shapes: mcphys.ShapeTable, blocks: B, table: mcphys.SinTable, mut scratch: mcphys.CollisionScratch, to: mcphys.Vec3, yaw0: f32, pitch0: f32, on_ground: bool, against_wall: bool) -> Moved {
+    let out = Moved {}
+    let goal = mcphys.Vec3 { x: mcphys.clamp_f64(to.x, -3.0e7, 3.0e7), y: mcphys.clamp_f64(to.y, -2.0e7, 2.0e7), z: mcphys.clamp_f64(to.z, -3.0e7, 3.0e7) }
+    let yaw = mcphys.wrap_degrees(yaw0)
+    let pitch = mcphys.wrap_degrees(pitch0)
+    if f.passenger {
+        snap_to(mut b, b.x, b.y, b.z)
+        snap_look(mut b, yaw, pitch)
+        out.verdict = .Turned
+        return out
+    }
+    let start = b.position()
+    let far = goal.sub(l.first)
+    let moved = far.length_sqr()
+    if f.sleeping {
+        if moved > 1.0 {
+            l.teleport_to(mut b, start, yaw, pitch)
+            out.sent_back = true
+            out.verdict = .Blocked
+        }
+        return out
+    }
+    let gliding = b.gliding
+    if f.runs {
+        l.received = l.received.wrapping_add(1)
+        let packets = l.received.wrapping_sub(l.known)
+        // Many packets in one tick do not add up to a longer way.
+        if packets > 5 { packets = 1 }
+        if checks_way(f, gliding) {
+            let expected = b.vx * b.vx + b.vy * b.vy + b.vz * b.vz
+            let most = if gliding { FAR_GLIDING } else { FAR_ON_FOOT }
+            if moved - expected > (most * packets.to_f32()).to_f64() { return l.refuse(mut b, far) }
+        }
+    }
+    out.lands = on_ground
+    let old = b.bounding_box()
+    let way = goal.sub(l.last)
+    if way.x.abs() > FARTHEST_WAY || way.y.abs() > FARTHEST_WAY || way.z.abs() > FARTHEST_WAY { return l.refuse(mut b, far) }
+    let rose = way.y > 0.0
+    if b.on_ground && !on_ground && rose {
+        mcphys.body_jump_from_ground(mut b, blocks, table)
+        out.jumped = true
+    }
+    let stood = b.vertical_below
+    mcphys.body_move(mut b, shapes, blocks, mut scratch, .Own, way.x, way.y, way.z)
+    if on_ground && !stood && l.ticks >= l.support_sent.wrapping_add(SUPPORT_RESEND_TICKS) {
+        l.support_sent = l.ticks
+        out.resend_ground = true
+    }
+    // Vanilla compares the height with "or" where it means "and": it never counts.
+    let (off_x, off_z) = (goal.x - b.x, goal.z - b.z)
+    let wrong = !f.changing_dimension && off_x * off_x + off_z * off_z > WRONG_BY && !f.creative && !f.spectator && !f.thrown
+    out.wrong = wrong
+    if !b.no_physics && l.is_blocked(b, shapes, blocks, mut scratch, wrong, old, goal) {
+        l.teleport_to(mut b, start, yaw, pitch)
+        out.sent_back = true
+        out.verdict = .Blocked
+        // `updateFallDistanceAndCheckFallDamage...` for no way at all.
+        out.fall_on = stand(mut b, shapes, blocks, mut scratch, on_ground, out.went)
+        return out
+    }
+    snap_to(mut b, goal.x, goal.y, goal.z)
+    snap_look(mut b, yaw, pitch)
+    let floats = way.y >= -0.03125 && !stood && !f.spectator && !f.allow_flight && !f.may_fly && b.levitation < 0 && !gliding && !f.spinning
+    l.floating = floats && nothing_around(b, blocks)
+    out.verdict = .Went
+    out.went = b.position().sub(start)
+    b.horizontal_collision = against_wall
+    b.on_ground = on_ground
+    mcphys.body_set_on_ground(mut b, shapes, blocks, mut scratch, on_ground, .Some(out.went))
+    // From where the way that counts began, as vanilla works it out again from its end.
+    if out.went.y < 0.0 { mcphys.body_pass_down(mut b, shapes, blocks, mut scratch, b.position().sub(out.went), f.portals_at_once) }
+    out.fall_on = stand(mut b, shapes, blocks, mut scratch, on_ground, out.went)
+    out.rose = rose
+    let in_liquid = b.vy < 1.0e-5f32.to_f64() && (b.in_water() || b.in_lava())
+    out.settled = on_ground || in_liquid || f.spectator || gliding || f.spinning || mcphys.body_on_climbable(b, blocks)
+    l.last = b.position()
+    out
+}
+
+/// Sends the player back to where they are, after "moved too quickly!".
+fn Listener.refuse(mut l: Listener, mut b: mcphys.Body, far: mcphys.Vec3) -> Moved {
+    l.teleport_to(mut b, b.position(), b.y_rot, b.x_rot)
+    Moved { verdict: .TooQuick, sent_back: true, went: far }
+}
+
+/// Whether the player cannot have got to `goal`: into something new, or past something they were not in before.
+fn Listener.is_blocked<B: mcphys.BlockAccess>(l: Listener, b: mcphys.Body, shapes: mcphys.ShapeTable, blocks: B, mut scratch: mcphys.CollisionScratch, wrong: bool, old: mcphys.Aabb, goal: mcphys.Vec3) -> bool {
+    if wrong && mcphys.no_collision(shapes, blocks, old, b.mover(), b.x, b.z, mut scratch) { return true }
+    let there = b.bounding_box().moved(goal.x - b.x, goal.y - b.y, goal.z - b.z)
+    mcphys.meets_anything_new(shapes, blocks, there, old, b.mover(), mut scratch)
+}
+
+/// The first half of `updateFallDistanceAndCheckFallDamageForClientControlledEntity`: the block that carries the
+/// player, on which the caller counts the fall.
+fn stand<B: mcphys.BlockAccess>(mut b: mcphys.Body, shapes: mcphys.ShapeTable, blocks: B, mut scratch: mcphys.CollisionScratch, on_ground: bool, went: mcphys.Vec3) -> Option<(i32, i32, i32)> {
+    if beside_nothing(b, blocks) { return .None }
+    // The check alone: what the client says about the ground is not taken over when it was sent back.
+    let was = b.on_ground
+    mcphys.body_set_on_ground(mut b, shapes, blocks, mut scratch, on_ground, .Some(went))
+    b.on_ground = was
+    .Some(mcphys.body_on_pos(b, blocks, 0.2f32))
+}
+
+/// `touchingUnloadedChunk`.
+pub fn beside_nothing<B: mcphys.BlockAccess>(b: mcphys.Body, blocks: B) -> bool {
+    let box = b.bounding_box().inflate(1.0, 1.0, 1.0)
+    for x in (mcphys.floor(box.min_x) >> 4)..=(mcphys.ceil(box.max_x) >> 4) {
+        for z in (mcphys.floor(box.min_z) >> 4)..=(mcphys.ceil(box.max_z) >> 4) {
+            if !mcphys.BlockAccess.loaded(blocks, x * 16, 0, z * 16) { return true }
+        }
+    }
+    false
+}
+
+/// `noBlocksAround`: only air at the body and a little below.
+fn nothing_around<B: mcphys.BlockAccess>(b: mcphys.Body, blocks: B) -> bool {
+    let box = b.bounding_box().inflate(0.0625, 0.0625, 0.0625).expanded_towards(0.0, -0.55, 0.0)
+    for y in mcphys.floor(box.min_y)..=mcphys.floor(box.max_y) {
+        for z in mcphys.floor(box.min_z)..=mcphys.floor(box.max_z) {
+            for x in mcphys.floor(box.min_x)..=mcphys.floor(box.max_x) {
+                if blocks.flags(x, y, z) & mcphys.BLOCK_AIR == 0 { return false }
+            }
+        }
+    }
+    true
+}
+
+/// `getMaximumFlyingTicks`.
+fn most_floating(gravity: f64) -> i32 {
+    if gravity < 1.0e-5f32.to_f64() { return i32.MAX }
+    mcphys.ceil(FLYING_TICKS * mcphys.java_max_f64(0.08 / gravity, 1.0))
+}
+
+/// The end of `tickPlayer`, after the player's own tick: they are put back where the tick found them, and hanging
+/// in the air is counted. Whether they are kicked for it.
+pub fn Listener.tick(mut l: Listener, mut b: mcphys.Body, f: MoveFacts) -> bool {
+    snap_to(mut b, l.first.x, l.first.y, l.first.z)
+    snap_look(mut b, b.y_rot, b.x_rot)
+    l.ticks = l.ticks.wrapping_add(1)
+    l.known = l.received
+    if l.floating && !f.sleeping && !f.passenger && !f.dead {
+        l.floated += 1
+        return l.floated > most_floating(b.gravity_now())
+    }
+    l.floating = false
+    l.floated = 0
+    false
+}

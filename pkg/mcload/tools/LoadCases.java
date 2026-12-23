@@ -102,6 +102,7 @@ public class LoadCases {
         Map<ResourceKey<?>, Codec<?>> codecs = new HashMap<>();
         for (var r : RegistryDataLoader.WORLD_REGISTRIES) codecs.put(r.key(), r.elementCodec());
         for (var r : RegistryDataLoader.RELOADABLE_REGISTRIES) codecs.put(r.key(), r.elementCodec());
+        for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) codecs.put(r.key(), r.elementCodec());
         Map<String, Map<String, String>> entries = new TreeMap<>();
         Map<String, Map<String, List<String>>> tags = new TreeMap<>();
         lookup.listRegistries().forEach(reg -> {

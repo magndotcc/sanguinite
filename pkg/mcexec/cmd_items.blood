@@ -1,0 +1,276 @@
+// `item` and `loot`: putting items into slots.
+namespace mcexec
+
+/// `getContainer`: fails if the block there holds no items.
+priv fn need_container<W: World + Reading>(w: W, dim: u8, p: BlockPos, target: bool) fails { Fail } {
+    if World.container_size(w, dim, p) is .None {
+        fail failed_with(if target { "commands.item.target.not_a_container" } else { "commands.item.source.not_a_container" }, [arg_int(p.x), arg_int(p.y), arg_int(p.z)])
+    }
+}
+
+/// `validateAndGet` of a slot source.
+priv fn need_good(p: SlotPlan) fails { Fail } { if !p.good { fail failed("argument.resource.validation_failed") } }
+
+/// `ItemAccessor.getSlots` and `itemCopies`: what is in the slots of argument `i + 1` of who or what argument `i` means.
+fn State.look_into<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage, i: u64, others: bool) -> SlotWalk fails { Fail } {
+    let k = SlotWalk.new(.Look, [], .Once)
+    let .Slots(plan) = c.args[i + 1].value else { return k }
+    if c.args[i].value is .Pick(_) {
+        let ones = st.picked.clone()
+        st.pick(mut w, src, c, i)?
+        need_good(plan)?
+        for e in st.picked { k.go(mut w, src, plan, .Entity(e)) }
+        if others { st.picked = move ones }
+        return k
+    }
+    let at = loaded_block(w, src, c, i)?
+    need_container(w, src.dim, at, false)?
+    need_good(plan)?
+    k.go(mut w, src, plan, .Block(src.dim, at))
+    k
+}
+
+priv fn rule_of(c: Stage, i: u64) -> RuleRef {
+    match c.args[i].value {
+        .Id(id, _) => .Named(id.clone()),
+        .Nbt(t) => .Inline(t.clone()),
+        _ => .Inline(.End),
+    }
+}
+priv fn need_fit<W: World + Reading>(w: W, context: RuleContext, r: RuleRef) fails { Fail } {
+    if !World.rule_fits(w, context, r) { fail failed("argument.resource.validation_failed") }
+}
+
+fn cmd_item<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let entity = c.args[0].name == "targets" || c.args[0].value is .Pick(_)
+    let at = BlockPos { x: 0, y: 0, z: 0 }
+    if entity { st.pick(mut w, src, c, 0)? } else { at = loaded_block(w, src, c, 0)? }
+    let .Slots(plan) = c.args[1].value else { fail failed("command.failed") }
+    let known: Option<mcslot.ItemStack> = .None
+    let items: Vec<mcslot.ItemStack> = []
+    let modify = c.path.starts_with("modify")
+    let supply: Supply = if c.path.starts_with("fill") { .Again } else if c.path.starts_with("override") { .ThenEmpty } else { .Once }
+    let work: SlotWork = .Put
+    if modify {
+        let how = rule_of(c, 2)
+        need_fit(w, .Modifier, how)?
+        work = .Change(move how)
+    } else if c.path.ends_with("with") {
+        let .Item(boxed) = c.args[2].value else { fail failed("command.failed") }
+        let s = boxed.view().to_owned()
+        s.count = if c.has(3) { c.int(3) } else { 1 }
+        if s.count > max_stack(s) { fail failed_with("arguments.item.overstacked", [arg_str(Reading.name_of(w, "minecraft:item", s.item_id)), arg_int(max_stack(s))]) }
+        items.push(s.clone())
+        known = .Some(move s)
+    } else {
+        let from = st.look_into(mut w, src, c, 2, true)?
+        if c.has(4) {
+            let how = rule_of(c, 4)
+            need_fit(w, .Modifier, how)?
+            for s in from.seen { items.push(modified(mut w, src, how, s)) }
+        } else { items = from.seen.clone() }
+        if supply != .ThenEmpty && items.is_empty() {
+            let .Slots(asked) = c.args[3].value else { fail failed("command.failed") }
+            if asked.name is .Some(n) { fail failed_with("commands.item.source.no_such_slot", [arg_str(n)]) }
+            fail failed("commands.item.source.no_such_slot.unnamed")
+        }
+    }
+    let k = SlotWalk.new(move work, move items, supply)
+    let t = Tally.new()
+    if entity {
+        for i in 0..st.picked.len() {
+            let e = st.picked[i]
+            need_good(plan)?
+            let before = k.done
+            k.go(mut w, src, plan, .Entity(e))
+            t.track(i, k.done - before)
+            if k.done > before && World.is_player(w, e) { World.items_changed(mut w, e) }
+        }
+    } else {
+        need_container(w, src.dim, at, true)?
+        need_good(plan)?
+        k.go(mut w, src, plan, .Block(src.dim, at))
+        t.track(0, k.done)
+    }
+    if k.chosen == 0 {
+        if plan.name is .Some(n) { fail failed_with("commands.item.target.no_such_slot", [arg_str(n)]) }
+        fail failed("commands.item.target.no_such_slot.unnamed")
+    }
+    if t.others == 0 {
+        if known is .Some(s) { fail failed_with("commands.item.target.failed.known_item", [arg_text(item_text(w, s))]) }
+        fail failed("commands.item.target.failed")
+    }
+    if !heard(w, src, true) { return t.total }
+    let key = if entity { "commands.item.entity" } else { "commands.item.block" }
+    let args: Vec<mctext.Argument> = []
+    let (n, one) = t.changed()
+    let end = ""
+    if one is .Some(i) {
+        args.push(arg_int(t.total))
+        if entity { args.push(arg_text(st.scores.entity_text(w, st.picked[i]))) } else {
+            args.push(arg_int(at.x))
+            args.push(arg_int(at.y))
+            args.push(arg_int(at.z))
+        }
+        if entity { end = ".single" }
+    } else {
+        args.push(arg_int(n))
+        end = ".multiple"
+    }
+    if known is .Some(s) {
+        args.push(arg_text(item_text(w, s)))
+        end = "$end.known_item"
+    }
+    succeed(mut w, st.scores, src, tr("$key.${if modify { "modify" } else { "replace" }}.success$end", move args), true)
+    t.total
+}
+
+// Loot.
+
+/// `Vec3.atCenterOf`.
+priv fn center(p: BlockPos) -> (f64, f64, f64) { (p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5) }
+
+/// The tool a table is asked with: one written, one in the source's hand, or none.
+priv fn State.tool_of<W: World + Reading>(st: State, w: W, src: Source, c: Stage) -> mcslot.ItemStack fails { Fail } {
+    let i = c.place("tool")
+    if c.has(i) { if c.args[i].value is .Item(boxed) { return boxed.view().to_owned() } }
+    let off = c.path.ends_with("offhand")
+    if !off && !c.path.ends_with("mainhand") { return mcslot.ItemStack.empty() }
+    let own = own_entity(src)?
+    if !World.is_living(w, own) { fail failed_with("commands.drop.no_held_items", [arg_text(st.scores.entity_text(w, own))]) }
+    if World.item_at(w, .Entity(own), if off { 99 } else { 98 }) is .Some(s) { s.to_owned() } else { mcslot.ItemStack.empty() }
+}
+
+fn cmd_loot<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let ask = LootAsk { kind: .Chest, table: .Inline(.End), x: src.x, y: src.y, z: src.z, block: BlockPos { x: 0, y: 0, z: 0 }, tool: mcslot.ItemStack.empty(), target: NOBODY }
+    let shown: Option<str> = .None
+    let words = c.path.split(" ")
+    if words.contains("fish") {
+        ask.kind = .Fish
+        ask.block = loaded_block(w, src, c, c.place("pos"))?
+        let (x, y, z) = center(ask.block)
+        ask.x = x
+        ask.y = y
+        ask.z = z
+        ask.tool = st.tool_of(w, src, c)?
+        ask.table = rule_of(c, c.place("loot_table"))
+        need_fit(w, .Fishing, ask.table)?
+    } else if words.contains("kill") {
+        ask.kind = .Kill
+        ask.target = st.pick_one(mut w, src, c, c.place("target"))?
+        let .Some(id) = World.entity_loot(w, ask.target) else { fail failed_with("commands.drop.no_loot_table.entity", [arg_text(st.scores.entity_text(w, ask.target))]) }
+        ask.table = .Named(id.clone())
+        shown = .Some(id)
+    } else if words.contains("mine") {
+        ask.kind = .Mine
+        ask.block = loaded_block(w, src, c, c.place("pos"))?
+        let (x, y, z) = center(ask.block)
+        ask.x = x
+        ask.y = y
+        ask.z = z
+        ask.tool = st.tool_of(w, src, c)?
+        let state = World.state_at(w, src.dim, ask.block.x, ask.block.y, ask.block.z)
+        let .Some(id) = World.block_loot(w, state) else { fail failed_with("commands.drop.no_loot_table.block", [arg_text(tr0(Reading.block_key(w, state)))]) }
+        ask.table = .Named(id.clone())
+        shown = .Some(id)
+    } else {
+        ask.table = rule_of(c, c.place("loot_table"))
+        need_fit(w, .Chest, ask.table)?
+    }
+    let drops = World.roll_loot(mut w, src, ask)
+    // Which of them were used, once for each time.
+    let used: Vec<u64> = []
+    let empty: i32 = 0
+    match words[0] {
+        "give" => {
+            st.pick_players(mut w, src, c, 0)?
+            for i in 0..drops.len() { for e in st.picked { if World.add_item(mut w, e, drops[i]) { used.push(i) } } }
+        },
+        "spawn" => {
+            let (x, y, z) = src.point(w, c.coords(0))
+            for i in 0..drops.len() {
+                World.drop_item(mut w, src.dim, x, y, z, drops[i])
+                used.push(i)
+            }
+        },
+        "insert" => {
+            let p = loaded_block(w, src, c, 0)?
+            need_container(w, src.dim, p, true)?
+            for i in 0..drops.len() { if share_out(mut w, src.dim, p, drops[i]) { used.push(i) } }
+        },
+        _ => {
+            let slot = (mcitem.slot_range(c.args[1].text)).get(0) ?? 0
+            let at = c.place("count")
+            let count = if c.has(at) { c.int(at) } else { drops.len().to_i32() }
+            let none = mcslot.ItemStack.empty()
+            if words[1] == "entity" {
+                st.pick(mut w, src, c, 0)?
+                for e in st.picked {
+                    for k in 0..count {
+                        let i = k.to_u64()
+                        if World.item_at(w, .Entity(e), slot + k) is .None { continue }
+                        if World.set_item(mut w, .Entity(e), slot + k, if i < drops.len() { drops[i].clone() } else { none.clone() }) { if i < drops.len() { used.push(i) } else { empty += 1 } }
+                    }
+                    if World.is_player(w, e) { World.items_changed(mut w, e) }
+                }
+            } else {
+                let p = loaded_block(w, src, c, 0)?
+                need_container(w, src.dim, p, true)?
+                let size = World.container_size(w, src.dim, p) ?? 0
+                if slot >= size { fail failed_with("commands.item.target.no_such_slot", [arg_int(slot)]) }
+                for k in 0..count {
+                    let i = k.to_u64()
+                    let s = if i < drops.len() { drops[i].clone() } else { none.clone() }
+                    if !World.can_place_item(w, src.dim, p, slot + k, s) { continue }
+                    // Past the last slot vanilla's list throws.
+                    if slot + k >= size { fail failed("command.failed") }
+                    let _ = World.set_item(mut w, .Block(src.dim, p), slot + k, s)
+                    if i < drops.len() { used.push(i) } else { empty += 1 }
+                }
+            }
+        },
+    }
+    let n = used.len().to_i32() + empty
+    if heard(w, src, false) {
+        let args: Vec<mctext.Argument> = []
+        if n == 1 {
+            let s = if used.len() == 1 { drops[used[0]].clone() } else { mcslot.ItemStack.empty() }
+            args.push(arg_int(if s.is_empty() { 0 } else { s.count }))
+            args.push(arg_text(item_text(w, s)))
+        } else { args.push(arg_int(n)) }
+        let end = if n == 1 { "single" } else { "multiple" }
+        if shown is .Some(id) {
+            args.push(arg_str(id))
+            end = "${end}_with_table"
+        }
+        succeed(mut w, st.scores, src, tr("commands.drop.success.$end", move args), false)
+    }
+    n
+}
+
+/// `distributeToContainer`: onto stacks that are alike, and into the first empty slot. Whether anything went in.
+priv fn share_out<W: World + Reading>(mut w: W, dim: u8, p: BlockPos, drop: mcslot.ItemStack) -> bool {
+    let rest = drop.clone()
+    let changed = false
+    let of = ItemPlace.Block(dim, p)
+    for slot in 0..World.container_size(w, dim, p) ?? 0 {
+        if rest.is_empty() { break }
+        if !World.can_place_item(w, dim, p, slot, rest) { continue }
+        let there = if World.item_at(w, of, slot) is .Some(s) { s.to_owned() } else { mcslot.ItemStack.empty() }
+        if there.is_empty() {
+            let _ = World.set_item(mut w, of, slot, rest)
+            changed = true
+            break
+        }
+        if there.count > max_stack(there) || !mcitem.same_item_components(there, rest) { continue }
+        let space = max_stack(rest) - there.count
+        let n = if rest.count < space { rest.count } else { space }
+        rest.count -= n
+        if rest.count == 0 { rest = mcslot.ItemStack.empty() }
+        there.count += n
+        World.change_item(mut w, of, slot, there)
+        changed = true
+    }
+    if changed { World.container_changed(mut w, dim, p) }
+    changed
+}

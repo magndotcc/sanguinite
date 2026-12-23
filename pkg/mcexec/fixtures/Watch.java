@@ -23,6 +23,7 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.storage.ValueInput;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.phys.*;
 
 /**
@@ -66,10 +67,14 @@ public final class Watch {
         return nbt(ComponentSerialization.CODEC.encodeStart(rig.access.createSerializationContext(NbtOps.INSTANCE), c).getOrThrow());
     }
     static String pos(BlockPos p) { return p.getX() + "\t" + p.getY() + "\t" + p.getZ(); }
-    static String result(Object r) {
+    @SuppressWarnings("unchecked") static String result(Object r) {
         if (r == null) return "-";
         if (r instanceof Boolean b) return b ? "1" : "0";
+        if (r instanceof ItemStack s) return s.isEmpty() ? "-" : stack(s);
+        if (r instanceof List<?> l && (l.isEmpty() || l.getFirst() instanceof ItemStack)) return String.join("\u001e", ((List<ItemStack>) l).stream().map(Watch::result).toList());
+        if (r instanceof List<?> l) return String.join(",", ((List<net.minecraft.advancements.AdvancementHolder>) l).stream().map(h -> h.id().toString()).toList());
         if (r instanceof Double v) return d(v);
+        if (r instanceof net.minecraft.world.level.block.state.BlockState s) return Integer.toString(net.minecraft.world.level.block.Block.getId(s));
         return r instanceof Number || r instanceof Enum<?> ? r.toString() : "?";
     }
     static Object get(Class<?> c, String name, Object on) {
@@ -105,6 +110,8 @@ public final class Watch {
 
     static void start() { on = true; depth = 0; line = null; summoning = null; fresh = false; }
     static void stop() { summoning = null; depth = 0; changes('~'); on = false; }
+    /** Hundreds of advancements may change in one command: what came of that is told once, before anything else. */
+    static boolean late;
 
     /** Something done, with what came of it. */
     static void act(String what, Object r) { due(); done(what, r); }
@@ -131,7 +138,9 @@ public final class Watch {
             fresh = false;
             return;
         }
-        changes('~');
+        // A waypoint is changed just before it is tracked anew: that belongs to this act.
+        // So is an attribute that an entity makes its own when it is asked for.
+        if (!(late && name.startsWith("perform")) && !name.equals("trackWaypoint") && !(self instanceof net.minecraft.world.entity.ai.attributes.AttributeInstance)) changes('~');
         line = describe(name, self, a);
     }
 
@@ -139,9 +148,16 @@ public final class Watch {
         if (!on) return;
         if (depth > 0) depth--;
         if (depth > 0 || line == null) return;
+        // What may be there needs no telling.
+        if (line.startsWith("refuse\t") && Boolean.TRUE.equals(r)) { line = null; return; }
+        // An attribute it doesn't have: nothing was done.
+        if (line.startsWith("attribute.reset") && Boolean.FALSE.equals(r)) { line = null; return; }
+        // A shape that stays as it is needs no telling.
+        if (line.startsWith("shape\t") && line.endsWith("\t" + result(r))) { line = null; return; }
         out.println(line + "\t= " + result(r));
+        late = line.startsWith("advancement\t");
         line = null;
-        changes(':');
+        if (!late) changes(':');
     }
 
     static void failedSpread() {
@@ -193,6 +209,10 @@ public final class Watch {
                     var i = (net.minecraft.world.item.component.SwingAnimation) a[1];
                     return w + "\t" + ((net.minecraft.world.InteractionHand) a[0]).ordinal() + "\t" + i.type().getId() + "\t" + i.duration() + "\t" + a[2];
                 }
+                case "awardRecipes", "resetRecipes": {
+                    var all = (Collection<net.minecraft.world.item.crafting.RecipeHolder<?>>) a[0];
+                    return name + "\t" + who(e) + "\t" + (all.size() == 1 ? all.iterator().next().id().identifier() : all.size() == rig.server.getRecipeManager().getLearnableRecipes().size() ? "*" : "?");
+                }
                 case "setCamera": return w + "\t" + who((Entity) a[0]);
                 case "addPostEffect", "removePostEffect": return w + "\t" + a[0];
                 case "clearPostEffects": return w;
@@ -216,6 +236,8 @@ public final class Watch {
             var icon = ((net.minecraft.world.waypoints.WaypointTransmitter) a[0]).waypointIcon();
             return "waypoint\t" + rig.dimOf(m) + "\t" + who((Entity) a[0]) + "\t" + icon.style.identifier() + "\t" + (icon.color.isPresent() ? icon.color.get() : "-");
         }
+        if (name.equals("updateFromNeighbourShapes"))
+            return a[1] instanceof ServerLevel l ? "shape\t" + rig.dim(l) + "\t" + pos((BlockPos) a[2]) + "\t" + result(a[0]) : null;
         if (name.equals("spreadPositions")) {
             var c = (Vec2) a[0];
             return name + "\t" + rig.dim((ServerLevel) a[2]) + "\t" + f(c.x) + "\t" + f(c.y) + "\t" + d((double) a[1]) + "\t" + d((double) a[4]) + "\t" + d((double) a[7]) + "\t" + a[8] + "\t" + ((Object[]) a[9]).length;
@@ -233,6 +255,38 @@ public final class Watch {
             return s.toString();
         }
         if (self instanceof BlockEntity b) return name + "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos()) + "\t" + nbt(input(a[0]));
+        if (self instanceof Inventory i && name.equals("clearOrCountMatchingItems")) return (boolean) a[1] ? null : "clear\t" + who(i.player);
+        if (self instanceof SlotAccess slot) {
+            // Slots inside an item are changed with the item.
+            if (name.equals("set") && slot.getClass().getSimpleName().isEmpty() && Arrays.stream(slot.getClass().getDeclaredFields()).anyMatch(x -> x.getName().equals("val$setter") && get(slot.getClass(), "val$setter", slot).getClass().getName().contains("MutableContainer"))) return null;
+            return "put\t" + result(a[0]);
+        }
+        if (name.equals("canPlaceItem")) return "refuse\t" + pos(((BlockEntity) self).getBlockPos()) + "\t" + a[0] + "\t" + result(a[1]);
+        if (name.startsWith("lambda$applyModifier")) return "modify\t" + result(a[2]);
+        if (self instanceof net.minecraft.world.level.storage.loot.LootTable t) return a.length == 1 && a[0] instanceof net.minecraft.world.level.storage.loot.LootParams p ? roll(t, p) : null;
+        if (self instanceof ItemStack s) {
+            for (Entity e : rig.all) if (!rig.gone.contains(e) && e instanceof LivingEntity l && l.getMainHandItem() == s) return "enchant\t" + who(e) + "\t" + rig.access.lookupOrThrow(Registries.ENCHANTMENT).getId(((Holder<net.minecraft.world.item.enchantment.Enchantment>) a[0]).value()) + "\t" + a[1];
+            return null;
+        }
+        if (self instanceof net.minecraft.world.entity.ai.attributes.AttributeInstance i) {
+            for (Entity e : rig.all) if (!rig.gone.contains(e) && e instanceof LivingEntity l && l.getAttributes().getInstance(i.getAttribute()) == i) {
+                String at = "attribute." + name + "\t" + who(e) + "\t" + BuiltInRegistries.ATTRIBUTE.getId(i.getAttribute().value()) + "\t";
+                if (a[0] instanceof Double v) return at + d(v);
+                if (a[0] instanceof net.minecraft.world.entity.ai.attributes.AttributeModifier m) return at + m.id() + "\t" + d(m.amount()) + "\t" + m.operation().ordinal();
+                return at + a[0];
+            }
+            return null;
+        }
+        if (self instanceof net.minecraft.world.entity.ai.attributes.AttributeMap m) {
+            for (Entity e : rig.all) if (!rig.gone.contains(e) && e instanceof LivingEntity l && l.getAttributes() == m) return "attribute.reset\t" + who(e) + "\t" + BuiltInRegistries.ATTRIBUTE.getId(((Holder<net.minecraft.world.entity.ai.attributes.Attribute>) a[0]).value());
+            return null;
+        }
+        if (name.equals("flushDirty")) return "flush\t" + who((Entity) a[0]) + "\t" + a[1];
+        if (name.equals("getAdvancements")) return "advancements\t" + ((Holder.Reference<?>) a[1]).key().identifier() + "\t" + a[2];
+        if (name.startsWith("perform") && self instanceof Enum<?> k) {
+            if (!(a[1] instanceof net.minecraft.advancements.AdvancementHolder h)) return null;
+            return "advancement\t" + who((Entity) a[0]) + "\t" + h.id() + "\t" + (k.ordinal() == 0) + "\t" + (a.length > 2 ? esc((String) a[2]) : "-");
+        }
         if (self instanceof Inventory i) { ItemStack s = (ItemStack) a[0]; return "give\t" + who(i.player) + "\t" + stack(s); }
         if (self instanceof net.minecraft.world.level.border.WorldBorder b) {
             StringBuilder s = new StringBuilder("border." + name + "\t" + rig.dimOf(b));
@@ -261,6 +315,15 @@ public final class Watch {
         if (self instanceof net.minecraft.server.ServerTickRateManager) return "tick." + name + (a.length == 0 || name.equals("stopSprinting") ? "" : "\t" + (a[0] instanceof Float v ? f(v) : a[0]));
         return null;
     }
+    private static String roll(net.minecraft.world.level.storage.loot.LootTable t, net.minecraft.world.level.storage.loot.LootParams p) {
+        var m = (net.minecraft.util.context.ContextMap) get(p.getClass(), "params", p);
+        var id = rig.access.lookupOrThrow(Registries.LOOT_TABLE).getKey(t);
+        java.util.function.Function<Object, String> who = e -> who((Entity) e);
+        var tool = (ItemStack) m.get(LootContextParams.TOOL);
+        var state = m.get(LootContextParams.BLOCK_STATE);
+        return "roll\t" + (id == null ? "-" : id) + "\t" + vec(m.get(LootContextParams.ORIGIN)) + "\t" + who.apply(m.get(LootContextParams.THIS_ENTITY)) + "\t" + (tool == null ? "none" : result(tool)) + "\t"
+            + (state == null ? "-" : result(state)) + "\t" + who.apply(m.get(LootContextParams.ATTACKING_ENTITY)) + "\t" + who.apply(m.get(LootContextParams.LAST_DAMAGE_PLAYER));
+    }
     static Object user(StoredUserEntry<?> e) {
         try { var m = StoredUserEntry.class.getDeclaredMethod("getUser"); m.setAccessible(true); return m.invoke(e); } catch (Exception x) { throw new IllegalStateException(x); }
     }
@@ -282,10 +345,12 @@ public final class Watch {
 
     /** Tells every piece of the world's state that is not what was last told. */
     static void changes(char sign) {
+        char mark = late ? ':' : sign;
+        late = false;
         int keep = depth;
         boolean was = on;
         on = false;
-        rig.state((key, now) -> { if (!now.equals(known.put(key, now))) out.println(sign + key + "\t" + now); });
+        rig.state((key, now) -> { if (!now.equals(known.put(key, now))) out.println(mark + key + "\t" + now); });
         on = was;
         depth = keep;
     }

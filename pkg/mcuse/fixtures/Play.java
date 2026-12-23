@@ -57,6 +57,7 @@ public final class Play {
     static void begin(String name, long seed) {
         cases++;
         level.clear(seed);
+        Clicks.deep = false;
         Rig.made = new ArrayList<>();
         cells = new String[0];
         out.println("case " + name + " " + seed);
@@ -105,6 +106,8 @@ public final class Play {
             Rig.act(e, how, 0);
             if (!level.entities.contains(e)) level.addFreshEntity(e);
             level.events.setLength(0);
+            // What hangs on a block finds its own place.
+            if (e instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity) { x = e.getX(); y = e.getY(); z = e.getZ(); }
             out.println("spawn " + BuiltInRegistries.ENTITY_TYPE.getId(e.getType()) + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + (how.length == 0 ? "" : " " + String.join(" ", how)));
             return e;
         } catch (Exception e) { throw new IllegalStateException(type, e); }
@@ -249,9 +252,9 @@ public final class Play {
         out.println("set " + p.getId() + " " + String.join(" ", words));
     }
     /** Settings of any entity: v, ground, health, effect, and `wear=SLOT:ITEM` with mcentity's slot numbers. */
+    static final EquipmentSlot[] SLOTS = {EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND, EquipmentSlot.FEET, EquipmentSlot.LEGS, EquipmentSlot.CHEST, EquipmentSlot.HEAD, EquipmentSlot.BODY, EquipmentSlot.SADDLE};
     static void tune(Entity e, String... words) {
         LivingEntity l = e instanceof LivingEntity x ? x : null;
-        EquipmentSlot[] slots = {EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND, EquipmentSlot.FEET, EquipmentSlot.LEGS, EquipmentSlot.CHEST, EquipmentSlot.HEAD, EquipmentSlot.BODY, EquipmentSlot.SADDLE};
         StringBuilder s = new StringBuilder("tune " + e.getId());
         for (String w : words) {
             String[] kv = w.split("=", 2);
@@ -272,11 +275,11 @@ public final class Play {
                     int at = kv[1].indexOf(':');
                     int slot = Integer.parseInt(kv[1].substring(0, at));
                     ItemStack i = item(kv[1].substring(at + 1));
-                    l.setItemSlot(slots[slot], i);
+                    l.setItemSlot(SLOTS[slot], i);
                     detect(l);
                     w = "wear=" + slot + "," + hex(i);
                 }
-                default -> throw new IllegalArgumentException(w);
+                default -> { if (!Clicks.tune(e, kv[0], kv[1])) throw new IllegalArgumentException(w); }
             }
             s.append(' ').append(w);
         }
@@ -294,6 +297,7 @@ public final class Play {
         for (String w : words) {
             String[] kv = w.split("=");
             switch (kv[0]) {
+                case "deep" -> Clicks.deep = true;
                 case "rain" -> level.raining = kv[1].equals("1");
                 case "thunder" -> level.thunder = kv[1].equals("1");
                 case "time" -> level.gameTime = Long.parseLong(kv[1]);
@@ -343,6 +347,7 @@ public final class Play {
             if (e instanceof net.minecraft.world.entity.item.ItemEntity i) s.append(' ').append(hex(i.getItem()));
             out.println(s);
             more(e);
+            if (Clicks.deep) Clicks.inside(e);
         }
         for (Entity e : level.entities) if (e instanceof ServerPlayer p) {
             var food = p.getFoodData();

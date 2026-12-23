@@ -56,6 +56,14 @@ async function main () {
     else { failed++; console.log(`FAIL time_updates clocks: got ${res.status} ${res.reason || res.details}`) }
   }
 
+  // Digging where the change comes with another one in its section, and where the chunks come late.
+  await Promise.all([['section update', { sectionUpdates: true }], ['late chunks', { chunkDelay: 5000 }]].map(async ([label, opts]) => {
+    const srv = await startFakeServer(opts)
+    const res = await runScenario(scenarios.find(sc => sc.name === 'dig_block'), { host: '127.0.0.1', port: srv.port, timeout: 14000, keepAliveMs: 400 }).finally(() => srv.close())
+    if (res.status === 'PASS') console.log(`PASS dig_block ${label}: ${res.details}`)
+    else { failed++; console.log(`FAIL dig_block ${label}: ${res.reason}`) }
+  }))
+
   // Crypto primitives used by the protocol layer (AES-128-CFB8 and X25519).
   {
     const a = newX25519(), b = newX25519()

@@ -1,0 +1,149 @@
+// Where entities and blocks meet in the running game: what entities do to blocks, and what players pick up.
+namespace bmc
+
+/// An entity as blocks see it. Those that are gone are still known by what they were.
+fn Game.toucher(g: Game, k: u64, p: mcblock.Pos) -> mcblock.Toucher {
+    let es: view mcentity.Entities = g.level.w.life.es
+    let t = es.hot[k].type_id
+    let player = t == mcentity.PLAYER_TYPE_ID
+    let owner = es.slot(es.cold[k].simple.owner)
+    let by_player = if owner is .Some(o) { es.hot[o].type_id == mcentity.PLAYER_TYPE_ID } else { false }
+    let griefs = g.level.w.rules.on(GR_MOB_GRIEFING)
+    // `Projectile.mayInteract` and `mayBreak`: its owner's leave, or the mobs' rule.
+    let may = if player { true } else if mcentity.is_projectile(t) { (by_player || griefs || owner is .None) && g.level.w.rules.on(GR_PROJECTILES_CAN_BREAK_BLOCKS) } else { griefs }
+    let v = es.hot[k].vx * es.hot[k].vx + es.hot[k].vy * es.hot[k].vy + es.hot[k].vz * es.hot[k].vz
+    mcblock.Toucher {
+        living: mcentity.is_living(es, k), may_change: may, player: player || by_player, careful: mcentity.flag(es, k, mcentity.FLAG_CROUCHING), burning: mcentity.on_fire(es, k),
+        arrow: t == mcentity.TYPE_ARROW || t == mcentity.TYPE_SPECTRAL_ARROW || t == mcentity.TYPE_TRIDENT, fast_trident: t == mcentity.TYPE_TRIDENT && v.sqrt() > 0.6,
+        boat: mcentity.is_boat(t), falling_block: t == mcentity.TYPE_FALLING_BLOCK, ravager: t == mcentity.TYPE_RAVAGER, minecart: mcentity.is_minecart(t),
+        spares_eggs: t == mcentity.TYPE_TURTLE || t == mcentity.TYPE_BAT, zombie: mcentity.type_has_tag(t, mcentity.TAG_ZOMBIES),
+        no_triggers: es.cold[k].living.spectator || t == mcentity.TYPE_BAT, on_ground: es.hot[k].on_ground, height: es.hot[k].y - p.y.to_f64(),
+        width: es.hot[k].width, tall: es.hot[k].height,
+    }
+}
+
+/// The slot of an entity by its network id, for a while also of one that is gone.
+fn EntityStore.last_slot(s: EntityStore, id: i32) -> Option<u64> {
+    if s.es.by_entity_id(id) is .Some(h) { return .Some(h.slot.to_u64()) }
+    for k in 0..s.es.hot.len() { if s.es.hot[k].entity_id == id { return .Some(k) } }
+    .None
+}
+
+/// Carries out what an entity did to blocks; false when that is not what the event is about.
+pub fn Game.on_block_event(mut g: Game, e: mcentity.WorldEvent) -> bool {
+    match e {
+        .Explode { source, by, owner, x, y, z, radius, fire, interaction } => {
+            let cause: mcphys.BlastCause = match interaction { 1 => .Block, 2 => .Mob, 3 => .Tnt, 4 => .Trigger, _ => .None }
+            g.explode(Blow { x, y, z, radius, fire, cause, by, source, owner, kind: -1, wet: .None })
+        },
+        .SetBlock { x, y, z, state, flags } => { let _ = mcblock.set_block(mut g.level, mcblock.Pos { x, y, z }, state, flags.cast_unsigned()) },
+        .DestroyBlock { x, y, z, drop, .. } => { let _ = mcblock.destroy_block(mut g.level, mcblock.Pos { x, y, z }, drop, mcblock.UPDATE_LIMIT) },
+        .LandBlock { entity, state, x, y, z, over } => g.land_block(entity, state, mcblock.Pos { x, y, z }, over),
+        .DropBlock { entity, state, x, y, z, broke } => {
+            if broke { mcblock.fell_apart(mut g.level, mcblock.Pos { x, y, z }, state, g.is_silent(entity)) }
+            g.drop_fallen(entity, state, mcblock.Pos { x, y, z })
+        },
+        .LightFire { x, y, z } => {
+            let p = mcblock.Pos { x, y, z }
+            if g.level.b.air(mcblock.at(g.level, p)) {
+                let fire = mcblock.fire_at(g.level, p)
+                let _ = mcblock.set_now(mut g.level, p, fire)
+            }
+        },
+        .InsideBlock { entity, x, y, z, .. } => {
+            let p = mcblock.Pos { x, y, z }
+            let .Some(k) = g.level.w.life.last_slot(entity) else { return true }
+            let who = g.toucher(k, p)
+            mcblock.entity_inside(mut g.level, p, who)
+            // Hoppers take in what touches them.
+            if g.level.w.life.es.hot[k].type_id == mcentity.TYPE_ITEM && g.level.b.kind(mcblock.at(g.level, p)) == mcblock.K_HOPPER {
+                let id = entity.to_u32().to_u64()
+                let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.touch_hopper(mut s, d, mut spare, tile_pos(p), id) })
+            }
+        },
+        .StepOn { entity, x, y, z, .. } => {
+            let p = mcblock.Pos { x, y, z }
+            let .Some(k) = g.level.w.life.last_slot(entity) else { return true }
+            let who = g.toucher(k, p)
+            mcblock.step_on(mut g.level, p, who)
+        },
+        .FallOn { entity, x, y, z, distance, .. } => {
+            let p = mcblock.Pos { x, y, z }
+            let .Some(k) = g.level.w.life.last_slot(entity) else { return true }
+            let who = g.toucher(k, p)
+            let _ = mcblock.fall_on(mut g.level, p, who, distance)
+        },
+        .ProjectileHitBlock { entity, x, y, z, face } => {
+            let p = mcblock.Pos { x, y, z }
+            let .Some(k) = g.level.w.life.last_slot(entity) else { return true }
+            let who = g.toucher(k, p)
+            let h = g.level.w.life.es.hot[k]
+            let hit = mcblock.Click { face, x: h.x - x.to_f64(), y: h.y - y.to_f64(), z: h.z - z.to_f64() }
+            let _ = mcblock.projectile_hit(mut g.level, p, hit, who)
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn Game.is_silent(g: Game, entity: i32) -> bool { if g.level.w.life.last_slot(entity) is .Some(k) { g.level.w.life.es.hot[k].silent } else { false } }
+
+/// `FallingBlockEntity.tick` where it comes to stand.
+priv fn Game.land_block(mut g: Game, entity: i32, state: u32, p: mcblock.Pos, over: u32) {
+    // Standing water stays in a block that can hold it.
+    let there = g.level.b.fluid(over)
+    let new = if mcblock.is_water_source(there) { g.level.b.with(state, mcblock.P_WATERLOGGED, true) } else { state }
+    if mcblock.set_now(mut g.level, p, new) {
+        let silent = g.is_silent(entity)
+        mcblock.fell_down(mut g.level, p, new, over, silent)
+    } else if g.level.w.rules.on(GR_ENTITY_DROPS) {
+        mcblock.fell_apart(mut g.level, p, state, g.is_silent(entity))
+        g.drop_fallen(entity, state, p)
+    }
+}
+
+/// `spawnAtLocation` of the falling block's item, where the entity was.
+priv fn Game.drop_fallen(mut g: Game, entity: i32, state: u32, p: mcblock.Pos) {
+    let item = mcdata.block_item_id(g.data, g.level.b.block(state)).to_i32()
+    if item == 0 { return }
+    let at = if g.level.w.life.last_slot(entity) is .Some(k) {
+        mctile.Vec3 { x: g.level.w.life.es.hot[k].x, y: g.level.w.life.es.hot[k].y, z: g.level.w.life.es.hot[k].z }
+    } else { mctile.Vec3 { x: p.x.to_f64() + 0.5, y: p.y.to_f64(), z: p.z.to_f64() + 0.5 } }
+    let _ = g.level.w.put_item(mcslot.ItemStack.new(item, 1), at, .None)
+}
+
+/// Whether a falling block may stand here: what is here gives way, the block holds, and nothing lets it fall on.
+pub fn Game.may_land(g: Game, p: mcblock.Pos, state: u32, there: u32, soaked: bool) -> bool {
+    if !mcblock.can_replace(g.level, there, 0, mcblock.Placing { pos: p }) { return false }
+    mcblock.can_survive(g.level, state, p) && (soaked || !mcblock.is_free(g.level.b, mcblock.at(g.level, p.below())))
+}
+
+/// `Inventory.add` of an item somebody walks over: how many of it they took. `h` is their body.
+pub fn Game.take_in(mut g: Game, h: mcentity.Handle, key: mcentity.Stack) -> i32 {
+    let .Some(i) = g.player_with(h) else { return 0 }
+    if g.players[i].is_spectator() { return 0 }
+    let rest = g.level.w.life.stack(key)
+    if rest.is_empty() { return 0 }
+    let before = rest.count
+    let _ = g.players[i].items.add(g.item_rules.items, -1, mut rest)
+    // In creative mode what does not fit is gone.
+    if g.players[i].is_creative() { return before }
+    before - (if rest.is_empty() { 0 } else { rest.count })
+}
+
+/// The player `i` as loot tables see them, with what they hold in a hand (0 the main one).
+pub fn Game.miner(g: Game, i: u64) -> Miner { g.miner_with(i, 0) }
+fn Game.miner_with(g: Game, i: u64, hand: i32) -> Miner {
+    let p: view Player = g.players[i]
+    let e = mcitem.EntityInfo.of(mcentity.PLAYER_TYPE_ID.to_i32())
+    e.x = p.at.x
+    e.y = p.at.y
+    e.z = p.at.z
+    e.yaw = p.at.yaw
+    e.pitch = p.at.pitch
+    e.on_ground = p.at.on_ground
+    e.game_mode = if p.is_creative() { 1 } else if p.is_spectator() { 3 } else { 0 }
+    let tool = p.items.cells[p.cell_of(hand)].clone()
+    e.gear = [tool.clone()]
+    Miner { tool, info: e }
+}

@@ -80,7 +80,7 @@ def fmt(): return pick(["", "blank", "fixed " + pick(COMP), "styled {color:\"red
 SOUNDS = ["a:b", "minecraft:block.anvil.land", "entity.pig.ambient"]
 SOURCES = ["master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice", "ui"]
 EFFECT_IDS = ["a:b", "invert", "minecraft:creeper"]
-DIALOGS = ["minecraft:server_links", "quick_actions", "custom_options", "a:none", "{type:\"minecraft:notice\",title:\"T\"}", "{type:\"minecraft:confirmation\",title:{text:\"Q\",color:\"red\"},yes:{label:\"y\"},no:{label:\"n\",width:100}}", "{type:\"notice\"}"]
+DIALOGS = ["minecraft:server_links", "quick_actions", "custom_options", "a:none", "{type:\"minecraft:notice\",title:\"T\"}", "{type:\"minecraft:confirmation\",title:{text:\"Q\",color:\"red\"},yes:{label:\"y\"},no:{label:\"n\",width:100}}"]  # what is wrong with one written in place is told by the server's loader: mcload has the tests
 DIMS = ["overworld", "the_nether", "the_end", "overworld"]
 BIOMES = ["plains", "desert", "nether_wastes", "minecraft:the_void", "bogus"]
 def column(): return f"{pick([n(-60, 60), n(-60, 60), '~', '~' + n(-9, 9)])} {pick([n(-60, 60), '~', '30000000' if r.random() < 0.1 else '5'])}"
@@ -94,7 +94,65 @@ PARTS = ["flame", "minecraft:heart", "cloud", "bogus", lambda: f"{pick(['block',
 def particle():
     x = pick(PARTS)
     return x() if callable(x) else x
+ITEMS = ["stone", "dirt", "diamond_sword", "diamond_sword", "iron_axe", "bow", "book", "enchanted_book", "stick", "diamond_helmet", "elytra", "egg", "oak_log", "birch_log", "potion", "fishing_rod", "trident", "crossbow", "written_book"]
+STACKS = ["{id:\"diamond_sword\",components:{damage:5}}", "{id:\"diamond_sword\",components:{enchantments:{sharpness:3}}}", "{id:\"diamond_sword\",components:{enchantments:{smite:1,looting:2},custom_name:\"Cutter\"}}", "{id:\"stone\",count:17,components:{custom_data:{a:1b,b:\"x\"}}}",
+          "{id:\"stone\",count:3,components:{lore:[\"one\",{text:\"two\"}]}}", "{id:\"potion\",components:{potion_contents:{potion:\"minecraft:strong_healing\"}}}", "{id:\"enchanted_book\",components:{stored_enchantments:{mending:1}}}", "{id:\"bow\",components:{damage:100,unbreakable:{},enchantments:{infinity:1}}}",
+          "{id:\"written_book\",components:{written_book_content:{title:\"Tale\",author:\"Bob\",pages:[\"p\"]}}}", "{id:\"egg\",count:16,components:{max_stack_size:99,rarity:\"epic\"}}", "{id:\"stick\",components:{enchantment_glint_override:true,custom_name:{text:\"Wand\",color:\"blue\"}}}", "{id:\"leather_boots\",components:{dyed_color:255}}"]
+def stack(): return pick([lambda: pick(STACKS), lambda: "{id:\"minecraft:" + pick(ITEMS) + "\",count:" + n(1, 3) + "}", lambda: "{id:\"" + pick(["stone", "dirt", "oak_log", "stick"]) + "\",count:" + n(1, 64) + "}"])()
+def item_term(): return pick(["", "", "", "!"]) + pick(["damage", "enchantments", "custom_name", "lore", "custom_data", "unbreakable", "count", "damage=5", "damage=0", "damage=100", "count=3", "count=1", "count~{min:2}", "count={max:10}", "count~5", "custom_name='\"Cutter\"'", "custom_name=\"Cutter\"", "enchantments={sharpness:3}", "enchantments={smite:1,looting:2}", "max_stack_size=64", "max_stack_size=99", "rarity=epic", "rarity=common", "unbreakable={}",
+    "custom_data={a:1b,b:\"x\"}", "custom_data={a:1b}", "custom_data~{a:1b}", "custom_data~{}", "damage~{damage:{min:1}}", "damage~{durability:{max:300}}", "enchantments~[{enchantments:\"minecraft:sharpness\"}]", "enchantments~[{levels:{min:2}}]", "enchantments~[{enchantments:\"#minecraft:curse\"}]", "stored_enchantments~[{}]", "potion_contents~\"minecraft:strong_healing\"", "written_book_content~{title:\"Tale\"}", "lore=[\"one\",{text:\"two\"}]", "dyed_color=255", "dyed_color", "potion_contents", "max_damage", "tool", "minecraft:damage", "food", "attribute_modifiers~{modifiers:{size:{min:1}}}"])
+def item_test():
+    kind = pick(["*", "*", "stone", "diamond_sword", "#minecraft:swords", "#logs", "minecraft:stick", "bogus", "#a:bogus", "egg", "#minecraft:enchantable/durability", "bow"])
+    if r.random() < 0.35: return kind
+    return kind + pick(["[", "[", "[ "]) + pick([",", ",", "|", " , ", " | "]).join(item_term() for _ in range(r.randint(1, 3))) + pick(["]", "]", " ]"])
+ENCHANTS = ["sharpness", "minecraft:smite", "unbreaking", "mending", "infinity", "protection", "looting", "vanishing_curse", "binding_curse", "silk_touch", "fortune", "power", "efficiency", "channeling", "riptide", "bogus"]
+ATTRIBUTES = ["max_health", "minecraft:max_health", "movement_speed", "attack_damage", "armor", "follow_range", "scale", "luck", "gravity", "flying_speed", "spawn_reinforcements", "bogus", "block_interaction_range", "step_height", "attack_speed"]
+MODIFIERS = ["a:m", "b", "minecraft:base_attack_damage", "minecraft:armor.boots", "c:n"]
+RECIPES = ["stick", "minecraft:oak_planks", "bucket", "tipped_arrow", "minecraft:firework_rocket", "bogus", "stone_bricks_from_stone_stonecutting", "*", "cooked_beef", "armor_dye", "beacon"]
+ADVANCEMENTS = ["story/root", "minecraft:story/mine_stone", "story/iron_tools", "story/enchant_item", "nether/root", "nether/all_effects", "adventure/adventuring_time", "husbandry/balanced_diet", "end/root", "recipes/misc/bucket", "recipes/root", "husbandry/plant_seed", "bogus", "story/shiny_gear", "adventure/kill_a_mob"]
+CRITERIA = ["crafting_table", "get_stone", "minecraft:plains", "apple", "bogus", "has_the_recipe", "iron_helmet", "diamond_chestplate", "minecraft:zombie", "zombie", "wheat"]
+SLOT = ["0", "1", "5", "8", "9", "20", "35", "98", "99", "100", "101", "102", "103", "500", "503", "499"]
+RANGES = ["container.0", "container.1", "container.*", "hotbar.*", "hotbar.3", "inventory.5", "inventory.*", "weapon", "weapon.mainhand", "weapon.offhand", "weapon.*", "armor.head", "armor.*", "armor.feet", "armor.body", "saddle", "horse.0", "horse.chest", "enderchest.2", "enderchest.*", "mob.inventory.0", "player.cursor", "player.crafting.1", "player.crafting.*", "contents", "container.54", "container.40"]
+FULL = ["{id:\"shulker_box\",components:{container:[{slot:0,item:{id:\"stone\",count:5}},{slot:3,item:{id:\"egg\",count:2}}]}}", "{id:\"bundle\",components:{bundle_contents:[{id:\"stone\",count:10},{id:\"dirt\",count:20}]}}", "{id:\"bundle\",components:{bundle_contents:[{id:\"stone\",count:30},{id:\"egg\",count:4},{id:\"stick\",count:9}]}}",
+        "{id:\"crossbow\",components:{charged_projectiles:[{id:\"arrow\"},{id:\"spectral_arrow\"}]}}", "{id:\"shulker_box\",components:{container:[{slot:1,item:{id:\"bundle\",components:{bundle_contents:[{id:\"egg\",count:3}]}}},{slot:2,item:{id:\"bundle\"}}]}}", "{id:\"bundle\"}", "{id:\"shulker_box\"}", "{id:\"bundle\",components:{bundle_contents:[{id:\"bundle\",components:{bundle_contents:[{id:\"stone\",count:16}]}},{id:\"diamond_sword\"}]}}"]
+def any_stack(): return pick(FULL) if r.random() < 0.4 else stack()
+def filter_(): return pick(["{}", "{items:\"stone\"}", "{items:\"#minecraft:swords\"}", "{count:{min:2}}", "{items:[\"bundle\",\"shulker_box\"]}", "{components:{damage:5}}", "{predicates:{damage:{}}}", "{items:\"#logs\",count:3}"])
+def holders(): return pick(["{items:\"bundle\"}", "{items:\"shulker_box\"}", "{items:[\"bundle\",\"shulker_box\",\"crossbow\"]}", "{items:[\"stone\",\"diamond_sword\"]}"])
+def plain_source(d=0): return pick([lambda: "{type:\"slot_range\",slots:\"" + pick(RANGES[:22]) + "\"" + pick(["", "", "", ",source:\"container\"", ",source:\"this\""]) + "}"] * 3 + ([lambda: "{type:\"filtered\",slot_source:" + slot_source(d + 1) + ",item_filter:" + filter_() + "}", lambda: "{type:\"limit_slots\",slot_source:" + slot_source(d + 1) + ",limit:" + n(1, 4) + "}",
+    lambda: "{type:\"group\",terms:[" + ",".join(slot_source(d + 1) for _ in range(r.randint(0, 3))) + "]}",
+    # Vanilla changes the one empty item of the whole server when something is put into an empty slot's contents.
+    lambda: "{type:\"contents\",component:\"" + pick(["container", "bundle_contents", "charged_projectiles", "minecraft:bundle_contents"]) + "\",slot_source:{type:\"filtered\",item_filter:" + holders() + ",slot_source:" + slot_source(d + 1) + "}}"] * 2 if d < 3 else []) + [lambda: "{type:\"empty\"}"])()
+def slot_source(d=0): return plain_source(d)
+def slots():
+    x = r.random()
+    if x < 0.55: return pick(RANGES)
+    if x < 0.9: return plain_source()
+    return pick(["[" + ",".join(plain_source(2) for _ in range(r.randint(0, 3))) + "]", "a:nothere", "{type:\"slot_range\",slots:\"hotbar.*\",source:\"attacker\"}", "{type:\"minecraft:slot_range\",slots:\"container.*\"}"])
+def item_holder(): return pick([lambda: "entity " + ents(), lambda: "entity " + one(), lambda: "entity @s", lambda: "entity @a", lambda: "block " + pick(["1 0 5", "1 0 5", "3 0 5", "0 0 5", bpos()])])()
+def item_arg(): return pick(["stone", "dirt", "diamond_sword", "egg", "bundle", "shulker_box", "stone[custom_name='\"N\"']", "diamond_sword[damage=5]", "bundle[bundle_contents=[{id:\"egg\",count:16}]]", "air", "stick", "apple", "coal"])
+MODS = ["{function:\"set_count\",count:3}", "{type:\"set_count\",count:3}", "{type:\"set_count\",count:200}", "{type:\"set_count\",count:-1,add:true}", "{type:\"set_name\",name:\"Mod\"}", "[{type:\"set_count\",count:5},{type:\"set_components\",components:{max_stack_size:4}}]", "{type:\"set_damage\",damage:0.5}", "{type:\"enchant_randomly\"}",
+        "{type:\"copy_name\",source:\"attacker\"}", "{type:\"set_components\",components:{\"!damage\":{},custom_data:{a:1b}}}", "a:nothere", "{type:\"set_item\",item:\"egg\"}", "{type:\"set_count\",count:0}", "{type:\"set_enchantments\",enchantments:{sharpness:2},condition:{type:\"random_chance\",chance:0.5}}"]
+TABLES = ["chests/simple_dungeon", "minecraft:gameplay/fishing", "entities/zombie", "blocks/stone", "blocks/grass_block", "chests/spawn_bonus_chest", "gameplay/fishing/fish", "a:nothere", "chests/igloo_chest", "{}", "{pools:[{rolls:1,entries:[{type:\"item\",name:\"stone\"}]}]}", "{pools:[{rolls:3,entries:[{type:\"item\",name:\"egg\",modifier:{type:\"set_count\",count:5}}]}]}", "{pools:[{rolls:1,entries:[{type:\"item\",name:\"stone\",modifier:{type:\"set_count\",count:70}}]}]}", "{pools:[{rolls:1,entries:[{name:\"stone\"}]}]}", "{pools:3}"]
+def tool(): return pick(["", "", " mainhand", " offhand", " diamond_pickaxe", " diamond_pickaxe[enchantments={silk_touch:1}]", " shears"])
+def loot_from(): return pick([lambda: f"fish {pick(TABLES)} {bpos()}{tool()}", lambda: "loot " + pick(TABLES), lambda: "loot " + pick(TABLES), lambda: "kill " + one(), lambda: "kill " + pick(["@e[type=pig,limit=1]", "@e[type=zombie,limit=1]", "@e[type=armor_stand,limit=1]", "@e[type=cow,limit=1]"]), lambda: f"mine {pick(['0 0 5', '1 0 5', '2 0 5', '3 0 5', '0 9 0', bpos()])}{tool()}"])()
+SINGLE = ["container.0", "container.5", "container.25", "container.26", "container.30", "hotbar.0", "weapon", "weapon.offhand", "armor.head", "armor.feet", "inventory.3", "enderchest.1", "player.cursor", "mob.inventory.2", "container.*"]
 GROUPS = {
+ "items": [
+  lambda: f"!slot {pick('012012012012564')} {pick(SLOT)} {any_stack()}", lambda: f"!slot {n(0, 2)} {pick(['0', '1', '98', '3', '201', '499'])} {pick(FULL)}", lambda: f"!put 1 0 5 {n(0, 26)} {any_stack()}", lambda: f"!put 1 0 5 {n(0, 5)} {pick(FULL)}", lambda: f"!put 3 0 5 {n(0, 2)} {stack()}",
+  lambda: f"item {pick(['replace', 'fill', 'override'])} {item_holder()} {slots()} with {item_arg()} {pick(['', '', '1', '16', '64', '99', '3'])}".strip(), lambda: f"item replace {item_holder()} {pick(RANGES)} with {item_arg()}", lambda: f"item {pick(['replace', 'fill', 'override'])} {item_holder()} {slots()} from {item_holder()} {slots()} {pick(['', '', '', pick(MODS)])}".strip(),
+  lambda: f"item {pick(['replace', 'fill', 'override'])} {pick(['entity @s', 'entity @a', 'block 1 0 5'])} {plain_source()} from {pick(['entity @s', 'entity @a', 'block 1 0 5'])} {slots()}", lambda: f"item {pick(['replace', 'fill'])} {pick(['entity @s', 'block 1 0 5'])} {plain_source()} with {item_arg()} {pick(['', '4'])}".strip(), lambda: f"item modify {item_holder()} {slots()} {pick(MODS)}", lambda: f"item modify {pick(['entity @s', 'entity @a', 'block 1 0 5'])} {plain_source()} {pick(MODS)}",
+  lambda: f"execute {pick(['if', 'unless'])} items {item_holder()} {slots()} {item_test()}", lambda: f"execute if items {pick(['entity @a', 'entity @s', 'block 1 0 5'])} {slots()} {item_test()}", lambda: f"execute {pick(['if', 'unless'])} slots {item_holder()} {slots()}", lambda: f"execute if items {item_holder()} {slots()} * run say yes", lambda: f"execute store result score @s x if items entity @s {slots()} *",
+  lambda: f"loot give {players()} {loot_from()}", lambda: f"loot spawn {vec()} {loot_from()}", lambda: f"loot insert {pick(['1 0 5', '1 0 5', '3 0 5', bpos()])} {loot_from()}", lambda: f"loot replace entity {ents()} {pick(SINGLE)} {pick(['', '', '0 ', '1 ', '3 '])}{loot_from()}", lambda: f"loot replace block {pick(['1 0 5', '1 0 5', '3 0 5', '0 0 5'])} {pick(SINGLE)} {pick(['', '', '0 ', '1 ', '3 '])}{loot_from()}", lambda: f"loot give @s {loot_from()}"],
+ "gear": [
+  lambda: f"clear {pick(['', players(), players(), '@s'])}".strip() if r.random() < 0.3 else f"clear {players()} {item_test()}", lambda: f"clear {pick(['@a', '@s', 'Alice'])} {item_test()} {pick(['0', '0', '1', '5', '100', '-1'])}", lambda: f"clear {pick(['@a', 'Bob', 'Alice'])} {item_test()} {pick(['0', '1', '2', '20', '2147483647'])}", lambda: f"clear @a {item_test()} 0", lambda: f"clear @a {item_test()} 0",
+  lambda: f"!slot {n(0, 2)} {pick(SLOT)} {stack()}", lambda: f"!slot {n(0, 2)} {pick(SLOT)} {stack()}", lambda: f"!slot {n(0, 2)} 98 {stack()}", lambda: f"!slot {pick('0145')} 98 {stack()}", lambda: f"!slot 4 98 {stack()}",
+  lambda: f"enchant {pick([ents(), '@a', '@s', 'Alice'])} {pick(ENCHANTS)} {pick(['', '1', '2', '3', '5', '0', '-1', '9'])}".strip(), lambda: f"enchant {pick(['@s', 'Alice', 'Bob', '@e[type=zombie]'])} {pick(ENCHANTS)}", lambda: f"enchant {one()} {pick(ENCHANTS)} {n(1, 4)}",
+  lambda: f"attribute {one()} {pick(ATTRIBUTES)} get {pick(['', '1', '0.5', '-10', '1e9', '1e300'])}".strip(), lambda: f"attribute {one()} {pick(ATTRIBUTES)} base {pick(['get', 'get 10', 'reset', 'set 5', 'set 0.25', 'set -3', 'set 1e10', 'set 1000'])}", lambda: f"attribute {pick(['@s', 'Alice', '@e[type=zombie,limit=1]'])} {pick(ATTRIBUTES)} modifier add {pick(MODIFIERS)} {pick(['1', '0.5', '-2', '1e3'])} {pick(['add_value', 'add_multiplied_base', 'add_multiplied_total'])}",
+  lambda: f"attribute {one()} {pick(ATTRIBUTES)} modifier add {pick(MODIFIERS)} {pick(['1', '0.5', '-2'])} {pick(['add_value', 'add_multiplied_base', 'add_multiplied_total'])}", lambda: f"attribute {pick(['@s', 'Alice', one()])} {pick(ATTRIBUTES)} modifier {pick(['remove', 'value get'])} {pick(MODIFIERS)}", lambda: f"attribute {pick(['@s', 'Alice', one()])} {pick(ATTRIBUTES[:4])} modifier value get {pick(MODIFIERS)} {pick(['', '10', '-0.5'])}".strip(), lambda: f"attribute {pick(['@s', 'Alice'])} max_health modifier {pick(['remove a:m', 'add a:m 4 add_value', 'value get a:m 2'])}",
+  lambda: f"recipe {pick(['give', 'give', 'take'])} {players()} {pick(RECIPES)}", lambda: f"recipe {pick(['give', 'take'])} {pick(['@a', '@s', 'Alice'])} {pick(RECIPES[:3])}",
+  lambda: f"advancement {pick(['grant', 'grant', 'revoke'])} {players()} {pick(['only', 'only', 'from', 'until', 'through'])} {pick(ADVANCEMENTS)}", lambda: f"advancement {pick(['grant', 'revoke'])} {pick(['@a', '@s', 'Alice'])} only {pick(ADVANCEMENTS)}", lambda: f"advancement {pick(['grant', 'revoke'])} {players()} only {pick(ADVANCEMENTS)} {pick(CRITERIA)}",
+  lambda: f"advancement {pick(['grant', 'revoke'])} {pick(['@a', '@s', 'Alice'])} only {pick(['adventure/adventuring_time minecraft:plains', 'husbandry/balanced_diet apple', 'story/shiny_gear iron_helmet', 'story/mine_stone get_stone', 'adventure/kill_a_mob minecraft:zombie'])}", lambda: f"advancement {pick(['grant', 'revoke', 'revoke'])} {pick(['Alice', '@a', '@s'])} everything",
+  lambda: f"execute as @a[advancements={{{pick(['story/root=true', 'story/mine_stone=false', 'adventure/adventuring_time={minecraft:plains=true}'])}}}] run say has", lambda: f"team join {pick(TEAMS)} {holder()}", lambda: f"execute store result score @s x run {pick(['clear @a * 0', 'attribute @s max_health get', 'recipe give @a stick', 'enchant @a unbreaking'])}"],
  "scores": [
   lambda: f"scoreboard objectives add {pick(OBJ)} {pick(['dummy', 'dummy', 'trigger', 'playerKillCount', 'health', 'level', 'teamkill.red', 'minecraft.killed:minecraft.pig'])} {pick(['', '', pick(COMP)])}".strip(),
   lambda: "scoreboard objectives list", lambda: f"scoreboard objectives remove {pick(OBJ)}", lambda: f"scoreboard objectives setdisplay {pick(['sidebar', 'list', 'below_name', 'sidebar.team.red'])} {pick(OBJ + [''])}".strip(),
@@ -156,10 +214,12 @@ GROUPS = {
   lambda: "clone -20 0 -20 20 40 20 0 0 0", lambda: "clone 0 0 0 1 1 1 127 0 127", lambda: "clone 0 0 0 1 1 1 0 319 0", lambda: f"setblock {bpos()} {pick(BLOCKS + ['oak_slab', 'oak_stairs[facing=west]', 'glass', 'oak_fence', 'water', 'chest', 'torch', 'snow[layers=8]', 'leaf_litter', 'short_grass'])}", lambda: "setblock " + bpos() + " barrel{CustomName:\"B\",Items:[{Slot:3b,id:\"minecraft:egg\",count:2}]}", lambda: f"fill {bpos()} {bpos()} {pick(BLOCKS)}",
   lambda: f"fillbiome {bpos()} {bpos()} {pick(BIOMES)}", lambda: f"fillbiome {n(-20, 0)} {n(-4, 0)} {n(-20, 0)} {n(1, 20)} {n(1, 9)} {n(1, 5)} {pick(BIOMES)} {pick(['', 'replace plains', 'replace #minecraft:is_nether', 'replace desert', 'replace #is_overworld', 'replace #a:b'])}".strip(), lambda: f"fillbiome 60 0 0 70 3 3 {pick(BIOMES)}", lambda: "fillbiome -40 0 -40 40 40 40 desert", lambda: f"execute if biome {bpos()} {pick(['plains', 'desert', '#is_nether', 'nether_wastes'])}", lambda: "fillbiome 0 0 0 200 0 0 desert",
   lambda: f"forceload add {column()}", lambda: f"forceload add {column()} {column()}", lambda: f"forceload remove {column()}", lambda: f"forceload remove {column()} {column()}", lambda: "forceload remove all", lambda: "forceload query", lambda: "forceload query", lambda: f"forceload query {column()}", lambda: "forceload add 0 0 4000 4000", lambda: f"execute in {pick(DIMS)} run forceload {pick(['add 5 5', 'query', 'remove all', 'add 1 1 -40 40'])}",
-  lambda: f"spreadplayers {n(-5, 5)} {pick(['~', '0.5', '3'])} {pick(['0', '1', '3', '2.5'])} {pick(['5', '8', '4.5'])} {pick(['true', 'false'])} {ents()}", lambda: f"spreadplayers 0 0 {pick(['1', '3'])} 8 {pick(['', 'under ' + pick(['0', '3', '10', '-65', '-64', '400'])])} {pick(['true', 'false'])} {pick(['@a', '@e', '@e[type=pig]'])}".replace("  ", " "), lambda: "spreadplayers 0 0 20 5 false @a", lambda: "spreadplayers 0 0 0 5 false @s", lambda: "spreadplayers ~100 0 0 5 false @a",
+  lambda: f"spreadplayers {n(-5, 5)} {pick(['~', '0.5', '3'])} {pick(['0', '1', '3', '2.5'])} {pick(['5', '8', '4.5'])} {pick(['true', 'false'])} {ents()}", lambda: f"spreadplayers 0 0 {pick(['1', '3'])} 8 {pick(['', 'under ' + pick(['0', '3', '10', '-65', '-64', '400'])])} {pick(['true', 'false'])} {pick(['@a', '@e', '@e[type=pig]'])}".replace("  ", " "), lambda: "spreadplayers " + pick(["0 0 20 5 false @a", "0 0 0 5 false @s", "~100 0 0 5 false @a"]),
   lambda: f"team join {pick(TEAMS)} {holder()}", lambda: f"gamerule max_block_modifications {pick(['10', '32768', '100', '32768'])}"],
 }
 SETUP = {
+ "items": ["scoreboard objectives add x dummy"],
+ "gear": ["scoreboard objectives add x dummy", "team add red", "team join red Bob"],
  "scores": ["scoreboard objectives add x dummy", "scoreboard objectives add y trigger"], "teams": ["team add red", "bossbar add a:b \"Bar\"", "scoreboard objectives add x dummy"],
  "data": ["data merge storage a:s {a:{b:{c:5}},l:[{k:1,v:2},{k:3}],s:\"string\",n:4.7d,ia:[I;4,5,6]}", "scoreboard objectives add x dummy"],
  "execute": ["scoreboard objectives add x dummy", "scoreboard objectives add y dummy", "scoreboard players set @a x 3", "bossbar add a:b \"Bar\"", "stopwatch create a:w", "data merge storage a:s {a:{b:1},l:[1,2,3]}", "ride @e[type=armor_stand,limit=1] mount @e[type=pig,limit=1]"],
@@ -169,13 +229,20 @@ SETUP = {
 FUNCTIONS = ["function a:one say one|scoreboard players add @s x 1|tellraw @a \"f\"", "function a:two function a:one|return 7|say never", "function a:macro $say $(x) and $(y)|say plain|$scoreboard players set $(y) x 4", "function a:ret return run scoreboard players set #v x 12", "function a:fail say before|return fail",
              "function a:deep execute as @a run function a:two|execute if score #v x matches 1.. run return 5|function a:nil", "function a:cond execute unless entity @e[type=cow] run return 0|return 3", "function a:fork execute as @e run scoreboard players add #n x 1|execute as @a store result score @s x run function a:ret|execute as @e run return 6", "function a:nil # nothing", "function a:bad say ok|no such command", "functiontag a:all a:one a:two a:ret", "functiontag a:none"]
 
+GEAR = ["gear", "items"]
 def scene(group, i):
     out = [f"scene {group}{i} {seed * 1000 + i}"]
+    if group in GEAR: out.append("set gear true")
+    if group == "items" and i == 0: out += ["problem minecraft:item_modifier " + m for m in MODS if m[0] in "{["] + ["problem minecraft:loot_table " + t for t in TABLES if t[0] == "{"]
     out += ["player Alice 0 1.5 0 2.5 30 10 0 4", f"player Bob 0 -3.5 0 2.5 -90 0 {pick('0123')} 2", f"player Carol {pick('001')} 0.5 {pick(['0', '3', '12'])} 0.5 0 0 0 0"]
     if r.random() < 0.4: out.append("player Dave 2 5 5 5 0 0 2 0")
     out += ["entity minecraft:pig 0 4.5 0 4.5 {Tags:[\"a\",\"b\"]}", "entity minecraft:zombie 0 5.5 0 -4.5 {CustomName:\"Zed\"}", "entity minecraft:armor_stand 0 0.5 0 -4.5 {}", "entity minecraft:marker 0 0.5 0 0.5 {data:{x:1b,y:\"Alice\",b:[1,2,3]}}", "entity minecraft:cow 1 0.5 0 0.5 {}", "entity minecraft:pig 0 -20.5 0 40.5 {Health:2f}"]
     out += ["block 0 0 0 5 minecraft:stone", "block 0 1 0 5 minecraft:barrel", "block 0 2 0 5 minecraft:oak_log[axis=x]", "block 0 3 0 5 minecraft:furnace"]
     if group == "area" and r.random() < 0.6: out.append("floor 0 -6 -6 6 6 0 minecraft:stone")
+    if group in GEAR:
+        for who in "012": out += [f"slot {who} {k} {stack()}" for k in r.sample(SLOT, 5)]
+        out.append(f"slot 4 98 {stack()}")
+        if group == "items": out += ["entity minecraft:donkey 0 2.5 0 -2.5 {ChestedHorse:1b,Tame:1b}", "entity minecraft:item_frame 0 -1.5 1 -1.5 {Item:{id:\"minecraft:stone\",count:1}}", "entity minecraft:item 0 -2.5 0 3.5 {Item:{id:\"minecraft:bundle\",count:1}}"] + [f"put 1 0 5 {k} {any_stack()}" for k in r.sample(range(27), 6)]
     if r.random() < 0.3: out.append("set tellops true")
     if r.random() < 0.3: out.append("set rconops true")
     if r.random() < 0.15: out.append("set forced 1")
@@ -186,6 +253,7 @@ def scene(group, i):
         c = pick(GROUPS[group])()
         if r.random() < 0.06: c = "gamerule " + pick(["send_command_feedback", "log_admin_commands"]) + " " + pick(["true", "false"])
         if c == "!time" or r.random() < 0.04: out.append(f"time {pick('1159')} {pick(['50', '1234', '3000'])}"); continue
+        if c.startswith("!slot") or c.startswith("!put"): out.append(c[1:]); continue
         who = pick(["server"] * 6 + ["0"] * 6 + ["1", "1", "2", "rcon"])
         level = "-" if r.random() < 0.85 else pick("0234")
         out.append(f"as {who} {level} {c}")

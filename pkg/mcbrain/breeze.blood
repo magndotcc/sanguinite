@@ -1,0 +1,341 @@
+// Breezes: they jump about their enemy in high curves, slide when they cannot, and shoot wind charges in between.
+namespace mcbrain
+
+pub const SENSE_BREEZE: u8 = 44
+
+/// Their places in `Brain.ints`: how long it goes on after losing sight of its enemy, and the wait for its next whirl.
+const Z_PATIENCE: u64 = 8
+const Z_WHIRL: u64 = 9
+const JUMP_ANGLES: [i32; 5] = [40, 55, 60, 75, 80]
+
+priv fn plan_breezes(mut p: Plans) {
+    let fam = p.family()
+    let b = Build.new(mut p, fam)
+    b.sense(SENSE_LIVING, 20, KNOWS_LIVING)
+    b.sense(SENSE_HURT_BY, 20, KNOWS_HURT)
+    b.sense(SENSE_PLAYERS, 20, KNOWS_PLAYERS)
+    b.sense(SENSE_BREEZE, 20, [M_NEAREST_LIVING_ENTITIES, M_NEAREST_VISIBLE_LIVING_ENTITIES, M_NEAREST_ATTACKABLE])
+    b.activity(A_CORE)
+    b.swim(0, 0.8f32)
+    b.look_sink(1, 45, 90)
+    b.activity(A_IDLE)
+    b.start_attack(0, FIND_NEAREST)
+    b.start_attack(1, FIND_WHO_HURT)
+    b.add(2, Node { kind: DO_WALK, style: LONG, min: 20, max: 40, n: 1 })
+    b.may(M_CANT_REACH_WALK_TARGET_SINCE)
+    b.lack(M_PATH)
+    b.need(M_WALK_TARGET)
+    b.run_one(3)
+    b.wait(1, 20, 100)
+    b.stroll(2, 0.6f32, 10, 7, false)
+    b.close()
+    b.activity(A_FIGHT)
+    b.act_need(M_ATTACK_TARGET)
+    b.act_lack(M_WALK_TARGET)
+    b.stop_attack(0, FIND_BREEZE, true)
+    b.add(1, Node { kind: DO_BREEZE_SHOOT, style: LONG, min: 20, max: 20 })
+    b.need(M_ATTACK_TARGET)
+    b.need(M_BREEZE_SHOOT)
+    for m in [M_BREEZE_SHOOT_COOLDOWN, M_BREEZE_SHOOT_CHARGING, M_BREEZE_SHOOT_RECOVERING, M_WALK_TARGET, M_BREEZE_JUMP_TARGET] { b.lack(m) }
+    b.add(2, Node { kind: DO_BREEZE_JUMP, style: LONG, min: 200, max: 200 })
+    b.need(M_ATTACK_TARGET)
+    for m in [M_BREEZE_JUMP_COOLDOWN, M_BREEZE_SHOOT, M_WALK_TARGET] { b.lack(m) }
+    b.may(M_BREEZE_JUMP_INHALING)
+    b.may(M_BREEZE_LEAVING_WATER)
+    b.add(3, Node { kind: DO_BREEZE_STUCK, style: LONG })
+    b.need(M_ATTACK_TARGET)
+    for m in [M_BREEZE_JUMP_INHALING, M_BREEZE_JUMP_TARGET, M_WALK_TARGET, M_BREEZE_SHOOT] { b.lack(m) }
+    b.add(4, Node { kind: DO_BREEZE_SLIDE, style: LONG })
+    b.need(M_ATTACK_TARGET)
+    for m in [M_WALK_TARGET, M_BREEZE_JUMP_COOLDOWN, M_BREEZE_SHOOT] { b.lack(m) }
+    assert b.finish(mut p) == PLAN_BREEZE
+}
+
+priv fn breeze_born(mut es: mcentity.Entities, i: u64) {
+    es.cold[i].mob.malus[mcphys.PATH_ON_TOP_OF_DROP_DOWN.to_u64()] = -1.0f32
+    es.cold[i].mob.malus[mcphys.PATH_FIRE.to_u64()] = -1.0f32
+    breeze_by_default(mut es, i)
+}
+
+/// Fighting is what it does by default.
+priv fn breeze_by_default(mut es: mcentity.Entities, i: u64) {
+    es.cold[i].brain.fallback = A_FIGHT
+    es.cold[i].brain.active = (1u32 << A_CORE.to_u32()) | (1u32 << A_FIGHT.to_u32())
+}
+
+priv fn breeze_before_tick(mut es: mcentity.Entities, i: u64) {
+    if es.cold[i].brain.plan == 0 { return }
+    let pose = es.hot[i].pose
+    if pose == mcentity.POSE_SHOOTING || pose == mcentity.POSE_INHALING || pose == mcentity.POSE_STANDING { let _ = es.hot[i].random.below(1) }
+    es.cold[i].brain.ints[Z_WHIRL] = if es.cold[i].brain.ints[Z_WHIRL] == 0 { es.hot[i].random.inclusive(1, 80).to_i64() } else { es.cold[i].brain.ints[Z_WHIRL] - 1 }
+    if es.cold[i].brain.ints[Z_WHIRL] == 0 { for _ in 0..2 { let _ = es.hot[i].random.next_float() } }
+}
+
+priv fn breeze_thinks<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let me = es.at(i)
+    think(mut es, mut w, mut env, i)
+    if es.is_alive(me) { first_activity(mut es, w, i, [A_FIGHT, A_IDLE]) }
+}
+
+priv fn sense_breeze<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    sense_living(mut es, mut w, mut env, i)
+    let best = mcentity.NO_HANDLE
+    for k in 0..es.cold[i].brain.crowds[CROWD_LIVING].len() {
+        let h = es.cold[i].brain.crowds[CROWD_LIVING][k]
+        let .Some(j) = ghost(es, h) else { continue }
+        if es.cold[j].living.creative || es.cold[j].living.spectator || !targetable(mut es, mut w, mut env, i, j, true, true) { continue }
+        best = h
+        break
+    }
+    remember_who(mut es, i, M_NEAREST_ATTACKABLE, best)
+}
+
+/// `getHurtBy`: who is behind the damage it remembers.
+priv fn who_hurt(es: mcentity.Entities, i: u64) -> Option<u64> {
+    if !has(es, i, M_HURT_BY) { return .None }
+    let .Some(j) = ghost(es, unpack(es.cold[i].brain.ints[INT_BY])) else { return .None }
+    return if mcentity.is_living(es, j) { .Some(j) } else { .None }
+}
+
+/// Whether it could not attack its enemy for 100 ticks: `wasEntityAttackableLastNTicks`, the other way round.
+priv fn breeze_lets_go<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, j: u64) -> bool {
+    if targetable(mut es, mut w, mut env, i, j, true, true) {
+        es.cold[i].brain.ints[Z_PATIENCE] = 100
+        return false
+    }
+    es.cold[i].brain.ints[Z_PATIENCE] -= 1
+    return es.cold[i].brain.ints[Z_PATIENCE] < 0
+}
+
+// ---- `SlideToTargetSink` ----
+
+priv fn slide_starts<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, i: u64) {
+    w.mob_sound(es, i, "entity.breeze.slide", 1.0f32, 1.0f32)
+    mcentity.set_pose(mut es, i, mcentity.POSE_SLIDING)
+}
+priv fn slide_stops(mut es: mcentity.Entities, i: u64) {
+    mcentity.set_pose(mut es, i, mcentity.POSE_STANDING)
+    if has(es, i, M_ATTACK_TARGET) { remember_flag(mut es, i, M_BREEZE_SHOOT, 60) }
+}
+
+// ---- where it goes ----
+
+/// `BreezeUtil.randomPointBehindTarget`.
+priv fn behind(mut es: mcentity.Entities, i: u64, env: mcentity.Env, j: u64) -> mcphys.Vec3 {
+    let turn = es.cold[j].living.y_head + 180.0f32 + es.hot[i].random.next_gaussian().to_f32() * 90.0f32 / 2.0f32
+    let far = (4.0f32 + es.hot[i].random.next_float() * 4.0f32).to_f64()
+    let a = (-turn * 0.017453292f32 - 3.1415927f32).to_f64()
+    let across = (env.sin.sin(a) * -1.0f32).to_f64()
+    let ahead = (env.sin.cos(a) * -1.0f32).to_f64()
+    return mcphys.Vec3 { x: es.hot[j].x + across * far, y: es.hot[j].y, z: es.hot[j].z + ahead * far }
+}
+
+/// Whether nothing solid is between its feet and a point.
+priv fn reaches<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, i: u64, w: W, env: mcentity.Env, to: mcphys.Vec3) -> bool {
+    let from = mcphys.Vec3 { x: es.hot[i].x, y: es.hot[i].y, z: es.hot[i].z }
+    if to.distance_sqr(from).sqrt() > std.num.max(50.0, mcentity.attr(es, i, mcentity.ATTR_FOLLOW_RANGE)) { return false }
+    return mcphys.clip_block(env.table.states.shapes, w, from, to, .Collider, .None, mcentity.mover_of(es, i)).missed
+}
+
+/// `snapToSurface`: the block over the ground below a point, or over the ceiling above it.
+priv fn surface<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, i: u64, w: W, env: mcentity.Env, at: mcphys.Vec3) -> Option<(i32, i32, i32)> {
+    let mover = mcentity.mover_of(es, i)
+    for far in [-10.0f64, 10.0] {
+        let hit = mcphys.clip_block(env.table.states.shapes, w, at, mcphys.Vec3 { x: at.x, y: at.y + far, z: at.z }, .Collider, .None, mover)
+        if hit.missed { continue }
+        let c = cell(hit.x, hit.y, hit.z)
+        return .Some((c.0, c.1 + 1, c.2))
+    }
+    return .None
+}
+
+/// `lookAt(EYES, point)`: all of it turns there at once.
+priv fn turns_to(mut es: mcentity.Entities, i: u64, x: f64, y: f64, z: f64) {
+    let dx = x - es.hot[i].x
+    let dy = y - mcentity.eye_y(es, i)
+    let dz = z - es.hot[i].z
+    let tilt = mcphys.wrap_degrees(mcentity.pitch_to(dy, (dx * dx + dz * dz).sqrt()))
+    let turn = mcphys.wrap_degrees(mcentity.yaw_to(dx, dz))
+    es.hot[i].x_rot = tilt
+    es.hot[i].y_rot = turn
+    es.hot[i].x_rot_o = tilt
+    es.cold[i].living.y_head = turn
+    es.cold[i].living.y_head_o = turn
+    es.cold[i].living.y_body = turn
+}
+
+// ---- its behaviours ----
+
+priv fn breeze_can_start<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, n: Node) -> bool {
+    match n.kind {
+        DO_BREEZE_SHOOT => {
+            if es.hot[i].pose != mcentity.POSE_STANDING { return false }
+            let .Some(j) = who_in(es, i, M_ATTACK_TARGET) else { return false }
+            if mcentity.dist_sqr(es, i, j) < 256.0 { return true }
+            forget(mut es, i, M_BREEZE_SHOOT)
+            return false
+        }
+        DO_BREEZE_JUMP => return finds_leap(mut es, mut w, mut env, i),
+        DO_BREEZE_STUCK => return mcentity.is_passenger(es, i) || es.hot[i].water > 0.0 || mcentity.has_effect(es, i, mcentity.EFFECT_LEVITATION),
+        _ => return es.hot[i].on_ground && !(es.hot[i].water > 0.0) && es.hot[i].pose == mcentity.POSE_STANDING,
+    }
+}
+
+/// `LongJump.canRun`.
+priv fn finds_leap<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) -> bool {
+    if !es.hot[i].on_ground && !(es.hot[i].water > 0.0) || floats(es, i) { return false }
+    if has(es, i, M_BREEZE_JUMP_TARGET) { return true }
+    let .Some(j) = who_in(es, i, M_ATTACK_TARGET) else { return false }
+    let d = mcentity.dist_sqr(es, i, j)
+    let range = mcentity.attr(es, i, mcentity.ATTR_FOLLOW_RANGE)
+    if !(d < range * range) {
+        forget(mut es, i, M_ATTACK_TARGET)
+        return false
+    }
+    if d.to_f32().sqrt() - 4.0f32 <= 0.0f32 { return false }
+    let c = own_cell(es, i)
+    if w.plans().block(mcentity.World.state(w, c.0, c.1, c.2)) & B_HONEY != 0 { return false }
+    for k in 1i32..=4 { if w.plans().block(mcentity.World.state(w, c.0, c.1 + k, c.2)) & B_AIR == 0 && !is_water(w, c.0, c.1 + k, c.2) { return false } }
+    let p = behind(mut es, i, env, j)
+    let .Some(to) = surface(es, i, w, env, p) else { return false }
+    if w.plans().block(mcentity.World.state(w, to.0, to.1 - 1, to.2)) & B_DANGEROUS != 0 { return false }
+    let mid = mcphys.Vec3 { x: to.0.to_f64() + 0.5, y: to.1.to_f64() + 0.5, z: to.2.to_f64() + 0.5 }
+    if !reaches(es, i, w, env, mid) && !reaches(es, i, w, env, mcphys.Vec3 { x: mid.x, y: (to.1 + 4).to_f64() + 0.5, z: mid.z }) { return false }
+    remember_place(mut es, i, M_BREEZE_JUMP_TARGET, to, 0)
+    return true
+}
+
+priv fn breeze_starts<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, n: Node) {
+    match n.kind {
+        DO_BREEZE_SHOOT => {
+            if who_in(es, i, M_ATTACK_TARGET) is .Some(_) { mcentity.set_pose(mut es, i, mcentity.POSE_SHOOTING) }
+            remember_flag(mut es, i, M_BREEZE_SHOOT_CHARGING, 15)
+            w.mob_sound(es, i, "entity.breeze.inhale", 1.0f32, 1.0f32)
+        }
+        DO_BREEZE_JUMP => {
+            if !has(es, i, M_BREEZE_JUMP_INHALING) { remember_flag(mut es, i, M_BREEZE_JUMP_INHALING, 10) }
+            mcentity.set_pose(mut es, i, mcentity.POSE_INHALING)
+            w.mob_sound(es, i, "entity.breeze.charge", 1.0f32, 1.0f32)
+            if has(es, i, M_BREEZE_JUMP_TARGET) {
+                let to = place_in(recall(es, i, M_BREEZE_JUMP_TARGET))
+                turns_to(mut es, i, to.0.to_f64() + 0.5, to.1.to_f64() + 0.5, to.2.to_f64() + 0.5)
+            }
+        }
+        DO_BREEZE_STUCK => remember_flag(mut es, i, M_BREEZE_SHOOT, 60),
+        _ => slides(mut es, mut w, mut env, i),
+    }
+}
+
+/// `Slide.start`: away when its enemy is close, else to somewhere around it.
+priv fn slides<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let .Some(j) = who_in(es, i, M_ATTACK_TARGET) else { return }
+    let c = own_cell(es, i)
+    let (ex, ey, ez) = (es.hot[j].x, es.hot[j].y, es.hot[j].z)
+    let (dx, dy, dz) = (c.0.to_f64() + 0.5 - ex, c.1.to_f64() + 0.5 - ey, c.2.to_f64() + 0.5 - ez)
+    let to: Option<mcphys.Vec3> = .None
+    if dx * dx + dz * dz < 16.0 && dy.abs() < 10.0 {
+        if mcentity.wander_away(mut es, w, env, i, 5, 5, ex, ez) is .Some(p) {
+            let v = mcphys.Vec3 { x: p.0, y: p.1, z: p.2 }
+            if reaches(es, i, w, env, v) && mcentity.dist_sqr_to(es, j, p.0, p.1, p.2) > mcentity.dist_sqr(es, j, i) { to = .Some(v) }
+        }
+    }
+    if to is .None {
+        if es.hot[i].random.next_bool() { to = .Some(behind(mut es, i, env, j)) } else {
+            let way = mcphys.Vec3 { x: ex - es.hot[i].x, y: ey - es.hot[i].y, z: ez - es.hot[i].z }
+            let far = way.length() - (8.0 + es.hot[i].random.next_double() * -4.0)
+            let v = way.normalize()
+            to = .Some(mcphys.Vec3 { x: es.hot[i].x + v.x * far, y: es.hot[i].y + v.y * far, z: es.hot[i].z + v.z * far })
+        }
+    }
+    if to is .Some(v) { remember(mut es, i, M_WALK_TARGET, walk_point((v.x, v.y, v.z), 0.6f32, 1)) }
+}
+
+priv fn breeze_goes_on(es: mcentity.Entities, i: u64, n: Node) -> bool {
+    match n.kind {
+        DO_BREEZE_SHOOT => return has(es, i, M_ATTACK_TARGET) && has(es, i, M_BREEZE_SHOOT),
+        DO_BREEZE_JUMP => return es.hot[i].pose != mcentity.POSE_STANDING && !has(es, i, M_BREEZE_JUMP_COOLDOWN),
+        _ => return false,
+    }
+}
+
+/// `Shoot.tick`.
+priv fn breeze_shoots<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let .Some(j) = who_in(es, i, M_ATTACK_TARGET) else { return }
+    turns_to(mut es, i, es.hot[j].x, es.hot[j].y, es.hot[j].z)
+    if has(es, i, M_BREEZE_SHOOT_CHARGING) || has(es, i, M_BREEZE_SHOOT_RECOVERING) { return }
+    remember_flag(mut es, i, M_BREEZE_SHOOT_RECOVERING, 4)
+    let from = es.hot[i].y + (es.hot[i].height / 2.0f32).to_f64() + 0.3f32.to_f64()
+    let part = if mcentity.is_passenger(es, j) { 0.8 } else { 0.3 }
+    let dx = es.hot[j].x - es.hot[i].x
+    let dy = es.hot[j].y + es.hot[j].height.to_f64() * part - from
+    let dz = es.hot[j].z - es.hot[i].z
+    let h = mcentity.spawn_new(mut es, mut env, mcentity.TYPE_BREEZE_WIND_CHARGE, es.hot[i].x, from, es.hot[i].z)
+    if es.slot(h) is .Some(a) {
+        es.cold[a].simple.owner = es.at(i)
+        mcentity.shoot(mut es, a, dx, dy, dz, 0.7f32, (5 - w.difficulty().to_i32() * 4).to_f32())
+    }
+    w.mob_sound(es, i, "entity.breeze.shoot", 1.5f32, 1.0f32)
+}
+
+/// `LongJump.tick`.
+priv fn breeze_jumps<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let wet = es.hot[i].water > 0.0
+    if !wet { forget(mut es, i, M_BREEZE_LEAVING_WATER) }
+    if es.hot[i].pose == mcentity.POSE_INHALING && !has(es, i, M_BREEZE_JUMP_INHALING) {
+        let .Some(v) = best_curve(mut es, mut w, mut env, i) else {
+            mcentity.set_pose(mut es, i, mcentity.POSE_STANDING)
+            return
+        }
+        if wet { remember_flag(mut es, i, M_BREEZE_LEAVING_WATER, i64.MAX) }
+        w.mob_sound(es, i, "entity.breeze.jump", 1.0f32, 1.0f32)
+        mcentity.set_pose(mut es, i, mcentity.POSE_LONG_JUMPING)
+        es.hot[i].y_rot = es.cold[i].living.y_body
+        es.cold[i].living.keeps_speed = true
+        es.hot[i].vx = v.x
+        es.hot[i].vy = v.y
+        es.hot[i].vz = v.z
+    } else if es.hot[i].pose == mcentity.POSE_LONG_JUMPING && (es.hot[i].on_ground || wet && !has(es, i, M_BREEZE_LEAVING_WATER)) {
+        w.mob_sound(es, i, "entity.breeze.land", 1.0f32, 1.0f32)
+        mcentity.set_pose(mut es, i, mcentity.POSE_STANDING)
+        es.cold[i].living.keeps_speed = false
+        let rest: i64 = if has(es, i, M_HURT_BY) { 2 } else { 10 }
+        remember_flag(mut es, i, M_BREEZE_JUMP_COOLDOWN, rest)
+        remember_flag(mut es, i, M_BREEZE_SHOOT, 100)
+    }
+}
+
+/// `calculateOptimalJumpVector`: its angles in a new order each time, the first that gets there.
+priv fn best_curve<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) -> Option<mcphys.Vec3> {
+    if !has(es, i, M_BREEZE_JUMP_TARGET) { return .None }
+    let to = place_in(recall(es, i, M_BREEZE_JUMP_TARGET))
+    let order = JUMP_ANGLES
+    for k in 0u64..4 {
+        let last = 4 - k
+        let q = es.hot[i].random.below(last.to_i32() + 1).to_u64()
+        let a = order[last]
+        order[last] = order[q]
+        order[q] = a
+    }
+    let most = 0.058333334f32 * mcentity.attr(es, i, mcentity.ATTR_FOLLOW_RANGE).to_f32()
+    for angle in order {
+        let .Some(v) = jump_curve(mut es, mut w, mut env, i, (to.0.to_f64() + 0.5, to.1.to_f64(), to.2.to_f64() + 0.5), most, angle, false) else { continue }
+        if !mcentity.has_effect(es, i, mcentity.EFFECT_JUMP_BOOST) { return .Some(v) }
+        let boost = 0.1f32 * (mcentity.effect_level(es, i, mcentity.EFFECT_JUMP_BOOST).to_f32() + 1.0f32)
+        return .Some(mcphys.Vec3 { x: v.x, y: v.y + v.normalize().y * boost.to_f64(), z: v.z })
+    }
+    return .None
+}
+
+priv fn breeze_stops(mut es: mcentity.Entities, i: u64, n: Node) {
+    if n.kind == DO_BREEZE_SHOOT {
+        if es.hot[i].pose == mcentity.POSE_SHOOTING { mcentity.set_pose(mut es, i, mcentity.POSE_STANDING) }
+        remember_flag(mut es, i, M_BREEZE_SHOOT_COOLDOWN, 10)
+        forget(mut es, i, M_BREEZE_SHOOT)
+    }
+    if n.kind == DO_BREEZE_JUMP {
+        if es.hot[i].pose == mcentity.POSE_LONG_JUMPING || es.hot[i].pose == mcentity.POSE_INHALING { mcentity.set_pose(mut es, i, mcentity.POSE_STANDING) }
+        forget(mut es, i, M_BREEZE_JUMP_TARGET)
+        forget(mut es, i, M_BREEZE_JUMP_INHALING)
+        forget(mut es, i, M_BREEZE_LEAVING_WATER)
+    }
+}

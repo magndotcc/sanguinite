@@ -43,6 +43,7 @@ public class GenOthers {
     static PrintWriter out;
     static Random random;
     static OtherLevel level;
+    static java.util.function.BiFunction<Long, Long, OtherLevel> maker = OtherLevel::start;
     static final Map<BlockPos, String> saved = new TreeMap<>(), hidden = new TreeMap<>();
     static final Map<Integer, Vec3> speeds = new TreeMap<>();
     static final Map<Integer, Boolean> torn = new TreeMap<>();
@@ -167,7 +168,7 @@ public class GenOthers {
 
     static void start(String name, long time) {
         long s = random.nextLong() & 0xffffffffffffL;
-        level = OtherLevel.start(s, time);
+        level = maker.apply(s, time);
         saved.clear();
         hidden.clear();
         torn.clear();

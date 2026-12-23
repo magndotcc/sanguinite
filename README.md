@@ -7,8 +7,10 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 *Sanguinite is a blood-red mineral. Inside the code the server is still called `bmc`.*
 
-> **Work in progress.** You can join, walk, chat, dig and build in real generated terrain, but it is not ready to be
-> played on. It has only been tested with bots so far, not with a real game client.
+> **Work in progress.** You can join with the real game, walk, chat, use commands, dig and build in real generated
+> terrain, but it is not ready to be played on: mobs, chests and saving are still being connected.
+
+![The real Minecraft client on a Sanguinite server](assets/first-join.png)
 
 ## What works
 
@@ -16,9 +18,10 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 |---|---|---|
 | Joining, chat, basic commands | Saving, also in a compact format of its own | Mobs and villagers |
 | Vanilla's terrain, biomes, caves, structures | Crafting, loot, enchanting, trading rules | Using items: food, bows, buckets |
-| Digging, placing, creative mode | Chests, furnaces, signs and other block entities | Most commands |
-| Redstone, pistons, fluids | Portals, beds, respawning | Boats, minecarts, item frames |
-| Rain, snow, day and night | Advancements, statistics, maps, data packs | The ender dragon |
+| The Nether and the End, portals | Chests, furnaces, signs and other block entities | Most commands |
+| Digging, placing, creative mode | Beds, respawning | Boats, minecarts, item frames |
+| Redstone, pistons, fluids | Advancements, statistics, maps | The ender dragon |
+| Rain, snow, day and night | Data packs and `/reload` | Vanilla's management server |
 
 "Tested" means compared with vanilla's own answers: hundreds of thousands of recorded cases, and every one has to match.
 [docs/GOLDENS.md](docs/GOLDENS.md) lists them.

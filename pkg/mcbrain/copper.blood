@@ -1,0 +1,558 @@
+// Copper golems: they carry things from copper chests to others, weather, and end as statues.
+// `TransportItemsBetweenContainers` keeps its state in the brain's numbers.
+namespace mcbrain
+
+pub const FIELD_WEATHERED: u64 = 16
+pub const FIELD_GOLEM_DOES: u64 = 17
+const OXIDIZED: i32 = 3
+/// Its own places in `Brain.ints`: when it weathers next, -1 before that is known and -2 when waxed; the lightning that struck last.
+pub const G_WEATHERS: u64 = 8
+const G_BOLT: u64 = 9
+/// The chest it goes to, the state that had, what it does there and for how long.
+const G_AIMS: u64 = 11
+const G_CHEST: u64 = 12
+const G_STATE: u64 = 13
+const G_PHASE: u64 = 14
+const G_DEED: u64 = 15
+const G_TICKS: u64 = 16
+/// The chest it holds open.
+const G_OPENED: u64 = 17
+const G_OPEN_AT: u64 = 18
+
+const GOES: i64 = 0
+const QUEUES: i64 = 1
+const HANDLES: i64 = 2
+/// What it does at a chest, as `CopperGolemState` numbers it.
+const DEED_TAKES: i64 = 1
+const DEED_FINDS_NOTHING: i64 = 2
+const DEED_PUTS: i64 = 3
+const DEED_CANNOT_PUT: i64 = 4
+const AT_CHEST: i64 = 60
+const MOST_CARRIED: i32 = 16
+
+const CHEST_WAYS: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+/// The way to the right of each of those.
+const RIGHT_OF: [u64; 4] = [3, 2, 0, 1]
+const LEFT_OF: [u64; 4] = [2, 3, 1, 0]
+
+/// One half of a chest by its state.
+@derive(Copy)
+pub struct Half {
+    pub copper: bool
+    pub first: u32
+    pub facing: u64
+    /// 0 alone, 1 left, 2 right.
+    pub side: u32
+}
+
+pub fn Lore.half(l: Lore, st: u32) -> Option<Half> {
+    if l.block(st) & B_CHEST == 0 { return .None }
+    for c in l.chests { if st >= c.0 && st < c.0 + 24 { return .Some(Half { copper: c.1, first: c.0, facing: ((st - c.0) / 6).to_u64(), side: (st - c.0) / 2 % 3 }) } }
+    return .None
+}
+
+/// `getConnectedDirection`.
+fn Half.way(h: Half) -> (i32, i32) { return CHEST_WAYS[if h.side == 1 { RIGHT_OF[h.facing] } else { LEFT_OF[h.facing] }] }
+fn Half.other(h: Half, c: (i32, i32, i32)) -> (i32, i32, i32) {
+    let d = h.way()
+    return (c.0 + d.0, c.1, c.2 + d.1)
+}
+
+/// The chests a container is made of, the first slots first.
+@derive(Copy)
+priv struct Chests {
+    a: (i32, i32, i32)
+    b: (i32, i32, i32)
+    both: bool
+}
+
+priv fn plan_copper_golems(mut p: Plans) {
+    let fam = p.family()
+    let b = Build.new(mut p, fam)
+    b.sense(SENSE_LIVING, 20, KNOWS_LIVING)
+    b.sense(SENSE_HURT_BY, 20, KNOWS_HURT)
+    b.activity(A_CORE)
+    b.panic(0, 1.5f32, PANIC_WALK)
+    b.look_sink(1, 45, 90)
+    b.walk_sink(2, 150, 250)
+    b.doors(3)
+    b.count_down(4, M_GAZE_COOLDOWN_TICKS)
+    b.count_down(5, M_TRANSPORT_ITEMS_COOLDOWN_TICKS)
+    b.activity(A_IDLE)
+    b.add(0, Node { kind: DO_HAUL, style: LONG, min: 60, max: 60, endless: true, speed: 1.0f32 })
+    b.may(M_VISITED_BLOCK_POSITIONS)
+    b.may(M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS)
+    b.may(M_WALK_TARGET)
+    b.may(M_LOOK_TARGET)
+    b.lack(M_TRANSPORT_ITEMS_COOLDOWN_TICKS)
+    b.lack(M_IS_PANICKING)
+    b.look_sometimes(1, mcentity.PLAYER_TYPE_ID, 6.0f32, 40, 80)
+    b.run_one_resting(2)
+    b.stroll(1, 1.0f32, 2, 2, true)
+    b.wait(1, 30, 60)
+    b.close()
+    assert b.finish(mut p) == PLAN_COPPER_GOLEM
+}
+
+/// A `RunOne` for the while it has nothing to carry.
+fn Build.run_one_resting(mut b: Build, pri: i32) {
+    b.add(pri, Node { kind: DO_GATE, style: GATE, shuffled: true })
+    b.lack(M_WALK_TARGET)
+    b.need(M_TRANSPORT_ITEMS_COOLDOWN_TICKS)
+    b.open()
+}
+
+priv fn golem_born(mut es: mcentity.Entities, i: u64) {
+    es.cold[i].mob.nav.required = 48.0f32
+    es.cold[i].mob.nav.open_doors = true
+    es.cold[i].mob.persistent = true
+    es.cold[i].mob.malus[mcphys.PATH_FIRE_IN_NEIGHBOR.to_u64()] = 16.0f32
+    es.cold[i].mob.malus[mcphys.PATH_DAMAGING_IN_NEIGHBOR.to_u64()] = 16.0f32
+    es.cold[i].mob.malus[mcphys.PATH_FIRE.to_u64()] = -1.0f32
+    es.cold[i].brain.ints[G_WEATHERS] = -1
+    let wait = 60 + es.hot[i].random.below(40)
+    remember_number(mut es, i, M_TRANSPORT_ITEMS_COOLDOWN_TICKS, wait.to_i64())
+}
+
+// ---- chests ----
+
+/// `isChestBlockedAt`: a whole block or a sitting cat on it.
+fn lid_blocked<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, mut env: mcentity.Env, c: (i32, i32, i32)) -> bool {
+    if env.table.has(mcentity.World.state(w, c.0, c.1 + 1, c.2), mcentity.STATE_CONDUCTOR) { return true }
+    let near = std.mem.take(mut env.near)
+    near.clear()
+    es.in_box(mcphys.Aabb.of(c.0.to_f64(), c.1.to_f64() + 1.0, c.2.to_f64(), c.0.to_f64() + 1.0, c.1.to_f64() + 2.0, c.2.to_f64() + 1.0), mut near)
+    let cat = false
+    for h in near { if es.hot[h.slot.to_u64()].type_id == mcentity.TYPE_CAT && mcentity.sits_now(es, h.slot.to_u64()) { cat = true } }
+    env.near = move near
+    return cat
+}
+
+/// `ChestBlock.getContainer` for a chest of a state: nothing when a lid cannot open.
+fn chests_at<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, mut env: mcentity.Env, c: (i32, i32, i32), st: u32) -> Option<Chests> {
+    let h = w.plans().half(st) ?? return .None
+    if w.plans().half(mcentity.World.state(w, c.0, c.1, c.2)) is .None || lid_blocked(es, w, mut env, c) { return .None }
+    let alone = Chests { a: c, b: c, both: false }
+    if h.side == 0 { return .Some(alone) }
+    let o = h.other(c)
+    let .Some(q) = w.plans().half(mcentity.World.state(w, o.0, o.1, o.2)) else { return .Some(alone) }
+    if q.first != h.first || q.side == 0 || q.side == h.side || q.facing != h.facing { return .Some(alone) }
+    if lid_blocked(es, w, mut env, o) { return .None }
+    return .Some(if h.side == 2 { Chests { a: c, b: o, both: true } } else { Chests { a: o, b: c, both: true } })
+}
+
+fn Chests.size(c: Chests) -> i32 { return if c.both { 54 } else { 27 } }
+fn chest_get<W: mcentity.World + mcphys.BlockAccess + Host>(w: W, c: Chests, k: i32) -> mcentity.Stack { return if k < 27 { w.chest_item(c.a, k) } else { w.chest_item(c.b, k - 27) } }
+fn chest_put<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, c: Chests, k: i32, s: mcentity.Stack) { if k < 27 { w.put_chest_item(c.a, k, s) } else { w.put_chest_item(c.b, k - 27, s) } }
+
+/// `hasContainerOpen`: whether a golem holds this chest open, or the other half of it.
+pub fn holds_open<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, i: u64, w: W, c: (i32, i32, i32)) -> bool {
+    if es.hot[i].type_id != mcentity.TYPE_COPPER_GOLEM || es.cold[i].brain.plan == 0 || es.cold[i].brain.ints[G_OPENED] == 0 { return false }
+    let at = unpack_pos(es.cold[i].brain.ints[G_OPEN_AT])
+    if at == c { return true }
+    let h = w.plans().half(mcentity.World.state(w, at.0, at.1, at.2)) ?? return false
+    return h.side != 0 && h.other(at) == c
+}
+
+/// `getEntitiesWithContainerOpen` is not empty.
+fn in_use<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, mut env: mcentity.Env, c: (i32, i32, i32)) -> bool {
+    if w.chest_watched(c) { return true }
+    let near = std.mem.take(mut env.near)
+    near.clear()
+    es.in_box(mcphys.Aabb.of(c.0.to_f64() - 7.0, c.1.to_f64() - 7.0, c.2.to_f64() - 7.0, c.0.to_f64() + 8.0, c.1.to_f64() + 8.0, c.2.to_f64() + 8.0), mut near)
+    let yes = false
+    for h in near { if holds_open(es, h.slot.to_u64(), w, c) { yes = true } }
+    env.near = move near
+    return yes
+}
+
+/// The other half of its chest, if there is a container in that.
+fn connected<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, mut env: mcentity.Env, c: (i32, i32, i32), st: u32) -> Option<(i32, i32, i32)> {
+    let h = w.plans().half(st) ?? return .None
+    if h.side == 0 { return .None }
+    let o = h.other(c)
+    if chests_at(es, w, mut env, o, mcentity.World.state(w, o.0, o.1, o.2)) is .None { return .None }
+    return .Some(o)
+}
+
+fn others_there<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, mut env: mcentity.Env, c: (i32, i32, i32), st: u32) -> bool {
+    if in_use(es, w, mut env, c) { return true }
+    let o = connected(es, w, mut env, c, st) ?? return false
+    return in_use(es, w, mut env, o)
+}
+
+// ---- choosing a chest ----
+
+fn hands_empty(es: mcentity.Entities, i: u64) -> bool { return es.cold[i].living.equipment[mcentity.SLOT_MAINHAND].empty() }
+
+fn knows_place(es: mcentity.Entities, i: u64, list: u64, m: u8, c: (i32, i32, i32)) -> bool {
+    if !has(es, i, m) { return false }
+    for k in 0..es.cold[i].brain.places[list].len() { if es.cold[i].brain.places[list][k] == c { return true } }
+    return false
+}
+
+fn been_there(es: mcentity.Entities, i: u64, at: (i32, i32, i32), dimension: i32) -> bool {
+    let c = place_with(at, dimension)
+    return knows_place(es, i, PLACES_OWN, M_VISITED_BLOCK_POSITIONS, c) || knows_place(es, i, PLACES_SPARE, M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, c)
+}
+
+/// `getTransportTarget`.
+fn next_chest<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) -> Option<(i32, i32, i32)> {
+    let c = own_cell(es, i)
+    let rides = es.slot(es.hot[i].vehicle) is .Some(_)
+    let far: i32 = if rides { 1 } else { 32 }
+    let high: i32 = if rides { 1 } else { 8 }
+    let r: i32 = if rides { 1 } else { 3 }
+    let empty = hands_empty(es, i)
+    let spots: Vec<(i32, i32, i32)> = std.mem.take(mut es.cold[i].brain.places[PLACES_FARMLAND])
+    spots.clear()
+    for cz in (c.2 >> 4) - r..=(c.2 >> 4) + r { for cx in (c.0 >> 4) - r..=(c.0 >> 4) + r { w.chests(cx, cz, mut spots) } }
+    let best: Option<(i32, i32, i32)> = .None
+    let least = f32.MAX.to_f64()
+    for p in spots {
+        let (x, y, z) = (p.0.to_f64() + 0.5 - es.hot[i].x, p.1.to_f64() + 0.5 - es.hot[i].y, p.2.to_f64() + 0.5 - es.hot[i].z)
+        let d = x * x + y * y + z * z
+        if !(d < least) || (p.0 - c.0).abs() > far || (p.1 - c.1).abs() > high || (p.2 - c.2).abs() > far { continue }
+        let st = mcentity.World.state(w, p.0, p.1, p.2)
+        let .Some(h) = w.plans().half(st) else { continue }
+        if h.copper != empty || chests_at(es, w, mut env, p, st) is .None || been_there(es, i, p, Host.dimension(w)) { continue }
+        if connected(es, w, mut env, p, st) is .Some(o) { if been_there(es, i, o, Host.dimension(w)) { continue } }
+        if w.chest_locked(p) { continue }
+        best = .Some(p)
+        least = d
+    }
+    spots.clear()
+    es.cold[i].brain.places[PLACES_FARMLAND] = move spots
+    return best
+}
+
+fn aimed_at(es: mcentity.Entities, i: u64) -> (i32, i32, i32) { return unpack_pos(es.cold[i].brain.ints[G_CHEST]) }
+
+/// `updateInvalidTarget`: whether it needed another.
+fn renews_chest<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) -> bool {
+    if chest_good(mut es, mut w, mut env, i) { return false }
+    lets_chest_go(mut es, i)
+    if next_chest(mut es, mut w, mut env, i) is .Some(c) {
+        es.cold[i].brain.ints[G_AIMS] = 1
+        es.cold[i].brain.ints[G_CHEST] = mcentity.pack_pos(c.0, c.1, c.2).to_i64()
+        es.cold[i].brain.ints[G_STATE] = mcentity.World.state(w, c.0, c.1, c.2).to_i64()
+        sets_out(mut es, i)
+        // `setVisitedBlockPos`.
+        let p = place_with(c, Host.dimension(w))
+        if !has(es, i, M_VISITED_BLOCK_POSITIONS) { es.cold[i].brain.places[PLACES_OWN].clear() }
+        if !knows_place(es, i, PLACES_OWN, M_VISITED_BLOCK_POSITIONS, p) { es.cold[i].brain.places[PLACES_OWN].push(p) }
+        if es.cold[i].brain.places[PLACES_OWN].len() > 10 { gives_up(mut es, i) } else { remember_flag(mut es, i, M_VISITED_BLOCK_POSITIONS, 6000) }
+    } else { gives_up(mut es, i) }
+    return true
+}
+
+/// `hasValidTarget`.
+fn chest_good<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) -> bool {
+    if es.cold[i].brain.ints[G_AIMS] == 0 { return false }
+    let c = aimed_at(es, i)
+    let st = es.cold[i].brain.ints[G_STATE].to_u32()
+    let .Some(h) = w.plans().half(st) else { return false }
+    if h.copper != hands_empty(es, i) { return false }
+    let .Some(now) = w.plans().half(mcentity.World.state(w, c.0, c.1, c.2)) else { return false }
+    if now.first != h.first && !(now.copper && h.copper) || lid_blocked(es, w, mut env, c) { return false }
+    if es.cold[i].brain.ints[G_PHASE] != GOES || way_there(mut es, mut w, mut env, i, c, h) { return true }
+    // `markVisitedBlockPosAsUnreachable`.
+    let p = place_with(c, Host.dimension(w))
+    if !has(es, i, M_VISITED_BLOCK_POSITIONS) { es.cold[i].brain.places[PLACES_OWN].clear() }
+    let k: u64 = 0
+    while k < es.cold[i].brain.places[PLACES_OWN].len() { if es.cold[i].brain.places[PLACES_OWN][k] == p { let _ = es.cold[i].brain.places[PLACES_OWN].try_remove(k) } else { k += 1 } }
+    if !has(es, i, M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS) { es.cold[i].brain.places[PLACES_SPARE].clear() }
+    if !knows_place(es, i, PLACES_SPARE, M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, p) { es.cold[i].brain.places[PLACES_SPARE].push(p) }
+    if es.cold[i].brain.places[PLACES_SPARE].len() > 50 { gives_up(mut es, i) } else {
+        remember_flag(mut es, i, M_VISITED_BLOCK_POSITIONS, 6000)
+        remember_flag(mut es, i, M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, 6000)
+    }
+    return false
+}
+
+/// `hasValidTravellingPath`.
+fn way_there<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, c: (i32, i32, i32), h: Half) -> bool {
+    let half = (es.hot[i].bb.max_y - es.hot[i].bb.min_y) / 2.0
+    let from = mcphys.Vec3 { x: es.hot[i].x, y: es.hot[i].y + half, z: es.hot[i].z }
+    let there = es.cold[i].mob.nav.has_path
+    if there {
+        let n = es.cold[i].mob.nav.nodes.len()
+        if n > 0 {
+            let e = es.cold[i].mob.nav.nodes[n - 1]
+            from = mcphys.Vec3 { x: e.x.to_f64() + 0.5, y: e.y.to_f64() + half, z: e.z.to_f64() + 0.5 }
+        }
+    } else if mcentity.path_to(mut es, w, env, i, c.0, c.1, c.2, 0) is .Some(p) {
+        there = true
+        if p.nodes.len() > 0 {
+            let e = p.nodes[p.nodes.len() - 1]
+            from = mcphys.Vec3 { x: e.x.to_f64() + 0.5, y: e.y.to_f64() + half, z: e.z.to_f64() + 0.5 }
+        }
+    }
+    if !chest_within(es, i, touch_range(es, i), c, h, from) { return !there }
+    return side_seen(es, w, env, i, c, from)
+}
+
+/// `getInteractionRange`: farther when its path has ended.
+fn touch_range(es: mcentity.Entities, i: u64) -> f64 { return if es.cold[i].mob.nav.has_path && es.cold[i].mob.nav.next >= es.cold[i].mob.nav.nodes.len() { 1.0 } else { 0.5 } }
+
+/// `isWithinTargetDistance` from a middle of its lid.
+fn chest_within(es: mcentity.Entities, i: u64, far: f64, c: (i32, i32, i32), h: Half, from: mcphys.Vec3) -> bool {
+    let b = es.hot[i].bb
+    let (wx, wy, wz) = ((b.max_x - b.min_x) / 2.0, (b.max_y - b.min_y) / 2.0, (b.max_z - b.min_z) / 2.0)
+    let d: (i32, i32) = if h.side == 0 { (0, 0) } else { h.way() }
+    let low_x = (if d.0 < 0 { 0.0 } else { 0.0625 }) - far + c.0.to_f64()
+    let high_x = (if d.0 > 0 { 1.0 } else { 0.9375 }) + far + c.0.to_f64()
+    let low_z = (if d.1 < 0 { 0.0 } else { 0.0625 }) - far + c.2.to_f64()
+    let high_z = (if d.1 > 0 { 1.0 } else { 0.9375 }) + far + c.2.to_f64()
+    return low_x < from.x + wx && high_x > from.x - wx && 0.0 - 0.5 + c.1.to_f64() < from.y + wy && 0.875 + 0.5 + c.1.to_f64() > from.y - wy && low_z < from.z + wz && high_z > from.z - wz
+}
+
+const CHEST_SIDES: [(f64, f64, f64); 6] = [(0.0, -0.5, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, -0.5), (0.0, 0.0, 0.5), (-0.5, 0.0, 0.0), (0.5, 0.0, 0.0)]
+
+/// `canSeeAnyTargetSide`.
+fn side_seen<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, w: W, env: mcentity.Env, i: u64, c: (i32, i32, i32), from: mcphys.Vec3) -> bool {
+    for d in CHEST_SIDES {
+        let to = mcphys.Vec3 { x: c.0.to_f64() + 0.5 + d.0, y: c.1.to_f64() + 0.5 + d.1, z: c.2.to_f64() + 0.5 + d.2 }
+        let hit = mcphys.clip_collider(env.table.states.shapes, w, mcentity.mover_of(es, i), from, to)
+        if !hit.missed && (hit.bx, hit.by, hit.bz) == c { return true }
+    }
+    return false
+}
+
+// ---- going, waiting, handling ----
+
+fn middle_of(es: mcentity.Entities, i: u64) -> mcphys.Vec3 { return mcphys.Vec3 { x: es.hot[i].x, y: es.hot[i].y + (es.hot[i].bb.max_y - es.hot[i].bb.min_y) / 2.0, z: es.hot[i].z } }
+
+/// `stopTargetingCurrentTarget`.
+fn lets_chest_go(mut es: mcentity.Entities, i: u64) {
+    es.cold[i].brain.ints[G_TICKS] = 0
+    es.cold[i].brain.ints[G_AIMS] = 0
+    mcentity.nav_stop(mut es, i)
+    forget(mut es, i, M_WALK_TARGET)
+}
+
+/// `enterCooldownAfterNoMatchingTargetFound`.
+fn gives_up(mut es: mcentity.Entities, i: u64) {
+    lets_chest_go(mut es, i)
+    remember_number(mut es, i, M_TRANSPORT_ITEMS_COOLDOWN_TICKS, 140)
+    forget(mut es, i, M_VISITED_BLOCK_POSITIONS)
+    forget(mut es, i, M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS)
+}
+
+/// `clearMemoriesAfterMatchingTargetFound`.
+fn is_done_there(mut es: mcentity.Entities, i: u64) {
+    lets_chest_go(mut es, i)
+    forget(mut es, i, M_VISITED_BLOCK_POSITIONS)
+    forget(mut es, i, M_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS)
+}
+
+/// `onStartTravelling`.
+fn sets_out(mut es: mcentity.Entities, i: u64) {
+    es.cold[i].brain.ints[G_OPENED] = 0
+    let _ = es.cold[i].data.set_int(FIELD_GOLEM_DOES, 0)
+    es.cold[i].brain.ints[G_PHASE] = GOES
+    es.cold[i].brain.ints[G_DEED] = 0
+    es.cold[i].brain.ints[G_TICKS] = 0
+}
+
+/// `stopInPlace`, which lets it fall on.
+fn stands_still(mut es: mcentity.Entities, i: u64) {
+    let down = es.hot[i].vy
+    mcentity.stop_in_place(mut es, i)
+    es.hot[i].vy = down
+}
+
+priv fn haul_starts(mut es: mcentity.Entities, i: u64) { es.cold[i].mob.nav.below_surface = true }
+
+priv fn haul_goes_on<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, i: u64, w: W) -> bool { return !has(es, i, M_TRANSPORT_ITEMS_COOLDOWN_TICKS) && !has(es, i, M_IS_PANICKING) && !w.leashed(es.hot[i].entity_id) }
+
+priv fn haul_ends(mut es: mcentity.Entities, i: u64) {
+    sets_out(mut es, i)
+    es.cold[i].mob.nav.below_surface = false
+}
+
+priv fn haul_ticks<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, n: Node) {
+    let renewed = renews_chest(mut es, mut w, mut env, i)
+    if es.cold[i].brain.ints[G_AIMS] == 0 {
+        haul_ends(mut es, i)
+        return
+    }
+    if renewed { return }
+    let c = aimed_at(es, i)
+    let st = es.cold[i].brain.ints[G_STATE].to_u32()
+    if es.cold[i].brain.ints[G_PHASE] == QUEUES && !others_there(es, w, mut env, c, st) {
+        es.cold[i].brain.ints[G_PHASE] = GOES
+        walk_and_look(mut es, i, track_block(c), n.speed, 0)
+    }
+    if es.cold[i].brain.ints[G_PHASE] == GOES { comes_near(mut es, mut w, mut env, i, n, c, st) }
+    if es.cold[i].brain.ints[G_PHASE] == HANDLES { handles(mut es, mut w, mut env, i, c, st) }
+}
+
+/// `onTravelToTarget`.
+fn comes_near<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, n: Node, c: (i32, i32, i32), st: u32) {
+    let .Some(h) = w.plans().half(st) else { return }
+    let at = middle_of(es, i)
+    if chest_within(es, i, 3.0, c, h, at) && others_there(es, w, mut env, c, st) {
+        stands_still(mut es, i)
+        es.cold[i].brain.ints[G_PHASE] = QUEUES
+    } else if chest_within(es, i, touch_range(es, i), c, h, at) {
+        if chests_at(es, w, mut env, c, st) is .Some(lid) {
+            es.cold[i].brain.ints[G_DEED] = deed_for(es, i, w, lid)
+            es.cold[i].brain.ints[G_PHASE] = HANDLES
+        } else { lets_chest_go(mut es, i) }
+    } else { walk_and_look(mut es, i, track_block(c), n.speed, 0) }
+}
+
+/// `doReachedTargetInteraction`: which of the four it is.
+fn deed_for<W: mcentity.World + mcphys.BlockAccess + Host>(es: mcentity.Entities, i: u64, w: W, lid: Chests) -> i64 {
+    let mine = es.cold[i].living.equipment[mcentity.SLOT_MAINHAND]
+    let empty = true
+    let same = false
+    for k in 0..lid.size() {
+        let s = chest_get(w, lid, k)
+        if s.empty() { continue }
+        empty = false
+        if s.item == mine.item { same = true }
+    }
+    if mine.empty() { return if empty { DEED_FINDS_NOTHING } else { DEED_TAKES } }
+    return if empty || same { DEED_PUTS } else { DEED_CANNOT_PUT }
+}
+
+const DEED_SOUNDS: [str; 5] = ["", "entity.copper_golem.item_get", "entity.copper_golem.item_no_get", "entity.copper_golem.item_drop", "entity.copper_golem.item_no_drop"]
+
+/// `onReachedTarget`.
+fn handles<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, c: (i32, i32, i32), st: u32) {
+    let .Some(h) = w.plans().half(st) else { return }
+    if !chest_within(es, i, 2.0, c, h, middle_of(es, i)) {
+        sets_out(mut es, i)
+        return
+    }
+    es.cold[i].brain.ints[G_TICKS] += 1
+    let t = es.cold[i].brain.ints[G_TICKS]
+    remember(mut es, i, M_LOOK_TARGET, track_block(c))
+    stands_still(mut es, i)
+    let found = chests_at(es, w, mut env, c, st)
+    let deed = es.cold[i].brain.ints[G_DEED]
+    if deed != 0 && found is .Some(lid) {
+        if t == 1 {
+            opens(mut w, mut env, lid, es.hot[i].entity_id, true)
+            es.cold[i].brain.ints[G_OPENED] = 1
+            es.cold[i].brain.ints[G_OPEN_AT] = mcentity.pack_pos(c.0, c.1, c.2).to_i64()
+            let _ = es.cold[i].data.set_int(FIELD_GOLEM_DOES, deed.to_i32())
+        }
+        if t == 9 { w.mob_sound(es, i, DEED_SOUNDS[deed.to_u64()], 1.0f32, 1.0f32) }
+        if t == AT_CHEST {
+            // Of a big chest vanilla does not know who has it open: that closes by its own check.
+            if !lid.both && holds_open(es, i, w, lid.a) { opens(mut w, mut env, lid, es.hot[i].entity_id, false) }
+            es.cold[i].brain.ints[G_OPENED] = 0
+        }
+    }
+    if t < AT_CHEST { return }
+    let .Some(lid) = found else {
+        lets_chest_go(mut es, i)
+        return
+    }
+    let what = deed_for(es, i, w, lid)
+    if what == DEED_TAKES { takes(mut es, mut w, mut env, i, lid) } else if what == DEED_PUTS { puts(mut es, mut w, mut env, i, lid) } else { lets_chest_go(mut es, i) }
+    sets_out(mut es, i)
+}
+
+fn opens<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut env: mcentity.Env, lid: Chests, who: i32, open: bool) {
+    w.chest_opens(mut env, lid.a, who, open)
+    if lid.both { w.chest_opens(mut env, lid.b, who, open) }
+}
+
+/// `pickUpItems`.
+fn takes<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, lid: Chests) {
+    for k in 0..lid.size() {
+        let s = chest_get(w, lid, k)
+        if s.empty() { continue }
+        let n = std.num.min(s.count, MOST_CARRIED)
+        chest_put(mut w, lid, k, if n == s.count { mcentity.Stack {} } else { mcentity.Stack { count: s.count - n, ..s } })
+        mcentity.equip(mut es, mut w, mut env, i, mcentity.SLOT_MAINHAND, mcentity.Stack { count: n, ..s })
+        break
+    }
+    mcentity.always_drops(mut es, i, mcentity.SLOT_MAINHAND)
+    is_done_there(mut es, i)
+}
+
+/// `putDownItem`.
+fn puts<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, lid: Chests) {
+    let s = es.cold[i].living.equipment[mcentity.SLOT_MAINHAND]
+    for k in 0..lid.size() {
+        let t = chest_get(w, lid, k)
+        if t.empty() {
+            chest_put(mut w, lid, k, s)
+            s = mcentity.Stack {}
+            break
+        }
+        let room = (w.max_stack(t) ?? env.items.max_stack(t.item)) - t.count
+        if t.item != s.item || t.key != s.key || room <= 0 { continue }
+        chest_put(mut w, lid, k, mcentity.Stack { count: t.count + std.num.min(room, s.count), ..t })
+        if s.count <= room {
+            s = mcentity.Stack {}
+            break
+        }
+        s.count -= room
+    }
+    mcentity.equip(mut es, mut w, mut env, i, mcentity.SLOT_MAINHAND, s)
+    if s.empty() { is_done_there(mut es, i) } else { lets_chest_go(mut es, i) }
+}
+
+// ---- weathering ----
+
+pub fn is_waxed(es: mcentity.Entities, i: u64) -> bool { return es.cold[i].brain.ints[G_WEATHERS] == -2 }
+pub fn set_waxed(mut es: mcentity.Entities, i: u64, on: bool) { if on != is_waxed(es, i) { es.cold[i].brain.ints[G_WEATHERS] = if on { -2 } else { -1 } } }
+
+/// Scraped with an axe or struck by lightning: a step back.
+pub fn unweathers(mut es: mcentity.Entities, i: u64) {
+    let now = es.cold[i].data.int(FIELD_WEATHERED)
+    if now <= 0 { return }
+    es.cold[i].brain.ints[G_WEATHERS] = -1
+    let _ = es.cold[i].data.set_int(FIELD_WEATHERED, now - 1)
+}
+
+/// `thunderHit`.
+priv fn golem_struck<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, bolt: i32) {
+    let me = es.at(i)
+    es.hot[i].fire_ticks += 1
+    if es.hot[i].fire_ticks == 0 { mcentity.ignite(mut es, i, 160) }
+    let _ = mcentity.hurt(mut es, mut w, mut env, i, mcentity.Damage.of(mcentity.DMG_LIGHTNING_BOLT, 5.0f32))
+    if !es.is_alive(me) { return }
+    if es.cold[i].brain.ints[G_BOLT] == bolt.to_i64() + 1 { return }
+    es.cold[i].brain.ints[G_BOLT] = bolt.to_i64() + 1
+    if !is_waxed(es, i) { unweathers(mut es, i) }
+}
+
+/// `updateWeathering`.
+priv fn golem_ticked<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    if is_waxed(es, i) { return }
+    if es.cold[i].brain.ints[G_WEATHERS] == -1 {
+        es.cold[i].brain.ints[G_WEATHERS] = w.game_time().wrapping_add(env.random.inclusive(504000, 552000).to_i64())
+        return
+    }
+    let now = es.cold[i].data.int(FIELD_WEATHERED)
+    if now < OXIDIZED {
+        if w.game_time() < es.cold[i].brain.ints[G_WEATHERS] { return }
+        let _ = es.cold[i].data.set_int(FIELD_WEATHERED, now + 1)
+        es.cold[i].brain.ints[G_WEATHERS] = if now + 1 == OXIDIZED { 0i64 } else { es.cold[i].brain.ints[G_WEATHERS].wrapping_add(env.random.inclusive(504000, 552000).to_i64()) }
+        return
+    }
+    let c = own_cell(es, i)
+    if !is_air(w, c.0, c.1, c.2) || !(env.random.next_float() <= 0.0058f32) { return }
+    let pose = es.hot[i].random.below(4)
+    if !w.golem_statue(es, i, c, pose) { return }
+    drops_gear(mut es, mut env, i)
+    w.mob_sound(es, i, "entity.copper_golem.become_statue", 1.0f32, 1.0f32)
+    mcentity.discard(mut es, i, mcentity.REMOVED_DISCARDED)
+}
+
+/// `dropPreservedEquipment`: what it was given or took.
+priv fn drops_gear(mut es: mcentity.Entities, mut env: mcentity.Env, i: u64) {
+    for k in 0u64..8 {
+        let s = es.cold[i].living.equipment[k]
+        if s.empty() || !(es.cold[i].mob.drop_chance[k] > 1.0f32) { continue }
+        es.cold[i].living.equipment[k] = mcentity.Stack {}
+        let _ = drop_stack(mut es, mut env, es.hot[i].x, es.hot[i].y, es.hot[i].z, s)
+    }
+}

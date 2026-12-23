@@ -1,0 +1,220 @@
+// Explosions in the running world, after vanilla's `ServerExplosion`: what they do to blocks, entities and clients.
+namespace bmc
+
+/// What finds the blocks of explosions, and what it knows about them. One for all levels.
+pub struct Boom {
+    blaster: mcphys.Blaster
+    table: mcphys.BlastTable
+}
+
+pub fn Boom.new(d: mcdata.Dataset) -> Boom { Boom { blaster: mcphys.Blaster.new(), table: mcphys.BlastTable.from_mcdata(d) } }
+
+/// An explosion about to happen.
+@derive(Copy)
+pub struct Blow {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub radius: f32
+    pub fire: bool
+    pub cause: mcphys.BlastCause
+    /// The type of the entity that blew up, `NO_TYPE` for none, its network id, and the one to blame.
+    pub by: u16
+    pub source: i32
+    pub owner: i32
+    /// A damage type of its own, -1 for that of explosions.
+    pub kind: i32
+    /// The place of a respawn anchor beside water.
+    pub wet: Option<mcblock.Pos>
+}
+
+const NO_TYPE: u16 = 0xFFFF
+
+/// The level's random numbers, for `mcphys`.
+struct BlastDice { r: mcentity.JavaRandom }
+
+impl mcphys.FloatSource for BlastDice { fn next_float(mut s: BlastDice) -> f32 { s.r.next_float() } }
+impl mcphys.IntSource for BlastDice { fn next_below(mut s: BlastDice, bound: i32) -> i32 { s.r.below(bound) } }
+
+fn BlastDice.of(seed: i64) -> BlastDice {
+    let r = mcentity.JavaRandom.of(0)
+    r.seed = seed
+    BlastDice { r }
+}
+
+impl mcphys.BlastAccess for LiveWorld {
+    fn blast_state(w: LiveWorld, x: i32, y: i32, z: i32) -> u32 { mcblock.World.state(w, mcblock.Pos { x, y, z }) }
+    fn blast_heights(w: LiveWorld) -> (i32, i32) { (mcblock.World.min_y(w), mcblock.World.max_y(w) + 1) }
+}
+
+/// `ServerLevel.explode`. Not while the entities are lent out.
+pub fn Game.explode(mut g: Game, b: Blow) {
+    let at = mcphys.Vec3 { x: b.x, y: b.y, z: b.z }
+    let center = mctile.Vec3 { x: b.x, y: b.y, z: b.z }
+    g.level.w.whisper(center, "explode", if b.source > 0 { b.source.to_u32().to_u64() } else { 0 }, .None)
+    let wind: mcphys.BlastWind = if b.by == mcentity.TYPE_WIND_CHARGE { .WindCharge } else if b.by == mcentity.TYPE_BREEZE_WIND_CHARGE { .BreezeWindCharge } else { .None }
+    let griefing = g.level.w.rules.on(GR_MOB_GRIEFING)
+    let how = mcphys.blast_interaction(b.cause, mcphys.BlastGameRules {
+        mob_griefing: griefing, block_drop_decay: g.level.w.rules.on(GR_BLOCK_EXPLOSION_DROP_DECAY),
+        mob_drop_decay: g.level.w.rules.on(GR_MOB_EXPLOSION_DROP_DECAY), tnt_drop_decay: g.level.w.rules.on(GR_TNT_EXPLOSION_DROP_DECAY),
+    })
+    let rules = if wind != .None { mcphys.BlastRules.wind(wind == .WindCharge) } else { mcphys.BlastRules.of(if b.wet is .Some(p) { .WetAnchor { x: p.x, y: p.y, z: p.z } } else { .Ordinary }) }
+
+    let taken = std.mem.take(mut g.level.w.work.boom)
+    let .Some(held) = move taken else { return }
+    let boom: Boom = held.take()
+    let dice = BlastDice.of(g.level.w.seed)
+    boom.blaster.find_blocks(boom.table, g.level.w, rules, at, b.radius, mut dice)
+    g.level.w.seed = dice.r.seed
+    let blocks = std.mem.take(mut boom.blaster.blocks)
+    // What the blast does to entities may set off another one.
+    g.level.w.work.boom = .Some(Box.new(boom))
+
+    let owner = g.level.w.life.es.by_entity_id(b.owner) ?? mcentity.NO_HANDLE
+    g.blow_entities(b, rules, how, wind, owner)
+
+    let count = blocks.len().to_i32()
+    if how != .Keep || b.fire { g.blow_blocks(b, how, wind, move blocks, owner) }
+
+    let small = mcphys.blast_is_small(how, b.radius)
+    let name = if wind == .None { if small { "explosion" } else { "explosion_emitter" } } else if small { "gust_emitter_small" } else { "gust_emitter_large" }
+    let sound = match wind { .None => "entity.generic.explode", .WindCharge => "entity.wind_charge.wind_burst", .BreezeWindCharge => "entity.breeze.wind_burst" }
+    let body = std.bytes.Bytes.new()
+    let puffs: Vec<mcplay.BlastParticle> = []
+    // `DEFAULT_EXPLOSION_BLOCK_PARTICLES`; wind has none.
+    if wind == .None {
+        if particle_named(g.data, "poof") is .Some(p) { puffs.push(mcplay.BlastParticle { particle_id: p, particle_options: [], scaling: 0.5f32, speed: 1.0f32, weight: 1 }) }
+        if particle_named(g.data, "smoke") is .Some(p) { puffs.push(mcplay.BlastParticle { particle_id: p, particle_options: [], scaling: 1.0f32, speed: 1.0f32, weight: 1 }) }
+    }
+    let shown = particle_named(g.data, name)
+    mcplay.encode_explode(mut body, b.x, b.y, b.z, b.radius, count, shown is .Some(_), shown ?? 0, [], true, sound_holder(g.data, sound), puffs) catch { _ => return }
+    for p in mut g.players {
+        if !p.is_in(g.dim) { continue }
+        let (dx, dy, dz) = (p.at.x - b.x, p.at.y - b.y, p.at.z - b.z)
+        if dx * dx + dy * dy + dz * dz < 4096.0 { p.out.put(mcplay.ID_EXPLODE, body) }
+    }
+}
+
+/// A registered sound, by its number.
+fn sound_holder(d: mcdata.Dataset, name: str) -> mcplay.SoundHolder {
+    if mcdata.registry_find(d, "minecraft:sound_event") is .Some(r) {
+        if mcdata.registry_find_entry(d, r, "minecraft:${name}") is .Some(id) { return mcplay.SoundHolder { id: id.to_i32() + 1 } }
+    }
+    mcplay.SoundHolder { name: "minecraft:${name}" }
+}
+
+/// `hurtEntities`.
+priv fn Game.blow_entities(mut g: Game, blow: Blow, rules: mcphys.BlastRules, how: mcphys.BlastInteraction, wind: mcphys.BlastWind, owner: mcentity.Handle) {
+    let at = mcphys.Vec3 { x: blow.x, y: blow.y, z: blow.z }
+    let .Some(reach) = mcphys.blast_reach(at, blow.radius) else { return }
+    let griefing = g.level.w.rules.on(GR_MOB_GRIEFING)
+    let lives = blow.by != NO_TYPE && mcentity.is_mob(blow.by)
+    let source = mcphys.BlastSource {
+        affects_blocklike: mcphys.blast_affects_blocklike(how, wind, griefing), in_water: false,
+        by_mob: lives || (if g.level.w.life.es.slot(owner) is .Some(k) { mcentity.is_mob(g.level.w.life.es.hot[k].type_id) } else { false }), mob_griefing: griefing,
+    }
+    // `DamageSources.explosion`: somebody is to blame, or nobody.
+    let blamed = blow.by != NO_TYPE && (lives || owner != mcentity.NO_HANDLE)
+    let kind = if blow.kind >= 0 { blow.kind } else if blamed { mcentity.DMG_PLAYER_EXPLOSION } else { mcentity.DMG_EXPLOSION }
+    let cause = if owner != mcentity.NO_HANDLE { owner } else if lives { g.level.w.life.es.by_entity_id(blow.source) ?? mcentity.NO_HANDLE } else { mcentity.NO_HANDLE }
+    let found: Vec<mcentity.Handle> = []
+    let b = g.lend()
+    b.es.in_box(reach, mut found)
+    for h in found {
+        let .Some(i) = b.es.slot(h) else { continue }
+        if b.es.hot[i].entity_id == blow.source || b.es.cold[i].living.spectator { continue }
+        let t = blast_target(b.es, i)
+        let .Some(hit) = mcphys.blast_hit(b.env.table.states.shapes, g, rules, source, at, blow.radius, t) else { continue }
+        if hit.damage is .Some(amount) {
+            let _ = mcentity.hurt(mut b.es, mut g, mut b.env, i, mcentity.Damage { kind, amount, cause, has_source: true, x: blow.x, y: blow.y, z: blow.z })
+        }
+        if b.es.slot(h) is .None { continue }
+        let now = blast_target(b.es, i)
+        if !now.pushable { continue }
+        let v = mcphys.blast_push_again(rules, at, blow.radius, now, hit.exposure)
+        if b.es.hot[i].type_id == mcentity.PLAYER_TYPE_ID {
+            // The client moves its player itself.
+            if g.player_with(h) is .Some(k) {
+                let id = g.players[k].entity
+                g.players[k].out.begin(mcplay.ID_ADD_ENTITY_MOTION)
+                mcplay.encode_add_entity_motion(mut g.players[k].out.bytes, id, v.x, v.y, v.z)
+                g.players[k].out.finish()
+            }
+        } else {
+            mcentity.push(mut b.es, i, v.x, v.y, v.z)
+        }
+        if mcentity.type_has_tag(b.es.hot[i].type_id, mcentity.TAG_REDIRECTABLE_PROJECTILE) { b.es.cold[i].simple.owner = cause }
+    }
+    g.give_back(b)
+}
+
+/// An entity as an explosion sees it.
+fn blast_target(es: mcentity.Entities, i: u64) -> mcphys.BlastTarget {
+    let t = es.hot[i].type_id
+    let kind: mcphys.BlastKind = if t == mcentity.TYPE_ITEM {
+        .Item
+    } else if t == mcentity.TYPE_ARMOR_STAND {
+        .ArmorStand { invisible: mcentity.flag(es, i, mcentity.FLAG_INVISIBLE) }
+    } else if t == mcentity.TYPE_ITEM_FRAME || t == mcentity.TYPE_GLOW_ITEM_FRAME || t == mcentity.TYPE_PAINTING || t == mcentity.TYPE_LEASH_KNOT {
+        .Hanging
+    } else if mcentity.is_minecart(t) || mcentity.is_boat(t) {
+        .Vehicle
+    } else {
+        .Ordinary
+    }
+    let player = t == mcentity.PLAYER_TYPE_ID
+    let flying = player && es.cold[i].living.flying
+    mcphys.BlastTarget {
+        kind, pos: mcphys.Vec3 { x: es.hot[i].x, y: es.hot[i].y, z: es.hot[i].z }, eyes: if t == mcentity.TYPE_TNT { 0.0f32 } else { es.hot[i].eyes },
+        bounds: es.hot[i].bb, mover: mcentity.mover_of(es, i), pushable: !mcentity.is_passenger(es, i) && !(flying && es.cold[i].living.creative), flying,
+        resistance: if mcentity.is_living(es, i) { mcentity.attr(es, i, mcentity.ATTR_EXPLOSION_KNOCKBACK_RESISTANCE) } else { 0.0 },
+    }
+}
+
+/// `interactWithBlocks` and `createFire`.
+priv fn Game.blow_blocks(mut g: Game, blow: Blow, how: mcphys.BlastInteraction, wind: mcphys.BlastWind, move blocks: Vec<(i32, i32, i32)>, owner: mcentity.Handle) {
+    let taken = std.mem.take(mut g.level.w.work.boom)
+    let .Some(held) = move taken else { return }
+    let boom: Boom = held.take()
+    boom.blaster.blocks = move blocks
+    let dice = BlastDice.of(g.level.w.seed)
+    if how != .Keep {
+        boom.blaster.shuffle(mut dice)
+        g.level.w.seed = dice.r.seed
+        let by_player = if g.level.w.life.es.slot(owner) is .Some(k) { g.level.w.life.es.hot[k].type_id == mcentity.PLAYER_TYPE_ID } else { false }
+        let blast = mcblock.Blast {
+            breaks: how == .Destroy || how == .DestroyWithDecay, by_player,
+            triggers: mcphys.blast_triggers(how, wind, g.level.w.rules.on(GR_MOB_GRIEFING)),
+        }
+        g.level.w.work.blast = .Some(if how == .DestroyWithDecay { blow.radius } else { 0.0f32 })
+        g.level.w.work.blast_owner = owner
+        for (x, y, z) in boom.blaster.blocks { mcblock.blast_block(mut g.level, mcblock.Pos { x, y, z }, blast) }
+        g.level.w.work.blast = .None
+        g.level.w.work.blast_owner = mcentity.NO_HANDLE
+        for (p, stack) in std.mem.take(mut g.level.w.work.piles) { g.level.w.pop_out(p, stack) }
+    }
+    if blow.fire {
+        for (x, y, z) in boom.blaster.blocks {
+            dice.r.seed = g.level.w.seed
+            let lights = mcphys.blast_fire(boom.table, g.level.w, x, y, z, mut dice)
+            g.level.w.seed = dice.r.seed
+            if lights == .None { continue }
+            let p = mcblock.Pos { x, y, z }
+            let fire = mcblock.fire_at(g.level, p)
+            let _ = mcblock.set_now(mut g.level, p, fire)
+        }
+    }
+    g.level.w.work.boom = .Some(Box.new(boom))
+}
+
+/// Explosions that blocks asked for.
+pub fn Game.blow_up(mut g: Game) {
+    // Bounded: one set off by another waits for the next tick once there are this many.
+    for _ in 0..MOST_BLOWS {
+        if g.level.w.work.blows.is_empty() { return }
+        let b = g.level.w.work.blows.remove(0) catch { std.NotFound => return }
+        g.explode(b)
+    }
+}
+
+const MOST_BLOWS: u64 = 256

@@ -13,6 +13,8 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | text | 363 | mctext | All pass |
 | kept_parts: what is kept of a text with mistakes, and the error (our own recording, in fixtures/mctext) | 42,384 | mctext | All pass |
 | throws: where vanilla throws a Java exception while reading a text (our own recording, in fixtures/mctext) | 17,500 | mctext | All pass |
+| item_nulls: nulls, removed and unknown keys in an item's components, whole texts (our own recording, in fixtures/mctext) | 22,742 | mctext | All pass |
+| item_nulls: the component patches alone | 13,407 | mcslot | In progress: 12,232 |
 | command_parse | 74,813 | mccommand | All pass |
 | items | 1,155 | mcslot | All pass |
 | items_extra (our own recording) | 1,905 | mcslot | All pass |
@@ -41,6 +43,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | loot tables, menus (1,240 sessions), recipes and grids, enchanting, anvil, trades, fuel, brewing, item facts (our own recordings, in fixtures/mcitem) | 24,672; 95,496 steps; 58,000 and more | mcitem | All pass |
 | what clients are told of recipes: vanilla's 2,107 recipes and 3,000 made-up ones with their 5,013 book entries, 257 ghost recipes, 2 `update_recipes`, and 60 recipe books over 900 steps with 424 packets and 211 saves (our own recording, in fixtures/mcitem) | 11,014 | mcitem | All pass |
 | predicates, conditions and number providers (our own recordings, in fixtures/mcitem) | 125,094 | mcitem | All pass, the 58 where vanilla throws included |
+| merchants' offers: loaded, sent, saved, priced before and after a restock; 12,240 damaged ones; the trade set of every job and level (our own recording, in fixtures/mcitem) | 16,455 | mcitem | All pass |
 | loot tables made up to throw in the middle of a roll, 324 of which do (our own recording, in fixtures/mcitem) | 1,600 | mcitem | All pass |
 | environment | 92 | mcenv | All pass |
 | ease: easings, béziers and the sine table (our own recording, in fixtures/mcenv) | 993,761 | mcenv | All pass |
@@ -56,6 +59,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | upgrades and damaged gzip files (our own recordings, in fixtures/mcfix) | 417, 540 | mcfix | All pass |
 | packs, allow_list | 225, 379 | mcpack | All pass |
 | generated registry entries against vanilla's codecs (our own recording) | 17,611 | mcpack | All pass |
+| packs that replace, add, remove or break files, with vanilla's log lines (our own recording, in fixtures/mcload) | 133 cases, 203 steps | mcload | All pass |
 | block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
 | changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
 

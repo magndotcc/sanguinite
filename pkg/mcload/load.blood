@@ -10,6 +10,8 @@ pub struct Places {
     pub links: str
     /// Vanilla's data set, `bmc.dat`.
     pub data: str
+    /// The tables of vanilla's data as `mcload.main` stored them, `start.dat`. Without it a start only takes longer.
+    pub start: str
     /// Vanilla's own packs, `vanilla.pack`. Only read when there are others.
     pub vanilla: str
     /// Vanilla's English texts, `en_us.dat`, for what is logged of broken functions. Only read when there are
@@ -27,6 +29,8 @@ pub struct Loaded {
     pub features: u32
     /// The world's registries, none while they are vanilla's.
     pub world: Option<mcpack.Registries>
+    /// What the packs change of world generation, and their dimensions.
+    pub generation: Generation
     /// The registries items refer to.
     pub items: mcslot.Registries
     pub rules: mcitem.ItemRules
@@ -42,6 +46,11 @@ pub struct Loaded {
     /// The commands and functions.
     pub programs: mcexec.Programs
 }
+
+// A server with nothing but the data set.
+fn vanilla_places(data: str) -> Places { Places { datapacks: "no/such/folder", links: "no/links", data: data.clone(), start: "no/start", vanilla: "no/pack", texts: "no/texts" } }
+
+fn vanilla_setup() -> mcpack.Setup { mcpack.Setup { config: mcanvil.DataPacks { enabled: ["vanilla"], disabled: [] }, features: mcanvil.VANILLA_FEATURES, init: false, safe: false } }
 
 @derive(Copy)
 struct Own {}
@@ -60,14 +69,22 @@ fn vanilla_data(places: Places) -> Result<mcdata.Dataset, str> needs { std.sys.F
 /// Loads what a starting server needs. `level` is `function-permission-level`. When a pack stops it the
 /// error is vanilla's exception; `start_failure` has the line to log.
 pub fn start(places: Places, setup: mcpack.Setup, level: u8, mut logs: Vec<mcanvil.LogLine>) -> Result<Loaded, str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    start_from(places, setup, level, true, mut logs)
+}
+
+// As `start`; unless `stored`, vanilla's tables are made from their JSON.
+fn start_from(places: Places, setup: mcpack.Setup, level: u8, stored: bool, mut logs: Vec<mcanvil.LogLine>) -> Result<Loaded, str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let allow = mcanvil.read_allow_list(places.links, mut logs)
     let repo = mcpack.Repository.find(places.datapacks, mut allow, mut logs)
     let picked = repo.configure(setup, mut logs)
+    if picked.is_vanilla(repo) { return if stored { quick(places, picked, mut logs) } else { plain(vanilla_data(places)?, picked, mut logs) } }
     let d = vanilla_data(places)?
-    if picked.is_vanilla(repo) { return plain(move d, picked, mut logs) }
     let files = opened(places, mut repo, picked, mut logs)?
     let .Some(world) = mcpack.Registries.load(mut files, d, mut logs) else { return .Err(REGISTRY_LOADING) }
-    build(places, d, mut files, move world, picked, level, mut logs)
+    let read = match world.reader(d, "") { .Ok(x) => files.dimensions(mut x, mut logs), .Err(e) => return .Err(e.why) }
+    let .Some(dimensions) = read else { return .Err(REGISTRY_LOADING) }
+    let changed = Generation { files: generation_files(world)?, dimensions: dimension_files(dimensions)?, templates: [] }
+    build(places, d, mut files, move world, move changed, picked, level, mut logs)
 }
 
 const REGISTRY_LOADING: str = "net.minecraft.ReportedException: Registry Loading"
@@ -91,6 +108,9 @@ fn opened(places: Places, mut repo: mcpack.Repository, picked: mcpack.Selection,
 pub struct Reload {
     places: Places
     world: Option<mcpack.Registries>
+    // The dimensions and files of world generation, which only a start reads.
+    dimensions: Vec<Dimension>
+    files: Vec<GenerationFile>
     current: Vec<str>
     disabled: Vec<str>
     names: Option<Vec<str>>
@@ -101,7 +121,7 @@ pub struct Reload {
 /// Starts `/reload`, or `/datapack enable` and the like when `names` are the packs to load from now
 /// on. Run it on another thread; `was` stays as it is.
 pub fn Loaded.reload(was: Loaded, places: Places, names: Option<Vec<str>>, level: u8) -> Reload {
-    Reload { places: places.clone(), world: was.world.clone(), current: was.packs.enabled.clone(), disabled: was.packs.disabled.clone(), names: names.clone(), features: was.features, level }
+    Reload { places: places.clone(), world: was.world.clone(), dimensions: was.generation.dimensions.clone(), files: was.generation.files.clone(), current: was.packs.enabled.clone(), disabled: was.packs.disabled.clone(), names: names.clone(), features: was.features, level }
 }
 
 /// Does the work of a reload. The world's registries keep their entries; their tags and everything else
@@ -113,15 +133,16 @@ pub fn Reload.run(move r: Reload, mut logs: Vec<mcanvil.LogLine>) -> Result<Load
     let picked = repo.reselect(names)
     // A reload never changes the world's features.
     picked.features = r.features
+    if r.world is .None && picked.is_vanilla(repo) { return quick(r.places, picked, mut logs) }
     let d = vanilla_data(r.places)?
-    if r.world is .None && picked.is_vanilla(repo) { return plain(move d, picked, mut logs) }
     let world = match r.world.take() {
         .Some(w) => w,
         .None => vanilla_world(r.places, d)?,
     }
     let files = opened(r.places, mut repo, picked, mut logs)?
     if !world.reload_tags(mut files, d, mut logs) { return .Err(REGISTRY_LOADING) }
-    build(r.places, d, mut files, move world, picked, r.level, mut logs)
+    let changed = Generation { files: std.mem.take(mut r.files), dimensions: std.mem.take(mut r.dimensions), templates: [] }
+    build(r.places, d, mut files, move world, move changed, picked, r.level, mut logs)
 }
 
 // Vanilla's registries as the packs hold them, for a server that started without any others.
@@ -133,13 +154,14 @@ fn vanilla_world(places: Places, d: mcdata.Dataset) -> Result<mcpack.Registries,
     match mcpack.Registries.load(mut files, d, mut unlogged) { .Some(w) => .Ok(w), .None => .Err("${places.vanilla} doesn't load") }
 }
 
-fn build(places: Places, d: mcdata.Dataset, mut files: mcpack.Resources, move world: mcpack.Registries, picked: mcpack.Selection, level: u8, mut logs: Vec<mcanvil.LogLine>) -> Result<Loaded, str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+fn build(places: Places, d: mcdata.Dataset, mut files: mcpack.Resources, move world: mcpack.Registries, move generation: Generation, picked: mcpack.Selection, level: u8, mut logs: Vec<mcanvil.LogLine>) -> Result<Loaded, str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let x = match world.reader(d, mcadv.advancement_schema()) { .Ok(x) => x, .Err(e) => return .Err(e.why) }
     let .Some(reloaded) = files.reloadable(mut x, Own {}, mut logs) else { return .Err(REGISTRY_LOADING) }
     let references = reloaded.references()
     if !reloaded.check_loot(references, mut logs) { return .Err("java.lang.IllegalStateException: Failed to validate loot data, see logs") }
     let data = merged(d, mut files, world, reloaded)?
 
+    generation.templates = templates(mut files, mut logs)?
     let drafts: Vec<mcadv.Draft> = []
     if reloaded.find("minecraft:advancement") is .Some(reg) {
         for i in 0..reg.ids.len() {
@@ -171,7 +193,7 @@ fn build(places: Places, d: mcdata.Dataset, mut files: mcpack.Resources, move wo
         }
     }
     let t = tables(data, rule_names)
-    .Ok(finish(move data, move t, picked, .Some(move world), rule_names, move tags, move advancements, move programs, mut logs))
+    .Ok(finish(move data, move t, picked, .Some(move world), move generation, rule_names, move tags, move advancements, move programs, mut logs))
 }
 
 fn english_texts(places: Places) -> mctext.Language needs { std.sys.Fs } {
@@ -205,14 +227,14 @@ fn tables(data: mcdata.Dataset, names: mcitem.RuleNames) -> Tables needs { std.t
 }
 
 // Puts everything together, with what vanilla logs of recipes (`RecipeManager.finalizeRecipeLoading`).
-fn finish(move data: mcdata.Dataset, move t: Tables, picked: mcpack.Selection, move world: Option<mcpack.Registries>, names: mcitem.RuleNames, move tags: std.Map<str, Vec<str>>, move advancements: mcadv.Advancements, move programs: mcexec.Programs, mut logs: Vec<mcanvil.LogLine>) -> Loaded needs { std.tasks.Tasks } {
+fn finish(move data: mcdata.Dataset, move t: Tables, picked: mcpack.Selection, move world: Option<mcpack.Registries>, move generation: Generation, names: mcitem.RuleNames, move tags: std.Map<str, Vec<str>>, move advancements: mcadv.Advancements, move programs: mcexec.Programs, mut logs: Vec<mcanvil.LogLine>) -> Loaded {
     let Tables { rules, loot, trades, fuels } = move t
     for name in rules.recipes.unplaceable() {
         logs.push(mcanvil.LogLine.warn(mctext.to_utf8("Recipe $name can't be placed due to empty ingredients and will be ignored")))
     }
     let effects = mcitem.EffectBook.load_in(data, rules, names.clone())
-    let criteria = mcadv.Rules.read(advancements, data, rules, names.clone(), tags)
-    Loaded { data, packs: picked.packs.clone(), features: picked.features, world, items: names.regs.clone(), rules, loot, trades, effects, fuels, tags, advancements, criteria, programs }
+    let criteria = mcadv.Rules.load(advancements, data, names.clone(), tags)
+    Loaded { data, packs: picked.packs.clone(), features: picked.features, world, generation, items: names.regs.clone(), rules, loot, trades, effects, fuels, tags, advancements, criteria, programs }
 }
 
 // Vanilla's advancements from the data set.
@@ -228,7 +250,46 @@ fn vanilla_drafts(d: mcdata.Dataset, items: mcslot.Registries) -> Result<Vec<mca
     .Ok(drafts)
 }
 
-// Vanilla alone: everything comes from the data set as it is, and no pack is opened.
+fn read_stored(path: str) -> Result<Stored, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) { .Ok(bytes) => Stored.open(move bytes), .Err(_) => .Err("it can't be read") }
+}
+
+// Vanilla alone, from the stored tables where they fit.
+fn quick(places: Places, picked: mcpack.Selection, mut logs: Vec<mcanvil.LogLine>) -> Result<Loaded, str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let (stored, data) = scope {
+        let opening = fork { read_stored(places.start) }
+        let data: Option<mcdata.Dataset> = match (try mcdata.load_file_brief(places.data)) { .Ok(d) => .Some(d), .Err(_) => .None }
+        (opening.join_ok(), data)
+    }
+    let .Some(d) = move data else { return .Err("Can't read ${places.data}") }
+    let names = mcitem.RuleNames.with(mcslot.Registries.new())
+    let (undamaged, ready, programs) = scope {
+        // A brief data set isn't summed when it is read.
+        let sum = fork { mcdata.sum_matches(d) }
+        let programs = fork { new_programs() }
+        let ready: Result<Ready, str> = match stored {
+            .Ok(s) => if s.sum == mcdata.checksum(d) { s.restore(d, names) } else { .Err("it was made from another bmc.dat") },
+            .Err(why) => .Err(why.clone()),
+        }
+        (sum.join_ok(), ready, programs.join_ok())
+    }
+    if !undamaged { return .Err("${places.data} is damaged") }
+    // Others may ask for the texts.
+    let whole = match (try mcdata.unpacked(move d)) { .Ok(d) => d, .Err(_) => return .Err("${places.data} is damaged") }
+    let r = match move ready {
+        .Ok(r) => r,
+        .Err(why) => {
+            logs.push(mcanvil.LogLine.warn(mctext.to_utf8("Not using ${places.start}: $why. The start takes longer without it")))
+            return plain(move whole, picked, mut logs)
+        },
+    }
+    let programs = (move programs)?
+    let Ready { rules, loot, trades, effects, fuels, advancements, criteria, log } = move r
+    logs.append_move(move log)
+    .Ok(Loaded { data: whole, packs: picked.packs.clone(), features: picked.features, world: .None, generation: Generation.vanilla(), items: names.regs.clone(), rules, loot, trades, effects, fuels, tags: std.Map.new(), advancements, criteria, programs })
+}
+
+// Vanilla alone, from the JSON in the data set. No pack is opened.
 fn plain(move d: mcdata.Dataset, picked: mcpack.Selection, mut logs: Vec<mcanvil.LogLine>) -> Result<Loaded, str> needs { std.sys.Random, std.tasks.Tasks } {
     let names = mcitem.RuleNames.with(mcslot.Registries.new())
     let (drafts, t) = scope {
@@ -239,5 +300,5 @@ fn plain(move d: mcdata.Dataset, picked: mcpack.Selection, mut logs: Vec<mcanvil
     let read = match move drafts { .Ok(r) => r, .Err(why) => return .Err(why) }
     let advancements = mcadv.Advancements.build(move read, names.regs, mut logs)
     let programs = new_programs()?
-    .Ok(finish(move d, move t, picked, .None, names, std.Map.new(), move advancements, move programs, mut logs))
+    .Ok(finish(move d, move t, picked, .None, Generation.vanilla(), names, std.Map.new(), move advancements, move programs, mut logs))
 }

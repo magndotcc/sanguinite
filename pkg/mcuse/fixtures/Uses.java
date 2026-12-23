@@ -28,6 +28,11 @@ public final class Uses {
         GROUPS.put("saving", Uses::saving);
         GROUPS.put("spears", Uses::spears);
         GROUPS.put("placing", Uses::placing);
+        GROUPS.put("clicks", Clicks::clicks);
+        GROUPS.put("beasts", Clicks::beasts);
+        GROUPS.put("stands", Clicks::stands);
+        GROUPS.put("leads", Clicks::leads);
+        GROUPS.put("frames", Clicks::frames);
     }
 
     public static void main(String[] a) throws Exception {
@@ -44,6 +49,7 @@ public final class Uses {
                 g.getValue().run();
                 Play.close(g.getKey());
             }
+            if (!Clicks.BAD.isEmpty()) { Clicks.BAD.forEach(Rig.TELL::println); System.exit(1); }
         } catch (Throwable t) {
             for (Throwable c = t; c != null; c = c.getCause()) {
                 Rig.TELL.println("Caused " + c);

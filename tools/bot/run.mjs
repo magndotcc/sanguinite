@@ -3,7 +3,7 @@
 import { scenarios, Skip } from './scenarios.mjs'
 
 function parseArgs (argv) {
-  const opts = { host: '127.0.0.1', port: 25565, only: [], json: false, timeout: 10000, keepAliveMs: 25000, list: false }
+  const opts = { host: '127.0.0.1', port: 25565, only: [], json: false, timeout: 25000, keepAliveMs: 25000, list: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--host') opts.host = argv[++i]

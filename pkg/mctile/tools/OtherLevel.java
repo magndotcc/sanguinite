@@ -42,8 +42,10 @@ class OtherLevel extends TickLevel {
     boolean bees, creakings;
     long worldSeed;
 
-    static OtherLevel start(long seed, long time) {
-        OtherLevel l = create(OtherLevel.class, seed, time);
+    static OtherLevel start(long seed, long time) { return start(OtherLevel.class, seed, time); }
+
+    static <T extends OtherLevel> T start(Class<T> c, long seed, long time) {
+        T l = create(c, seed, time);
         l.crowd = new ArrayList<>();
         l.late = new ArrayList<>();
         l.worldSeed = seed;
@@ -88,6 +90,9 @@ class OtherLevel extends TickLevel {
         @Override public float getLuck() { return 0; }
         @Override public String getPlainTextName() { return "x"; }
         @Override public boolean isTextFilteringEnabled() { return filters; }
+        @Override public boolean canUseGameMasterBlocks() { return true; }
+        @Override public void sendSystemMessage(net.minecraft.network.chat.Component m, boolean overlay) { ((OtherLevel) level()).log("M " + getId() + " " + (overlay ? 1 : 0) + " " + GenEdits.text(m)); }
+        @Override public void openDialog(Holder<net.minecraft.server.dialog.Dialog> d) { ((OtherLevel) level()).log("D " + getId() + " " + d.unwrapKey().map(k -> k.identifier().toString()).orElse("own")); }
         @Override public boolean hasContainerOpen(net.minecraft.world.level.block.entity.ContainerOpenersCounter c, BlockPos p) { return opened.contains(p); }
         @Override public double getContainerInteractionRange() { return range; }
         @Override public void awardStat(net.minecraft.stats.Stat<?> s, int n) { }

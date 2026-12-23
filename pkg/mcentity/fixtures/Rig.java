@@ -50,6 +50,8 @@ public final class Rig {
         Files.deleteIfExists(Path.of(a[0], "error.txt"));
         Support.start();
         level = RigLevel.create();
+        // A fluid keeps its first shape for the whole process, a full block if it met water under water first. Here that is always its own.
+        for (var fluid : BuiltInRegistries.FLUID) for (var st : fluid.getStateDefinition().getPossibleStates()) st.getShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         for (int i = 1; i < a.length; i++) {
             Path in = Path.of(a[i]);
             Path to = Path.of(a[0], in.getFileName().toString().replace(".txt", ".trace"));
@@ -92,6 +94,7 @@ public final class Rig {
                         case "difficulty" -> level.difficulty = Difficulty.byId(n(kv[1]));
                         case "burn" -> { level.burn = n(kv[1]) != 0; level.env = null; }
                         case "rain" -> level.raining = n(kv[1]) != 0;
+                        case "thunder" -> level.thunder = n(kv[1]) != 0;
                         case "light" -> level.blockLight = n(kv[1]);
                         case "sync" -> level.sync = n(kv[1]) != 0;
                         case "village" -> level.village = n(kv[1]);
@@ -100,6 +103,8 @@ public final class Rig {
                         case "bees" -> { level.bees = n(kv[1]) != 0; level.env = null; }
                         case "data" -> level.data = n(kv[1]) != 0;
                         case "dark" -> level.dark = n(kv[1]);
+                        case "regen" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.NATURAL_HEALTH_REGENERATION, n(kv[1]) != 0, null);
+                        case "keep" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.KEEP_INVENTORY, n(kv[1]) != 0, null);
                         default -> throw new IllegalArgumentException(kv[0]);
                     }
                 }
@@ -129,6 +134,13 @@ public final class Rig {
                 out.println(line);
             }
             // A player strikes every raider dead, or those of one type.
+            // Lightning strikes them, all with one bolt.
+            case "bolt" -> {
+                level.events.setLength(0);
+                var bolt = new net.minecraft.world.entity.LightningBolt(EntityTypes.LIGHTNING_BOLT, level);
+                for (int i = 1; i < w.length; i++) ent(w[i]).thunderHit(level, bolt);
+                out.println(line);
+            }
             case "slay" -> {
                 for (Entity e : new ArrayList<>(level.entities)) if (e instanceof net.minecraft.world.entity.raid.Raider && (w.length < 3 || e.getType() == BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(w[2]))))
                     e.hurtServer(level, new DamageSource(level.registryAccess().lookupOrThrow(Registries.DAMAGE_TYPE).getOrThrow(ResourceKey.create(Registries.DAMAGE_TYPE, Identifier.parse("player_attack"))), ent(w[1]), ent(w[1])), 1000f);
@@ -137,6 +149,31 @@ public final class Rig {
             case "tick" -> {
                 out.println(line);
                 for (int i = 0; i < n(w[1]); i++) { level.events.setLength(0); watch(); level.tickAll(); ticks++; dump(); }
+            }
+            // The same, and then every player's own tick (`ServerPlayer.tick` and `doTick`), which puts them back where they were.
+            case "live" -> {
+                out.println(line);
+                for (int i = 0; i < n(w[1]); i++) {
+                    level.events.setLength(0);
+                    watch();
+                    level.tickAll();
+                    var all = level.entities.stream().filter(e -> e instanceof ServerPlayer).map(e -> (ServerPlayer) e).toList();
+                    for (ServerPlayer p : all) { p.setOldPosAndRot(); p.tickCount++; p.tick(); }
+                    for (ServerPlayer p : all) {
+                        Vec3 at = p.position();
+                        p.xo = at.x; p.yo = at.y; p.zo = at.z;
+                        p.doTick();
+                        p.absSnapTo(at.x, at.y, at.z, p.getYRot(), p.getXRot());
+                    }
+                    ticks++;
+                    dump();
+                    for (ServerPlayer p : all) {
+                        if (!level.entities.contains(p)) continue;
+                        var food = p.getFoodData();
+                        out.println("P " + p.getId() + " " + food.getFoodLevel() + " " + f(food.getSaturationLevel()) + " " + f((float) RigLevel.get(net.minecraft.world.food.FoodData.class, "exhaustionLevel", food)) + " " + RigLevel.get(net.minecraft.world.food.FoodData.class, "tickTimer", food)
+                            + " " + p.experienceLevel + " " + f(p.experienceProgress) + " " + p.totalExperience + " " + p.getScore() + " " + p.getPose().ordinal() + " " + f(p.getAbsorptionAmount()) + " " + f(p.getSpeed()) + " " + p.getActiveEffects().size() + " " + (p.isAutoSpinAttack() ? 1 : 0));
+                    }
+                }
             }
             case "show" -> { out.println(line); dump(); }
             default -> throw new IllegalArgumentException(w[0]);
@@ -267,10 +304,44 @@ public final class Rig {
                 case "target" -> ((Mob) e).setTarget((LivingEntity) ent(v));
                 case "push" -> { String[] p = v.split(","); e.push(num(p[0]), num(p[1]), num(p[2])); }
                 case "creative" -> ((ServerPlayer) e).setGameMode(net.minecraft.world.level.GameType.CREATIVE);
+                case "spectator" -> { ((ServerPlayer) e).setGameMode(net.minecraft.world.level.GameType.SPECTATOR); e.noPhysics = true; }
+                case "flying" -> { ((ServerPlayer) e).getAbilities().mayfly = true; ((ServerPlayer) e).getAbilities().flying = n(v) != 0; }
+                case "sneak" -> e.setShiftKeyDown(n(v) != 0);
+                case "sprint" -> e.setSprinting(n(v) != 0);
+                case "glide" -> { l.setItemSlot(EquipmentSlot.CHEST, item("elytra")); ((ServerPlayer) e).startFallFlying(); }
+                case "spin" -> ((ServerPlayer) e).startAutoSpinAttack(n(v), 8f, ItemStack.EMPTY);
+                case "xp" -> ((ServerPlayer) e).giveExperiencePoints(n(v));
+                case "levels" -> ((ServerPlayer) e).giveExperienceLevels(n(v));
+                case "food" -> {
+                    String[] p = v.split(",");
+                    var food = ((ServerPlayer) e).getFoodData();
+                    food.setFoodLevel(n(p[0])); food.setSaturation((float) num(p[1])); food.addExhaustion((float) num(p[2]));
+                }
                 case "goals" -> { if (v.equals("none")) ((Mob) e).removeFreeWill(); }
                 case "set" -> { String[] p = v.split(","); field(e, p[0], p[1]); }
                 case "ride" -> e.startRiding(ent(v), true, false);
                 case "finalize" -> ((Mob) e).finalizeSpawn(level, level.getCurrentDifficultyAt(e.blockPosition()), EntitySpawnReason.NATURAL, null);
+                case "fox" -> {
+                    var f = net.minecraft.world.entity.animal.fox.Fox.class;
+                    var a = f.getDeclaredMethod("setVariant", net.minecraft.world.entity.animal.fox.Fox.Variant.class);
+                    a.setAccessible(true);
+                    a.invoke(e, net.minecraft.world.entity.animal.fox.Fox.Variant.byId(n(v)));
+                    var b = f.getDeclaredMethod("setTargetGoals");
+                    b.setAccessible(true);
+                    b.invoke(e);
+                }
+                case "trust" -> {
+                    var m = net.minecraft.world.entity.animal.fox.Fox.class.getDeclaredMethod("addTrustedEntity", LivingEntity.class);
+                    m.setAccessible(true);
+                    m.invoke(e, ent(v));
+                }
+                case "gene" -> {
+                    String[] p = v.split(",");
+                    var a = (net.minecraft.world.entity.animal.panda.Panda) e;
+                    a.setMainGene(net.minecraft.world.entity.animal.panda.Panda.Gene.byId(n(p[0])));
+                    a.setHiddenGene(net.minecraft.world.entity.animal.panda.Panda.Gene.byId(n(p[1])));
+                    a.setAttributes();
+                }
                 case "kind" -> {
                     var m = net.minecraft.world.entity.animal.rabbit.Rabbit.class.getDeclaredMethod("setVariant", net.minecraft.world.entity.animal.rabbit.Rabbit.Variant.class);
                     m.setAccessible(true);
@@ -282,6 +353,10 @@ public final class Rig {
                     m.invoke(e, null, n(v));
                 }
                 case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(null);
+                case "swallow" -> ((net.minecraft.world.entity.monster.cubemob.SulfurCube) e).equipItem(item(v));
+                case "shear" -> { var c = (net.minecraft.world.entity.monster.cubemob.SulfurCube) e; if (c.readyForShearing()) c.shear(level, net.minecraft.sounds.SoundSource.PLAYERS, ItemStack.EMPTY); }
+                case "lit" -> ((net.minecraft.world.entity.monster.cubemob.SulfurCube) e).primeTime(n(v) != 0);
+                case "known" -> { String[] p = v.split(","); ((ServerPlayer) e).setKnownMovement(new Vec3(num(p[0]), num(p[1]), num(p[2]))); }
                 case "motionfrom" -> { String[] p = v.split(","); ((net.minecraft.world.entity.projectile.Projectile) e).shoot(num(p[0]), num(p[1]), num(p[2]), (float) num(p[3]), (float) num(p[4])); }
                 case "owner" -> {
                     if (e instanceof net.minecraft.world.entity.TamableAnimal pet) { pet.setTame(true, true); pet.setOwner((LivingEntity) ent(v)); }

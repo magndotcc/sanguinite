@@ -32,11 +32,32 @@ struct Being {
     data: mcnbt.Tag
 }
 
+/// What gear scenes tell of an entity.
+struct Gear {
+    /// Its loot table.
+    loot: Option<str>
+    /// Its slots, and what they hold.
+    slots: Vec<i32>
+    held: Vec<mcslot.ItemStack>
+    /// Number, base and value, and modifiers.
+    attributes: Vec<(i32, AttributeState, Vec<(str, f64)>)>
+    /// Some of the advancements: whether done, and the criteria met.
+    advancements: Vec<(str, bool, Vec<str>)>
+}
+
 struct Cell {
     dim: u8
     p: BlockPos
     state: i32
     tile: Option<mcnbt.Tag>
+}
+
+/// The slots of a container in the world.
+struct Chest {
+    dim: u8
+    p: BlockPos
+    slots: Vec<i32>
+    held: Vec<mcslot.ItemStack>
 }
 
 struct Replay {
@@ -48,6 +69,11 @@ struct Replay {
     /// The first thing that went another way in the command that runs.
     wrong: Option<str>
     beings: Vec<Being>
+    gear: Vec<Gear>
+    chests: Vec<Chest>
+    /// States that must be told next, since items were changed where they lie; and whether any was in this command.
+    expected: Vec<str>
+    edited: bool
     cells: Vec<Cell>
     borders: Vec<Border>
     clocks: Vec<ClockState>
@@ -78,7 +104,7 @@ struct Replay {
 
 fn Replay.new(move names: Names, move lines: Vec<str>) -> Replay needs { std.sys.Random } fails { std.sys.IoError } {
     let w = Replay {
-        names: move names, sines: mcphys.SinTable.new(), lines: move lines, at: 0, wrong: .None, beings: [], cells: [], borders: [], clocks: [], bans_now: [], ip_bans_now: [], white: [], white_on: false, ops: [],
+        names: move names, sines: mcphys.SinTable.new(), lines: move lines, at: 0, wrong: .None, beings: [], gear: [], chests: [], expected: [], edited: false, cells: [], borders: [], clocks: [], bans_now: [], ip_bans_now: [], white: [], white_on: false, ops: [],
         ticking: TickState { rate: 20.0, frozen: false, sprinting: false, stepping: false, average_nanos: 12345678 }, difficulty_now: 2, forced_mode: -1, console_tells: false, rcon_tells: false,
         rules: [], time: 0, clock: 0, chances: Sequences.new()?,
         effects: [], forced: [[], [], []], ways: [[], [], []], biomes: std.Map.new(), new_biomes: 0, biome_hash: 0,
@@ -89,6 +115,9 @@ fn Replay.new(move names: Names, move lines: Vec<str>) -> Replay needs { std.sys
 /// An empty world, for the next scene.
 fn Replay.clear(mut w: Replay) needs { std.sys.Random } fails { std.sys.IoError } {
     w.beings.clear()
+    w.gear.clear()
+    w.chests.clear()
+    w.expected.clear()
     w.cells.clear()
     let none = Border { size: 0.0, lerp_ticks: 0, x: 0.0, z: 0.0, damage: 0.0, buffer: 0.0, warning_blocks: 0, warning_time: 0 }
     w.borders = [none, none, none]
@@ -192,6 +221,41 @@ fn Replay.take(mut w: Replay, line: str) {
             while w.effects.len() <= e { w.effects.push([]) }
             w.effects[e] = if c[2].is_empty() { [] } else { c[2].split(",") }
         },
+        "i" => {
+            let g = w.gear_of(whole(c[1]).to_u64())
+            w.gear[g].slots = []
+            if !c[2].is_empty() { for n in c[2].split(",") { w.gear[g].slots.push(whole(n).to_i32()) } }
+            let held = read_slots(w.names.slots, w.gear[g].slots, c[3])
+            w.gear[g].held = move held
+        },
+        "l" => {
+            let g = w.gear_of(whole(c[1]).to_u64())
+            w.gear[g].loot = if c[2] == "-" { .None } else { .Some(c[2].clone()) }
+        },
+        "c" => {
+            let p = BlockPos { x: whole(c[2]).to_i32(), y: whole(c[3]).to_i32(), z: whole(c[4]).to_i32() }
+            let slots: Vec<i32> = []
+            if c[5] != "-" { for n in c[5].split(",") { slots.push(whole(n).to_i32()) } }
+            let held = if c[5] == "-" { [] } else { read_slots(w.names.slots, slots, c[6]) }
+            let new = Chest { dim: whole(c[1]).to_u8(), p: p, slots: move slots, held: move held }
+            if w.chest(new.dim, p) is .Some(i) { w.chests[i] = move new } else { w.chests.push(move new) }
+        },
+        "a" => {
+            let g = w.gear_of(whole(c[1]).to_u64())
+            w.gear[g].attributes.clear()
+            for one in c[2].split(";") {
+                if one.is_empty() { continue }
+                let p = one.split(",")
+                let mods: Vec<(str, f64)> = []
+                for m in p[3..] { let q = m.split("="); mods.push((q[0].clone(), read_d(q[1]))) }
+                w.gear[g].attributes.push((whole(p[0]).to_i32(), AttributeState { base: read_d(p[1]), value: read_d(p[2]) }, move mods))
+            }
+        },
+        "v" => {
+            let g = w.gear_of(whole(c[1]).to_u64())
+            w.gear[g].advancements.clear()
+            for one in c[2..] { let p = one.split("="); w.gear[g].advancements.push((p[0].clone(), p[1] == "true", if p[2].is_empty() { [] } else { p[2].split(",") })) }
+        },
         "forced" => {
             let all: Vec<(i32, i32)> = []
             for one in c[2].split(";") { if !one.is_empty() { let p = one.split(","); all.push((whole(p[0]).to_i32(), whole(p[1]).to_i32())) } }
@@ -211,6 +275,53 @@ fn Replay.take(mut w: Replay, line: str) {
         _ => w.say_wrong("unknown state $line"),
     }
 }
+fn read_slots(regs: mcslot.Registries, there: Vec<i32>, held: str) -> Vec<mcslot.ItemStack> {
+    let slots: Vec<mcslot.ItemStack> = []
+    for _ in there { slots.push(mcslot.ItemStack.empty()) }
+    for one in held.split("\u{1E}") {
+        if one.is_empty() { continue }
+        let p = one.split("\u{1F}")
+        let n = whole(p[0]).to_i32()
+        for i in 0..slots.len() { if there[i] == n { slots[i] = match mcslot.ItemStack.from_nbt_in(read_tag(p[1]), regs) { .Ok(s) => s, .Err(_) => mcslot.ItemStack.empty() } } }
+    }
+    slots
+}
+fn Replay.gear_of(mut w: Replay, e: u64) -> u64 {
+    while w.gear.len() <= e { w.gear.push(Gear { loot: .None, slots: [], held: [], attributes: [], advancements: [] }) }
+    e
+}
+fn Replay.chest(w: Replay, dim: u8, p: BlockPos) -> Option<u64> {
+    for i in 0..w.chests.len() { if w.chests[i].dim == dim && w.chests[i].p == p { return .Some(i) } }
+    .None
+}
+/// A line's `i\t<entity>` or `c\t<dimension>\t<place>`.
+fn place_key(of: ItemPlace) -> str { match of { .Entity(e) => "i\t$e", .Block(dim, p) => "c\t$dim\t${p.x}\t${p.y}\t${p.z}" } }
+/// All that is held, as text: the main hand is also a slot of the inventory.
+fn Replay.held_text(w: Replay, of: ItemPlace) -> str {
+    let out = ""
+    match of {
+        .Entity(e) => for s in w.gear[e].held { out.push(stack_line(s, w.names.slots)); out.push("\n") },
+        .Block(dim, p) => if w.chest(dim, p) is .Some(i) { for s in w.chests[i].held { out.push(stack_line(s, w.names.slots)); out.push("\n") } },
+    }
+    out
+}
+fn Replay.write_slot(mut w: Replay, of: ItemPlace, slot: i32, s: mcslot.ItemStack) {
+    match of {
+        .Entity(e) => {
+            // A player's selected slot is the first.
+            let also: i32 = if w.beings[e].player { if slot == 0 { 98 } else if slot == 98 { 0 } else { -1 } } else { -1 }
+            for i in 0..w.gear[e].slots.len() { if w.gear[e].slots[i] == slot || w.gear[e].slots[i] == also { w.gear[e].held[i] = s.clone() } }
+        },
+        .Block(dim, p) => if w.chest(dim, p) is .Some(c) { for i in 0..w.chests[c].slots.len() { if w.chests[c].slots[i] == slot { w.chests[c].held[i] = s.clone() } } },
+    }
+}
+fn read_stack(s: str, regs: mcslot.Registries) -> mcslot.ItemStack {
+    if s == "-" { return mcslot.ItemStack.empty() }
+    match mcslot.ItemStack.from_nbt_in(read_tag(s), regs) { .Ok(x) => x, .Err(_) => mcslot.ItemStack.empty() }
+}
+/// As the recorder writes it: `-` for nothing.
+fn item_line(s: mcslot.ItemStack, regs: mcslot.Registries) -> str { if s.is_empty() { "-" } else { stack_line(s, regs) } }
+fn stack_line(s: mcslot.ItemStack, regs: mcslot.Registries) -> str { match s.to_nbt_in(regs) { .Ok(t) => tag_line(t), .Err(_) => "?" } }
 priv fn read_bans(s: str) -> Vec<BanLine> {
     let out: Vec<BanLine> = []
     for one in s.split("\u{1E}") {
@@ -231,6 +342,18 @@ fn Replay.say_wrong(mut w: Replay, what: str) { if w.wrong is .None { w.wrong = 
 /// Whether what changed by itself is known already: a line of state that says what the world is.
 fn Replay.drift(mut w: Replay, line: str) {
     let c = line[1..].clone().split("\t")
+    if c[0] == "i" || c[0] == "c" {
+        let of = if c[0] == "i" { ItemPlace.Entity(whole(c[1]).to_u64()) } else { ItemPlace.Block(whole(c[1]).to_u8(), BlockPos { x: whole(c[2]).to_i32(), y: whole(c[3]).to_i32(), z: whole(c[4]).to_i32() }) }
+        let key = place_key(of)
+        let mine = w.held_text(of)
+        w.take(line)
+        let theirs = w.held_text(of)
+        if mine != theirs { w.say_wrong("items of $key: ${apart(theirs, mine)}") }
+        if (try w.expected.index_of(key)) is .Ok(i) { let _ = try w.expected.remove(i) }
+        return
+    }
+    // Items are also in the data of who has them.
+    if w.edited && (c[0] == "e" || c[0] == "b") { w.take(line); return }
     if c[0] == "e" && c[2] != "-" && whole(c[1]).to_u64() < w.beings.len() {
         let mine = tag_line(w.beings[whole(c[1]).to_u64()].data)
         let theirs = tag_line(read_tag(c[30]))
@@ -252,11 +375,13 @@ priv fn piece(s: str, from: u64) -> str { if s.len() > from + 260 { s[from..std.
 /// An act: its answer in the recording, or none when something else comes there.
 fn Replay.act(mut w: Replay, what: str) -> Option<str> {
     if w.wrong is .Some(_) { return .None }
-    while w.lines[w.at].starts_with("~") {
+    while w.lines[w.at].starts_with("~") || w.lines[w.at].starts_with("advancements\t") || w.lines[w.at].starts_with("refuse\t") {
         let l = w.lines[w.at].clone()
         w.at += 1
-        w.drift(l)
+        // Which advancements are meant is an answer, not an act.
+        if l.starts_with("~") { w.drift(l) }
     }
+    if !w.expected.is_empty() { w.say_wrong("vanilla left ${w.expected[0]} as it was") }
     w.any_order(what)
     let l = w.lines[w.at].clone()
     if !(l.starts_with(what) && l[what.len()..].starts_with("\t= ")) {
@@ -293,6 +418,15 @@ fn Replay.states(mut w: Replay, sign: u8) {
 }
 fn Replay.yes(mut w: Replay, what: str) -> bool { w.act(what) == Option.Some("1") }
 
+/// Changes an item where it lies: vanilla's next lines must tell the same.
+fn Replay.edit(mut w: Replay, of: ItemPlace, slot: i32, item: mcslot.ItemStack) {
+    let before = w.held_text(of)
+    w.write_slot(of, slot, item)
+    w.edited = true
+    let key = place_key(of)
+    if w.held_text(of) != before && !w.expected.contains(key) { w.expected.push(key) }
+}
+
 /// Ends a command: whatever vanilla did more is wrong too. Gives vanilla's result.
 fn Replay.finish(mut w: Replay) -> str {
     while w.at < w.lines.len() && !w.lines[w.at].starts_with("end\t") {
@@ -300,8 +434,12 @@ fn Replay.finish(mut w: Replay) -> str {
         w.at += 1
         if l.starts_with("~") { if w.wrong is .None { w.drift(l) } else { w.take(l) } }
         else if l.starts_with(":") { w.take(l) }
+        else if l.starts_with("advancements\t") || l.starts_with("refuse\t") {}
         else { w.say_wrong("vanilla went on: $l") }
     }
+    if !w.expected.is_empty() { w.say_wrong("vanilla left ${w.expected[0]} as it was") }
+    w.expected.clear()
+    w.edited = false
     let end = w.lines[w.at][4..].clone()
     w.at += 1
     end
@@ -314,6 +452,8 @@ impl Reading for Replay {
     fn registry_size(w: Replay, registry: str) -> i32 { if w.names.all.get_view_str(registry) is .Some(l) { l.ids.len().to_i32() } else { 0 } }
     fn name_of(w: Replay, registry: str, id: i32) -> str { if w.names.all.get_view_str(registry) is .Some(l) { l.ids[id.to_u64()].clone() } else { "?" } }
     fn in_tag(w: Replay, registry: str, tag: str, id: i32) -> bool { if w.names.tagged(registry, tag) is .Some(all) { all.contains(id) } else { false } }
+    fn rules(w: Replay) -> Option<view mcitem.ItemRules> { .Some(w.names.rules_of_items) }
+    fn english(w: Replay, c: mctext.Component) -> str { c.get_string(w.names.texts) }
     fn parse(w: Replay, tree: mccommand.Tree, text: str, level: u8) -> mccommand.ParseResult { tree.parse_for_with_lookup(text, level, w.names) }
 }
 
@@ -386,7 +526,17 @@ impl World for Replay {
 
     fn has_chunk(w: Replay, dim: u8, x: i32, z: i32) -> bool { x >= -128 && x < 128 && z >= -128 && z < 128 }
     fn is_ticking(w: Replay, dim: u8, x: i32, z: i32) -> bool { x >= -64 && x < 64 && z >= -64 && z < 64 }
-    fn state_at(w: Replay, dim: u8, x: i32, y: i32, z: i32) -> i32 { if w.cell(dim, BlockPos { x: x, y: y, z: z }) is .Some(i) { w.cells[i].state } else { 0 } }
+    /// Told only where the neighbours changed it.
+    fn shaped(mut w: Replay, dim: u8, p: BlockPos, state: i32) -> i32 {
+        let what = "shape\t$dim\t${p.x}\t${p.y}\t${p.z}\t$state"
+        if w.at >= w.lines.len() || !w.lines[w.at].starts_with("$what\t= ") { return state }
+        if w.act(what) is .Some(v) { whole(v).to_i32() } else { state }
+    }
+    fn state_at(w: Replay, dim: u8, x: i32, y: i32, z: i32) -> i32 {
+        let bottom = World.lowest_y(w, dim)
+        if y < bottom || y >= bottom + World.height(w, dim) { return if BlockInput.read(w.names.tables, "minecraft:void_air") is .Some(b) { b.state } else { -1 } }
+        if w.cell(dim, BlockPos { x: x, y: y, z: z }) is .Some(i) { w.cells[i].state } else { 0 }
+    }
     fn biome(w: Replay, dim: u8, x: i32, y: i32, z: i32) -> i32 {
         if w.biomes.len() > 0 { if w.biomes.get_cloned((dim, x, y, z)) is .Some(b) { return b } }
         w.names.id("minecraft:worldgen/biome", if x >= 64 { "minecraft:desert" } else { "minecraft:plains" }) ?? -1
@@ -504,6 +654,139 @@ impl World for Replay {
     fn remove_effect(mut w: Replay, e: u64, effect: i32) -> bool { w.yes("removeEffect\t$e\t$effect") }
     fn clear_effects(mut w: Replay, e: u64) -> bool { w.yes("removeAllEffects\t$e") }
 
+    fn item_at(w: Replay, of: ItemPlace, slot: i32) -> Option<view mcslot.ItemStack> {
+        match of {
+            .Entity(e) => {
+                if e >= w.gear.len() { return .None }
+                let at = w.gear[e].slots.index_of(slot) ?? return .None
+                w.gear[e].held.get_view(at)
+            },
+            .Block(dim, p) => {
+                let c = w.chest(dim, p) ?? return .None
+                let at = w.chests[c].slots.index_of(slot) ?? return .None
+                w.chests[c].held.get_view(at)
+            },
+        }
+    }
+    fn set_item(mut w: Replay, of: ItemPlace, slot: i32, item: mcslot.ItemStack) -> bool {
+        // `setItem` of a container is no slot's `set` where `loot` puts something there.
+        let line = item_line(item, w.names.slots)
+        let there = w.lines[w.at].starts_with("put\t") || of is .Entity(_)
+        if !there {
+            w.edit(of, slot, item)
+            return true
+        }
+        let ok = w.yes("put\t$line")
+        if ok && w.wrong is .None {
+            let now = if World.item_at(w, of, slot) is .Some(s) { item_line(s, w.names.slots) } else { "no slot" }
+            if now != line { w.say_wrong("slot $slot of ${place_key(of)}: ${apart(now, line)}") }
+        }
+        ok
+    }
+    fn change_item(mut w: Replay, of: ItemPlace, slot: i32, item: mcslot.ItemStack) { w.edit(of, slot, item) }
+    fn container_size(w: Replay, dim: u8, p: BlockPos) -> Option<i32> {
+        let c = w.chest(dim, p) ?? return .None
+        if w.chests[c].slots.is_empty() { .None } else { .Some(w.chests[c].slots.len().to_i32()) }
+    }
+    fn can_place_item(w: Replay, dim: u8, p: BlockPos, slot: i32, item: mcslot.ItemStack) -> bool {
+        // Vanilla's refusals stand where they were made; the next act may only come after them.
+        let what = "refuse\t${p.x}\t${p.y}\t${p.z}\t$slot\t${item_line(item, w.names.slots)}\t= 0"
+        for i in w.at..w.lines.len() {
+            if w.lines[i].starts_with("end\t") { return true }
+            if w.lines[i] == what { return false }
+        }
+        true
+    }
+    fn add_item(mut w: Replay, e: u64, item: mcslot.ItemStack) -> bool { w.yes("give\t$e\t${stack_line(item, w.names.slots)}") }
+    fn drop_item(mut w: Replay, dim: u8, x: f64, y: f64, z: f64, item: mcslot.ItemStack) { let _ = w.act("drop\t$dim\t${hex_d(x)}\t${hex_d(y)}\t${hex_d(z)}\t${item_line(item, w.names.slots)}") }
+    fn rule_fits(w: Replay, context: RuleContext, rule: RuleRef) -> bool {
+        match rule {
+            .Named(id) => w.names.unfit.get_cloned("${if context == .Chest { "chest" } else { "fishing" }} $id") is .None,
+            // The scenes write one that asks for what a command doesn't have.
+            .Inline(t) => !t.to_snbt().contains("attacker"),
+        }
+    }
+    fn modify_item(mut w: Replay, src: Source, modifier: RuleRef, item: mcslot.ItemStack) -> mcslot.ItemStack { read_stack(w.act("modify\t${item_line(item, w.names.slots)}") ?? "-", w.names.slots) }
+    fn roll_loot(mut w: Replay, src: Source, ask: LootAsk) -> Vec<mcslot.ItemStack> {
+        let by = who_line(src.entity)
+        let table = match ask.table { .Named(id) => id.clone(), .Inline(_) => "-" }
+        let tool = if ask.kind == .Fish || ask.kind == .Mine { item_line(ask.tool, w.names.slots) } else { "none" }
+        let state = if ask.kind == .Mine { "${World.state_at(w, src.dim, ask.block.x, ask.block.y, ask.block.z)}" } else { "-" }
+        let killed = ask.kind == .Kill
+        let player = if killed && src.entity != NOBODY { if w.beings[src.entity].player { by.clone() } else { "-".clone() } } else { "-".clone() }
+        let got = w.act("roll\t$table\t${hex_d(ask.x)}\t${hex_d(ask.y)}\t${hex_d(ask.z)}\t${if killed { who_line(ask.target) } else { by }}\t$tool\t$state\t${if killed { by } else { "-" }}\t$player") ?? ""
+        let out: Vec<mcslot.ItemStack> = []
+        if !got.is_empty() { for one in got.split("\u{1E}") { out.push(read_stack(one, w.names.slots)) } }
+        out
+    }
+    fn entity_loot(w: Replay, e: u64) -> Option<str> { w.gear[e].loot.clone() }
+    fn block_loot(w: Replay, state: i32) -> Option<str> { w.names.block_loot.get_cloned(mcdata.state_block_id(w.names.tables, state.to_u32()).to_i32()) }
+    fn take_items(mut w: Replay, e: u64, from: Vec<(i32, i32)>) {
+        let sum: i32 = 0
+        let want = w.gear[e].held.clone()
+        let slots = w.gear[e].slots.clone()
+        for (slot, n) in from {
+            sum += n
+            for i in 0..want.len() { if slots[i] == slot { want[i].count -= n; if want[i].count == 0 { want[i] = mcslot.ItemStack.empty() } } }
+            // What the main hand holds is also in the inventory.
+        }
+        let got = w.act("clear\t$e") ?? return
+        if got != "$sum" { w.say_wrong("vanilla cleared $got\n  bmc     $sum") }
+        for i in 0..want.len() {
+            if slots[i] == 98 { continue }
+            let ours = stack_line(want[i], w.names.slots)
+            let theirs = stack_line(w.gear[e].held[i], w.names.slots)
+            if ours != theirs { w.say_wrong("slot ${slots[i]}: ${apart(theirs, ours)}") }
+        }
+    }
+    fn enchant(mut w: Replay, e: u64, enchantment: i32, level: i32) { let _ = w.act("enchant\t$e\t$enchantment\t$level") }
+    fn attribute(w: Replay, e: u64, attribute: i32) -> Option<AttributeState> {
+        for a in w.gear[e].attributes { if a.0 == attribute { return .Some(a.1) } }
+        .None
+    }
+    fn attribute_modifier(w: Replay, e: u64, attribute: i32, id: str) -> Option<f64> {
+        for a in w.gear[e].attributes { if a.0 == attribute { for m in a.2 { if m.0 == id { return .Some(m.1) } } } }
+        .None
+    }
+    fn set_attribute_base(mut w: Replay, e: u64, attribute: i32, value: f64) { let _ = w.act("attribute.setBaseValue\t$e\t$attribute\t${hex_d(value)}") }
+    fn reset_attribute_base(mut w: Replay, e: u64, attribute: i32) { let _ = w.act("attribute.reset\t$e\t$attribute") }
+    fn add_attribute_modifier(mut w: Replay, e: u64, attribute: i32, id: str, amount: f64, operation: u8) { let _ = w.act("attribute.addPermanentModifier\t$e\t$attribute\t$id\t${hex_d(amount)}\t$operation") }
+    fn remove_attribute_modifier(mut w: Replay, e: u64, attribute: i32, id: str) -> bool { w.yes("attribute.removeModifier\t$e\t$attribute\t$id") }
+
+    fn has_advancement(w: Replay, e: u64, id: str, criterion: Option<str>) -> Option<bool> {
+        for a in w.gear[e].advancements { if a.0 == id { return .Some(match criterion { .None => a.1, .Some(c) => a.2.contains(c) }) } }
+        .None
+    }
+    /// In the order of the recording: vanilla has children in the order of a set of addresses. The order itself is `mcadv`'s to test.
+    fn advancements(w: Replay, id: str, reach: Reach) -> Vec<str> {
+        if reach == .Everything {
+            let all: Vec<str> = []
+            for a in w.names.advancement_rows { all.push(a.0.clone()) }
+            return all
+        }
+        let what = "advancements\t$id\t${match reach { .Only => "ONLY", .From => "FROM", .Until => "UNTIL", _ => "THROUGH" }}\t= "
+        for i in w.at..w.lines.len() {
+            if w.lines[i].starts_with(what) {
+                let ids = w.lines[i][what.len()..].clone()
+                return ids.split(",")
+            }
+            if w.lines[i].starts_with("end\t") { break }
+        }
+        []
+    }
+    fn advancement_text(w: Replay, id: str) -> mctext.Component {
+        let at = w.names.advancements.get_cloned(id) ?? return mctext.Component.literal("no advancement")
+        match (try mctext.Component.from_nbt(mctext.Tag.from_mcnbt(w.names.advancement_rows[at.to_u64()].1))) { .Ok(c) => c, .Err(_) => mctext.Component.literal("unread") }
+    }
+    fn has_criterion(w: Replay, id: str, criterion: str) -> bool {
+        let at = w.names.advancements.get_cloned(id) ?? return false
+        w.names.advancement_rows[at.to_u64()].2.contains(criterion)
+    }
+    fn change_advancement(mut w: Replay, e: u64, id: str, grant: bool, criterion: Option<str>) -> bool { w.yes("advancement\t$e\t$id\t$grant\t${match criterion { .Some(c) => escaped(c), .None => "-" }}") }
+    fn flush_advancements(mut w: Replay, e: u64, shown: bool) { let _ = w.act("flush\t$e\t$shown") }
+    fn is_special_recipe(w: Replay, id: str) -> bool { w.names.special.get_cloned(id) is .Some(_) }
+    fn change_recipes(mut w: Replay, e: u64, id: Option<str>, give: bool) -> i32 { whole(w.act("${if give { "awardRecipes" } else { "resetRecipes" }}\t$e\t${match id { .Some(i) => i, .None => "*" }}") ?? "0").to_i32() }
+
     fn give(mut w: Replay, e: u64, item: mcslot.ItemStack, count: i32) {
         let s = item.clone()
         s.count = count
@@ -543,7 +826,12 @@ impl World for Replay {
         mcwire.write_var_int(mut b, id)
         for x in body { b.push_byte(x) }
         let text: str = ""
-        for x in b.view_of() { text.push_byte(if x >> 4 < 10 { '0' + (x >> 4) } else { 'a' + (x >> 4) - 10 }); text.push_byte(if x & 15 < 10 { '0' + (x & 15) } else { 'a' + (x & 15) - 10 }) }
+        let digits = "0123456789abcdef"
+        for x in b.view_of() {
+            let (hi, lo) = ((x >> 4).to_u64(), (x & 15).to_u64())
+            text.push(digits[hi..hi + 1])
+            text.push(digits[lo..lo + 1])
+        }
         let _ = w.act("send\t$player\t$text")
     }
     fn chat(mut w: Replay, src: Source, line: ChatLine, to: Option<u64>) {

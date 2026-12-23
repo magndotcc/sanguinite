@@ -83,18 +83,27 @@ public final class CommandRig {
         List<HolderLookup.RegistryLookup<?>> lookups = TagLoader.buildUpdatedLookups(initial.getAccessForLoading(RegistryLayer.WORLD), tags);
         RegistryAccess.Frozen world = RegistryDataLoader.load(resources, lookups, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
         tags.forEach(Registry.PendingTags::apply);
-        layers = initial.replaceFrom(RegistryLayer.WORLD, world);
+        // Loot tables, recipes, advancements and predicates.
+        layers = ReloadableServerRegistries.reload(initial.replaceFrom(RegistryLayer.WORLD, world), List.of(), resources, Runnable::run).join().layers();
         access = layers.compositeAccess();
+        recipes = new net.minecraft.world.item.crafting.RecipeManager(access);
+        recipes.finalizeRecipeLoading(FeatureFlags.VANILLA_SET);
+        advancements = new ServerAdvancementManager(access);
         BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(access).forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
         Watch.rig = this;
         commands = Commands.createVanilla(Commands.CommandSelection.DEDICATED, Commands.createValidationContext());
     }
     final Commands commands;
+    final net.minecraft.world.item.crafting.RecipeManager recipes;
+    final ServerAdvancementManager advancements;
+    /** Whether players have real advancements, and items and attributes are told. */
+    boolean gear;
 
     // --- A fresh world ---
 
     @SuppressWarnings("unchecked") void reset(long seed) throws Exception {
         Watch.on = false;
+        gear = false;
         Watch.known.clear();
         Watch.next = seed;
         numbers = new IdentityHashMap<>();
@@ -253,12 +262,30 @@ public final class CommandRig {
         }
         for (int i = 0; i < all.size(); i++)
             if (all.get(i) instanceof ServerPlayer p && (!p.getPostEffects().isEmpty() || Watch.known.containsKey("fx\t" + i))) tell.accept("fx\t" + i, String.join(",", p.getPostEffects().stream().map(Object::toString).toList()));
+        if (gear) for (int i = 0; i < all.size(); i++) {
+            Entity e = all.get(i);
+            if (gone.contains(e)) continue;
+            tell.accept("i\t" + i, slots(e::getSlot));
+            tell.accept("l\t" + i, e.getLootTable().map(k -> k.identifier().toString()).orElse("-"));
+            if (e instanceof LivingEntity v) tell.accept("a\t" + i, attributes(v));
+            if (e instanceof ServerPlayer p) tell.accept("v\t" + i, String.join("\t", ASKED.stream().map(id -> {
+                var a = p.getAdvancements().getOrStartProgress(advancements.get(Identifier.withDefaultNamespace(id)));
+                List<String> has = new ArrayList<>();
+                a.getCompletedCriteria().forEach(has::add);
+                return "minecraft:" + id + "=" + a.isDone() + "=" + String.join(",", has);
+            }).toList()));
+        }
         for (Sim l : levels) {
             if (!l.forced.isEmpty() || Watch.known.containsKey("forced\t" + dim(l))) tell.accept("forced\t" + dim(l), String.join(";", l.forced.longStream().mapToObj(c -> ChunkPos.getX(c) + "," + ChunkPos.getZ(c)).toList()));
             if (!l.getWaypointManager().transmitters().isEmpty() || Watch.known.containsKey("way\t" + dim(l))) tell.accept("way\t" + dim(l), String.join(";", l.getWaypointManager().transmitters().stream().map(t -> index((Entity) t) + "," + t.waypointIcon().style.identifier() + "," + (t.waypointIcon().color.isPresent() ? t.waypointIcon().color.get() : "-")).toList()));
             for (BlockPos p : l.touched) {
                 BlockEntity t = l.tiles.get(p);
                 tell.accept("b\t" + dim(l) + "\t" + Watch.pos(p), Block.getId(l.getBlockState(p)) + "\t" + (t == null ? "-" : Watch.ordered(t.saveWithFullMetadata(access))));
+            }
+            if (gear) for (BlockPos p : l.touched) {
+                String key = "c\t" + dim(l) + "\t" + Watch.pos(p);
+                if (l.tiles.get(p) instanceof Container c) tell.accept(key, slots(c::getSlot));
+                else if (Watch.known.containsKey(key)) tell.accept(key, "-");
             }
             WorldBorder b = l.border;
             tell.accept("border\t" + dim(l), Watch.d(b.getSize()) + "\t" + b.getLerpTime() + "\t" + Watch.d(b.getCenterX()) + "\t" + Watch.d(b.getCenterZ()) + "\t" + Watch.d(b.getDamagePerBlock()) + "\t"
@@ -283,6 +310,34 @@ public final class CommandRig {
         return Watch.esc(name) + "\u001f" + Watch.esc(b.getSource()) + "\u001f" + (b.getReason() == null ? "-" : "=" + Watch.esc(b.getReason())) + "\u001e";
     }
 
+    /** The advancements that the scenes' selectors ask for. */
+    static final List<String> ASKED = List.of("story/root", "story/mine_stone", "adventure/adventuring_time");
+    static final int[] SLOTS = java.util.stream.IntStream.of(0, 54, 98, 107, 200, 227, 300, 308, 499, 515).boxed().toList().stream().mapToInt(x -> x).toArray();
+    /** The slots there are, and what those that aren't empty hold. */
+    static String slots(IntFunction<SlotAccess> of) {
+        StringBuilder there = new StringBuilder(), held = new StringBuilder();
+        for (int k = 0; k < SLOTS.length; k += 2) for (int n = SLOTS[k]; n < SLOTS[k + 1]; n++) {
+            SlotAccess a = of.apply(n);
+            if (a == null) continue;
+            there.append(there.isEmpty() ? "" : ",").append(n);
+            if (!a.get().isEmpty()) held.append(n).append('\u001f').append(Watch.stack(a.get())).append('\u001e');
+        }
+        return there + "\t" + held;
+    }
+    /** Number, base, value and modifiers of each attribute. */
+    private static String attributes(LivingEntity v) {
+        StringBuilder s = new StringBuilder();
+        for (var a : BuiltInRegistries.ATTRIBUTE.listElements().toList()) {
+            var m = v.getAttributes();
+            if (!m.hasAttribute(a)) continue;
+            s.append(BuiltInRegistries.ATTRIBUTE.getId(a.value())).append(',').append(Watch.d(m.getBaseValue(a))).append(',').append(Watch.d(m.getValue(a)));
+            @SuppressWarnings("unchecked") var own = ((Map<Holder<?>, net.minecraft.world.entity.ai.attributes.AttributeInstance>) Watch.get(net.minecraft.world.entity.ai.attributes.AttributeMap.class, "attributes", m)).get(a);
+            if (own != null) for (var x : own.getModifiers()) s.append(',').append(x.id()).append('=').append(Watch.d(x.amount()));
+            s.append(';');
+        }
+        return s.toString();
+    }
+
     String describe(Entity e, Sim l) {
         StringBuilder s = new StringBuilder();
         AABB b = e.getBoundingBox();
@@ -297,7 +352,10 @@ public final class CommandRig {
             .append(near(e, e instanceof Attackable o ? o.getLastAttacker() : null)).append(',').append(near(e, e.getVehicle())).append(',').append(near(e, e.getControllingPassenger())).append(',').append(near(e, e instanceof TraceableEntity o ? o.getOwner() : null));
         for (Entity r : e.getPassengers()) s.append(',').append(near(e, r));
         s.append('\t').append(Watch.text(e.getName())).append('\t').append(Watch.esc(e.getPlainTextName())).append('\t').append(Watch.esc(String.join("\u001f", e.entityTags())));
-        s.append('\t').append(Watch.ordered(net.minecraft.advancements.predicates.NbtPredicate.getEntityTagToCompare(e)));
+        CompoundTag data = net.minecraft.advancements.predicates.NbtPredicate.getEntityTagToCompare(e);
+        // A thousand recipes, which nothing in these scenes looks at.
+        if (gear) data.remove("recipeBook");
+        s.append('\t').append(Watch.ordered(data));
         return s.toString();
     }
     private String near(Entity e, Entity o) { return o == null || o.isRemoved() ? "-" : Integer.toString(index(o)); }
@@ -379,6 +437,7 @@ public final class CommandRig {
         it.unimi.dsi.fastutil.longs.LongAVLTreeSet forced;
 
         @Override public net.minecraft.world.ticks.LevelTicks<Block> getBlockTicks() { return ticks; }
+        @Override public net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid> getFluidTicks() { return blank(FluidTicks.class); }
         @Override public it.unimi.dsi.fastutil.longs.LongSet getForceLoadedChunks() { return new it.unimi.dsi.fastutil.longs.LongAVLTreeSet(forced); }
         @Override public boolean setChunkForced(int x, int z, boolean on) {
             Watch.due();
@@ -402,7 +461,13 @@ public final class CommandRig {
             place(e, s);
             if (e instanceof ServerPlayer p) here.add(p);
         }
-        @Override public boolean addFreshEntity(Entity e) { seat(e); return true; }
+        @Override public boolean addFreshEntity(Entity e) {
+            boolean drop = rig.gear && Watch.open() && e instanceof net.minecraft.world.entity.item.ItemEntity;
+            if (drop) Watch.due();
+            seat(e);
+            if (drop) Watch.done("drop\t" + number + "\t" + Watch.vec(e.position()) + "\t" + Watch.result(((net.minecraft.world.entity.item.ItemEntity) e).getItem()), null);
+            return true;
+        }
         @Override public boolean addWithUUID(Entity e) { return addFreshEntity(e); }
         @Override public void addDuringTeleport(Entity e) { seat(e); }
         @Override public boolean tryAddFreshEntityWithPassengers(Entity e) {
@@ -521,7 +586,7 @@ public final class CommandRig {
         @Override public ServerClockManager clockManager() { return rig.server.clockManager(); }
         @Override public net.minecraft.util.debug.LevelDebugSynchronizers debugSynchronizers() { return debug; }
         @Override public TickRateManager tickRateManager() { return rig.server.tickRateManager(); }
-        @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return null; }
+        @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return rig.recipes; }
         @Override public int getBrightness(LightLayer l, BlockPos p) { return 15; }
         @Override public int getSkyDarken() { return 0; }
         @Override public boolean isRaining() { return false; }
@@ -613,8 +678,13 @@ public final class CommandRig {
             sim.newBiomes.clear();
         }
     }
+    public static final class FluidTicks extends net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid> {
+        private FluidTicks() { super(null); }
+        @Override public void schedule(net.minecraft.world.ticks.ScheduledTick<net.minecraft.world.level.material.Fluid> t) {}
+    }
     public static final class Ticks extends net.minecraft.world.ticks.LevelTicks<Block> {
         private Ticks() { super(null); }
+        @Override public void schedule(net.minecraft.world.ticks.ScheduledTick<Block> t) {}
         Sim sim;
         @Override public void copyAreaFrom(net.minecraft.world.ticks.LevelTicks<Block> from, net.minecraft.world.level.levelgen.structure.BoundingBox a, Vec3i by) {
             if (Watch.open()) Watch.act("ticks\t" + ((Ticks) from).sim.number + "\t" + a.minX() + "\t" + a.minY() + "\t" + a.minZ() + "\t" + a.maxX() + "\t" + a.maxY() + "\t" + a.maxZ() + "\t" + sim.number + "\t" + by.getX() + "\t" + by.getY() + "\t" + by.getZ(), null);
@@ -636,6 +706,8 @@ public final class CommandRig {
         @Override public Commands getCommands() { return rig.commands; }
         @Override public RegistryAccess.Frozen registryAccess() { return (RegistryAccess.Frozen) rig.access; }
         @Override public ReloadableServerRegistries.Holder reloadableRegistries() { return new ReloadableServerRegistries.Holder(rig.access); }
+        @Override public net.minecraft.world.item.crafting.RecipeManager getRecipeManager() { return rig.recipes; }
+        @Override public ServerAdvancementManager getAdvancements() { return rig.advancements; }
         @Override public GameRules getGameRules() { return rules; }
         @Override public GameType getDefaultGameType() { return mode; }
         @Override public GameType getForcedGameType() { return forced; }
@@ -675,6 +747,7 @@ public final class CommandRig {
         private Players() { super(null, null, null); }
         @Override public net.minecraft.stats.ServerStatsCounter getPlayerStats(Player p) { return blank(Stats.class); }
         @Override public PlayerAdvancements getPlayerAdvancements(ServerPlayer p) {
+            if (Watch.rig.gear) return new PlayerAdvancements(net.minecraft.util.datafix.DataFixers.getDataFixer(), this, Watch.rig.advancements, Watch.rig.files.resolve("none.json"), p);
             PlayerAdvancements a = blank(PlayerAdvancements.class);
             for (String set : new String[] {"rootsToUpdate", "progressChanged", "visible"}) put(PlayerAdvancements.class, set, a, new HashSet<>());
             put(PlayerAdvancements.class, "activeTriggers", a, new IdentityHashMap<>());

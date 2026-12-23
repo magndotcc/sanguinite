@@ -66,6 +66,27 @@ public final class CommandOps {
             GameRules rules = new GameRules(net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
             rules.set(GameRules.MOB_DROPS, false, null);
             rules.availableRules().sorted(Comparator.comparing(r -> r.getIdentifier().toString())).forEach(r -> w.println("rule\t" + r.getIdentifier() + "\t" + rules.get(r)));
+            for (var h : rig.advancements.getAllAdvancements())
+                w.println("advancement\t" + h.id() + "\t" + Watch.text(net.minecraft.advancements.Advancement.name(h)) + "\t" + Watch.esc(String.join("\u001f", h.value().criteria().keySet())));
+            for (var b : BuiltInRegistries.BLOCK) if (b.getLootTable().isPresent()) w.println("blockloot\t" + BuiltInRegistries.BLOCK.getId(b) + "\t" + b.getLootTable().get().identifier());
+            for (var h : rig.access.lookupOrThrow(Registries.LOOT_TABLE).listElements().toList())
+                for (var k : List.of(net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.CHEST, net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.FISHING)) {
+                    try { net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE.getOrCreate(h, k); }
+                    catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { w.println("unfit\t" + (k == net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.CHEST ? "chest" : "fishing") + "\t" + h.key().identifier()); }
+                }
+            for (var h : rig.recipes.getRecipes()) if (h.value().isSpecial()) w.println("special\t" + h.id().identifier());
+            var english = net.minecraft.locale.Language.getInstance();
+            for (var r : List.of(BuiltInRegistries.ITEM, BuiltInRegistries.BLOCK, BuiltInRegistries.ENTITY_TYPE)) for (Object o : r) {
+                String key = o instanceof net.minecraft.world.item.Item i ? i.getDescriptionId() : o instanceof net.minecraft.world.level.block.Block b ? b.getDescriptionId() : ((net.minecraft.world.entity.EntityType<?>) o).getDescriptionId();
+                w.println("text\t" + key + "\t" + Watch.esc(english.getOrDefault(key)));
+            }
+            List<String> more = new ArrayList<>(List.of("item.minecraft.lodestone_compass", "block.minecraft.player_head.named"));
+            for (String item : List.of("potion", "splash_potion", "lingering_potion", "tipped_arrow")) {
+                more.add("item.minecraft." + item + ".effect.empty");
+                for (var o : BuiltInRegistries.POTION) more.add("item.minecraft." + item + ".effect." + o.name());
+            }
+            for (var c : net.minecraft.world.item.DyeColor.values()) more.add("item.minecraft.shield." + c.getName());
+            for (String key : more) if (english.has(key)) w.println("text\t" + key + "\t" + Watch.esc(english.getOrDefault(key)));
             for (var t : rig.access.lookupOrThrow(Registries.TIMELINE).listElements().toList())
                 w.println("timeline\t" + rig.access.lookupOrThrow(Registries.TIMELINE).getId(t.value()) + "\t" + rig.clock(t.value().clock()) + "\t" + t.value().periodTicks().orElse(0));
         }
@@ -88,6 +109,27 @@ public final class CommandOps {
             }
             // entity TYPE DIM X Y Z NBT
             case "entity" -> { rig.entity(w[1], Integer.parseInt(w[2]), n(w[3]), n(w[4]), n(w[5]), line.split(" ", 7)[6]); tell(); }
+            // slot WHO NUMBER ITEM
+            case "slot" -> {
+                var item = net.minecraft.world.item.ItemStack.CODEC.parse(rig.access.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), net.minecraft.nbt.TagParser.parseCompoundFully(line.split(" ", 4)[3])).getOrThrow();
+                var slot = find(w[1]).isRemoved() ? null : find(w[1]).getSlot(Integer.parseInt(w[2]));
+                if (slot != null) slot.set(item);
+                tell();
+            }
+            // problem REGISTRY VALUE: what is wrong with loot written out in a command
+            case "problem" -> {
+                String value = line.split(" ", 3)[2];
+                var tag = net.minecraft.nbt.TagParser.create(net.minecraft.nbt.NbtOps.INSTANCE).parseFully(value);
+                var codec = w[1].equals("minecraft:loot_table") ? net.minecraft.world.level.storage.loot.LootTable.DIRECT_CODEC : net.minecraft.world.level.storage.loot.functions.LootItemFunctions.DIRECT_CODEC;
+                var e = codec.parse(rig.access.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), tag).error();
+                if (e.isPresent()) out.println("problem\t" + w[1] + "\t" + Watch.esc(value) + "\t" + Watch.esc(e.get().message()));
+            }
+            // put X Y Z NUMBER ITEM: into a container of the overworld, if it is still there
+            case "put" -> {
+                var item = net.minecraft.world.item.ItemStack.CODEC.parse(rig.access.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), net.minecraft.nbt.TagParser.parseCompoundFully(line.split(" ", 6)[5])).getOrThrow();
+                if (rig.levels.get(0).tiles.get(new BlockPos(Integer.parseInt(w[1]), Integer.parseInt(w[2]), Integer.parseInt(w[3]))) instanceof net.minecraft.world.Container c) c.setItem(Integer.parseInt(w[4]), item);
+                tell();
+            }
             // block DIM X Y Z STATE
             case "block" -> {
                 var s = net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK, w[5], false).blockState();
@@ -109,6 +151,7 @@ public final class CommandOps {
                     case "saves" -> rig.server.saves = on;
                     case "tellops" -> rig.server.tellOps = on;
                     case "rconops" -> rig.server.rconOps = on;
+                    case "gear" -> rig.gear = on;
                     case "forced" -> rig.server.forced = GameType.byId(Integer.parseInt(w[2]));
                     default -> throw new IllegalArgumentException(line);
                 }

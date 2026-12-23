@@ -191,4 +191,42 @@ const tags = { "a/a/tags/item/x.json": "{\"values\":", "a/a/tags/item/y.json": {
 add("tags: broken", tags);
 add("tags: broken at /reload", {}, tags);
 add("tags: names nobody defines", { "a/a/tags/enchantment/e.json": { values: ["a:none"] }, "a/a/tags/recipe/r.json": { values: ["a:none", "#a:nothing"] }, "a/a/tags/loot_table/l.json": { values: ["blocks/stone"] } });
+// World generation: read at the start only.
+const flat = { type: "flat", settings: { layers: [{ height: 1, block: "bedrock" }], biome: "plains" } };
+const jigsaw = { type: "jigsaw", biomes: "#minecraft:is_ocean", spawn_overrides: {}, step: "surface_structures", start_pool: "a:good", size: 3, start_height: { absolute: 0 }, use_expansion_hack: false, max_distance_from_center: 80 };
+const world = {
+  carver: [{ type: "cave", probability: 0.1, y: { absolute: 3 }, count: 2, thickness: 1.5, room_vertical_radius_multiplier: 1, horizontal_radius_multiplier: 1, vertical_radius_multiplier: 1, floor_level: -0.5 }, { type: "cave", probability: 2 }],
+  feature: [{ type: "simple_block", to_place: { id: "stone" } }, { type: "tree" }],
+  placed_feature: [{ feature: "a:good", placement: [{ type: "count", count: 3 }, { type: "biome" }] }, { feature: "a:nobody", placement: [{ type: "count", count: -3 }] }],
+  structure: [jigsaw, { ...jigsaw, max_distance_from_center: 120, terrain_adaptation: "bury" }],
+  structure_set: [{ structures: [{ structure: "a:good", weight: 1 }], placement: { type: "random_spread", salt: 3, spacing: 9, separation: 3 } }, { structures: [], placement: { type: "random_spread", salt: 3, spacing: 3, separation: 3 } }],
+  processor_list: [[{ processor_type: "block_rot", integrity: 0.5 }], { processors: [{ processor_type: "block_rot" }] }],
+  template_pool: [{ fallback: "empty", elements: [{ element: { element_type: "single_pool_element", location: "a:b", processors: "a:good", projection: "rigid" }, weight: 1 }] }, { fallback: "empty", elements: [{ element: { element_type: "list_pool_element", elements: [], projection: "rigid" }, weight: 1 }] }],
+  noise: [{ base_octave: -3, octave_count: 2, amplitude_modifiers: [1, 0.5] }, { base_octave: -3, octave_count: 3, amplitude_modifiers: [1] }],
+  density_function: [{ type: "add", left: 1, right: { type: "noise", noise: "a:good", xz_scale: 1, y_scale: 0.5 } }, { type: "clamp", input: 1, min: 3, max: 2 }],
+  material_rule: [{ type: "condition", if_true: "a:good", then_run: { type: "block", result_state: "stone" } }, { type: "sequence" }],
+  material_condition: [{ type: "biome", biome_is: ["plains"] }, { type: "biome", biome_is: "#a:nobody" }],
+  world_preset: [{ dimensions: { overworld: { type: "overworld", generator: flat } } }, { dimensions: { the_nether: { type: "the_nether", generator: flat } } }],
+  flat_level_generator_preset: [{ display: "stone", settings: { ...flat.settings, features: true } }, { display: "air", settings: flat.settings }],
+  multi_noise_biome_source_parameter_list: [{ preset: "nether" }, { preset: "a:b" }],
+};
+const goods = (space, name) => Object.fromEntries(Object.entries(world).map(([k, v]) => [`a/${space}/worldgen/${k}/${name}.json`, v[0]]));
+add("world generation: one more of each", { ...goods("a", "good"), "a/a/tags/worldgen/structure/t.json": { values: ["a:good", "igloo"] }, "a/a/tags/worldgen/biome/b.json": { values: ["#minecraft:is_ocean", "plains"] } }, {});
+add("world generation: all broken together", Object.fromEntries(Object.entries(world).map(([k, v]) => [`a/a/worldgen/${k}/bad.json`, v[1]])));
+for (const [k, v] of Object.entries(world)) add(`${k}: broken`, { ...goods("a", "good"), [`a/a/worldgen/${k}/bad.json`]: v[1] });
+add("world generation: broken only at /reload", {}, { "a/a/worldgen/noise/bad.json": world.noise[1], "a/a/worldgen/carver/bad.json": "{" });
+add("world generation: vanilla's replaced", {
+  "a/minecraft/worldgen/noise/surface.json": world.noise[0], "a/minecraft/worldgen/placed_feature/ore_dirt.json": { feature: "ore_dirt", placement: [] },
+  "a/minecraft/worldgen/density_function/overworld/erosion.json": 0.25, "a/minecraft/worldgen/structure_set/igloos.json": { structures: [{ structure: "igloo", weight: 1 }], placement: { type: "random_spread", salt: 3, spacing: 9, separation: 3 } },
+  "a/minecraft/tags/worldgen/biome/is_ocean.json": { replace: true, values: ["plains"] },
+});
+add("world generation: vanilla's removed", { "a/pack.mcmeta": filter("worldgen/structure_set/igloos\\.json") });
+add("world generation: removed, but named", { "a/pack.mcmeta": filter("worldgen/noise/surface\\.json") });
+add("a biome: features and carvers that don't read", { "a/a/worldgen/biome/b.json": {
+  has_precipitation: true, temperature: 1, downfall: 0, effects: { water_color: "#ffffff" }, carvers: ["a:nobody"], features: [["ore_dirt"], 3] } });
+const generator = { type: "noise", settings: "overworld", biome_source: { type: "multi_noise", preset: "overworld" } };
+add("dimension: one more", { "a/a/dimension/good.json": { type: "overworld", generator }, "a/a/dimension/flat.json": { type: "the_end", generator: flat }, ...goods("a", "good"), "a/a/dimension/ours.json": { type: "a:t", generator: { ...generator, settings: "overworld", biome_source: { type: "fixed", biome: "plains" } } },
+  "a/a/dimension_type/t.json": { has_skylight: true, has_ceiling: false, has_ender_dragon_fight: false, coordinate_scale: 1, min_y: 0, height: 256, logical_height: 256, infiniburn: "#minecraft:infiniburn_overworld", ambient_light: 0, monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0 } }, {});
+add("dimension: broken", { "a/a/dimension/bad.json": { type: "a:none", generator }, "a/a/dimension/worse.json": { type: "overworld" }, "a/a/dimension/text.json": "{\"a\"", "a/a/dimension/good.json": { type: "overworld", generator } });
+add("dimension: broken only at /reload", {}, { "a/a/dimension/bad.json": { type: "a:none" } });
 console.log(JSON.stringify(cases, null, 1));

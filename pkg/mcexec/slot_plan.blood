@@ -1,0 +1,395 @@
+// Slot sources, `net.minecraft.world.item.slot`: which slots `item` and `execute if items` mean.
+namespace mcexec
+
+/// Whose slots they are.
+@derive(Copy, Eq)
+pub enum ItemPlace {
+    Entity(u64)
+    /// A container in the world: dimension and place.
+    Block(u8, BlockPos)
+}
+
+priv enum SlotNode {
+    Empty
+    /// Slots by number: of the container, or with `true` of the entity that runs the command.
+    Range(bool, Vec<i32>)
+    Group(Vec<u32>)
+    /// Those whose item meets a rule of the book.
+    Filtered(u32, i32)
+    Limit(u32, i32)
+    /// The slots inside the items: the component that holds them.
+    Contents(u32, i32)
+}
+
+/// A loot table, an item modifier or the like: one of the registry, or one written in the command.
+pub enum RuleRef {
+    Named(str)
+    Inline(mcnbt.Tag)
+}
+
+/// Which slots are meant, ready for use.
+pub struct SlotPlan {
+    nodes: Vec<SlotNode>
+    root: u32
+    /// What it is called in errors, if it has a name.
+    name: Option<str>
+    /// Whether it asks only for what a command has.
+    good: bool
+    book: Vec<mcitem.RuleBook>
+}
+
+priv const C_CHARGED: i32 = 52
+priv const C_BUNDLE: i32 = 53
+priv const C_CONTAINER: i32 = 78
+priv const DEEPEST_SOURCE: i32 = 64
+
+priv fn SlotPlan.add(mut p: SlotPlan, move n: SlotNode) -> u32 {
+    p.nodes.push(move n)
+    p.nodes.len().to_u32() - 1
+}
+
+/// Reads what the parser has found good: a range such as `container.*`, the id of a slot source, or one in SNBT.
+pub fn SlotPlan.read<R: Reading>(r: R, text: str) -> SlotPlan {
+    let p = SlotPlan { nodes: [], root: 0, name: .None, good: true, book: [] }
+    let range = mcitem.slot_range(text)
+    if !range.is_empty() {
+        p.root = p.add(.Range(false, move range))
+        p.name = .Some(text.clone())
+        return p
+    }
+    if text.starts_with("{") || text.starts_with("[") {
+        p.root = p.source(r, mcnbt.parse_snbt(text) ?? .End, 0)
+        return p
+    }
+    let id = full_name(text)
+    p.root = p.source(r, .String(id.clone()), 0)
+    p.name = .Some(id)
+    p
+}
+
+priv fn word_of(c: mcnbt.Compound, key: str) -> str { if c.get(key) is .Some(.String(s)) { s.clone() } else { "" } }
+
+priv fn SlotPlan.source<R: Reading>(mut p: SlotPlan, r: R, t: mcnbt.Tag, depth: i32) -> u32 {
+    if depth > DEEPEST_SOURCE { return p.add(.Empty) }
+    match t {
+        .String(id) => {
+            if id.starts_with("#") {
+                let all: Vec<u32> = []
+                for one in Reading.slot_sources_in(r, full_name(id[1..].clone())) { all.push(p.source(r, .String(one.clone()), depth + 1)) }
+                return p.add(.Group(move all))
+            }
+            let .Some(found) = Reading.slot_source(r, full_name(id)) else { return p.add(.Empty) }
+            p.source(r, found, depth + 1)
+        },
+        .List(_) => {
+            let all: Vec<u32> = []
+            for one in t.as_list() ?? [] { all.push(p.source(r, one, depth + 1)) }
+            p.add(.Group(move all))
+        },
+        .Compound(c) => match full_name(word_of(c, "type")) {
+            "minecraft:slot_range" => {
+                let from = word_of(c, "source")
+                if from != "" && from != "container" && from != "this" { p.good = false }
+                p.add(.Range(from == "this", mcitem.slot_range(word_of(c, "slots"))))
+            },
+            "minecraft:group" => if c.get("terms") is .Some(terms) { p.terms(r, terms, depth + 1) } else { p.add(.Empty) },
+            "minecraft:filtered" => {
+                let inner = p.inner(r, c, depth)
+                if p.book.is_empty() { p.book.push(mcitem.RuleBook.new_in(Reading.rule_names(r))) }
+                let filter = if c.get("item_filter") is .Some(f) { f.to_owned() } else { mcnbt.Tag.Compound(mcnbt.Compound.new()) }
+                let rule = p.book[0].read_item(Reading.data(r), filter)
+                p.add(.Filtered(inner, rule))
+            },
+            "minecraft:limit_slots" => {
+                let inner = p.inner(r, c, depth)
+                p.add(.Limit(inner, if c.get("limit") is .Some(n) { n.as_int() ?? 0 } else { 0 }))
+            },
+            "minecraft:contents" => {
+                let inner = p.inner(r, c, depth)
+                p.add(.Contents(inner, mcslot.component_id(full_name(word_of(c, "component"))) ?? -1))
+            },
+            _ => p.add(.Empty),
+        },
+        _ => p.add(.Empty),
+    }
+}
+/// `HolderSet` of slot sources: a list, or one of them.
+priv fn SlotPlan.terms<R: Reading>(mut p: SlotPlan, r: R, t: mcnbt.Tag, depth: i32) -> u32 { p.source(r, t, depth) }
+priv fn SlotPlan.inner<R: Reading>(mut p: SlotPlan, r: R, c: mcnbt.Compound, depth: i32) -> u32 {
+    let .Some(x) = c.get("slot_source") else { return p.add(.Empty) }
+    p.source(r, x, depth + 1)
+}
+
+/// A condition on the slots that are taken, the last one asked first.
+priv enum Sieve {
+    Rule(i32)
+    /// How many it still lets through.
+    Limit(i32)
+}
+
+/// Items to be put somewhere, `ItemProvider`.
+@derive(Copy, Eq)
+enum Supply {
+    /// Each once.
+    Once
+    /// From the start again when they are used up.
+    Again
+    /// Nothing, when they are used up.
+    ThenEmpty
+}
+
+/// What happens to the items in the slots.
+enum SlotWork {
+    /// They are only looked at: copies go into `seen`.
+    Look
+    /// Others take their place.
+    Put
+    /// They are changed by an item modifier.
+    Change(RuleRef)
+}
+
+/// Going through slots.
+struct SlotWalk {
+    work: SlotWork
+    /// From the slots that are really meant inwards: the conditions, and below the first the component whose slots are meant.
+    levels: Vec<(i32, Vec<Sieve>)>
+    seen: Vec<mcslot.ItemStack>
+    items: Vec<mcslot.ItemStack>
+    supply: Supply
+    next: u64
+    /// How many slots were meant, and how many of them took what they were given.
+    chosen: i32
+    done: i32
+}
+
+fn SlotWalk.new(move work: SlotWork, move items: Vec<mcslot.ItemStack>, supply: Supply) -> SlotWalk {
+    SlotWalk { work: move work, levels: [(-1, [])], seen: [], items: move items, supply: supply, next: 0, chosen: 0, done: 0 }
+}
+
+priv fn SlotWalk.has_next(k: SlotWalk) -> bool {
+    match k.supply { .Once => k.next < k.items.len(), .Again => !k.items.is_empty(), .ThenEmpty => true }
+}
+priv fn SlotWalk.take_next(mut k: SlotWalk) -> mcslot.ItemStack {
+    let at = if k.supply == .Again { k.next % k.items.len() } else { k.next }
+    k.next += 1
+    if at < k.items.len() { k.items[at].clone() } else { mcslot.ItemStack.empty() }
+}
+/// `findNextNonEmpty`: goes on to the next that isn't empty.
+priv fn SlotWalk.skip_empty(mut k: SlotWalk) -> bool {
+    let n = k.items.len()
+    let tries = if k.supply == .Again { n } else if k.next < n { n - k.next } else { 0 }
+    for i in 0..tries {
+        if !k.items[(k.next + i) % n].is_empty() {
+            k.next += i
+            return true
+        }
+    }
+    false
+}
+
+/// `trySelectSlot` with all conditions of a level.
+priv fn SlotWalk.takes<R: Reading>(mut k: SlotWalk, r: R, p: SlotPlan, level: u64, s: mcslot.ItemStack) -> bool {
+    let i = k.levels[level].1.len()
+    while i > 0 {
+        i -= 1
+        let ok = match k.levels[level].1[i] {
+            .Rule(n) => if Reading.rules(r) is .Some(g) { p.book[0].item_ok(Reading.data(r), g, n, s) } else { false },
+            .Limit(left) => left > 0,
+        }
+        if !ok { return false }
+        if k.levels[level].1[i] is .Limit(left) { k.levels[level].1[i] = .Limit(left - 1) }
+    }
+    if level == 0 { k.chosen += 1 }
+    true
+}
+
+/// `provide` and what is done with it, for the slots of `of`.
+fn SlotWalk.go<W: World + Reading>(mut k: SlotWalk, mut w: W, src: Source, p: SlotPlan, of: ItemPlace) {
+    k.next = 0
+    k.visit(mut w, src, p, of, p.root)
+}
+
+priv fn SlotWalk.visit<W: World + Reading>(mut k: SlotWalk, mut w: W, src: Source, p: SlotPlan, of: ItemPlace, node: u32) {
+    let top = k.levels.len() - 1
+    match p.nodes[node] {
+        .Empty => {},
+        .Group(all) => for x in all { k.visit(mut w, src, p, of, x) },
+        .Filtered(x, rule) => {
+            k.levels[top].1.push(.Rule(rule))
+            k.visit(mut w, src, p, of, x)
+            let _ = k.levels[top].1.try_pop()
+        },
+        .Limit(x, n) => {
+            k.levels[top].1.push(.Limit(n))
+            k.visit(mut w, src, p, of, x)
+            let _ = k.levels[top].1.try_pop()
+        },
+        .Contents(x, component) => {
+            k.levels.push((component, []))
+            k.visit(mut w, src, p, of, x)
+            let _ = k.levels.try_pop()
+        },
+        .Range(own, slots) => {
+            let whose = if !own { of } else if src.entity != NOBODY { ItemPlace.Entity(src.entity) } else { return }
+            for slot in slots { k.slot(mut w, src, p, whose, slot) }
+        },
+    }
+}
+
+/// One slot of an entity or a container.
+priv fn SlotWalk.slot<W: World + Reading>(mut k: SlotWalk, mut w: W, src: Source, p: SlotPlan, of: ItemPlace, slot: i32) {
+    let top = k.levels.len() - 1
+    if top == 0 && k.work is .Put && !k.has_next() { return }
+    let .Some(held) = World.item_at(w, of, slot) else { return }
+    let s = held.to_owned()
+    if !k.takes(w, p, top, s) { return }
+    if top > 0 {
+        k.inside(mut w, src, p, top, mut s)
+        // Vanilla changes the item where it lies.
+        if !(k.work is .Look) && !s.is_empty() { World.change_item(mut w, of, slot, s) }
+        return
+    }
+    match k.work {
+        .Look => k.seen.push(move s),
+        .Put => {
+            let new = k.take_next()
+            if World.set_item(mut w, of, slot, new) { k.done += 1 }
+        },
+        .Change(how) => {
+            let new = modified(mut w, src, how, s)
+            if World.set_item(mut w, of, slot, new) { k.done += 1 }
+        },
+    }
+}
+
+/// `applyModifier`: the item after a modifier, no larger than a stack.
+fn modified<W: World + Reading>(mut w: W, src: Source, how: RuleRef, s: mcslot.ItemStack) -> mcslot.ItemStack {
+    let new = World.modify_item(mut w, src, how, s)
+    if !new.is_empty() && new.count > max_stack(new) { new.count = max_stack(new) }
+    new
+}
+
+/// What a component holds, slot by slot.
+priv fn held_in(s: mcslot.ItemStack, component: i32) -> Vec<mcslot.ItemStack> {
+    match mcitem.component_of(s, component) {
+        .Some(.BundleContents(v)) => v,
+        .Some(.ChargedProjectiles(v)) => v,
+        .Some(.Container(slots)) => {
+            let out: Vec<mcslot.ItemStack> = []
+            for x in slots {
+                while out.len() <= x.slot.to_u64() { out.push(mcslot.ItemStack.empty()) }
+                out[x.slot.to_u64()] = x.item.clone()
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// The slots inside an item: `level` says of which component, and what is meant of them.
+priv fn SlotWalk.inside<W: World + Reading>(mut k: SlotWalk, mut w: W, src: Source, p: SlotPlan, level: u64, mut s: mcslot.ItemStack) {
+    let component = k.levels[level].0
+    let below = level - 1
+    let all = held_in(s, component)
+    if k.work is .Look {
+        for x in all {
+            if !k.takes(w, p, below, x) { continue }
+            if below == 0 { k.seen.push(x.clone()) } else {
+                let inner = x.clone()
+                k.inside(mut w, src, p, below, mut inner)
+            }
+        }
+        return
+    }
+    let bundle = component == C_BUNDLE
+    let weight = LOAD_NONE
+    if bundle {
+        // One that is too heavy to count reads as empty.
+        match bundle_load(all, 0) { .Some(l) => weight = l, .None => all.clear() }
+    }
+    let changed = false
+    let putting = k.work is .Put
+    for i in 0..all.len() {
+        if below == 0 && putting && !k.has_next() { break }
+        if !k.takes(w, p, below, all[i]) { continue }
+        if below > 0 {
+            k.inside(mut w, src, p, below, mut all[i])
+            continue
+        }
+        let new = if k.work is .Change(how) { modified(mut w, src, how, all[i]) } else { k.take_next() }
+        if bundle {
+            let rest = weight.minus(stack_load(all[i], 0) ?? LOAD_NONE)
+            let .Some(now) = with_item(w, rest, new, true) else { continue }
+            weight = now
+            changed = true
+        }
+        all[i] = move new
+        k.done += 1
+    }
+    let most: u64 = if component == C_CONTAINER { 256 } else if bundle { 4294967295 } else { 1024 }
+    while below == 0 && putting && k.has_next() && all.len() < most && !(bundle && weight.full()) && k.takes(w, p, 0, mcslot.ItemStack.empty()) {
+        // Only a container has empty slots.
+        if component != C_CONTAINER && !k.skip_empty() { break }
+        if bundle {
+            let at = k.next
+            let new = k.take_next()
+            let .Some(now) = with_item(w, weight, new, false) else {
+                k.next = at
+                break
+            }
+            weight = now
+            changed = true
+            all.push(move new)
+        } else { all.push(k.take_next()) }
+        k.done += 1
+    }
+    refill(mut s, component, move all, changed, Reading.registries(w))
+}
+
+/// `getWeightWithAddedItems`: how full a bundle is with a stack more, or none if it can't take it. An empty one weighs nothing where
+/// it replaces another.
+priv fn with_item<R: Reading>(r: R, now: Load, s: mcslot.ItemStack, replaces: bool) -> Option<Load> {
+    if s.is_empty() { return if replaces { .Some(now) } else { .None } }
+    let .Some(g) = Reading.rules(r) else { return .None }
+    if g.ids.no_nesting.has(s.item_id) { return .None }
+    let sum = now.plus(stack_load(s, 0)?)?
+    if sum.at_most_full() { .Some(sum) } else { .None }
+}
+
+/// `mergeIdenticalStacks`: into the later one of two that are alike.
+priv fn merge_alike(mut all: Vec<mcslot.ItemStack>) {
+    let i: u64 = 0
+    while i < all.len() {
+        let gone = all[i].is_empty()
+        if !gone && stacks(all[i]) {
+            for j in i + 1..all.len() {
+                if !mcitem.same_item_components(all[j], all[i]) { continue }
+                all[j].count += all[i].count
+                gone = true
+                break
+            }
+        }
+        if gone { let _ = try all.remove(i) } else { i += 1 }
+    }
+}
+/// `isStackable`.
+fn stacks(s: mcslot.ItemStack) -> bool {
+    let damaged = if mcitem.component_of(s, 3) is .Some(.Damage(n)) { n > 0 } else { false }
+    max_stack(s) > 1 && !(damaged && mcitem.has_component(s, 2) && !mcitem.has_component(s, 4))
+}
+
+/// `toImmutable`, set as the item's component.
+priv fn refill(mut s: mcslot.ItemStack, component: i32, move all: Vec<mcslot.ItemStack>, changed: bool, regs: mcslot.Registries) {
+    if component == C_CONTAINER {
+        let slots: Vec<mcslot.ContainerSlot> = []
+        for i in 0..all.len() { if !all[i].is_empty() { slots.push(mcslot.ContainerSlot { slot: i.to_i32(), item: all[i].clone() }) } }
+        mcitem.set_component_in(mut s, component, regs, .Container(move slots))
+    } else if component == C_BUNDLE {
+        if changed { merge_alike(mut all) }
+        mcitem.set_component_in(mut s, component, regs, .BundleContents(move all))
+    } else if component == C_CHARGED {
+        let some: Vec<mcslot.ItemStack> = []
+        for x in all { if !x.is_empty() { some.push(x.clone()) } }
+        mcitem.set_component_in(mut s, component, regs, .ChargedProjectiles(move some))
+    }
+}

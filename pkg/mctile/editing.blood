@@ -1,0 +1,698 @@
+// The blocks operators build with: structure, jigsaw, test and test instance blocks, and signs whose texts do something when they
+// are clicked. What makes and places structures is the level's work.
+namespace mctile
+
+/// How a structure template is placed (`StructurePlaceSettings`).
+@derive(Copy)
+pub struct Placing {
+    /// 0 not, 1 left and right, 2 front and back.
+    pub mirror: u8 = 0
+    /// Quarter turns clockwise.
+    pub rotation: u8 = 0
+    /// Whether its entities are placed too.
+    pub entities: bool = true
+    /// Whether blocks keep the shape they were saved with (`setKnownShape`).
+    pub strict: bool = false
+    /// Below 1, how many of the blocks are placed (`BlockRotProcessor`).
+    pub integrity: f32 = 1.0f32
+    /// Where random numbers come from: this seed, or the clock if it is 0. With none, from the level's own.
+    pub seed: Option<i64> = .None
+    /// Vanilla's update flags.
+    pub flags: u32 = 2
+}
+
+/// What an operator asks of a structure block besides changing it.
+@derive(Copy, Eq)
+pub enum StructureTask { Update, Save, Load, Scan }
+
+/// What an operator asks of a test instance block.
+@derive(Copy, Eq)
+pub enum TestTask { Init, Query, Set, Reset, Save, Export, Run }
+
+/// An entry of the registry `test_instance`.
+pub struct TestInfo {
+    /// Its id.
+    pub name: str
+    /// The structure it runs in.
+    pub structure: str
+    /// The environment it runs in; empty for one written into the test itself.
+    pub environment: str
+    /// The dimension it runs in.
+    pub dimension: str = "minecraft:overworld"
+    /// The function it calls; none for one made of test blocks.
+    pub function: Option<str> = .None
+    /// Quarter turns clockwise.
+    pub rotation: u8 = 0
+    /// Whether nothing is built above it.
+    pub sky_access: bool = false
+    /// Blocks kept free around it, 0 to 128.
+    pub padding: i32 = 0
+    /// Whether it must succeed.
+    pub required: bool = true
+}
+
+fn read_id(c: mcnbt.Compound, key: str) -> Option<str> {
+    if c.get(key) is .Some(tag) && tag is .String(s) { parse_id(s).ok() } else { .None }
+}
+
+/// Reads an entry of the registry, whose values the data pack loader has checked already.
+pub fn TestInfo.read(name: str, c: mcnbt.Compound) -> Option<TestInfo> {
+    let structure = read_id(c, "structure")?
+    let e = Errs.new(true)
+    let turn = if c.get("rotation") is .Some(tag) { dec_name(tag, mut e, ROTATIONS) ?? 0 } else { 0 }
+    let block = read_id(c, "type")? == "minecraft:block_based"
+    .Some(TestInfo {
+        name: name.clone(), structure: move structure, environment: read_id(c, "environment") ?? "[unregistered]",
+        dimension: read_id(c, "dimension") ?? "minecraft:overworld", function: if block { .None } else { .Some(read_id(c, "function")?) }, rotation: turn,
+        sky_access: c.get_bool("sky_access") ?? false, padding: clamp_int(c.get_int("padding") ?? 0, 0, 128), required: c.get_bool("required") ?? true,
+    })
+}
+
+fn row(key: str, move value: mctext.Component) -> mctext.Component {
+    let blue = value.color_named("blue")
+    mctext.Component.translatable(key, [move blue]).append(mctext.Component.literal("\n"))
+}
+
+/// `GameTestInstance.describe`.
+pub fn TestInfo.describe(t: TestInfo) -> mctext.Component {
+    let info = row("test_instance.description.structure", mctext.Component.literal(t.structure))
+        .append(row("test_instance.description.batch", mctext.Component.literal(t.environment)))
+        .append(row("test_instance.description.dimension", mctext.Component.literal(t.dimension)))
+    let .Some(f) = t.function else { return row("test_instance.description.type", mctext.Component.translatable("test_instance.type.block_based", [])).append(move info) }
+    row("test_instance.description.type", mctext.Component.translatable("test_instance.type.function", []))
+        .append(row("test_instance.description.function", mctext.Component.literal(f)))
+        .append(move info)
+}
+
+// ---------- structure blocks ----------
+
+fn Tiles.is_structure(t: Tiles, i: u32) -> bool { t.cells[i.to_u64()].e.data is .Structure(_) }
+
+/// What a structure block is told, copied out of it.
+fn Tiles.structure(t: Tiles, i: u32) -> Structure {
+    if t.cells[i.to_u64()].e.data is .Structure(x) {
+        let v = x.view()
+        return Structure {
+            name: v.name.clone(), author: v.author.clone(), metadata: v.metadata.clone(), offset: v.offset, size: v.size, rotation: v.rotation, mirror: v.mirror,
+            mode: v.mode, ignore_entities: v.ignore_entities, strict: v.strict, powered: v.powered, show_air: v.show_air, show_box: v.show_box,
+            integrity: v.integrity, seed: v.seed,
+        }
+    }
+    Structure {}
+}
+
+fn Tiles.set_structure(mut t: Tiles, i: u32, change: (mut Structure) -> ()) {
+    let c = i.to_u64()
+    let data = std.mem.take(mut t.cells[c].e.data)
+    if move data is .Structure(x) {
+        change(mut x.slot[0])
+        t.cells[c].e.data = .Structure(move x)
+    }
+    t.touch(i)
+}
+
+const SAVE_MODE: u8 = 0
+const LOAD_MODE: u8 = 1
+const CORNER_MODE: u8 = 2
+/// How far a structure block looks for the corners of its structure.
+const CORNERS: i32 = 80
+
+fn lesser(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+fn greater(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+fn Pos.low(p: Pos, q: Pos) -> Pos { Pos { x: lesser(p.x, q.x), y: lesser(p.y, q.y), z: lesser(p.z, q.z) } }
+fn Pos.high(p: Pos, q: Pos) -> Pos { Pos { x: greater(p.x, q.x), y: greater(p.y, q.y), z: greater(p.z, q.z) } }
+
+/// The box around the corner blocks of this structure near `p` (`getEnclosingBoundingBox`), and `p` too if there is only one.
+@overflow(wrap)
+fn Tiles.corners(t: Tiles, p: Pos, name: str) -> Option<(Pos, Pos)> {
+    let count: u64 = 0
+    let (low, high) = (p, p)
+    for c in t.cells {
+        if !c.live || c.e.kind != .StructureBlock { continue }
+        let q = c.e.pos
+        let (dx, dz) = (q.x.to_i64() - p.x.to_i64(), q.z.to_i64() - p.z.to_i64())
+        if dx < -80 || dx > 80 || dz < -80 || dz > 80 { continue }
+        if !(c.e.data is .Structure(x) && x.view().mode == CORNER_MODE && x.view().name == name) { continue }
+        if count == 0 {
+            low = q
+            high = q
+        } else {
+            low = low.low(q)
+            high = high.high(q)
+        }
+        count += 1
+    }
+    match count {
+        0 => .None,
+        1 => .Some((low.low(p), high.high(p))),
+        _ => .Some((low, high)),
+    }
+}
+
+/// `StructureBlockEntity.detectSize`.
+@overflow(wrap)
+fn detect_size<L: Level>(mut l: L, mut t: Tiles, i: u32) -> bool {
+    let x = t.structure(i)
+    if x.mode != SAVE_MODE { return false }
+    let p = t.cells[i.to_u64()].e.pos
+    let (low, high) = t.corners(p, x.name) ?? return false
+    let (dx, dy, dz) = (high.x - low.x, high.y - low.y, high.z - low.z)
+    if dx <= 1 || dy <= 1 || dz <= 1 { return false }
+    t.set_structure(i, { s =>
+        s.offset = Pos { x: low.x - p.x + 1, y: low.y - p.y + 1, z: low.z - p.z + 1 }
+        s.size = Pos { x: dx - 1, y: dy - 1, z: dz - 1 }
+    })
+    updated(mut l, mut t, i)
+    true
+}
+
+/// `saveStructure`.
+fn save_structure<L: Level>(mut l: L, mut t: Tiles, i: u32, to_disk: bool) -> bool {
+    let x = t.structure(i)
+    if x.name.is_empty() { return false }
+    let from = t.cells[i.to_u64()].e.pos.plus(x.offset.x, x.offset.y, x.offset.z)
+    Level.swap_tiles(mut l, mut t)
+    let done = Level.save_template(mut l, x.name, from, x.size, !x.ignore_entities, x.author, to_disk, false)
+    Level.swap_tiles(mut l, mut t)
+    done
+}
+
+/// `loadStructureInfo`.
+fn learn_structure<L: Level>(mut l: L, mut t: Tiles, i: u32, size: Pos, author: str) {
+    t.set_structure(i, { s =>
+        s.author = author.clone()
+        s.size = size
+    })
+    changed_one(mut l, mut t, i)
+}
+
+/// `placeStructure`.
+fn place_structure<L: Level>(mut l: L, mut t: Tiles, i: u32, size: Pos, author: str) {
+    learn_structure(mut l, mut t, i, size, author)
+    let x = t.structure(i)
+    let at = t.cells[i.to_u64()].e.pos.plus(x.offset.x, x.offset.y, x.offset.z)
+    let flags: u32 = if x.strict { 818 } else { 2 }
+    Level.swap_tiles(mut l, mut t)
+    Level.place_template(mut l, x.name, at, Placing { mirror: x.mirror, rotation: x.rotation, entities: !x.ignore_entities, strict: x.strict, integrity: x.integrity, seed: .Some(x.seed), flags })
+    Level.swap_tiles(mut l, mut t)
+}
+
+/// `placeStructureIfSameSize`: one of another size is only noted, and placed when it is asked for again.
+fn place_if_same<L: Level>(mut l: L, mut t: Tiles, i: u32) -> bool {
+    let x = t.structure(i)
+    let (size, author) = Level.template(mut l, x.name) ?? return false
+    if size == x.size {
+        place_structure(mut l, mut t, i, size, author)
+        return true
+    }
+    learn_structure(mut l, mut t, i, size, author)
+    false
+}
+
+fn say<L: Level>(mut l: L, who: u64, key: str, args: [str]) {
+    let parts: Vec<mctext.Component> = []
+    for a in args { parts.push(mctext.Component.literal(a)) }
+    Level.tell(mut l, who, mctext.Component.translatable(key, move parts), false)
+}
+
+/// An operator changes the structure block here (`handleSetStructureBlock`). `new` is what they typed, in the packet's bounds; its
+/// author and power are not looked at.
+pub fn edit_structure<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, who: u64, new: Structure, task: StructureTask) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.is_structure(i) {
+        spare.set_structure(i, { s => s.mode = new.mode & 3 })
+        show_mode(mut l, d, mut spare, p, LOWER_MODES[(new.mode & 3).to_u64()], .StructureBlock)
+        if spare.holds(i, p) { change_structure(mut l, mut spare, i, who, new, task) }
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+/// Puts the mode of a structure or test block into its block state.
+fn show_mode<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, p: Pos, mode: str, kind: Kind) {
+    let state = Level.state(l, p)
+    if t.facts.kind_of(state) == .Some(kind) { let _ = tell_state(mut l, mut t, p, with_value(d, state, "mode", mode), 2) }
+}
+
+fn change_structure<L: Level>(mut l: L, mut t: Tiles, i: u32, who: u64, new: Structure, task: StructureTask) {
+    let p = t.cells[i.to_u64()].e.pos
+    let name = if new.name.is_empty() { "" } else { parse_id(new.name).ok() ?? "" }
+    t.set_structure(i, { s =>
+        s.name = name.clone()
+        s.offset = Pos { x: clamp_int(new.offset.x, -48, 48), y: clamp_int(new.offset.y, -48, 48), z: clamp_int(new.offset.z, -48, 48) }
+        s.size = Pos { x: clamp_int(new.size.x, 0, 48), y: clamp_int(new.size.y, 0, 48), z: clamp_int(new.size.z, 0, 48) }
+        s.mirror = if new.mirror < 3 { new.mirror } else { 0 }
+        s.rotation = new.rotation & 3
+        s.metadata = new.metadata.clone()
+        s.ignore_entities = new.ignore_entities
+        s.strict = new.strict
+        s.show_air = new.show_air
+        s.show_box = new.show_box
+        s.integrity = if new.integrity >= 1.0f32 { 1.0f32 } else if new.integrity > 0.0f32 { new.integrity } else if new.integrity == new.integrity { 0.0f32 } else { new.integrity }
+        s.seed = new.seed
+    })
+    if name.is_empty() {
+        say(mut l, who, "structure_block.invalid_structure_name", [new.name.clone()])
+    } else {
+        let mode = new.mode & 3
+        match task {
+            .Update => {},
+            .Save => say(mut l, who, if mode == SAVE_MODE && save_structure(mut l, mut t, i, true) { "structure_block.save_success" } else { "structure_block.save_failure" }, [name]),
+            .Load => {
+                let there = mode == LOAD_MODE && Level.template(mut l, name) is .Some(_)
+                say(mut l, who, if !there { "structure_block.load_not_found" } else if place_if_same(mut l, mut t, i) { "structure_block.load_success" } else { "structure_block.load_prepare" }, [name])
+            },
+            .Scan => if detect_size(mut l, mut t, i) { say(mut l, who, "structure_block.size_success", [name]) } else { say(mut l, who, "structure_block.size_failure", []) },
+        }
+    }
+    if t.holds(i, p) { updated(mut l, mut t, i) }
+}
+
+/// Somebody placed the structure block here (`createdBy`).
+pub fn sign_structure<L: Level>(mut l: L, mut spare: Tiles, p: Pos, name: str) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.is_structure(i) { spare.set_structure(i, { s => s.author = name.clone() }) } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+/// Tells the structure or test block here whether it has redstone power (`neighborChanged`): when it gets some, a structure block
+/// saves, loads or forgets its structure, and a test block notes it.
+pub fn power_machine<L: Level>(mut l: L, mut spare: Tiles, p: Pos, on: bool) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) {
+        if spare.is_structure(i) {
+            power_structure(mut l, mut spare, i, on)
+        } else if spare.is_test(i) && spare.test_block(i).mode != START_MODE && spare.test_block(i).powered != on {
+            spare.set_test(i, { x => x.powered = on })
+            if on { trigger(mut l, mut spare, i) }
+        }
+    }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+fn power_structure<L: Level>(mut l: L, mut t: Tiles, i: u32, on: bool) {
+    let x = t.structure(i)
+    if x.powered == on { return }
+    t.set_structure(i, { s => s.powered = on })
+    if !on || x.name.is_empty() { return }
+    match x.mode {
+        SAVE_MODE => { let _ = save_structure(mut l, mut t, i, false) },
+        LOAD_MODE => if Level.template(mut l, x.name) is .Some(found) { place_structure(mut l, mut t, i, found.0, found.1) },
+        CORNER_MODE => Level.forget_template(mut l, x.name),
+        _ => {},
+    }
+}
+
+// ---------- jigsaw blocks ----------
+
+/// An operator changes the jigsaw block here (`handleSetJigsawBlock`). False for ids that are none: vanilla drops who sends them.
+pub fn edit_jigsaw<L: Level>(mut l: L, mut spare: Tiles, p: Pos, new: Jigsaw) -> bool {
+    let name = parse_id(new.name).ok() ?? return false
+    let target = parse_id(new.target).ok() ?? return false
+    let pool = parse_id(new.pool).ok() ?? return false
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.data is .Jigsaw(_) {
+        spare.cells[i.to_u64()].e.data = .Jigsaw(Box.new(Jigsaw {
+            name: move name, target: move target, pool: move pool, final_state: new.final_state.clone(), aligned: new.aligned, placement: new.placement, selection: new.selection,
+        }))
+        spare.touch(i)
+        updated(mut l, mut spare, i)
+    } }
+    Level.swap_tiles(mut l, mut spare)
+    true
+}
+
+// ---------- test blocks ----------
+
+const START_MODE: u8 = 0
+
+fn Tiles.is_test(t: Tiles, i: u32) -> bool { t.cells[i.to_u64()].e.data is .Test(_) }
+
+fn Tiles.test_block(t: Tiles, i: u32) -> TestBlock {
+    if t.cells[i.to_u64()].e.data is .Test(x) { return TestBlock { mode: x.view().mode, message: "", powered: x.view().powered, triggered: x.view().triggered } }
+    TestBlock {}
+}
+
+fn Tiles.set_test(mut t: Tiles, i: u32, change: (mut TestBlock) -> ()) {
+    let c = i.to_u64()
+    let data = std.mem.take(mut t.cells[c].e.data)
+    if move data is .Test(x) {
+        change(mut x.slot[0])
+        t.cells[c].e.data = .Test(move x)
+    }
+    t.touch(i)
+}
+
+/// An operator changes the test block here (`handleSetTestBlock`).
+pub fn edit_test_block<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, mode: u8, message: str) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.is_test(i) {
+        spare.set_test(i, { x => x.mode = mode & 3 })
+        show_mode(mut l, d, mut spare, p, TEST_MODES[(mode & 3).to_u64()], .TestBlock)
+        if spare.holds(i, p) {
+            spare.set_test(i, { x => x.message = message.clone() })
+            updated(mut l, mut spare, i)
+        }
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+/// `TestBlockEntity.trigger`. What a test logs goes to vanilla's log only.
+fn trigger<L: Level>(mut l: L, mut t: Tiles, i: u32) {
+    if t.test_block(i).mode != START_MODE {
+        t.set_test(i, { x => x.triggered = true })
+        return
+    }
+    t.set_test(i, { x => x.powered = true })
+    tell_neighbors(mut l, mut t, i)
+}
+
+fn tell_neighbors<L: Level>(mut l: L, mut t: Tiles, i: u32) {
+    let p = t.cells[i.to_u64()].e.pos
+    let block = t.facts.block_of(t.cells[i.to_u64()].e.state)
+    Level.swap_tiles(mut l, mut t)
+    Level.update_neighbors(mut l, p, block)
+    Level.swap_tiles(mut l, mut t)
+}
+
+/// A test starts at the test block here, or it is told to do its part (`trigger`).
+pub fn trigger_test_block<L: Level>(mut l: L, mut spare: Tiles, p: Pos) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.is_test(i) { trigger(mut l, mut spare, i) } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+/// The scheduled tick of the test block here (`TestBlock.tick`, `reset`).
+pub fn reset_test_block<L: Level>(mut l: L, mut spare: Tiles, p: Pos) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.is_test(i) {
+        spare.set_test(i, { x => x.triggered = false })
+        if spare.test_block(i).mode == START_MODE {
+            spare.set_test(i, { x => x.powered = false })
+            tell_neighbors(mut l, mut spare, i)
+        }
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+// ---------- test instance blocks ----------
+
+/// The longest side of a structure whose surroundings are changed. Vanilla has no such bound: there an operator who sends a
+/// larger one stops the server.
+const LONGEST_TEST: i32 = 512
+/// The most blocks that are cleared for a structure, for the same reason: a box of 256 blocks.
+const MOST_CLEARED: i64 = 16777216
+
+fn Tiles.instance(t: Tiles, i: u32) -> TestInstance {
+    if t.cells[i.to_u64()].e.data is .TestInstance(x) {
+        let v = x.view()
+        return TestInstance { name: v.name.clone(), size: v.size, rotation: v.rotation, ignore_entities: v.ignore_entities, status: v.status, error: v.error.clone(), errors: [] }
+    }
+    TestInstance {}
+}
+
+fn Tiles.set_instance(mut t: Tiles, i: u32, change: (mut TestInstance) -> ()) {
+    let c = i.to_u64()
+    let data = std.mem.take(mut t.cells[c].e.data)
+    if move data is .TestInstance(x) {
+        change(mut x.slot[0])
+        t.cells[c].e.data = .TestInstance(move x)
+    }
+    t.touch(i)
+}
+
+fn test_of<L: Level>(l: L, x: TestInstance) -> Option<TestInfo> { if x.name is .Some(n) { Level.find_test(l, n) } else { .None } }
+
+/// Where a test's structure stands: its first corner (`getStructurePos`), the lowest and highest one, both included, and the
+/// quarter turns.
+struct TestBox { first: Pos, low: Pos, high: Pos, turn: u8, padding: i32, sky: bool, fits: bool }
+
+fn is_short(side: i32) -> bool { side >= -LONGEST_TEST && side <= LONGEST_TEST }
+
+@overflow(wrap)
+fn test_box<L: Level>(l: L, p: Pos, x: TestInstance) -> TestBox {
+    let (turn, padding, sky) = if test_of(l, x) is .Some(t) { ((t.rotation + x.rotation) & 3, t.padding, t.sky_access) } else { (x.rotation & 3, 0i32, false) }
+    let first = Pos { x: p.x + padding, y: p.y + 1 + padding, z: p.z + 1 + padding }
+    let (w, h, b) = if (turn & 1) == 1 { (x.size.z, x.size.y, x.size.x) } else { (x.size.x, x.size.y, x.size.z) }
+    let far = Pos { x: first.x + w - 1, y: first.y + h - 1, z: first.z + b - 1 }
+    let fits = is_short(w) && is_short(h) && is_short(b)
+    TestBox { first, low: first.low(far), high: first.high(far), turn, padding, sky, fits }
+}
+
+/// `setChanged` of a test instance block tells clients too.
+fn instance_changed<L: Level>(mut l: L, mut t: Tiles, i: u32) {
+    if !t.cells[i.to_u64()].live { return }
+    updated(mut l, mut t, i)
+}
+
+fn set_status<L: Level>(mut l: L, mut t: Tiles, i: u32, status: u8) {
+    t.set_instance(i, { x =>
+        x.status = status
+        x.error = .None
+    })
+    instance_changed(mut l, mut t, i)
+}
+
+/// `clearErrorMarkers`.
+fn clear_marks<L: Level>(mut l: L, mut t: Tiles, i: u32) {
+    let some = if t.cells[i.to_u64()].e.data is .TestInstance(x) { !x.view().errors.is_empty() } else { false }
+    if !some { return }
+    t.set_instance(i, { x => x.errors = [] })
+    instance_changed(mut l, mut t, i)
+}
+
+/// `processStructureBoundary`: replaces the barriers around the structure, or puts some there.
+@overflow(wrap)
+fn wall<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, b: TestBox, build: bool) {
+    if !b.fits { return }
+    let barrier = mcdata.block_default_state(d, mcdata.block_find(d, "minecraft:barrier") ?? return)
+    let low = Pos { x: b.low.x - 1, y: b.low.y - 1, z: b.low.z - 1 }
+    let high = Pos { x: b.high.x + 1, y: b.high.y + 1, z: b.high.z + 1 }
+    for z in low.z..high.z + 1 {
+        for y in low.y..high.y + 1 {
+            let whole = z == low.z || z == high.z || y == low.y || y == high.y && !b.sky
+            let x = low.x
+            while x <= high.x {
+                let q = Pos { x, y, z }
+                let state = Level.state(l, q)
+                if build {
+                    if t.facts.kind_of(state) != .Some(.TestInstanceBlock) { let _ = tell_state(mut l, mut t, q, barrier, 3) }
+                } else if mcdata.state_block_id(d, state) == mcdata.state_block_id(d, barrier) {
+                    let _ = tell_state(mut l, mut t, q, 0, 3)
+                }
+                x = if whole || x == high.x { x + 1 } else { high.x }
+            }
+        }
+    }
+}
+
+/// `clearSpaceForStructure`: air, and stone below the floor.
+@overflow(wrap)
+fn clear_space<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, low: Pos, high: Pos) {
+    for z in low.z..high.z + 1 { for y in low.y..high.y + 1 { for x in low.x..high.x + 1 {
+        let q = Pos { x, y, z }
+        let _ = tell_state(mut l, mut t, q, 0, 818)
+        Level.swap_tiles(mut l, mut t)
+        Level.update_neighbors(mut l, q, mcdata.state_block_id(d, 0))
+        Level.swap_tiles(mut l, mut t)
+    } } }
+    Level.swap_tiles(mut l, mut t)
+    Level.clear_box(mut l, low, high)
+    Level.swap_tiles(mut l, mut t)
+}
+
+/// `TestInstanceBlockEntity.placeStructure`.
+@overflow(wrap)
+fn place_test<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32) -> bool {
+    let x = t.instance(i)
+    let .Some(info) = test_of(l, x) else { return false }
+    if Level.template(mut l, info.structure) is .None { return false }
+    let b = test_box(l, t.cells[i.to_u64()].e.pos, x)
+    let more = 1 + 2 * b.padding
+    let room = (b.high.x - b.low.x + more).to_i64() * (b.high.y - b.low.y + more).to_i64() * (b.high.z - b.low.z + more).to_i64()
+    if !b.fits || room > MOST_CLEARED { return false }
+    let at = match b.turn {
+        1 => Pos { x: b.first.x + x.size.z - 1, ..b.first },
+        2 => Pos { x: b.first.x + x.size.x - 1, y: b.first.y, z: b.first.z + x.size.z - 1 },
+        3 => Pos { z: b.first.z + x.size.x - 1, ..b.first },
+        _ => b.first,
+    }
+    for cx in (b.low.x >> 4)..(b.high.x >> 4) + 1 { for cz in (b.low.z >> 4)..(b.high.z >> 4) + 1 { Level.force_chunk(mut l, cx, cz) } }
+    let n = b.padding
+    clear_space(mut l, d, mut t, Pos { x: b.low.x - n, y: b.low.y - n, z: b.low.z - n }, Pos { x: b.high.x + n, y: b.high.y + n, z: b.high.z + n })
+    Level.swap_tiles(mut l, mut t)
+    Level.place_template(mut l, info.structure, at, Placing { rotation: b.turn, entities: !x.ignore_entities, strict: true, flags: 818 })
+    Level.swap_tiles(mut l, mut t)
+    true
+}
+
+fn red(key: str, p: Pos) -> mctext.Component {
+    let parts: Vec<mctext.Argument> = [.Number(.Int(p.x)), .Number(.Int(p.y)), .Number(.Int(p.z))]
+    mctext.Component.translatable_args(key, move parts).color_named("red")
+}
+
+/// `saveTest`: the name it was saved under.
+fn save_test<L: Level>(mut l: L, mut t: Tiles, i: u32, who: u64) -> Option<str> {
+    let x = t.instance(i)
+    let p = t.cells[i.to_u64()].e.pos
+    let name: Option<str> = if test_of(l, x) is .Some(info) { .Some(info.structure.clone()) } else { x.name.clone() }
+    let .Some(n) = move name else {
+        Level.tell(mut l, who, red("test_instance_block.error.unable_to_save", p), false)
+        return .None
+    }
+    let b = test_box(l, p, x)
+    if b.fits {
+        Level.swap_tiles(mut l, mut t)
+        let _ = Level.save_template(mut l, n, b.first, x.size, !x.ignore_entities, "", true, true)
+        Level.swap_tiles(mut l, mut t)
+    }
+    .Some(move n)
+}
+
+/// An operator does something with the test instance block here (`handleTestInstanceBlockAction`). `new` is what they typed; its
+/// marks are not looked at.
+pub fn edit_test<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos, who: u64, new: TestInstance, task: TestTask) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.data is .TestInstance(_) {
+        if task is .Init | .Query {
+            about_test(mut l, who, new, task == .Query)
+        } else {
+            spare.set_instance(i, { x =>
+                x.name = new.name.clone()
+                x.size = new.size
+                x.rotation = new.rotation & 3
+                x.ignore_entities = new.ignore_entities
+                x.status = if new.status < 3 { new.status } else { 0 }
+                x.error = new.error.clone()
+            })
+            instance_changed(mut l, mut spare, i)
+            do_test(mut l, d, mut spare, i, who, task)
+            Level.send(mut l, p)
+        }
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+fn about_test<L: Level>(mut l: L, who: u64, new: TestInstance, measure: bool) {
+    let .Some(info) = test_of(l, new) else {
+        Level.test_status(mut l, who, mctext.Component.translatable("test_instance.description.no_test", []).color_named("red"), .None)
+        return
+    }
+    let size: Option<Pos> = if measure && Level.template(mut l, info.structure) is .Some(found) { .Some(found.0) } else { .None }
+    Level.test_status(mut l, who, info.describe(), size)
+}
+
+fn do_test<L: Level>(mut l: L, d: mcdata.Dataset, mut t: Tiles, i: u32, who: u64, task: TestTask) {
+    let p = t.cells[i.to_u64()].e.pos
+    match task {
+        .Reset => {
+            let x = t.instance(i)
+            let block = t.cells[i.to_u64()].e.state
+            let around = test_box(l, p, x)
+            wall(mut l, d, mut t, around, false)
+            if !t.holds(i, p) { return }
+            clear_marks(mut l, mut t, i)
+            if place_test(mut l, d, mut t, i) {
+                let name = mctext.Component.literal(x.name ?? "")
+                Level.tell(mut l, who, mctext.Component.translatable("test_instance_block.reset_success", [move name]).color_named("green"), false)
+            }
+            if t.holds(i, p) {
+                set_status(mut l, mut t, i, 0)
+            } else {
+                // It cleared itself away, and says that it changed all the same.
+                tell_changed(mut l, mut t, p, block)
+                Level.send(mut l, p)
+            }
+        },
+        .Save => { let _ = save_test(mut l, mut t, i, who) },
+        // A server has no folder for the game's own test structures.
+        .Export => if save_test(mut l, mut t, i, who) is .Some(_) {
+            Level.tell(mut l, who, mctext.Component.literal("Test structure exporting is disabled").color_named("red"), false)
+        },
+        .Run => {
+            let x = t.instance(i)
+            let .Some(info) = test_of(l, x) else {
+                Level.tell(mut l, who, red("test_instance_block.error.no_test", p), false)
+                return
+            }
+            if !place_test(mut l, d, mut t, i) {
+                Level.tell(mut l, who, red("test_instance_block.error.no_test_structure", p), false)
+                return
+            }
+            if !t.holds(i, p) { return }
+            clear_marks(mut l, mut t, i)
+            say(mut l, who, "test_instance_block.starting", [info.name.clone()])
+            Level.swap_tiles(mut l, mut t)
+            Level.start_test(mut l, p, info.name, x.rotation)
+            Level.swap_tiles(mut l, mut t)
+        },
+        _ => {},
+    }
+}
+
+/// What became of the test of the block here (`setRunning`, `setSuccess`, `setErrorMessage`): `status` as in `TestInstance`.
+pub fn note_test<L: Level>(mut l: L, mut spare: Tiles, p: Pos, status: u8, error: Option<mcslot.RawNbt>) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.data is .TestInstance(_) {
+        spare.set_instance(i, { x =>
+            x.status = if status < 3 { status } else { 0 }
+            x.error = error.clone()
+        })
+        instance_changed(mut l, mut spare, i)
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+/// Marks a place as wrong for the test of the block here (`markError`).
+pub fn mark_error<L: Level>(mut l: L, mut spare: Tiles, p: Pos, at: Pos, text: mcslot.RawNbt) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.data is .TestInstance(_) {
+        spare.set_instance(i, { x => x.errors.push(ErrorMark { pos: at, text: text.clone() }) })
+        instance_changed(mut l, mut spare, i)
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+/// Walls in the structure of the test instance block here with barriers (`encaseStructure`).
+pub fn encase_test<L: Level>(mut l: L, d: mcdata.Dataset, mut spare: Tiles, p: Pos) {
+    Level.swap_tiles(mut l, mut spare)
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.data is .TestInstance(_) {
+        let around = test_box(l, p, spare.instance(i))
+        wall(mut l, d, mut spare, around, true)
+    } }
+    Level.swap_tiles(mut l, mut spare)
+}
+
+// ---------- signs ----------
+
+fn shown_lines(side: mcslot.SignText, filtered: bool) -> Vec<mcslot.RawNbt> {
+    if filtered && side.filtered_messages is .Some(f) { f.clone() } else { side.messages.clone() }
+}
+
+/// A player clicks a side of the sign here (`executeClickCommandsIfPresent`): the commands, dialogs and actions in its lines. True
+/// when there was one, even if this sign may not run it, which the player is told. `filtered`: they read filtered texts.
+pub fn click_sign<L: Level>(mut l: L, mut spare: Tiles, p: Pos, who: u64, back: bool, filtered: bool) -> bool {
+    Level.swap_tiles(mut l, mut spare)
+    let lines: Vec<mcslot.RawNbt> = []
+    let powers = false
+    if spare.find(p) is .Some(i) { if spare.cells[i.to_u64()].e.data is .Sign(x) {
+        lines = if back { shown_lines(x.view().back, filtered) } else { shown_lines(x.view().front, filtered) }
+        powers = x.view().powers
+    } }
+    // A command may do anything, to this sign too: the lines are those from before.
+    Level.swap_tiles(mut l, mut spare)
+    let found = false
+    for line in lines {
+        let text = mctext.Component.from_nbt_bytes(line.bytes()) ?? continue
+        let .Some(event) = text.style.click_event else { continue }
+        match event {
+            .RunCommand(command) => if powers { Level.run_sign(mut l, p, who, command) },
+            .ShowDialog(dialog) => if powers { Level.open_dialog(mut l, who, dialog) },
+            // The server only writes custom actions into its log.
+            .Custom(_, _) => {},
+            _ => { continue },
+        }
+        found = true
+    }
+    if found && !powers { Level.tell(mut l, who, mctext.Component.translatable("sign.click_actions_disabled", []).color_named("red"), true) }
+    found
+}

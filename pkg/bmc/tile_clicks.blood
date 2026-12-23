@@ -1,0 +1,475 @@
+// Clicks on blocks whose block entity answers: signs, shelves, bookshelves, pots, jukeboxes, lecterns, campfires, vaults, and what a
+// cauldron does to things that are more than a bucket.
+namespace bmc
+
+const C_USE_EFFECTS: i32 = 5
+const C_DYE: i32 = 47
+const C_DYED_COLOR: i32 = 48
+const C_WRITABLE_BOOK: i32 = 57
+const C_WRITTEN_BOOK: i32 = 58
+const C_JUKEBOX_PLAYABLE: i32 = 67
+const C_BANNER_PATTERNS: i32 = 75
+
+/// A command on a sign somebody clicked.
+struct SignOrder {
+    conn: u64
+    at: mcblock.Pos
+    command: str
+}
+
+/// `useItemOn` of the block at `p`, when `mcblock` leaves it to the server. The hand is changed right here.
+fn Game.click_tile(mut g: Game, i: u64, hand: i32, p: mcblock.Pos, click: mcblock.Click) -> mcblock.Use {
+    let cell = g.players[i].cell_of(hand)
+    let s = mcblock.at(g.level, p)
+    match g.level.b.kind(s) {
+        mcblock.K_CAULDRON | mcblock.K_LAYERED_CAULDRON => g.wash(i, cell, s, p),
+        mcblock.K_CAMPFIRE => g.cook_on(i, cell, p),
+        mcblock.K_VAULT => g.unlock_vault(i, cell, s, p),
+        mcblock.K_LECTERN => g.lay_book(i, cell, hand, s, p),
+        mcblock.K_JUKEBOX => g.play_record(i, cell, s, p),
+        mcblock.K_DECORATED_POT => g.fill_pot(i, cell, p),
+        mcblock.K_CHISELED_BOOK_SHELF => g.shelve_book(i, cell, s, p, click),
+        mcblock.K_SHELF => if hand == 0 { g.use_shelf(i, cell, s, p, click) } else { .Pass },
+        mcblock.K_STANDING_SIGN | mcblock.K_WALL_SIGN | mcblock.K_CEILING_HANGING_SIGN | mcblock.K_WALL_HANGING_SIGN => g.treat_sign(i, cell, s, p),
+        _ => .TryEmptyHand,
+    }
+}
+
+/// `useWithoutItem` of the same blocks, and every block with a menu.
+fn Game.click_tile_bare(mut g: Game, i: u64, p: mcblock.Pos, click: mcblock.Click) -> mcblock.Use {
+    let s = mcblock.at(g.level, p)
+    let at = tile_pos(p)
+    match g.level.b.kind(s) {
+        mcblock.K_JUKEBOX => {
+            let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.eject_record(mut s, d, mut spare, at) })
+            .Success
+        },
+        mcblock.K_DECORATED_POT => {
+            mcblock.World.sound(mut g.level.w, p, "block.decorated_pot.insert_fail", 1.0f32, 1.0f32)
+            g.level.w.queue_event(p, g.level.b.block(s), 1, 1)
+            mcblock.World.game_event(mut g.level.w, p, "block_change")
+            .Success
+        },
+        mcblock.K_CHISELED_BOOK_SHELF => {
+            let .Some(slot) = hit_slot(g.level.b.facing(s), click, 2, 3) else { return .Pass }
+            let full = if g.level.w.tiles.get(at) is .Some(e) { e.item(slot).is_some() } else { return .Pass }
+            if !full { return .Consume }
+            let book = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.take_from_slot(mut s, d, mut spare, at, slot, 1) }) ?? mcslot.ItemStack.empty()
+            let magic = g.is_item(book, "minecraft:enchanted_book")
+            mcblock.World.sound(mut g.level.w, p, if magic { "block.chiseled_bookshelf.pickup.enchanted" } else { "block.chiseled_bookshelf.pickup" }, 1.0f32, 1.0f32)
+            g.hand_over(i, book)
+            mcblock.World.game_event(mut g.level.w, p, "block_change")
+            .Success
+        },
+        mcblock.K_STANDING_SIGN | mcblock.K_WALL_SIGN | mcblock.K_CEILING_HANGING_SIGN | mcblock.K_WALL_HANGING_SIGN => g.read_sign(i, s, p),
+        _ => {
+            g.open_block(i, p)
+            .Success
+        },
+    }
+}
+
+fn Game.is_item(g: Game, s: mcslot.ItemStack, name: str) -> bool { !s.is_empty() && mcdata.item_name(g.data, s.item_id.to_u32()) == name }
+
+/// `Inventory.add`, or onto the ground what does not fit.
+pub fn Game.hand_over(mut g: Game, i: u64, stack: mcslot.ItemStack) {
+    if stack.is_empty() { return }
+    let rest = stack.clone()
+    if !g.players[i].items.add(g.item_rules.items, -1, mut rest) || !rest.is_empty() { let _ = g.throw_out(i, rest, false) }
+}
+
+/// `ItemUtils.createFilledResult`: one of the held things turns into `new`. `limit`: in creative mode only one comes, once.
+fn Game.fill_hand(mut g: Game, i: u64, cell: u64, new: mcslot.ItemStack, limit: bool) {
+    let creative = g.players[i].is_creative()
+    if limit && creative {
+        for c in g.players[i].items.cells { if !c.is_empty() && mcitem.same_item_components(c, new) { return } }
+        let one = new.clone()
+        let _ = g.players[i].items.add(g.item_rules.items, -1, mut one)
+        return
+    }
+    if !creative { shrink(mut g.players[i].items.cells[cell], 1) }
+    if g.players[i].items.cells[cell].is_empty() { g.players[i].items.cells[cell] = new.clone() } else { g.hand_over(i, new) }
+}
+
+/// `consumeAndReturn(1, player)`.
+fn Game.take_one(mut g: Game, i: u64, cell: u64) -> mcslot.ItemStack {
+    let one = mcitem.copy_with_count(g.players[i].items.cells[cell], 1)
+    if !g.players[i].is_creative() { shrink(mut g.players[i].items.cells[cell], 1) }
+    one
+}
+
+/// `getHitSlot`: which of `rows` by `columns` places on the front was hit.
+fn hit_slot(facing: u8, click: mcblock.Click, rows: i32, columns: i32) -> Option<u64> {
+    if click.face != facing { return .None }
+    let across = match facing {
+        mcblock.NORTH => 1.0 - click.x,
+        mcblock.SOUTH => click.x,
+        mcblock.WEST => click.z,
+        mcblock.EAST => 1.0 - click.z,
+        _ => return .None,
+    }
+    let row = section(1.0f32 - click.y.to_f32(), rows)
+    let column = section(across.to_f32(), columns)
+    .Some((column + row * columns).to_u64())
+}
+
+fn section(at: f32, parts: i32) -> i32 { std.num.clamp(mcphys.floor((at * 16.0f32 / (16.0f32 / parts.to_f32())).to_f64()), 0, parts - 1) }
+
+// ---- cauldrons, campfires and vaults ----
+
+fn Game.wash(mut g: Game, i: u64, cell: u64, s: u32, p: mcblock.Pos) -> mcblock.Use {
+    let held = g.players[i].items.cells[cell].clone()
+    let name = mcdata.item_name(g.data, held.item_id.to_u32()).to_owned()
+    let water = g.level.b.of(s, mcblock.B_WATER_CAULDRON)
+    if name == "minecraft:potion" {
+        let .Some(mcslot.Component.PotionContents(c)) = mcitem.component_of(held, mcitem.C_POTION) else { return .TryEmptyHand }
+        if c.potion is .None || c.potion != mcslot.registry_find(2, "minecraft:water") { return .TryEmptyHand }
+        if !mcblock.cauldron_bottle(mut g.level, p, true) { return .TryEmptyHand }
+        g.fill_hand(i, cell, g.item_like("minecraft:glass_bottle"), true)
+        return .Success
+    }
+    if !water { return .TryEmptyHand }
+    if name == "minecraft:glass_bottle" {
+        if !mcblock.cauldron_bottle(mut g.level, p, false) { return .TryEmptyHand }
+        g.fill_hand(i, cell, g.water_bottle(), true)
+        return .Success
+    }
+    if mcdata.item_tag_contains(g.data, "minecraft:cauldron_can_remove_dye", held.item_id.to_u16()) {
+        if !mcitem.has_component(held, C_DYED_COLOR) { return .TryEmptyHand }
+        g.players[i].items.cells[cell].remove_component(C_DYED_COLOR) catch { _ => return .TryEmptyHand }
+    } else if name.ends_with("_banner") {
+        let .Some(mcslot.Component.BannerPatterns(layers)) = mcitem.component_of(held, C_BANNER_PATTERNS) else { return .TryEmptyHand }
+        if layers.is_empty() { return .TryEmptyHand }
+        let clean = mcitem.copy_with_count(held, 1)
+        let fewer = layers.clone()
+        fewer.truncate(fewer.len() - 1)
+        mcitem.set_component(mut clean, C_BANNER_PATTERNS, .BannerPatterns(fewer))
+        g.fill_hand(i, cell, clean, false)
+    } else if name.ends_with("_shulker_box") {
+        g.fill_hand(i, cell, mcitem.transmute_copy(held, (mcdata.item_find(g.data, "minecraft:shulker_box") ?? 0).to_i32(), 1, g.item_rules.items.regs), false)
+    } else {
+        return .TryEmptyHand
+    }
+    mcblock.cauldron_lower(mut g.level, p, false)
+    .Success
+}
+
+fn Game.water_bottle(g: Game) -> mcslot.ItemStack {
+    let b = g.item_like("minecraft:potion")
+    mcitem.set_component(mut b, mcitem.C_POTION, .PotionContents(mcslot.PotionContents { potion: mcslot.registry_find(2, "minecraft:water"), custom_color: .None, custom_effects: [], custom_name: .None }))
+    b
+}
+
+/// `CampfireBlock.useItemOn` with something that cooks.
+fn Game.cook_on(mut g: Game, i: u64, cell: u64, p: mcblock.Pos) -> mcblock.Use {
+    let food = g.players[i].items.cells[cell].clone()
+    let who = g.players[i].entity.to_u32().to_u64()
+    let taken = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.place_food(mut s, mut spare, tile_pos(p), who, food) }) ?? false
+    if !taken { return .Consume }
+    if !g.players[i].is_creative() { shrink(mut g.players[i].items.cells[cell], 1) }
+    .Success
+}
+
+/// `VaultBlock.useItemOn`.
+fn Game.unlock_vault(mut g: Game, i: u64, cell: u64, s: u32, p: mcblock.Pos) -> mcblock.Use {
+    let key = g.players[i].items.cells[cell].clone()
+    if key.is_empty() || g.level.b.ix(s, mcblock.P_VAULT_STATE) != 1 { return .TryEmptyHand }
+    g.look_around()
+    let me: Option<mctile.Body> = .None
+    for x in g.level.w.work.guests { if x.conn == g.players[i].conn { me = .Some(x.body()) } }
+    let .Some(body) = me else { return .Success }
+    let before = key.count
+    let used = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.insert_key(mut s, d, mut spare, tile_pos(p), body, key) }) ?? false
+    if used && !g.players[i].is_creative() {
+        // The vault's own price, not one.
+        let price = if g.level.w.tiles.get(tile_pos(p)) is .Some(e) && e.data is .Vault(x) { x.view().config.key.count } else { 1 }
+        shrink(mut g.players[i].items.cells[cell], std.num.min(price, before))
+    }
+    .Success
+}
+
+// ---- books, records and pots ----
+
+/// `LecternBlock.useItemOn`.
+fn Game.lay_book(mut g: Game, i: u64, cell: u64, hand: i32, s: u32, p: mcblock.Pos) -> mcblock.Use {
+    if g.level.b.flag(s, mcblock.P_HAS_BOOK) { return .TryEmptyHand }
+    let held = g.players[i].items.cells[cell].clone()
+    if held.is_empty() { return if hand == 0 { .Pass } else { .TryEmptyHand } }
+    if !mcdata.item_tag_contains(g.data, "minecraft:lectern_books", held.item_id.to_u16()) { return .TryEmptyHand }
+    if g.level.w.tiles.get(tile_pos(p)) is .None { return .Success }
+    let book = g.take_one(i, cell)
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.put_book(mut s, mut spare, tile_pos(p), book.clone()) })
+    mcblock.lectern_book_changed(mut g.level, p, true)
+    mcblock.World.sound(mut g.level.w, p, "item.book.put", 1.0f32, 1.0f32)
+    .Success
+}
+
+/// `JukeboxBlock.useItemOn`.
+fn Game.play_record(mut g: Game, i: u64, cell: u64, s: u32, p: mcblock.Pos) -> mcblock.Use {
+    if g.level.b.flag(s, mcblock.P_HAS_RECORD) || g.players[i].items.cells[cell].is_empty() || !mcitem.has_component(g.players[i].items.cells[cell], C_JUKEBOX_PLAYABLE) { return .TryEmptyHand }
+    let record = g.take_one(i, cell)
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.set_slot(mut s, d, mut spare, tile_pos(p), 0, record.clone()) })
+    mcblock.World.game_event(mut g.level.w, p, "block_change")
+    .Success
+}
+
+/// `DecoratedPotBlock.useItemOn`.
+fn Game.fill_pot(mut g: Game, i: u64, cell: u64, p: mcblock.Pos) -> mcblock.Use {
+    let at = tile_pos(p)
+    let .Some(e) = g.level.w.tiles.get(at) else { return .Pass }
+    let there: mcslot.ItemStack = if e.item(0) is .Some(x) { x.to_owned() } else { mcslot.ItemStack.empty() }
+    let held = g.players[i].items.cells[cell].clone()
+    let most = mcitem.max_stack_size(g.item_rules.items, if there.is_empty() { held } else { there })
+    if held.is_empty() || !there.is_empty() && (!mcitem.same_item_components(there, held) || there.count >= most) { return .TryEmptyHand }
+    let block = g.level.b.block(mcblock.at(g.level, p))
+    g.level.w.queue_event(p, block, 1, 0)
+    let one = g.take_one(i, cell)
+    let count = there.count + 1
+    g.put_slot(at, 0, mcitem.copy_with_count(one, count))
+    mcblock.World.sound(mut g.level.w, p, "block.decorated_pot.insert", 1.0f32, 0.7f32 + 0.5f32 * (count.to_f32() / most.to_f32()))
+    g.level.w.effects.push(.Particles { name: "minecraft:dust_plume", x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 1.2, z: p.z.to_f64() + 0.5, count: 7, dx: 0.0, dy: 0.0, dz: 0.0, speed: 0.0 })
+    mcblock.World.game_event(mut g.level.w, p, "block_change")
+    .Success
+}
+
+/// `ChiseledBookShelfBlock.useItemOn`.
+fn Game.shelve_book(mut g: Game, i: u64, cell: u64, s: u32, p: mcblock.Pos, click: mcblock.Click) -> mcblock.Use {
+    let at = tile_pos(p)
+    if g.level.w.tiles.get(at) is .None { return .Pass }
+    let held = g.players[i].items.cells[cell].clone()
+    if held.is_empty() || !mcdata.item_tag_contains(g.data, "minecraft:bookshelf_books", held.item_id.to_u16()) { return .TryEmptyHand }
+    let .Some(slot) = hit_slot(g.level.b.facing(s), click, 2, 3) else { return .Pass }
+    if g.level.w.tiles.get(at) is .Some(e) { if e.item(slot).is_some() { return .TryEmptyHand } }
+    let magic = g.is_item(held, "minecraft:enchanted_book")
+    let book = g.take_one(i, cell)
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.set_slot(mut s, d, mut spare, at, slot, book.clone()) })
+    mcblock.World.sound(mut g.level.w, p, if magic { "block.chiseled_bookshelf.insert.enchanted" } else { "block.chiseled_bookshelf.insert" }, 1.0f32, 1.0f32)
+    .Success
+}
+
+// ---- shelves ----
+
+/// `ShelfBlock.useItemOn`: the held stack trades places with the one on the shelf, or the hotbar with a powered row of them.
+fn Game.use_shelf(mut g: Game, i: u64, cell: u64, s: u32, p: mcblock.Pos, click: mcblock.Click) -> mcblock.Use {
+    if g.level.w.tiles.get(tile_pos(p)) is .None { return .Pass }
+    let .Some(slot) = hit_slot(g.level.b.facing(s), click, 1, 3) else { return .Pass }
+    if g.level.b.flag(s, mcblock.P_POWERED) {
+        let (first, count) = mcblock.shelf_chain(g.level, p)
+        let right = mcblock.counter_clockwise(g.level.b.facing(s))
+        let any: bool = false
+        for n in 0i32..count {
+            let q = tile_pos(first.far(right, n))
+            if g.level.w.tiles.get(q) is .None { continue }
+            for k in 0i32..3 {
+                let c = 9 - (count - n) * 3 + k
+                if c < 0 { continue }
+                let mine = mcitem.take_stack(mut g.players[i].items.cells[c.to_u64()])
+                let theirs = g.swap_shelf(q, k.to_u64(), mine)
+                if !mine.is_empty() || !theirs.is_empty() { any = true }
+                g.players[i].items.cells[c.to_u64()] = theirs
+            }
+            g.shelf_changed(q, "entity_interact")
+        }
+        if !any { return .Consume }
+        mcblock.World.sound(mut g.level.w, p, "block.shelf.multi_swap", 1.0f32, 1.0f32)
+        return .Success
+    }
+    let held = g.players[i].items.cells[cell].clone()
+    let theirs = g.swap_shelf(tile_pos(p), slot, held)
+    g.players[i].items.cells[cell] = if g.players[i].is_creative() && theirs.is_empty() { held.clone() } else { theirs.clone() }
+    let still = if mcitem.component_of(g.players[i].items.cells[cell], C_USE_EFFECTS) is .Some(.UseEffects(u)) { !u.interact_vibrations } else { false }
+    g.shelf_changed(tile_pos(p), if still { "" } else { "item_interact_finish" })
+    if theirs.is_empty() && held.is_empty() { return .Pass }
+    mcblock.World.sound(mut g.level.w, p, if theirs.is_empty() { "block.shelf.place_item" } else if held.is_empty() { "block.shelf.take_item" } else { "block.shelf.single_swap" }, 1.0f32, 1.0f32)
+    .Success
+}
+
+/// `swapItemNoUpdate`.
+fn Game.swap_shelf(mut g: Game, at: mctile.Pos, slot: u64, new: mcslot.ItemStack) -> mcslot.ItemStack {
+    let old = mcslot.ItemStack.empty()
+    let _ = g.level.w.tiles.edit(at, { mut e => old = e.swap_item(slot, new.clone()) })
+    old
+}
+
+/// `ShelfBlockEntity.setChanged(event)`.
+fn Game.shelf_changed(mut g: Game, at: mctile.Pos, event: str) {
+    let p = block_at(at)
+    g.level.w.mark_chunk(p)
+    let block = g.level.b.block(mcblock.at(g.level, p))
+    mcblock.update_comparators(mut g.level, p, block)
+    if event != "" { mcblock.World.game_event(mut g.level.w, p, event) }
+    g.level.w.show_tile(p)
+}
+
+// ---- signs ----
+
+/// `getSlotPlayerIsFacing`: whether the player looks at the front.
+fn Game.faces_front(g: Game, i: u64, s: u32, p: mcblock.Pos) -> bool {
+    let k = g.level.b.kind(s)
+    let turned = k == mcblock.K_STANDING_SIGN || k == mcblock.K_CEILING_HANGING_SIGN
+    let (x, z): (f64, f64) = if k != mcblock.K_WALL_SIGN { (0.5, 0.5) } else {
+        // The board on the wall is an eighth thick.
+        match g.level.b.facing(s) { mcblock.NORTH => (0.5, 0.9375), mcblock.SOUTH => (0.5, 0.0625), mcblock.WEST => (0.9375, 0.5), _ => (0.0625, 0.5) }
+    }
+    let sign: f32 = if turned { half_turned(g.level.b.num(s, mcblock.P_ROTATION).to_f32() * 22.5f32) } else {
+        match g.level.b.facing(s) { mcblock.SOUTH => 0.0f32, mcblock.WEST => 90.0f32, mcblock.NORTH => 180.0f32, _ => 270.0f32 }
+    }
+    let away = mcphys.atan2(g.players[i].at.z - (p.z.to_f64() + z), g.players[i].at.x - (p.x.to_f64() + x)) catch { _ => 0.0 }
+    let player = (away * 57.2957763671875).to_f32() - 90.0f32
+    wrap_degrees(player - sign).abs() <= 90.0f32
+}
+
+fn half_turned(d: f32) -> f32 { if d >= 180.0f32 { d - 360.0f32 } else { d } }
+
+/// The sign's side as it is.
+fn Game.sign_side(g: Game, p: mcblock.Pos, front: bool) -> Option<mcslot.SignText> {
+    let .Some(e) = g.level.w.tiles.get(tile_pos(p)) else { return .None }
+    if e.data is .Sign(x) { return .Some(if front { x.view().front.clone() } else { x.view().back.clone() }) }
+    // One that nobody ever wrote on.
+    if e.kind is .Sign | .HangingSign { return .Some(mctile.Sign {}.front) }
+    .None
+}
+
+fn Game.sign_facts(g: Game, p: mcblock.Pos) -> (bool, Option<mctile.Uid>, bool) {
+    if g.level.w.tiles.get(tile_pos(p)) is .Some(e) && e.data is .Sign(x) { return (x.view().waxed, x.view().editor, x.view().powers) }
+    (false, .None, false)
+}
+
+/// The lines this player reads.
+fn Player.lines_of(p: Player, t: mcslot.SignText) -> Vec<mcslot.RawNbt> {
+    if p.info.text_filtering_enabled && t.filtered_messages is .Some(f) { f.clone() } else { t.messages.clone() }
+}
+
+/// `SignBlock.useItemOn`: dye, ink and honeycomb.
+fn Game.treat_sign(mut g: Game, i: u64, cell: u64, s: u32, p: mcblock.Pos) -> mcblock.Use {
+    let held = g.players[i].items.cells[cell].clone()
+    let front = g.faces_front(i, s, p)
+    let .Some(side) = g.sign_side(p, front) else { return .Pass }
+    let (waxed, editor, _) = g.sign_facts(p)
+    if held.is_empty() || g.is_restricted(i) || waxed || editor is .Some(who) && who != uid_of(g.players[i].profile.id) { return .TryEmptyHand }
+    let honey = held.item_id == g.ids.honeycomb
+    let written: bool = false
+    for line in g.players[i].lines_of(side) { if (mctext.Component.from_nbt_bytes(line.bytes()) catch { mctext.Error { .. } => mctext.Component.empty() }).to_plain_bare() != "" { written = true } }
+    if !honey && !written { return .TryEmptyHand }
+    let new = side.clone()
+    let sound = if honey { "item.honeycomb.wax_on" } else if g.is_item(held, "minecraft:glow_ink_sac") {
+        if side.has_glowing_text { return .TryEmptyHand }
+        new.has_glowing_text = true
+        "item.glow_ink_sac.use"
+    } else if g.is_item(held, "minecraft:ink_sac") {
+        if !side.has_glowing_text { return .TryEmptyHand }
+        new.has_glowing_text = false
+        "item.ink_sac.use"
+    } else if mcitem.component_of(held, C_DYE) is .Some(.Dye(c)) && mcdata.item_name(g.data, held.item_id.to_u32()).ends_with("_dye") {
+        if side.color == c { return .TryEmptyHand }
+        new.color = c
+        "item.dye.use"
+    } else {
+        return .TryEmptyHand
+    }
+    let _ = g.level.w.tiles.edit(tile_pos(p), { mut e => e.edit_sign({ mut x => if honey { x.waxed = true } else if front { x.front = new.clone() } else { x.back = new.clone() } }) })
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.mark_updated(mut s, mut spare, tile_pos(p)) })
+    if honey { g.event_at(3003, p, 0) }
+    mcblock.World.sound(mut g.level.w, p, sound, 1.0f32, 1.0f32)
+    let _ = g.sign_commands(i, p, front)
+    mcblock.World.game_event(mut g.level.w, p, "block_change")
+    if !g.players[i].is_creative() { shrink(mut g.players[i].items.cells[cell], 1) }
+    .Success
+}
+
+/// `SignBlock.useWithoutItem`.
+fn Game.read_sign(mut g: Game, i: u64, s: u32, p: mcblock.Pos) -> mcblock.Use {
+    let front = g.faces_front(i, s, p)
+    let .Some(side) = g.sign_side(p, front) else { return .Pass }
+    let (waxed, editor, _) = g.sign_facts(p)
+    let ran = g.sign_commands(i, p, front)
+    if waxed {
+        let hangs = g.level.b.kind(s) == mcblock.K_CEILING_HANGING_SIGN || g.level.b.kind(s) == mcblock.K_WALL_HANGING_SIGN
+        mcblock.World.sound(mut g.level.w, p, if hangs { "block.hanging_sign.waxed_interact_fail" } else { "block.sign.waxed_interact_fail" }, 1.0f32, 1.0f32)
+        return .Success
+    }
+    if ran { return .Success }
+    if editor is .Some(who) && who != uid_of(g.players[i].profile.id) || g.is_restricted(i) { return .Pass }
+    // Only plain text can be edited.
+    for line in g.players[i].lines_of(side) {
+        let c = mctext.Component.from_nbt_bytes(line.bytes()) catch { mctext.Error { .. } => return .Pass }
+        if !(c.contents is .Text(_)) { return .Pass }
+    }
+    g.edit_sign(i, p, front)
+    .Success
+}
+
+/// `openTextEdit`.
+pub fn Game.edit_sign(mut g: Game, i: u64, p: mcblock.Pos, front: bool) {
+    g.level.w.tiles.let_edit(tile_pos(p), .Some(uid_of(g.players[i].profile.id)))
+    g.send_block(i, p)
+    // What it says goes ahead of the screen.
+    g.players[i].out.begin(mcplay.ID_OPEN_SIGN_EDITOR)
+    mcplay.encode_open_sign_editor(mut g.players[i].out.bytes, mcwire.BlockPos { x: p.x, y: p.y, z: p.z }, if front { 1 } else { 0 })
+    g.players[i].out.finish()
+}
+
+/// `executeClickCommandsIfPresent`: whether a line has one. They run when the tick gets to them.
+fn Game.sign_commands(mut g: Game, i: u64, p: mcblock.Pos, front: bool) -> bool {
+    let .Some(side) = g.sign_side(p, front) else { return false }
+    let (_, _, powers) = g.sign_facts(p)
+    let any: bool = false
+    for line in g.players[i].lines_of(side) {
+        let c = mctext.Component.from_nbt_bytes(line.bytes()) catch { mctext.Error { .. } => continue }
+        let .Some(e) = c.style.click_event else { continue }
+        match e {
+            .RunCommand(command) => {
+                any = true
+                if powers { g.sign_orders.push(SignOrder { conn: g.players[i].conn, at: p, command: command.clone() }) }
+            },
+            .ShowDialog(_) | .Custom(_, _) => any = true,
+            _ => {},
+        }
+    }
+    if any && !powers { g.players[i].overlay_plain("block.minecraft.sign.click_actions_disabled") }
+    any
+}
+
+/// `handleSignUpdate`.
+pub fn Game.take_sign_text(mut g: Game, i: u64, u: mcproto.ServerboundSignUpdate) {
+    let p = to_pos(u.pos)
+    if !mcblock.World.loaded(g.level.w, p) || u.slot < 0 || u.slot > 1 { return }
+    let lines: [str; 4] = [bare_text(u.line0), bare_text(u.line1), bare_text(u.line2), bare_text(u.line3)]
+    let who = uid_of(g.players[i].profile.id)
+    let filtered = g.players[i].info.text_filtering_enabled
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.write_sign(mut s, mut spare, tile_pos(p), who, u.slot == 0, lines, filtered) })
+}
+
+/// `ChatFormatting.stripFormatting`: without the section signs and the letters after them.
+fn bare_text(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let sign: bool = false
+    for c in s.chars() {
+        if sign {
+            sign = false
+            let low = c | 32
+            if c >= 48 && c <= 57 || c >= 65 && c < 128 && (low >= 97 && low <= 102 || low >= 107 && low <= 111 || low == 114) { continue }
+            out.push_scalar(0xA7)
+        }
+        if c == 0xA7 { sign = true } else { out.push_scalar(c) }
+    }
+    if sign { out.push_scalar(0xA7) }
+    out
+}
+
+/// Runs what the signs said, in the name of who clicked, with a game master's rights, from the middle of the sign.
+fn Game.run_sign_orders(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    while !g.sign_orders.is_empty() {
+        for o in std.mem.take(mut g.sign_orders) {
+            let src = mcexec.Source.player(g, o.conn, 2)
+            src.x = o.at.x.to_f64() + 0.5
+            src.y = o.at.y.to_f64() + 0.5
+            src.z = o.at.z.to_f64() + 0.5
+            src.yaw = 0.0f32
+            src.pitch = 0.0f32
+            let line = if o.command.starts_with("/") { o.command[1..].clone() } else { o.command.clone() }
+            let text = mcnbt.from_utf8(line)
+            g.with_engine(w, { mut c, mut g => c.run(mut g, src, text) })
+        }
+    }
+}

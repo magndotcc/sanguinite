@@ -72,6 +72,19 @@ function buildChunkPacket () {
   return pw.bytes()
 }
 
+// The block at `pos` turned into `state` and the one below into dirt, in one packet.
+function sectionUpdate (pos, state) {
+  const w = new Writer()
+  const at = v => BigInt(Math.floor(v / 16))
+  w.i64((at(pos.x) & 0x3fffffn) << 42n | (at(pos.z) & 0x3fffffn) << 20n | (at(pos.y) & 0xfffffn))
+  const entry = (y, s) => w.varlong(BigInt(s) << 12n | BigInt((pos.x & 15) << 8 | (pos.z & 15) << 4 | (y & 15)))
+  const both = (pos.y & 15) > 0
+  w.varint(both ? 2 : 1)
+  entry(pos.y, state)
+  if (both) entry(pos.y - 1, 10)
+  return w
+}
+
 function buildChunkPacketBad () {
   const pw = new Writer()
   pw.i32(0); pw.i32(0); pw.varint(0) // no heightmaps also invalid
@@ -412,9 +425,12 @@ class FakeClient {
     this.sendPosition()
     this.sendInventory()
     // Chunk batch
+    const chunks = () => {
     this.send(13, new Writer())
     this.send(47, this.fault === 'chunk_sections' ? buildChunkPacketBad() : buildChunkPacket())
     { const w = new Writer(); w.varint(1); this.send(12, w) }
+    }
+    if (this.server.opts.chunkDelay) setTimeout(chunks, this.server.opts.chunkDelay).unref(); else chunks()
     // Notify earlier players about this player
     for (const c of this.server.clients) {
       if (c === this || c.phase !== 'play') continue
@@ -607,6 +623,7 @@ class FakeClient {
       if (action === 0 || action === 3) {
         const w = new Writer(); w.i64(packBlockPos(pos.x, pos.y, pos.z)); w.varint(0)
         if (this.fault === 'dig_block') this.send(9, w) // only actor
+        else if (this.server.opts.sectionUpdates) this.server.broadcast(87, sectionUpdate(pos, 0))
         else this.server.broadcast(9, w)
         const ack = new Writer(); ack.varint(seq)
         this.send(5, ack)

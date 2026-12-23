@@ -162,6 +162,16 @@ public class BrainLevel extends RigLevel {
     @Override public PoiManager getPoiManager() { return points; }
     @Override public int sectionsToVillage(SectionPos pos) { return points.sectionsToVillage(pos); }
 
+    /** The chunk knows this block entity as well. */
+    void keep(BlockEntity t) { ((Map<BlockPos, BlockEntity>) get(net.minecraft.world.level.chunk.ChunkAccess.class, "blockEntities", source.makeChunk(t.getBlockPos().getX() >> 4, t.getBlockPos().getZ() >> 4))).put(t.getBlockPos(), t); }
+    /** Block entities whose block is gone leave their chunk. */
+    void sweep() {
+        for (var c : source.chunks.values()) ((Map<BlockPos, BlockEntity>) get(net.minecraft.world.level.chunk.ChunkAccess.class, "blockEntities", c)).entrySet().removeIf(e -> {
+            if (tiles.get(e.getKey()) == e.getValue()) return false;
+            e.getValue().setRemoved();
+            return true;
+        });
+    }
     @Override public BlockEntity getBlockEntity(BlockPos pos) {
         BlockState s = getBlockState(pos);
         if (!(s.getBlock() instanceof net.minecraft.world.level.block.EntityBlock b)) return null;

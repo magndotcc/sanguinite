@@ -16,10 +16,20 @@ public final class WatchAgent implements ClassFileTransformer {
     /** What is watched in every entity class. */
     static final Set<String> ENTITY = Set.of("addTag", "removeTag", "load", "kill", "lookAt", "forceSetRotation", "startRiding", "stopRiding", "hurtServer",
         "addEffect", "removeEffect", "removeAllEffects", "giveExperiencePoints", "giveExperienceLevels", "setExperiencePoints", "setExperienceLevels",
-        "finalizeSpawn", "swing", "setCamera", "addPostEffect", "removePostEffect", "clearPostEffects", "openDialog", "setRespawnPosition", "setGameMode", "sendSystemMessage", "sendChatMessage", "teleportTo");
+        "finalizeSpawn", "swing", "setCamera", "addPostEffect", "removePostEffect", "clearPostEffects", "openDialog", "setRespawnPosition", "setGameMode", "sendSystemMessage", "sendChatMessage", "teleportTo", "awardRecipes", "resetRecipes");
     static final Map<String, Set<String>> OTHERS = Map.ofEntries(
         Map.entry("net/minecraft/world/level/block/entity/BlockEntity", Set.of("loadWithComponents", "loadCustomOnly", "setComponents")),
-        Map.entry("net/minecraft/world/entity/player/Inventory", Set.of("add")),
+        Map.entry("net/minecraft/world/entity/player/Inventory", Set.of("add", "clearOrCountMatchingItems")),
+        Map.entry("net/minecraft/world/item/ItemStack", Set.of("enchant")),
+        Map.entry("net/minecraft/world/entity/ai/attributes/AttributeInstance", Set.of("setBaseValue", "addPermanentModifier", "removeModifier")),
+        Map.entry("net/minecraft/world/entity/ai/attributes/AttributeMap", Set.of("resetBaseValue")),
+        Map.entry("net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity", Set.of("canPlaceItem")),
+        Map.entry("net/minecraft/world/level/storage/loot/LootTable", Set.of("getRandomItems")),
+        Map.entry("net/minecraft/server/commands/item/ItemCommands", Set.of("lambda$applyModifier$0")),
+        Map.entry("net/minecraft/server/PlayerAdvancements", Set.of("flushDirty")),
+        Map.entry("net/minecraft/server/commands/AdvancementCommands", Set.of("getAdvancements")),
+        Map.entry("net/minecraft/server/commands/AdvancementCommands$Action$1", Set.of("perform", "performCriterion")),
+        Map.entry("net/minecraft/server/commands/AdvancementCommands$Action$2", Set.of("perform", "performCriterion")),
         Map.entry("net/minecraft/world/level/border/WorldBorder", Set.of("setCenter", "setSize", "lerpSizeBetween", "setDamagePerBlock", "setSafeZone", "setWarningBlocks", "setWarningTime")),
         Map.entry("net/minecraft/world/clock/ServerClockManager", Set.of("setTotalTicks", "moveToTimeMarker", "addTicks", "setPaused", "setRate")),
         Map.entry("net/minecraft/server/rcon/RconConsoleSource", Set.of("sendSystemMessage")),
@@ -27,12 +37,17 @@ public final class WatchAgent implements ClassFileTransformer {
         Map.entry("net/minecraft/server/players/StoredUserList", Set.of("add", "remove")),
         Map.entry("net/minecraft/server/ServerTickRateManager", Set.of("setFrozen", "stepGameIfPaused", "stopStepping", "stopSprinting", "requestGameToSprint", "setTickRate")),
         Map.entry("net/minecraft/server/waypoints/ServerWaypointManager", Set.of("trackWaypoint")),
-        Map.entry("net/minecraft/server/commands/SpreadPlayersCommand", Set.of("spreadPositions", "setPlayerPositions")));
+        Map.entry("net/minecraft/server/commands/SpreadPlayersCommand", Set.of("spreadPositions", "setPlayerPositions")),
+        Map.entry("net/minecraft/world/level/block/Block", Set.of("updateFromNeighbourShapes")));
 
     public static void premain(String args, Instrumentation i) { i.addTransformer(new WatchAgent()); }
 
+    /** Classes without a name that are the slots of something. */
+    static final Set<String> SLOTS = Set.of("net/minecraft/world/Container$1", "net/minecraft/world/entity/vehicle/ContainerEntity$1", "net/minecraft/world/entity/player/Player$1", "net/minecraft/world/entity/player/Player$2", "net/minecraft/world/entity/animal/equine/AbstractChestedHorse$1");
+
     static Set<String> watched(String name) {
         if (OTHERS.containsKey(name)) return OTHERS.get(name);
+        if (name.contains("SlotAccess$") || SLOTS.contains(name)) return Set.of("set");
         if (name.startsWith("net/minecraft/world/entity/") || name.equals("net/minecraft/server/level/ServerPlayer")) return ENTITY;
         return Set.of();
     }
@@ -57,7 +72,7 @@ public final class WatchAgent implements ClassFileTransformer {
     }
 
     static boolean wanted(MethodModel m, Set<String> names) {
-        return names.contains(m.methodName().stringValue()) && (!m.flags().has(AccessFlag.STATIC) || m.methodName().stringValue().startsWith("spread") || m.methodName().stringValue().startsWith("setPlayerPos")) && m.code().isPresent() && !m.flags().has(AccessFlag.SYNTHETIC);
+        return names.contains(m.methodName().stringValue()) && (!m.flags().has(AccessFlag.STATIC) || m.methodName().stringValue().startsWith("spread") || m.methodName().stringValue().startsWith("setPlayerPos") || m.methodName().stringValue().startsWith("updateFrom") || m.methodName().stringValue().equals("getAdvancements") || m.methodName().stringValue().startsWith("lambda$applyModifier")) && m.code().isPresent() && (!m.flags().has(AccessFlag.SYNTHETIC) || m.methodName().stringValue().startsWith("lambda$applyModifier"));
     }
 
     static byte[] wrap(byte[] in, Set<String> names) {

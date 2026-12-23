@@ -1,0 +1,251 @@
+// What only players do in their tick: `Player.tick`, `Player.aiStep`, `ServerPlayer.tickRegeneration` and hunger.
+// The host calls `player_tick` once a tick for each player, after the level's own tick, as vanilla's connections do;
+// clients say where players are, so the host puts them back to where they were before it.
+namespace mcentity
+
+const SYNCED_LIVING_FLAGS: u64 = 8
+const SYNCED_SCORE: u64 = 18
+const SPINS: u32 = 4
+
+/// `Player.tick`, and the food tick that follows it. Sleeping, containers and statistics are the host's.
+pub fn player_tick<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let me = es.at(i)
+    es.hot[i].no_physics = es.cold[i].living.spectator
+    burn_little(mut es, i)
+    if es.cold[i].living.spectator || is_passenger(es, i) {
+        es.hot[i].on_ground = false
+        find_support(mut es, w, mut env, i, false, .None)
+    }
+    if es.cold[i].living.xp_delay > 0 { es.cold[i].living.xp_delay -= 1 }
+    living_base_tick(mut es, mut w, mut env, i)
+    if !es.is_alive(me) { return }
+    living_tick(mut es, mut w, mut env, i)
+    if !es.is_alive(me) { return }
+    let x = mcphys.clamp_f64(es.hot[i].x, -2.9999999e7, 2.9999999e7)
+    let z = mcphys.clamp_f64(es.hot[i].z, -2.9999999e7, 2.9999999e7)
+    if x != es.hot[i].x || z != es.hot[i].z { move_to(mut es, i, x, es.hot[i].y, z) }
+    update_pose(mut es, w, mut env, i)
+    burn_little(mut es, i)
+    food_tick(mut es, mut w, mut env, i)
+}
+
+/// `FoodData.tick` and what it asks for.
+fn food_tick<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let e = es.cold[i].living.food.tick(World.difficulty(w), es.cold[i].living.health, max_health(es, i), World.rule(w, RULE_NATURAL_REGENERATION))
+    match e {
+        .Heal(n) => heal(mut es, i, n),
+        .Starve => { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_STARVE, 1.0f32)) }
+        .None => {}
+    }
+}
+
+/// `Player.aiStep` around `LivingEntity.aiStep`.
+fn player_ai_step<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let me = es.at(i)
+    if World.difficulty(w) == 0 && World.rule(w, RULE_NATURAL_REGENERATION) { recover(mut es, i) }
+    if es.cold[i].living.flying && !is_passenger(es, i) { es.hot[i].fall = 0.0 }
+    living_ai_step(mut es, mut w, mut env, i)
+    if !es.is_alive(me) { return }
+    es.cold[i].living.y_head = es.hot[i].y_rot
+    es.cold[i].living.speed = attr(es, i, ATTR_MOVEMENT_SPEED).to_f32()
+    if es.cold[i].living.health > 0.0f32 && !es.cold[i].living.spectator { touch_things(mut es, mut w, mut env, i) }
+}
+
+/// `tickRegeneration`: in peace, health and food come back by themselves.
+fn recover(mut es: Entities, i: u64) {
+    if es.hot[i].tick_count % 20 == 0 {
+        if es.cold[i].living.health < max_health(es, i) { heal(mut es, i, 1.0f32) }
+        if es.cold[i].living.food.saturation < 20.0f32 { es.cold[i].living.food.saturation += 1.0f32 }
+    }
+    if es.hot[i].tick_count % 10 == 0 && es.cold[i].living.food.level < 20 { es.cold[i].living.food.level += 1 }
+}
+
+/// `playerTouch` of everything near, and of one orb.
+fn touch_things<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64) {
+    let me = es.at(i)
+    let reach = if vehicle_of(es, i) is .Some(v) {
+        let (a, b) = (es.hot[i].bb, es.hot[v].bb)
+        mcphys.Aabb {
+            min_x: mcphys.java_min_f64(a.min_x, b.min_x), min_y: mcphys.java_min_f64(a.min_y, b.min_y), min_z: mcphys.java_min_f64(a.min_z, b.min_z),
+            max_x: mcphys.java_max_f64(a.max_x, b.max_x), max_y: mcphys.java_max_f64(a.max_y, b.max_y), max_z: mcphys.java_max_f64(a.max_z, b.max_z),
+        }.inflate(1.0, 0.0, 1.0)
+    } else { es.hot[i].bb.inflate(1.0, 0.5, 1.0) }
+    let near = std.mem.take(mut env.near)
+    es.in_box(reach, mut near)
+    let orbs = 0i32
+    for k in 0..near.len() {
+        let .Some(j) = es.slot(near[k]) else { continue }
+        if j == i { continue }
+        if es.hot[j].type_id == TYPE_EXPERIENCE_ORB { orbs += 1 } else if es.is_alive(me) { touch(mut es, mut w, mut env, i, j) }
+    }
+    if orbs > 0 && es.is_alive(me) {
+        let pick = es.hot[i].random.below(orbs)
+        for k in 0..near.len() {
+            let .Some(j) = es.slot(near[k]) else { continue }
+            if es.hot[j].type_id != TYPE_EXPERIENCE_ORB { continue }
+            if pick == 0 { take_orb(mut es, mut w, mut env, i, j) }
+            pick -= 1
+        }
+    }
+    near.clear()
+    env.near = move near
+}
+
+/// `entity.playerTouch(player)`.
+fn touch<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, j: u64) {
+    let t = es.hot[j].type_id
+    let who = es.hot[i].entity_id
+    if t == TYPE_ITEM {
+        let s = es.cold[j].simple.stack
+        let free = es.cold[j].simple.target_hi == 0 && es.cold[j].simple.target_lo == 0
+        if s.empty() || es.cold[j].simple.delay != 0 || !(free || es.cold[j].simple.target_hi == es.hot[i].uuid_hi && es.cold[j].simple.target_lo == es.hot[i].uuid_lo) { return }
+        let took = w.collect(mut es, mut env, i, s)
+        if took <= 0 { return }
+        let left = s
+        left.count -= took
+        // Told before it is gone, and with all there was, as vanilla does.
+        w.emit(.Pickup { entity: es.hot[j].entity_id, collector: who, count: s.count })
+        if left.count <= 0 { discard(mut es, j, REMOVED_DISCARDED) } else { set_stack(mut es, j, left) }
+    } else if t == TYPE_ARROW || t == TYPE_SPECTRAL_ARROW || t == TYPE_TRIDENT {
+        let own = es.cold[j].simple.owner
+        if !(es.cold[j].simple.in_ground || es.hot[j].no_physics) || es.cold[j].simple.shake > 0 { return }
+        if t == TYPE_TRIDENT && es.slot(own).is_some() && own != es.at(i) { return }
+        let got = match es.cold[j].simple.pickup {
+            PICKUP_YES => w.collect(mut es, mut env, i, es.cold[j].simple.picked) > 0,
+            PICKUP_CREATIVE => es.cold[i].living.creative,
+            _ => false,
+        }
+        if !got && t == TYPE_TRIDENT && es.hot[j].no_physics && own == es.at(i) { got = w.collect(mut es, mut env, i, es.cold[j].simple.picked) > 0 }
+        if !got { return }
+        w.emit(.Pickup { entity: es.hot[j].entity_id, collector: who, count: 1 })
+        discard(mut es, j, REMOVED_DISCARDED)
+    } else if t == TYPE_PUFFERFISH {
+        if puffer_touches(mut es, mut w, mut env, j, i) { w.emit(.PufferStung { player: who, silent: es.hot[j].silent }) }
+    } else if is_cube(t) {
+        cube_touches(mut es, mut w, mut env, j, i)
+        if t == TYPE_SULFUR_CUBE { cube_shoved(mut es, mut w, mut env, j, i) }
+    }
+}
+
+/// `ExperienceOrb.playerTouch`: one of the orbs it stands for, every other tick.
+fn take_orb<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, j: u64) {
+    if es.cold[i].living.xp_delay != 0 { return }
+    es.cold[i].living.xp_delay = 2
+    w.emit(.Pickup { entity: es.hot[j].entity_id, collector: es.hot[i].entity_id, count: 1 })
+    let left = w.mend(mut es, mut env, i, es.cold[j].simple.value)
+    if left > 0 { give_xp(mut es, mut w, i, left) }
+    es.cold[j].simple.count -= 1
+    if es.cold[j].simple.count == 0 { discard(mut es, j, REMOVED_DISCARDED) }
+}
+
+/// `giveExperiencePoints`: they count for the score too.
+pub fn give_xp<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, i: u64, amount: i32) {
+    if amount == 0 { return }
+    let _ = es.cold[i].data.set_int(SYNCED_SCORE, es.cold[i].data.int(SYNCED_SCORE).wrapping_add(amount))
+    let was = es.cold[i].living.xp.level
+    es.cold[i].living.xp.add(amount)
+    for n in (was + 1)..=es.cold[i].living.xp.level { hear_level(mut es, mut w, i, n) }
+}
+
+/// `giveExperienceLevels`.
+pub fn give_levels_to<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, i: u64, amount: i32) {
+    if amount == 0 { return }
+    es.cold[i].living.xp.add_levels(amount)
+    if amount > 0 { hear_level(mut es, mut w, i, es.cold[i].living.xp.level) }
+}
+
+/// Every fifth level is heard, not twice within five seconds.
+fn hear_level<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, i: u64, level: i32) {
+    if level % 5 != 0 || !(es.cold[i].living.level_up_at < es.hot[i].tick_count - 100) { return }
+    es.cold[i].living.level_up_at = es.hot[i].tick_count
+    w.emit(.LevelUp { player: es.hot[i].entity_id, volume: (if level > 30 { 1.0f32 } else { level.to_f32() / 30.0f32 }) * 0.75f32 })
+}
+
+/// `updatePlayerPose`: what they do, unless there is no room for it.
+fn update_pose<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, mut env: Env, i: u64) {
+    if !pose_fits(mut es, w, mut env, i, POSE_SWIMMING) { return }
+    let want = if es.cold[i].living.sleeping { POSE_SLEEPING }
+        else if flag(es, i, FLAG_SWIMMING) { POSE_SWIMMING }
+        else if flag(es, i, FLAG_FALL_FLYING) { POSE_FALL_FLYING }
+        else if es.cold[i].data.flag(SYNCED_LIVING_FLAGS, SPINS) { POSE_SPIN_ATTACK }
+        else if flag(es, i, FLAG_CROUCHING) && !es.cold[i].living.flying { POSE_CROUCHING }
+        else { POSE_STANDING }
+    let pose = if es.cold[i].living.spectator || is_passenger(es, i) || pose_fits(mut es, w, mut env, i, want) { want }
+        else if pose_fits(mut es, w, mut env, i, POSE_CROUCHING) { POSE_CROUCHING }
+        else { POSE_SWIMMING }
+    set_pose(mut es, i, pose)
+}
+
+/// `canPlayerFitWithinBlocksAndEntitiesWhen`.
+pub fn pose_fits<W: World + mcphys.BlockAccess>(mut es: Entities, w: W, mut env: Env, i: u64, pose: u8) -> bool {
+    let s = dim_in(es, i, pose)
+    let half = (s.width / 2.0f32).to_f64()
+    let (x, y, z) = (es.hot[i].x, es.hot[i].y, es.hot[i].z)
+    let b = mcphys.Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + s.height.to_f64(), max_z: z + half }
+    return box_is_free(mut es, w, mut env, i, b.inflate(-1.0e-7, -1.0e-7, -1.0e-7))
+}
+
+/// `Player.travel` around the plain one: swimmers follow their look, and flyers keep most of their rise.
+fn player_travels<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, ix: f64, iy: f64, iz: f64) {
+    if is_passenger(es, i) {
+        travel_plain(mut es, mut w, mut env, i, ix, iy, iz)
+        return
+    }
+    if flag(es, i, FLAG_SWIMMING) {
+        let look = mcphys.view_vector_sin_cos(env.sin, es.hot[i].x_rot, es.hot[i].y_rot).y
+        let over = w.block(mcphys.floor(es.hot[i].x), mcphys.floor(es.hot[i].y + 1.0 - 0.1), mcphys.floor(es.hot[i].z)).fluid
+        if look <= 0.0 || es.cold[i].living.jumping || !(over is .None) { push(mut es, i, 0.0, (look - es.hot[i].vy) * (if look < -0.2 { 0.085 } else { 0.06 }), 0.0) }
+    }
+    let vy = es.hot[i].vy
+    travel_plain(mut es, mut w, mut env, i, ix, iy, iz)
+    if es.cold[i].living.flying { es.hot[i].vy = vy * 0.6 }
+}
+
+/// The rest of a riptide's spin (`checkAutoSpinAttack`): it ends in the first living thing it meets, or at a wall.
+fn spin_on<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: Env, i: u64, before: mcphys.Aabb) {
+    es.cold[i].living.spin_attack -= 1
+    let now = es.hot[i].bb
+    let way = mcphys.Aabb {
+        min_x: mcphys.java_min_f64(before.min_x, now.min_x), min_y: mcphys.java_min_f64(before.min_y, now.min_y), min_z: mcphys.java_min_f64(before.min_z, now.min_z),
+        max_x: mcphys.java_max_f64(before.max_x, now.max_x), max_y: mcphys.java_max_f64(before.max_y, now.max_y), max_z: mcphys.java_max_f64(before.max_z, now.max_z),
+    }
+    let me = es.at(i)
+    let near = std.mem.take(mut env.near)
+    es.in_box(way, mut near)
+    let others = 0u64
+    let hit = NO_HANDLE
+    for k in 0..near.len() {
+        let j = near[k].slot.to_u64()
+        if j == i || es.hot[j].type_id == PLAYER_TYPE_ID && es.cold[j].living.spectator { continue }
+        others += 1
+        if hit == NO_HANDLE && is_living(es, j) { hit = near[k] }
+    }
+    near.clear()
+    env.near = move near
+    if es.slot(hit) is .Some(j) {
+        w.spin_into(mut es, mut env, i, j)
+        if !es.is_alive(me) { return }
+        es.cold[i].living.spin_attack = 0
+        es.hot[i].vx *= -0.2
+        es.hot[i].vy *= -0.2
+        es.hot[i].vz *= -0.2
+    } else if others == 0 && es.hot[i].horizontal_collision { es.cold[i].living.spin_attack = 0 }
+    if es.cold[i].living.spin_attack <= 0 { let _ = es.cold[i].data.set_flag(SYNCED_LIVING_FLAGS, SPINS, false) }
+}
+
+/// `Player.setRemainingFireTicks`: who cannot be hurt burns for a tick at most.
+fn burn_little(mut es: Entities, i: u64) {
+    if (es.cold[i].living.creative || es.cold[i].living.spectator) && es.hot[i].fire_ticks > 1 { es.hot[i].fire_ticks = 1 }
+}
+
+/// The end of `ServerPlayer.die`: players do not fall over for the server, but neither burn nor freeze any more.
+fn player_died(mut es: Entities, i: u64) {
+    clear_fire(mut es, i)
+    es.hot[i].frozen = 0
+    set_flag(mut es, i, FLAG_ON_FIRE, false)
+}
+
+/// `Player.isAlwaysExperienceDropper` with `shouldDropExperience`: only what is not kept is left behind.
+fn player_leaves_xp<W: World + mcphys.BlockAccess>(es: Entities, w: W, i: u64) -> bool {
+    es.hot[i].type_id == PLAYER_TYPE_ID && !es.cold[i].living.spectator && !World.rule(w, RULE_KEEP_INVENTORY)
+}

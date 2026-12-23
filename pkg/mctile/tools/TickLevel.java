@@ -70,6 +70,8 @@ class TickLevel extends ServerLevel {
             };
         }
         @Override public void execute(Runnable r) { }
+        @Override public net.minecraft.network.PacketProcessor packetProcessor() { return new net.minecraft.network.PacketProcessor(Thread.currentThread()); }
+        @Override public net.minecraft.commands.Commands getCommands() { return make(EditLevel.Runs.class); }
         @Override public net.minecraft.util.RandomSource getRandomSequence(Identifier key) { return new LegacyRandomSource(42); }
     }
 

@@ -412,11 +412,14 @@ async function ensureCreative (bot) {
 
 // The nearest ground block with air above; with `far` the farthest, so that scenarios which run at
 // the same time do not dig and build in one place.
-async function collectChunksNear (bot, { timeout = 4000, far = false } = {}) {
-  const pos = bot.lastPosition
-  const cx = Math.floor(pos.x / 16), cz = Math.floor(pos.z / 16)
+// A server that is still generating its spawn may take seconds before the first chunk comes, and may move the player
+// meanwhile, so the wait is long and the position is read anew each time.
+async function collectChunksNear (bot, { timeout = 15000, far = false } = {}) {
   const deadline = Date.now() + timeout
+  let own = false
   while (Date.now() < deadline) {
+    const pos = bot.lastPosition
+    const cx = Math.floor(pos.x / 16), cz = Math.floor(pos.z / 16)
     const chunks = new Map()
     const newest = new Map()
     for (const c of bot.chunks) {
@@ -425,13 +428,15 @@ async function collectChunksNear (bot, { timeout = 4000, far = false } = {}) {
     }
     for (const [key, payload] of newest) try { chunks.set(key, decodeLevelChunk(payload)) } catch {}
     if (chunks.has(`${cx},${cz}`)) {
+      own = true
       const found = findGroundTarget(bot, chunks, pos, far)
       if (found) return { chunks, target: found.target, place: found.place, pos }
     }
     if (bot.connectionError) throw bot.connectionError
     await sleep(100)
   }
-  throw new Error('could not find a solid ground block near spawn from received chunks')
+  const at = bot.lastPosition
+  throw new Error(own ? `no solid ground block near ${at.x},${at.y},${at.z} in the received chunks` : `the chunk under the player did not come within ${timeout}ms`)
 }
 
 function minYFor (bot) {
@@ -549,8 +554,8 @@ async function dig_block (ctx) {
       if (!seenB) await sleep(50)
     }
   }
-  assert(seenB, `second client never received block_update to air at ${target.x},${target.y},${target.z}`)
-  return `broke ${target.x},${target.y},${target.z} in mode ${A.gameMode}; B saw block_update state 0`
+  assert(seenB, `second client was never told of air at ${target.x},${target.y},${target.z}`)
+  return `broke ${target.x},${target.y},${target.z} in mode ${A.gameMode}; B saw air`
 }
 
 async function place_block (ctx) {
@@ -563,9 +568,10 @@ async function place_block (ctx) {
   await sleep(100)
   const seq = bot.nextSequence()
   bot.send('play', 'use_item_on', P.useItemOn(0, target, 1, 0.5, 0.5, 0.5, false, false, seq))
-  const upd = await bot.waitFor(p => (stateSent(p, place) ?? 0) !== 0, 4000, mark)
+  // Snow layers and plants are replaced by the block; on others it goes on top.
+  const upd = await bot.waitFor(p => stateSent(p, place) === 1 || stateSent(p, target) === 1, 4000, mark)
   assert(upd, 'no block_update for placed block')
-  return `placed state ${stateSent(upd, place)} at ${place.x},${place.y},${place.z} on ${target.x},${target.y},${target.z}`
+  return `placed stone ${stateSent(upd, place) === 1 ? 'on top of' : 'in place of'} ${target.x},${target.y},${target.z}`
 }
 
 async function creative_slot (ctx) {

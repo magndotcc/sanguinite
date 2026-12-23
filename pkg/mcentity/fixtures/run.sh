@@ -10,6 +10,7 @@ agent=$HOME/.cache/bmc-ws/mcentity-agent.jar
 cp=$(cat /tmp/mc-oracle/classpath.txt)
 mkdir -p "$cls" "$out"
 exec 8> "$HOME/.cache/bmc-ws/mcentity-rig.lock"; flock 8
+export RIG_DATA=1
 export BMC_JAVA_TIMEOUT=${LIMIT:-300}
 if [ ! -e "$cls/built" ] || [ -n "$(find "$here" -maxdepth 1 -name '*.java' -newer "$cls/built")" ]; then
 "$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$here"/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,Rig,Kinds,Offsets}.java 2>&1 | grep -v "^Note:" || true

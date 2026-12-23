@@ -123,6 +123,7 @@ public class RigLevel extends FakeLevel {
         }
         @Override public void broadcast(Player except, double x, double y, double z, double range, ResourceKey<Level> dimension, Packet<?> packet) {}
         @Override public void broadcastAll(Packet<?> packet) {}
+        @Override public void broadcastSystemMessage(net.minecraft.network.chat.Component message, boolean overlay) {}
         @Override public List<ServerPlayer> getPlayers() { return Server.LEVEL.playerList; }
     }
     public static class Stats extends ServerStatsCounter {
@@ -199,7 +200,7 @@ public class RigLevel extends FakeLevel {
         homes = new ArrayList<>();
         hives = new LinkedHashMap<>();
         bees = false;
-        data = false;
+        data = System.getenv("RIG_DATA") != null;
         put(ServerLevel.class, "raids", this, new net.minecraft.world.entity.raid.Raids());
         ((Set<?>) get(ServerLevel.class, "navigatingMobs", this)).clear();
         put(ServerLevel.class, "pathTypesByPosCache", this, new net.minecraft.world.level.pathfinder.PathTypeCache());
@@ -298,6 +299,9 @@ public class RigLevel extends FakeLevel {
         return true;
     }
     @Override public boolean destroyBlock(BlockPos pos, boolean drop, Entity by, int limit) { return setBlock(pos, getFluidState(pos).createLegacyBlock(), 3, limit); }
+    @Override public void explode(Entity source, DamageSource damageSource, net.minecraft.world.level.ExplosionDamageCalculator calculator, double x, double y, double z, float radius, boolean fire, Level.ExplosionInteraction interaction) {
+        explode(source, damageSource, calculator, x, y, z, radius, fire, interaction, null, null, null, null);
+    }
     @Override public void explode(Entity source, DamageSource damageSource, net.minecraft.world.level.ExplosionDamageCalculator calculator, double x, double y, double z, float radius, boolean fire, Level.ExplosionInteraction interaction,
             ParticleOptions small, ParticleOptions large, net.minecraft.util.random.WeightedList<net.minecraft.core.particles.ExplosionParticleInfo> blocks, net.minecraft.core.Holder<SoundEvent> sound) {
         event("X " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + Float.floatToRawIntBits(radius) + " " + (fire ? 1 : 0) + " " + interaction.ordinal());
@@ -324,6 +328,14 @@ public class RigLevel extends FakeLevel {
     }
 
     /** One game tick of every entity, as `ServerLevel.tick` runs them. */
+    // What a player's own tick asks for besides.
+    static final net.minecraft.world.TickRateManager RATE = new net.minecraft.world.TickRateManager();
+    static final net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.block.Block> BLOCK_TICKS = new net.minecraft.world.ticks.LevelTicks<>(l -> true);
+    static final net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid> FLUID_TICKS = new net.minecraft.world.ticks.LevelTicks<>(l -> true);
+    @Override public net.minecraft.world.TickRateManager tickRateManager() { return RATE; }
+    @Override public net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.block.Block> getBlockTicks() { return BLOCK_TICKS; }
+    @Override public net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid> getFluidTicks() { return FLUID_TICKS; }
+
     public void tickAll() {
         gameTime++;
         getRaids().tick(this);

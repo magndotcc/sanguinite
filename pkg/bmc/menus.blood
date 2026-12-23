@@ -1,0 +1,576 @@
+// Menus of blocks: opening, what the client does in them, closing, and keeping them in step with the block.
+namespace bmc
+
+/// Which menu a player has open beside their own inventory. `Player.menu` is the open one; the inventory's waits here.
+pub struct Window {
+    own: Option<mcitem.Menu>
+    /// The last container id given out, 1 to 100.
+    count: i32
+    /// The block, or the two halves of a double chest in the order of their slots.
+    first: Option<mctile.Pos>
+    second: Option<mctile.Pos>
+    /// What stands there: when it is another block, the menu closes.
+    block: u32
+    /// The block entity was taken away in the meantime.
+    gone: bool
+    /// The ender chest's stacks are behind this menu.
+    ender_open: bool
+    /// The player's ender chest.
+    pub ender: Vec<mcslot.ItemStack>
+    /// The client asked for what vanilla throws at: it is thrown out.
+    pub broken: bool
+    /// When a station's sound was last heard.
+    heard: i64
+}
+
+pub fn Window.new() -> Window {
+    Window { own: .None, count: 0, first: .None, second: .None, block: 0, gone: false, ender_open: false, ender: mcitem.empty_cells(27), broken: false, heard: -1 }
+}
+
+/// A place, and what is behind the menu that opens there.
+struct Behind {
+    kind: mcitem.MenuKind
+    title: Vec<u8>
+    first: mctile.Pos
+    second: Option<mctile.Pos>
+    ender: bool
+}
+
+const TOO_FAR: f64 = 4.0
+
+/// `isWithinBlockInteractionRange(pos, buffer)`.
+fn Player.can_use(p: Player, at: mctile.Pos, buffer: f64) -> bool {
+    let (x, y, z) = p.eye()
+    let range = (if p.is_creative() { 5.0 } else { 4.5 }) + buffer
+    let (dx, dy, dz) = (beyond(x, at.x.to_f64()), beyond(y, at.y.to_f64()), beyond(z, at.z.to_f64()))
+    dx * dx + dy * dy + dz * dz < range * range
+}
+
+fn translated(key: str) -> Vec<u8> { mctext.Component.translatable(key, []).to_nbt_bytes() catch { mctext.Error { .. } => [8, 0, 0] } }
+
+/// `getDisplayName` of a block entity: the name it was given, or its own.
+fn Game.tile_title(g: Game, p: mctile.Pos, key: str) -> Vec<u8> {
+    if g.level.w.tiles.get(p) is .Some(e) && e.name() is .Some(n) { return n.bytes().to_vec() }
+    translated(key)
+}
+
+fn Game.is_named(g: Game, p: mctile.Pos) -> bool { g.level.w.tiles.get(p) is .Some(e) && e.name().is_some() }
+
+/// `getMenuProvider`: the menu of the block here; none where nothing opens.
+fn Game.behind(g: Game, p: mcblock.Pos) -> Option<Behind> {
+    let s = mcblock.at(g.level, p)
+    let at = tile_pos(p)
+    let station: Option<(mcitem.MenuKind, str)> = match g.level.b.kind(s) {
+        mcblock.K_CRAFTING_TABLE => .Some((.Crafting, "container.crafting")),
+        mcblock.K_ANVIL => .Some((.Anvil, "container.repair")),
+        mcblock.K_GRINDSTONE => .Some((.Grindstone, "container.grindstone_title")),
+        mcblock.K_LOOM => .Some((.Loom, "container.loom")),
+        mcblock.K_SMITHING_TABLE => .Some((.Smithing, "container.upgrade")),
+        mcblock.K_STONECUTTER => .Some((.Stonecutter, "container.stonecutter")),
+        mcblock.K_CARTOGRAPHY_TABLE => .Some((.Cartography, "container.cartography_table")),
+        _ => .None,
+    }
+    if move station is .Some(x) { return .Some(Behind { kind: x.0, title: translated(x.1), first: at, second: .None, ender: false }) }
+    let .Some(e) = g.level.w.tiles.get(at) else { return .None }
+    let kind = e.kind
+    let (menu, key): (mcitem.MenuKind, str) = match kind {
+        .Chest | .TrappedChest => {
+            let other = mcblock.chest_partner_at(g.level, s, p)
+            if mcblock.chest_blocked(g.level, s, p) { return .None }
+            if other is .Some(q) {
+                // The right half comes first.
+                let (one, two) = if g.level.b.ix(s, mcblock.P_TYPE) == 2 { (at, tile_pos(q)) } else { (tile_pos(q), at) }
+                let title = if g.is_named(one) || !g.is_named(two) { g.tile_title(one, "container.chestDouble") } else { g.tile_title(two, "container.chestDouble") }
+                return .Some(Behind { kind: .Chest(6), title, first: one, second: .Some(two), ender: false })
+            }
+            (.Chest(3), "container.chest")
+        },
+        .Barrel => (.Chest(3), "container.barrel"),
+        .ShulkerBox => (.ShulkerBox, "container.shulkerBox"),
+        .EnderChest => return .Some(Behind { kind: .Chest(3), title: translated("container.enderchest"), first: at, second: .None, ender: true }),
+        .Dispenser => (.Dispenser, "container.dispenser"),
+        .Dropper => (.Dispenser, "container.dropper"),
+        .Hopper => (.Hopper, "container.hopper"),
+        .Furnace => (.Furnace, "container.furnace"),
+        .BlastFurnace => (.BlastFurnace, "container.blast_furnace"),
+        .Smoker => (.Smoker, "container.smoker"),
+        .BrewingStand => (.BrewingStand, "container.brewing"),
+        .Beacon => (.Beacon, "container.beacon"),
+        .Crafter => (.Crafter, "container.crafter"),
+        .Jukebox => (.Jukebox, "container.jukebox"),
+        .EnchantingTable => (.Enchantment, "container.enchant"),
+        .Lectern => {
+            if !g.level.b.flag(s, mcblock.P_HAS_BOOK) { return .None }
+            (.Lectern, "container.lectern")
+        },
+        _ => return .None,
+    }
+    .Some(Behind { kind: menu, title: g.tile_title(at, key), first: at, second: .None, ender: false })
+}
+
+/// What a click with an empty hand opens. Whether it did does not matter to the arm that swings.
+fn Game.open_block(mut g: Game, i: u64, p: mcblock.Pos) {
+    let .Some(b) = g.behind(p) else { return }
+    if b.kind is .ShulkerBox && !g.lid_has_room(p) { return }
+    g.open_menu(i, b)
+}
+
+/// `ShulkerBoxBlock.canOpen`: the lid needs half a block of room, unless it is up already.
+fn Game.lid_has_room(g: Game, p: mcblock.Pos) -> bool {
+    if g.level.w.tiles.get(tile_pos(p)) is .Some(e) && e.data is .Shulker(x) && (x.view().progress > 0.0f32 || x.view().viewers > 0) { return true }
+    let dir = g.level.b.dir(mcblock.at(g.level, p), mcblock.P_FACING)
+    let q = p.at(dir)
+    let (dx, dy, dz) = (mcblock.step_x(dir).to_f64() * 0.5, mcblock.step_y(dir).to_f64() * 0.5, mcblock.step_z(dir).to_f64() * 0.5)
+    // The half of the next block that touches this one.
+    let (x, y, z) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64())
+    let small = 0.000001
+    let box = mcphys.Aabb {
+        min_x: x + (if dx < 0.0 { 0.5 } else { 0.0 }) + small, min_y: y + (if dy < 0.0 { 0.5 } else { 0.0 }) + small, min_z: z + (if dz < 0.0 { 0.5 } else { 0.0 }) + small,
+        max_x: x + (if dx > 0.0 { 0.5 } else { 1.0 }) - small, max_y: y + (if dy > 0.0 { 0.5 } else { 1.0 }) - small, max_z: z + (if dz > 0.0 { 0.5 } else { 1.0 }) - small,
+    }
+    !mcphys.has_collider(g.level.w.states.shapes, g.level.w, box, mcphys.Mover.empty())
+}
+
+/// `canOpen`: a spectator must not be the one who rolls a loot table, and a lock wants its key.
+fn Game.may_open(mut g: Game, i: u64, b: Behind) -> bool {
+    if b.ender { return true }
+    let watching = g.players[i].is_spectator()
+    for half in [Option<mctile.Pos>.Some(b.first), b.second] {
+        let .Some(p) = half else { continue }
+        let .Some(e) = g.level.w.tiles.get(p) else { continue }
+        let unrolled = e.loot().is_some()
+        if watching && unrolled {
+            g.players[i].overlay_plain("container.spectatorCantOpen")
+            return false
+        }
+        let shut: Option<mcslot.RawNbt> = if watching { .None } else if e.lock() is .Some(l) && l.len() > 2 { .Some(l.to_owned()) } else { .None }
+        if shut is .Some(l) && !g.fits_lock(i, l) {
+            let title = mctext.Component.from_nbt_bytes(b.title) catch { mctext.Error { .. } => mctext.Component.empty() }
+            let text = mctext.Component.translatable("container.isLocked", [title])
+            g.players[i].tell(text.to_nbt_bytes() catch { mctext.Error { .. } => return false }, true)
+            let at = b.first.middle()
+            let there = if b.second is .Some(q) { let m = q.middle(); mctile.Vec3 { x: (at.x + m.x) / 2.0, y: at.y, z: (at.z + m.z) / 2.0 } } else { at }
+            g.sound_at(there, "minecraft:block.chest.locked", 1.0f32, 1.0f32)
+            return false
+        }
+    }
+    true
+}
+
+/// `LockCode.canUnlock`: whether what the player holds passes the lock's item predicate.
+fn Game.fits_lock(g: Game, i: u64, lock: mcslot.RawNbt) -> bool {
+    let t = mcnbt.read_network(lock.bytes()) catch { _ => return false }
+    let raw = std.bytes.Bytes.new()
+    write_json(t, mut raw)
+    let v = std.json.decode_value_bytes(raw.view_of(), 64) catch { _ => return false }
+    let book = mcitem.RuleBook.new()
+    let wanted = book.read_item_test(g.data, v)
+    mcitem.ItemTest.holds(wanted, g.data, g.item_rules, g.players[i].items.cells[g.players[i].cell_of(0)])
+}
+
+/// A tag as the JSON a data pack would have.
+fn write_json(t: mcnbt.Tag, mut out: std.bytes.Bytes) {
+    match t {
+        .Byte(v) => out.push_str("$v"), .Short(v) => out.push_str("$v"), .Int(v) => out.push_str("$v"), .Long(v) => out.push_str("$v"),
+        .Float(v) => out.push_str("$v"), .Double(v) => out.push_str("$v"),
+        .String(v) => write_quoted(v, mut out),
+        .List(l) => {
+            out.push_str("[")
+            for k in 0..l.len() {
+                if k > 0 { out.push_str(",") }
+                write_json(l[k], mut out)
+            }
+            out.push_str("]")
+        },
+        .Compound(c) => {
+            out.push_str("{")
+            for k in 0..c.len() {
+                if k > 0 { out.push_str(",") }
+                write_quoted(c.entries()[k].key, mut out)
+                out.push_str(":")
+                write_json(c.entries()[k].value, mut out)
+            }
+            out.push_str("}")
+        },
+        _ => out.push_str("[]"),
+    }
+}
+
+fn write_quoted(s: str, mut out: std.bytes.Bytes) {
+    out.push_str("\"")
+    for c in s.chars() {
+        // A quote, a backslash or something that cannot be seen.
+        if c == 34 || c == 92 || c < 32 { out.push_str("\\u00${"0123456789abcdef"[(c / 16).to_u64()..(c / 16 + 1).to_u64()]}${"0123456789abcdef"[(c % 16).to_u64()..(c % 16 + 1).to_u64()]}") } else { out.push_str(one_char(c)) }
+    }
+    out.push_str("\"")
+}
+
+fn one_char(c: u32) -> str {
+    let s = std.text.with_capacity(4)
+    s.push_scalar(c)
+    s
+}
+
+/// `openMenu`.
+fn Game.open_menu(mut g: Game, i: u64, b: Behind) {
+    if g.players[i].window.own is .Some(_) { g.close_menu(i, true, false) }
+    g.players[i].window.count = g.players[i].window.count % 100 + 1
+    if !g.may_open(i, b) { return }
+    let id = g.players[i].window.count
+    let who = g.players[i].entity.to_u32().to_u64()
+    for half in [Option<mctile.Pos>.Some(b.first), b.second] {
+        let .Some(p) = half else { continue }
+        if b.kind.world_backed() && !b.ender { let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.unpack_loot(mut s, mut spare, p, .Some(who)) }) }
+    }
+    let menu = mcitem.Menu.new(b.kind, id)
+    g.players[i].window.own = .Some(std.mem.replace(mut g.players[i].menu, menu))
+    g.players[i].window.first = .Some(b.first)
+    g.players[i].window.second = b.second
+    g.players[i].window.block = g.level.b.block(mcblock.at(g.level, block_at(b.first)))
+    g.players[i].window.gone = false
+    g.players[i].window.ender_open = b.ender
+    g.count_opener(i, true)
+    let type_id = b.kind.type_id() ?? 0
+    g.players[i].out.begin(mcplay.ID_OPEN_SCREEN)
+    mcplay.encode_open_screen(mut g.players[i].out.bytes, id, type_id, b.title)
+    g.players[i].out.finish()
+    g.fill_menu(i)
+    g.players[i].items.limited_crafting = g.level.w.rules.on(GR_LIMITED_CRAFTING)
+    g.players[i].menu.open(g.data, g.item_rules, mut g.players[i].items)
+    g.send_menu(i)
+}
+
+/// `startOpen` and `stopOpen`; spectators do not count.
+fn Game.count_opener(mut g: Game, i: u64, opens: bool) {
+    if g.players[i].is_spectator() { return }
+    let .Some(p) = g.players[i].window.first else { return }
+    let who = g.players[i].entity.to_u32().to_u64()
+    let reach = if g.players[i].is_creative() { 5.0 } else { 4.5 }
+    // `stopOpen` forgets who it was once the block is gone.
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.open_container(mut s, d, mut spare, p, who, reach, opens) })
+}
+
+/// `doCloseContainer`, or `closeContainer` when the client is to be told. The player's own inventory is open again.
+/// `gone`: the player is dead or on the way out, and what they held falls to the ground.
+pub fn Game.close_menu(mut g: Game, i: u64, tell: bool, gone: bool) {
+    let own = std.mem.replace(mut g.players[i].window.own, Option.None)
+    let .Some(m) = move own else {
+        g.players[i].menu.close(g.item_rules, mut g.players[i].items, gone)
+        g.send_menu(i)
+        return
+    }
+    if tell {
+        g.players[i].out.begin(mcplay.ID_CONTAINER_CLOSE)
+        mcplay.encode_container_close(mut g.players[i].out.bytes, g.players[i].menu.id)
+        g.players[i].out.finish()
+    }
+    if !g.players[i].window.gone { g.fill_menu(i) }
+    g.players[i].menu.close(g.item_rules, mut g.players[i].items, gone)
+    g.store_menu(i)
+    g.send_menu(i)
+    g.count_opener(i, false)
+    let old = std.mem.replace(mut g.players[i].menu, m)
+    g.players[i].menu.adopt(old)
+    g.players[i].window.first = .None
+    g.players[i].window.second = .None
+    g.players[i].window.ender_open = false
+    g.players[i].window.gone = false
+}
+
+/// `Player.remove`: what the player has in menus and on the cursor falls to the ground.
+pub fn Game.leave_menus(mut g: Game, i: u64) {
+    g.shut_menus()
+    if g.players[i].window.own is .Some(_) { g.close_menu(i, false, true) }
+    g.close_menu(i, false, true)
+}
+
+/// Lets the player's own inventory be the menu for a while, whichever is open; the second call undoes it.
+pub fn Game.turn_menus(mut g: Game, i: u64) {
+    if move std.mem.replace(mut g.players[i].window.own, Option.None) is .Some(m) { g.players[i].window.own = .Some(std.mem.replace(mut g.players[i].menu, m)) }
+}
+
+/// A mob effect as beacons count them: its id and one, 0 for none.
+fn effect_number(e: Option<mcproto.EffectId>) -> i32 { if e is .Some(x) { x.id.wrapping_add(1) } else { 0 } }
+
+/// `stillValid` of the open menu.
+fn Game.menu_valid(g: Game, i: u64) -> bool {
+    if g.players[i].window.own is .None { return true }
+    if g.players[i].window.gone { return false }
+    let .Some(p) = g.players[i].window.first else { return false }
+    if !g.players[i].can_use(p, TOO_FAR) { return false }
+    if g.level.b.block(mcblock.at(g.level, block_at(p))) != g.players[i].window.block { return g.is_worn_anvil(i, p) }
+    if g.players[i].window.second is .Some(q) { if !g.players[i].can_use(q, TOO_FAR) || g.level.w.tiles.get(q) is .None { return false } }
+    if g.players[i].menu.kind.world_backed() && g.level.w.tiles.get(p) is .None { return false }
+    g.players[i].menu.still_valid()
+}
+
+/// An anvil may wear down under the menu: it stays an anvil.
+fn Game.is_worn_anvil(g: Game, i: u64, p: mctile.Pos) -> bool {
+    g.players[i].menu.kind is .Anvil && g.level.b.kind(mcblock.at(g.level, block_at(p))) == mcblock.K_ANVIL
+}
+
+/// Brings the block's stacks and numbers into the menu.
+fn Game.fill_menu(mut g: Game, i: u64) {
+    if g.players[i].window.own is .None { return }
+    if g.players[i].window.ender_open {
+        for k in 0u64..27 { if !mcitem.stacks_match(g.players[i].window.ender[k], g.players[i].menu.own[k]) { g.players[i].menu.own[k] = g.players[i].window.ender[k].clone() } }
+        return
+    }
+    let .Some(p) = g.players[i].window.first else { return }
+    if g.players[i].menu.kind is .Enchantment {
+        g.players[i].menu.bookcases = mcblock.bookcases_at(g.level, block_at(p))
+        return
+    }
+    if g.players[i].menu.kind.world_backed() {
+        let all = g.players[i].menu.own.len()
+        let half = if g.players[i].window.second is .Some(_) { all / 2 } else { all }
+        for k in 0..all {
+            let at = if k < half { p } else { g.players[i].window.second ?? p }
+            let slot = if k < half { k } else { k - half }
+            let .Some(e) = g.level.w.tiles.get(at) else { continue }
+            if e.item(slot) is .Some(s) {
+                if !mcitem.stacks_match(s, g.players[i].menu.own[k]) { g.players[i].menu.own[k] = s.to_owned() }
+            } else if !g.players[i].menu.own[k].is_empty() {
+                g.players[i].menu.own[k] = mcslot.ItemStack.empty()
+            }
+        }
+    }
+    if g.players[i].menu.data.is_empty() { return }
+    let .Some(e) = g.level.w.tiles.get(p) else { return }
+    match e.data {
+        .Furnace(x) => {
+            g.players[i].menu.data[0] = x.view().lit
+            g.players[i].menu.data[1] = x.view().lit_total
+            g.players[i].menu.data[2] = x.view().spent
+            g.players[i].menu.data[3] = x.view().total
+        },
+        .Brewing(x) => {
+            g.players[i].menu.data[0] = x.view().time
+            g.players[i].menu.data[1] = x.view().fuel
+            g.players[i].menu.data[2] = x.view().total
+            g.players[i].menu.data[3] = x.view().fuel_total
+        },
+        .Beacon(x) => {
+            g.players[i].menu.data[0] = x.view().levels
+            g.players[i].menu.data[1] = (x.view().primary ?? -1) + 1
+            g.players[i].menu.data[2] = (x.view().secondary ?? -1) + 1
+        },
+        .Crafter(x) => {
+            for k in 0u64..9 { g.players[i].menu.data[k] = ((x.view().disabled >> k.to_u16()) & 1).to_i32() }
+            g.players[i].menu.data[9] = x.view().triggered
+        },
+        .Lectern(x) => g.players[i].menu.data[0] = x.view().page,
+        .Jukebox(x) => g.players[i].menu.data[0] = x.view().playlist ?? -1,
+        _ => if e.kind == .Jukebox { g.players[i].menu.data[0] = -1 },
+    }
+}
+
+/// Puts what the menu changed into the block.
+fn Game.store_menu(mut g: Game, i: u64) {
+    if !g.players[i].menu.own_changed { return }
+    g.players[i].menu.own_changed = false
+    if g.players[i].window.own is .None || g.players[i].window.gone { return }
+    if g.players[i].window.ender_open {
+        for k in 0u64..27 { if !mcitem.stacks_match(g.players[i].window.ender[k], g.players[i].menu.own[k]) { g.players[i].window.ender[k] = g.players[i].menu.own[k].clone() } }
+        return
+    }
+    if !g.players[i].menu.kind.world_backed() { return }
+    let .Some(p) = g.players[i].window.first else { return }
+    let all = g.players[i].menu.own.len()
+    let half = if g.players[i].window.second is .Some(_) { all / 2 } else { all }
+    for part in 0u64..2 {
+        let .Some(at) = (if part == 0 { Option<mctile.Pos>.Some(p) } else { g.players[i].window.second }) else { continue }
+        let new: Vec<(u64, mcslot.ItemStack)> = []
+        for slot in 0..half {
+            let mine = g.players[i].menu.own[part * half + slot]
+            let same = if g.level.w.tiles.get(at) is .Some(e) { if e.item(slot) is .Some(s) { mcitem.stacks_match(s, mine) } else { mine.is_empty() } } else { true }
+            if !same { new.push((slot, mine.clone())) }
+        }
+        if new.is_empty() { continue }
+        let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare =>
+            for (slot, stack) in new { let _ = mctile.set_slot(mut s, d, mut spare, at, slot, stack.clone()) }
+            mctile.mark_changed(mut s, mut spare, at)
+        })
+    }
+}
+
+/// The block entity here is another one now or gone: menus that look into the old one must close.
+pub fn Game.shut_menus(mut g: Game) {
+    if g.level.w.work.lost.is_empty() { return }
+    let lost = std.mem.take(mut g.level.w.work.lost)
+    for p in mut g.players {
+        if p.dim != g.dim || p.window.own is .None { continue }
+        for q in lost { if p.window.first == .Some(q) || p.window.second == .Some(q) { p.window.gone = true } }
+    }
+}
+
+/// Before a client's wish is carried out in a menu: whether it is about the menu that is open, and may be.
+fn Game.menu_ready(mut g: Game, i: u64) -> bool {
+    g.shut_menus()
+    if !g.menu_valid(i) { return false }
+    g.fill_menu(i)
+    true
+}
+
+/// After it: the block gets what changed, and the client hears the rest.
+fn Game.menu_done(mut g: Game, i: u64) {
+    g.store_menu(i)
+    g.send_menu(i)
+}
+
+/// `handleContainerButtonClick`.
+pub fn Game.take_menu_button(mut g: Game, i: u64, b: mcproto.ServerboundContainerButtonClick) {
+    if b.container_id != g.players[i].menu.id || g.players[i].is_spectator() || !g.menu_ready(i) { return }
+    g.players[i].menu.press(g.data, g.item_rules, mut g.players[i].items, b.button_id)
+    g.menu_done(i)
+}
+
+/// `handleRenameItem`.
+pub fn Game.take_rename(mut g: Game, i: u64, name: str) {
+    if !(g.players[i].menu.kind is .Anvil) || !g.menu_ready(i) { return }
+    g.players[i].menu.set_name(g.data, g.item_rules, mut g.players[i].items, name)
+    g.menu_done(i)
+}
+
+/// `handleSetBeaconPacket`.
+pub fn Game.take_beacon(mut g: Game, w: Wires, i: u64, primary: i32, secondary: i32) {
+    if !(g.players[i].menu.kind is .Beacon) || !g.menu_ready(i) { return }
+    if !g.players[i].menu.set_beacon(g.data, mut g.players[i].items, primary, secondary) {
+        g.drop_player(w, i, "multiplayer.disconnect.generic")
+        return
+    }
+    g.menu_done(i)
+}
+
+/// `handleContainerSlotStateChanged`.
+pub fn Game.take_slot_state(mut g: Game, i: u64, s: mcproto.ServerboundContainerSlotStateChanged) {
+    if g.players[i].is_spectator() || s.container_id != g.players[i].menu.id || !(g.players[i].menu.kind is .Crafter) { return }
+    let .Some(p) = g.players[i].window.first else { return }
+    g.shut_menus()
+    if g.players[i].window.gone { return }
+    g.fill_menu(i)
+    g.players[i].menu.set_crafter_slot(s.slot_id, s.new_state)
+    let disabled: u16 = 0
+    for k in 0u64..9 { if g.players[i].menu.data[k] == 1 { disabled |= 1u16 << k.to_u16() } }
+    let _ = g.level.w.tiles.edit(p, { mut e =>
+        let (ticks, triggered, before): (i32, i32, u16) = if e.data is .Crafter(x) { (x.view().ticks, x.view().triggered, x.view().disabled) } else { (0, 0, 0) }
+        if before != disabled { e.data = .Crafter(Box.new(mctile.Crafter { ticks, disabled, triggered })) }
+    })
+    let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.mark_changed(mut s, mut spare, p) })
+}
+
+/// What a menu did beside moving stacks.
+fn Game.menu_event(mut g: Game, i: u64, o: mcitem.MenuOut) {
+    let at = g.players[i].window.first
+    let p = block_at(at ?? mctile.Pos { x: 0, y: 0, z: 0 })
+    match o {
+        .Drop { stack, thrown } => { let _ = g.throw_out(i, stack, thrown) },
+        .RecipeUsed { recipe } => { let _ = g.unlock_recipes(i, [recipe]) },
+        // A recipe that a reload took away while the menu was open.
+        .GoneRecipeUsed { name, special } => {
+            if g.item_rules.recipes.find_name(name) is .Some(r) {
+                let _ = g.unlock_recipes(i, [r])
+            } else if !special {
+                let _ = g.players[i].items.book.unlock_gone(name)
+            }
+        },
+        .FurnaceTaken => {
+            let here = mctile.Vec3 { x: g.players[i].at.x, y: g.players[i].at.y, z: g.players[i].at.z }
+            let .Some(q) = at else { return }
+            let names = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.take_experience(mut s, mut spare, q, here) }) ?? []
+            let known: Vec<u32> = []
+            for n in names { if g.item_rules.recipes.find_name(n) is .Some(r) { known.push(r) } }
+            let _ = g.unlock_recipes(i, known)
+        },
+        .AnvilUsed { damage } => {
+            if !damage {
+                g.event_at(1030, p, 0)
+            } else if mcblock.wear_anvil(mut g.level, p) {
+                g.event_at(1030, p, 0)
+            } else {
+                g.event_at(1029, p, 0)
+            }
+        },
+        .SmithingUsed => g.event_at(1044, p, 0),
+        .GrindstoneUsed { experience } => {
+            if experience > 0 {
+                // `ceil(amount / 2)`, and up to as much again.
+                let half = (experience + 1) / 2
+                let amount = half + mcblock.next_int(mut g.level.w, half)
+                g.level.w.pay(tile_pos(p).middle(), amount)
+            }
+            g.event_at(1042, p, 0)
+        },
+        .ResultTaken => {
+            if g.players[i].window.heard == g.time { return }
+            g.players[i].window.heard = g.time
+            let name = match g.players[i].menu.kind { .Loom => "ui.loom.take_result", .Stonecutter => "ui.stonecutter.take_result", _ => "ui.cartography_table.take_result" }
+            mcblock.World.sound(mut g.level.w, p, name, 1.0f32, 1.0f32)
+        },
+        .Enchanted { .. } => {
+            let pitch = mcblock.next_float(mut g.level.w) * 0.1f32 + 0.9f32
+            mcblock.World.sound(mut g.level.w, p, "block.enchantment_table.use", 1.0f32, pitch)
+        },
+        .PageTurned { page } => {
+            let .Some(q) = at else { return }
+            let turned = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.turn_page(mut s, mut spare, q, page) }) ?? false
+            if turned { mcblock.lectern_page_turned(mut g.level, p) }
+        },
+        .BookTaken => {
+            let .Some(q) = at else { return }
+            let _ = g.level.w.tiles.take_book(q)
+            mcblock.lectern_book_changed(mut g.level, p, false)
+        },
+        .BeaconSet { primary, secondary } => {
+            let .Some(q) = at else { return }
+            let beam: bool = false
+            let _ = g.level.w.tiles.edit(q, { mut e =>
+                if e.data is .Beacon(x) {
+                    beam = x.view().beam
+                    let new = mctile.Beacon {
+                        primary: if primary > 0 { .Some(primary - 1) } else { .None }, secondary: if secondary > 0 { .Some(secondary - 1) } else { .None },
+                        levels: x.view().levels, beam: x.view().beam, looked: x.view().looked, clear: x.view().clear,
+                    }
+                    e.data = .Beacon(Box.new(new))
+                }
+            })
+            // Each of the two is set by itself.
+            if beam { mcblock.World.sound(mut g.level.w, p, "block.beacon.power_select", 1.0f32, 1.0f32) }
+            let _ = with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.mark_changed(mut s, mut spare, q) })
+        },
+        .Bundle { sound } => {
+            let name = match sound { .Insert => "item.bundle.insert", .InsertFail => "item.bundle.insert_fail", .RemoveOne => "item.bundle.remove_one" }
+            let pitch = if sound is .InsertFail { 1.0f32 } else { 0.8f32 + mcblock.next_float(mut g.level.w) * 0.4f32 }
+            g.sound_by(i, name, if sound is .InsertFail { 1.0f32 } else { 0.8f32 }, pitch)
+        },
+        // Statistics, advancements, maps and trades come with their packages.
+        _ => {},
+    }
+}
+
+/// `ServerPlayer.drop`: thrown from the hand, with the hand's own reach.
+pub fn Game.throw_out(mut g: Game, i: u64, stack: mcslot.ItemStack, thrown: bool) -> mcentity.Handle {
+    if stack.is_empty() { return mcentity.NO_HANDLE }
+    let (x, y, z) = g.players[i].eye()
+    let h = g.level.w.life.drop(x, y - 0.3f32.to_f64(), z, stack)
+    let .Some(k) = g.level.w.life.es.slot(h) else { return h }
+    let (yaw, pitch) = (g.players[i].at.yaw, g.players[i].at.pitch)
+    let look = mcphys.view_vector_sin_cos(g.sines, pitch, yaw)
+    let turn = mcblock.next_float(mut g.level.w) * 6.2831855f32
+    let push = (0.02f32 * mcblock.next_float(mut g.level.w)).to_f64()
+    let up = mcblock.next_float(mut g.level.w)
+    let down = mcblock.next_float(mut g.level.w)
+    g.level.w.life.es.hot[k].vx = look.x * 0.3 + mcphys.jvm_cos(turn.to_f64()) * push
+    g.level.w.life.es.hot[k].vy = look.y * 0.3 + 0.1 + ((up - down) * 0.1f32).to_f64()
+    g.level.w.life.es.hot[k].vz = look.z * 0.3 + mcphys.jvm_sin(turn.to_f64()) * push
+    g.level.w.life.es.cold[k].simple.delay = 40
+    if thrown { g.level.w.life.es.cold[k].simple.owner = g.players[i].body }
+    h
+}
+
+/// `Player.playSound`: everybody else hears it, the client itself knows.
+fn Game.sound_by(mut g: Game, i: u64, name: str, volume: f32, pitch: f32) {
+    let at = g.players[i].at
+    let seed = g.level.w.next_sound_seed()
+    g.level.w.effects.push(.Sound { x: at.x, y: at.y, z: at.z, source: 7, name: name.clone(), volume, pitch, except: g.players[i].conn, seed })
+}

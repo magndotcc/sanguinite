@@ -1,0 +1,397 @@
+// `NaturalSpawner`: mobs that appear by themselves around players, held back by caps and charges, and the animals
+// a new chunk comes with. Every draw is vanilla's, in vanilla's order.
+namespace mcspawn
+
+/// What natural spawning asks of the server beyond `Place`.
+pub trait Nature {
+    /// The `natural_mob_spawns` environment attribute.
+    fn mob_spawns(s: Self, x: i32, y: i32, z: i32) -> view mcenv.SpawnSettings
+
+    /// The mobs a structure here puts in the biome's place, the first of vanilla's `getAllStructuresAt` that names the category.
+    fn structure_mobs(s: Self, category: u8, x: i32, y: i32, z: i32) -> Option<view mcenv.SpawnList> { return .None }
+
+    /// Whether the whole box of a nether fortress holds the block (`getStructureAt`).
+    fn in_fortress(s: Self, x: i32, y: i32, z: i32) -> bool { return false }
+
+    /// Whether a chunk is loaded in full: mobs in others don't count.
+    fn chunk_full(s: Self, cx: i32, cz: i32) -> bool { return true }
+
+    /// `canSpawnEntitiesInChunk`: entities tick there and the border holds it.
+    fn chunk_spawns(s: Self, cx: i32, cz: i32) -> bool { return true }
+
+    /// The world's spawn, when it is in this dimension.
+    fn world_spawn(s: Self) -> Option<(i32, i32, i32)> { return .None }
+
+    /// The `creature_world_gen_spawn_probability` environment attribute.
+    fn creature_chance(s: Self, x: i32, y: i32, z: i32) -> f32 { return 0.1f32 }
+
+    /// Whether the dimension has a ceiling.
+    fn has_ceiling(s: Self) -> bool { return false }
+}
+
+/// `MobCategory.getMaxInstancesPerChunk`, by category.
+pub const MOST: [i32; 8] = [70, 10, 15, 5, 5, 5, 20, -1]
+
+@derive(Copy)
+struct Charge {
+    x: i32
+    y: i32
+    z: i32
+    amount: f64
+}
+
+/// The mobs near a player, by category.
+struct Nearby {
+    x: f64
+    z: f64
+    counts: [i32; 8]
+}
+
+/// `SpawnState`: what is counted at the start of a tick and grows with each mob. Keep one for each level and `start` it anew.
+pub struct SpawnState {
+    /// How many chunks are near players (`getNaturalSpawnChunkCount`).
+    chunks: i32 = 0
+    pub counts: [i32; 8] = [0; 8]
+    charges: Vec<Charge> = []
+    players: Vec<Nearby> = []
+    last: (i32, i32, i32)
+    last_type: i32 = -1
+    last_charge: f64 = 0.0
+}
+
+/// An empty state.
+pub fn SpawnState.new() -> SpawnState { return SpawnState { last: (0, 0, 0) } }
+
+/// Whether a mob may never go away by itself, which is why it doesn't count: `isPersistenceRequired` or `requiresCustomPersistence`.
+fn stays<W: mcentity.World>(es: mcentity.Entities, w: W, i: u64) -> bool {
+    if es.cold[i].mob.persistent || es.slot(es.hot[i].vehicle).is_some() || w.leashed(es.hot[i].entity_id) { return true }
+    let t = es.hot[i].type_id
+    if t == mcentity.TYPE_ENDERMAN { return es.cold[i].data.int(16) != 0 }
+    if mcentity.is_raider(t) { return es.cold[i].mob.raiding.raid != 0 }
+    if t == mcentity.TYPE_SULFUR_CUBE && !es.cold[i].living.equipment[mcentity.SLOT_BODY].empty() { return true }
+    return (t == mcentity.TYPE_NAUTILUS || t == mcentity.TYPE_ZOMBIE_NAUTILUS) && es.cold[i].mob.tame
+}
+
+/// `createState`: counts the mobs of the level. `chunks` is how many chunks are near players.
+pub fn SpawnState.start<W: mcentity.World + Place + Nature>(mut st: SpawnState, es: mcentity.Entities, w: W, chunks: i32) {
+    st.chunks = chunks
+    st.counts = [0; 8]
+    st.charges.clear()
+    st.players.clear()
+    st.last_type = -1
+    for h in es.players {
+        let i = h.slot.to_u64()
+        if !es.cold[i].living.spectator { st.players.push(Nearby { x: es.hot[i].x, z: es.hot[i].z, counts: [0; 8] }) }
+    }
+    for h in es.order {
+        let .Some(i) = es.slot(h) else { continue }
+        let t = es.hot[i].type_id
+        let category = w.book().kind(t).category
+        if category == mcenv.MISC || mcentity.is_mob(t) && stays(es, w, i) { continue }
+        let (x, y, z) = mcentity.block_pos(es, i)
+        if !w.chunk_full(x >> 4, z >> 4) { continue }
+        if w.mob_spawns(x, y, z).cost(t) is .Some(c) { st.charge(x, y, z, c.charge) }
+        st.count(category, x >> 4, z >> 4)
+    }
+}
+
+fn SpawnState.charge(mut st: SpawnState, x: i32, y: i32, z: i32, amount: f64) { if amount != 0.0 { st.charges.push(Charge { x, y, z, amount }) } }
+
+fn SpawnState.count(mut st: SpawnState, category: u8, cx: i32, cz: i32) {
+    st.counts[category.to_u64()] += 1
+    for k in 0..st.players.len() { if near_chunk(st.players[k].x, st.players[k].z, cx, cz) { st.players[k].counts[category.to_u64()] += 1 } }
+}
+
+/// `playerIsCloseEnoughForSpawning`: within 128 blocks of the chunk's middle.
+pub fn near_chunk(x: f64, z: f64, cx: i32, cz: i32) -> bool {
+    let dx = (cx * 16 + 8).to_f64() - x
+    let dz = (cz * 16 + 8).to_f64() - z
+    return dx * dx + dz * dz < 16384.0
+}
+
+/// `getFilteredSpawningCategories`: what may still spawn in this level, in vanilla's order. Only monsters are
+/// unfriendly, and only animals stay, which spawn every 400 ticks.
+pub fn SpawnState.wanted(st: SpawnState, enemies: bool, lasting: bool, mut out: Vec<u8>) {
+    out.clear()
+    for c in 0u8..7 {
+        if c == mcenv.MONSTER && !enemies || c == mcenv.CREATURE && !lasting { continue }
+        if st.counts[c.to_u64()] < MOST[c.to_u64()] * st.chunks / 289 { out.push(c) }
+    }
+}
+
+/// `canSpawnForCategoryLocal`: a player near the chunk has too few of a category.
+fn SpawnState.short_of(st: SpawnState, category: u8, cx: i32, cz: i32) -> bool {
+    let c = category.to_u64()
+    for k in 0..st.players.len() { if st.players[k].counts[c] < MOST[c] && near_chunk(st.players[k].x, st.players[k].z, cx, cz) { return true } }
+    return false
+}
+
+/// `SpawnState.canSpawn`: the charges leave room for one more.
+fn SpawnState.bears<W: Nature>(mut st: SpawnState, w: W, t: u16, x: i32, y: i32, z: i32) -> bool {
+    st.last = (x, y, z)
+    st.last_type = t.to_i32()
+    st.last_charge = 0.0
+    let .Some(c) = w.mob_spawns(x, y, z).cost(t) else { return true }
+    st.last_charge = c.charge
+    if c.charge == 0.0 { return 0.0 <= c.energy_budget }
+    let sum = 0.0
+    for p in st.charges {
+        let dx = (p.x - x).to_f64()
+        let dy = (p.y - y).to_f64()
+        let dz = (p.z - z).to_f64()
+        let far = dx * dx + dy * dy + dz * dz
+        sum += if far == 0.0 { f64.INFINITY } else { p.amount / far.sqrt() }
+    }
+    return sum * c.charge <= c.energy_budget
+}
+
+/// `SpawnState.afterSpawn`.
+fn SpawnState.spawned<W: Nature>(mut st: SpawnState, w: W, t: u16, category: u8, x: i32, y: i32, z: i32) {
+    let amount = if st.last_type == t.to_i32() && st.last == (x, y, z) { st.last_charge } else if w.mob_spawns(x, y, z).cost(t) is .Some(c) { c.charge } else { 0.0 }
+    st.charge(x, y, z, amount)
+    st.count(category, x >> 4, z >> 4)
+}
+
+/// `spawnForChunk`: a try for each of the categories `SpawnState.wanted` gave.
+pub fn spawn_in_chunk<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(mut st: SpawnState, mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, cx: i32, cz: i32, categories: [u8]) {
+    for c in categories { if st.short_of(c, cx, cz) { spawn_category(mut st, mut es, mut w, mut env, c, cx, cz) } }
+}
+
+/// `spawnCategoryForChunk`.
+fn spawn_category<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(mut st: SpawnState, mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, category: u8, cx: i32, cz: i32) {
+    let x = cx * 16 + env.random.below(16)
+    let z = cz * 16 + env.random.below(16)
+    let low = w.world_min_y()
+    let y = env.random.inclusive(low, w.heightmap(mcentity.HEIGHTMAP_WORLD_SURFACE, x, z) + 1)
+    if y < low + 1 || w.book().conducts(state_at(w, x, y, z)) { return }
+    let cluster: i32 = 0
+    for _ in 0..3 { if !spawn_group(mut st, mut es, mut w, mut env, category, cx, cz, (x, y, z), mut cluster) { return } }
+}
+
+/// One of the three groups around a start; false when the cluster is full.
+priv fn spawn_group<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(mut st: SpawnState, mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, category: u8, cx: i32, cz: i32, start: (i32, i32, i32), mut cluster: i32) -> bool {
+    let (x, y, z) = start
+    let g = Group {}
+    let chosen: Option<mcenv.Spawner> = .None
+    let most = mcphys.ceil((env.random.next_float() * 4.0f32).to_f64())
+    let n: i32 = 0
+    while n < most {
+        n += 1
+        x += env.random.below(6)
+        x -= env.random.below(6)
+        z += env.random.below(6)
+        z -= env.random.below(6)
+        let mx = x.to_f64() + 0.5
+        let mz = z.to_f64() + 0.5
+        let far = player_distance(es, mx, y.to_f64(), mz)
+        if !right_distance(w, cx, cz, x, y, z, far) { continue }
+        if chosen is .None {
+            if category == mcenv.WATER_AMBIENT && w.book().biome_in(w.spawn_biome(x, y, z), BIOME_FEW_FISH) && env.random.next_float() < 0.98f32 { break }
+            let .Some(d) = draw(mobs_at(w, category, x, y, z), mut env.random) else { break }
+            chosen = .Some(d)
+            most = count_of(d, mut env.random)
+        }
+        let .Some(d) = chosen else { break }
+        if !place_agrees(mut es, w, mut env, category, d, x, y, z, far) || !st.bears(w, d.entity, x, y, z) { continue }
+        let from = es.order.len()
+        let h = mcentity.spawn_mob(mut es, mut w, mut env, d.entity, mx, y.to_f64(), mz)
+        let .Some(i) = es.slot(h) else { return false }
+        if !mcentity.is_mob(d.entity) {
+            take_back(mut es, h, from)
+            return false
+        }
+        let turn = env.random.next_float() * 360.0f32
+        es.hot[i].y_rot = turn
+        es.hot[i].x_rot = 0.0f32
+        if far > gone_beyond(category_of(w, d.entity)) && goes_away(es, w, i, far) || !mob_agrees(mut es, w, mut env, i) {
+            take_back(mut es, h, from)
+            continue
+        }
+        add_mob(mut es, mut w, mut env, i, from, NATURAL, mut g)
+        cluster += 1
+        let (bx, by, bz) = mcentity.block_pos(es, i)
+        st.spawned(w, d.entity, category_of(w, d.entity), bx, by, bz)
+        if cluster >= mcentity.KIND_CLUSTER[d.entity.to_u64()] { return false }
+        if g.alone { break }
+    }
+    return true
+}
+
+fn category_of<W: Place>(w: W, t: u16) -> u8 { return w.book().kind(t).category }
+
+/// Settles a new mob and puts it and those that came with it into vanilla's order.
+fn add_mob<W: mcentity.World + mcphys.BlockAccess + Place>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, from: u64, reason: u8, mut g: Group) {
+    let (x, y, z) = mcentity.block_pos(es, i)
+    let special = w.special_difficulty(x, y, z)
+    let added: Vec<mcentity.Handle> = []
+    finalize(mut es, mut w, mut env, i, reason, special, mut g, mut added)
+    settle_in(mut es, i, from, mut added)
+}
+
+/// A mob that was made only to be asked never was in the world.
+fn take_back(mut es: mcentity.Entities, h: mcentity.Handle, from: u64) {
+    let _ = es.remove(h)
+    es.order.truncate(from)
+}
+
+/// The square of the distance to the nearest player who is no spectator; below 0 when there is none.
+fn player_distance(es: mcentity.Entities, x: f64, y: f64, z: f64) -> f64 {
+    let best: f64 = -1.0
+    for h in es.players {
+        let i = h.slot.to_u64()
+        if es.cold[i].living.spectator { continue }
+        let dx = es.hot[i].x - x
+        let dy = es.hot[i].y - y
+        let dz = es.hot[i].z - z
+        let far = dx * dx + dy * dy + dz * dz
+        if best < 0.0 || far < best { best = far }
+    }
+    return best
+}
+
+/// `isRightDistanceToPlayerAndSpawnPoint`.
+priv fn right_distance<W: Nature>(w: W, cx: i32, cz: i32, x: i32, y: i32, z: i32, far: f64) -> bool {
+    if far <= 576.0 { return false }
+    if w.world_spawn() is .Some((sx, sy, sz)) {
+        // From the middle of the spawn's block to the bottom of this one.
+        let dx = (sx - x).to_f64()
+        let dy = sy.to_f64() + 0.5 - y.to_f64()
+        let dz = (sz - z).to_f64()
+        if dx * dx + dy * dy + dz * dz < 576.0 { return false }
+    }
+    return x >> 4 == cx && z >> 4 == cz || w.chunk_spawns(x >> 4, z >> 4)
+}
+
+/// The square of `getDespawnDistance`.
+fn gone_beyond(category: u8) -> f64 { return if category == mcenv.WATER_AMBIENT { 4096.0 } else { 16384.0 } }
+
+/// `removeWhenFarAway` of a new mob.
+fn goes_away<W: mcentity.World>(es: mcentity.Entities, w: W, i: u64, far: f64) -> bool {
+    if w.brain_says(es, i, .GoesFarAway { far: far }) is .Some(b) { return b }
+    let t = es.hot[i].type_id
+    if t == mcentity.TYPE_OCELOT || t == mcentity.TYPE_CAT || t == mcentity.TYPE_CHICKEN { return false }
+    return t == mcentity.TYPE_ZOMBIE_VILLAGER || mcentity.is_raider(t) || mcentity.kind_has(t, mcentity.KIND_GOES_FAR_AWAY)
+}
+
+/// `mobsAt`: a fortress's own, those of another structure, or the biome's.
+fn mobs_at<W: mcentity.World + Place + Nature>(w: W, category: u8, x: i32, y: i32, z: i32) -> view mcenv.SpawnList from { w } {
+    if category == mcenv.MONSTER && block_in(w, x, y - 1, z, BLOCK_NETHER_BRICKS) && w.in_fortress(x, y, z) { return w.book().fortress_list() }
+    if w.structure_mobs(category, x, y, z) is .Some(l) { return l }
+    return w.mob_spawns(x, y, z).mobs(category)
+}
+
+/// `WeightedList.getRandom`: draws only from a list with something in it.
+fn draw(l: mcenv.SpawnList, mut r: mcentity.JavaRandom) -> Option<mcenv.Spawner> {
+    if l.total_weight <= 0 { return .None }
+    let at = r.below(l.total_weight)
+    for m in l.mobs {
+        at -= m.weight
+        if at < 0 { return .Some(m) }
+    }
+    return .None
+}
+
+fn count_of(d: mcenv.Spawner, mut r: mcentity.JavaRandom) -> i32 { return if d.drawn { r.inclusive(d.least, d.most) } else { d.least } }
+
+/// `isValidSpawnPostitionForType`.
+priv fn place_agrees<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(mut es: mcentity.Entities, w: W, mut env: mcentity.Env, category: u8, d: mcenv.Spawner, x: i32, y: i32, z: i32, far: f64) -> bool {
+    let t = d.entity
+    let own = category_of(w, t)
+    if own == mcenv.MISC || !w.book().kind(t).far && far > gone_beyond(own) || !w.book().kind(t).summon { return false }
+    let listed = false
+    for m in mobs_at(w, category, x, y, z).mobs { if m.entity == t && m.least == d.least && m.most == d.most && m.drawn == d.drawn { listed = true } }
+    if !listed || !place_fits(w, t, x, y, z) { return false }
+    let r = env.random
+    let allowed = rules_allow(es, w, mut r, t, NATURAL, x, y, z)
+    env.random = r
+    return allowed && room_for(mut es, w, mut env, t, x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, mcentity.NO_HANDLE)
+}
+
+/// `WorldgenRandom.setDecorationSeed`: the random source a chunk's first mobs are placed by.
+pub fn placing_random(seed: i64, cx: i32, cz: i32) -> mcentity.JavaRandom {
+    let r = mcentity.JavaRandom.of(seed)
+    let a = r.next_long() | 1
+    let b = r.next_long() | 1
+    return mcentity.JavaRandom.of((cx * 16).to_i64().wrapping_mul(a).wrapping_add((cz * 16).to_i64().wrapping_mul(b)) ^ seed)
+}
+
+/// `spawnMobsForChunkGeneration`: the animals of a new chunk. `r` places them, see `placing_random`; `env.random` answers
+/// the rest. Vanilla does this while it generates, when it is never night: `World.sky_darken` must be 0 meanwhile.
+pub fn populate<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, mut r: mcentity.JavaRandom, cx: i32, cz: i32) {
+    let x0 = cx * 16
+    let z0 = cz * 16
+    let top = w.world_max_y()
+    if w.mob_spawns(x0, top, z0).mobs(mcenv.CREATURE).mobs.is_empty() { return }
+    let chance = w.creature_chance(x0, top, z0)
+    while r.next_float() < chance {
+        let .Some(d) = draw(w.mob_spawns(x0, top, z0).mobs(mcenv.CREATURE), mut r) else { continue }
+        let count = count_of(d, mut r)
+        let g = Group {}
+        let x = x0 + r.below(16)
+        let z = z0 + r.below(16)
+        let first = (x, z)
+        for _ in 0..count {
+            let done = false
+            let tries: i32 = 0
+            while !done && tries < 4 {
+                tries += 1
+                let step = place_first(mut es, mut w, mut env, mut r, d.entity, x0, z0, x, z, mut g)
+                if step == REFUSED { continue }
+                done = step == PLACED
+                x += r.below(5)
+                x -= r.below(5)
+                z += r.below(5)
+                z -= r.below(5)
+                while x < x0 || x >= x0 + 16 || z < z0 || z >= z0 + 16 {
+                    x = first.0 + r.below(5)
+                    x -= r.below(5)
+                    z = first.1 + r.below(5)
+                    z -= r.below(5)
+                }
+            }
+        }
+    }
+}
+
+/// The place was wrong: the next try is elsewhere.
+priv const MISSED: u8 = 0
+/// Something was in the way or the rule said no: vanilla tries the same place again.
+priv const REFUSED: u8 = 1
+priv const PLACED: u8 = 2
+
+priv fn place_first<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, mut r: mcentity.JavaRandom, t: u16, x0: i32, z0: i32, x: i32, z: i32, mut g: Group) -> u8 {
+    let y = top_place(w, t, x, z)
+    if !w.book().kind(t).summon || !place_fits(w, t, x, y, z) { return MISSED }
+    let wide = w.book().kind(t).full_width
+    let fx = std.num.clamp(x.to_f64(), x0.to_f64() + wide.to_f64(), x0.to_f64() + 16.0 - wide.to_f64())
+    let fz = std.num.clamp(z.to_f64(), z0.to_f64() + wide.to_f64(), z0.to_f64() + 16.0 - wide.to_f64())
+    if !room_for(mut es, w, mut env, t, fx, y.to_f64(), fz, mcentity.NO_HANDLE) { return REFUSED }
+    let draws = env.random
+    let allowed = rules_allow(es, w, mut draws, t, CHUNK_GENERATION, mcphys.floor(fx), y, mcphys.floor(fz))
+    env.random = draws
+    if !allowed { return REFUSED }
+    let from = es.order.len()
+    let h = mcentity.spawn_mob(mut es, mut w, mut env, t, fx, y.to_f64(), fz)
+    let .Some(i) = es.slot(h) else { return REFUSED }
+    es.hot[i].y_rot = r.next_float() * 360.0f32
+    es.hot[i].x_rot = 0.0f32
+    if !mcentity.is_mob(t) || !mob_agrees(mut es, w, mut env, i) {
+        take_back(mut es, h, from)
+        return MISSED
+    }
+    add_mob(mut es, mut w, mut env, i, from, CHUNK_GENERATION, mut g)
+    return PLACED
+}
+
+/// `getTopNonCollidingPos`.
+priv fn top_place<W: mcentity.World + mcphys.BlockAccess + Place + Nature>(w: W, t: u16, x: i32, z: i32) -> i32 {
+    let y = w.heightmap(if w.book().kind(t).leaves { mcentity.HEIGHTMAP_MOTION_BLOCKING } else { mcentity.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES }, x, z) + 1
+    let low = w.world_min_y()
+    if w.has_ceiling() {
+        y -= 1
+        while y > low && !w.book().airy(state_at(w, x, y, z)) { y -= 1 }
+        y -= 1
+        while y > low && w.book().airy(state_at(w, x, y, z)) { y -= 1 }
+    }
+    return if w.book().kind(t).placement == ON_GROUND && w.book().walkable[state_at(w, x, y - 1, z).to_u64()] { y - 1 } else { y }
+}

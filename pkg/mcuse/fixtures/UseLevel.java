@@ -44,8 +44,35 @@ public class UseLevel extends RigLevel {
         put(net.minecraft.server.players.StoredUserList.class, "map", ops, new HashMap<>());
         put(net.minecraft.server.players.PlayerList.class, "ops", SERVER.getPlayerList(), ops);
         put(net.minecraft.server.players.PlayerList.class, "server", SERVER.getPlayerList(), SERVER);
+        var managers = allocate2(net.minecraft.server.ReloadableServerResources.class);
+        put(net.minecraft.server.ReloadableServerResources.class, "fullRegistryHolder", managers, LOOT);
+        put(net.minecraft.server.ReloadableServerResources.class, "recipes", managers, allocate2(NoRecipes.class));
+        var all = Class.forName("net.minecraft.server.MinecraftServer$ReloadableResources");
+        var maker = all.getDeclaredConstructors()[0];
+        maker.setAccessible(true);
+        put(net.minecraft.server.MinecraftServer.class, "resources", SERVER, maker.newInstance(null, managers));
         return to;
     }
+
+    /** Only the colours of a lamb of two like parents are looked up here, and two like dyes make nothing. */
+    static class NoRecipes extends net.minecraft.world.item.crafting.RecipeManager {
+        NoRecipes() { super(null); }
+        @Override public <I extends net.minecraft.world.item.crafting.RecipeInput, T extends net.minecraft.world.item.crafting.Recipe<I>> Optional<net.minecraft.world.item.crafting.RecipeHolder<T>> getRecipeFor(net.minecraft.world.item.crafting.RecipeType<T> type, I input, Level l) { return Optional.empty(); }
+    }
+
+    static final Loot LOOT = new Loot();
+    /** Loot is another package's: here every table gives the same two things, without a draw. */
+    static class Loot extends net.minecraft.server.ReloadableServerRegistries.Holder {
+        Loot() { super(null); }
+        @Override public net.minecraft.world.level.storage.loot.LootTable getLootTable(net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable> id) {
+            log("X " + id.identifier().getPath());
+            var table = net.minecraft.world.level.storage.loot.LootTable.lootTable();
+            for (int n = 0; n < 2; n++) table.withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(net.minecraft.world.item.Items.BRICK)));
+            return table.build();
+        }
+    }
+
+    @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return SERVER.getRecipeManager(); }
 
     static void copy(Class<?> of, Object from, Object to) throws Exception {
         for (Class<?> c = of; c != null; c = c.getSuperclass())
@@ -72,6 +99,7 @@ public class UseLevel extends RigLevel {
             case ClientboundSystemChatPacket s -> log("P " + to + " chat " + s.overlay());
             case ClientboundPlayerAbilitiesPacket s -> log("P " + to + " abilities");
             case ClientboundOpenScreenPacket s -> log("P " + to + " screen");
+            case ClientboundSetEntityLinkPacket s -> log("W " + s.getSourceId() + " led " + s.getDestId());
             case ClientboundMountScreenOpenPacket s -> log("P " + to + " mount " + s.getEntityId());
             case ClientboundSwingAnimationPacket s -> log("W " + to + " swing");
             case ClientboundAnimatePacket s -> log("W " + to + " animate " + s.getId() + " " + s.getAction());

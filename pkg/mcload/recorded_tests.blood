@@ -7,8 +7,16 @@ struct Score { cases: u64 = 0, steps: u64 = 0, good: u64 = 0, facts: u64 = 0, sh
 
 fn fixtures() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "." }
 
-fn test_places(datapacks: str) -> Places needs { std.sys.Env } {
-    Places { datapacks: datapacks.clone(), links: "$datapacks/no/allowed_symlinks.txt", data: "pkg/mcdata/testdata/bmc.dat", vanilla: "${fixtures()}/mcpack/vanilla.pack", texts: "${fixtures()}/mcdata/en_us.dat" }
+fn test_places(datapacks: str, start: str) -> Places needs { std.sys.Env } {
+    Places { datapacks: datapacks.clone(), links: "$datapacks/no/allowed_symlinks.txt", data: "pkg/mcdata/testdata/bmc.dat", start: start.clone(), vanilla: "${fixtures()}/mcpack/vanilla.pack", texts: "${fixtures()}/mcdata/en_us.dat" }
+}
+
+// Makes `start.dat` in the folder `dir`, as tools/datagen/all does for a server.
+fn made_start(dir: str) -> str needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let logs: Vec<mcanvil.LogLine> = []
+    let to = "$dir/start.dat"
+    if start_from(vanilla_places("pkg/mcdata/testdata/bmc.dat"), vanilla_setup(), 2, false, mut logs) is .Ok(l) { std.sys.Fs.write(to, stored_image(l, logs))? }
+    to
 }
 
 fn text_at(v: mctext.Json, key: str) -> str { match mcpack.member(v, key) { .Some(.Str(s)) => s.clone(), _ => "" } }
@@ -106,11 +114,73 @@ fn hex_of(v: i32) -> str {
     out
 }
 
+fn json_in_order(v: mctext.Json) -> mctext.Json {
+    match v {
+        .Array(items) => {
+            let out: Vec<mctext.Json> = []
+            for x in items { out.push(json_in_order(x)) }
+            .Array(out)
+        },
+        .Object(members) => {
+            let out: Vec<mctext.JsonMember> = []
+            for m in members { out.push(mctext.JsonMember { key: m.key.clone(), value: json_in_order(m.value) }) }
+            out.sort_by { a, b => a.key.cmp(b.key) }
+            .Object(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+// The world generation registries and the dimensions, which only `world` and `generation` hold.
+fn generation_differences(l: Loaded, reg: mctext.JsonMember, mut facts: u64, mut out: Vec<str>) {
+    let short = reg.key[10..].clone()
+    let ids: Vec<str> = []
+    if short == "dimension" {
+        for x in l.generation.dimensions { ids.push(x.id.clone()) }
+    } else if l.world is .Some(w) {
+        if w.find(reg.key) is .Some(r) { for i in 0..r.ids.len() { ids.push(r.ids[i].text()) } }
+    }
+    let files: u64 = 0
+    for f in l.generation.files { if f.registry == short { files += 1 } }
+    if short == "dimension" { files = ids.len() }
+    let wanted: u64 = 0
+    for m in members_of(.Some(reg.value)) {
+        facts += 1
+        let value = match m.value { .Str(s) => s.clone(), _ => "" }
+        let rest = m.key[1..].clone()
+        if m.key == "order" {
+            let ours = hex_of(mccoll.string_hash(std.text.join(ids, " ")))
+            if ours != value { out.push("${reg.key}: order $ours, not $value") }
+        } else if m.key.starts_with("#") {
+            let cut = rest.find(":") ?? 0
+            let file = "${rest[..cut]}:$short/${rest[cut + 1..]}"
+            let ours = "(none)"
+            for f in l.generation.files { if f.registry == "tags" && f.id == file { ours = f.json.clone() } }
+            let want = "{\"replace\":true,\"values\":[\"${value.replace(" ", "\",\"")}\"]}"
+            if ours != want { out.push("${reg.key}: tag $rest is $ours, not $want") }
+        } else if m.key.starts_with("-") {
+            if ids.contains(rest) { out.push("${reg.key}: $rest is still there") }
+        } else {
+            wanted += 1
+            let ours = "(none)"
+            for f in l.generation.files { if f.registry == short && f.id == rest { ours = f.json.clone() } }
+            if short == "dimension" { for x in l.generation.dimensions { if x.id == rest { ours = x.json.clone() } } }
+            if mcpack.parse_json(std.bytes.of_str(ours).view_of()) is .Ok(v) { ours = mcpack.json_text(json_in_order(v)) }
+            if ours != value { out.push("${reg.key}: $rest is $ours, not $value") }
+        }
+    }
+    if files != wanted { out.push("${reg.key}: $files changed files, not $wanted") }
+}
+
 // What is different from vanilla's answer, a line each.
 fn differences(l: Loaded, vanilla: mcdata.Dataset, want: mctext.Json, mut facts: u64) -> Vec<str> {
     let out: Vec<str> = []
     let changed = members_of(mcpack.member(want, "changed"))
     for reg in changed {
+        if reg.key == "minecraft:dimension" || (reg.key.starts_with("minecraft:worldgen/") && reg.key != "minecraft:worldgen/biome") {
+            generation_differences(l, reg, mut facts, mut out)
+            continue
+        }
         let names = names_in(l.data, reg.key)
         let before = names_in(vanilla, reg.key)
         let there: std.Set<str> = std.Set.new()
@@ -217,6 +287,9 @@ fn run_cases(part: u64, parts: u64) -> Score needs { std.sys.Env, std.sys.Fs, st
     let cases: Vec<mctext.Json> = []
     if mcpack.parse_json(std.sys.Fs.read("pkg/mcload/tools/cases.json")?.view_of()) is .Ok(.Array(all)) { cases = all.clone() }
     let vanilla = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let made = std.r#test.TempDir.with_prefix("mcload-made")?
+    defer std.r#test.TempDir.close_quiet(move made)
+    let stored = made_start(made.path())?
     let recorded: std.Map<str, mctext.Json> = std.Map.new()
     for line in text.lines() { if mcpack.parse_json(std.bytes.of_str(line).view_of()) is .Ok(v) { let _ = recorded.insert(text_at(v, "name"), v.clone()) } }
     if recorded.len() != cases.len() { score.short = true }
@@ -234,9 +307,9 @@ fn run_cases(part: u64, parts: u64) -> Score needs { std.sys.Env, std.sys.Fs, st
             defer std.r#test.TempDir.close_quiet(move tmp)
             write_packs(tmp.path(), steps[k])?
             let logs: Vec<mcanvil.LogLine> = []
-            let places = test_places(tmp.path())
+            let places = test_places(tmp.path(), stored)
             let got = match now {
-                .None => start(places, mcpack.Setup { config: mcanvil.DataPacks { enabled: ["vanilla"], disabled: [] }, features: mcanvil.VANILLA_FEATURES, init: false, safe: false }, 2, mut logs),
+                .None => start(places, vanilla_setup(), 2, mut logs),
                 .Some(was) => was.reload(places, .None, 2).run(mut logs),
             }
             let wrong: Vec<str> = []
@@ -267,11 +340,11 @@ fn run_cases(part: u64, parts: u64) -> Score needs { std.sys.Env, std.sys.Fs, st
     score
 }
 
-test "packs load as vanilla loads them, 1 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(0, 8)?; assert !s.short && s.cases == 14 && s.steps == 16 && s.good == 16 && s.facts > 240 } }
-test "packs load as vanilla loads them, 2 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(1, 8)?; assert !s.short && s.cases == 14 && s.steps == 33 && s.good == 33 && s.facts > 495 } }
-test "packs load as vanilla loads them, 3 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(2, 8)?; assert !s.short && s.cases == 14 && s.steps == 16 && s.good == 16 && s.facts > 240 } }
-test "packs load as vanilla loads them, 4 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(3, 8)?; assert !s.short && s.cases == 14 && s.steps == 24 && s.good == 24 && s.facts > 360 } }
-test "packs load as vanilla loads them, 5 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(4, 8)?; assert !s.short && s.cases == 14 && s.steps == 17 && s.good == 17 && s.facts > 255 } }
-test "packs load as vanilla loads them, 6 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(5, 8)?; assert !s.short && s.cases == 13 && s.steps == 31 && s.good == 31 && s.facts > 465 } }
-test "packs load as vanilla loads them, 7 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(6, 8)?; assert !s.short && s.cases == 13 && s.steps == 15 && s.good == 15 && s.facts > 225 } }
-test "packs load as vanilla loads them, 8 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(7, 8)?; assert !s.short && s.cases == 13 && s.steps == 23 && s.good == 23 && s.facts > 345 } }
+test "packs load as vanilla loads them, 1 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(0, 8)?; assert !s.short && s.cases == 17 && s.steps == 19 && s.good == 19 && s.facts > 285 } }
+test "packs load as vanilla loads them, 2 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(1, 8)?; assert !s.short && s.cases == 17 && s.steps == 36 && s.good == 36 && s.facts > 540 } }
+test "packs load as vanilla loads them, 3 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(2, 8)?; assert !s.short && s.cases == 17 && s.steps == 20 && s.good == 20 && s.facts > 300 } }
+test "packs load as vanilla loads them, 4 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(3, 8)?; assert !s.short && s.cases == 17 && s.steps == 27 && s.good == 27 && s.facts > 405 } }
+test "packs load as vanilla loads them, 5 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(4, 8)?; assert !s.short && s.cases == 17 && s.steps == 21 && s.good == 21 && s.facts > 315 } }
+test "packs load as vanilla loads them, 6 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(5, 8)?; assert !s.short && s.cases == 16 && s.steps == 36 && s.good == 36 && s.facts > 540 } }
+test "packs load as vanilla loads them, 7 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(6, 8)?; assert !s.short && s.cases == 16 && s.steps == 18 && s.good == 18 && s.facts > 270 } }
+test "packs load as vanilla loads them, 8 of 8" { provide { std.sys.Host, std.tasks.PoolTasks } { let s = run_cases(7, 8)?; assert !s.short && s.cases == 16 && s.steps == 26 && s.good == 26 && s.facts > 390 } }

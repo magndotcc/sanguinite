@@ -1,0 +1,179 @@
+// Offers on their way to clients and into saved worlds (`MerchantOffers.STREAM_CODEC` and `CODEC`), and
+// which trade sets belong to whom.
+namespace mcitem
+
+/// The trade sets of a wandering trader, in the order its offers are made. Each draws from its own sequence.
+pub const WANDERING_SETS: [str; 3] = ["minecraft:wandering_trader/buying", "minecraft:wandering_trader/uncommon", "minecraft:wandering_trader/common"]
+
+/// `VillagerProfession.getTrades`: the set a villager of this job gets offers from when it reaches `level`.
+pub fn trade_set_of(d: mcdata.Dataset, job: i32, level: i32) -> Option<str> {
+    if level < 1 || level > 5 || job < 0 { return .None }
+    let reg = mcdata.registry_find(d, "minecraft:villager_profession") ?? return .None
+    if job.to_u32() >= mcdata.registry_entry_count(d, reg).to_u32() { return .None }
+    let name = mcdata.registry_entry_name(d, reg, job.to_u16()).to_owned()
+    if name == "minecraft:none" || name == "minecraft:nitwit" { return .None }
+    .Some("${name}/level_${level}")
+}
+
+/// `WanderingTrader.notifyTrade`: counts a trade, and gives the experience of the orb it leaves, if any.
+/// `r` is the trader's own source.
+pub fn Offer.sold_by_wanderer(mut o: Offer, mut r: Rand) -> Option<i32> {
+    o.uses = o.uses.wrapping_add(1)
+    if o.reward_exp { .Some(3 + r.below(4)) } else { .None }
+}
+
+/// Appends the offers as `merchant_offers` has them, with their number in front. False when one can't be
+/// sent; then `out` holds a part.
+pub fn write_offers(offers: [Offer], t: ItemTable, mut out: std.bytes.Bytes) -> bool {
+    mcwire.write_var_int(mut out, offers.len().to_i32())
+    for i in 0..offers.len() { if !write_offer(offers[i], t, mut out) { return false } }
+    true
+}
+
+priv fn write_offer(o: Offer, t: ItemTable, mut out: std.bytes.Bytes) -> bool {
+    if !write_cost(o.cost_a, t, mut out) { return false }
+    let ctx = mcslot.Ctx.with(t.regs)
+    o.result.encode(mut out, mut ctx) ?? return false
+    match o.cost_b {
+        .Some(c) => {
+            out.push_byte(1)
+            if !write_cost(c, t, mut out) { return false }
+        },
+        .None => { out.push_byte(0) },
+    }
+    out.push_byte(if o.out_of_stock() { 1 } else { 0 })
+    for v in [o.uses, o.max_uses, o.xp, o.special_price] { out.push_u32_be(v.to_u32()) }
+    out.push_u32_be(o.price_multiplier.to_bits())
+    out.push_u32_be(o.demand.to_u32())
+    true
+}
+
+priv fn write_cost(c: Cost, t: ItemTable, mut out: std.bytes.Bytes) -> bool {
+    mcwire.write_var_int(mut out, c.item_id)
+    mcwire.write_var_int(mut out, c.count)
+    mcwire.write_var_int(mut out, c.components.len().to_i32())
+    let ctx = mcslot.Ctx.with(t.regs)
+    for e in c.components.entries() {
+        if e.value is .Some(v) { mcslot.encode_component_entry(e.id, v, mut out, mut ctx) ?? return false }
+    }
+    true
+}
+
+/// The offers as a merchant's `Offers`. One whose stacks can't be written is left out.
+pub fn offers_to_nbt(offers: [Offer], t: ItemTable) -> mcnbt.Tag {
+    let list: Vec<mcnbt.Tag> = Vec.new()
+    for i in 0..offers.len() { if offer_tag(offers[i], t) is .Some(x) { list.push(x) } }
+    let c = mcnbt.Compound.new()
+    if !list.is_empty() { c.put_list("Recipes", list) }
+    .Compound(c)
+}
+
+priv fn offer_tag(o: Offer, t: ItemTable) -> Option<mcnbt.Tag> {
+    let c = mcnbt.Compound.new()
+    c.put("buy", cost_tag(o.cost_a, t) ?? return .None)
+    if o.cost_b is .Some(b) { c.put("buyB", cost_tag(b, t) ?? return .None) }
+    match o.result.to_nbt_in(t.regs) { .Ok(x) => c.put("sell", x), .Err(_) => { return .None } }
+    if o.uses != 0 { c.put_int("uses", o.uses) }
+    if o.max_uses != 4 { c.put_int("maxUses", o.max_uses) }
+    if !o.reward_exp { c.put_bool("rewardExp", false) }
+    if o.special_price != 0 { c.put_int("specialPrice", o.special_price) }
+    if o.demand != 0 { c.put_int("demand", o.demand) }
+    // To Java's `Float.equals` -0.0 is not the default, but the tag made of it holds 0.0.
+    if o.price_multiplier.to_bits() != 0 { c.put_float("priceMultiplier", o.price_multiplier + 0.0f32) }
+    if o.xp != 1 { c.put_int("xp", o.xp) }
+    .Some(.Compound(c))
+}
+
+priv fn cost_tag(o: Cost, t: ItemTable) -> Option<mcnbt.Tag> {
+    let c = mcnbt.Compound.new()
+    c.put_string("id", t.regs.name("minecraft:item", o.item_id) ?? return .None)
+    c.put_int("count", o.count)
+    if !o.components.is_empty() {
+        match o.components.to_nbt_in(t.regs) { .Ok(x) => c.put("components", x), .Err(_) => { return .None } }
+    }
+    .Some(.Compound(c))
+}
+
+/// Reads a merchant's `Offers`; `.None` when it isn't a compound, and then the merchant makes new ones. Of
+/// damaged data it keeps what vanilla keeps: offers without a readable cost or result go, other fields that
+/// make no sense get their usual value.
+pub fn offers_from_nbt(tag: mcnbt.Tag, t: ItemTable) -> Option<Vec<Offer>> {
+    let c = tag.as_compound() ?? return .None
+    let out: Vec<Offer> = Vec.new()
+    if c.get_list("Recipes") is .Some(l) { for i in 0..l.len() { if read_offer(l[i], t) is .Some(o) { out.push(o) } } }
+    .Some(out)
+}
+
+priv fn read_offer(tag: mcnbt.Tag, t: ItemTable) -> Option<Offer> {
+    let c = tag.as_compound() ?? return .None
+    let first = read_cost(c.get("buy") ?? return .None, t) ?? return .None
+    let result = match mcslot.ItemStack.from_nbt_in(c.get("sell") ?? return .None, t.regs) { .Ok(x) => x, .Err(e) => e.partial ?? return .None }
+    let second: Option<Cost> = .None
+    if c.get("buyB") is .Some(x) { if read_whole_cost(x, t) is .Some(b) { second = .Some(b) } }
+    .Some(Offer {
+        cost_a: first, cost_b: second, result, uses: int_field(c, "uses", 0), max_uses: int_field(c, "maxUses", 4)
+        reward_exp: match c.get("rewardExp") { .Some(x) => truth(x) ?? true, .None => true }
+        special_price: int_field(c, "specialPrice", 0), demand: int_field(c, "demand", 0)
+        price_multiplier: match c.get("priceMultiplier") { .Some(x) => tag_f32(x) ?? 0.0f32, .None => 0.0f32 }, xp: int_field(c, "xp", 1)
+    })
+}
+
+/// `Number.intValue` of a field.
+priv fn int_field(c: mcnbt.Compound, key: str, usual: i32) -> i32 {
+    let v = c.get(key) ?? return usual
+    tag_i32(v) ?? usual
+}
+
+/// `Codec.BOOL` on a number.
+priv fn truth(v: mcnbt.Tag) -> Option<bool> {
+    match v {
+        .Float(x) => .Some(x != 0.0f32),
+        .Double(x) => .Some(x != 0.0),
+        .Long(x) => .Some(x != 0),
+        _ => .Some((tag_i32(v) ?? return .None) != 0),
+    }
+}
+
+// A cost with what can be read of its components.
+priv fn read_cost(tag: mcnbt.Tag, t: ItemTable) -> Option<Cost> {
+    let sound = true
+    cost_of_tag(tag, t, mut sound)
+}
+
+// The second cost counts only when nothing about it is wrong.
+priv fn read_whole_cost(tag: mcnbt.Tag, t: ItemTable) -> Option<Cost> {
+    let sound = true
+    let c = cost_of_tag(tag, t, mut sound)
+    if sound { c } else { .None }
+}
+
+priv fn item_named(c: mcnbt.Compound, t: ItemTable) -> Option<i32> {
+    match c.get("id") { .Some(.String(x)) => t.regs.find("minecraft:item", full("${x}")), _ => .None }
+}
+
+priv fn cost_of_tag(tag: mcnbt.Tag, t: ItemTable, mut sound: bool) -> Option<Cost> {
+    let c = tag.as_compound() ?? return .None
+    let id = item_named(c, t) ?? return .None
+    if id <= 0 { return .None }
+    let count = match c.get("count") { .Some(x) => tag_i32(x) ?? 0, .None => 1 }
+    if count < 1 {
+        sound = false
+        count = 1
+    }
+    let components = mcslot.ComponentPatch.new()
+    if c.get("components") is .Some(x) {
+        // Only values: a component can't be asked to be missing.
+        let values = mcnbt.Compound.new()
+        if x is .Compound(all) {
+            for e in all.entries() { if e.key.starts_with("!") { sound = false } else { values.put(e.key, e.value.clone()) } }
+        } else { sound = false }
+        match mcslot.ComponentPatch.from_nbt_in(.Compound(values), t.regs) {
+            .Ok(p) => { components = p },
+            .Err(e) => {
+                sound = false
+                components = e.partial ?? mcslot.ComponentPatch.new()
+            },
+        }
+    }
+    .Some(Cost { item_id: id, count, components })
+}

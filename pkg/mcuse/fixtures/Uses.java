@@ -44,6 +44,14 @@ public final class Uses {
         GROUPS.put("fishing", Flights::fishing);
         GROUPS.put("rockets", Flights::rockets);
         GROUPS.put("barding", Hands::barding);
+        GROUPS.put("hanging", Things::hanging);
+        GROUPS.put("cushions", Things::cushions);
+        GROUPS.put("floating", Things::floating);
+        GROUPS.put("mobbuckets", Things::mobbuckets);
+        GROUPS.put("bundles", Things::bundles);
+        GROUPS.put("brushes", Things::brushes);
+        GROUPS.put("debugging", Things::debugging);
+        GROUPS.put("cauldrons", Things::cauldrons);
     }
 
     public static void main(String[] a) throws Exception {

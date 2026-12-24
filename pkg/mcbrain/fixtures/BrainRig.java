@@ -73,7 +73,7 @@ public final class BrainRig {
         RigLevel.put(Support.class, "worldAccess", null, new RegistryAccess.ImmutableRegistryAccess(all));
     }
 
-    static final Set<String> OWN = Set.of("job", "kind", "food", "give", "gossip", "trader", "xp", "settle", "day", "calm", "nohunt", "immune", "hunted", "home", "mem", "scute", "data", "sprint", "like", "hear", "dance", "heart", "weather", "flag", "jump", "off", "midair");
+    static final Set<String> OWN = Set.of("multishot", "blocked", "job", "kind", "food", "give", "gossip", "trader", "xp", "settle", "day", "calm", "nohunt", "immune", "hunted", "home", "mem", "scute", "data", "sprint", "like", "hear", "dance", "heart", "weather", "flag", "jump", "off", "midair");
 
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
@@ -111,7 +111,7 @@ public final class BrainRig {
                 Rig.out.println(line);
             }
             case "zombify" -> { level.zombify = Rig.n(w[1]) != 0; level.env = null; Rig.out.println(line); }
-            case "case" -> { SHOWN.clear(); bolts.clear(); level.zombify = false; level.env = null; Rig.command(line); level.sweep(); }
+            case "case" -> { BrainLevel.noises.setLength(0); SHOWN.clear(); bolts.clear(); level.zombify = false; level.env = null; Rig.command(line); level.sweep(); }
             case "trade" -> { Villager v = (Villager) Rig.ent(w[1]); v.notifyTrade(v.getOffers().get(Rig.n(w[2]))); Rig.out.println(line); }
             case "points" -> Lookups.points(level.points, Rig.n(w[1]), Rig.n(w[2]));
             case "gossips" -> Lookups.gossips(Rig.n(w[1]), Rig.n(w[2]));
@@ -122,7 +122,7 @@ public final class BrainRig {
             case "raid" -> { raid(w); Rig.out.println(line); }
             case "tick" -> {
                 Rig.out.println(line);
-                for (int i = 0; i < Rig.n(w[1]); i++) { level.events.setLength(0); level.tickAll(); Rig.dump(); for (Entity e : level.entities) dump(e); }
+                for (int i = 0; i < Rig.n(w[1]); i++) { level.events.setLength(0); level.tickAll(); Rig.dump(); for (Entity e : level.entities) dump(e); Rig.out.print(BrainLevel.noises); BrainLevel.noises.setLength(0); }
             }
             case "look" -> { Rig.out.println(line); level.tiles.values().stream().filter(t -> t instanceof net.minecraft.world.level.block.entity.ChestBlockEntity).sorted(Comparator.comparing(BlockEntity::getBlockPos)).forEach(BrainRig::contents); }
             case "show" -> { Rig.command(line); for (Entity e : level.entities) dump(e); }
@@ -173,6 +173,20 @@ public final class BrainRig {
             // What the server does with a player's START_RIDING_JUMP.
             case "jump" -> { if (e.getControlledVehicle() instanceof net.minecraft.world.entity.PlayerRideableJumping m && m.canJump() && Rig.n(v) > 0) m.handleStartJump(Rig.n(v)); }
             case "off" -> e.stopRiding();
+            // A crossbow with Multishot in its hand.
+            case "multishot" -> {
+                ItemStack bow = Rig.item("crossbow");
+                bow.enchant(level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(net.minecraft.world.item.enchantment.Enchantments.MULTISHOT), Rig.n(v));
+                ((LivingEntity) e).setItemSlot(EquipmentSlot.MAINHAND, bow);
+            }
+            // Somebody held up a shield against its blow.
+            case "blocked" -> {
+                try {
+                    var m = LivingEntity.class.getDeclaredMethod("blockedByItem", LivingEntity.class, DamageSource.class, float.class, boolean.class);
+                    m.setAccessible(true);
+                    m.invoke(e, Rig.ent(p[0]), level.damageSources().mobAttack((LivingEntity) e), 3.0F, Rig.n(p[1]) != 0);
+                } catch (ReflectiveOperationException x) { throw new IllegalStateException(x); }
+            }
             case "midair" -> e.setOnGround(false);
             case "sprint" -> e.setSprinting(Rig.n(v) != 0);
             case "scute" -> RigLevel.put(net.minecraft.world.entity.animal.armadillo.Armadillo.class, "scuteTime", e, Rig.n(v));

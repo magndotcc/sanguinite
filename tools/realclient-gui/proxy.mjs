@@ -1,53 +1,201 @@
 // node proxy.mjs BOT_DIR LISTEN_PORT SERVER_PORT [x,z ...] : sits between the real client and our own server on 127.0.0.1
-// (no encryption, so online-mode=false) and reports, in order, every packet about the chunks of the block columns asked for: chunks with
-// their heightmaps (kind:longs=height), forgotten chunks, block and section updates, light.
+// (no encryption, so online-mode=false) and tells what passes, so that a script can judge a session without looking at it.
+//   FACTS=file  one JSON object a line for everything scenes.py asks about: joins, health, items, entities, riders, moves, clicks, chat.
+//   stdin       `cell X Y Z` adds a fact with the biome and the light the client was sent for that block
+//   x,z ...     prints, in order, every packet about the chunks of these block columns (kind:longs=height for the heightmaps)
+import fs from 'node:fs'
 import net from 'node:net'
 import zlib from 'node:zlib'
 import path from 'node:path'
+import readline from 'node:readline'
 import { pathToFileURL } from 'node:url'
 const [dir, listen, port, ...cols] = process.argv.slice(2)
-const { decodeLevelChunk } = await import(pathToFileURL(path.resolve(dir, 'lib/chunks.mjs')))
-// Protocol 779, from vanilla's packets report.
-const IDS = { block_update: 9, forget_level_chunk: 39, level_chunk_with_light: 47, light_update: 50, section_blocks_update: 87 }
+const load = f => import(pathToFileURL(path.resolve(dir, f)))
+const { decodeLevelChunk } = await load('lib/chunks.mjs')
+const P = await load('lib/packets.mjs')
+const { Reader } = await load('lib/wire.mjs')
+const facts = process.env.FACTS ? fs.openSync(process.env.FACTS, 'a') : null
+const fact = (k, o = {}) => facts !== null && fs.writeSync(facts, JSON.stringify({ t: Date.now(), k, ...o }) + '\n')
+const say = t => console.log(`${new Date().toISOString().slice(11, 23)} ${t}`)
 const want = cols.map(c => c.split(',').map(Number))
-const varint = (b, o) => { let v = 0; let s = 0; for (let i = o; i < b.length && i < o + 5; i++) { v |= (b[i] & 127) << s; s += 7; if (!(b[i] & 128)) return [v, i + 1] } return null }
+const near = (cx, cz) => want.some(([x, z]) => cx === x >> 4 && cz === z >> 4)
 const height = (c, k, x, z) => { const m = c.heightmaps.find(m => m.kind === k); const i = (z & 15) << 4 | (x & 15); return Number(BigInt.asUintN(64, BigInt(m.data[Math.floor(i / 7)])) >> BigInt(i % 7 * 9) & 511n) - 65 }
-net.createServer(client => {
-  const server = net.connect(Number(port), '127.0.0.1')
-  let buf = Buffer.alloc(0); let packed = false; let chunks = 0; let zero = 0
-  server.on('data', d => {
-    client.write(d)
+
+// Entity data: how to step over the plain kinds that can stand before the pose (index 6, serializer 20; 2 is sleeping).
+const POSE = 20
+const SIMPLE = { 0: r => r.u8(), 1: r => r.varint(), 6: r => r.bool() && P.readNbt(r), 8: r => r.bool() }
+const DAMAGE = 3 // data component `damage`, the only one read here
+/** A stack, or null after one whose components cannot be read: what follows it in the packet is lost. */
+function stack (r) {
+  const n = r.varint()
+  if (n <= 0) return { id: 0, n: 0 }
+  const s = { id: r.varint(), n }
+  let added = r.varint(); let removed = r.varint()
+  for (; added > 0; added--) { if (r.varint() !== DAMAGE) { s.cut = true; return s } s.damage = r.varint() }
+  for (; removed > 0; removed--) r.varint()
+  return s
+}
+function lightData (r) {
+  const masks = [0, 0, 0, 0].map(() => r.byteArray())
+  const layers = [0, 0].map(() => { const out = []; for (let n = r.count(64); n > 0; n--) out.push(r.byteArray(2048)); return out })
+  return { sky: [masks[0], masks[2], layers[0]], block: [masks[1], masks[3], layers[1]] }
+}
+const bit = (m, i) => (m[i >> 3] >> (i & 7)) & 1
+
+/** What one client has been told: decides which facts a packet makes. */
+class Session {
+  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.size = new Map(); this.minY = -64 }
+
+  /** An item in the player's inventory (0-8 hotbar, 9-35 the rest) or in an open menu. */
+  item (menu, slot, s) {
+    if (menu === 0) return fact('item', { at: slot >= 36 && slot < 45 ? slot - 36 : slot < 9 ? 100 + slot : slot, ...s })
+    const own = this.size.get(menu) - 36
+    if (slot >= own) return fact('item', { at: slot - own < 27 ? slot - own + 9 : slot - own - 27, ...s })
+    fact('box', { menu, at: slot, ...s })
+  }
+
+  cell (x, y, z) {
+    const key = `${x >> 4},${z >> 4}`
+    const raw = this.chunks.get(key)
+    if (!raw) return fact('cell', { x, y, z, missing: true })
+    const c = decodeLevelChunk(raw)
+    const sec = (y - this.minY) >> 4; const at = (y & 15) << 8 | (z & 15) << 4 | (x & 15)
+    const stored = (kind, i, at) => {
+      for (const l of [...(this.lights.get(key) || [])].reverse()) {
+        const [mask, empty, layers] = l[kind]
+        if (bit(mask, i)) { let n = 0; for (let j = 0; j < i; j++) n += bit(mask, j); return layers[n][at >> 1] >> (at & 1) * 4 & 15 }
+        if (bit(empty, i)) return 0
+      }
+      return null
+    }
+    // A section without data: no block light, and the sky light of the lowest row above it that has some, or full light.
+    const light = kind => {
+      let v = stored(kind, sec + 1, at)
+      if (kind === 'block') return v ?? 0
+      for (let i = sec + 2; v === null && i <= c.sections.length + 1; i++) v = stored(kind, i, at & 255)
+      return v ?? 15
+    }
+    const biome = c.sections[sec].biomes.valueAt(at)
+    fact('cell', { x, y, z, biome: this.biomes[biome] ?? biome, sky: light('sky'), block: light('block') })
+  }
+
+  toClient (name, p) {
+    const r = new Reader(p)
+    switch (name) {
+      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.chunks.clear(); this.lights.clear(); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
+      case 'respawn': { const d = P.decodeRespawn(p); this.chunks.clear(); this.lights.clear(); this.minY = d.spawn.dimension.endsWith('overworld') ? -64 : 0; return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
+      case 'player_position': { const d = P.decodePlayerPosition(p); return fact('put', { x: d.x, y: d.y, z: d.z, relatives: d.relatives }) }
+      case 'set_health': return fact('health', P.decodeSetHealth(p))
+      case 'set_experience': return fact('xp', { bar: r.f32(), level: r.varint(), total: r.varint() })
+      case 'player_combat_kill': { const d = P.decodePlayerCombatKill(p); return fact('died', { who: d.playerId, text: d.text }) }
+      case 'open_screen': return fact('open', { menu: r.varint(), type: r.varint() })
+      case 'container_close': return fact('shut')
+      case 'container_set_content': {
+        const menu = r.varint(); r.varint(); const n = r.count(256); this.size.set(menu, n)
+        for (let i = 0; i < n; i++) { const s = stack(r); this.item(menu, i, s); if (s.cut) return fact('cut', { menu, from: i + 1 }) }
+        return
+      }
+      case 'container_set_slot': { const menu = r.varint(); r.varint(); const slot = r.i16(); return this.item(menu, slot, stack(r)) }
+      case 'set_player_inventory': { const at = r.varint(); return fact('item', { at, ...stack(r) }) }
+      case 'add_entity': { const d = P.decodeAddEntity(p); return fact('add', { id: d.entityId, type: d.typeId, x: d.x, y: d.y, z: d.z }) }
+      case 'remove_entities': return fact('gone', { ids: P.decodeRemoveEntities(p).entityIds })
+      case 'entity_event': return fact('event', { id: r.i32(), event: r.u8() })
+      case 'damage_event': return fact('hurt', { id: r.varint() })
+      case 'take_item_entity': return fact('take', { item: r.varint(), by: r.varint(), n: r.varint() })
+      case 'set_passengers': { const v = r.varint(); const ids = []; for (let n = r.count(1000); n > 0; n--) ids.push(r.varint()); return fact('riders', { on: v, ids }) }
+      case 'move_vehicle': return fact('vehicle', { from: 'server', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
+      case 'update_mob_effect': return fact('effect', { id: r.varint() })
+      case 'system_chat': { const d = P.decodeSystemChat(p); return fact('chat', { text: d.text, bar: d.overlay }) }
+      case 'set_time': { const d = P.decodeSetTime(p); return fact('time', { game: Number(d.gameTime), clocks: d.clocks.map(c => [c.clock, Number(c.totalTicks) + c.partialTick, c.rate]) }) }
+      case 'game_event': return fact('game', P.decodeGameEvent(p))
+      case 'set_entity_data': {
+        if (r.varint() !== this.me) return
+        for (let i = r.u8(); i !== 255; i = r.u8()) {
+          const kind = r.varint()
+          if (i === 6 && kind === POSE) return fact('pose', { pose: r.varint() })
+          if (!SIMPLE[kind]) return
+          SIMPLE[kind](r)
+        }
+        return
+      }
+      case 'disconnect': return fact('kicked', { text: P.decodeDisconnect(p).text })
+      case 'level_chunk_with_light': return this.chunk(p)
+      case 'light_update': {
+        const cx = r.varint(); const cz = r.varint()
+        this.lights.get(`${cx},${cz}`)?.push(lightData(r))
+        return near(cx, cz) && say(`light ${cx},${cz}`)
+      }
+      case 'forget_level_chunk': { const cz = r.i32(); const cx = r.i32(); this.chunks.delete(`${cx},${cz}`); this.lights.delete(`${cx},${cz}`); return near(cx, cz) && say(`forget ${cx},${cz}`) }
+      case 'block_update': { const { x, y, z } = r.instruction(); return near(x >> 4, z >> 4) && say(`block ${x},${y},${z} = state ${r.varint()}`) }
+      case 'section_blocks_update': {
+        const v = r.i64(); const cx = Number(v >> 42n); const cz = Number(BigInt.asIntN(22, v >> 20n))
+        return near(cx, cz) && say(`section ${cx},${Number(BigInt.asIntN(20, v))},${cz}: ${r.varint()} blocks`)
+      }
+    }
+  }
+
+  chunk (p) {
+    const x = p.readInt32BE(0); const z = p.readInt32BE(4); const key = `${x},${z}`
+    this.chunks.set(key, Buffer.from(p))
+    // The light stands at the end, behind the block entities, so this needs the whole chunk read.
+    const c = decodeLevelChunk(p); const l = c.light
+    this.lights.set(key, [{ sky: [l.skyMask, l.emptySkyMask, l.sky], block: [l.blockMask, l.emptyBlockMask, l.block] }])
+    for (const [bx, bz] of want) if (x === bx >> 4 && z === bz >> 4) say(`chunk ${key} column ${bx},${bz}: ${c.heightmaps.map(m => `${m.kind}:${m.data.length}=${height(c, m.kind, bx, bz)}`).join(' ')}`)
+  }
+
+  toServer (name, p) {
+    const r = new Reader(p)
+    switch (name) {
+      case 'move_player_pos': case 'move_player_pos_rot': return fact('at', { x: r.f64(), y: r.f64(), z: r.f64() })
+      case 'move_vehicle': return fact('vehicle', { from: 'client', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
+      case 'paddle_boat': return fact('paddle', { left: r.bool(), right: r.bool() })
+      case 'attack': return fact('attack', { id: r.varint() })
+      case 'client_command': return fact('asks', { action: r.varint() })
+      case 'use_item': case 'use_item_on': case 'interact': case 'player_action': case 'player_command': return fact(name)
+    }
+  }
+}
+
+const names = Object.fromEntries(['configuration', 'play'].map(s => [s, Object.fromEntries(['s2c', 'c2s'].map(d => [d, Object.fromEntries(Object.entries(P.ID[s][d]).map(([n, i]) => [i, n]))]))]))
+/** Cuts one direction into packets, follows the protocol's phases and hands every packet to `see`. */
+function reader (side, session) {
+  let buf = Buffer.alloc(0); let phase = side === 'c2s' ? 'handshake' : 'login'
+  return d => {
     buf = Buffer.concat([buf, d])
     for (;;) {
-      const head = varint(buf, 0)
-      if (!head || buf.length < head[1] + head[0]) break
-      let body = buf.subarray(head[1], head[1] + head[0]); buf = buf.subarray(head[1] + head[0])
-      if (packed) { const [n, o] = varint(body, 0); body = n ? zlib.inflateSync(body.subarray(o)) : body.subarray(o) }
-      const [id, at] = varint(body, 0)
-      if (!packed) { if (id === 2) packed = true; continue } // login_finished switches compression on
-      const near = (cx, cz) => want.some(([x, z]) => cx === x >> 4 && cz === z >> 4)
-      const say = t => console.log(`${new Date().toISOString().slice(11, 23)} ${t}`)
-      const p = body.subarray(at)
-      if (id === IDS.forget_level_chunk) { const cz = p.readInt32BE(0); const cx = p.readInt32BE(4); if (near(cx, cz)) say(`forget ${cx},${cz}`); continue }
-      if (id === IDS.block_update) {
-        const v = p.readBigInt64BE(0); const x = Number(v >> 38n); const z = Number(BigInt.asIntN(26, v >> 12n)); const y = Number(BigInt.asIntN(12, v))
-        if (near(x >> 4, z >> 4)) say(`block ${x},${y},${z} = state ${varint(p, 8)[0]}`)
+      const r = new Reader(buf); let size
+      try { size = r.varint(); r.need(size) } catch { return }
+      let body = buf.subarray(r.pos, r.pos + size); buf = buf.subarray(r.pos + size)
+      if (phase === 'configuration' || phase === 'play') { const h = new Reader(body); const n = h.varint(); body = n ? zlib.inflateSync(body.subarray(h.pos)) : body.subarray(h.pos) }
+      const h = new Reader(body); const id = h.varint(); const p = body.subarray(h.pos)
+      if (phase === 'handshake') { phase = 'login'; continue }
+      // Compression starts behind login_finished on one side and behind login_acknowledged on the other.
+      if (phase === 'login') { if (id === (side === 's2c' ? P.ID.login.s2c.login_finished : P.ID.login.c2s.login_acknowledged)) phase = 'configuration'; continue }
+      const name = names[phase][side][id]
+      if (phase === 'configuration') {
+        if (name === 'finish_configuration') phase = 'play'
+        if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
         continue
       }
-      if (id === IDS.section_blocks_update) {
-        const v = p.readBigInt64BE(0); const cx = Number(v >> 42n); const cz = Number(BigInt.asIntN(22, v >> 20n)); const cy = Number(BigInt.asIntN(20, v))
-        if (near(cx, cz)) say(`section ${cx},${cy},${cz}: ${varint(p, 8)[0]} blocks`)
-        continue
-      }
-      if (id === IDS.light_update) { const [cx, o] = varint(p, 0); const [cz] = varint(p, o); if (near(cx, cz)) say(`light ${cx},${cz}`); continue }
-      if (id !== IDS.level_chunk_with_light) continue
-      let c; try { c = decodeLevelChunk(p) } catch { continue }
-      chunks++
-      if (c.heightmaps.every(h => h.data.every(v => BigInt(v) === 0n))) zero++
-for (const [x, z] of want) if (c.x === x >> 4 && c.z === z >> 4) say(`chunk ${c.x},${c.z} column ${x},${z}: ${c.heightmaps.map(m => `${m.kind}:${m.data.length}=${height(c, m.kind, x, z)}`).join(' ')}`)
+      if (name === 'start_configuration' || name === 'configuration_acknowledged') phase = 'configuration'
+      try { side === 's2c' ? session.toClient(name, p) : session.toServer(name, p) } catch (e) { fact('unread', { name, why: String(e.message) }) }
     }
-  })
-  client.on('data', d => server.write(d))
-  const end = () => { client.destroy(); server.destroy(); console.log(`chunks ${chunks}, all heightmaps zero ${zero}`) }
+  }
+}
+
+let last = null
+net.createServer(client => {
+  const server = net.connect(Number(port), '127.0.0.1')
+  const session = last = new Session()
+  const see = { s2c: reader('s2c', session), c2s: reader('c2s', session) }
+  const watch = (side, d) => { try { see[side](d) } catch (e) { fact('unread', { name: side, why: String(e.message) }); see[side] = () => {} } }
+  server.on('data', d => { client.write(d); watch('s2c', d) })
+  client.on('data', d => { server.write(d); watch('c2s', d) })
+  let over = false
+  const end = () => { client.destroy(); server.destroy(); if (!over) { over = true; fact('left') } }
   client.on('close', end).on('error', end); server.on('close', end).on('error', end)
-}).listen(Number(listen), '127.0.0.1')
+}).listen(Number(listen), '127.0.0.1', () => say(`listening on ${listen}`))
+readline.createInterface({ input: process.stdin }).on('line', l => {
+  const [cmd, ...a] = l.split(' ')
+  if (cmd === 'cell' && last) try { last.cell(...a.map(Number)) } catch (e) { fact('cell', { missing: true, why: String(e.message) }) }
+})

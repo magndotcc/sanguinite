@@ -2,17 +2,20 @@
 """rc.py DIR COMMAND ...: a real client on a hidden desktop, against a bmc server on this machine only.
 
   server [key=value ...]   starts DIR/server/bmc on 127.0.0.1 (world and log in DIR/run)
+  proxy BOT_DIR LISTEN     starts proxy.mjs in between (facts in DIR/run/facts.jsonl); then join with PORT=LISTEN
+  ask TEXT                 types a line into the proxy, see there
   console TEXT             types a line into the server's console
   client [NAME]            opens the hidden desktop and starts the client, which joins the server
   play "STEP; STEP; ..."   keys and mouse (wlinput.py), also: cmd TEXT (a chat line), con TEXT (server console), shot NAME
   oma ARGS ...             oma-use bg ARGS on that hidden desktop
   shot NAME                screenshot to DIR/shots/NAME.png
+  fresh                    removes the world and the log of the last run
   status                   what runs, and the last log lines
-  stop [client|server]     ends what this script started, by its own process id
+  stop [client|proxy|server]  ends what this script started, by its own process id
 
 DIR/mc comes from fetch.py. PORT (default 25871) and SESSION (default bmcgui) come from the environment.
 """
-import hashlib, json, os, re, signal, subprocess, sys, time, uuid
+import hashlib, json, os, re, shutil, signal, subprocess, sys, time, uuid
 
 D = os.path.abspath(sys.argv[1])
 CMD, ARGS = sys.argv[2], sys.argv[3:]
@@ -20,6 +23,8 @@ PORT = os.environ.get("PORT", "25871")
 SESSION = os.environ.get("SESSION", "bmcgui")
 RUN, MC = f"{D}/run", f"{D}/mc"
 NAME = "BmcTester"
+F3 = ("player_position light_levels heightmap biome local_difficulty day_count looking_at_block_state looking_at_fluid_state "
+      "looking_at_entity chunk_source_stats entity_render_stats tps player_speed fps").split()
 
 
 def offline_uuid(name):
@@ -83,6 +88,40 @@ def end(pidfile, what):
     os.path.exists(pidfile) and os.remove(pidfile)
 
 
+def fifo(name):
+    path = f"{RUN}/{name}"
+    if not os.path.exists(path):
+        os.mkfifo(path)
+    return os.open(path, os.O_RDWR)  # read and write: no end of file while its reader lives
+
+
+def listening(port):
+    return any(f":{int(port):04X} " in line and " 0A " in line for line in open("/proc/net/tcp"))
+
+
+def proxy():
+    if alive(f"{RUN}/proxy.pid"):
+        sys.exit("the proxy runs already")
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = open(f"{RUN}/proxy.log", "w")
+    open(f"{RUN}/facts.jsonl", "w").close()
+    p = subprocess.Popen(["nice", "node", f"{here}/proxy.mjs", os.path.abspath(ARGS[0]), ARGS[1], PORT], stdin=fifo("proxy-in"),
+                         stdout=out, stderr=out, env=dict(os.environ, FACTS=f"{RUN}/facts.jsonl"), start_new_session=True)
+    remember(f"{RUN}/proxy.pid", p.pid)
+    for _ in range(100):
+        if p.poll() is None and listening(ARGS[1]):
+            return
+        time.sleep(0.1)
+    print(open(f"{RUN}/proxy.log").read()[-2000:])
+    sys.exit("the proxy did not open its port within 10 s")
+
+
+def fresh():
+    if alive(f"{RUN}/server.pid"):
+        sys.exit("the server still runs")
+    shutil.rmtree(f"{RUN}/world", ignore_errors=True)
+
+
 def server():
     if alive(f"{RUN}/server.pid"):
         sys.exit("the server runs already")
@@ -95,10 +134,9 @@ def server():
         f.writelines(f"{k}={v}\n" for k, v in props.items())
     with open(f"{RUN}/ops.json", "w") as f:
         json.dump([{"uuid": offline_uuid(NAME), "name": NAME, "level": 4, "bypassesPlayerLimit": False}], f)
-    fifo = f"{RUN}/console"
-    if not os.path.exists(fifo):
-        os.mkfifo(fifo)
-    keep = os.open(fifo, os.O_RDWR)  # read and write: no end of file while the server lives
+    keep = fifo("console")
+    if os.path.exists(f"{RUN}/server.log"):
+        os.replace(f"{RUN}/server.log", f"{RUN}/server-before.log")
     out = open(f"{RUN}/server.log", "w")
     env = dict(os.environ, BMC_DATA=f"{D}/server/bmc.dat")
     p = subprocess.Popen(["nice", f"{D}/server/bmc"], cwd=RUN, stdin=keep, stdout=out, stderr=out, env=env, start_new_session=True)
@@ -106,7 +144,7 @@ def server():
     for _ in range(300):
         if p.poll() is not None:
             break
-        if f":{int(PORT):04X} " in open("/proc/net/tcp").read():
+        if listening(PORT):
             print("server up,", hashlib.sha256(open(f"{D}/server/bmc", "rb").read()).hexdigest()[:16])
             return
         time.sleep(0.1)
@@ -126,6 +164,10 @@ def client():
             f.write("renderDistance:8\nsimulationDistance:6\nmaxFps:30\nenableVsync:false\nonboardAccessibility:false\n"
                     "skipMultiplayerWarning:true\njoinedFirstServer:true\ntutorialStep:none\npauseOnLostFocus:false\n"
                     "narrator:0\nguiScale:2\nsoundCategory_master:0.0\nallowServerListing:true\nrealmsNotifications:false\n")
+    debug = f"{game(name)}/debug-profile.json"  # what F3 shows: f3read.py needs biome, light and position
+    if not os.path.exists(debug):
+        with open(debug, "w") as f:
+            json.dump({"custom": {f"minecraft:{k}": "inOverlay" for k in F3}}, f)
     L = json.load(open(f"{MC}/launch.json"))
     nat = f"{D}/natives"
     for d in ("java", "jna", "lwjgl", "netty"):
@@ -166,10 +208,10 @@ def client():
     sys.exit("no client window on the hidden desktop: client ended")
 
 
-def console(text):
-    if not alive(f"{RUN}/server.pid"):
-        sys.exit("the server does not run")
-    with open(f"{RUN}/console", "w") as f:
+def console(text, who="server", pipe="console"):
+    if not alive(f"{RUN}/{who}.pid"):
+        sys.exit(f"the {who} does not run")
+    with open(f"{RUN}/{pipe}", "w") as f:
         f.write(text + "\n")
 
 
@@ -205,6 +247,8 @@ def stop():
             if f.startswith("client-") and f.endswith(".pid"):
                 end(f"{RUN}/{f}", f[:-4])
         oma("stop")
+    if what in ("all", "proxy"):
+        end(f"{RUN}/proxy.pid", "the proxy")
     if what in ("all", "server"):
         end(f"{RUN}/server.pid", "the server")
 
@@ -221,9 +265,11 @@ def status():
 
 if CMD == "console":
     console(" ".join(ARGS))
+elif CMD == "ask":
+    console(" ".join(ARGS), "proxy", "proxy-in")
 elif CMD == "oma":
     sys.exit(oma(*ARGS).returncode)
 elif CMD == "shot":
     sys.exit(shot(ARGS[0]))
 else:
-    {"server": server, "client": client, "play": play, "stop": stop, "status": status}[CMD]()
+    {"server": server, "proxy": proxy, "fresh": fresh, "client": client, "play": play, "stop": stop, "status": status}[CMD]()

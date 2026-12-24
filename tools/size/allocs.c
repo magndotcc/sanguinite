@@ -23,7 +23,7 @@ static __attribute__((noinline)) void note(size_t size, uint64_t *fp) {
     while (n < DEPTH && fp && !((uint64_t)fp & 7)) {
         uint64_t ret = fp[1], *up = (uint64_t *)fp[0];
         if (ret >= base && ret < end) { at[n++] = ret - base; key = (key ^ ret) * 1099511628211ull; }
-        if (up <= fp || (char *)up - (char *)fp > 1 << 20) break;
+        if ((uint64_t)up - (uint64_t)fp - 1 >= 1 << 20) break; // also when it lies below, or is no address at all
         fp = up;
     }
     key |= 1;

@@ -144,16 +144,51 @@ final class SavedRig {
 
     static void record(PrintWriter out) throws Exception {
         keys();
-        SpawnLevel level = SpawnRig.level;
         all = new ArrayList<>(SpawnRig.MOBS);
         for (EntityType<?> t : List.of(EntityTypes.ITEM, EntityTypes.EXPERIENCE_ORB, EntityTypes.FALLING_BLOCK, EntityTypes.TNT)) all.add(t);
+        record(out, 40);
+    }
+
+    static Tag potion() {
+        return c("potion", maybe(() -> s("minecraft:poison", "minecraft:strong_healing", "minecraft:unheard_of")), "custom_color", maybe(() -> IntTag.valueOf(r.nextInt(0xffffff))), "custom_effects", maybe(() -> some(3, () -> effect(1))), "custom_name", maybe(() -> s("odd")));
+    }
+
+    /** What flies, and clouds. */
+    static void recordShots(PrintWriter out) throws Exception {
+        keys();
+        for (String k : "Brain attributes active_effects equipment Offers Gossips Inventory Items memories listener anger drop_chances VillagerData".split(" ")) KEYS.remove(k);
+        for (String k : "LeftOwner HasBeenShot inGround crit DealtDamage dangerous".split(" ")) KEYS.put(k, () -> b(r.nextBoolean()));
+        for (String k : "life Steps Warmup WaitTime ReapplicationDelay DurationOnUse Duration".split(" ")) KEYS.put(k, () -> n(r.nextInt(300) - 20));
+        for (String k : "TXD TYD TZD damage acceleration_power".split(" ")) KEYS.put(k, () -> d(r.nextDouble() * 4 - 1));
+        for (String k : "RadiusOnUse RadiusPerTick Radius".split(" ")) KEYS.put(k, () -> f(r.nextInt(6) == 0 ? 50 : r.nextDouble() * 4 - 1));
+        KEYS.put("potion_duration_scale", () -> f(r.nextInt(3) == 0 ? 1 : r.nextDouble()));
+        KEYS.put("inBlockState", SavedRig::state);
+        KEYS.put("shake", () -> n(r.nextInt(300) - 20));
+        KEYS.put("pickup", () -> n(r.nextInt(4) - 1));
+        KEYS.put("PierceLevel", () -> n(r.nextInt(6)));
+        KEYS.put("ExplosionPower", () -> n(r.nextInt(160) - 10));
+        KEYS.put("Dir", () -> n(r.nextInt(20) - 9));
+        KEYS.put("SoundEvent", () -> s("minecraft:item.crossbow.hit", "block.stone.step", "minecraft:never.heard"));
+        KEYS.put("item", () -> r.nextInt(3) == 0 ? c("id", s("minecraft:trident"), "components", c("minecraft:enchantments", c("minecraft:loyalty", IntTag.valueOf(1 + r.nextInt(3))))) : stack());
+        KEYS.put("weapon", SavedRig::stack);
+        KEYS.put("Target", SavedRig::uuid);
+        KEYS.put("potion_contents", SavedRig::potion);
+        KEYS.put("custom_particle", () -> c("type", s("minecraft:flame", "minecraft:heart")));
+        all = new ArrayList<>(List.of(EntityTypes.ARROW, EntityTypes.SPECTRAL_ARROW, EntityTypes.TRIDENT, EntityTypes.SNOWBALL, EntityTypes.ICE_BALL, EntityTypes.EGG, EntityTypes.ENDER_PEARL, EntityTypes.EXPERIENCE_BOTTLE,
+            EntityTypes.SPLASH_POTION, EntityTypes.LINGERING_POTION, EntityTypes.FIREBALL, EntityTypes.SMALL_FIREBALL, EntityTypes.DRAGON_FIREBALL, EntityTypes.WITHER_SKULL, EntityTypes.WIND_CHARGE, EntityTypes.BREEZE_WIND_CHARGE,
+            EntityTypes.LLAMA_SPIT, EntityTypes.SHULKER_BULLET, EntityTypes.EVOKER_FANGS, EntityTypes.EYE_OF_ENDER, EntityTypes.AREA_EFFECT_CLOUD));
+        record(out, 60);
+    }
+
+    static void record(PrintWriter out, int each) throws Exception {
+        SpawnLevel level = SpawnRig.level;
         // A happy ghast tells those who see it that it stands still: nobody.
         Object seen = Reach.allocate(net.minecraft.server.level.ChunkMap.class);
         Reach.put(net.minecraft.server.level.ChunkMap.class, "entityMap", seen, new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
         Reach.put(net.minecraft.server.level.ServerChunkCache.class, "chunkMap", level.getChunkSource(), seen);
         int n = 0, thrown = 0;
         Set<EntityType<?>> silent = new HashSet<>();
-        for (EntityType<?> t : all) for (int k = 0; k < 40; k++) {
+        for (EntityType<?> t : all) for (int k = 0; k < each; k++) {
             long seed = r.nextLong();
             level.fresh(seed);
             level.gameTime = r.nextInt(3) == 0 ? 0 : r.nextInt(100000);

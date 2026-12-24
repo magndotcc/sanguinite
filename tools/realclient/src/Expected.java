@@ -158,8 +158,8 @@ final class Expected {
   }
 
   static void compare(ClientboundCommandsPacket p, int level, World.Say say) {
-    List<String> got = lines(p);
-    List<String> want = commands(level);
+    List<String> got = rulesSorted(lines(p));
+    List<String> want = rulesSorted(commands(level));
     if (got.equals(want)) return;
     List<String> missing = new ArrayList<>(want);
     missing.removeAll(got);
@@ -171,6 +171,15 @@ final class Expected {
       say.odd("command tree in another order than vanilla", "level " + level + ", first at node " + i + ": got " + got.get(i) + " want " + want.get(i));
     }
     else say.error("command tree is not vanilla's", "level " + level + ": " + missing.size() + " nodes missing " + few(missing) + ", " + extra.size() + " too many " + few(extra));
+  }
+
+  /** Vanilla's game rules are in the order of a Reference2ObjectOpenHashMap, which every start of the JVM changes. */
+  private static List<String> rulesSorted(List<String> all) {
+    List<String> rules = new ArrayList<>(all.stream().filter(l -> l.startsWith("/gamerule/")).sorted().toList());
+    List<String> out = new ArrayList<>();
+    int next = 0;
+    for (String l : all) out.add(l.startsWith("/gamerule/") ? rules.get(next++) : l);
+    return out;
   }
 
   static String few(List<String> l) {

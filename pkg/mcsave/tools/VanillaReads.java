@@ -57,6 +57,21 @@ final class VanillaReads {
 
     static String cut(Tag t) { String s = String.valueOf(t); return s.length() > 300 ? s.substring(0, 300) : s; }
 
+    /** The records of a section are in the order of a hash table, which changes as they're loaded. */
+    static CompoundTag byPlace(CompoundTag tag) {
+        CompoundTag out = tag.copy();
+        CompoundTag sections = out.getCompoundOrEmpty("Sections");
+        for (String y : List.copyOf(sections.keySet())) {
+            CompoundTag section = sections.getCompoundOrEmpty(y);
+            List<Tag> list = new ArrayList<>(section.getListOrEmpty("Records"));
+            list.sort(Comparator.comparing(Tag::toString));
+            ListTag sorted = new ListTag();
+            sorted.addAll(list);
+            section.put("Records", sorted);
+        }
+        return out;
+    }
+
     /** The points of interest as the game's own storage reads them from this folder, then writes them to its own. */
     static final class Poi implements AutoCloseable {
         final Path to = Files.createTempDirectory(Path.of(System.getProperty("user.home"), ".cache/bmc-ws/mcsave-reads"), "poi");
@@ -95,10 +110,10 @@ final class VanillaReads {
             }
             var ops = access.createSerializationContext(NbtOps.INSTANCE);
             Tag back = (Tag) ((com.mojang.serialization.Dynamic<?>) call(in, "writeChunk", new Class<?>[] {ChunkPos.class, com.mojang.serialization.DynamicOps.class}, pos, ops)).getValue();
-            if (!back.equals(tag)) bad(at + " " + x + " " + z + ": POI read and written by vanilla: " + first(tag, (CompoundTag) back));
+            if (!byPlace((CompoundTag) back).equals(byPlace(tag))) bad(at + " " + x + " " + z + ": POI read and written by vanilla: " + first(tag, (CompoundTag) back));
             // Through a region file of vanilla's own, too.
             theirs.write(pos, (CompoundTag) back).join();
-            if (!theirs.read(pos).join().map(tag::equals).orElse(false)) bad(at + " " + x + " " + z + ": POI from vanilla's own file");
+            if (!theirs.read(pos).join().map(back::equals).orElse(false)) bad(at + " " + x + " " + z + ": POI from vanilla's own file");
             return records;
         }
 

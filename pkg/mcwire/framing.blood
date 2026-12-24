@@ -28,50 +28,50 @@ priv fn parse_frame_len(bytes: [u8]) -> Option<(u64, u64)> fails { Error } {
         let b = bytes[i]
         val |= (b & 0x7F).to_u64() << (i * 7)
         if (b & 0x80) == 0 {
-            if val == 0 { fail Error.EmptyFrame }
+            if val > MAX_FRAME_LEN { fail Error.FrameTooLarge }
             return .Some((val, i + 1))
         }
     }
     fail Error.FrameTooLarge
 }
 
-/// Decodes one complete frame body, decompressing it when compression is set. False if it holds no packet.
+/// Decodes one complete frame body, decompressing it when compression is set.
 priv fn decode_frame(
     frame: [u8],
     compression: Option<u64>,
     mut scratch: std.compress.deflate.InflateScratch,
     mut inflated: Vec<u8>,
     mut out: Packet,
-) -> bool fails { Error } {
+) fails { Error } {
     let .Some(threshold) = compression else {
         packet_from_data(frame, mut out)?
-        return true
+        return
     }
     let r = Reader.new(frame)
     let declared_i = r.var_int()?
-    let input = frame[r.pos()..]
-    // Vanilla takes a packet of any size uncompressed, and refuses only what says it is compressed.
-    if declared_i == 0 {
-        // Netty never calls a decoder with nothing to read, so an empty packet goes unnoticed.
-        if input.len() == 0 { return false }
-        packet_from_data(input, mut out)?
-        return true
-    }
-    if declared_i < 0 || declared_i.to_u64() < threshold { fail Error.CompressionTooSmall }
+    let after_len = r.pos()
+    if declared_i < 0 { fail Error.CompressionTooLarge }
     let declared = declared_i.to_u64()
     if declared > MAX_INFLATED_LEN { fail Error.CompressionTooLarge }
+    if declared == 0 {
+        let raw_len = frame.len() - after_len
+        if raw_len > threshold { fail Error.NotCompressed }
+        packet_from_data(frame[after_len..], mut out)?
+        return
+    }
+    if declared < threshold { fail Error.CompressionTooSmall }
     inflated.clear()
     let opts = std.compress.deflate.Options { max_out: declared }
-    // Java's Inflater stops at the declared length: what else the stream holds, or what follows it, is not looked at.
-    let got = std.compress.deflate.inflate_zlib_prefix_with_scratch_into(input, opts, mut scratch, mut inflated) catch {
-        std.compress.deflate.Error.Truncated => fail Error.CompressionMismatch,
-        std.compress.deflate.Error.UnsupportedDictionary => fail Error.CompressionMismatch,
+    let input = frame[after_len..]
+    let got = try {
+        std.compress.deflate.inflate_zlib_consumed_with_scratch_into(input, opts, mut scratch, mut inflated)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail Error.CompressionMismatch,
         _ => fail Error.CompressionFailed,
     }
-    let written = match got { .Complete { written, .. } => written, .PrefixReached { written, .. } => written, .NeedInput { written, .. } => written }
-    if written != declared { fail Error.CompressionMismatch }
+    if got.written != declared { fail Error.CompressionMismatch }
+    if got.consumed != input.len() { fail Error.CompressionFailed }
     packet_from_data(inflated.view_of(), mut out)?
-    true
 }
 
 /// Incremental packet decoder. Bytes are pushed as they arrive; each `next`
@@ -131,44 +131,21 @@ pub fn Decoder.next(mut d: Decoder) -> Option<Packet> fails { Error } {
 
 /// `next` into a packet used before, whose buffer is taken again. False when no whole frame is there.
 pub fn Decoder.next_into(mut d: Decoder, mut packet: Packet) -> bool fails { Error } {
-    loop {
-        let parsed: Option<(u64, u64)> = {
-            let view = d.buf.view_of()
-            parse_frame_len(view)?
-        }
-        let .Some(span) = parsed else { return false }
-        let end = span.1 + span.0
-        if end > d.buf.len() { return false }
-        let found = {
-            let frame = d.buf.view_range(span.1, end)
-            decode_frame(frame, d.compression, mut d.scratch, mut d.inflated, mut packet)?
-        }
-        d.buf.consume(end)
-        if found { return true }
+    let parsed: Option<(u64, u64)> = {
+        let view = d.buf.view_of()
+        parse_frame_len(view)?
     }
-}
-
-/// The exception vanilla's decoders throw for the frame at the front of `d`, which `next` refused with `e`:
-/// what `Throwable.toString` gives, and a kicked client reads.
-pub fn Decoder.trouble(d: Decoder, e: Error) -> str {
-    match e {
-        .EmptyFrame => return "io.netty.handler.codec.CorruptedFrameException: Frame length cannot be zero",
-        .FrameTooLarge => return "io.netty.handler.codec.CorruptedFrameException: length wider than 21-bit",
-        _ => {},
+    let .Some(span) = parsed else { return false }
+    let len = span.0
+    let header = span.1
+    let end = header + len
+    if end > d.buf.len() { return false }
+    {
+        let frame = d.buf.view_range(header, end)
+        decode_frame(frame, d.compression, mut d.scratch, mut d.inflated, mut packet)?
     }
-    let r = Reader.new(d.buf.view_of())
-    let len = (r.var_int() ?? 0).to_i64()
-    let declared = r.var_int() ?? 0
-    let threshold = d.compression ?? 0
-    let why = match e {
-        .VarIntTooLong => "java.lang.RuntimeException: VarInt too big",
-        .Truncated => "java.lang.IndexOutOfBoundsException: readerIndex(${len}) + length(1) exceeds writerIndex(${len})",
-        .CompressionTooSmall => "Badly compressed packet - size of ${declared} is below server threshold of ${threshold}",
-        .CompressionTooLarge => "Badly compressed packet - size of ${declared} is larger than protocol maximum of ${MAX_INFLATED_LEN}",
-        .CompressionMismatch => "Badly compressed packet - actual length of uncompressed payload ${d.inflated.len()} is does not match declared size ${declared}",
-        _ => "java.util.zip.DataFormatException: invalid stream",
-    }
-    "io.netty.handler.codec.DecoderException: ${why}"
+    d.buf.consume(end)
+    true
 }
 
 /// Packet encoder with reusable compression and payload scratch buffers.

@@ -16,9 +16,6 @@ pub struct ChunkCell {
     pub changed: bool
     /// The tick its last frame was made in, and whether light changed since.
     pub framed_at: i64
-    /// The tick it was last sent to somebody or waited for, and whether its frame is gone because nobody asked for long.
-    pub asked: i64
-    pub idle: bool
     pub stale_light: bool
     /// The same since the frame a worker is making now.
     pub stale_since_encode: bool
@@ -85,12 +82,14 @@ pub struct LiveWorld {
     /// Buffers for the parts of a chunk's packet, kept for their room.
     parts: PacketParts
     pub border: mctravel.Border
-    /// Its points of interest: portals, lightning rods, beds, work stations.
-    pub points: Points
+    /// Its lightning rods.
+    pub rods: PortalPlaces
     /// Who sleeps here.
     pub sleep: SleepVote
     /// The clock its days go by, `DimensionType.defaultClock`.
     pub clock: Option<u8>
+    /// Its nether portals.
+    pub portals: PortalPlaces
     /// `emptyTime`: ticks since something last kept the level going.
     pub empty_ticks: i32
     pub kind: LevelKind
@@ -147,7 +146,8 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
     LiveWorld {
         parts: PacketParts { data: std.bytes.Bytes.new(), sections: std.bytes.Bytes.new(), light: std.bytes.Bytes.new() },
         border: mctravel.Border.new(mctravel.BorderSettings {}, WIDEST),
-        points: Points.new(kind.min_y >> 4, kind.height >> 4),
+        portals: PortalPlaces.new(),
+        rods: PortalPlaces.new(),
         sleep: SleepVote {},
         clock: .None,
         empty_ticks: 0,
@@ -222,11 +222,12 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
         w.fluid_ticks.unpack(key, w.time)
     }
     let (x, z) = (c.x, c.z)
-    w.points.meet(c, w.facts)
+    w.note_places(c)
     w.cells.slots.insert(key, w.cells.all.len().to_u32())
-    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, asked: w.time, idle: false, stale_light: false, stale_since_encode: false, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
+    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, stale_light: false, stale_since_encode: false, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
     if changed { w.plan.changed(key) }
     w.settle_tiles(tiles)
+    w.find_points(w.cells.all.len() - 1)
     let at = w.cells.all.len() - 1
     w.life.chunk_came(key, std.mem.take(mut w.cells.all[at].rest.entities), made, peopled)
     let owed = w.owed.get_cloned(key)
@@ -252,23 +253,44 @@ priv fn LiveWorld.join_light(mut w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i3
 
 /// Where the light on two sides of a border may not fit: the blocks on this side.
 fn LiveWorld.find_owing(w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, rows: Rows, mut owing: Vec<(i32, i32, i32)>) {
-    let bottom = (w.kind.min_y >> 4) - 1
+    let bottom = w.kind.min_y - 16
     for row in 0..w.kind.height / 16 + 2 {
         if !rows.has(row) { continue }
-        let unsure = w.light.unsure_border(cx, bottom + row, cz, dx, dz)
-        for y in 0i32..16 {
-            let left = unsure[y.to_u64()]
-            while left != 0 {
-                let k = (left.trailing_zeros() / 4).to_i32()
-                owing.push((border_block(cx, dx, k), (bottom + row) * 16 + y, border_block(cz, dz, k)))
-                left &= left - 1
-            }
+        // Mostly each of the four layers has one level all over: then one height tells of all sixteen.
+        let sy = (bottom >> 4) + row
+        let even = true
+        for sky in [true, false] { even = even && w.is_even(sky, cx, sy, cz) && w.is_even(sky, cx + dx, sy, cz + dz) }
+        if even {
+            let any = false
+            for k in 0i32..16 { any = any || w.may_owe(cx, sy * 16, cz, dx, dz, k) }
+            if !any { continue }
         }
+        for y in sy * 16..sy * 16 + 16 { for k in 0i32..16 {
+            if w.may_owe(cx, y, cz, dx, dz, k) { owing.push((border_block(cx, dx, k), y, border_block(cz, dz, k))) }
+        } }
     }
 }
 
 /// The block at place `k` along the border of chunk `c` towards `d`; along the border itself with `d` 0.
 fn border_block(c: i32, d: i32, k: i32) -> i32 { c * 16 + (if d > 0 { 15 } else if d < 0 { 0 } else { k }) }
+
+/// Whether a section's light of one kind is the same at all its heights. Without a layer it is what is above.
+priv fn LiveWorld.is_even(w: LiveWorld, sky: bool, cx: i32, sy: i32, cz: i32) -> bool {
+    match w.light.layer(sky, cx, sy, cz) {
+        .Some(l) => l.uniform_level() is .Some(_),
+        .None => true,
+    }
+}
+
+/// Not when both sides are all dark or in full daylight: then neither can owe the other anything.
+fn LiveWorld.may_owe(w: LiveWorld, cx: i32, y: i32, cz: i32, dx: i32, dz: i32, k: i32) -> bool {
+    let (x, z) = (border_block(cx, dx, k), border_block(cz, dz, k))
+    for sky in [true, false] {
+        let here = w.light.level(sky, x, y, z)
+        if here != w.light.level(sky, x + dx, y, z + dz) || (here > 0 && here < 15) { return true }
+    }
+    false
+}
 
 /// Takes a chunk out of the world; the chunk itself, with its light and ticks, if it changed.
 pub fn LiveWorld.remove_chunk(mut w: LiveWorld, key: i64) -> Option<Arrived> {
@@ -307,13 +329,6 @@ fn LiveWorld.save_of(w: LiveWorld, i: u64) -> mcsave.ChunkSave {
         game_time: w.time, inhabited_time: w.cells.all[i].inhabited, light_correct: w.cells.all[i].rest.light_correct, block_entities: tags,
         block_ticks: w.block_ticks.pack(key, w.time) ?? [], fluid_ticks: w.fluid_ticks.pack(key, w.time) ?? [],
     })
-}
-
-/// Notes a place that changed since the frame of the chunk at `i` was made. Without a frame there is nothing to correct.
-fn LiveWorld.remember_change(mut w: LiveWorld, i: u64, place: u32) {
-    if w.cells.all[i].idle { return }
-    remember_place(mut w.cells.all[i].since_frame, place)
-    remember_place(mut w.cells.all[i].since_encode, place)
 }
 
 /// Adds a place, once in a while without the repeats, so that a clock running for hours stays small.

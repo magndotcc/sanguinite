@@ -11,7 +11,7 @@ mkdir -p "$cls" "$HOME/.cache/bmc-ws/mcexec-run"
 exec 8> "$HOME/.cache/bmc-ws/mcexec-rig.lock"; flock 8
 export BMC_JAVA_TIMEOUT=${LIMIT:-300}
 if [ ! -e "$cls/built" ] || [ -n "$(find "$here" -maxdepth 1 -name '*.java' -newer "$cls/built")" ]; then
-"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -Xmaxerrs 60 -d "$cls" -cp "$cp" "$here"/{WatchAgent,Watch,WorldRig,CommandRig,CommandOps,ModifierOps}.java
+"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -Xmaxerrs 60 -d "$cls" -cp "$cp" "$here"/{WatchAgent,Watch,WorldRig,CommandRig,CommandOps}.java
 printf 'Premain-Class: mcexecfixtures.WatchAgent\n' > "$cls/m.txt"
 "$java" -Xmx256m -m jdk.jartool/sun.tools.jar.Main cfm "$agent" "$cls/m.txt" -C "$cls" mcexecfixtures/WatchAgent.class
 touch "$cls/built"

@@ -467,7 +467,7 @@ public final class CommandRig {
             rig.index(e);
             e.setLevelCallback(new EntityInLevelCallback() {
                 @Override public void onMove() { place(e, s); }
-                @Override public void onRemove(Entity.RemovalReason why) { seats.remove(e); here.remove(e); e.setLevelCallback(NULL); if (why.shouldDestroy()) getScoreboard().entityRemoved(e); }
+                @Override public void onRemove(Entity.RemovalReason why) { seats.remove(e); here.remove(e); e.setLevelCallback(NULL); }
             });
             seats.put(e, s);
             place(e, s);

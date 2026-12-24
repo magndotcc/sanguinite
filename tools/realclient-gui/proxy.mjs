@@ -29,7 +29,7 @@ const height = (c, k, x, z) => { const m = c.heightmaps.find(m => m.kind === k);
 const POSE = 20
 const SIMPLE = {
   0: r => r.u8(), 1: r => r.varint(), 2: r => Number(r.varlong()), 3: r => r.f32(), 4: r => r.string(), 5: r => P.readNbt(r), 6: r => r.bool() && P.readNbt(r),
-  7: r => { const s = stack(r); if (s.cut) throw new Error('cut'); return s }, 8: r => r.bool(), 11: r => r.bool() && r.instruction(), 17: r => { if (r.varint()) throw new Error('cut'); return 0 },
+  7: r => { const s = stack(r); if (s.cut) throw new Error('cut'); return s }, 8: r => r.bool(), 11: r => r.bool() && r.instruction(), 12: r => r.varint(), 17: r => { if (r.varint()) throw new Error('cut'); return 0 },
   18: r => [r.varint(), r.varint(), r.varint()], 20: r => r.varint()
 }
 const sound = r => { const n = r.varint(); if (n) return named('sound_event', n - 1); const s = r.string(); if (r.bool()) r.f32(); return s }
@@ -139,6 +139,11 @@ class Session {
       case 'remove_mob_effect': return fact('uneffect', { id: r.varint(), effect: named('mob_effect', r.varint()) })
       case 'set_entity_motion': return fact('push', { id: r.varint() })
       case 'set_entity_link': return fact('leash', { id: r.i32(), to: r.i32() })
+      case 'boss_event': { r.i64(); r.i64(); const op = r.varint(); return fact('boss', { op, ...(op === 2 ? { left: r.f32() } : {}) }) }
+      case 'mount_screen_open': return fact('mount', { menu: r.varint(), columns: r.varint(), id: r.i32() })
+      case 'show_dialog': return fact('dialog', { bytes: p.length })
+      case 'clear_dialog': return fact('undialog')
+      case 'level_event': return fact('level', { event: r.i32() })
       case 'set_camera': return fact('camera', { id: r.varint() })
       case 'update_advancements': return fact('awards', { bytes: p.length, reset: r.bool(), names: [...new Set(p.toString('latin1').match(/(?:story|adventure|nether|end|husbandry)\/[a-z_]+/g) ?? [])] })
       case 'cooldown': return fact('cooldown', { group: r.string(), ticks: r.varint() })

@@ -255,7 +255,9 @@ async function item_dropped ({ a, b }) {
   a.send('play', 'player_action', P.playerAction(4, a.floor, 0, 0))
   await until(() => came(b, ENTITY.item, from).length === 1, 3000, 'the other player does not see the item')
   const item = came(b, ENTITY.item, from)[0].decoded
-  await sleep(2500) // two seconds nobody may take it
+  // Out of reach, or the thrower has it back after the two seconds nobody may take it.
+  a.go({ x: a.floor.x + 0.5, y: a.floor.y, z: a.floor.z - 4.5 }, 1)
+  await sleep(2500)
   const mark = [a.mark(), b.mark()]
   for (const [x, z] of [[0, 1], [0, 2], [-1, 1], [1, 1], [0, 0]]) {
     b.go({ x: a.floor.x + x + 0.5, y: a.floor.y, z: a.floor.z + z + 0.5 }, 1)

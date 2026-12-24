@@ -107,6 +107,23 @@ final class Hands {
         }
     }
 
+    /** The item of every block state that `getCloneItemStack` gives where no block entity is, without and with its data. */
+    static void clones() {
+        var at = new net.minecraft.core.BlockPos(5, 90, 5);
+        for (var b : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+            var states = b.getStateDefinition().getPossibleStates();
+            Play.begin("clone " + net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath() + "/any", Uses.seed++);
+            Play.step("clones " + net.minecraft.world.level.block.Block.getId(states.get(0)) + " " + states.size(), () -> {
+                String old = "";
+                for (int n = 0; n < states.size(); n++) {
+                    String now = Play.hex(states.get(n).getCloneItemStack(Play.level, at, false)) + " " + Play.hex(states.get(n).getCloneItemStack(Play.level, at, true));
+                    if (!now.equals(old)) UseLevel.log("Y " + n + " " + now);
+                    old = now;
+                }
+            });
+        }
+    }
+
     static void picking() {
         String[] kinds = {"cow", "zombie", "ender_dragon", "iron_golem", "villager", "oak_boat", "bamboo_chest_raft", "minecart", "chest_minecart", "spawner_minecart", "tnt_minecart", "command_block_minecart", "furnace_minecart", "hopper_minecart", "armor_stand", "end_crystal", "painting", "leash_knot", "item_frame", "glow_item_frame", "cushion", "arrow", "experience_orb", "interaction", "marker", "mannequin", "snowball", "falling_block", "tnt"};
         for (String kind : kinds) for (GameType mode : MODES) for (int way = 0; way < 6; way++) {

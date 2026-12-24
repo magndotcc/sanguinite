@@ -32,6 +32,10 @@ const measures = [
   ['Generating normal terrain for one player, view 32', 'KB sent per chunk', 'less', r => r.what === 'chunks', r => r.kbPerChunk],
   ['Generating normal terrain for one player, view 32', 'Peak memory, MB', 'less', r => r.what === 'chunks', r => r.peakMb]
 ]
+for (const kind of new Set(rows.filter(r => r.what === 'tiles' && r.kind).map(r => r.kind))) {
+  const is = r => r.what === 'tiles' && r.kind === kind; const g = 'Block entities near one player: 2,000 hoppers in chains, 500 furnaces, 200 spawners, 300 hives'
+  measures.push([g, `Tick with ${kind}, ms`, '', is, r => r.tickMs], [g, `Tick with ${kind}, 99th percentile, ms`, '', is, r => r.tickP99], [g, `CPU of all threads per tick with ${kind}, ms`, '', is, r => r.cpuMsPerTick])
+}
 const loads = [...new Map(rows.filter(r => r.what === 'load' && !r.broke).map(r => [`${r.bots} ${r.mode}`, r])).values()].sort((a, b) => a.bots - b.bots || b.mode.localeCompare(a.mode))
 for (const { bots, mode } of loads) {
   const g = `${bots} bot${bots > 1 ? 's' : ''} ${mode === 'spread' ? 'walking away from each other' : 'walking in one crowd'}`

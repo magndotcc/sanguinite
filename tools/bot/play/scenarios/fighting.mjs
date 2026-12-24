@@ -1,6 +1,7 @@
 // Fights with mobs and between players.
 import { assert, same, near, until, sleep, plus } from '../stage.mjs'
 import { Reader } from '../../lib/wire.mjs'
+import * as P from '../../lib/packets.mjs'
 
 const HEALTH = 9 // entity data of the living
 
@@ -145,6 +146,51 @@ async function armour (s) {
   return '20 to 11.6 at the first blow, twice, and a husk to 12.4'
 }
 
+/// Draws the bow for so long, aimed at `at`, and lets go.
+async function shoot (p, at, ms) {
+  await p.lookAt(at)
+  await p.useItem(at); await sleep(ms)
+  p.send('play', 'player_action', P.playerAction(6, { x: 0, y: 0, z: 0 }, 0, 0))
+}
+
+async function bow (s) {
+  await s.must('time set midnight'); await s.must('gamerule natural_health_regeneration false')
+  const p = await s.join('Archer'), q = await s.join(), o = await s.floor(8, 8, { wide: 10 })
+  await s.bring(p, o); await s.bring(q, plus(o, -5, 0, 0))
+  await s.give(p, 'bow'); await s.give(p, 'arrow', 8); await p.hold('bow')
+  const cow = await s.summon(p, 'cow', plus(o, 7, 0, 0), '{NoAI:1b}')
+  await shoot(p, { x: cow.x, y: cow.y + 1, z: cow.z }, 1300)
+  const arrow = await s.sign('shooting with a bow', () => q.near('arrow', 30)[0] ?? [...q.gone.values()].find(e => e.type === 'arrow'), 2000, 'a drawn bow shoots nothing')
+  assert(arrow.uuid, 'an arrow without a uuid')
+  await p.has('arrow', 7); await until(() => p.stackOf('bow').parts.damage === 1, 1000, 'a shot does not wear the bow')
+  // Three blocks a tick, two damage for each: 6, and 0 to 4 more for a full draw.
+  await until(() => cow.data[HEALTH] < 10 || !p.entities.has(cow.id), 2000, 'the arrow does nothing to the cow')
+  assert(cow.data[HEALTH] >= 0 && cow.data[HEALTH] <= 4, `a cow of 10 has 0 to 4 health left after a full draw, here ${cow.data[HEALTH]}`)
+  const full = 10 - cow.data[HEALTH]
+  await s.must('kill @e[type=cow]')
+  const other = await s.summon(p, 'cow', plus(o, 0, 0, 6), '{NoAI:1b}')
+  await shoot(p, { x: other.x, y: other.y + 1.3, z: other.z }, 500)
+  await until(() => other.data[HEALTH] < 10, 2000, 'half a draw does nothing to the cow')
+  assert(other.data[HEALTH] >= 6 && other.data[HEALTH] <= 8, `half a draw takes 2 to 4 of 10 health, ${other.data[HEALTH]} are left`)
+  const half = 10 - other.data[HEALTH]
+  await s.must('kill @e[type=cow]')
+  // Into a wall, and out of it again.
+  const wall = plus(o, 0, 1, -5); await s.set(wall, 'stone'); await p.sees(wall, 'stone')
+  const had = p.count('arrow')
+  await shoot(p, { x: wall.x + 0.5, y: wall.y + 0.6, z: wall.z + 1 }, 1300)
+  await p.has('arrow', had - 1)
+  const stuck = await until(() => p.near('arrow', 12)[0], 2000, 'no arrow in the wall')
+  await sleep(700)
+  await p.walk(stuck.x, wall.z + 1.4, { within: 0.2 })
+  await p.has('arrow', had, 3000, 'the arrow in the wall is not picked up')
+  // The other way round.
+  await s.bring(p, o)
+  await s.summon(p, 'skeleton', plus(o, 7, 0, 0), '{equipment:{mainhand:{id:"minecraft:bow"}}}')
+  await until(() => p.health.health < 20 || q.health.health < 20, 20000, 'a skeleton with a bow hits nobody')
+  assert([p, q].some(w => w.near('arrow', 40).length || [...w.gone.values()].some(e => e.type === 'arrow')), 'hurt, but not by an arrow')
+  return `${full} damage by a full draw, ${half} by half of one, and a skeleton hits back`
+}
+
 const ZOMBIE = [{ id: 'zombie', x: 22.5, y: -60, z: 8.5, nbt: '{IsBaby:0b}' }]
 
 export default [
@@ -153,5 +199,6 @@ export default [
   { name: 'night', about: 'a night on a plain, with the mobs that come', run: night, off: ['add_entity'] },
   { name: 'zombie', about: 'be bitten by a zombie, then kill it', run: zombie, limit: 75, saved: ZOMBIE, off: ['set_health', 'set_entity_data'] },
   { name: 'players_fight', about: 'one player hits another', run: players_fight, off: ['set_health'] },
-  { name: 'armour', about: 'armour counts from the first blow on, also after joining again and on mobs', run: armour, off: ['set_health'] }
+  { name: 'armour', about: 'armour counts from the first blow on, also after joining again and on mobs', run: armour, off: ['set_health'] },
+  { name: 'bow', about: 'full and half draws, an arrow out of a wall, and a skeleton that shoots back', run: bow, off: ['set_entity_data'] }
 ]

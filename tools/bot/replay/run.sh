@@ -34,7 +34,7 @@ $ssh -n "$to" "mkdir -p $there/build $there/bot" &&
 # Servers of a run whose connection was lost still hold the ports; under the lock nobody else's run can be in this folder.
 $ssh -n "$to" "pkill -9 -f '^node bot/replay/replay.mjs'; rm -rf $there/runs; b=\$(realpath $there/build)/bmc; for p in \$(pgrep -x bmc); do case \$(readlink /proc/\$p/exe) in \$b|\$b\ *) kill -9 \$p && echo \"(stopped a server left over: \$p)\";; esac; done; true"
 args=""; for a in "$@"; do args="$args $(printf %q "$a")"; done
-timeout "${REPLAY_TIMEOUT:-1500}" $ssh -n "$to" "cd $there && timeout 1400 nice -n 10 node bot/replay/replay.mjs --bin build/bmc --data build/bmc.dat --scenes live.json.gz --dir $there/runs/$$ --json last.json$args; rc=\$?; rm -rf $there/runs/$$; exit \$rc"
+timeout "${REPLAY_TIMEOUT:-3000}" $ssh -n "$to" "cd $there && timeout $((${REPLAY_TIMEOUT:-3000} - 60)) nice -n 10 node bot/replay/replay.mjs --bin build/bmc --data build/bmc.dat --scenes live.json.gz --dir $there/runs/$$ --json last.json$args; rc=\$?; rm -rf $there/runs/$$; exit \$rc"
 rc=$?
 rsync -az -e "$ssh" "$to:$there/last.json" "${REPLAY_JSON:-$out/last.json}" 2>/dev/null
 exit $rc

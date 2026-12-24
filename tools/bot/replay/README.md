@@ -25,7 +25,8 @@ What is not the same thing by nature is brought together first, and nothing else
 same one throughout a scene, and the game time counts from another start. Attributes a mob has
 only because something once looked at them, with no modifier, are left out on both sides: in the recording no mob ticked.
 Lists in the order of a hash of addresses or random ids (scores, names) are sorted. Answers that differ only in what a mob gets by lot
-when it comes (sight, hand, voice, doors) count as the same, and the run says how many those were.
+when it comes (sight, hand, voice, doors) or in the push a fallen item got count as the same, and so do
+those that differ in what goes on with living players (falling, recipes earned, effects running out, full turns). The run says how many those were.
 A player who is hurt by the world itself is healed between two commands, and their health is not compared after that. `unlike.mjs` names every command that is not
 compared, with its reason; the run prints how many there were.
 

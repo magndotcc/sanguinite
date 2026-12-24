@@ -3,11 +3,14 @@
 //                not whole), or pattern, "bad" and the message of Java's exception (hex)
 //   names.tsv    the same as flags.tsv, with `\\N{..}` in every pattern
 //   classes.tsv  a pattern of one set, and the characters it takes: ranges in hex, or "bad"
-// Left out are sets under the flag `c`, which mcanvil refuses. fixtures/run.sh runs it.
+//   composed.tsv the same as flags.tsv, with sets under the flag `c` in every pattern; flags.tsv
+//                has none of those
+// fixtures/run.sh runs it.
 import java.io.*;
 import java.lang.Character.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.*;
 import java.util.stream.*;
@@ -126,6 +129,75 @@ public class PatternFixtures {
         }
     }
 
+    // What sets under the flag `c` may take, and what makes it up.
+    static final String[] MADE = {"é", "ḗ", "Å", "\u212b", "ǻ", "ǖ", "ệ", "ỗ", "ṩ", "ΐ", "\u1fd3", "ᾧ", "ώ", "가", "각", "힣", "ऩ", "क़", "ো", "が", "\ufb1d", "\u2adc", "\u0344", "\u0340", "\u1fbe", "\u212a", "ķ", "豈", "\ud834\udd5e", "\ud804\udc9a", "≠", "i\u0307", "İ", "a"};
+    static final String[] MARKS = {"\u0301", "\u0301", "\u0300", "\u0302", "\u0304", "\u0307", "\u0308", "\u030a", "\u0323", "\u0323", "\u0327", "\u0328", "\u0338", "\u0345", "\u0313", "\u0342", "\u093c", "\u09be", "\u3099", "\u05b4", "\u20dd", "\u200d", "\u0340", "\u0344", "\u1fbe", "\ud804\udcba", "\u1161", "\u1175", "\u11a8", "\u11c2", "\u11a7", "\u0334"};
+    static final String[] FIRSTS = {"a", "e", "u", "o", "s", "A", "i", "k", "K", "ι", "ω", "α", "=", "ᄀ", "ᄒ", "ᅡ", "न", "क", "ে", "か", "י", "\ud804\udc99", "\r", "\n", "1", "\ud81b\udd67", " "};
+
+    static String made(Random r) {
+        var s = MADE[r.nextInt(MADE.length)];
+        return r.nextInt(3) > 0 ? s : Normalizer.normalize(s, Normalizer.Form.NFD);
+    }
+
+    static String wide(Random r) {
+        int k = r.nextInt(10);
+        if (k == 0) return new String[] {"\\p{L}", "\\P{L}", "\\pM", "\\p{Ll}", "\\P{Lu}", "\\p{IsGreek}", "\\p{IsHangul}", "\\p{InLatin1Supplement}", "\\P{ASCII}"}[r.nextInt(9)];
+        var s = new StringBuilder(r.nextInt(4) == 0 ? "[^" : "[");
+        for (int i = 1 + r.nextInt(3); i > 0; i--) s.append(switch (r.nextInt(9)) {
+            case 0 -> "\\p{L}"; case 1 -> "가-힣"; case 2 -> "à-ÿ"; case 3 -> "\\P{Lu}&&"; case 4 -> "\\x{100}-\\x{1fff}"; default -> made(r); });
+        return s.append("]").toString();
+    }
+
+    static String composedText(Random r) {
+        var s = new StringBuilder();
+        for (int i = 1 + r.nextInt(3); i > 0; i--) {
+            s.append(r.nextInt(3) > 0 ? made(r) : FIRSTS[r.nextInt(FIRSTS.length)]);
+            for (int k = r.nextInt(4); k > 0; k--) s.append(MARKS[r.nextInt(MARKS.length)]);
+        }
+        return switch (r.nextInt(4)) { case 0 -> Normalizer.normalize(s, Normalizer.Form.NFD); case 1 -> Normalizer.normalize(s, Normalizer.Form.NFC); default -> s.toString(); };
+    }
+
+    static void composed(Path file) throws IOException {
+        var r = new Random(2641);
+        var rows = new LinkedHashSet<String>();
+        String[] after = {"", "", "", "*", "+", "?", "*?", "+?", "??", "*+", "?+", "{2}", "{1,2}?", "{0,3}", "{2,}"};
+        String[] between = {"", "", "", "", ".", "\\X", "\\b{g}", "$", "^", "\\b", "\\pM*", "a", "\u0301", "|", "\\1", "(?-c)", "(?i)", "(?iu)", "(?U)", "(?x)"};
+        int bad = 0, found = 0, all = 0, slow = 0;
+        // Every character that has parts, alone and under sets with it and without.
+        for (int c = 0; c < 0x110000; c++) {
+            if (c >= 0xd800 && c <= 0xdfff || c >= 0xac00 && c <= 0xd7a3 && c % 97 != 0) continue;
+            var one = Character.toString(c);
+            var parts = Normalizer.normalize(one, Normalizer.Form.NFD);
+            if (parts.equals(one)) continue;
+            var regex = "(?c)[" + one + "]";
+            var p = Pattern.compile(regex);
+            for (var text : new String[] {parts, one, parts + "\u0301"}) { var both = answers(p, text); rows.add(hex(regex) + "\t" + hex(text) + "\t" + (both[0] ? "t" : "f") + (both[1] ? "t" : "f")); }
+        }
+        while (rows.size() < 40000) {
+            var s = new StringBuilder(new String[] {"(?c)", "(?c)", "(?c)", "(?ci)", "(?ciu)", "(?cU)", "(?cx)"}[r.nextInt(7)]);
+            for (int i = 1 + r.nextInt(3); i > 0; i--) {
+                s.append(between[r.nextInt(between.length)]);
+                var set = wide(r) + after[r.nextInt(after.length)];
+                s.append(switch (r.nextInt(12)) { case 0 -> "(" + set + ")\\1"; case 1 -> "(?<=" + set + ")"; case 2 -> "(?<!" + set + ")"; case 3 -> "(?=" + set + ")"; case 4 -> "(" + set + ")*"; case 5 -> "(?:" + set + "|" + wide(r) + ")+"; case 6 -> "(?>" + set + ")"; case 7 -> "(" + set + "){1,2}"; default -> set; });
+            }
+            var regex = s.toString();
+            Pattern p;
+            try { p = Pattern.compile(regex); } catch (RuntimeException e) {
+                if (bad < 1500 && rows.add(hex(regex) + "\tbad\t" + hex(e.getMessage()))) bad++;
+                continue;
+            }
+            for (int k = 0; k < 6; k++) {
+                var text = composedText(r);
+                var both = answers(p, text);
+                if (both == null) { slow++; break; }
+                rows.add(hex(regex) + "\t" + hex(text) + "\t" + (both[0] ? "t" : "f") + (both[1] ? "t" : "f"));
+            }
+        }
+        for (var row : rows) { all++; if (row.endsWith("\ttf") || row.endsWith("\ttt")) found++; }
+        Files.write(file, rows);
+        System.out.println(all + " cases of composed characters, " + bad + " refused, " + found + " found; left out " + slow + " that took Java too long");
+    }
+
     static java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
 
     static boolean[] answers(Pattern p, String text) {
@@ -211,6 +283,7 @@ public class PatternFixtures {
         if (a.length < 2 || a[1].equals("flags")) flags(Path.of(a[0], "flags.tsv"));
         if (a.length < 2 || a[1].equals("classes")) classes(Path.of(a[0], "classes.tsv"));
         if (a.length < 2 || a[1].equals("names")) names(Path.of(a[0], "names.tsv"));
+        if (a.length < 2 || a[1].equals("composed")) composed(Path.of(a[0], "composed.tsv"));
         System.exit(0);
     }
 }

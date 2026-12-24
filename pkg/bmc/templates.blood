@@ -1,0 +1,403 @@
+// Structure templates that players save with structure blocks, in the folder `generated` of the world, as vanilla's
+// `StructureTemplateManager` and `StructureTemplate` keep them. Everything in the folder is read when the server starts,
+// packed, so that no tick waits for the disk; writing is the file thread's.
+namespace bmc
+
+/// `StructureTemplate` and who made it.
+pub struct SavedTemplate {
+    whole: mcfeat.Template
+    author: str
+}
+
+/// What the world's folder has under a name.
+enum OnDisk {
+    /// The file as it is.
+    Packed(Vec<u8>)
+    /// Saved since the start.
+    Ready(SavedTemplate)
+}
+
+/// `StructureTemplateManager`: what is known by name, and what the folder has.
+pub struct TemplateStore {
+    known: Map<str, SavedTemplate>
+    folder: Map<str, OnDisk>
+    /// What went wrong while reading, for the next tick's log.
+    notes: Vec<mcanvil.LogLine>
+}
+
+fn TemplateStore.new() -> TemplateStore { TemplateStore { known: Map.new(), folder: Map.new(), notes: [] } }
+
+/// The largest file that is read, and how much all of them may take in memory.
+const TEMPLATE_FILE_LIMIT: u64 = 1 << 25
+const TEMPLATE_FILES_LIMIT: u64 = 1 << 28
+/// What the NBT of one may take, by vanilla's accounting.
+const TEMPLATE_NBT_LIMIT: u64 = 1 << 30
+/// Folders in folders, at most.
+const TEMPLATE_DEPTH: u32 = 32
+
+/// Reads the folder `generated` of the world in `world`; for starting only.
+fn TemplateStore.open(world: str, mut lines: Vec<mcanvil.LogLine>) -> TemplateStore needs { std.sys.Fs } {
+    let s = TemplateStore.new()
+    let root = "${world}/generated"
+    let room = TEMPLATE_FILES_LIMIT
+    let spaces: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(root)
+    if spaces is .Ok(all) { for e in all { if e.kind is .Dir && is_plain_name(e.name) { s.read_folder("${root}/${e.name}/structure", "${e.name}:", 0, mut room, mut lines) } } }
+    s
+}
+
+priv fn TemplateStore.read_folder(mut s: TemplateStore, path: str, prefix: str, depth: u32, mut room: u64, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    if depth > TEMPLATE_DEPTH { return }
+    let found: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+    let .Ok(all) = found else { return }
+    for e in all {
+        if !is_plain_name(e.name) { continue }
+        if e.kind is .Dir { s.read_folder("${path}/${e.name}", "${prefix}${e.name}/", depth + 1, mut room, mut lines) } else if e.name.ends_with(".nbt") {
+            let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("${path}/${e.name}")
+            let .Ok(bytes) = read else {
+                lines.push(mcanvil.LogLine.warn("Couldn't load structure from ${path}/${e.name}"))
+                continue
+            }
+            if bytes.len() > TEMPLATE_FILE_LIMIT || bytes.len() > room {
+                lines.push(mcanvil.LogLine.warn("The structure ${path}/${e.name} is too large to be kept ready and is left out"))
+                continue
+            }
+            room -= bytes.len()
+            s.folder.insert("${prefix}${e.name[..e.name.len() - 4]}", .Packed(bytes))
+        }
+    }
+}
+
+/// `[-._a-z0-9]+`, and neither `.` nor `..`.
+fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = std.text.byte(name, i)
+        if !(c == '-' || c == '.' || c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+/// `FileUtil.isPathPartPortable`: what Windows has other uses for is not.
+fn is_portable(name: str) -> bool {
+    if name.ends_with(".") { return false }
+    let stem = up_to(name, ".")
+    if ["com", "clock$", "con", "prn", "aux", "nul"].to_vec().contains(stem) { return false }
+    if stem.len() != 4 || !(stem.starts_with("com") || stem.starts_with("lpt")) { return true }
+    let n = std.text.byte(stem, 3)
+    n < '1' || n > '9'
+}
+
+/// What stands before the first `mark`; everything when there is none.
+fn up_to(text: str, mark: str) -> str {
+    let k = text.find(mark) catch { std.NotFound => return text.clone() }
+    text[..k].clone()
+}
+
+/// `TemplatePathFactory.createAndValidatePathToStructure`, below the world's folder. None for a name no file may have.
+fn template_path(id: str) -> Option<str> {
+    let space = up_to(id, ":")
+    if space.len() >= id.len() || !is_plain_name(space) { return .None }
+    let path = "structure/${id[space.len() + 1..]}.nbt"
+    for part in path.split("/") { if !is_plain_name(part) || !is_portable(part) { return .None } }
+    .Some("generated/${space}/${path}")
+}
+
+// ---------- NBT ----------
+
+priv fn ints(all: [i32]) -> Vec<mcnbt.Tag> {
+    let out: Vec<mcnbt.Tag> = []
+    for n in all { out.push(.Int(n)) }
+    out
+}
+
+/// `NbtUtils.writeBlockState`.
+priv fn state_tag(d: mcdata.Dataset, state: u32) -> mcnbt.Tag {
+    let c = mcnbt.Compound.new()
+    let block = mcdata.state_block_id(d, state)
+    c.put_string("id", mcdata.block_name(d, block))
+    let n = mcdata.block_property_count(d, block)
+    if n > 0 {
+        let p = mcnbt.Compound.new()
+        for i in 0u16..n.to_u16() {
+            let name = mcdata.block_property_name(d, block, i).to_owned()
+            p.put_string(name, mcdata.state_property_by_name(d, state, name) ?? "")
+        }
+        c.put_compound("properties", p)
+    }
+    .Compound(c)
+}
+
+/// `StructureTemplate.save` of one with a single palette, as every saved one has.
+fn SavedTemplate.to_nbt(t: SavedTemplate, d: mcdata.Dataset) -> mcnbt.Compound {
+    let c = mcnbt.Compound.new()
+    let blocks: Vec<mcnbt.Tag> = []
+    let palette: Vec<mcnbt.Tag> = []
+    let numbers: Map<u32, i32> = Map.new()
+    if !t.whole.palettes.is_empty() {
+        for i in 0..t.whole.palettes[0].len() {
+            let b: view mcfeat.TemplateBlock = t.whole.palettes[0][i]
+            let n = numbers.get_cloned(b.state) ?? palette.len().to_i32()
+            if n.to_u64() == palette.len() {
+                palette.push(state_tag(d, b.state))
+                numbers.insert(b.state, n)
+            }
+            let one = mcnbt.Compound.new()
+            one.put_list("pos", ints([b.pos.x, b.pos.y, b.pos.z]))
+            one.put_int("state", n)
+            if b.nbt is .Some(data) { one.put_compound("nbt", data.clone()) }
+            blocks.push(.Compound(one))
+        }
+    }
+    c.put_list("blocks", blocks)
+    c.put_list("palette", palette)
+    let entities: Vec<mcnbt.Tag> = []
+    for e in t.whole.entities {
+        let one = mcnbt.Compound.new()
+        one.put_list("pos", [mcnbt.Tag.Double(e.x), mcnbt.Tag.Double(e.y), mcnbt.Tag.Double(e.z)])
+        one.put_list("blockPos", ints([e.block.x, e.block.y, e.block.z]))
+        one.put_compound("nbt", e.nbt.clone())
+        entities.push(.Compound(one))
+    }
+    c.put_list("entities", entities)
+    c.put_list("size", ints([t.whole.size.x, t.whole.size.y, t.whole.size.z]))
+    c.put_int("DataVersion", DATA_VERSION)
+    c
+}
+
+const DATA_VERSION: i32 = 5141
+
+/// `TemplateSource.load`: a file of any version. None when it cannot be read.
+fn unpack_template(bytes: [u8], b: mcblock.Blocks, d: mcdata.Dataset, mut lines: Vec<mcanvil.LogLine>) -> Option<SavedTemplate> {
+    let read = match mcanvil.read_gzipped(bytes, TEMPLATE_NBT_LIMIT) {
+        .Ok(c) => c.clone(),
+        .Err(why) => {
+            lines.push(mcanvil.LogLine.error("Couldn't load structure: ${why}"))
+            return .None
+        },
+    }
+    let version = read.get_int("DataVersion") ?? 500
+    if version < DATA_VERSION { read = mcfix.upgrade_structure_nbt(read, version, mut lines)? }
+    let blocks = mcgen.GenBlocks.new(d) catch { _ => return .None }
+    .Some(SavedTemplate { whole: mcfeat.read_template(b, blocks, read), author: "?" })
+}
+
+/// `StructureTemplateManager.get`, of what players saved: whether there is one by this name, which `known` then has.
+fn TemplateStore.find(mut s: TemplateStore, id: str, b: mcblock.Blocks, d: mcdata.Dataset) -> bool {
+    if s.known.contains_str(id) { return true }
+    let found: Option<SavedTemplate> = match s.folder.lookup(id) {
+        .Some(.Ready(t)) => .Some(t.clone()),
+        .Some(.Packed(bytes)) => unpack_template(bytes, b, d, mut s.notes),
+        .None => .None,
+    }
+    let .Some(t) = found else { return false }
+    s.known.insert(id.clone(), t)
+    true
+}
+
+// ---------- the world ----------
+
+/// `StructureTemplate.createFromWorld`, without the entities: the blocks from `from` on but structure voids, and air if `no_air`.
+fn TileSide.take_template(s: TileSide, from: mctile.Pos, size: mctile.Pos, author: str, no_air: bool, d: mcdata.Dataset) -> SavedTemplate {
+    let t = mcfeat.Template { size: mcblock.pos(size.x, size.y, size.z), palettes: [], entities: [] }
+    if size.x < 1 || size.y < 1 || size.z < 1 {
+        t.size = mcblock.pos(0, 0, 0)
+        return SavedTemplate { whole: t, author: author.clone() }
+    }
+    let whole: Vec<mcfeat.TemplateBlock> = []
+    let other: Vec<mcfeat.TemplateBlock> = []
+    let tiles: Vec<mcfeat.TemplateBlock> = []
+    for y in 0..size.y { for x in 0..size.x { for z in 0..size.z {
+        let p = from.plus(x, y, z)
+        let state = mcblock.World.state(s.l.w, block_at(p))
+        let block = s.l.b.block(state)
+        if block == mcblock.B_STRUCTURE_VOID || no_air && block == mcblock.B_AIR { continue }
+        let pos = mcblock.pos(x, y, z)
+        if s.l.w.tiles.get(p) is .Some(e) {
+            tiles.push(mcfeat.TemplateBlock { pos, state, nbt: .Some(e.save_with_id(d)) })
+        } else if s.l.b.is(state, mcblock.F_FULL_COLLISION) && s.l.b.kind(state) != mcblock.K_SHULKER_BOX {
+            whole.push(mcfeat.TemplateBlock { pos, state, nbt: .None })
+        } else { other.push(mcfeat.TemplateBlock { pos, state, nbt: .None }) }
+    } } }
+    whole.append_move(other)
+    whole.append_move(tiles)
+    t.palettes.push(whole)
+    SavedTemplate { whole: t, author: author.clone() }
+}
+
+// ---------- between structure blocks and the game ----------
+
+/// Whether the template `name` exists, and what a structure block asks of it: `Level.template` finds the answer in `TileWork`.
+/// Those the game comes with are the commands' finder's.
+fn Game.learn_template(mut g: Game, name: str) {
+    let found: Option<(str, mctile.Pos, str)> = .None
+    if g.known_size(name) is .Some(size) {
+        let author = if g.templates.known.lookup(name) is .Some(t) { t.author.clone() } else { "?" }
+        found = .Some((name.clone(), mctile.Pos { x: size.0, y: size.1, z: size.2 }, author))
+    }
+    g.level.w.work.template = found
+}
+
+/// How large the template of this name is: what the world's folder has comes before what the game brings.
+fn Game.known_size(mut g: Game, id: str) -> Option<(i32, i32, i32)> {
+    if !g.templates.find(id, g.level.b, g.data) { return g.size_of_template(id) }
+    let t = g.templates.known.lookup(id)?
+    .Some((t.whole.size.x, t.whole.size.y, t.whole.size.z))
+}
+
+/// `StructureTemplate.placeInWorld` of the template of this name, for commands and structure blocks. `seed` is `how.seed` in full.
+fn Game.place_known(mut g: Game, dim: u8, id: str, p: mcblock.Pos, how: mcexec.TemplateHow, seed: i64, entities: bool) -> bool {
+    let done = false
+    let all: Vec<mcfeat.TemplateEntity> = []
+    if g.templates.find(id, g.level.b, g.data) {
+        // Out of the store while it is placed: it changes the game it is in.
+        let .Some(t) = g.templates.known.remove(id) else { return false }
+        done = g.put_saved_template(dim, t.whole, p, how, seed)
+        if done && entities { all = t.whole.entities.clone() }
+        g.templates.known.insert(id.clone(), t)
+    } else {
+        done = g.put_template(dim, id, p, how, seed)
+        if done && entities { all = g.library_entities(id) }
+    }
+    if !all.is_empty() {
+        let old = g.visit(dim)
+        g.put_template_entities(all, p, how.mirror, how.rotation)
+        let _ = g.visit(old)
+    }
+    done
+}
+
+/// The entities of a template that the game brings.
+fn Game.library_entities(mut g: Game, id: str) -> Vec<mcfeat.TemplateEntity> {
+    let out: Vec<mcfeat.TemplateEntity> = []
+    let .Some(f) = g.take_finder() else { return out }
+    if f.maker.library is .Some(l) { if l.find_template(id) is .Some(t) { for e in l.templates[t.to_u64()].entities {
+        let read = try mcnbt.read_unnamed(l.nbts[e.nbt.to_u64()], TEMPLATE_BUDGET)
+        if read is .Ok(.Compound(c)) { out.push(mcfeat.TemplateEntity { x: e.at[0], y: e.at[1], z: e.at[2], block: mcblock.pos(e.block[0], e.block[1], e.block[2]), nbt: c.clone() }) }
+    } } }
+    g.keep_finder(move f)
+    out
+}
+
+/// What a structure block asked for. A block that is powered waits for the next call, so that structures which load each other
+/// never end a tick.
+fn Game.answer_structure(mut g: Game, w: Wires, a: StructureAsk) needs { std.sys.Clock } {
+    match a {
+        .Keep(name, blocks, to_disk, from) => {
+            let t = blocks.clone()
+            if from is .Some(p) { g.take_entities(mut t, p) }
+            if to_disk {
+                if template_path(name) is .Some(path) { if !g.world_folder.is_empty() { if w.files.try_send(.Template("${g.world_folder}/${path}", t.clone())).is_err() { w.log_as("ERROR", "Too many files to write: the structure ${name} was not saved") } } }
+                g.templates.folder.insert(name.clone(), .Ready(t.clone()))
+            }
+            g.templates.known.insert(name.clone(), t.clone())
+        },
+        .Forget(name) => { let _ = g.templates.known.remove(name) },
+        .Place(name, at, how) => {
+            let as_command = mcexec.TemplateHow { rotation: how.rotation, mirror: how.mirror, integrity: how.integrity, seed: 0, strict: how.strict }
+            let dim = g.dim
+            let _ = g.place_known(dim, name, block_at(at), as_command, how.seed ?? 0, how.entities)
+        },
+        .Power(p, on) => {
+            let name = if g.level.w.tiles.get(p) is .Some(e) { structure_name(e) } else { "" }
+            if on && !name.is_empty() { g.learn_template(name) }
+            let _ = with_tiles(mut g.level, g.data, { mut l, d, mut spare => mctile.power_machine(mut l, mut spare, p, on) })
+        },
+    }
+}
+
+/// What a structure block wants of the game, see `Game.answer_structure`.
+enum StructureAsk {
+    /// A template was made of blocks; whether it is to be written, and where it began if the entities there are to come too.
+    Keep(str, SavedTemplate, bool, Option<mctile.Pos>)
+    Forget(str)
+    Place(str, mctile.Pos, mctile.Placing)
+    /// Redstone at a structure block came or went.
+    Power(mctile.Pos, bool)
+}
+
+// ---------- entities ----------
+
+/// `fillEntityList`: what is in the box of the template that began at `from`, players left out.
+fn Game.take_entities(mut g: Game, mut t: SavedTemplate, from: mctile.Pos) {
+    let (x, y, z) = (from.x.to_f64(), from.y.to_f64(), from.z.to_f64())
+    let (dx, dy, dz) = (t.whole.size.x.to_f64(), t.whole.size.y.to_f64(), t.whole.size.z.to_f64())
+    let es: view mcentity.Entities = g.level.w.life.es
+    for h in es.order {
+        let .Some(i) = es.slot(h) else { continue }
+        if es.hot[i].type_id == mcentity.PLAYER_TYPE_ID || !es.bounding_box(h).intersects(x, y, z, x + dx, y + dy, z + dz) { continue }
+        // What is not saved, or rides on something, still has its place in the list.
+        let nbt = g.write_entity(h) ?? mcnbt.Compound.new()
+        let at = (es.hot[i].x - x, es.hot[i].y - y, es.hot[i].z - z)
+        let block = mcblock.pos(mcphys.floor(at.0), mcphys.floor(at.1), mcphys.floor(at.2))
+        if es.hot[i].type_id == mcentity.TYPE_PAINTING { if nbt.get_int_array("block_pos") is .Some(p) { if p.len() == 3 { block = mcblock.pos(p[0].wrapping_sub(from.x), p[1].wrapping_sub(from.y), p[2].wrapping_sub(from.z)) } } }
+        t.whole.entities.push(mcfeat.TemplateEntity { x: at.0, y: at.1, z: at.2, block, nbt })
+    }
+}
+
+/// `transform` of a place inside a block; the corner of the template is what it turns around.
+fn turned(x: f64, z: f64, mirror: u8, rotation: u8) -> (f64, f64) {
+    let a = if mirror == 2 { 1.0 - x } else { x }
+    let b = if mirror == 1 { 1.0 - z } else { z }
+    match rotation { 1 => (1.0 - b, a), 2 => (1.0 - a, 1.0 - b), 3 => (b, 1.0 - a), _ => (a, b) }
+}
+
+/// `Entity.rotate` and `mirror`, one after the other: where something looks that looked to `yaw`.
+fn turned_yaw(yaw: f32, mirror: u8, rotation: u8) -> f32 {
+    let a = mcphys.wrap_degrees(yaw)
+    let r = a + match rotation { 1 => 90.0f32, 2 => 180.0f32, 3 => 270.0f32, _ => 0.0f32 }
+    r + (match mirror { 1 => 180.0f32 - a, 2 => 0.0f32 - a, _ => a }) - yaw
+}
+
+/// The same for what hangs on a wall, by quarter turns from the south: south, west, north, east.
+fn turned_wall(dir: i32, mirror: u8, rotation: u8) -> i32 {
+    let d = (dir + rotation.to_i32()) & 3
+    if mirror == 1 && (d & 1) == 0 || mirror == 2 && (d & 1) == 1 { (d + 2) & 3 } else { d }
+}
+
+/// Frames count directions down, up, north, south, west, east.
+const WALL_OF_FRAME: [i32; 6] = [-1, -1, 2, 0, 1, 3]
+const FRAME_OF_WALL: [i8; 4] = [3, 4, 2, 5]
+
+/// `StructureTemplate.placeEntities`.
+fn Game.put_template_entities(mut g: Game, all: [mcfeat.TemplateEntity], p: mcblock.Pos, mirror: u8, rotation: u8) {
+    let made: Vec<mcnbt.Compound> = []
+    for e in all {
+        let c = e.nbt.clone()
+        let (x, z) = turned(e.x, e.z, mirror, rotation)
+        c.put_list("Pos", [mcnbt.Tag.Double(x + p.x.to_f64()), mcnbt.Tag.Double(e.y + p.y.to_f64()), mcnbt.Tag.Double(z + p.z.to_f64())])
+        let _ = c.remove("UUID")
+        if c.get("block_pos") is .Some(_) {
+            let q = mcfeat.transform_pos(e.block, mirror, rotation, 0, 0).off(p.x, p.y, p.z)
+            c.put_int_array("block_pos", [q.x, q.y, q.z])
+        }
+        let looks: (f32, f32) = (0.0f32, 0.0f32)
+        if c.get_list("Rotation") is .Some(r) { if r.len() == 2 { if r[0] is .Float(a) { if r[1] is .Float(b) { looks = (a, b) } } } }
+        c.put_list("Rotation", [mcnbt.Tag.Float(turned_yaw(looks.0, mirror, rotation)), mcnbt.Tag.Float(looks.1)])
+        // Item frames, and paintings.
+        if c.get("Facing") is .Some(.Byte(f)) { if f >= 2 && f < 6 { c.put_byte("Facing", FRAME_OF_WALL[turned_wall(WALL_OF_FRAME[f.to_u64()], mirror, rotation).to_u64()]) } }
+        if c.get("facing") is .Some(.Byte(f)) { if f >= 0 && f < 4 { c.put_byte("facing", turned_wall(f.to_i32(), mirror, rotation).to_i8()) } }
+        made.push(c)
+    }
+    let new: Vec<mcentity.Handle> = []
+    g.read_entities(made, (0.0, 0.0, 0.0), mut new)
+}
+
+/// Writes a saved structure to its file; on the file thread.
+fn write_template(w: Wires, path: str, t: SavedTemplate) needs { std.sys.Fs, std.sys.Clock } {
+    if w.formats.is_empty() { return }
+    let bytes = mcanvil.gzipped(.Compound(t.to_nbt(w.formats[0].data))) catch { _ => {
+        w.log_as("ERROR", "Failed to write structure NBT file at ${path}")
+        return
+    } }
+    let k = path.len()
+    while k > 0 && std.text.byte(path, k - 1) != '/' { k -= 1 }
+    if k > 0 { if mcanvil.make_dirs_safe(path[..k - 1]) is .Err(why) {
+        w.log_as("ERROR", "Failed to create parent directory: ${path[..k - 1]}: ${why}")
+        return
+    } }
+    let done: Result<(), std.sys.IoError> = try mcanvil.replace_file(path, bytes)
+    if done is .Err(e) { w.log_as("ERROR", "Failed to write structure NBT file at ${path}: ${e.kind}") }
+}
+
+/// The structure a structure block is about; empty for any other block entity.
+fn structure_name(e: mctile.BlockEntity) -> str { if e.data is .Structure(x) { x.view().name.clone() } else { "" } }

@@ -55,6 +55,8 @@ final class World implements BlockGetter {
     void odd(String kind, String detail);
   }
 
+  /** Chunks that come a second time, after a death. */
+  final java.util.Set<Long> again = new java.util.HashSet<>();
   final RegistryAccess access;
   final PalettedContainerFactory factory;
   final String name;
@@ -113,7 +115,7 @@ final class World implements BlockGetter {
     heightmaps(at, c, data.getHeightmaps(), say);
     light(at, light, say);
     boolean had = chunks.put(key(cx, cz), c) != null;
-    if (had) say.odd("chunk sent again without forgetting it", at);
+    if (had && !again.remove(key(cx, cz))) say.odd("chunk sent again without forgetting it", at);
     data.forEachBlockEntityTag(cx, cz, (pos, type, tag) -> {
       BlockPos p = pos.immutable();
       if (c.tiles.put(p, type) != null) say.error("two block entities in one place", at + " " + p.toShortString());

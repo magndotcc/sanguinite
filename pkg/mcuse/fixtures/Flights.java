@@ -139,6 +139,39 @@ final class Flights {
     }
 
     /** At the edge of the world: bobbers bounce, rockets go off. */
+    /** Tridents and arrows meet lightning rods and other blocks, in a thunderstorm and without one, under the sky and a roof. */
+    static void rods() {
+        String[] things = {"trident", "trident[enchantments={channeling:1}]", "trident[enchantments={channeling:1,loyalty:2,unbreaking:3},damage=30]"};
+        for (String thing : things) for (String weather : new String[] {"thunder=1", "thunder=0", "rain=1"}) for (String block : new String[] {"lightning_rod", "weathered_lightning_rod", "waxed_oxidized_lightning_rod", "lightning_rod[facing=north]", "stone", "copper_block"})
+            for (int roof = 0; roof < 2; roof++) for (GameType mode : new GameType[] {GameType.SURVIVAL, GameType.CREATIVE}) {
+                ServerPlayer p = one("rod " + thing + "/" + weather + "/" + block + "/" + roof, mode, MAIN, thing, 0.0f, -10.0f);
+                Play.world(weather);
+                Play.put(3, 64, 3, "minecraft:" + block);
+                if (roof == 1) Play.put(3, 70, 3, "minecraft:stone");
+                Play.settle(p);
+                Play.use(p, MAIN);
+                Play.hold(p, 12);
+                Play.release(p);
+                Entity e = null;
+                for (Entity x : Play.level.entities) if (x instanceof net.minecraft.world.entity.projectile.arrow.ThrownTrident) e = x;
+                Play.meets(e, 3, 64, 3, 3.5, 65.0, 3.5);
+                Play.meets(e, 3, 64, 3, 3.0, 64.25, 3.75);
+            }
+        for (String bow : new String[] {"bow", "bow[enchantments={channeling:1}]"}) for (String block : new String[] {"lightning_rod", "stone"}) {
+            ServerPlayer p = one("rod " + bow + "/" + block, GameType.SURVIVAL, MAIN, bow, 0.0f, -10.0f);
+            Play.give(p, 9, "minecraft:arrow");
+            Play.world("thunder=1");
+            Play.put(3, 64, 3, "minecraft:" + block);
+            Play.settle(p);
+            Play.use(p, MAIN);
+            Play.hold(p, 25);
+            Play.release(p);
+            Entity e = null;
+            for (Entity x : Play.level.entities) if (x instanceof net.minecraft.world.entity.projectile.arrow.AbstractArrow) e = x;
+            Play.meets(e, 3, 64, 3, 3.5, 65.0, 3.5);
+        }
+    }
+
     static void edges() {
         String star = "{shape:star,colors:[I;1,2]}";
         String[] borders = {"border=0,-2,16", "border=0.3,-3.1,16", "border=-4.5,0,14", "border=0,0,6"};

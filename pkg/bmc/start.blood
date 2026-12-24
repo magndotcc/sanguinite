@@ -73,23 +73,25 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
 
 /// Loads what the folder and its packs say there is, and serves it.
 priv fn load_and_serve(move folder: OpenedFolder, settings: ServerSettings, access: AccessData, door: Door, signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace } fails { SetupFailed, std.sys.IoError } {
-    let prepared: Result<(mcload.Loaded, PreparedConfig), SetupFailed> = try {
+    let prepared: Result<(mcload.Loaded, PreparedConfig, mcgen.PackFiles), SetupFailed> = try {
         let l = load_packs(settings, mut folder.level, folder.fresh)?
         let c = build_config(l.data, settings.props.network_compression_threshold, bug_link(settings.props), l.features, l.world)?
-        (l, c)
+        let files = mcgen.PackFiles.read_packed(read_data(beside(settings.data_path, "mcgen.dat"))?) catch { _ => fail SetupFailed { message: "mcgen.dat is damaged" } }
+        lay_over(mut files, l.generation, l.world)
+        (l, c, files)
     }
-    let (loaded, config) = match move prepared {
-        .Ok(both) => both,
+    let (loaded, config, files) = match move prepared {
+        .Ok(all) => all,
         .Err(e) => {
             folder.give_up()
             fail SetupFailed { message: e.message.clone() }
         },
     }
-    let (stores, opened) = open_stores(move folder, settings.props, settings.compact, settings.compression_level, loaded.data, BlockFacts.new(loaded.data))?
+    let (stores, opened) = open_stores(move folder, settings.props, settings.compact, settings.compression_level, loaded.data, BlockFacts.new(loaded.data), files)?
     // From here on the world's folder is ours, whatever goes wrong.
     let ran: Result<Option<str>, std.sys.IoError> = try {
         let failure: Option<str> = try {
-            serve_world(mut stores, move opened, settings, access, loaded, config, door, signals, began)?
+            serve_world(mut stores, move opened, settings, access, loaded, config, files, door, signals, began)?
             Option<str>.None
         } catch { SetupFailed { message } => .Some(message.clone()), _ => ? }
         failure
@@ -99,39 +101,42 @@ priv fn load_and_serve(move folder: OpenedFolder, settings: ServerSettings, acce
 }
 
 /// Serves the opened world. Its stores are lent to the threads and given back.
-priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, settings: ServerSettings, access: AccessData, move loaded: mcload.Loaded, move config: PreparedConfig, door: Door, signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace } fails { SetupFailed, std.sys.IoError } {
-    let OpenedWorld { level: about, seed, fresh: _, formats, preset: kind } = move opened
+priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, settings: ServerSettings, access: AccessData, move loaded: mcload.Loaded, move config: PreparedConfig, files: mcgen.PackFiles, door: Door, signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace } fails { SetupFailed, std.sys.IoError } {
+    let OpenedWorld { level: about, seed, fresh: _, formats, plan } = move opened
     let mcload.Loaded { data, packs, features, world, generation, items, rules: item_rules, loot, trades, effects, fuels, advancements, criteria, tags, programs } = move loaded
     let rules = WorldRules.load(settings.props, data, settings.icon)?
     rules.seed = seed
-    // As the world was made, whatever the settings say now.
-    rules.flat = kind == "minecraft:flat"
-    rules.sea_level = if rules.flat { -63 } else { 63 }
-    let environment = mcenv.EnvData.load(data) catch { mcenv.BadData { .. } => fail SetupFailed { message: "the data file's environment is unusable" } }
-    let sky = Sky.new(environment, std.sys.Clock.now().cast_signed())?
-    let (level, source) = open_world(data, sky.environment, rules.flat, std.sys.Clock.now().cast_signed(), ItemTables { rules: item_rules.for_blocks(), loot, fuel: fuels })?
-    // Players choose where block entities are, so they must not know this.
-    level.w.tiles = mctile.Tiles.new(data, std.crypto.SipKey.random() catch { _ => fail SetupFailed { message: "the system has no random numbers" } })
-    let (making, growables) = load_maker(settings.data_path, data, rules.seed, settings.props, if rules.flat { "minecraft:normal" } else { kind[..] }, generation, world)?
+    // The generator takes longest, and the rest does not need it.
+    let (front, made) = scope {
+        let making = fork { load_maker(settings.data_path, data, plan, generation, files)? }
+        let front: Result<Front, SetupFailed> = try { load_front(settings, data, item_rules, loot, fuels)? }
+        (front, making.join())
+    }
+    let Front { environment, sky, level, source, ids, engine, texts } = move front?
+    let (making, growables) = move made?
     let maker: Option<mcchunk.Maker> = .Some(making)
     // Structures in the world's chunks are read and saved also when the generator makes none.
-    if !settings.props.generate_structures { formats.library.push(load_library(settings.data_path, data)?) }
+    if !plan.structures { formats.library.push(load_library(settings.data_path, data)?) }
     formats.structures.push(structures_of(maker, formats, data, rules.seed)?)
     if names_of(maker, formats) is .Some(n) { formats.names.push(n) }
     if maker is .Some(m) {
-        if !rules.flat {
-            rules.origin = origin_of(m)?
-            rules.sea_level = m.worlds[0].gen.settings.sea_level
+        // As the world was made, whatever the settings say now.
+        if m.worlds[0].gen.flat is .Some(f) {
+            rules.flat = !f.debug
+            rules.debug = f.debug
+        } else {
+            rules.flat = false
         }
+        rules.origin = origin_of(m)?
+        rules.sea_level = m.worlds[0].gen.settings.sea_level
+        level.w.spawn_height = spawn_height_of(m.worlds[0])
     }
-    let ids = KnownIds.load(data, item_rules)?
     if !settings.props.online_mode {
         log_at("WARN", "**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")
         log_at("WARN", "The server will make no attempt to authenticate usernames. Beware.")
     }
-    let engine = load_engine()?
     engine.commands.replace(programs)
-    let game = Game.new(rules, sky, access.clone(), level, source, data, item_rules, effects, ids, load_texts(settings.data_path), engine)?
+    let game = Game.new(rules, sky, access.clone(), level, source, data, item_rules, effects, ids, texts, engine)?
     game.registries = items
     game.packs = .Some(PackState {
         packs, features, world, generation, trades, advancements, criteria, tags, places: pack_places(settings.data_path, settings.props.level_name), level: settings.props.function_permission_level.to_u8(),
@@ -145,6 +150,27 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
     game.restore(stores[0], settings.props.level_name, formats.kinds, about, mut lines)
     print_lines(mut lines)
     run_threads(mut stores, formats, settings, game, config, door, signals, began, maker, growables)?
+}
+
+/// What a game needs besides its generator.
+struct Front {
+    environment: mcenv.EnvData
+    sky: Sky
+    level: mcblock.Level<LiveWorld>
+    source: ChunkSource
+    ids: KnownIds
+    engine: Engine
+    texts: mctext.Language
+}
+
+fn load_front(settings: ServerSettings, data: mcdata.Dataset, item_rules: mcitem.ItemRules, move loot: mcitem.LootBook, move fuels: mcitem.FuelBook) -> Front needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { SetupFailed } {
+    let environment = mcenv.EnvData.load(data) catch { mcenv.BadData { .. } => fail SetupFailed { message: "the data file's environment is unusable" } }
+    let sky = Sky.new(environment, std.sys.Clock.now().cast_signed())?
+    let (level, source) = open_world(data, sky.environment, false, std.sys.Clock.now().cast_signed(), ItemTables { rules: item_rules.for_blocks(), loot, fuel: fuels })?
+    // Players choose where block entities are, so they must not know this.
+    level.w.tiles = mctile.Tiles.new(data, std.crypto.SipKey.random() catch { _ => fail SetupFailed { message: "the system has no random numbers" } })
+    let ids = KnownIds.load(data, item_rules)?
+    Front { environment, sky, level, source, ids, engine: load_engine()?, texts: load_texts(settings.data_path) }
 }
 
 /// Vanilla's English from `en_us.dat` beside the data file. Without it the console shows keys.
@@ -225,22 +251,16 @@ priv fn read_data(path: str) -> Vec<u8> needs { std.sys.Fs } fails { SetupFailed
     std.sys.Fs.read(path) catch { e => fail SetupFailed { message: "cannot read ${path}: ${e}" } }
 }
 
-/// What vanilla's generator needs for this seed.
-priv fn load_maker(data_path: str, d: mcdata.Dataset, seed: i64, p: mcconf.ServerProperties, preset: str, changed: mcload.Generation, world: Option<mcpack.Registries>) -> (mcchunk.Maker, Growables) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
-    let pack = mcgen.PackFiles.read_packed(read_data(beside(data_path, "mcgen.dat"))?) catch { _ => fail SetupFailed { message: "mcgen.dat is damaged" } }
-    lay_over(mut pack, changed, world)
+/// What vanilla's generator needs for this world. `pack` has the files of data packs too.
+priv fn load_maker(data_path: str, d: mcdata.Dataset, plan: WorldPlan, changed: mcload.Generation, pack: mcgen.PackFiles) -> (mcchunk.Maker, Growables) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
     let library: Option<mcstruct.Library> = .None
-    if p.generate_structures {
+    if plan.structures {
         library = .Some(library_with(load_library_for(data_path, d, pack)?, pack, d, changed)?)
     }
     let made: Result<mcchunk.Maker, mcchunk.NotMade> = try {
         let m = mcchunk.Maker.of_pack(d, pack, move library)?
         m.load_features(pack, d)?
-        // Their numbers here are the levels'.
-        for name in DIMENSIONS {
-            let own = changed.dimensions.find_index({ x => x.id == name })
-            let _ = if own is .Some(i) { m.add_dimension(pack, d, name, changed.dimensions[i].json, seed.cast_unsigned())? } else { m.add_preset(pack, d, preset, name, seed.cast_unsigned())? }
-        }
+        plan.add_levels(mut m, pack, d, changed.dimensions)?
         m
     }
     match move made {
@@ -261,13 +281,14 @@ priv fn origin_of(m: mcchunk.Maker) -> (i32, i32) fails { SetupFailed } {
 }
 
 /// The overworld without chunks, and where its chunks come from. `luck` begins all that is left to chance in it, which in
-/// vanilla is another every time the server starts.
+/// vanilla is another every time the server starts. With `flat` its chunks are copies of one, for tests that need no generator.
 fn open_world(d: mcdata.Dataset, air: mcenv.Environment, flat: bool, luck: i64, move tables: ItemTables) -> (mcblock.Level<LiveWorld>, ChunkSource) needs { std.sys.Clock } fails { SetupFailed } {
     let facts = BlockFacts.new(d)
     let blocks = mcblock.Blocks.new(d) catch { mcblock.BadBlocks { what } => fail SetupFailed { message: "the data file's blocks are unusable: ${what}" } }
     let world = LiveWorld.new(LevelKind.load(d, OVERWORLD)?, facts, facts.light_tables(d)?, mcphys.StateTable.from_mcdata(d), luck, Climate.new(d, air)?, EntityStore.new(d, luck), d)
     let level = mcblock.level_new(blocks, world)
     equip(mut level, d, tables)?
+    if flat { level.w.spawn_height = level.w.kind.min_y + 4 }
     (level, ChunkSource.new(if flat { .Some(flat_chunk(d, facts)?) } else { .None }))
 }
 
@@ -282,6 +303,7 @@ fn Game.open_other_levels(mut g: Game, environment: mcenv.EnvData, m: mcchunk.Ma
         let world = LiveWorld.new(kind, BlockFacts.empty(), light, mcphys.StateTable.empty(), std.sys.Clock.now().cast_signed().wrapping_add(dim.to_i64()), Climate.new(g.data, air)?, EntityStore.new(g.data, std.sys.Clock.now().cast_signed().wrapping_sub(dim.to_i64())), g.data)
         world.climate.sea_level = m.worlds[dim.to_u64()].gen.settings.sea_level
         world.climate.forget_tables()
+        world.spawn_height = spawn_height_of(m.worlds[dim.to_u64()])
         g.add_level(environment, world, ChunkSource.new(.None))?
     }
 }

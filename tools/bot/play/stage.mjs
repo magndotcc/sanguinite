@@ -104,7 +104,7 @@ export class Stage {
   /// A mob or thing by /summon, as `p` sees it.
   async summon (p, type, at, nbt = '') {
     const known = new Set(p.entities.keys())
-    const { text: said } = await this.server.run(`summon ${type} ${at.x + 0.5} ${at.y} ${at.z + 0.5} ${nbt}`)
+    const { text: said } = await this.server.run(`summon ${type} ${at.x + 0.5} ${at.y} ${at.z + 0.5} ${nbt}`.trim())
     return this.sign(`/summon ${type}`, () => p.near(type).find(e => !known.has(e.id)), 3000, `no ${type} came into sight; the console said: ${said || 'nothing'}`)
   }
 

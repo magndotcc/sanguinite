@@ -283,7 +283,7 @@ async function spectating (s) {
   const watch = e => { const w = new Writer(); w.varint(e.id + 1); p.send('play', 'spectator_action', w) }
   watch(cow)
   await s.sign('looking through the eyes of others', () => camera() === cow.id, 2500, 'a click on a cow does not take a spectator into it')
-  const place = async who => (await s.must(`data get entity ${who} Pos`)).match(/(-?[\d.]+)d/g).map(parseFloat)
+  const place = async who => (await s.must(`data get entity ${who} Pos`)).match(/\[(.*)\]/)[1].split(',').map(parseFloat)
   await s.must(`tp @e[type=cow] ${o.x + 3.5} ${o.y} ${o.z + 2.5}`); await sleep(300)
   const [x, , z] = await place(p.name)
   near('x of a spectator in a cow that went away', x, o.x + 3.5, 0.01); near('z of it', z, o.z + 2.5, 0.01)
@@ -298,6 +298,43 @@ async function spectating (s) {
   await s.must(`gamemode survival ${p.name}`); await s.bring(p, o); watch(cow); await sleep(500)
   assert(!p.packets.slice(seen).some(x => x.name === 'set_camera'), 'a survival player looks through the eyes of a cow')
   return 'into a cow, along with it, out again and to another player'
+}
+
+async function exchange (s) {
+  const a = await s.join(), b = await s.join(), o = await s.floor(8, 8)
+  const chest = plus(o, 2, 0, 0); await s.set(chest, 'chest')
+  await s.bring(a, plus(o, 2, 0, -1)); await s.bring(b, plus(o, 2, 0, 1)); await a.sees(chest, 'chest'); await b.sees(chest, 'chest')
+  await s.give(a, 'diamond', 6); await s.give(b, 'emerald', 9)
+  // Both look into the same chest: what one does the other sees.
+  await a.open(chest, 'generic_9x3'); await b.open(chest, 'generic_9x3')
+  await a.put('diamond', 4, 6); await b.inSlot(4, 'diamond', 6, 2000, 'what one puts into the chest the other does not see')
+  await b.put('emerald', 5, 9); await a.inSlot(5, 'emerald', 9, 2000, 'what one puts into the chest the other does not see')
+  await b.shift(4); await a.shift(5)
+  await b.has('diamond', 6); await a.has('emerald', 9)
+  await a.inSlot(4, null, 0, 2000, 'what the other took is still shown'); await b.inSlot(5, null, 0, 2000, 'what the other took is still shown')
+  // Both grab the same stack at once, over and over: there is never more or less of it.
+  let last = b, to = a
+  for (let n = 0; n < 6; n++) {
+    await last.shift(last.slotOf(last.cells.findIndex(c => c?.name === 'diamond')))
+    const slot = await until(() => { const i = a.window.own.findIndex(c => c?.name === 'diamond'); return i >= 0 && i + 1 }, 2000, 'the diamonds are not in the chest') - 1
+    await Promise.all([a.shift(slot), b.shift(slot)]); await sleep(250)
+    const has = [a.count('diamond'), b.count('diamond')]
+    assert(has[0] + has[1] === 6 && has.includes(0), `both grabbed the 6 diamonds: ${has[0]} and ${has[1]}`)
+    ;[last, to] = has[0] ? [a, b] : [b, a]
+  }
+  await a.shut(); await b.shut()
+  // The server says so too, not only the pictures of the two.
+  const all = async (who, item) => Number(/(\d+)/.exec((await s.server.run(`clear ${who.name} ${item} 0`)).text.replace(who.name, ''))?.[1] ?? 0)
+  same('diamonds of both by the server', await all(a, 'diamond') + await all(b, 'diamond'), 6)
+  // From hand to hand.
+  await last.hold('diamond').catch(async () => { await s.must(`clear ${last.name} diamond`); await s.give(last, 'diamond', 6); await last.hold('diamond') })
+  await last.lookAt({ x: to.at.x, y: to.at.y + 1, z: to.at.z }); last.drop(true)
+  await last.has('diamond', 0)
+  const item = await until(() => to.lying('diamond', 10)[0], 2000, 'the thrown diamonds are not seen')
+  await sleep(2200)
+  if (to.entities.has(item.id)) await to.walk(item.x, item.z, { within: 0.4 })
+  await to.has('diamond', 6, 3000, 'thrown by one, picked up by the other')
+  return 'by the chest, six fights over a stack, and by hand'
 }
 
 const world = { 'level-type': 'minecraft\\:normal' }
@@ -317,5 +354,6 @@ export default [
   { name: 'command_locate_structure', about: '/locate structure', run: command_locate_structure, props: { ...world, 'generate-structures': 'true' }, limit: 90, off: ['system_chat'] },
   { name: 'two_players', about: 'what one does the other sees', run: two_players, limit: 90, off: ['set_equipment'] },
   { name: 'advancements', about: 'reach two, be told, and have them after joining again', run: advancements, off: ['update_advancements'] },
-  { name: 'spectating', about: 'look through the eyes of a cow and go to a player', run: spectating, off: ['set_camera'] }
+  { name: 'spectating', about: 'look through the eyes of a cow and go to a player', run: spectating, off: ['set_camera'] },
+  { name: 'exchange', about: 'two players at one chest, both grabbing the same stack, and from hand to hand', run: exchange, limit: 90, off: ['container_set_slot', 'container_set_content'] }
 ]

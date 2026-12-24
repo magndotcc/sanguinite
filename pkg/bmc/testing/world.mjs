@@ -46,6 +46,15 @@ function held (b) {
 const blocks = JSON.parse(fs.readFileSync('/tmp/mc-ref-26/generated/reports/blocks.json'))
 const state = name => blocks['minecraft:' + name].states.find(x => x.default).id
 
+/** Where a player appeared, which must be a place vanilla's PlayerSpawnFinder may pick: the middle of a block on the
+ *  ground, at most `respawn_radius` (10) blocks from the world's spawn point 0, 0. */
+function start (b) {
+  const { x, y, z } = b.packets.find(p => p.state === 'play' && p.name === 'player_position').decoded
+  assert.equal(y, -60)
+  for (const v of [x, z]) assert.ok(v - Math.floor(v) === 0.5 && Math.abs(Math.floor(v)) <= 10, `appeared at ${x} ${z}`)
+  return { x, y, z, cx: Math.floor(x / 16), cz: Math.floor(z / 16) }
+}
+
 const tests = {
   async join_order (s) {
     const b = await join(s.port, 'First')
@@ -65,7 +74,8 @@ const tests = {
   },
   async every_chunk_of_the_view (s) {
     const b = await join(s.port, 'Viewer', 10)
-    const want = expected(0, 0, 10)
+    const { cx, cz } = start(b)
+    const want = expected(cx, cz, 10)
     await until(() => b.chunks.length >= want.length, 15000, want.length + ' chunks').catch(e => { throw new Error(e.message + ', got ' + b.chunks.length + ' in ' + b.chunkBatchFinishes + ' batches') })
     await sleep(300)
     assert.deepEqual(held(b), want)
@@ -92,9 +102,10 @@ const tests = {
   },
   async view_follows_the_player (s) {
     const b = await join(s.port, 'Walker', 4)
-    await until(() => b.chunks.length >= expected(0, 0, 4).length, 8000, 'first chunks').catch(e => { throw new Error(e.message + ', got ' + b.chunks.length + ' of ' + expected(0, 0, 4).length) })
+    const from = start(b)
+    await until(() => b.chunks.length >= expected(from.cx, from.cz, 4).length, 8000, 'first chunks').catch(e => { throw new Error(e.message + ', got ' + b.chunks.length + ' of ' + expected(from.cx, from.cz, 4).length) })
     const y = b.lastPosition.y
-    for (let i = 1; i <= 24; i++) { await b.moveTo(0.5 + i * 4, y, 0.5 - i * 4); await sleep(50) }
+    for (let i = 1; i <= 24; i++) { await b.moveTo(from.x + (96.5 - from.x) * i / 24, y, from.z + (-95.5 - from.z) * i / 24); await sleep(50) }
     // 96.5, -95.5 is chunk 6, -6.
     await until(() => JSON.stringify(held(b)) === JSON.stringify(expected(6, -6, 4)), 8000, 'the view to arrive').catch(e => { assert.deepEqual(held(b), expected(6, -6, 4)); throw e })
     assert.equal(b.closed, false)
@@ -103,14 +114,26 @@ const tests = {
   async too_fast_is_sent_back (s) {
     const b = await join(s.port, 'Racer', 2)
     await sleep(100)
+    const from = start(b)
     const mark = b.mark()
     await b.moveTo(500, b.lastPosition.y, 0)
     const back = await b.waitFor(p => p.name === 'player_position', 2000, mark)
-    assert.deepEqual([back.decoded.x, back.decoded.z], [0.5, 0.5])
+    assert.deepEqual([back.decoded.x, back.decoded.z], [from.x, from.z])
     // A second position in one client tick is refused.
     const w = P.movePlayerPos(1, -60, 1); b._send('play', 'move_player_pos', w); b._send('play', 'move_player_pos', w)
     await until(() => b.closed, 2000, 'the disconnect')
     assert.match(JSON.stringify(b.disconnectReason.reason), /invalid_player_movement/)
+  },
+  async players_appear_around_the_spawn_point (s) {
+    const places = new Set()
+    for (let i = 0; i < 12; i++) {
+      const b = await join(s.port, 'New' + i, 2)
+      const { x, z } = start(b)
+      places.add(`${x} ${z}`)
+      b.close()
+    }
+    // Of 441 places: that twelve players share fewer than eight happens once in a billion times.
+    assert.ok(places.size >= 8, `only ${places.size} places: ${[...places].join(', ')}`)
   },
   async time_runs (s) {
     const b = await join(s.port, 'Clock', 2)

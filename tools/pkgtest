@@ -11,6 +11,19 @@
 # $BMC_FIXTURES and $BMC_GOLDENS are set to ~/.cache/bmc-ref/{fixtures,goldens} unless you set them.
 set -eu
 args_given=("$@"); root=$(cd "$(dirname "$0")/.." && pwd); name=$1; shift
+# Started under the merge lock? Then others wait for this run: it gets a place at once (see tools/slot).
+unset BMC_MERGING; up=$PPID; calm=19
+while [ "${up:-0}" -gt 1 ]; do
+  # Having the file open is not enough (24 Dec: whoever waited for the lock counted too, and the real merge took 18 minutes): the lock must be held.
+  for f in $(find "/proc/$up/fd" -lname '*/bmc-merge.lock' 2>/dev/null); do
+    if grep -q '^lock:' "/proc/$up/fdinfo/${f##*/}" 2>/dev/null; then export BMC_MERGING=1; calm=0; break 2; fi
+  done
+  up=$(awk '/^PPid:/{print $2}' "/proc/$up/status" 2>/dev/null || true)
+done
+# The lead's full suite after merges (BMC_LEAD=1) has a reserved place too, but no priority over a merge.
+if [ -z "${BMC_MERGING:-}" ] && [ -n "${BMC_LEAD:-}" ]; then export BMC_MERGING=1; calm=10; fi
+# Checks under the merge lock share one folder, whose cache is from the merge before: they look only at what is new since then.
+if [ "$calm" = 0 ] && [ "$name ${1:-}" = "bmc check" ]; then BMC_WS=$HOME/.cache/bmc-ws/merge-ws; export BMC_WS; fi
 base=${BMC_WS:-$HOME/.cache/bmc-ws}; ws=$base/$name; mkdir -p "$ws/pkg"
 limit=${BMC_TIMEOUT:-60}
 # bench-host is not ours to use for tests (2026-12-24): another project needs it.
@@ -89,17 +102,16 @@ use_host() { # NAME ADDRESS USER ALIAS KIND: sets host, addr, ssh_cmd, kind
   copy_cmd=$ssh_cmd
   addr="$3@$addr"
 }
-# Started under the merge lock? Then others wait for this run: it gets a place at once (see tools/slot).
-unset BMC_MERGING; up=$PPID; calm=19
-while [ "${up:-0}" -gt 1 ]; do
-  if ls -l "/proc/$up/fd" 2>/dev/null | grep -q '/bmc-merge\.lock$'; then export BMC_MERGING=1; calm=5; break; fi
-  up=$(awk '/^PPid:/{print $2}' "/proc/$up/status" 2>/dev/null || true)
-done
+# Asked on each machine: 100 * (runs of the kind $1 that wait, and one more if its places for whole-server runs are all taken) / places.
+h_queue='; k=KIND; cd "$HOME/.cache/bmc-ws/.slots" 2>/dev/null || cd $HOME/.cache/bmc-ws/.slots 2>/dev/null || { echo 0; exit 0; }; n=0; for t in ticket-$k-*; do [ -e "$t" ] && kill -0 "${t##*-}" 2>/dev/null && n=$((n+1)); done
+p=$(($(nproc)*7/16)); if [ $k = big ]; then p=$(awk "/^(MemTotal|SwapTotal):/{s+=\$2} END{print int(s/1024/11000)}" /proc/meminfo); [ "$p" -ge 1 ] || p=1; f=0; for i in $(seq $p); do flock -n "big$i" true && f=1; done; [ $f = 1 ] || n=$((n+1)); fi; [ "$p" -ge 1 ] || p=1; echo $((100*n/p))'
 pick_host() {
   [ -f "$hosts" ] || return 1
   # features.jsonl is not copied to the VMs, so a test that reads it must not run there.
   novm=0; ! grep -rqs --include='*.blood' 'features\.jsonl' "$ws/pkg/$name" || novm=1
   last=$(cat "$ws/.host" 2>/dev/null || true); best=""; best_score=999999
+  # Which places of tools/slot this run will need: those for the whole server, for checks, or any.
+  h_wait=small; case "${verb:-}" in check|lint) h_wait=check;; *) [ "$name" != bmc ] || h_wait=big;; esac
   while read -r h_name h_addr h_user h_alias h_kind h_only; do
     case "$h_name" in ''|'#'*) continue;; esac
     if [ "${BMC_HOST:-auto}" != auto ] && [ "$BMC_HOST" != "$h_name" ]; then continue; fi
@@ -112,12 +124,15 @@ pick_host() {
     if [ "$h_kind" = vm ] && [ $novm = 1 ]; then continue; fi
     case " ${avoid:-} " in *" $h_name "*) continue;; esac # its test data is still on the way
     if ! use_host "$h_name" "$h_addr" "$h_user" "$h_alias" "$h_kind" ||
-       ! timeout 25 $ssh_cmd -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' > "$ws/.busy" 2>/dev/null; then
+       ! timeout 25 $ssh_cmd -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")'"${h_queue/KIND/$h_wait}" > "$ws/.busy" 2>/dev/null; then
       continue
     fi
     busy=$(cat "$ws/.busy")
+    # Runs of the same kind that wait there already, in hundredths of the machine's places (a low load says nothing about them).
+    queue=$(echo "$busy" | tail -n 1); busy=$(echo "$busy" | head -n 1); case "$queue" in ''|*[!0-9]*) queue=0;; esac
     score=$(echo "$busy" | awk -v w="$([ "$h_name" = "$last" ] && echo 30 || echo 0)" '{ printf "%d", 100 * $1 / ($2 > 0 ? $2 : 1) - w + r + ($2 > 0 ? 0 : 5000) + ($3 < 4000 ? 1000 : 0) + ($4 < 3000 ? 2000 : 0) }' r="$((RANDOM % 25))")
     case "$score" in ''|*[!0-9-]*) continue;; esac # no sensible answer from that machine
+    [ -n "${BMC_MERGING:-}" ] || score=$((score + queue))
     # Only the large machine has places to spare for merges.
     if [ -n "${BMC_MERGING:-}" ] && [ "$h_name" = test-big ]; then score=$((score - 300)); fi
     if [ "$score" -lt "$best_score" ]; then best_score=$score; best="$h_name $h_addr $h_user $h_alias $h_kind"; fi
@@ -192,7 +207,8 @@ if [ $reached = 1 ]; then
     [ "$v" = BLOOD_JOBS ] || vars="$vars export $v=$(printf %q "${!v}");"
   done
   echo "(on $host)" >&2
-  rc=0; $ssh_cmd -n "$addr" "$vars export HOME='$HOME' BLOOD_JOBS=3 TMPDIR='$ws/.tmp'; mkdir -p '$ws/.tmp'; export PATH=\$HOME/.blood/lld:\$HOME/.blood/bin:\$PATH; cd '$ws' && bash .locked --there && SLOT_OWNER=\$PPID nice -n $calm bash .slot bash -c $(printf %q "$cmd")" || rc=$?
+  jobs=3; [ "$calm" != 0 ] || jobs=8 # under the merge lock everybody waits for this run
+  rc=0; $ssh_cmd -n "$addr" "$vars export HOME='$HOME' BLOOD_JOBS=$jobs TMPDIR='$ws/.tmp'; mkdir -p '$ws/.tmp'; export PATH=\$HOME/.blood/lld:\$HOME/.blood/bin:\$PATH; cd '$ws' && bash .locked --there && SLOT_OWNER=\$PPID nice -n $calm bash .slot bash -c $(printf %q "$cmd")" || rc=$?
   if [ $rc = 255 ] && [ -z "${BMC_RETRY:-}" ]; then # ssh itself failed, not the tests
     echo "(lost $host, trying again)" >&2
     BMC_RETRY=1 exec "$root/tools/pkgtest" "${args_given[@]}"

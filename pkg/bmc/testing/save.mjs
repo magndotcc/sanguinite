@@ -202,6 +202,27 @@ const tests = {
     for (const part of ['---- Minecraft Chunk IO Error Report ----', 'Description: Chunk load failure', 'Level: world', 'Dimension: minecraft:overworld', 'Storage: chunk', 'Position: [0, 0]']) assert.ok(text.includes(part), part + ' is not in ' + text)
     assert.equal((await t.stop()).code, 0)
   },
+  async a_mob_sent_where_nothing_is_loaded_is_kept () {
+    for (const [name, props] of [['save-strays', {}], ['save-strays-new', { 'level-type': 'minecraft:normal', 'level-seed': '12345' }], ['save-strays-compact', { 'chunk-format': 'compact' }]]) {
+      let s = await open(name, { props }); await s.say('gamerule spawn_mobs false')
+      const there = async (t, tag) => /passed/.test(await t.say(`execute if entity @e[tag=${tag}]`))
+      const loaded = (t, x) => until_(async () => /passed/.test(await t.say(`execute if loaded ${x} 0 4`)), 20000, 'the chunk at ' + x)
+      // One is far away already; the others are sent there and where no chunk ever was.
+      await s.say('forceload add 0 0'); await s.say('forceload add 1000 0'); await loaded(s, 4); await loaded(s, 1004)
+      const summon = async (tag, x) => assert.match(await s.say(`summon pig ${x}.5 150 4.5 {Tags:["${tag}"],NoAI:1b,NoGravity:1b}`), /Summoned/)
+      await summon('first', 1004); await summon('second', 4); await summon('third', 5); await s.say('save-all flush')
+      await s.say('forceload remove 1000 0'); await until_(async () => !await there(s, 'first'), 9000, 'the far chunk to go')
+      assert.match(await s.say('tp @e[tag=second] 1006.5 150 4.5'), /Teleported/); assert.match(await s.say('tp @e[tag=third] 3000.5 150 4.5'), /Teleported/)
+      await s.say('save-all flush'); await s.stop('SIGKILL')
+      for (let round = 0; round < 2; round++) {
+        s = await again(s); await loaded(s, 4); await sleep(300)
+        for (const tag of ['first', 'second', 'third']) assert.ok(!await there(s, tag), tag + ' is at home')
+        await s.say('forceload add 1000 0'); await s.say('forceload add 3000 0'); await loaded(s, 1004); await loaded(s, 3000)
+        for (const tag of ['first', 'second', 'third']) await until_(() => there(s, tag), 5000, `${tag} in ${name}, round ${round}`)
+        await s.say('forceload remove 1000 0'); await s.say('forceload remove 3000 0'); assert.equal((await s.stop()).code, 0)
+      }
+    }
+  },
   async an_unfinished_conversion_is_refused () {
     const s = await open('save-marker'); assert.equal((await s.stop()).code, 0)
     const mark = path.join(s.dir, 'world', 'mcstore-converting'); fs.writeFileSync(mark, '')

@@ -23,8 +23,9 @@ They talk only through bounded channels that carry owned values:
 5. A tick that overruns does not try to catch up forever: like vanilla, it skips ahead and logs it.
 
 ## Rules that keep it alive
-1. A Blood trap ends the whole process, so nothing a client, a world file or a config file says may reach one. Check
-   first, then index. A bad client loses its own connection, nothing more.
+1. A Blood trap stops the server for everybody: `mctrap` catches it, writes a crash report, saves the world and stops in
+   order (a stack overflow or lack of memory still ends the process at once). So nothing a client, a world file or a config
+   file says may reach one. Check first, then index. A bad client loses its own connection, nothing more.
 2. Every queue, buffer and list a client can grow has a cap: inbound bytes per connection and per second, packets per
    tick, pending logins, connections per address, outbound backlog (a client that stops reading is dropped).
 3. Every state has a timeout: 30 s for login as in vanilla, 15 s keep-alive interval, 30 s without an answer.

@@ -10,11 +10,11 @@ The exit code is 0 only when every check is ok. Without SCENE the basic tour run
 in DIR/shots, for looking into a failure. BOT is the folder of our bot (default ../bot), KEEP=1 leaves everything running,
 and a later call plays on with what still runs.
 """
-import json, math, os, re, subprocess, sys, time
+import bisect, functools, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, f3read, hands, realms, wild
+import battle, f3read, hands, journeys, realms, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -98,7 +98,7 @@ def ask(condition, context="", seconds=0.0):
     context = f"{context} ".lstrip()
     while True:
         asked += 1
-        said = con(f"execute {context}if {condition} run say YES{asked}", 0.1) + con(f"execute {context}unless {condition} run say NO{asked}", 0.1)
+        said = con(f"execute {context}if {condition} run say YES{asked}\nexecute {context}unless {condition} run say NO{asked}", 0.1)  # one of them is silent
         if f"] YES{asked}\n" in said:
             return True
         if f"] NO{asked}\n" not in said:
@@ -127,6 +127,9 @@ def told(name, condition, context="", seconds=0.0, note=""):
 facts, facts_at = [], 0
 
 
+kinds = {}  # kind: (places in facts, those facts), since a long session has hundreds of thousands
+
+
 def poll():
     global facts_at
     with open(f"{RUN}/facts.jsonl", "rb") as f:
@@ -134,13 +137,19 @@ def poll():
         data = f.read()
     whole = data[:data.rfind(b"\n") + 1]
     facts_at += len(whole)
-    facts.extend(json.loads(x) for x in whole.splitlines())
+    for x in whole.splitlines():
+        f = json.loads(x)
+        kinds.setdefault(f["k"], ([], []))
+        kinds[f["k"]][0].append(len(facts))
+        kinds[f["k"]][1].append(f)
+        facts.append(f)
     return len(facts)
 
 
 def since(mark, kind, **want):
     poll()
-    return [f for f in facts[mark:] if f["k"] == kind and all(f.get(k) == v for k, v in want.items())]
+    at, found = kinds.get(kind, ((), ()))
+    return [f for f in found[bisect.bisect_left(at, mark):] if all(f.get(k) == v for k, v in want.items())]
 
 
 def wait(mark, kind, seconds, test=lambda f: True, **want):
@@ -166,8 +175,15 @@ def me():
 
 def mine():
     """Every number the server has used for the player. It ought to be one, see same_number."""
-    now = [f["id"] for f in since(0, "hurt") if f.get("type") is None and f["id"] >= me()]
-    return {me()} | {f["who"] for f in since(0, "died")} | set(now)
+    poll()
+    return players(*(len(kinds.get(k, ((), ()))[0]) for k in ("join", "hurt", "died")))
+
+
+@functools.lru_cache(1)
+def players(*_):  # worked out again when one of these kinds has grown
+    self = me()
+    now = [f["id"] for f in since(0, "hurt") if f.get("type") is None and f["id"] >= self]
+    return {self} | {f["who"] for f in since(0, "died")} | set(now)
 
 
 def inventory():
@@ -265,6 +281,8 @@ def start():
     free = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) // 1024
     if "server runs as" in (rc("status") if os.path.isdir(RUN) else ""):
         poll()
+        if since(0, "left") and since(0, "left")[-1]["t"] > last("join")["t"]:
+            raise SystemExit("the client has left the game that still runs: stop it first")
         can_count()
         return
     if free < 3000:
@@ -423,6 +441,7 @@ def with_second():
                               stderr=subprocess.STDOUT, text=True)
     if not need("second player joins", wait_log("Second joined the game", 15), "see run/second.log"):
         raise Broken
+    con("op Second")  # else the protection of the spawn point, 16 blocks about it, refuses their clicks
 
 
 def bot(line):
@@ -676,7 +695,7 @@ def sleep():
         con(f"setblock {x} 151 12 red_bed[part=foot,facing=south]")
     with_second()
     bot("stand")
-    tp(3.5, 151, 10.5, 0, 45)
+    tp(3.5, 151, 10.5, 0, 38)
     con("tp Second 6.5 151 10.5")
     con("time set noon")
     mark = poll()
@@ -866,9 +885,10 @@ MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
 MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, wild.reload]
 MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.tab, battle.summons, battle.zoo]
 MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
-MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end]
+MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end, realms.taken]
+MORE += [journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.pair]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-wild.t = battle.t = hands.t = realms.t = sys.modules[__name__]
+wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 
 
 def ending():

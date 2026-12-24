@@ -8,10 +8,10 @@ Measured 2026-12-23 21:01 UTC on AMD EPYC, server on 4 processors, 16 GB, Linux 
 
 | Server | Version | Files, MB |
 |---|---|---|
-| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
+| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64-v3 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
 | pumpkin | nightly of 2026-12-23, commit 782b55b, x86-64-v3 (says 26.4.1, protocol 779) | server 227 |
 | calcite | nightly of 2026-12-23, commit 1675d8b, x86-64-v3 (says 26.4.1, protocol 779) | calcite 92.9, libwasmtime.so 29.9, boot.bin 3.30, vanilla-26.4.1.data 5.41 |
-| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
+| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64-v3 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
 | pumpkin | nightly of 2026-12-23, commit 782b55b, x86-64-v3 (says 26.4.1, protocol 779) | server 227 |
 | calcite | nightly of 2026-12-23, commit 1675d8b, x86-64-v3 (says 26.4.1, protocol 779) | calcite 92.9, libwasmtime.so 29.9, boot.bin 3.30, vanilla-26.4.1.data 5.41 |
 
@@ -237,6 +237,41 @@ The world takes twice as long as before because tables for mobs came in the same
 with the open port but without those tables was ready after 185 ms. Compare "world ready", not the first answer, when the
 question is how soon somebody can play.
 
+**Since then** (same day, `test-1`, medians of 11 to 15 starts, new world / world there): 178 to 181 / 182 to 183 ms after the mob
+tables stopped looking up tags for every block, and 161 to 162 / 160 to 164 ms with the generator loaded beside the rest. By 09:15
+new tables of items had made it slower again, 241 / 241 ms. The first status answer stayed between 4 and 6 ms when nothing
+else was wrong with the machine.
+
+`tools/bench/start-check FOLDER` tells within half a minute whether a full-LTO build starts more than 15 % slower than the value in
+`tools/bench/start.json` (161.5 / 159.9 ms), and measures it by turns with the program that value came from, so that a slow machine is
+not taken for a slow server. Run it after merges that add tables. After the start became faster on purpose, note the new value with
+`--note`.
+
+## bmc again, a day later (2026-12-24)
+
+The tables above are of 23 December. This is bmc alone on 24 December at 08:00 UTC, on the same machine: chunk loading,
+entity tracking, collisions and spawning made faster since, and much added to what a tick does (mobs, eating and fighting,
+statistics, saving). Players walk away from each other in a flat world. Tick times are now the server's own (`tick query`).
+Middle of three runs, one run each for 50 and 500; Calcite's column is from the tables above.
+
+| | bmc, tick / 99th percentile, ms | Calcite, the same | bmc, CPU of all threads per tick, ms | Calcite |
+|---|---|---|---|---|
+| 1 bot | 0.60 / 3.0 | 0.70 / 3.1 | 0.84 | 1.22 |
+| 50 bots | 1.8 / 4.0 | 1.8 / 5.2 | 3.2 | 5.8 |
+| 200 bots | 4.9 / 9.2 | 4.6 / 6.8 | 9.4 | 13.4 |
+| 500 bots | 12.0 / 19.7 | 19.8 / 36.7 | 23.1 | 45.6 |
+| 200 bots, mobs on in bmc | 7.3 / 10.9 | not measured | 11.6 | not measured |
+
+- **The machine adds to the longest ticks**, by how much changes with the hour. `tools/bench/noise.c` times exactly 4.00 ms
+  of work 20 times a second with nothing else running: 99th percentile 7.1 ms on this day. With the least disturbance seen
+  (0.8 % of the time taken by the host instead of about 3 %) 200 bots gave 4.0 and 5.8 ms, one run. The Calcite numbers are of
+  another day, so small differences in the 99th percentile say nothing.
+- **Joining got slower.** 200 bots had all their chunks after 1,436 ms instead of 1,211, since chunks are looked for on the
+  disk before they are made. Then flat worlds began to be made by the real generator, as in vanilla, instead of copying
+  one chunk: 1,885 ms. Taking in finished chunks between two ticks, as vanilla does, brings that to 1,371 ms (each the
+  middle or mean of three runs). A join costs 6.7 ms of processor time now, 4.75 ms on 23 December.
+- What one walking player is sent went from 1.79 to 0.73 KB a second, mostly through smaller chunk packets.
+
 ## Where time and memory go when making terrain (2026-12-24)
 
 One player, view distance 32, 3,725 chunks, `test-1`, a `BMC_LTO=full` build (12.8 MB). The tables above are older and
@@ -289,7 +324,9 @@ state of 07:05 with the allocator setting published at 07:41; median (lowest-hig
 
 The goals of 30 MB idle and 120 MB with one player are missed. The server did less at 01:48. In a profile of the tick
 (45 s of walking, `--symbols` build) natural spawning is 25% and living mobs 14%, both new; random block ticks are 28%.
-The rest of the difference per chunk at view 32 is not explained.
+The difference per chunk at view 32 is saving: at 01:48 chunks were not saved while they were made. The same build (07:04,
+zlib level 6, three rounds in turns) takes 7.97 ms (7.88-7.97) with saving, 41 MB of region files, and 7.15 ms (7.10-7.16)
+after `save-off`. A build of 00:30, before saving, took 7.37 and 7.40 ms on the same morning, so making terrain has not become slower.
 
 Flat world, view 10, 200 mobs of 20 kinds within 20 blocks of the player, three rounds:
 
@@ -346,8 +383,11 @@ What the heap holds with nobody online, 49.6 MB, from samples of the 04:54 state
   which leaves out time spent waiting, and no winner is named. Since 2026-12-24 it answers `tick query` too, and `tools/bench` asks it. "CPU of all threads per tick" is measured from outside, the same for all.
 - **A server that does not keep up looks cheaper than it is.** Traffic and use per tick are left out below 19 ticks a second.
 - **Whether the generated terrain is right was not checked here**, only how fast it comes.
-- Pumpkin and Calcite are their projects' own nightly builds for x86-64-v3 processors (AVX2); bmc is built for any
-  x86-64.
+- All three are built for x86-64-v3 processors (AVX2): Pumpkin and Calcite are their projects' own nightly builds, and
+  Blood compiles for x86-64-v3 unless told otherwise. (Until 24 December this page said that bmc ran on any x86-64: wrong.)
+  bmc's portable build (`BMC_CPU=generic tools/build`, any x86-64) makes the same chunks bit for bit but needs more
+  processor time for them. One player, view distance 32, 2 threads making chunks, both without `BMC_LTO`, 2 runs in turns on
+  `test-1`: 239 and 249 chunks a second at 8.8 ms of CPU each, against 281 and 235 at 7.8 and 8.5 ms for x86-64-v3.
 - Pumpkin's build needs glibc 2.43, newer than the machine's 2.41. It runs with Debian's `libc6` 2.43-9, unpacked in its
   own folder. Its flat world is a world of its own whose saved generator settings were changed to flat, as it has no
   setting for that; its start therefore opens an existing world, while bmc and Calcite make theirs.

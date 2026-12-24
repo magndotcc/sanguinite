@@ -277,6 +277,9 @@ public class GenStruct {
     for (String id : templates.keySet()) templateIndex.put(id, templateIndex.size());
   }
 
+  /** The jigsaws' final states that aren't written as a block's name alone, by template and place: the last of `nbts`. */
+  static final CompoundTag finals = new CompoundTag();
+
   static void template(Out o, String id, StructureTemplate t) throws Exception {
     Vec3i size = t.getSize();
     @SuppressWarnings("unchecked")
@@ -336,6 +339,10 @@ public class GenStruct {
         } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
           becomes = Blocks.STRUCTURE_VOID.defaultBlockState();
         }
+        // Most are the name of what they become. The others are kept as they're written.
+        String text = raw.get(k).nbt().getStringOr("final_state", "minecraft:air");
+        String usual = becomes.is(Blocks.STRUCTURE_VOID) ? "minecraft:structure_void" : BuiltInRegistries.BLOCK.getKey(becomes.getBlock()).toString();
+        if (!text.equals(usual)) { CompoundTag own = finals.getCompoundOrEmpty(id); own.putString("" + k, text); finals.put(id, own); }
         js.uv(becomes.is(Blocks.STRUCTURE_VOID) ? 0 : Block.getId(becomes) + 1);
       }
       Out ms = new Out();
@@ -776,6 +783,10 @@ public class GenStruct {
       access.lookupOrThrow(Registries.BIOME).listElements().filter(h -> net.minecraft.world.entity.npc.villager.VillagerType.byBiome(h).identifier().getPath().equals(id)).forEach(l::add);
       biomes(extra, HolderSet.direct(l));
     }
+
+    CompoundTag last = new CompoundTag();
+    last.put("final_states", finals);
+    nbt(last);
 
     Out body = new Out();
     body.uv(strings.size());

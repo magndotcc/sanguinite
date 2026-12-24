@@ -102,6 +102,7 @@ export class Player extends Bot {
     this.texts = []
     this.broken = [] // packets that could not be read
     this.riding = null
+    this.camera = null // whose eyes these are, when not their own
     this.input = 0
     this.boat = null
     this.dead = false
@@ -177,7 +178,7 @@ export class Player extends Bot {
         this.sentPlayerLoaded = false
         if (decoded.spawn.dimension !== this.dimension) { this.world.clear(); this.entities.clear() }
         this.dimension = decoded.spawn.dimension
-        this.dead = false; this.riding = null; this.goal = null; this.window = null
+        this.dead = false; this.riding = null; this.camera = null; this.goal = null; this.window = null
       }
       if (name === 'login' && decoded) this.dimension = decoded.spawn.dimension
       try { this._hear(name, new Reader(raw.payload), raw.payload) } catch (e) {
@@ -267,6 +268,7 @@ export class Player extends Bot {
       case 'set_held_slot': this.held = r.varint(); break
       case 'open_screen': { const id = r.varint(), type = ids.menuName(r.varint()); this.window = { id, type, title: componentText(readNbt(r)), own: [], data: {}, size: null }; break }
       case 'container_close': this.window = null; break
+      case 'set_camera': this.camera = r.varint(); break
       case 'merchant_offers': {
         const id = r.varint(), offers = []
         for (let n = r.count(256); n > 0; n--) offers.push({ cost: readCost(r), gives: readStack(r), also: r.bool() ? readCost(r) : null, out: r.bool(), uses: r.i32(), most: r.i32(), xp: r.i32(), special: r.i32(), factor: r.f32(), demand: r.i32() })
@@ -370,6 +372,8 @@ export class Player extends Bot {
     if (this.state !== 'play') return
     this.ticks = (this.ticks ?? 0) + 1
     if (this.dead || !this.at || !this.sentPlayerLoaded) { this.send('play', 'client_tick_end'); return }
+    // `LocalPlayer.sendPosition`: who looks through the eyes of another does not say where they are.
+    if (this.camera !== null && this.camera !== this.id) { this.send('play', 'client_tick_end'); return }
     if (this.riding !== null) {
       this._ride(); this.send('play', 'client_tick_end'); return
     }

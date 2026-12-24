@@ -17,19 +17,21 @@ pub fn Game.lend(mut g: Game) -> Bodies {
 /// Its seeds are others every time: new entities get their UUIDs from them, and a saved one whose UUID somebody has already
 /// does not come back.
 fn Game.new_env(mut g: Game) -> mcentity.Env {
-    let env = mcentity.Env.new(g.data, g.level.w.life.seeds.next_long())
+    let env = entity_env(g.data, g.level.b, g.level.w.life.seeds.next_long())
     env.items = g.nature.gear.clone()
-    add_odd_shapes(mut env.table.states, g.level.b)
+    env
+}
+
+/// What entities of a server with `d`'s blocks tick with, but for `items`.
+pub fn entity_env(d: mcdata.Dataset, b: mcblock.Blocks, seed: i64) -> mcentity.Env {
+    let env = mcentity.Env.new(d, seed)
+    add_odd_shapes(mut env.table.states, b)
     env
 }
 
 /// Puts them back and carries out what they did.
 pub fn Game.give_back(mut g: Game, move b: Bodies) {
-    let Bodies { es, env } = move b
-    g.level.w.seed = env.random.seed
-    g.spare = .Some(std.mem.replace(mut g.level.w.life.es, es))
-    g.level.w.life.env = .Some(env)
-    g.level.w.life.lent = false
+    g.put_back(move b)
     if !g.roused.is_empty() { for h in std.mem.take(mut g.roused) { if g.player_with(h) is .Some(i) { g.leave_bed(i, true) } } }
     g.carry_out()
     g.hear_owed()
@@ -37,10 +39,20 @@ pub fn Game.give_back(mut g: Game, move b: Bodies) {
     if !g.trade_news.is_empty() { g.carry_out_trades() }
 }
 
+/// Only puts them back: what they did is carried out the next time.
+fn Game.put_back(mut g: Game, move b: Bodies) {
+    let Bodies { es, env } = move b
+    g.level.w.seed = env.random.seed
+    g.spare = .Some(std.mem.replace(mut g.level.w.life.es, es))
+    g.level.w.life.env = .Some(env)
+    g.level.w.life.lent = false
+}
+
 /// The entities of `ServerLevel.tick`, in the order they came into the world. Those that come during the tick
 /// wait for the next one.
-pub fn Game.tick_entities(mut g: Game) {
+pub fn Game.tick_entities(mut g: Game, w: Wires) needs { std.sys.Clock } {
     g.place_bodies()
+    g.level.w.life.tidy_portals()
     let b = g.lend()
     b.es.compact()
     let n = b.es.order.len()
@@ -66,14 +78,42 @@ pub fn Game.tick_entities(mut g: Game) {
             if b.es.cold[v].passengers.contains(h) { continue }
             mcentity.unride(mut b.es, i)
         }
-        mcentity.tick_entity(mut b.es, mut g, mut b.env, h)
+        let pearl = kind == mcentity.TYPE_ENDER_PEARL
+        if pearl {
+            g.give_back(b)
+            let gone = g.pearl_goes(h)
+            b = g.lend()
+            if gone { continue }
+        }
+        // A falling block may land here all the same once it has gone, which is a part of its tick.
+        let waits = g.level.w.life.waits_to_go(h)
+        let (at, way) = (spot_of(b.es, i), mcphys.Vec3 { x: b.es.hot[i].vx, y: b.es.hot[i].vy, z: b.es.hot[i].vz })
+        let (rests, time) = (b.es.hot[i].on_ground, b.es.cold[i].simple.time)
+        if waits && kind != mcentity.TYPE_FALLING_BLOCK { g.entity_portal(mut b.es, mut b.env, i, false) } else { mcentity.tick_entity(mut b.es, mut g, mut b.env, h) }
+        g.end_hold(mut b.es)
+        if waits && kind == mcentity.TYPE_FALLING_BLOCK && b.es.is_alive(h) && g.level.w.life.waits_to_go(h) {
+            // It still waits: as if this tick had not been.
+            mcentity.move_to(mut b.es, i, at.x, at.y, at.z)
+            b.es.hot[i].vx = way.x
+            b.es.hot[i].vy = way.y
+            b.es.hot[i].vz = way.z
+            b.es.hot[i].on_ground = rests
+            b.es.cold[i].simple.time = time
+        }
         if !g.level.w.life.moved_walls.is_empty() { g.level.w.life.tell_paths(mut b.es) }
         if !g.level.w.life.happened.is_empty() || !g.level.w.life.told.is_empty() {
             g.give_back(b)
+            g.take_cart_turns(w)
+            b = g.lend()
+        }
+        if pearl {
+            g.give_back(b)
+            g.pearl_ticked(h, at)
             b = g.lend()
         }
     }
     g.give_back(b)
+    g.take_cart_turns(w)
     for i in 0..g.players.len() { if g.players[i].is_in(g.dim) { g.catch_up(i) } }
     g.follow_seats()
     // Villages are as they are now until the end of the next tick.
@@ -150,6 +190,11 @@ priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
         .HurtArmor { entity, slots, damage, kind: -1 } => g.sun_wears(entity, slots, damage.to_i32_sat()),
         .LevelEvent { event, x, y, z, data } => g.level.w.effects.push(.Event { kind: event, pos: mcblock.Pos { x, y, z }, data, except: 0 }),
         .EntityEvent { entity, event } => {
+            // Vanilla shows an entity as soon as it is added; here that waits for `track_entities`, and so do its first events.
+            if g.level.w.life.is_unseen(entity) {
+                g.level.w.life.greetings.push((entity, event))
+                return
+            }
             let b = std.bytes.Bytes.new()
             mcplay.encode_entity_event(mut b, entity, signed_byte(event))
             g.tell_about(entity, true, mcplay.ID_ENTITY_EVENT, b)
@@ -180,6 +225,7 @@ priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
             if g.level.w.life.es.hot[i].type_id == mcentity.PLAYER_TYPE_ID { return }
             if g.worn_by(i, slots) is .Some(worn) { g.tell_about(entity, false, mcplay.ID_SET_EQUIPMENT, worn) }
         },
+        .ItemDestroyed { entity } => g.spill(entity),
         .DropItem { x, y, z, item, count } => { let _ = g.level.w.life.drop(x, y, z, mcslot.ItemStack.new(item.to_i32(), count)) },
         _ => {},
     }

@@ -10,7 +10,7 @@ import * as P from '../bot/lib/packets.mjs'
 import { Bot } from '../bot/bot.mjs'
 import { decodeLevelChunk } from '../bot/lib/chunks.mjs'
 
-const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', out: '/dev/stdout' }
+const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', walkers: 50, rest: 0, out: '/dev/stdout' }
 for (let i = 2; i < process.argv.length; i += 2) opt[process.argv[i].slice(2)] = process.argv[i + 1]
 const ROOT = process.env.BENCH_ROOT ?? '/data/workspace/bench'
 const PORT = 25571
@@ -278,7 +278,62 @@ async function measureChunks (name, run) { // one player with the widest view, i
   const w = new Swarm(1, { view: 32, batch: 64 }); const c0 = cpuMs(s.pids())
   const r = await w.ask({ do: 'join', gap: 0 }); const done = await w.settled(3725, 120000); const b = done.bots[0]
   put({ what: 'chunks', name, run, ...problems(r.bots), chunks: b.total.chunks, seconds: (done.last - b.started) / 1000, perSecond: b.total.chunks / (done.last - b.started) * 1000, kbPerChunk: b.total.bytes / 1024 / b.total.chunks, cpuMsPerChunk: (cpuMs(s.pids()) - c0) / b.total.chunks, peakMb: memory(s.pids()).peak, unfinished: done.unfinished, fewestChunks: done.fewest })
+  // With --rest N: what it holds N seconds later, the player standing still.
+  if (+opt.rest) { await sleep(+opt.rest * 1000); const m = memory(s.pids()); put({ what: 'rest', name, run, seconds: +opt.rest, rssMb: m.rss, ownMb: m.own }) }
   await w.ask({ do: 'close' }); await s.stop()
+}
+// Players in the air above terrain nobody has seen, each walking its own way: the makers of chunks and the tick want
+// the same processors. Not among the usual measurements: --only walk. bmc only, it talks to its console.
+async function measureWalk (name, run) {
+  const n = +opt.walkers; const s = new Server(name); await s.start({ flat: false }); await sleep(3000)
+  const w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); await w.settled(400, 60000)
+  s.say('gamemode creative @a'); s.say('execute as @a at @s run tp @s ~ 220 ~'); await sleep(2000)
+  await w.ask({ do: 'mode', mode: 'spread' }); await sleep(5000)
+  await w.ask({ do: 'mark' }); const pids = s.pids(); const c0 = cpuMs(pids); const t0 = performance.now(); const mark = s.log.length
+  for (let i = 1; i <= +opt.seconds / 5; i++) { await sleep(t0 + i * 5000 - performance.now()); s.say('tick query') }
+  await sleep(300); const cpu = cpuMs(pids) - c0; const secs = (performance.now() - t0) / 1000
+  const r = await w.ask({ do: 'look' }); const said = s.log.slice(mark); const alive = r.bots.filter(b => b.joined && !b.closed)
+  const all = k => [...said.matchAll(k)].map(x => +x[1])
+  const p99 = all(/P99: ([\d.]+) ?ms/g); const chunks = alive.reduce((a, b) => a + b.during.chunks, 0)
+  put({ what: 'walk', name, run, bots: n, ...problems(r.bots), seconds: secs, tickMs: median(all(/verage time per tick: ([\d.]+) ?ms/g)), tickP99: median(p99), worstP99: Math.max(...p99), p99, tps: median(alive.map(b => b.tps).filter(x => x)), chunksPerSecond: chunks / secs, cpuPercent: cpu / secs / 10, corrections: alive.reduce((a, b) => a + b.during.corrections, 0), peakMb: memory(pids).peak, botLagP99: r.lag })
+  await w.ask({ do: 'close' }); await s.stop()
+}
+// Block entities at work beside one player, each kind by itself and all together, against the same world without them. Not among
+// the usual measurements: --only tiles. bmc only: the others are not told what to do at their consoles in this way.
+// Every hopper of a chain passes items on for the whole time; those at rest are the same chains without an item.
+const stacks = (n, item, count) => `Items:[${Array.from({ length: n }, (_, i) => `{Slot:${i}b,id:"minecraft:${item}",count:${count}}`)}]`
+const rows = Array.from({ length: 40 }, (_, i) => i * 2 - 40)
+const bee = '{entity_data:{id:"minecraft:bee"},min_ticks_in_hive:1000000,ticks_in_hive:0}'
+const TILES = {
+  nothing: [],
+  'hoppers at rest': rows.map(z => `fill -25 -58 ${z} 24 -58 ${z} hopper[facing=east]`),
+  hoppers: rows.flatMap(z => [`setblock 25 -58 ${z} chest`, `fill -25 -58 ${z} 24 -58 ${z} hopper[facing=east]{${stacks(1, 'stone', 8)}}`, `setblock -25 -57 ${z} chest{${stacks(27, 'stone', 64)}}`]),
+  furnaces: [`fill -30 -55 -12 -11 -55 12 furnace[lit=true]{lit_time_remaining:20000s,lit_total_time:20000s,cooking_total_time:200s,Items:[{Slot:0b,id:"minecraft:sand",count:64}]}`],
+  spawners: ['fill -30 -53 -5 -11 -53 4 spawner{Delay:20s,MinSpawnDelay:200s,MaxSpawnDelay:800s,MaxNearbyEntities:0s,RequiredPlayerRange:100s,SpawnData:{entity:{id:"minecraft:pig"}}}'],
+  hives: [`fill -30 -51 -7 -11 -51 7 beehive{bees:[${bee},${bee},${bee}]}`]
+}
+TILES['everything at work'] = ['hoppers', 'furnaces', 'spawners', 'hives'].flatMap(k => TILES[k])
+async function measureTiles (name, run) {
+  if (name !== 'bmc') return
+  for (const [kind, lines] of Object.entries(TILES)) {
+    const s = new Server(name); await s.start(); await sleep(500); await s.findTick()
+    const w = new Swarm(1); await w.ask({ do: 'join', gap: 0 }); await w.settled()
+    const before = s.log.length; for (const l of lines) s.say(l)
+    await sleep(6000)
+    // Every line has to have worked, or this would measure an empty world.
+    const done = [...s.log.slice(before).matchAll(/Successfully filled \d+ block|Changed the block at/g)].length
+    if (done !== lines.length) { await w.ask({ do: 'close' }); await s.stop(); throw new Error(`${kind}: ${done} of ${lines.length} commands worked: ${s.log.slice(before, before + 400)}`) }
+    // `tick query` rounds to 0.1 ms, too coarse here: the time the tick's own thread ran, in slices of a tick.
+    const pids = s.pids(); const c0 = cpuMs(pids); const t0 = performance.now(); const slices = []
+    const first = threadTimes(s.p.pid)[s.tick][0]; let last = [first, t0]
+    while (performance.now() - t0 < +opt.seconds * 1000) {
+      await sleep(50); const now = [threadTimes(s.p.pid)[s.tick][0], performance.now()]
+      slices.push((now[0] - last[0]) / 1e6 / (now[1] - last[1]) * 50); last = now
+    }
+    const secs = (last[1] - t0) / 1000
+    put({ what: 'tiles', name, run, kind, tickMs: (last[0] - first) / 1e6 / secs / 20, tickP99: at(slices, 0.99), cpuMsPerTick: (cpuMs(pids) - c0) / secs / 20, memory: memory(pids) })
+    await w.ask({ do: 'close' }); await s.stop()
+  }
 }
 // What one chunk costs on the wire, and which part of it: the same place in the flat world for everyone.
 async function measurePackets (name, run) {
@@ -312,7 +367,7 @@ const attempt = async (what, name, run, f) => { try { await f() } catch (e) { pu
 for (let run = 1; run <= +opt.runs; run++) {
   // The servers take turns, so that a change of the machine's mood hits all of them.
   const turn = names.map((_, i) => names[(i + run - 1) % names.length])
-  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['packets', measurePackets], ['chunks', measureChunks]]) {
+  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['tiles', measureTiles]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
   if (only.has('load')) {

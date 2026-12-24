@@ -70,13 +70,14 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | such mobs saved and loaded | 840 | mcbrain | All pass |
 | points of interest and gossip | 11,916, 3,000 | mcbrain | All pass |
 | players using items on such mobs | 1,500, 1,000 | mcbrain | All pass |
-| gossip and prices after a cure | 1,600 | mcbrain | 1,508 pass, 92 wait for mccoll (`HashMap.computeIfAbsent`) |
+| gossip and prices after a cure | 1,600 | mcbrain | All pass |
 | block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
 | changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
 | vehicles: boats, old and new minecarts on and off rails, blows, hoppers, getting off, saved data (our own recordings, in fixtures/mcobject) | 3,780 | mcobject | All pass |
 | frames, paintings, cushions, knots, armour stands, mannequins, and what they save (our own recordings, in fixtures/mcobject) | 3,520 | mcobject | All pass |
 | end crystals, ominous item spawners, displays, interactions and text displays; names on dropped items (our own recordings, in fixtures/mcobject) | 1,700 | mcobject | All pass |
 | lightning, pistons that push these entities, the ender dragon, the same among players nothing can harm, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 220, 300 | mcobject | All pass |
+| special spawners: phantoms, patrols, cats, village sieges, wandering traders | 2,100 | mcspawn | All pass |
 | what every type of damage does to an armor stand (the lines of fixtures/mcentity/harm.txt that mcentity leaves to us) | 163 | mcobject | All pass |
 
 `chunk_nbt` proves little: all 265 inputs carry the old key `Status`, so vanilla's answer is "no chunk" for each.

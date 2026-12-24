@@ -156,6 +156,15 @@ public final class Upgrades {
                 LevelChunk chunk = w.l.getChunk(cx, cz);
                 UpgradeData data = new UpgradeData(tag, chunk);
                 Rig.put(ChunkAccess.class, chunk, "upgradeData", data);
+                // The blocks as they are now: a comparator beside a chest is told of the items, and falls off if nothing holds it.
+                IntArrayList start = new IntArrayList();
+                java.util.LinkedHashSet<BlockPos> around = new java.util.LinkedHashSet<>(placed);
+                for (BlockPos p : placed) for (Direction d : Direction.values()) around.add(p.relative(d));
+                for (BlockPos p : around) {
+                    if (p.getY() < -64 || p.getY() > 319 || w.l.getBlockState(p).isAir()) continue;
+                    start.add(Sim.packed(p));
+                    start.add(Block.getId(w.l.getBlockState(p)));
+                }
                 CompoundTag opaque = new CompoundTag();
                 opaque.put("UpgradeData", data.write());
                 ByteArrayOutputStream nbt = new ByteArrayOutputStream();
@@ -183,7 +192,7 @@ public final class Upgrades {
                 c.add(cz);
                 c.add((int) w.l.rngState());
                 c.add((int) (w.l.rngState() >> 32));
-                for (IntArrayList l : List.of(w.placed, before, w.l.events, after)) {
+                for (IntArrayList l : List.of(start, before, w.l.events, after)) {
                     c.add(l.size());
                     c.addAll(l);
                 }

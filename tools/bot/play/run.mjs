@@ -42,7 +42,8 @@ async function play (s, port) {
   if (broken.length && !deaf) { r.say = `packets a client cannot read: ${broken.slice(0, 3).join('; ')}${r.status === 'PASS' ? '' : `; and ${r.say}`}`; r.status = 'FAIL' }
   const early = stage.server.ended
   const how = await stage.end().catch(e => ({ code: null, signal: e.message }))
-  if (early || how.code !== 0) { r.status = 'FAIL'; r.say = `the server ended with ${JSON.stringify(how)}${early ? ' in the middle of it' : ' when it was stopped'}: ${stage.server.log.trim().split('\n').slice(-6).join(' | ').slice(0, 900)}; ${r.say}` }
+  if (/did not start/.test(r.say)) r.status = 'FAIL'
+  else if (early || how.code !== 0) { r.status = 'FAIL'; r.say = `the server ended with ${JSON.stringify(how)}${early ? ' in the middle of it' : ' when it was stopped'}: ${stage.server.log.trim().split('\n').slice(-6).join(' | ').slice(0, 900)}; ${r.say}` }
   const behind = (stage.server.log.match(/Can't keep up/g) || []).length
   if (behind && r.status === 'FAIL') r.say += ` (the server could not keep up ${behind} times)`
   return { name: s.name, about: s.about, file: s.file, ms: Date.now() - began, ...r }

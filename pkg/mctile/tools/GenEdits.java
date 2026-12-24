@@ -1,4 +1,4 @@
-// Writes edits.txt: what vanilla's structure, jigsaw, test, test instance and command blocks, signs and hopper minecarts do when operators
+// Writes edits.txt: what vanilla's structure, jigsaw, test, test instance and command blocks, spawners, signs and hopper minecarts do when operators
 // and players use them, through vanilla's own packet handlers. The format is described in edit_tests.blood.
 import com.google.gson.*;
 import com.mojang.serialization.*;
@@ -19,6 +19,9 @@ import net.minecraft.server.network.*;
 import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.vehicle.minecart.*;
 import net.minecraft.world.item.*;
+import net.minecraft.util.ProblemReporter;
+import net.minecraft.world.level.Spawner;
+import net.minecraft.world.level.storage.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.entity.*;
 import net.minecraft.world.level.block.state.*;
@@ -300,6 +303,78 @@ public class GenEdits {
         }
     }
 
+    // ---------- spawn eggs on spawners ----------
+
+    // Kinds the test's world knows, since what they were made of also spawns here.
+    static final List<String> MOBS = List.of("{entity:{id:'pig'}}", "{entity:{id:'minecraft:blaze',IsBaby:1b,a:{b:1,c:2}}}", "{entity:{}}", "{entity:{id:'pig',Pos:[7.5d,65.0d,3.25d]},custom_spawn_rules:{block_light_limit:3}}", "{entity:{id:'armor_stand'},equipment:{loot_table:'test:sword',slot_drop_chances:0.5f}}");
+    static final List<String> EGG_DATA = List.of("{id:'minecraft:pig'}", "{id:'minecraft:armor_stand',Small:1b}", "{id:'minecraft:blaze',a:{b:5,d:{e:1}},IsBaby:0b}", "{id:'minecraft:pig',a:3,CustomName:'x'}");
+
+    static String mobs() {
+        StringBuilder s = new StringBuilder("[");
+        for (int i = up(4); i > 0; i--) s.append(s.length() > 1 ? "," : "").append("{data:").append(one(MOBS)).append(",weight:").append(1 + up(3)).append("}");
+        return s + "]";
+    }
+
+    static void eggs(int n) {
+        start("egg " + n);
+        boolean trial = n % 2 == 1, ready = false;
+        for (int i = 0; i < 20; i++) {
+            if (i == 0 || up(3) == 0) {
+                // An ominous one rolls its items soon: only from tables the test's world knows.
+                boolean known = up(2) == 0;
+                if (i == 0 || trial || up(3) == 0) {
+                    put(P, Blocks.AIR);
+                    put(P, !trial ? Blocks.SPAWNER.defaultBlockState() : GenHands.any(Blocks.TRIAL_SPAWNER).setValue(TrialSpawnerBlock.OMINOUS, known && up(2) == 0));
+                }
+                String s = "Delay:0,RequiredPlayerRange:16" + (up(2) == 0 ? ",SpawnData:" + one(MOBS) : "") + (up(3) != 0 ? ",SpawnPotentials:" + mobs() : "");
+                if (trial) s = "registered_players:[[I;1,2,3,4]],current_mobs:[[I;5,6,7,8]],cooldown_ends_at:" + up(3) * 100 + "L,next_mob_spawns_at:" + up(3) * 100 + "L,total_mobs_spawned:" + up(3) + (up(2) == 0 ? ",spawn_data:" + one(MOBS) : "")
+                    + (known ? ",normal_config:" + GenOthers.config() + ",ominous_config:" + GenOthers.config() : up(2) == 0 ? ",normal_config:'minecraft:trial_chamber/small_melee/slime/normal',ominous_config:'minecraft:trial_chamber/small_melee/slime/ominous'" : "");
+                if (known || up(4) != 0) load(P, "{" + s + "}");
+                ready = known || !trial;
+            }
+            // Before an egg one of vanilla's own configurations would send mobs the test's world does not know.
+            if (ready && up(3) == 0) GenOthers.tick(1 + up(3));
+            if (!(at(P) instanceof Spawner)) continue;
+            var data = net.minecraft.world.item.component.TypedEntityData.codec(EntityType.CODEC).parse(NbtOps.INSTANCE, tag(one(EGG_DATA))).getOrThrow();
+            boolean operator = up(2) == 0;
+            ready = true;
+            step("egg " + at3(P) + " " + BuiltInRegistries.ENTITY_TYPE.getKey(data.type()) + " " + (operator ? data.copyTagWithoutId() : "-"), () -> {
+                var s = (Spawner) at(P);
+                if (operator) s.setEntityData(data, level().getRandom()); else s.setEntityId(data.type(), level().getRandom());
+                level().sendBlockUpdated(P, level().getBlockState(P), level().getBlockState(P), 3);
+            });
+        }
+    }
+
+    static CompoundTag saved(MinecartSpawner cart) {
+        var o = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, Vanilla.access);
+        cart.getSpawner().save(o);
+        return o.buildResult();
+    }
+
+    static void looseSpawners(int n) {
+        start("loose " + n);
+        GenOthers.level = level();
+        GenOthers.ground(4);
+        var cart = new MinecartSpawner(EntityTypes.SPAWNER_MINECART, level());
+        cart.setPos(P.getX() + 0.5, P.getY() + 0.1, P.getZ() + 0.5);
+        int min = n % 5 == 0 ? 0 : 1 + up(4);
+        CompoundTag first = tag("{Delay:" + (n % 4 == 3 ? -1 : up(5)) + "s,MinSpawnDelay:" + min + "s,MaxSpawnDelay:" + (min + up(4)) + "s,SpawnCount:" + (1 + up(4)) + "s,MaxNearbyEntities:" + (n % 4 == 0 ? 30 : 5) + "s,SpawnRange:" + (1 + up(4)) + "s"
+            + (n % 3 == 0 ? "" : ",SpawnData:" + GenOthers.spawn()) + (n % 7 == 6 ? "" : ",SpawnPotentials:" + GenOthers.potentials()) + "}");
+        cart.getSpawner().load(level(), P, TagValueInput.create(ProblemReporter.DISCARDING, Vanilla.access, first));
+        for (int i = 0; i < 40; i++) {
+            if (i % 10 == 9) GenOthers.rule(one(List.of("peaceful", "spawners", "refuses")), up(2) == 0);
+            if (i % 20 == 15) { GenOthers.rule("spawners", true); GenOthers.rule("refuses", false); }
+            if (i == 25) GenOthers.move(who, 5.5, 64, 30);
+            if (i == 28) GenOthers.move(who, 7, 64, 7);
+            step("loose " + at3(P) + " " + saved(cart), () -> {
+                level().waits = 0;
+                cart.getSpawner().serverTick(level(), cart.blockPosition());
+                level().late.add("loose " + level().waits + " " + saved(cart));
+            });
+        }
+    }
+
     // ---------- hopper minecarts ----------
 
     static void carts(int n) {
@@ -350,6 +425,8 @@ public class GenEdits {
         for (int i = 0; i < 16; i++) signs(i);
         for (int i = 0; i < 56; i++) carts(i);
         for (int i = 0; i < 30; i++) commands(i);
+        for (int i = 0; i < 40; i++) eggs(i);
+        for (int i = 0; i < 40; i++) looseSpawners(i);
         out.close();
     }
 }

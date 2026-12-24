@@ -1,0 +1,325 @@
+// `test`: finds, builds, runs and clears game tests.
+namespace mcexec
+
+/// The widest a test made by `test create` can be.
+priv const WIDEST: i32 = 48
+/// More tests at once than vanilla has memory for.
+priv const MOST_TESTS: i64 = 4000000
+
+/// `CommandSourceStack.sendSystemMessage`: to the player the source is, or whoever gave the command.
+fn tell_self<W: World + Reading>(mut w: W, src: Source, message: mctext.Component) {
+    if src.is_silent() { return }
+    if src.entity != NOBODY && World.is_player(w, src.entity) { World.tell(mut w, .Player(src.entity), message) } else { tell_source(mut w, src, message) }
+}
+
+/// A place in a dimension.
+@derive(Copy, Eq)
+struct GlobalPlace {
+    dim: u8
+    at: BlockPos
+}
+
+/// `getAndLookupSelectedResources`: the tests whose ids a pattern fits.
+priv fn chosen_tests<W: World + Reading>(w: W, text: str) -> Vec<str> fails { Fail } {
+    let pattern = if text.contains(":") { text.clone() } else { "minecraft:$text" }
+    let out: Vec<str> = []
+    for id in World.game_tests(w) { if fits_pattern(id, pattern) { out.push(id.clone()) } }
+    if out.is_empty() { fail failed_with("argument.resource_selector.not_found", [arg_str(pattern), arg_str("minecraft:test_instance")]) }
+    out
+}
+
+/// `StructureUtils.findTestBlocks`.
+priv fn tests_around<W: World + Reading>(mut w: W, dim: u8, from: BlockPos, radius: i32) -> Vec<BlockPos> {
+    let out: Vec<BlockPos> = []
+    World.test_places(mut w, dim, from, radius, mut out)
+    out
+}
+
+/// Which places a command means: `closest`, `that` (looked at), or all as far as `radius`.
+priv fn places_meant<W: World + Reading>(mut w: W, src: Source, which: str, radius: i32) -> Vec<GlobalPlace> fails { Fail } {
+    let from = block_at(src.x, src.y, src.z)
+    let out: Vec<GlobalPlace> = []
+    if which.ends_with("closest") {
+        let best: Option<(i32, BlockPos)> = .None
+        for p in tests_around(mut w, src.dim, from, 15) {
+            let far = (p.x - from.x).abs() + (p.y - from.y).abs() + (p.z - from.z).abs()
+            if best is .None { best = .Some((far, p)) } else if best is .Some(b) { if far < b.0 { best = .Some((far, p)) } }
+        }
+        if best is .Some(b) { out.push(GlobalPlace { dim: src.dim, at: b.1 }) }
+        return out
+    }
+    if !which.ends_with("that") {
+        for p in tests_around(mut w, src.dim, from, radius) { out.push(GlobalPlace { dim: src.dim, at: p }) }
+        return out
+    }
+    if src.entity == NOBODY || !World.is_player(w, src.entity) {
+        fail thrown("Cannot invoke \"net.minecraft.server.level.ServerPlayer.getCamera()\" because the return value of \"net.minecraft.commands.CommandSourceStack.getPlayer()\" is null")
+    }
+    let eyes = World.camera(w, src.entity)
+    let (x, y, z) = World.position(w, eyes)
+    let (yaw, pitch) = World.rotation(w, eyes)
+    let start = mcphys.Vec3 { x: x, y: y + World.eye_height(w, eyes).to_f64(), z: z }
+    let to = mcphys.view_vector_sin_cos(World.sines(w), pitch, yaw)
+    let end = mcphys.Vec3 { x: start.x + to.x * 250.0, y: start.y + to.y * 250.0, z: start.z + to.z * 250.0 }
+    let best: Option<(f64, BlockPos)> = .None
+    for p in tests_around(mut w, src.dim, from, 250) {
+        let .Some(t) = World.test_place(w, src.dim, p) else { continue }
+        let s = test_space(w, p, t)
+        let box = mcphys.Aabb { min_x: s.low.x.to_f64(), min_y: s.low.y.to_f64(), min_z: s.low.z.to_f64(), max_x: s.high.x.to_f64() + 1.0, max_y: s.high.y.to_f64() + 1.0, max_z: s.high.z.to_f64() + 1.0 }
+        if mcphys.clip_aabb(box, start, end) is .None { continue }
+        let far = distance_between(from, p)
+        if best is .None { best = .Some((far, p)) } else if best is .Some(b) { if far < b.0 { best = .Some((far, p)) } }
+    }
+    if best is .Some(b) { out.push(GlobalPlace { dim: src.dim, at: b.1 }) }
+    out
+}
+
+/// `verifyStructureExists`.
+priv fn structure_there<W: World + Reading>(mut w: W, src: Source, id: str) -> bool {
+    if World.template_size(mut w, id) is .Some(_) { return true }
+    tell_failure(mut w, src, tr("commands.test.error.structure_not_found", [arg_str(id)]))
+    false
+}
+
+fn new_run(move def: GameTest, dim: u8, turn: u8, at: Option<BlockPos>, tries: i32, halts: bool) -> TestRun {
+    TestRun { def: move def, dim: dim, turn: turn, at: at, tries: tries, halts: halts, report: 0, tick: 0, chunks_ready: false, started: false, done: false, watching: false, error: .None, since: 0 }
+}
+
+/// `createGameTestInfo`: the test of a block in the world, if it can run.
+priv fn run_of_place<W: World + Reading>(mut w: W, src: Source, g: GlobalPlace, tries: i32, halts: bool) -> Option<TestRun> {
+    let .Some(place) = World.test_place(w, g.dim, g.at) else {
+        tell_failure(mut w, src, tr("commands.test.error.test_instance_not_found.position", [arg_int(g.at.x), arg_int(g.at.y), arg_int(g.at.z)]))
+        return .None
+    }
+    let def: Option<GameTest> = if place.id is .Some(id) { World.game_test(w, id) } else { .None }
+    let .Some(found) = move def else {
+        tell_failure(mut w, src, tr("commands.test.error.non_existant_test", [arg_text(test_name(place))]))
+        return .None
+    }
+    // Its turns are those of the block with the test's own, to which the test's are added once more.
+    let turn = (found.rotation + place.rotation) & 3
+    if !structure_there(mut w, src, found.structure) { return .None }
+    .Some(new_run(move found, g.dim, turn, .Some(g.at), tries, halts))
+}
+
+/// `getTestName`.
+priv fn test_name(x: TestPlace) -> mctext.Component { if x.id is .Some(id) { mctext.Component.literal(id) } else { tr0("test_instance_block.invalid_test") } }
+
+/// `toGameTestInfo`: the tests of the registry that can run.
+priv fn runs_of_tests<W: World + Reading>(mut w: W, src: Source, names: [str], turn: u8, tries: i32, halts: bool, mut out: Vec<TestRun>) {
+    for id in names {
+        let .Some(def) = World.game_test(w, id) else { continue }
+        if !structure_there(mut w, src, def.structure) { continue }
+        let .Some(dim) = World.dimension_named(w, def.dimension) else {
+            tell_failure(mut w, src, mctext.Component.literal("Could not resolve level for dimension: ${def.dimension}"))
+            continue
+        }
+        out.push(new_run(move def, dim, turn, .None, tries, halts))
+    }
+}
+
+/// Stops the tests that run, before a command goes on.
+priv fn State.end_tests<W: World + Reading>(mut st: State, mut w: W) {
+    let base = st.tests.steps.len()
+    st.stop_tests(mut w)
+    st.settle_tests(mut w, base)
+}
+
+fn cmd_gametest<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    match c.path {
+        "stop" => {
+            st.end_tests(mut w)
+            1
+        },
+        "create" => test_create(mut st, mut w, src, c)?,
+        "pos" => test_pos(mut st, mut w, src, c)?,
+        "locate" => test_locate(mut st, mut w, src, c)?,
+        "verify" => test_verify(mut st, mut w, src, c)?,
+        "resetclosest" | "resetthese" | "resetthat" => {
+            st.end_tests(mut w)
+            let n: i32 = 0
+            for g in places_meant(mut w, src, c.path, 250)? {
+                if run_of_place(mut w, src, g, 1, true) is .None { continue }
+                let .Some(place) = World.test_place(w, g.dim, g.at) else { continue }
+                if World.reset_test(mut w, g.dim, g.at) { tell_self(mut w, src, tr("test_instance_block.reset_success", [arg_text(test_name(place))]).color_named("green")) }
+                n += 1
+            }
+            if n == 0 { fail failed("commands.test.clear.error.no_tests") }
+            succeed(mut w, st.scores, src, tr("commands.test.reset.success", [arg_int(n)]), true)
+            n
+        },
+        "clearthat" | "clearthese" | "clearall" => {
+            st.end_tests(mut w)
+            let radius = if c.has(0) { least(most(c.int(0), 0), 1024) } else { 250 }
+            let n: i32 = 0
+            let found: Vec<(GlobalPlace, TestSpace)> = []
+            for g in places_meant(mut w, src, c.path, radius)? { if World.test_place(w, g.dim, g.at) is .Some(x) { found.push((g, test_space(w, g.at, x))) } }
+            for f in found {
+                let (low, high) = f.1.padded()
+                World.clear_test_space(mut w, f.0.dim, low, high)
+                World.wall_test(mut w, f.0.dim, f.1.low, f.1.high, f.1.sky, false)
+                let _ = World.remove_block(mut w, f.0.dim, f.0.at)
+                n += 1
+            }
+            if n == 0 { fail failed("commands.test.clear.error.no_tests") }
+            succeed(mut w, st.scores, src, tr("commands.test.clear.success", [arg_int(n)]), true)
+            n
+        },
+        _ => test_run(mut st, mut w, src, c)?,
+    }
+}
+
+/// `run` and its like: `run`, `runmultiple`, `runfailed`, `runclosest`, `runthese` and `runthat`.
+priv fn test_run<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let names: Vec<str> = []
+    let by_place = false
+    match c.path {
+        "run" => names = chosen_tests(w, c.text(0))?,
+        "runmultiple" => {
+            let once = chosen_tests(w, c.text(0))?
+            let times: i32 = if c.has(1) { c.int(1) } else { 1 }
+            // The room for all of them, `new ArrayList<>(amount * size)`.
+            let room = times.wrapping_mul(once.len().to_i32())
+            if room < 0 { fail thrown("Illegal Capacity: $room") }
+            if times.to_i64() * once.len().to_i64() > MOST_TESTS { fail thrown("Java heap space") }
+            for k in 0..times { for id in once { names.push(id.clone()) } }
+        },
+        "runfailed" => {
+            let i = c.place("onlyRequiredTests")
+            let only = c.has(i) && c.bool(i)
+            for id in st.tests.failed { if World.game_test(w, id) is .Some(d) { if !only || d.required { names.push(id.clone()) } } }
+        },
+        _ => by_place = true,
+    }
+    let (t, u, r, p) = (c.place("numberOfTimes"), c.place("untilFailed"), c.place("rotationSteps"), c.place("testsPerRow"))
+    let tries = if c.has(t) { c.int(t) } else { 1 }
+    let halts = if c.has(u) { c.bool(u) } else { !c.has(t) }
+    st.end_tests(mut w)
+    let runs: Vec<TestRun> = []
+    if by_place { for g in places_meant(mut w, src, c.path, 250)? { if run_of_place(mut w, src, g, tries, halts) is .Some(x) { runs.push(move x) } } }
+    runs_of_tests(mut w, src, names, if c.has(r) { c.int(r).to_u8() } else { 0 }, tries, halts, mut runs)
+    if runs.is_empty() {
+        succeed(mut w, st.scores, src, tr0("commands.test.no_tests"), false)
+        return 0
+    }
+    st.tests.failed.clear()
+    // Those only run by hand are left out where there are others.
+    let others = false
+    for x in runs { if !x.def.manual_only { others = true } }
+    let chosen: Vec<TestRun> = []
+    for x in runs { if !others || !x.def.manual_only { chosen.push(x.clone()) } }
+    succeed(mut w, st.scores, src, tr("commands.test.run.running", [arg_int(chosen.len().to_i32())]), false)
+    let base = st.tests.steps.len()
+    st.start_tests(mut w, src, move chosen, [], if c.has(p) { c.int(p) } else { 8 }, false)
+    st.settle_tests(mut w, base)
+    1
+}
+
+/// Every test a hundred times in each of the four directions, until one fails.
+priv fn test_verify<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let names = chosen_tests(w, c.text(0))?
+    st.end_tests(mut w)
+    let once: Vec<TestRun> = []
+    runs_of_tests(mut w, src, names, 0, 1, true, mut once)
+    st.tests.failed.clear()
+    let runs: Vec<TestRun> = []
+    let batches: Vec<TestBatch> = []
+    for x in once {
+        for turn in 0..4u8 {
+            let some: Vec<u32> = []
+            for k in 0..100 {
+                some.push(runs.len().to_u32())
+                runs.push(TestRun { turn: turn, ..x.clone() })
+            }
+            batches.push(TestBatch { index: turn.to_i32(), dim: x.dim, tests: move some })
+        }
+    }
+    let base = st.tests.steps.len()
+    st.start_tests(mut w, src, move runs, move batches, 10, true)
+    st.settle_tests(mut w, base)
+    1
+}
+
+priv fn test_create<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let id = c.text(0).to_owned()
+    let size = BlockPos { x: 5, y: 5, z: 5 }
+    if c.has(1) { size = BlockPos { x: c.int(1), y: c.int(1), z: c.int(1) } }
+    if c.has(3) { size = BlockPos { x: c.int(1), y: c.int(2), z: c.int(3) } }
+    if size.x > WIDEST || size.y > WIDEST || size.z > WIDEST { fail failed_with("commands.test.error.too_large", [arg_int(WIDEST)]) }
+    let p = test_place_near(w, src, src.dim)
+    // `getStructureBoundingBox` moves the box so that it begins at the corner, also where a size is no size.
+    let first = space_of(p, size, 0, 0, false)
+    let (dx, dz) = (first.first.x - first.low.x, first.first.z - first.low.z)
+    World.clear_test_space(mut w, src.dim, BlockPos { x: first.low.x + dx, y: first.low.y, z: first.low.z + dz }, BlockPos { x: first.high.x + dx, y: first.high.y, z: first.high.z + dz })
+    let _ = World.place_block(mut w, src.dim, p, block_named(w, "minecraft:test_instance_block"), 3)
+    let place = TestPlace { id: .Some(id.clone()), size: size, rotation: 0 }
+    World.set_test_place(mut w, src.dim, p, place)
+    let floor = test_space(w, p, place)
+    let bedrock = block_named(w, "minecraft:bedrock")
+    let (x0, x1) = (least(floor.first.x, floor.first.x + size.x - 1), most(floor.first.x, floor.first.x + size.x - 1))
+    let (z0, z1) = (least(floor.first.z, floor.first.z + size.z - 1), most(floor.first.z, floor.first.z + size.z - 1))
+    for z in z0..z1 + 1 { for x in x0..x1 + 1 { let _ = World.place_block(mut w, src.dim, BlockPos { x: x, y: floor.first.y, z: z }, bedrock, 3) } }
+    succeed(mut w, st.scores, src, tr("commands.test.create.success", [arg_str(id)]), true)
+    1
+}
+
+/// `showPos`: where in its test the block is that a player looks at.
+priv fn test_pos<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let e = own_player(w, src)?
+    let name = if c.has(0) { c.text(0).to_owned() } else { "pos" }
+    let at = World.picked_block(w, e, 10.0)
+    let found: Option<(TestPlace, TestSpace)> = .None
+    for radius in [15i32, 250i32] {
+        if found is .Some(_) { break }
+        for p in tests_around(mut w, src.dim, at, radius) {
+            let .Some(x) = World.test_place(w, src.dim, p) else { continue }
+            let s = test_space(w, p, x)
+            if s.holds(at) {
+                found = .Some((move x, s))
+                break
+            }
+        }
+    }
+    let .Some((place, space)) = found else { fail failed_with("commands.test.error.no_test_containing_pos", [arg_int(at.x), arg_int(at.y), arg_int(at.z)]) }
+    let near = BlockPos { x: at.x - space.first.x, y: at.y - space.first.y, z: at.z - space.first.z }
+    let coords = tr("commands.test.coordinates", [arg_int(near.x), arg_int(near.y), arg_int(near.z)]).bold().color_named("green")
+        .hover_event(.ShowText(Box.new(tr0("commands.test.coordinates.copy")))).click_event(.CopyToClipboard("final BlockPos $name = new BlockPos(${near.x}, ${near.y}, ${near.z});"))
+    succeed(mut w, st.scores, src, tr("commands.test.relative_position", [arg_str(Reading.english(w, test_name(place))), arg_text(move coords)]), false)
+    let b = std.bytes.Bytes.new()
+    mcplay.encode_game_test_highlight_pos(mut b, mcwire.BlockPos { x: at.x, y: at.y, z: at.z }, mcwire.BlockPos { x: near.x, y: near.y, z: near.z })
+    World.send(mut w, e, mcplay.ID_GAME_TEST_HIGHLIGHT_POS, b.view_of())
+    1
+}
+
+@overflow(wrap)
+priv fn test_locate<W: World + Reading>(mut st: State, mut w: W, src: Source, c: Stage) -> i32 fails { Fail } {
+    let names = chosen_tests(w, c.text(0))?
+    tell_self(mut w, src, tr0("commands.test.locate.started"))
+    let from = block_at(src.x, src.y, src.z)
+    let dims: Vec<u8> = []
+    let n: i32 = 0
+    let all: Vec<Vec<BlockPos>> = []
+    for dim in 0..World.dimension_count(w) { all.push(tests_around(mut w, dim, from, 250)) }
+    for dim in 0..World.dimension_count(w) {
+        for p in all[dim.to_u64()] {
+            let .Some(place) = World.test_place(w, dim, p) else { continue }
+            if place.id is .Some(id) { if !names.contains(id) { continue } } else { continue }
+            if !dims.contains(dim) { dims.push(dim) }
+            let turn = test_space(w, p, place).turn
+            // Three blocks before its north side, looking at it.
+            let (dx, dz, yaw) = match turn { 1 => (3i32, 0i32, 90i32), 2 => (0i32, 3i32, 180i32), 3 => (-3i32, 0i32, 270i32), _ => (0i32, -3i32, 0i32) }
+            let name = World.dimension_name(w, dim)
+            let (x, z) = (from.x - p.x, from.z - p.z)
+            let far = if dim == src.dim { "${mcphys.floor((x * x + z * z).to_f32().to_f64().sqrt().to_f32().to_f64())}" } else { "N/A" }
+            let short = short_id(name)
+            let spot = in_brackets(tr("chat.coordinates", [arg_int(p.x), arg_int(p.y), arg_int(p.z)]).append(mctext.Component.literal(" ->[$short]"))).color_named("green")
+                .click_event(.SuggestCommand("/execute in $name run tp @s ${p.x + dx} ${p.y} ${p.z + dz} $yaw 0")).hover_event(.ShowText(Box.new(tr0("chat.coordinates.tooltip"))))
+            succeed(mut w, st.scores, src, tr("commands.test.locate.found", [arg_text(move spot), arg_str(far)]), false)
+            n += 1
+        }
+    }
+    if n == 0 { fail failed("commands.test.error.no_test_instances") }
+    tell_player_place(mut w, st.scores, src, dims)
+    succeed(mut w, st.scores, src, tr("commands.test.locate.done", [arg_int(n)]), true)
+    n
+}

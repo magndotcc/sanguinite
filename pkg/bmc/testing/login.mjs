@@ -78,7 +78,9 @@ const tests = {
     assert.match(reason(slow), /authservers_down/)
     assert.equal(live.version.protocol, 779)
     // The lookup's child process holds none of the players' connections.
-    assert.deepEqual(await inherited, [0])
+    // How many lookups still run by then depends on the machine; none of them may hold any.
+    const held = await inherited
+    assert.ok(held.length > 0, 'no lookup was running'); assert.deepEqual(held, held.map(() => 0))
     f.close()
     const down = await join(s.port, 'Good2', { online: true })
     assert.match(reason(down), /authservers_down/)

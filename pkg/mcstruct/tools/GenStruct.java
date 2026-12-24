@@ -65,10 +65,19 @@ public class GenStruct {
   static CloseableResourceManager resources;
   static RegistryAccess.Frozen access;
 
-  /** Loads every registry as a server start does, with the vanilla pack alone. */
+  /** A data pack's folder to load over vanilla's, or none. */
+  static Path extra;
+
+  /** Loads every registry as a server start does, with the vanilla pack alone or `extra` over it. */
   static void load() {
     PackRepository repository = ServerPacksSource.createVanillaTrustedRepository();
     resources = new WorldLoader.PackConfig(repository, WorldDataConfiguration.DEFAULT, false, true).createResourceManager().getSecond();
+    if (extra != null) {
+      List<net.minecraft.server.packs.PackResources> packs = new ArrayList<>(resources.listPacks().toList());
+      packs.add(new net.minecraft.server.packs.PathPackResources(new net.minecraft.server.packs.PackLocationInfo("own", net.minecraft.network.chat.Component.literal("own"),
+          net.minecraft.server.packs.repository.PackSource.DEFAULT, Optional.empty()), extra));
+      resources = new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.PackType.SERVER_DATA, packs);
+    }
     LayeredRegistryAccess<RegistryLayer> initial = RegistryLayer.createRegistryAccess();
     List<Registry.PendingTags<?>> tags = TagLoader.loadTagsForExistingRegistries(resources, initial.getLayer(RegistryLayer.STATIC));
     RegistryAccess.Frozen context = initial.getAccessForLoading(RegistryLayer.WORLD);

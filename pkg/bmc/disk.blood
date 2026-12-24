@@ -9,6 +9,9 @@ pub struct Formats {
     /// One, and the library it is about unless the generator has it.
     pub structures: Vec<mcsave.Structures>
     pub library: Vec<mcstruct.Library>
+    /// The names structures are saved with, and the world's seed.
+    pub names: Vec<mcstruct.SavedNames>
+    pub seed: i64
     pub kinds: mcanvil.SavedNames
 }
 
@@ -18,6 +21,7 @@ pub struct Came {
     pub x: i32
     pub z: i32
     pub what: Result<Option<mcsave.LoadedChunk>, str>
+    pub built: Built
     /// Made just now, not read.
     pub new: bool
 }
@@ -28,6 +32,8 @@ pub struct OpenedWorld {
     pub seed: i64
     pub fresh: bool
     pub formats: Formats
+    /// The world preset it was made with.
+    pub preset: str
 }
 
 /// Vanilla's three levels as the store wants them.
@@ -40,18 +46,18 @@ fn level_specs(d: mcdata.Dataset) -> Vec<mcsave.LevelSpec> fails { SetupFailed }
     out
 }
 
-/// Opens the world in `universe`, new or not. The store must be closed with `close_stores`.
-fn open_disk(p: mcconf.ServerProperties, compact: bool, universe: str, d: mcdata.Dataset, facts: BlockFacts) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
-    let specs = level_specs(d)?
-    let generator: Option<str> = .Some(if is_flat(p) { "minecraft:flat" } else { "minecraft:noise" })
-    let format = if compact { mcsave.Format.Compact } else { mcsave.Format.Vanilla }
-    let names = mcsave.Names.new(d, [], format, generator) ?? fail SetupFailed { message: "the data file lacks names worlds are saved with" }
-    let kinds = mcanvil.SavedNames.of(d) ?? fail SetupFailed { message: "the data file lacks names worlds are saved with" }
-    let key = std.sys.Random.bytes(16) catch { _ => fail SetupFailed { message: "the system has no random numbers" } }
-    let options = mcsave.StoreOptions { format, compression: mcanvil.Compression.from_name(p.region_file_compression) ?? .Deflate, sync: p.sync_chunk_writes }
+/// The world's folder, locked, and what its level.dat says, or what a new one is to say.
+struct OpenedFolder {
+    world: mcsave.OpenWorld
+    level: mcanvil.LevelData
+    fresh: bool
+}
+
+/// Opens the world in `universe`, new or not. Then come its data packs, and `open_stores` or `give_up`.
+fn open_folder(p: mcconf.ServerProperties, compact: bool, universe: str) -> OpenedFolder needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SetupFailed } {
     let lines: Vec<mcanvil.LogLine> = []
     let notes: Vec<mcfix.UpgradeNote> = []
-    let opened = mcsave.open_world(universe, p.level_name, mcsave.OpenOptions { format }, mut lines, mut notes)
+    let opened = mcsave.open_world(universe, p.level_name, mcsave.OpenOptions { format: save_format(compact) }, mut lines, mut notes)
     print_lines(mut lines)
     match move opened {
         .Err(why) => fail SetupFailed { message: why.clone() },
@@ -61,27 +67,81 @@ fn open_disk(p: mcconf.ServerProperties, compact: bool, universe: str, d: mcdata
             level.difficulty.hardcore = p.hardcore
             level.game_type = game_type(p.gamemode)
             level.difficulty.difficulty = if p.hardcore { .Hard } else { saved_difficulty(p.difficulty) }
-            let began = w.begin(level, mut lines)
-            let mcsave.OpenWorld { folder, level: _ } = move w
+            OpenedFolder { world: w, level, fresh }
+        },
+    }
+}
+
+/// Lets the folder go, with nothing in it changed.
+fn OpenedFolder.give_up(move o: OpenedFolder) needs { std.sys.Fs } {
+    let OpenedFolder { world, level: _, fresh: _ } = move o
+    let mcsave.OpenWorld { folder, level: _ } = move world
+    folder.close()
+}
+
+fn save_format(compact: bool) -> mcsave.Format { if compact { .Compact } else { .Vanilla } }
+
+/// Opens the world in `universe` with vanilla's data `d`. The store must be closed with `close_stores`.
+fn open_disk(p: mcconf.ServerProperties, compact: bool, universe: str, d: mcdata.Dataset, facts: BlockFacts) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
+    open_stores(open_folder(p, compact, universe)?, p, compact, d, facts)?
+}
+
+/// What reading and writing the world needs of its data, before the folder is handed on.
+struct DiskNeeds {
+    specs: Vec<mcsave.LevelSpec>
+    names: mcsave.Names
+    kinds: mcanvil.SavedNames
+    key: Vec<u8>
+}
+
+fn DiskNeeds.of(p: mcconf.ServerProperties, compact: bool, d: mcdata.Dataset) -> DiskNeeds needs { std.sys.Random } fails { SetupFailed } {
+    let specs = level_specs(d)?
+    let generator: Option<str> = .Some(if is_flat(p) { "minecraft:flat" } else { "minecraft:noise" })
+    let names = mcsave.Names.new(d, [], save_format(compact), generator) ?? fail SetupFailed { message: "the data file lacks names worlds are saved with" }
+    let kinds = mcanvil.SavedNames.of(d) ?? fail SetupFailed { message: "the data file lacks names worlds are saved with" }
+    let key = std.sys.Random.bytes(16) catch { _ => fail SetupFailed { message: "the system has no random numbers" } }
+    DiskNeeds { specs, names, kinds, key }
+}
+
+/// Opens the stores of a folder; `d` is what its data packs define. They must be closed with `close_stores`.
+fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, d: mcdata.Dataset, facts: BlockFacts) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
+    let made: Result<DiskNeeds, SetupFailed> = try DiskNeeds.of(p, compact, d)
+    let DiskNeeds { specs, names, kinds, key } = match move made {
+        .Ok(n) => n,
+        .Err(e) => {
+            o.give_up()
+            fail SetupFailed { message: e.message.clone() }
+        },
+    }
+    let format = save_format(compact)
+    let options = mcsave.StoreOptions { format, compression: mcanvil.Compression.from_name(p.region_file_compression) ?? .Deflate, sync: p.sync_chunk_writes }
+    let lines: Vec<mcanvil.LogLine> = []
+    let OpenedFolder { world, level, fresh } = move o
+    let w = move world
+    let began = w.begin(level, mut lines)
+    let mcsave.OpenWorld { folder, level: _ } = move w
+    print_lines(mut lines)
+    let whole: [u8; 16] = [0; 16]
+    for i in 0..16 { whole[i] = key[i] }
+    match move mcsave.Store.new(move folder, move names, options, specs, std.crypto.SipKey.from_bytes(whole)) {
+        .Err(why) => fail SetupFailed { message: why.clone() },
+        .Ok(store) => {
+            let saved: Option<mcanvil.WorldGenSettingsData> = store.load_kind(0, kinds, mut lines)
             print_lines(mut lines)
-            let whole: [u8; 16] = [0; 16]
-            for i in 0..16 { whole[i] = key[i] }
-            match move mcsave.Store.new(move folder, move names, options, specs, std.crypto.SipKey.from_bytes(whole)) {
-                .Err(why) => fail SetupFailed { message: why.clone() },
-                .Ok(store) => {
-                    let saved: Option<mcanvil.WorldGenSettingsData> = store.load_kind(0, kinds, mut lines)
-                    print_lines(mut lines)
-                    let stores: Vec<mcsave.Store> = Vec.new_linear()
-                    stores.push_linear(move store)
-                    if !began {
-                        close_stores(move stores)
-                        fail SetupFailed { message: "nothing can be saved in the world's folder" }
-                    }
-                    let seed: i64 = match saved { .Some(s) => s.seed, .None => parse_seed(p.level_seed) ?? std.bytes.load_u64_be(key, 0).cast_signed() }
-                    if saved is .None { stores[0].put_kind(0, generator_settings(p, seed), kinds) }
-                    (move stores, OpenedWorld { level, seed, fresh, formats: Formats { data: d.clone(), facts: facts.clone(), structures: [], library: [], kinds } })
-                },
+            let stores: Vec<mcsave.Store> = Vec.new_linear()
+            stores.push_linear(move store)
+            if !began {
+                close_stores(move stores)
+                fail SetupFailed { message: "nothing can be saved in the world's folder" }
             }
+            let seed: i64 = match saved { .Some(s) => s.seed, .None => parse_seed(p.level_seed) ?? std.bytes.load_u64_be(key, 0).cast_signed() }
+            let asked = preset_of(p) ?? {
+                log_at("WARN", "Failed to parse level-type ${p.level_type}, defaulting to ${PRESETS[0].0}")
+                PRESETS[0].0.clone()
+            }
+            let preset: str = match saved { .Some(s) => saved_preset(s) ?? PRESETS[0].0.clone(), .None => asked }
+            if saved is .None { stores[0].put_kind(0, generator_settings(p, seed), kinds) }
+            (move stores, OpenedWorld { level, seed, fresh, formats: Formats { data: mcdata.copy_brief(d), facts: facts.clone(), structures: [], library: [], names: [], seed, kinds }, preset })
         },
     }
 }
@@ -120,16 +180,11 @@ fn close_stores(move stores: Vec<mcsave.Store>) needs { std.sys.Fs, std.sys.Stdi
     print_lines(mut lines)
 }
 
-/// `WorldGenSettings` as vanilla saves the presets `minecraft:normal` and `minecraft:flat`.
+/// `WorldGenSettings` as vanilla saves a preset.
 fn generator_settings(p: mcconf.ServerProperties, seed: i64) -> mcanvil.WorldGenSettingsData {
     let out: Vec<mcanvil.SavedEntry<mcnbt.Tag>> = []
-    let overworld = if is_flat(p) {
-        "{type:\"minecraft:flat\",settings:{biome:\"minecraft:plains\",features:0b,lakes:0b,layers:[{block:\"minecraft:bedrock\",height:1},{block:\"minecraft:dirt\",height:2},{block:\"minecraft:grass_block\",height:1}],structure_overrides:[\"minecraft:strongholds\",\"minecraft:villages\"]}}"
-    } else {
-        "{type:\"minecraft:noise\",biome_source:{type:\"minecraft:multi_noise\",preset:\"minecraft:overworld\"},settings:\"minecraft:overworld\"}"
-    }
     let generators = [
-        overworld,
+        preset_generator(preset_of(p) ?? PRESETS[0].0),
         "{type:\"minecraft:noise\",biome_source:{type:\"minecraft:multi_noise\",preset:\"minecraft:nether\"},settings:\"minecraft:nether\"}",
         "{type:\"minecraft:noise\",biome_source:{type:\"minecraft:the_end\"},settings:\"minecraft:end\"}",
     ]
@@ -159,16 +214,33 @@ fn library_of(m: mcchunk.Maker) -> Option<view mcstruct.Library> from { m } { he
 pub fn Wires.saves(w: Wires) -> bool { !w.stores.is_empty_linear() }
 
 /// Reads a chunk for the tick; it comes through `Wires.came`.
-fn Wires.read_chunk(w: Wires, mut own: mcsave.Worker, dim: u8, x: i32, z: i32) needs { std.sys.Fs, std.sys.Clock } {
+fn Wires.read_chunk(w: Wires, mut own: mcsave.Worker, own_one: Option<view mcstruct.Library>, dim: u8, x: i32, z: i32) needs { std.sys.Fs, std.sys.Clock } {
     let lines: Vec<mcanvil.LogLine> = []
     let what: Result<Option<mcsave.LoadedChunk>, str> = match move w.stores[0].load_chunk(mut own, w.formats[0].data, w.formats[0].facts.tables(), dim, x, z, mut lines) {
-        .Found(c) => .Ok(.Some(c)),
+        .Found(c) => match move w.stores[0].load_entities(dim, x, z, mut lines) {
+            .Ok(there) => {
+                for e in there { c.rest.entities.push(.Compound(e.clone())) }
+                .Ok(.Some(c))
+            },
+            // They may still be there: without them the chunk would be saved without them.
+            .Err(why) => .Err(why),
+        },
         .Missing => .Ok(.None),
         .Damaged { .. } => .Ok(.None),
         .Refused { why } => .Err(why),
     }
     w.log_lines(mut lines)
-    let _ = w.came.send(Came { dim, x, z, what, new: false })
+    let built = Built { starts: [], reach: [] }
+    if what is .Ok(.Some(c)) && c.rest.structures.len() > 0 {
+        if own_one is .Some(l) { built = w.built_in(l, c.rest.structures, x, z) } else if !w.formats[0].library.is_empty() { built = w.built_in(w.formats[0].library[0], c.rest.structures, x, z) }
+    }
+    let _ = w.came.send(Came { dim, x, z, what, built, new: false })
+}
+
+/// The structures a saved chunk tells of.
+priv fn Wires.built_in(w: Wires, l: mcstruct.Library, saved: mcnbt.Compound, x: i32, z: i32) -> Built {
+    if w.formats[0].names.is_empty() { return Built { starts: [], reach: [] } }
+    Built { starts: mcstruct.load_starts(l, w.formats[0].names[0], saved, w.formats[0].seed.cast_unsigned()), reach: mcstruct.load_references(w.formats[0].names[0], saved, x, z) }
 }
 
 /// Brings a chunk that was just made into the form saved ones have.
@@ -180,12 +252,13 @@ priv fn Wires.finish_with(w: Wires, l: mcstruct.Library, move made: mcchunk.Made
     let mcchunk.Made { dim, x, z, outcome } = move made
     if move outcome is .Full { chunk, rest } {
         let lines: Vec<mcanvil.LogLine> = []
+        let built = Built { starts: rest.starts.clone(), reach: rest.references.clone() }
         let what: Result<Option<mcsave.LoadedChunk>, str> = match move w.stores[0].made_chunk(l, w.formats[0].structures[0], w.formats[0].data, w.formats[0].facts.tables(), dim, chunk, rest, mut lines) {
             .Ok(c) => .Ok(.Some(c)),
             .Err(why) => .Err(why),
         }
         w.log_lines(mut lines)
-        let _ = w.came.send(Came { dim, x, z, what, new: true })
+        let _ = w.came.send(Came { dim, x, z, what, built, new: true })
     }
 }
 

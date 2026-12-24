@@ -1,0 +1,175 @@
+// What commands ask while the game runs about the registries that `/reload` reads again: loot tables, predicates,
+// item modifiers, slot sources, number providers, recipes and advancements. All of it is in the merged data set.
+namespace mcload
+
+const LOOT_KINDS: [str; 6] = ["minecraft:loot_table", "minecraft:predicate", "minecraft:item_modifier", "minecraft:slot_source", "minecraft:context_int_provider", "minecraft:context_float_provider"]
+const RELOADED_KINDS: [str; 8] = ["minecraft:loot_table", "minecraft:predicate", "minecraft:context_float_provider", "minecraft:context_int_provider", "minecraft:item_modifier", "minecraft:slot_source", "minecraft:advancement", "minecraft:recipe"]
+
+/// Whether `registry`, such as `minecraft:loot_table`, is one that `/reload` reads again. The functions here
+/// answer for those; the others are in the data set as registries.
+pub fn is_reloaded(registry: str) -> bool {
+    for of in RELOADED_KINDS { if of == registry { return true } }
+    false
+}
+
+/// How many entries such a registry has.
+pub fn entry_count(data: mcdata.Dataset, registry: str) -> i32 { file_count(data, registry).to_i32() }
+
+/// The name of entry `id`, or `""`.
+pub fn entry_name(data: mcdata.Dataset, registry: str, id: i32) -> str {
+    if id < 0 || id >= entry_count(data, registry) { return "" }
+    match registry {
+        "minecraft:recipe" => mcdata.recipe_name(data, id.to_u32()).to_owned(),
+        "minecraft:loot_table" => mcdata.loot_table_name(data, id.to_u32()).to_owned(),
+        "minecraft:advancement" => mcdata.advancement_name(data, id.to_u32()).to_owned(),
+        _ => mcdata.file_name(data, registry, id.to_u32()).to_owned(),
+    }
+}
+
+/// The number of the entry with this full name, for `entry_name`.
+pub fn entry_find(data: mcdata.Dataset, registry: str, name: str) -> Option<i32> {
+    let at = match registry {
+        "minecraft:recipe" => mcdata.recipe_find(data, name),
+        "minecraft:loot_table" => mcdata.loot_table_find(data, name),
+        "minecraft:advancement" => mcdata.advancement_find(data, name),
+        _ => mcdata.file_find(data, registry, name),
+    }
+    .Some(at?.to_i32())
+}
+
+/// The parts of `Loaded` that commands with loot are read with.
+@derive(Copy)
+pub struct Sources {
+    pub data: view mcdata.Dataset
+    pub world: view Option<mcpack.Registries>
+    pub tags: view std.Map<str, Vec<str>>
+}
+
+// Made when the first command asks for it.
+struct Kept {
+    reader: mcpack.KeptReader
+    notes: mcpack.Notes
+    // What loot can name, as far as somebody asked for it.
+    references: mcpack.References
+    there: std.Set<str>
+}
+
+/// Checks the loot that commands name or hold. It is empty until the first command asks, and reads only what is
+/// asked for. It belongs to one `Loaded`: after a reload take a new one. End it with `close`.
+pub linear struct Lookup { priv kept: std.sync.Mutex<Option<Kept>> }
+
+pub fn Lookup.new() -> Lookup { Lookup { kept: std.sync.Mutex.new(.None) } }
+
+pub fn Lookup.close(move l: Lookup) {
+    let Lookup { kept } = l
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+
+/// Vanilla's error for a loot table, predicate or the like written out in a command, for `RegistryLookup.loot_problem`.
+pub fn Lookup.loot_problem(l: Lookup, s: Sources, registry: str, value: mcnbt.Tag) -> Option<str> {
+    let shape = direct_shape(registry)?
+    l.with(s, { x, k =>
+        let got = x.read_nbt(mut k.notes, shape, value)
+        if got.error is .Some(why) { .Some(why.clone()) } else if got.value is .None { .Some("nothing was read") } else { .None }
+    })
+}
+
+/// Whether loot, a name or written out, asks only for what set `context` of parameters has, for
+/// `RegistryLookup.loot_fits`. When it doesn't, `logs` gets the line vanilla logs.
+pub fn Lookup.loot_fits(l: Lookup, s: Sources, registry: str, value: mcnbt.Tag, context: i32, mut logs: Vec<mcanvil.LogLine>) -> bool {
+    let .Some(shape) = direct_shape(registry) else { return true }
+    if context < 0 { return true }
+    let found: Option<str> = l.with(s, { x, k =>
+        let whole = value.clone()
+        if !(value is .String(_)) {
+            let got = x.read_nbt(mut k.notes, shape, value)
+            if got.value is .Some(v) { whole = v.clone() }
+        }
+        k.fetch(mut x, s, registry, whole)
+        let c = mcpack.Checker.new()
+        c.check_loot(k.references, registry, whole, mcpack.parameter_set(context.to_u64()))
+        c.only_errors()
+        if c.has_errors() { .Some(c.tree_report()) } else { .None }
+    })
+    let .Some(report) = found else { return true }
+    let name = if value is .String(n) { n.clone() } else { "[unregistered]" }
+    logs.push(mcanvil.LogLine.warn(mctext.to_utf8("Failed to validate $name: $report")))
+    false
+}
+
+// Lends the reader and what was read so far, both made the first time. While they are lent the lock is free: another
+// thread that asks meanwhile makes its own, and one of the two is kept.
+fn Lookup.with<R>(l: Lookup, s: Sources, body: |mut mcpack.Reader, mut Kept| -> Option<R>) -> Option<R> {
+    let was = l.kept.with({ mut held => std.mem.take(mut held) })
+    let kept = match was { .Some(k) => k, .None => make_kept(s)? }
+    let Kept { reader, notes, references, there } = kept
+    let x = reader.over(s.data)
+    let k = Kept { reader: mcpack.KeptReader.none(), notes, references, there }
+    let out = body(mut x, mut k)
+    k.reader = x.keep()
+    let back: Option<Kept> = .Some(k)
+    l.kept.with({ mut held => std.mem.swap(mut held, mut back) })
+    out
+}
+
+fn make_kept(s: Sources) -> Option<Kept> {
+    let made = match s.world { .Some(w) => w.reader(s.data, ""), .None => mcpack.Reader.vanilla(s.data, "") }
+    let .Ok(bare) = made else { return .None }
+    let references = mcpack.References.new()
+    let all = mcpack.Reloaded { registries: [] }
+    for of in RELOADED_KINDS {
+        let ids: Vec<mcpack.Id> = []
+        for i in 0..entry_count(s.data, of) { ids.push(mcpack.Id.from_full(entry_name(s.data, of, i))) }
+        let tags: Vec<mcpack.Tag> = []
+        let start = "$of#"
+        for key in s.tags.keys() {
+            if !key.starts_with(start) { continue }
+            let members = s.tags.get_cloned(key) ?? []
+            let id = mcpack.Id.from_full(key[start.len()..].clone())
+            let names: Vec<mcpack.Id> = []
+            let entries: Vec<u32> = []
+            for m in members {
+                names.push(mcpack.Id.from_full(m))
+                if entry_find(s.data, of, m) is .Some(at) { entries.push(at.to_u32()) }
+            }
+            references.put_tag(of, id, names)
+            tags.push(mcpack.Tag { id, entries })
+        }
+        all.registries.push(mcpack.Registry.named(of, ids, tags))
+    }
+    let reader = bare.with_reloaded(all)
+    let notes = reader.notes()
+    .Some(Kept { reader: reader.keep(), notes, references, there: std.Set.new() })
+}
+
+// Reads into `references` whatever `t` names, and what that names, and so on. It takes every text that is the name of some
+// loot for one: too much does no harm.
+fn Kept.fetch(mut k: Kept, mut x: mcpack.Reader, s: Sources, registry: str, t: mcnbt.Tag) {
+    let names: Vec<str> = []
+    loot_named(t, mut names)
+    while names.len() > 0 {
+        let name = names[names.len() - 1].clone()
+        names.truncate(names.len() - 1)
+        if !k.there.insert(name.clone()) { continue }
+        for of in LOOT_KINDS {
+            if name.starts_with("#") {
+                if s.tags.get_cloned("$of$name") is .Some(members) { for m in members { names.push(m.clone()) } }
+                continue
+            }
+            let .Some(json) = vanilla_file(s.data, of, name) else { continue }
+            let .Ok(v) = mcpack.parse_json(std.bytes.of_str(json).view_of()) else { continue }
+            let .Some(entry) = x.read("${of[10..]}_file", v).value else { continue }
+            loot_named(entry, mut names)
+            k.references.put(of, mcpack.Id.from_full(name), entry)
+        }
+    }
+}
+
+fn loot_named(t: mcnbt.Tag, mut out: Vec<str>) {
+    match t {
+        .String(s) => if s.contains(":") { out.push(s.clone()) },
+        .List(items) => for i in items { loot_named(i, mut out) },
+        .Compound(m) => for e in m.entries() { loot_named(e.value, mut out) },
+        _ => {},
+    }
+}

@@ -95,4 +95,50 @@ final class Lookups {
             } else Rig.out.println("s " + told + " = " + of[0].getReputation(id, g -> true));
         }
     }
+
+    /** What a container says, in the order it is saved: `ID:KIND:VALUE ...`; one kind for each target, as two have no fixed order. */
+    static String saved(GossipContainer c) {
+        StringBuilder t = new StringBuilder();
+        for (net.minecraft.nbt.Tag e : (net.minecraft.nbt.ListTag) GossipContainer.CODEC.encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, c).getOrThrow()) {
+            net.minecraft.nbt.CompoundTag g = (net.minecraft.nbt.CompoundTag) e;
+            UUID id = net.minecraft.core.UUIDUtil.uuidFromIntArray(g.getIntArray("Target").get());
+            t.append(' ').append(id.getMostSignificantBits()).append(',').append(id.getLeastSignificantBits()).append(':').append(g.getStringOr("Type", "")).append(':').append(g.getIntOr("Value", 0));
+        }
+        return t.toString();
+    }
+
+    static GossipContainer again(GossipContainer c) {
+        return GossipContainer.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE, GossipContainer.CODEC.encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, c).getOrThrow()).getOrThrow();
+    }
+
+    /** A villager that turns into a zombie and is cured, `Zombie.convertVillagerToZombieVillager` and `ZombieVillager.finishConversion`:
+     *  `n`, `a ID KIND VALUE` ..., then `z = ` what the zombie saves, `l = ` what it saves after it was loaded, `c = ` what the cured villager says, `m = ` what one says whose zombie was loaded twice. */
+    static void converts(int seed, int count) {
+        Random r = new Random(seed);
+        for (int k = 0; k < count; k++) {
+            GossipContainer villager = new GossipContainer();
+            Rig.out.println("n");
+            int many = r.nextInt(4) == 0 ? r.nextInt(120) : r.nextInt(20);
+            // Some hashes alike, so that buckets get crowded.
+            int spread = r.nextInt(3) == 0 ? 8 : 1 << 30;
+            for (int j = 0; j < many; j++) {
+                UUID id = new UUID(r.nextInt(spread) * 65536L * (r.nextBoolean() ? 1 : 65537L), r.nextInt(spread));
+                if (villager.getGossipEntries().containsKey(id)) continue;
+                GossipType kind = GossipType.values()[r.nextInt(5)];
+                int much = 2 + r.nextInt(Math.min(kind.max, 100) - 1);
+                villager.add(id, kind, much);
+                Rig.out.println("a " + id.getMostSignificantBits() + "," + id.getLeastSignificantBits() + " " + kind.ordinal() + " " + much);
+            }
+            GossipContainer zombie = villager.copy();
+            Rig.out.println("z =" + saved(zombie));
+            GossipContainer cured = new GossipContainer();
+            cured.putAll(zombie);
+            Rig.out.println("c =" + saved(cured));
+            GossipContainer loaded = again(zombie);
+            Rig.out.println("l =" + saved(loaded));
+            GossipContainer late = new GossipContainer();
+            late.putAll(again(loaded));
+            Rig.out.println("m =" + saved(late));
+        }
+    }
 }

@@ -1,7 +1,9 @@
 // node proxy.mjs BOT_DIR LISTEN_PORT SERVER_PORT [x,z ...] : sits between the real client and our own server on 127.0.0.1
 // (no encryption, so online-mode=false) and tells what passes, so that a script can judge a session without looking at it.
 //   FACTS=file  one JSON object a line for everything scenes.py asks about: joins, health, items, entities, riders, moves, clicks, chat.
-//   stdin       `cell X Y Z` adds a fact with the biome and the light the client was sent for that block
+//   NAMES=file  names.py's list, to say `zombie` instead of 156
+//   stdin       `mobs` adds a fact with every living thing the client knows and all it was told of each;
+//               `cell X Y Z` adds a fact with the biome and the light the client was sent for that block
 //   x,z ...     prints, in order, every packet about the chunks of these block columns (kind:longs=height for the heightmaps)
 import fs from 'node:fs'
 import net from 'node:net'
@@ -17,13 +19,28 @@ const { Reader } = await load('lib/wire.mjs')
 const facts = process.env.FACTS ? fs.openSync(process.env.FACTS, 'a') : null
 const fact = (k, o = {}) => facts !== null && fs.writeSync(facts, JSON.stringify({ t: Date.now(), k, ...o }) + '\n')
 const say = t => console.log(`${new Date().toISOString().slice(11, 23)} ${t}`)
+const names = process.env.NAMES ? JSON.parse(fs.readFileSync(process.env.NAMES)) : {}
+const named = (kind, id) => names[kind]?.[id] ?? id
 const want = cols.map(c => c.split(',').map(Number))
 const near = (cx, cz) => want.some(([x, z]) => cx === x >> 4 && cz === z >> 4)
 const height = (c, k, x, z) => { const m = c.heightmaps.find(m => m.kind === k); const i = (z & 15) << 4 | (x & 15); return Number(BigInt.asUintN(64, BigInt(m.data[Math.floor(i / 7)])) >> BigInt(i % 7 * 9) & 511n) - 65 }
 
 // Entity data: how to step over the plain kinds that can stand before the pose (index 6, serializer 20; 2 is sleeping).
 const POSE = 20
-const SIMPLE = { 0: r => r.u8(), 1: r => r.varint(), 6: r => r.bool() && P.readNbt(r), 8: r => r.bool() }
+const SIMPLE = {
+  0: r => r.u8(), 1: r => r.varint(), 2: r => Number(r.varlong()), 3: r => r.f32(), 4: r => r.string(), 5: r => P.readNbt(r), 6: r => r.bool() && P.readNbt(r),
+  7: r => { const s = stack(r); if (s.cut) throw new Error('cut'); return s }, 8: r => r.bool(), 11: r => r.bool() && r.instruction(), 17: r => { if (r.varint()) throw new Error('cut'); return 0 },
+  18: r => [r.varint(), r.varint(), r.varint()], 20: r => r.varint()
+}
+const sound = r => { const n = r.varint(); if (n) return named('sound_event', n - 1); const s = r.string(); if (r.bool()) r.f32(); return s }
+/** Moves along a path: straight, or in steps with ticks. Gives the whole way and the longest step a tick. */
+function delta (r, steps) {
+  const one = () => [r.i16() / 4096, r.i16() / 4096, r.i16() / 4096]
+  if (!steps) return [[...one(), 1]]
+  r.bool(); const out = []
+  for (; steps > 0; steps--) { const t = r.varint(); out.push([...one(), t]) }
+  return out
+}
 const DAMAGE = 3 // data component `damage`, the only one read here
 /** A stack, or null after one whose components cannot be read: what follows it in the packet is lost. */
 function stack (r) {
@@ -44,7 +61,15 @@ const bit = (m, i) => (m[i >> 3] >> (i & 7)) & 1
 
 /** What one client has been told: decides which facts a packet makes. */
 class Session {
-  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.size = new Map(); this.minY = -64 }
+  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.size = new Map(); this.minY = -64; this.mobs = new Map() }
+
+  /** Something moved: how far in all, the fastest in blocks a tick, and how far its body looks away from where it walks. */
+  step (m, x, y, z, ticks) {
+    const dx = x - m.x; const dz = z - m.z; const flat = Math.hypot(dx, dz)
+    m.way += Math.hypot(flat, y - m.y); m.fastest = Math.max(m.fastest, flat / Math.max(1, ticks)); m.moves++
+    if (flat > 0.03 && ticks === 1) { const off = Math.abs(((Math.atan2(-dx, dz) * 180 / Math.PI - m.yaw) % 360 + 540) % 360 - 180); m.off += off; m.offs++ }
+    m.x = x; m.y = y; m.z = z
+  }
 
   /** An item in the player's inventory (0-8 hotbar, 9-35 the rest) or in an open menu. */
   item (menu, slot, s) {
@@ -82,8 +107,8 @@ class Session {
   toClient (name, p) {
     const r = new Reader(p)
     switch (name) {
-      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.chunks.clear(); this.lights.clear(); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
-      case 'respawn': { const d = P.decodeRespawn(p); this.chunks.clear(); this.lights.clear(); this.minY = d.spawn.dimension.endsWith('overworld') ? -64 : 0; return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
+      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.mobs.clear(); this.chunks.clear(); this.lights.clear(); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
+      case 'respawn': { const d = P.decodeRespawn(p); this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.minY = d.spawn.dimension.endsWith('overworld') ? -64 : 0; return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
       case 'player_position': { const d = P.decodePlayerPosition(p); return fact('put', { x: d.x, y: d.y, z: d.z, relatives: d.relatives }) }
       case 'set_health': return fact('health', P.decodeSetHealth(p))
       case 'set_experience': return fact('xp', { bar: r.f32(), level: r.varint(), total: r.varint() })
@@ -97,8 +122,12 @@ class Session {
       }
       case 'container_set_slot': { const menu = r.varint(); r.varint(); const slot = r.i16(); return this.item(menu, slot, stack(r)) }
       case 'set_player_inventory': { const at = r.varint(); return fact('item', { at, ...stack(r) }) }
-      case 'add_entity': { const d = P.decodeAddEntity(p); return fact('add', { id: d.entityId, type: d.typeId, x: d.x, y: d.y, z: d.z }) }
-      case 'remove_entities': return fact('gone', { ids: P.decodeRemoveEntities(p).entityIds })
+      case 'add_entity': { const d = P.decodeAddEntity(p); 
+        const type = named('entity_type', d.typeId)
+        this.mobs.set(d.entityId, { id: d.entityId, uuid: d.uuid, type, x: d.x, y: d.y, z: d.z, yaw: d.yaw * 360 / 256, born: Date.now(), way: 0, fastest: 0, moves: 0, off: 0, offs: 0, data: {}, wears: {}, sounds: {} })
+        return fact('add', { id: d.entityId, type: d.typeId, name: type, x: d.x, y: d.y, z: d.z })
+      }
+      case 'remove_entities': { const ids = P.decodeRemoveEntities(p).entityIds; const types = ids.map(i => this.mobs.get(i)?.type); ids.forEach(i => this.mobs.delete(i)); return fact('gone', { ids, types }) }
       case 'entity_event': return fact('event', { id: r.i32(), event: r.u8() })
       case 'damage_event': return fact('hurt', { id: r.varint() })
       case 'take_item_entity': return fact('take', { item: r.varint(), by: r.varint(), n: r.varint() })
@@ -109,16 +138,39 @@ class Session {
       case 'set_time': { const d = P.decodeSetTime(p); return fact('time', { game: Number(d.gameTime), clocks: d.clocks.map(c => [c.clock, Number(c.totalTicks) + c.partialTick, c.rate]) }) }
       case 'game_event': return fact('game', P.decodeGameEvent(p))
       case 'set_entity_data': {
-        if (r.varint() !== this.me) return
-        for (let i = r.u8(); i !== 255; i = r.u8()) {
-          const kind = r.varint()
-          if (i === 6 && kind === POSE) return fact('pose', { pose: r.varint() })
-          if (!SIMPLE[kind]) return
-          const v = SIMPLE[kind](r)
-          if (i === 1) fact('air', { air: v })
-        }
+        const id = r.varint(); const m = this.mobs.get(id)
+        try {
+          for (let i = r.u8(); i !== 255; i = r.u8()) {
+            const kind = r.varint()
+            if (!SIMPLE[kind]) break
+            const v = SIMPLE[kind](r)
+            if (id === this.me && i === 1) fact('air', { air: v })
+            if (id === this.me && i === 6 && kind === POSE) fact('pose', { pose: v })
+            if (m) { if (i === 0 && v & 1 && !(m.data[0] & 1)) { m.burned = Date.now(); fact('burns', { id, type: m.type }) } m.data[i] = v }
+          }
+        } catch {} // a kind of data that cannot be stepped over: what follows it is not read
         return
       }
+      case 'move_entity_pos': case 'move_entity_pos_rot': {
+        const m = this.mobs.get(r.varint()); const properties = r.varint(); const path = delta(r, properties >>> 1)
+        if (!m) return
+        m.ground = !!(properties & 1)
+        const turned = name === 'move_entity_pos_rot'
+        if (turned) { m.yaw = r.i8() * 360 / 256; m.pitch = r.i8() * 360 / 256 }
+        for (const [x, y, z, t] of path) this.step(m, m.x + x, m.y + y, m.z + z, t)
+        return
+      }
+      case 'move_entity_rot': { const m = this.mobs.get(r.varint()); if (m) { m.yaw = r.i8() * 360 / 256; m.pitch = r.i8() * 360 / 256 } return }
+      case 'rotate_head': { const m = this.mobs.get(r.varint()); if (m) { m.head = r.i8() * 360 / 256; m.heads = (m.heads || 0) + 1 } return }
+      case 'entity_position_sync': { const d = P.decodeEntityPositionSync(p); const m = this.mobs.get(d.entityId); if (m && d.kind === 0) { this.step(m, d.x, d.y, d.z, 60); m.syncs = (m.syncs || 0) + 1 } return }
+      case 'teleport_entity': { const d = P.decodeTeleportEntity(p); const m = this.mobs.get(d.entityId); if (m) { m.x = d.x; m.y = d.y; m.z = d.z; m.jumps = (m.jumps || 0) + 1 } return }
+      case 'set_equipment': {
+        const m = this.mobs.get(r.varint())
+        for (let more = true; more;) { const slot = r.u8(); more = !!(slot & 128); const s = stack(r); if (m) { if (s.n) m.wears[slot & 127] = named('item', s.id); else delete m.wears[slot & 127] } if (s.cut) return }
+        return
+      }
+      case 'sound_entity': { const s = sound(r); r.varint(); const m = this.mobs.get(r.varint()); if (m) m.sounds[s] = (m.sounds[s] || 0) + 1; return fact('sound', { name: s, of: m?.type }) }
+      case 'sound': { const s = sound(r); r.varint(); return fact('sound', { name: s, x: r.i32() / 8, y: r.i32() / 8, z: r.i32() / 8 }) }
       case 'disconnect': return fact('kicked', { text: P.decodeDisconnect(p).text })
       case 'level_chunk_with_light': return this.chunk(p)
       case 'light_update': {
@@ -157,7 +209,7 @@ class Session {
   }
 }
 
-const names = Object.fromEntries(['configuration', 'play'].map(s => [s, Object.fromEntries(['s2c', 'c2s'].map(d => [d, Object.fromEntries(Object.entries(P.ID[s][d]).map(([n, i]) => [i, n]))]))]))
+const packets = Object.fromEntries(['configuration', 'play'].map(s => [s, Object.fromEntries(['s2c', 'c2s'].map(d => [d, Object.fromEntries(Object.entries(P.ID[s][d]).map(([n, i]) => [i, n]))]))]))
 /** Cuts one direction into packets, follows the protocol's phases and hands every packet to `see`. */
 function reader (side, session) {
   let buf = Buffer.alloc(0); let phase = side === 'c2s' ? 'handshake' : 'login'
@@ -172,7 +224,7 @@ function reader (side, session) {
       if (phase === 'handshake') { phase = 'login'; continue }
       // Compression starts behind login_finished on one side and behind login_acknowledged on the other.
       if (phase === 'login') { if (id === (side === 's2c' ? P.ID.login.s2c.login_finished : P.ID.login.c2s.login_acknowledged)) phase = 'configuration'; continue }
-      const name = names[phase][side][id]
+      const name = packets[phase][side][id]
       if (phase === 'configuration') {
         if (name === 'finish_configuration') phase = 'play'
         if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
@@ -198,5 +250,6 @@ net.createServer(client => {
 }).listen(Number(listen), '127.0.0.1', () => say(`listening on ${listen}`))
 readline.createInterface({ input: process.stdin }).on('line', l => {
   const [cmd, ...a] = l.split(' ')
+  if (cmd === 'mobs' && last) fact('mobs', { all: [...last.mobs.values()] })
   if (cmd === 'cell' && last) try { last.cell(...a.map(Number)) } catch (e) { fact('cell', { missing: true, why: String(e.message) }) }
 })

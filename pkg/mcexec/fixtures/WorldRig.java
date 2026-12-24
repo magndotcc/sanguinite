@@ -70,6 +70,9 @@ public final class WorldRig {
             case "createRandom": seed = (long) a[0]; return net.minecraft.util.RandomSource.create(1);
             case "get": {
                 String id = a[0].toString();
+                if (id.startsWith("gt:")) return test(id);
+                // The one of vanilla's own test, here a single block of air.
+                if (id.equals("minecraft:empty") && rig.tests) return test(id);
                 if (id.contains("bad")) { Watch.act("template\t" + id, null); return Optional.empty(); }
                 var t = CommandRig.blank(net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.class);
                 var size = new Vec3i(draw.nextInt(40), draw.nextInt(20), draw.nextInt(40));
@@ -77,7 +80,21 @@ public final class WorldRig {
                 Watch.act("template\t" + id, new Text(size.getX() + "," + size.getY() + "," + size.getZ()));
                 return Optional.of(t);
             }
+            case "findAll": {
+                // Every test instance block of the level asked last, as they were put there.
+                BlockPos from = (BlockPos) a[2];
+                int far = (int) a[3];
+                List<BlockPos> found = new ArrayList<>();
+                ((CommandRig.Sim) asked).tiles.forEach((p, t) -> { if (t instanceof net.minecraft.world.level.block.entity.TestInstanceBlockEntity && p.distSqr(from) <= (double) far * far) found.add(p); });
+                found.sort(Comparator.naturalOrder());
+                Watch.act("test.places\t" + rig.dim(asked) + "\t" + Watch.pos(from) + "\t" + far, new Text(String.join(";", found.stream().map(p -> p.getX() + "," + p.getY() + "," + p.getZ()).toList())));
+                return found.stream();
+            }
             case "placeInWorld": {
+                if (TESTS.containsKey(self)) {
+                    build(TESTS.get(self), (ServerLevel) a[0], (BlockPos) a[1], (net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings) a[3]);
+                    return true;
+                }
                 var s = (net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings) a[3];
                 float whole = 1;
                 for (var p : s.getProcessors()) whole = (float) Watch.get(p.getClass(), "integrity", p);
@@ -97,6 +114,49 @@ public final class WorldRig {
             }
             default: throw new IllegalStateException(name);
         }
+    }
+
+    // --- Game tests: their structures, `gt:X_Y_Z/BLOCKS`, are made of test blocks in a row, a letter each; `m` stands for one that is not there ---
+
+    static final IdentityHashMap<Object, String> TESTS = new IdentityHashMap<>();
+    static final Map<Character, String> BLOCKS = Map.of('s', "start", 'a', "accept", 'f', "fail", 'l', "log");
+    static String size(String id) { return id.startsWith("gt:") ? id.substring(3, id.indexOf('/')).replace('_', ',') : "1,1,1"; }
+    static Object test(String id) {
+        Object found = null;
+        if (!id.contains("missing")) {
+            var t = CommandRig.blank(net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.class);
+            String[] n = size(id).split(",");
+            CommandRig.put(t.getClass(), "size", t, new Vec3i(Integer.parseInt(n[0]), Integer.parseInt(n[1]), Integer.parseInt(n[2])));
+            TESTS.put(t, id.substring(id.indexOf('/') + 1));
+            found = t;
+        }
+        if (Watch.open()) Watch.act("template\t" + id, found == null ? null : new Text(size(id)));
+        return Optional.ofNullable(found);
+    }
+    static void build(String blocks, ServerLevel level, BlockPos at, net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings how) {
+        int x = 0;
+        for (char c : blocks.toCharArray()) {
+            BlockPos p = net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.calculateRelativePosition(how, new BlockPos(x++, 0, 0)).offset(at);
+            if (!BLOCKS.containsKey(c)) continue;
+            var mode = net.minecraft.world.level.block.state.properties.TestBlockMode.valueOf(BLOCKS.get(c).toUpperCase(Locale.ROOT));
+            ((CommandRig.Sim) level).write(p, net.minecraft.world.level.block.Blocks.TEST_BLOCK.defaultBlockState().setValue(net.minecraft.world.level.block.TestBlock.MODE, mode));
+            ((net.minecraft.world.level.block.entity.TestBlockEntity) level.getBlockEntity(p)).setMessage(c == 'f' ? "It broke at " + x : "");
+        }
+    }
+    /** Clears what the test framework keeps for itself. */
+    static void forget() {
+        var ticker = net.minecraft.gametest.framework.GameTestTicker.SINGLETON;
+        ((Collection<?>) Watch.get(ticker.getClass(), "testInfos", ticker)).clear();
+        Watch.put(ticker.getClass(), "runner", ticker, null);
+        net.minecraft.gametest.framework.FailedTestTracker.forgetFailedTests();
+        TESTS.clear();
+    }
+    /** One tick of the tests, whose clocks go by the rig's. */
+    static void tick() {
+        var ticker = net.minecraft.gametest.framework.GameTestTicker.SINGLETON;
+        for (Object i : (Collection<?>) Watch.get(ticker.getClass(), "testInfos", ticker)) if (!((net.minecraft.gametest.framework.GameTestInfo) i).hasStarted())
+            Watch.put(i.getClass(), "timer", i, com.google.common.base.Stopwatch.createUnstarted(new com.google.common.base.Ticker() { @Override public long read() { return rig.now * 1_000_000L; } }));
+        ticker.tick();
     }
     static List<Holder<?>> all(net.minecraft.commands.arguments.ResourceOrTagArgument.Result<?> r) {
         return new ArrayList<>(r.unwrap().map(h -> List.of((Holder<?>) h), t -> List.<Holder<?>>copyOf(t.stream().toList())));
@@ -130,6 +190,7 @@ public final class WorldRig {
     }
     static void reset(CommandRig r, long s) {
         rig = r;
+        forget();
         open = false;
         draw = new Random(s);
         packs = new ArrayList<>();

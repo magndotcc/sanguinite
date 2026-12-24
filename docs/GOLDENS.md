@@ -59,9 +59,18 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | upgrades and damaged gzip files (our own recordings, in fixtures/mcfix) | 417, 540 | mcfix | All pass |
 | packs, allow_list | 225, 379 | mcpack | All pass |
 | generated registry entries against vanilla's codecs (our own recording) | 17,611 | mcpack | All pass |
-| packs that replace, add, remove or break files, with vanilla's log lines (our own recording, in fixtures/mcload) | 133 cases, 203 steps | mcload | All pass |
+| packs that replace, add, remove or break files, with vanilla's log lines (our own recording, in fixtures/mcload) | 140 cases, 212 steps | mcload | All pass |
+| loot named or written out in commands, in every context (our own recording, in fixtures/mcload) | 8,550 | mcload | All pass |
+| management server: calls, connections, addresses, settings (our own recordings, in fixtures/mcmanage) | 2,156, 7,209, 6,000, 4,013 | mcmanage | All pass |
+| keystores as Java reads them (our own recording, in fixtures/mctls) | 25 | mctls | All pass; RC2, AES-192 and keyless ones are refused, see the package's docs |
+| locator bar steps, resource pack and bug link settings, dialogs (our own recordings, in fixtures/mcsocial) | 39,285, 12,000, 6,000 | mcsocial | All pass |
 | block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
 | changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
+| vehicles: boats, old and new minecarts on and off rails, blows, hoppers, getting off, saved data (our own recordings, in fixtures/mcobject) | 3,780 | mcobject | All pass |
+| frames, paintings, cushions, knots, armour stands, mannequins, and what they save (our own recordings, in fixtures/mcobject) | 3,520 | mcobject | All pass but some of the 500 cushions, whose struck items wait for mcentity (`invulnerable_time`, sent); with it in a private copy all pass |
+| end crystals, ominous item spawners, displays, interactions and text displays; names on dropped items (our own recordings, in fixtures/mcobject) | 1,700 | mcobject | All pass |
+| lightning, pistons that push these entities, the ender dragon, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 300 | mcobject | Waits for mcentity (six small changes, sent); with those in a private copy all pass |
+| what every type of damage does to an armor stand (the lines of fixtures/mcentity/harm.txt that mcentity leaves to us) | 163 | mcobject | All pass |
 
 `chunk_nbt` proves little: all 265 inputs carry the old key `Status`, so vanilla's answer is "no chunk" for each.
 `chunk_nbt_current` is the real test. `pkg/mcanvil/tools/chunk_goldens.mjs` records it with the vanilla oracle.

@@ -81,6 +81,8 @@ pub struct Player {
 
 /// All state of the running game, owned by the tick thread.
 pub struct Game {
+    /// Lists for `send_changes`.
+    lists: ChangeScratch
     pub players: Vec<Player>
     /// Connection id to its place in `players`.
     index: Map<u64, u64>
@@ -118,6 +120,8 @@ pub struct Game {
     pub rule_list: Vec<mcanvil.GameRule>
     /// What items refer to.
     pub registries: mcslot.Registries
+    /// What data packs define besides; none where no server loaded them.
+    pub packs: Option<PackState>
     /// Vanilla's English, for the console.
     pub texts: mctext.Language
     rcon_text: str
@@ -145,6 +149,7 @@ pub struct Game {
     pub sky: Sky
     /// What stands in the store while an entity ticks, see `Game.lend`.
     spare: Option<mcentity.Entities>
+    pub nature: Nature
     track_kinds: TrackKinds
     stat_types: mcstats.StatTypes
     /// Changes of scores that came while a command held the scoreboard.
@@ -165,7 +170,9 @@ pub struct Game {
     body_of: Vec<u32>
 }
 
-pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game fails { SetupFailed } {
+pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, move effects: mcitem.EffectBook, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game fails { SetupFailed } {
+    let nature = Nature.new(data, rules.seed)
+    level.w.life.learn(data, nature.lore)
     let stat_types = mcstats.StatTypes.new(data) catch { std.NotFound { .. } => fail SetupFailed { message: "the data file lacks statistics" } }
     level.sim = mcblock.Sim.new(rules.max_chained)
     level.w.clock = sky.day_clock
@@ -176,6 +183,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
     item_rules.names = texts.clone()
     level.w.flat = rules.flat
     Game {
+        lists: ChangeScratch.new(),
         players: [],
         index: Map.new(),
         now_ms: 0,
@@ -188,7 +196,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         dim: OVERWORLD,
         parked: [],
         seats: [0],
-        effects: mcitem.EffectBook.load(data, item_rules),
+        effects,
         data,
         item_rules,
         ids,
@@ -199,6 +207,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         after: Aftermath.new(),
         rule_list: mcanvil.game_rules(),
         registries: mcslot.Registries.new(),
+        packs: .None,
         texts,
         rcon_text: "",
         spawn: mcblock.Pos { x: 0, y: 64, z: 0 },
@@ -217,6 +226,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         tick_times: TickTimes.new(),
         sky: sky.clone(),
         spare: .None,
+        nature,
         track_kinds: TrackKinds.load(data),
         stat_types,
         owed_scores: [],
@@ -275,6 +285,9 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
         .RenameItem(r) => g.take_rename(i, r.name),
         .SetBeacon(b) => g.take_beacon(w, i, effect_number(b.primary), effect_number(b.secondary)),
         .ContainerSlotStateChanged(s) => g.take_slot_state(i, s),
+        .EditBook(b) => g.take_book(i, b),
+        .BundleItemSelected(b) => g.take_bundle_choice(i, b.slot_id, b.selected_item_index),
+        .BlockEntityTagQuery(q) => g.take_tile_query(i, q),
         .SignUpdate(u) => g.take_sign_text(i, u),
         .PlaceRecipe(p) => g.take_place_recipe(i, p),
         .RecipeBookChangeSettings(s) => g.take_book_settings(i, s),
@@ -291,6 +304,8 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
             _ => {},
         },
         .DebugSubscriptionRequest(r) => g.players[i].wants_tick_times = r.subscriptions.contains(mcplay.DEBUG_TICK_TIME),
+        // Nobody asked for it: vanilla's handler throws.
+        .ConfigurationAcknowledged(_) => g.drop_player(w, i, "disconnect.packetError"),
         .PingRequest(p) => {
             g.players[i].out.begin(mcplay.ID_PONG_RESPONSE)
             mcwire.write_i64(mut g.players[i].out.bytes, p.time)
@@ -382,13 +397,14 @@ priv fn Game.tick_level(mut g: Game, w: Wires) {
     g.run_scheduled()
     // HOOK: raids.
     g.send_effects()
-    // `ServerChunkCache.tick`: tickets and chunks, mobs that spawn (HOOK), then random ticks.
+    // `ServerChunkCache.tick`: tickets and chunks, mobs that spawn, then random ticks.
     g.chunks.update(w, mut g.level)
-    g.tick_spawning_chunks()
+    g.tick_spawning()
     for i in 0..g.level.w.cells.all.len() {
         if g.chunks.simulated.contains(g.level.w.cells.all[i].key) { run_random(mut g.level, i) }
     }
     g.grow_all(w)
+    g.tick_spawners()
     g.send_effects()
     g.send_changes()
     // What these change is told in the next tick.
@@ -591,7 +607,7 @@ pub fn Game.drop_player(mut g: Game, w: Wires, i: u64, key: str) {
 pub fn Game.drop_with(mut g: Game, w: Wires, i: u64, move message: mctext.Component) {
     if g.players[i].dropped { return }
     g.players[i].dropped = true
-    let packets = std.mem.take(mut g.players[i].out.bytes)
+    let packets = std.mem.replace(mut g.players[i].out.bytes, w.buffer())
     // A closed queue means the server stops, which disconnects everybody anyway.
     let _ = w.tell_net(.Batch { conn: g.players[i].conn, packets })
     let _ = w.tell_net(.Kick { conn: g.players[i].conn, message })
@@ -604,7 +620,7 @@ priv fn Game.flush(mut g: Game, w: Wires) {
         if p.dropped { p.out.bytes.clear() }
         if p.out.bytes.is_empty() { continue }
         any = true
-        let packets = std.mem.take(mut p.out.bytes)
+        let packets = std.mem.replace(mut p.out.bytes, w.buffer())
         let _ = w.tell_net(.Batch { conn: p.conn, packets })
     }
     if any || w.commands.len() > 0 { w.waker.wake() }

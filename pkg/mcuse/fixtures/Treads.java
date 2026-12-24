@@ -1,0 +1,88 @@
+package mcentityfixtures;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.level.GameType;
+
+/** What enchantments do as their wearer walks, and those that make explosions and lightning. */
+final class Treads {
+    static void feet(LivingEntity e) {
+        UseLevel.log("Y " + e.getId() + " " + Rig.d(e.getAttributeValue(Attributes.MOVEMENT_SPEED)) + " " + Rig.d(e.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY)));
+    }
+    static void walk(LivingEntity e, double x, double y, double z, boolean ground) {
+        Play.step("walk " + e.getId() + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + (ground ? 1 : 0), () -> {
+            e.setPos(x, y, z);
+            e.setOnGround(ground);
+            call(e instanceof ServerPlayer ? ServerPlayer.class : LivingEntity.class, "onChangedBlock", new Class<?>[] {ServerLevel.class, BlockPos.class}, e, Play.level, e.blockPosition());
+            feet(e);
+        });
+    }
+    static void call(Class<?> of, String name, Class<?>[] kinds, Object on, Object... with) throws Exception {
+        var m = of.getDeclaredMethod(name, kinds);
+        m.setAccessible(true);
+        m.invoke(on, with);
+    }
+    static void magic(LivingEntity e, int ticks) {
+        Play.step("magic " + e.getId() + " " + ticks, () -> { e.tickCount = ticks; EnchantmentHelper.tickEffects(Play.level, e); });
+    }
+    static void gear(LivingEntity e) { Play.step("gear " + e.getId(), () -> { Play.detect(e); feet(e); }); }
+    static void ground(String what) { Play.fill(-8, 63, -8, 8, 63, 8, "minecraft:" + what); }
+
+    static void treading() {
+        String[] boots = {"iron_boots[enchantments={soul_speed:1}]", "iron_boots[enchantments={soul_speed:2}]", "iron_boots[enchantments={soul_speed:3}]", "leather_boots[enchantments={soul_speed:3},damage=64]", "iron_boots[enchantments={soul_speed:3,unbreaking:3}]",
+            "iron_boots[enchantments={frost_walker:1}]", "iron_boots[enchantments={frost_walker:2}]", "iron_boots[enchantments={frost_walker:2,soul_speed:1}]", "iron_boots[enchantments={soul_speed:40}]", "iron_boots"};
+        for (GameType mode : Hands.MODES) for (String boot : boots) for (String floor : new String[] {"soul_sand", "soul_soil", "water", "stone", "water[level=3]"}) for (String way : new String[] {"", "glide", "hands"}) {
+            if (mode != GameType.SURVIVAL && way.equals("hands")) continue;
+            ServerPlayer p = Hands.one("walk " + boot + "/" + floor + "/" + way, mode, way.equals("hands") ? boot : "", "");
+            if (!way.equals("hands")) Play.give(p, 36, "minecraft:" + boot);
+            ground(floor);
+            if (floor.startsWith("water")) Play.spawn("cow", 2.5, 62.5, 0.5);
+            double y = floor.equals("soul_sand") ? 63.875 : 64.0;
+            if (way.equals("glide")) Play.set(p, "glide=1");
+            gear(p);
+            for (int n = 0; n < 3; n++) walk(p, 0.5 + n * 0.8, y, 0.5 - n, true);
+            // In the air over it, and then back on other ground.
+            walk(p, 1.5, y + 1.0, 0.5, false);
+            Play.set(p, "known=0.1,0,0.2");
+            magic(p, 5);
+            Play.set(p, "ground=1");
+            walk(p, 1.5, y, 0.5, true);
+            for (int n = 9; n < 16; n++) magic(p, n);
+            for (int n = 20; n < 60; n += 5) magic(p, n);
+            Play.put(3, 63, 3, "minecraft:stone");
+            walk(p, 3.5, 64.0, 3.5, true);
+            magic(p, 100);
+            walk(p, 1.5, y, 1.5, true);
+            Play.give(p, 36, "minecraft:air");
+            gear(p);
+            Play.give(p, 36, "minecraft:" + boots[2]);
+            gear(p);
+        }
+        for (String boot : boots) for (String floor : new String[] {"soul_sand", "water"}) for (String kind : new String[] {"zombie", "piglin", "armor_stand"}) for (boolean rides : new boolean[] {false, true}) {
+            ServerPlayer p = Hands.one("mob " + kind + "/" + boot + "/" + floor + "/" + rides, GameType.SURVIVAL, "", "");
+            ground(floor);
+            Play.settle(p);
+            LivingEntity e = (LivingEntity) Play.spawn(kind, 0.5, 64.0, 0.5);
+            Play.tune(e, "wear=2:minecraft:" + boot);
+            if (rides) Play.tune(e, "on=" + Play.spawn("pig", 0.5, 64.0, 0.5).getId());
+            double y = floor.equals("soul_sand") ? 63.875 : 64.0;
+            for (int n = 0; n < 4; n++) walk(e, 0.5 + n, y, 0.5, true);
+            magic(e, 10);
+        }
+    }
+
+    static void bursts() {
+        for (GameType mode : Hands.MODES) for (int level = 1; level < 5; level++) for (String way : new String[] {"", "ground=0 fall=1.4", "ground=0 fall=1.6", "ground=0 fall=9.0", "ground=0 fall=3.0 glide=1"}) for (String with : new String[] {"", ",density:3", ",breach:2"}) {
+            ServerPlayer p = Hands.one("burst " + level + with + "/" + way, mode, "mace[enchantments={wind_burst:" + level + with + "}]", "");
+            Play.settle(p);
+            Entity e = Play.spawn("cow", 0.5, 64.0, 2.0);
+            if (!way.isEmpty()) Play.set(p, way.split(" "));
+            Play.attack(p, e);
+        }
+    }
+}

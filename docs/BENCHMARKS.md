@@ -214,6 +214,39 @@ By hand, from the tables above. Where bmc is behind, worst first:
 In one early trial, before these runs, chunks to all 200 bots stopped for at least 1.5 s after about 30 of 473 each. It did
 not come back in 15 later runs, and its cause is unknown.
 
+## Where time and memory go when making terrain (2026-12-24)
+
+One player, view distance 32, 3,725 chunks, `test-1`, a `BMC_LTO=full` build (12.8 MB). The tables above are older and
+from a build without link-time optimisation.
+
+| | median of 3 (lowest–highest) |
+|---|---:|
+| Chunks per second | 290 (282–295) |
+| CPU per chunk, ms | 7.83 (7.64–7.98) |
+| Peak memory, MB | 536 (534–539) |
+
+The goals are 4.5 ms and 500 MB: both are missed. Since the same morning bmc also saves chunks while it makes them, 0.94 ms
+of the 7.83. Before the two last changes to what is kept in memory (chunks given back early, buffers shared) the peak was 578 MB.
+
+Largest costs, with all that they call, from 1,000 samples a second with callers (`CALLERS=1 tools/size/sample`); the
+sampled run took 8.5 ms per chunk, so read them as shares:
+
+| ms per chunk | what | package |
+|---:|---|---|
+| 3.2 | terrain: noise and density 1.29, blocks and surface 0.97, carvers 0.28 | `mcgen` |
+| 1.9 | light 1.4 and unpacking of blocks and biomes; 0.56 of the light is on the tick thread | `mcworld`, `bmc` |
+| 1.5 | ores, plants and other features (`place_ore` alone 0.41) | `mcfeat`, `mcchunk` |
+| 0.9 | saving: zlib level 6 alone 0.69 | `mcsave`, `mcanvil` |
+| 0.9 | packing and unpacking half-made chunks between steps | `mcchunk` |
+| 0.35 | compressing the packets | `mcwire` |
+
+Memory at the peak before those two changes, estimated from one allocation in every 32 KB (`tools/size/live.c`), 495 MB in all:
+`mcchunk` 145 (111 of it chunks the workers hold), `bmc` 92, `mcworld` 80 (light), `mcgen` 63, packets kept for players who
+come later 32, `mcticket` 21.
+
+zlib levels for saving, 1,296 saved chunks, one core: level 6 takes 220 µs and 7,939 bytes on disk a chunk, level 3 takes
+118 µs and 8,545 bytes (7.6% more), level 2 75 µs and 9,083 bytes (14% more).
+
 ## How it is measured
 
 - One rented machine, `test-1`, that does nothing else meanwhile, under a lock that all measurements share. The

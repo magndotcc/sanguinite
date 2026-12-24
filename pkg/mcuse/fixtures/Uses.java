@@ -41,6 +41,8 @@ public final class Uses {
         GROUPS.put("handticks", Hands::handticks);
         GROUPS.put("sticks", Hands::sticks);
         GROUPS.put("wearing", Hands::wearing);
+        GROUPS.put("treading", Treads::treading);
+        GROUPS.put("bursts", Treads::bursts);
         GROUPS.put("fishing", Flights::fishing);
         GROUPS.put("rockets", Flights::rockets);
         GROUPS.put("barding", Hands::barding);

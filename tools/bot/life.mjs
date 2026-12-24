@@ -74,9 +74,11 @@ async function wall_stops ({ a, at, rcon }) {
   return `sent back to ${a.lastPosition.x}`
 }
 
+// Eight blocks up: the server lets a body fall for itself each tick, from where the client says it is. By the eighty
+// ticks it falls three blocks in one, and within that of a floor it stands on something and the count starts again.
 async function hovering_ends ({ a, at }) {
   let y = at.y
-  for (let n = 0; n < 200 && !a.disconnectReason; n++) { y = Math.min(y + 1, at.y + 3); a.step({ ...at, y }, false); await sleep(50) }
+  for (let n = 0; n < 200 && !a.disconnectReason; n++) { y = Math.min(y + 1, at.y + 8); try { await a.step({ ...at, y }, false) } catch { break } await sleep(50) }
   assert(a.disconnectReason, 'may stay in the air for ten seconds')
   assert(JSON.stringify(a.disconnectReason).includes('flying'), `kicked for another reason: ${JSON.stringify(a.disconnectReason)}`)
   return 'kicked for flying'

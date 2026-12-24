@@ -1,0 +1,639 @@
+// Running game tests, tick by tick: `GameTestRunner`, `GameTestInfo`, `GameTestTicker` and those who listen to them.
+namespace mcexec
+
+const START: u8 = 0
+const LOG: u8 = 1
+const FAIL: u8 = 2
+const ACCEPT: u8 = 3
+priv const MODES: [str; 4] = ["start", "log", "fail", "accept"]
+
+/// The dimension's name, and the environment's: tests that share both run together.
+priv fn batch_key(d: GameTest) -> str { if d.environment is .Some(id) { "$id\t${d.dimension}" } else { "${d.surroundings.to_snbt()}\t${d.dimension}" } }
+
+/// `GameTestBatchFactory.fromGameTestInfo`. Vanilla takes the groups in the order of a hash map; here they come as they are first met.
+fn GameTests.group(t: GameTests, all: [u32], size: u64) -> Vec<TestBatch> {
+    let keys: Vec<str> = []
+    let groups: Vec<Vec<u32>> = []
+    for i in all {
+        let key = batch_key(t.runs[i].def)
+        let at = keys.len()
+        for k in 0..keys.len() { if keys[k] == key { at = k } }
+        if at == keys.len() {
+            keys.push(key)
+            groups.push([])
+        }
+        groups[at].push(i)
+    }
+    let out: Vec<TestBatch> = []
+    for g in groups {
+        let from: u64 = 0
+        let index: i32 = 0
+        while from < g.len() {
+            let end = if from + size < g.len() { from + size } else { g.len() }
+            out.push(TestBatch { index: index, dim: t.runs[g[from]].dim, tests: g[from..end].to_vec() })
+            from = end
+            index += 1
+        }
+    }
+    out
+}
+
+/// Does what there is to do down to the first `base` steps, or until a function must run: gives that function and the dimension.
+fn State.step_tests<W: World + Reading>(mut st: State, mut w: W, base: u64) -> Option<(str, u8)> {
+    while st.tests.steps.len() > base {
+        let .Ok(step) = try st.tests.steps.pop() else { return .None }
+        match step {
+            .Leave => if (try st.tests.undo.pop()) is .Ok(u) {
+                st.tests.steps.push(.Leave)
+                if st.undo_change(mut w, u) is .Some(f) { return .Some(f) }
+            },
+            .Enter(what, depth) => if st.enter(mut w, what, depth) is .Some(f) { return .Some((f, st.tests.undo_dim)) },
+            .Announce => st.announce_batch(mut w),
+            .Again => st.run_again(mut w),
+            .Unforce(dim) => unforce(mut w, dim),
+            .Stop => st.stop_tests(mut w),
+        }
+    }
+    .None
+}
+
+/// `step_tests` within a command: vanilla runs functions that are called there after it.
+fn State.settle_tests<W: World + Reading>(mut st: State, mut w: W, base: u64) {
+    while st.step_tests(mut w, base) is .Some(f) { st.tests.asked.push(f) }
+}
+
+/// `GameTestTicker.clear`. What is left to do is among the steps.
+fn State.stop_tests<W: World + Reading>(mut st: State, mut w: W) {
+    if st.tests.ticking {
+        st.tests.halting = true
+        return
+    }
+    st.tests.active.clear()
+    if st.tests.on {
+        st.tests.stopped = true
+        st.tests.on = false
+        st.tests.steps.push(.Leave)
+    }
+}
+
+/// `trackAndStartRunner`: runs what is in `batches`, whose tests are numbers of `runs`.
+fn State.start_tests<W: World + Reading>(mut st: State, mut w: W, src: Source, move runs: Vec<TestRun>, move batches: Vec<TestBatch>, per_row: i32, verifies: bool) {
+    let all = runs.len()
+    st.tests.runs = move runs
+    st.tests.reports.clear()
+    for i in 0..all {
+        st.tests.reports.push(TestReport { attempts: 0, successes: 0 })
+        st.tests.runs[i].report = i.to_u32()
+    }
+    st.tests.batch_size = if verifies { 100 } else { 50 }
+    if batches.is_empty() {
+        let every: Vec<u32> = []
+        for i in 0..all { every.push(i.to_u32()) }
+        st.tests.batches = st.tests.group(every, st.tests.batch_size)
+    } else { st.tests.batches = move batches }
+    st.tests.src = src
+    st.tests.src.callback = 0
+    st.tests.per_row = per_row
+    st.tests.verifies = verifies
+    st.tests.grids.clear()
+    st.tests.again.clear()
+    st.tests.current.clear()
+    st.tests.seen.clear()
+    st.tests.on = true
+    st.tests.round = st.tests.round.wrapping_add(1)
+    st.tests.stopped = false
+    st.run_batch(mut w, 0)
+}
+
+/// `runBatch`.
+fn State.run_batch<W: World + Reading>(mut st: State, mut w: W, k: u64) {
+    if k >= st.tests.batches.len() {
+        st.tests.steps.push(.Again)
+        st.tests.steps.push(.Leave)
+        return
+    }
+    st.tests.batch = k
+    // Vanilla still knows where the last batch lay when its blocks are gone, and clears each place twice.
+    let old: Vec<(u8, TestSpace)> = []
+    if st.tests.verifies { for g in st.tests.grids { for i in g.last { if st.space_of_test(w, i) is .Some(s) { old.push((g.dim, s)) } } } }
+    if k > 0 && st.tests.verifies {
+        for i in st.tests.batches[k - 1].tests.clone() {
+            st.clear_space_of(mut w, i)
+            if st.tests.runs[i].at is .Some(p) { let _ = World.remove_block(mut w, st.tests.runs[i].dim, p) }
+        }
+    }
+    if st.tests.verifies {
+        for o in old {
+            let (low, high) = o.1.padded()
+            World.clear_test_space(mut w, o.0, low, high)
+        }
+        for g in 0..st.tests.grids.len() {
+            let first = st.tests.grids[g].first
+            st.tests.grids[g].last.clear()
+            st.tests.grids[g].next = first
+            st.tests.grids[g].row = (first.z.to_f64(), first.z.to_f64() + 1.0)
+            st.tests.grids[g].count = 0
+        }
+    }
+    st.tests.current.clear()
+    for i in st.tests.batches[k].tests.clone() { if st.spawn_test(mut w, i) { st.tests.current.push(i) } }
+    st.tests.steps.push(.Announce)
+    st.tests.steps.push(.Enter(st.tests.runs[st.tests.batches[k].tests[0]].def.surroundings.clone(), 0))
+    st.tests.steps.push(.Leave)
+}
+
+fn State.announce_batch<W: World + Reading>(mut st: State, mut w: W) {
+    let k = st.tests.batch
+    let name = match st.tests.runs[st.tests.batches[k].tests[0]].def.environment { .Some(id) => id.clone(), .None => "[unregistered]" }
+    let src = st.tests.src
+    succeed(mut w, st.scores, src, tr("commands.test.batch.starting", [arg_str(name), arg_int(st.tests.batches[k].index)]), true)
+    for i in st.tests.current { st.tests.active.push(i) }
+}
+
+/// `runScheduledRerunTests`.
+fn State.run_again<W: World + Reading>(mut st: State, mut w: W) {
+    if st.tests.again.is_empty() {
+        st.tests.batches = []
+        st.tests.stopped = true
+        return
+    }
+    st.tests.batches = st.tests.group(st.tests.again, st.tests.batch_size)
+    st.tests.again.clear()
+    st.tests.stopped = false
+    st.run_batch(mut w, 0)
+}
+
+/// `rerunTest`.
+fn State.repeat_test<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    let old = st.tests.runs[i].clone()
+    st.tests.again.push(st.tests.runs.len().to_u32())
+    st.tests.runs.push(TestRun { tick: 0, chunks_ready: false, started: false, done: false, watching: false, error: .None, since: 0, ..old })
+    if st.tests.stopped { st.run_again(mut w) }
+}
+
+fn State.space_of_test<W: World + Reading>(st: State, w: W, i: u32) -> Option<TestSpace> {
+    let p = st.tests.runs[i].at?
+    let x = World.test_place(w, st.tests.runs[i].dim, p)?
+    .Some(test_space(w, p, x))
+}
+
+fn State.clear_space_of<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    if st.space_of_test(w, i) is .Some(s) {
+        let (low, high) = s.padded()
+        World.clear_test_space(mut w, st.tests.runs[i].dim, low, high)
+    }
+}
+
+/// `createTestPositionAround`: a free place near the player, or near whoever asked.
+@overflow(wrap)
+fn test_place_near<W: World + Reading>(w: W, src: Source, dim: u8) -> BlockPos {
+    let near = place_of_source(w, src)
+    BlockPos { x: near.x, y: World.surface(w, dim, "world_surface", near.x, near.z), z: near.z + 3 }
+}
+
+/// Where the player who asked is now, or the source itself.
+fn place_of_source<W: World + Reading>(w: W, src: Source) -> BlockPos {
+    let (x, y, z) = if src.entity != NOBODY && World.is_player(w, src.entity) { World.position(w, src.entity) } else { (src.x, src.y, src.z) }
+    block_at(x, y, z)
+}
+
+/// `StructureSpawner.spawnStructure`.
+fn State.spawn_test<W: World + Reading>(mut st: State, mut w: W, i: u32) -> bool {
+    let dim = st.tests.runs[i].dim
+    let grid: Option<u64> = .None
+    if st.tests.runs[i].at is .None || st.tests.verifies {
+        for g in 0..st.tests.grids.len() { if st.tests.grids[g].dim == dim { grid = .Some(g) } }
+        if grid is .None {
+            let first = test_place_near(w, st.tests.src, dim)
+            grid = .Some(st.tests.grids.len())
+            st.tests.grids.push(TestGrid { dim: dim, first: first, next: first, row: (first.z.to_f64(), first.z.to_f64() + 1.0), count: 0, last: [] })
+        }
+        if grid is .Some(g) { st.tests.runs[i].at = .Some(st.tests.grids[g].next) }
+    }
+    if !st.prepare_test(mut w, i) { return false }
+    st.tests.runs[i].tick = 0i32.wrapping_sub(st.tests.runs[i].def.setup_ticks.wrapping_add(2))
+    if grid is .Some(g) {
+        if st.space_of_test(w, i) is .Some(s) { st.tests.grids[g].advance(s, st.tests.per_row) }
+        st.tests.grids[g].last.push(i)
+    }
+    true
+}
+
+/// Goes on to the next place of the row, or to the next row.
+@overflow(wrap)
+fn TestGrid.advance(mut g: TestGrid, s: TestSpace, per_row: i32) {
+    let (low, high) = s.padded()
+    let (a, b) = (low.z.to_f64(), high.z.to_f64() + 1.0)
+    if a < g.row.0 { g.row.0 = a }
+    if b > g.row.1 { g.row.1 = b }
+    g.next.x = g.next.x + (high.x - low.x + 1) + 5
+    g.count += 1
+    if g.count >= per_row {
+        g.count = 0
+        g.next.z = g.next.z + (g.row.1 - g.row.0).to_i32() + 6
+        g.next.x = g.first.x
+        g.row = (g.next.z.to_f64(), g.next.z.to_f64() + 1.0)
+    }
+}
+
+/// `prepareTestStructure`: puts the block down, and the structure beside it.
+fn State.prepare_test<W: World + Reading>(mut st: State, mut w: W, i: u32) -> bool {
+    let p = st.tests.runs[i].at ?? return false
+    let dim = st.tests.runs[i].dim
+    let _ = World.place_block(mut w, dim, p, block_named(w, "minecraft:test_instance_block"), 3)
+    if World.test_place(w, dim, p) is .None { return false }
+    let structure = st.tests.runs[i].def.structure.clone()
+    let (x, y, z) = World.template_size(mut w, structure) ?? (1i32, 1i32, 1i32)
+    let id = st.tests.runs[i].def.id.clone()
+    World.set_test_place(mut w, dim, p, TestPlace { id: .Some(id.clone()), size: BlockPos { x: x, y: y, z: z }, rotation: st.tests.runs[i].turn })
+    if !World.place_test(mut w, dim, p) { st.fail_test(i, tr("test.error.structure.failure", [arg_str(id)])) }
+    if st.space_of_test(w, i) is .Some(s) {
+        World.wall_test(mut w, dim, s.low, s.high, s.sky, true)
+        let (low, high) = s.padded()
+        World.clear_ticks(mut w, dim, low, high)
+    }
+    st.tests.reports[st.tests.runs[i].report].attempts += 1
+    true
+}
+
+/// The default state of a block.
+fn block_named<W: World + Reading>(w: W, name: str) -> i32 {
+    let d = Reading.data(w)
+    if mcdata.block_find(d, name) is .Some(b) { mcdata.block_default_state(d, b).to_i32() } else { 0 }
+}
+
+// One test.
+
+/// `GameTestAssertException`.
+fn State.fail_test(mut st: State, i: u32, move why: mctext.Component) {
+    let shown = tr("test.error.tick", [arg_text(move why), arg_int(st.tests.runs[i].tick)])
+    st.tests.runs[i].error = .Some(TestError { shown: move shown, at: .None })
+}
+
+/// `GameTestAssertPosException`, for a block without the block entity it should have.
+fn State.fail_at(mut st: State, i: u32, at: BlockPos, near: BlockPos) {
+    let why = tr0("test.error.missing_block_entity")
+    let shown = tr("test.error.position", [arg_text(why.clone()), arg_int(at.x), arg_int(at.y), arg_int(at.z), arg_int(near.x), arg_int(near.y), arg_int(near.z), arg_int(st.tests.runs[i].tick)])
+    st.tests.runs[i].error = .Some(TestError { shown: move shown, at: .Some((at, move why)) })
+}
+
+/// Any other error, whose text is shown as it is.
+fn State.fail_plainly(mut st: State, i: u32, why: str) { st.tests.runs[i].error = .Some(TestError { shown: mctext.Component.literal(why.clone()), at: .None }) }
+
+/// `GameTestInfo.tick`.
+fn State.tick_test<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    if st.tests.runs[i].done { return }
+    if st.tests.runs[i].error is .Some(_) { st.tests.runs[i].done = true } else if !st.tests.runs[i].chunks_ready {
+        if st.space_of_test(w, i) is .Some(s) {
+            for x in (s.low.x >> 4)..(s.high.x >> 4) + 1 { for z in (s.low.z >> 4)..(s.high.z >> 4) + 1 { if !World.entities_ready(w, st.tests.runs[i].dim, x, z) { return } } }
+        }
+        st.tests.runs[i].chunks_ready = true
+    }
+    st.tests.runs[i].tick += 1
+    let now = st.tests.runs[i].tick
+    if now >= 0 {
+        if !st.tests.runs[i].started { st.begin_test(mut w, i) }
+        let longest = st.tests.runs[i].def.max_ticks
+        if st.tests.runs[i].watching && now < longest { st.watch_test(mut w, i) }
+        if now > longest {
+            let why = Reading.english(w, tr("test.error.timeout.no_result", [arg_int(longest)]))
+            st.fail_plainly(i, why)
+        }
+    }
+    if !st.tests.runs[i].done { return }
+    if st.tests.runs[i].error is .Some(_) { st.test_failed(mut w, i) } else { st.test_passed(mut w, i) }
+}
+
+/// `startTest`, and `GameTestInstance.run`.
+fn State.begin_test<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    st.tests.runs[i].started = true
+    st.tests.runs[i].since = World.millis(w)
+    if st.tests.runs[i].at is .Some(p) { World.note_test(mut w, st.tests.runs[i].dim, p, 1, .None) }
+    if st.tests.runs[i].def.function is .Some(f) {
+        let name = f.clone()
+        if name == "minecraft:always_pass" { st.succeed_test(mut w, i) } else { st.fail_plainly(i, "Trying to access missing test function: $name") }
+        return
+    }
+    let all: Vec<(BlockPos, BlockPos)> = []
+    st.find_test_blocks(w, i, START, mut all)
+    if all.len() != 1 {
+        st.fail_test(i, tr(if all.is_empty() { "test_block.error.missing" } else { "test_block.error.too_many" }, [arg_text(tr0("test_block.mode.start"))]))
+        return
+    }
+    if World.test_block(w, st.tests.runs[i].dim, all[0].0) is .None {
+        st.fail_at(i, all[0].0, all[0].1)
+        return
+    }
+    World.trigger_test_block(mut w, st.tests.runs[i].dim, all[0].0)
+    st.tests.runs[i].watching = true
+}
+
+/// The test blocks of a kind in the structure, each with its place there before it was turned.
+fn State.find_test_blocks<W: World + Reading>(st: State, w: W, i: u32, mode: u8, mut out: Vec<(BlockPos, BlockPos)>) {
+    let .Some(s) = st.space_of_test(w, i) else { return }
+    let d = Reading.data(w)
+    let block = mcdata.block_find(d, "minecraft:test_block") ?? return
+    let mode_at = mcdata.block_property_find(d, block, "mode") ?? return
+    let (from, count) = (mcdata.block_min_state(d, block).to_i32(), mcdata.block_state_count(d, block).to_i32())
+    let (wide, high, deep) = (s.high.x - s.low.x, s.high.y - s.low.y, s.high.z - s.low.z)
+    let (x1, z1) = if s.turn & 1 == 1 { (deep, wide) } else { (wide, deep) }
+    for z in 0..z1 + 1 { for y in 0..high + 1 { for x in 0..x1 + 1 {
+        let at = turned(BlockPos { x: s.start.x + x, y: s.start.y + y, z: s.start.z + z }, s.turn, s.start)
+        let state = World.state_at(w, st.tests.runs[i].dim, at.x, at.y, at.z)
+        if state < from || state >= from + count { continue }
+        if mcdata.state_property_value(d, state.to_u32(), mode_at) is .Some(v) { if v == MODES[mode] { out.push((at, BlockPos { x: x, y: y, z: z })) } }
+    } } }
+}
+
+/// What a test of blocks does every tick.
+fn State.watch_test<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    let dim = st.tests.runs[i].dim
+    let all: Vec<(BlockPos, BlockPos)> = []
+    st.find_test_blocks(w, i, ACCEPT, mut all)
+    if all.is_empty() {
+        st.fail_test(i, tr("test_block.error.missing", [arg_text(tr0("test_block.mode.accept"))]))
+        return
+    }
+    for a in all {
+        let .Some((hit, _)) = World.test_block(w, dim, a.0) else {
+            st.fail_at(i, a.0, a.1)
+            return
+        }
+        if hit {
+            st.succeed_test(mut w, i)
+            return
+        }
+    }
+    for mode in [FAIL, LOG] {
+        all.clear()
+        st.find_test_blocks(w, i, mode, mut all)
+        for a in all {
+            let .Some((hit, message)) = World.test_block(w, dim, a.0) else {
+                st.fail_at(i, a.0, a.1)
+                return
+            }
+            if !hit { continue }
+            if mode == FAIL {
+                st.fail_test(i, mctext.Component.literal(message))
+                return
+            }
+            World.trigger_test_block(mut w, dim, a.0)
+            World.reset_test_block(mut w, dim, a.0)
+        }
+    }
+}
+
+/// `GameTestInfo.succeed`.
+fn State.succeed_test<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    if st.tests.runs[i].error is .Some(_) { return }
+    st.tests.runs[i].done = true
+    if st.space_of_test(w, i) is .Some(s) {
+        World.discard_entities(mut w, st.tests.runs[i].dim, Box6 { x0: s.low.x.to_f64() - 1.0, y0: s.low.y.to_f64() - 1.0, z0: s.low.z.to_f64() - 1.0, x1: s.high.x.to_f64() + 2.0, y1: s.high.y.to_f64() + 2.0, z1: s.high.z.to_f64() + 2.0 })
+    }
+}
+
+// Those who listen, in vanilla's order: the report, the summary, the list of failed tests, the batch.
+
+/// `ReportGameListener.say`.
+priv fn say_to_all<W: World + Reading>(mut w: W, color: str, text: str) {
+    let players: Vec<u64> = []
+    World.players(w, mut players)
+    let c = mctext.Component.literal(text.clone()).color_named(color)
+    for p in players { World.tell(mut w, .Player(p), c) }
+}
+
+/// An id without what stands before its colon.
+fn short_id(id: str) -> str {
+    let at = id.find(":") ?? return id.clone()
+    id[at + 1..].clone()
+}
+
+/// A number in at least four places.
+priv fn in_four(n: i32) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, "$n", 4, std.text.Char(32))
+    out
+}
+
+fn State.test_passed<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    let at = st.tests.runs[i].report
+    st.tests.reports[at].successes += 1
+    let r = st.tests.reports[at]
+    let id = st.tests.runs[i].def.id.clone()
+    let took = World.millis(w) - st.tests.runs[i].since
+    if st.tests.runs[i].tries != 1 { st.retry_test(mut w, i, true) }
+    else if st.tests.runs[i].def.max_attempts <= 1 { st.report_passed(mut w, i, "$id passed! (${took}ms / ${st.tests.runs[i].tick}gameticks)") }
+    else if r.successes >= st.tests.runs[i].def.required_successes { st.report_passed(mut w, i, "$id passed ${r.successes} times of ${r.attempts} attempts.") }
+    else {
+        say_to_all(mut w, "green", "Flaky test $id succeeded, attempt: ${r.attempts} successes: ${r.successes}")
+        st.repeat_test(mut w, i)
+    }
+    st.tell_summary(mut w, i)
+    if st.space_of_test(w, i) is .Some(s) { World.wall_test(mut w, st.tests.runs[i].dim, s.low, s.high, s.sky, false) }
+    st.test_completed(mut w, i)
+}
+
+fn State.report_passed<W: World + Reading>(mut st: State, mut w: W, i: u32, text: str) {
+    if st.tests.runs[i].at is .Some(p) { World.note_test(mut w, st.tests.runs[i].dim, p, 2, .None) }
+    say_to_all(mut w, "green", text)
+}
+
+/// `reportFailure`: with `note` the tries were used up, which it tells.
+fn State.report_failure<W: World + Reading>(mut st: State, mut w: W, i: u32, note: Option<str>) {
+    let .Some(e) = st.tests.runs[i].error.clone() else { return }
+    let why = Reading.english(w, e.shown)
+    let text = why.clone()
+    let shown = e.shown.clone()
+    if note is .Some(n) {
+        shown = mctext.Component.literal(why)
+        text = "$n cause: $why"
+    }
+    let dim = st.tests.runs[i].dim
+    if st.tests.runs[i].at is .Some(p) { World.note_test(mut w, dim, p, 2, .Some(move shown)) }
+    let must = st.tests.runs[i].def.required
+    say_to_all(mut w, if must { "red" } else { "yellow" }, "${if must { "" } else { "(optional) " }}${st.tests.runs[i].def.id} failed! $text")
+    if e.at is .Some((spot, message)) { if st.tests.runs[i].at is .Some(p) { World.mark_test(mut w, dim, p, spot, message) } }
+}
+
+fn State.test_failed<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    let r = st.tests.reports[st.tests.runs[i].report]
+    let id = st.tests.runs[i].def.id.clone()
+    let (tries, wanted) = (st.tests.runs[i].def.max_attempts, st.tests.runs[i].def.required_successes)
+    if tries <= 1 {
+        st.report_failure(mut w, i, .None)
+        if st.tests.runs[i].tries != 1 { st.retry_test(mut w, i, false) }
+    } else {
+        let more = if wanted > 1 { ", successes: ${r.successes} ($wanted required)" } else { "" }
+        say_to_all(mut w, "yellow", "Flaky test $id failed, attempt: ${r.attempts}/$tries$more")
+        if tries - r.attempts + r.successes >= wanted { st.repeat_test(mut w, i) }
+        else { st.report_failure(mut w, i, .Some("Not enough successes: ${r.successes} out of ${r.attempts} attempts. Required successes: $wanted. max attempts: $tries.")) }
+    }
+    st.tell_summary(mut w, i)
+    if !st.tests.failed.contains(id) { st.tests.failed.push(id.clone()) }
+    if st.tests.verifies {
+        st.tests.steps.push(.Stop)
+        st.tests.steps.push(.Unforce(st.tests.runs[i].dim))
+        st.tests.steps.push(.Leave)
+    } else { st.test_completed(mut w, i) }
+}
+
+/// `handleRetry`.
+fn State.retry_test<W: World + Reading>(mut st: State, mut w: W, i: u32, passed: bool) {
+    let r = st.tests.reports[st.tests.runs[i].report]
+    let tries = st.tests.runs[i].tries
+    let took = World.millis(w) - st.tests.runs[i].since
+    let left = if tries < 1 { "" } else { ", Left: ${in_four(tries - r.attempts)}" }
+    let head = ""
+    std.text.push_pad_end(mut head, "[Run: ${in_four(r.attempts)}, Ok: ${in_four(r.successes)}, Fail: ${in_four(r.attempts - r.successes)}$left]", 53, std.text.Char(32))
+    let text = "$head${st.tests.runs[i].def.id} ${if passed { "passed" } else { "failed" }}! ${took}ms"
+    if passed { st.report_passed(mut w, i, text) } else { say_to_all(mut w, "red", text) }
+    if (tries < 1 || r.attempts < tries) && (r.attempts == r.successes || !st.tests.runs[i].halts) { st.repeat_test(mut w, i) }
+}
+
+/// Takes away every chunk that is kept loaded in a dimension.
+fn unforce<W: World + Reading>(mut w: W, dim: u8) {
+    let all: Vec<(i32, i32)> = []
+    World.forced_chunks(w, dim, mut all)
+    for c in all { let _ = World.force_chunk(mut w, dim, c.0, c.1, false) }
+}
+
+fn State.test_completed<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    for k in st.tests.current { if !st.tests.runs[k].done { return } }
+    unforce(mut w, st.tests.runs[i].dim)
+    st.run_batch(mut w, st.tests.batch + 1)
+}
+
+/// `TestSummaryDisplayer`: what came of all of them, once all are done.
+fn State.tell_summary<W: World + Reading>(mut st: State, mut w: W, i: u32) {
+    let dim = st.tests.runs[i].dim
+    if !st.tests.seen.contains(dim) { st.tests.seen.push(dim) }
+    let (must, may) = (0i32, 0i32)
+    for r in st.tests.runs {
+        if !r.done { return }
+        if r.error is .Some(_) { if r.def.required { must += 1 } else { may += 1 } }
+    }
+    let src = st.tests.src
+    succeed(mut w, st.scores, src, tr("commands.test.summary", [arg_int(st.tests.runs.len().to_i32())]).color_named("white"), true)
+    if must > 0 { tell_failure(mut w, src, tr("commands.test.summary.failed", [arg_int(must)])) }
+    else { succeed(mut w, st.scores, src, tr0("commands.test.summary.all_required_passed").color_named("green"), true) }
+    if may > 0 { tell_self(mut w, src, tr("commands.test.summary.optional_failed", [arg_int(may)])) }
+    let dims = st.tests.seen.clone()
+    tell_player_place(mut w, st.scores, src, dims)
+    tell_test_places(mut w, st.scores, src, dims)
+}
+
+/// `isPlayerInCurrentTestDimension`. The Overworld's number is that of its name.
+priv fn is_there<W: World + Reading>(w: W, src: Source, dims: [u8]) -> bool {
+    if src.entity == NOBODY || !World.is_player(w, src.entity) || dims.len() != 1 { return false }
+    dims[0] == World.dimension_of(w, src.entity) && World.dimension_named(w, "minecraft:overworld") == .Some(dims[0])
+}
+
+/// A place in brackets that can be clicked to go there.
+priv fn way_to(key: str, p: BlockPos, name: str, yaw: i32, pitch: i32, color: str) -> mctext.Component {
+    let short = short_id(name)
+    in_brackets(tr(key, [arg_int(p.x), arg_int(p.y), arg_int(p.z), arg_str(short)])).color_named(color)
+        .click_event(.SuggestCommand("/execute in $name run tp @s ${p.x} ${p.y} ${p.z} $yaw $pitch")).hover_event(.ShowText(Box.new(tr0("chat.coordinates.tooltip"))))
+}
+
+/// `outputPlayerCoordinates`.
+fn tell_player_place<W: World + Reading>(mut w: W, b: Scoreboard, src: Source, dims: [u8]) {
+    if src.entity == NOBODY || !World.is_player(w, src.entity) || is_there(w, src, dims) { return }
+    let (yaw, pitch) = World.rotation(w, src.entity)
+    let c = way_to("test.player.coordinates", place_of_source(w, src), World.dimension_name(w, World.dimension_of(w, src.entity)), mcphys.floor(yaw.to_f64()), mcphys.floor(pitch.to_f64()), "gold")
+    succeed(mut w, b, src, c, false)
+}
+
+/// `outputTestCoordinates`.
+fn tell_test_places<W: World + Reading>(mut w: W, b: Scoreboard, src: Source, dims: [u8]) {
+    for d in dims {
+        if is_there(w, src, dims) { return }
+        let near = place_of_source(w, src)
+        let p = BlockPos { x: near.x, y: World.surface(w, d, "world_surface", near.x, near.z), z: near.z }
+        succeed(mut w, b, src, way_to("test.run.coordinates", p, World.dimension_name(w, d), 0, 0, "yellow"), false)
+    }
+}
+
+// Environments, `TestEnvironmentDefinition`.
+
+/// Sets up an environment, and gives the function that it calls. Others in it become steps.
+fn State.enter<W: World + Reading>(mut st: State, mut w: W, what: mcnbt.Tag, depth: i32) -> Option<str> {
+    if depth == 0 { st.tests.undo_dim = st.tests.batches[st.tests.batch].dim }
+    // They can't hold each other in a ring; this only bounds hostile data.
+    if depth > 64 { return .None }
+    if what.as_string() is .Some(id) {
+        if World.test_environment(w, full_name(id.to_owned())) is .Some(found) { st.tests.steps.push(.Enter(move found, depth + 1)) }
+        return .None
+    }
+    if what.as_compound() is .Some(c) { st.enter_one(mut w, c, depth) } else { .None }
+}
+
+priv fn word_in(c: mcnbt.Compound, key: str) -> str { if c.get_string(key) is .Some(t) { t.to_owned() } else { "" } }
+
+fn State.enter_one<W: World + Reading>(mut st: State, mut w: W, c: mcnbt.Compound, depth: i32) -> Option<str> {
+    let dim = st.tests.undo_dim
+    match named_in(c, "type") ?? "" {
+        "minecraft:all_of" => {
+            let all = c.get_list("definitions") ?? return .None
+            for k in 0..all.len() { st.tests.steps.push(.Enter(all[all.len() - 1 - k].clone(), depth + 1)) }
+        },
+        "minecraft:clock_time" => {
+            let clock = Reading.id_of(w, "minecraft:world_clock", named_in(c, "clock") ?? "") ?? return .None
+            st.tests.undo.push(.Clock(clock, World.clock_state(w, clock).ticks))
+            World.set_clock(mut w, clock, (c.get_int("time") ?? 0).to_i64())
+        },
+        "minecraft:difficulty" => {
+            st.tests.undo.push(.Difficulty(World.difficulty(w)))
+            World.set_difficulty(mut w, match word_in(c, "difficulty") { "peaceful" => 0, "easy" => 1, "hard" => 3, _ => 2 })
+        },
+        "minecraft:function" => {
+            if named_in(c, "teardown") is .Some(f) { st.tests.undo.push(.Function(f)) }
+            return named_in(c, "setup")
+        },
+        "minecraft:game_rules" => {
+            let rules = c.get_compound("rules") ?? return .None
+            let before: Vec<(str, Rule)> = []
+            let after: Vec<(str, Rule)> = []
+            for r in rules.entries() {
+                let k = r.key.clone()
+                let name = full_name(k)
+                let old = World.rule(w, name)
+                let new: Option<Rule> = match old {
+                    .On(_) => if rules.get_bool(k) is .Some(b) { .Some(.On(b)) } else { .None },
+                    .Number(_) => if rules.get_int(k) is .Some(n) { .Some(.Number(n)) } else { .None },
+                }
+                if new is .Some(value) {
+                    before.push((name.clone(), old))
+                    after.push((name.clone(), value))
+                }
+            }
+            st.tests.undo.push(.Rules(move before))
+            for r in after { World.set_rule(mut w, r.0, r.1) }
+        },
+        "minecraft:timeline_attributes" => {
+            let names: Vec<str> = []
+            if c.get_list("timelines") is .Some(all) { for t in all { if t.as_string() is .Some(id) { names.push(full_name(id.to_owned())) } } }
+            st.tests.undo.push(.Timelines)
+            World.push_timelines(mut w, dim, names)
+        },
+        "minecraft:weather" => {
+            st.tests.undo.push(.Weather(World.weather(w, dim)))
+            World.set_weather(mut w, match word_in(c, "weather") { "rain" => .Rain, "thunder" => .Thunder, _ => .Clear }, 100000)
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// `teardown` of one change; gives the function it calls.
+fn State.undo_change<W: World + Reading>(mut st: State, mut w: W, u: TestUndo) -> Option<(str, u8)> {
+    let dim = st.tests.undo_dim
+    match u {
+        .Clock(clock, ticks) => World.set_clock(mut w, clock, ticks),
+        .Difficulty(d) => World.set_difficulty(mut w, d),
+        .Rules(all) => for r in all { World.set_rule(mut w, r.0, r.1) },
+        .Weather(x) => World.set_weather(mut w, x, 100000),
+        .Function(f) => return .Some((f.clone(), dim)),
+        .Timelines => World.pop_timelines(mut w, dim),
+    }
+    .None
+}

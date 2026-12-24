@@ -1,0 +1,172 @@
+// Clients, settings and services that are not as they should be: what each of them gets for it.
+namespace bmc
+
+/// A handshake that asks for the server list at `host`.
+priv fn asking_at(host: str) -> std.bytes.Bytes fails { mcwire.Error } {
+    let b = std.bytes.Bytes.new()
+    mcwire.write_var_int(mut b, 779)
+    mcwire.write_string(mut b, host, 255)?
+    mcwire.write_u16(mut b, 25565)
+    mcwire.write_var_int(mut b, 1)
+    b
+}
+
+/// The ping of a 1.6 client that asked for `host`.
+priv fn old_ping(host: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\xfe\x01\xfa\x00\x0b")
+    b.push_bytes(utf16_be("MC|PingHost").view_of())
+    let name = utf16_be(host)
+    b.push_u16_be((1 + 2 + name.len() + 4).to_u16())
+    b.push_byte(78)
+    b.push_u16_be((name.len() / 2).to_u16())
+    b.push_bytes(name.view_of())
+    b.push_u32_be(25565)
+    b
+}
+
+test "with allowed connection ids others are let go without a word, old clients too" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        for (host, stays) in [("localhost", false), ("localhost?_id=other", false), ("localhost?_id=abc", true), ("localhost?_id=abc&_o=%zz", false)] {
+            let h = test_host()
+            h.allowed_ids = ["abc"]
+            let old = TestClient.new(h.clone())
+            old.feed(old_ping(host))
+            assert old.ended() == "legacy ping"
+            if stays { assert old.c.out.len() > 3 && old.c.out.view_of()[0] == 0xFF } else { assert old.c.out.len() == 0 }
+            let t = TestClient.new(h)
+            t.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, asking_at(host)?)?
+            assert t.c.out.len() == 0
+            if stays { assert t.ended() == "" && t.c.state is .Status } else { assert t.ended() == "multiplayer.disconnect.rejected" }
+        }
+        let h = test_host()
+        h.allowed_ids = ["abc"]
+        let oldest = TestClient.new(h)
+        oldest.feed(b"\xfe")
+        assert oldest.ended() == "legacy ping" && oldest.c.out.len() == 0
+    }
+}
+
+test "a server list answer too long for its packet ends the connection, and nothing is sent" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let h = test_host()
+        h.motd = "m".repeat(40_000)
+        let t = TestClient.new(h)
+        t.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 1)?)?
+        t.send(mcdata.PACKET_STATUS_SERVERBOUND_STATUS_REQUEST, b"")?
+        assert t.ended() == "status too long" && t.c.out.len() == 0
+        // Who asks for nothing is let go after 30 seconds.
+        let quiet = TestClient.new(test_host())
+        quiet.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 1)?)?
+        quiet.x.now_ms = 25_000
+        quiet.send(mcdata.PACKET_STATUS_SERVERBOUND_STATUS_REQUEST, b"")?
+        assert quiet.ids()? == "0"
+        quiet.x.now_ms = 30_999
+        quiet.c.tick(mut quiet.x)
+        assert quiet.ended() == ""
+        quiet.x.now_ms = 31_000
+        quiet.c.tick(mut quiet.x)
+        assert quiet.ended() == "disconnect.timeout" && quiet.c.out.len() == 0
+    }
+}
+
+test "a packet too big for a frame ends the connection and leaves no part of itself" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(small_host(-1)?)
+        t.hello("Tester")?
+        let _ = t.read()?
+        t.acknowledge()?
+        let _ = t.read()?
+        t.c.send(mut t.x.enc, 1, b"small")
+        t.c.send(mut t.x.enc, 1, Vec.filled(2_200_000, 0u8))
+        assert t.ended() == "disconnect.packetError"
+        assert t.ids()? == "1"
+        // A profile the session server filled beyond every limit.
+        let full = TestClient.new(small_host(-1)?)
+        full.c.profile.properties = [mcproto.ProfileProperty { name: "textures", value: "v".repeat(40_000), signature: .None }]
+        full.hello("Tester")?
+        assert full.ended() == "disconnect.packetError" && full.ids()? == ""
+    }
+}
+
+test "more bytes in a second than anybody needs are too many, before they are read" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let t = TestClient.new(small_host(-1)?)
+        t.hello("Tester")?
+        t.acknowledge()?
+        let _ = t.read()?
+        t.feed(Vec.filled(4_194_400, 1u8))
+        assert t.ended() == "{\"translate\":\"disconnect.exceeded_packet_rate\"}" && t.ids()? == "2"
+        assert t.c.dec.buffered() == 0
+        // While the world loads nothing of a login is read. Whoever goes on sending is let go before that takes memory.
+        let early = TestClient.new(test_host())
+        early.x.ready = false
+        early.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 2)?)?
+        early.feed(Vec.filled(3_000_000, 1u8))
+        assert early.ended() == ""
+        early.x.now_ms += 1000
+        early.feed(Vec.filled(3_000_000, 1u8))
+        assert early.ended() == "disconnect.overflow"
+    }
+}
+
+test "the log hides addresses when told to, and says any reason as it is" {
+    provide { mccrypt.AesNative, std.sys.Random.Live, std.sys.Clock.Live } {
+        let h = test_host()
+        h.log_ips = false
+        let t = TestClient.new(h)
+        t.send(mcdata.PACKET_HANDSHAKE_SERVERBOUND_INTENTION, intention_body(779, 2)?)?
+        t.c.close("{\"text\":\"bye\"}")
+        assert t.c.farewell(t.x.host) == Option.Some("IP hidden lost connection: bye")
+        t.x.host.log_ips = true
+        assert t.c.farewell(t.x.host) == Option.Some("/127.0.0.1:0 lost connection: bye")
+        t.c.reason = "{no json"
+        assert t.c.farewell(t.x.host) == Option.Some("/127.0.0.1:0 lost connection: {no json")
+    }
+}
+
+test "answers of the key service that are no keys give none" {
+    for bad in [
+        "", "{", "[]", "{}", "{\"playerCertificateKeys\":1}", "{\"playerCertificateKeys\":[1]}", "{\"playerCertificateKeys\":[{}]}",
+        "{\"playerCertificateKeys\":[{\"publicKey\":1}]}", "{\"playerCertificateKeys\":[{\"publicKey\":\"%%\"}]}", "{\"playerCertificateKeys\":[{\"publicKey\":\"AAAA\"}]}",
+    ] {
+        assert (try certificate_keys(std.bytes.of_str(bad))).ok() is .None
+        assert (try endpoint_address(std.bytes.of_str(bad), "session", "verify")).ok() is .None
+    }
+    assert (try certificate_keys(b"\xff\xfe{}")).ok() is .None
+    assert certificate_keys(b"{\"playerCertificateKeys\":[]}")?.is_empty()
+    for (uri, good) in [("1", false), ("\"ftp://a\"", false), ("\"http://a/b\"", true)] {
+        let found = try endpoint_address(std.bytes.of_str("{\"discovery\":{\"session\":{\"endpoints\":{\"verify\":{\"uri\":${uri}}}}}}"), "session", "verify")
+        assert found.ok() is .Some(_) == good
+    }
+}
+
+test "a resource pack or prompt too long for its packet is said by name" {
+    let p = mcconf.ServerProperties.defaults()
+    let lines: Vec<mcanvil.LogLine> = []
+    p.resource_pack = "http://x/${"p".repeat(40_000)}"
+    let .Err(long) = resource_pack(p, "", -1, mut lines) else { fail std.NotFound {} }
+    assert long.message == "resource-pack or resource-pack-prompt is too long"
+    p.resource_pack = "http://x/p.zip"
+    p.resource_pack_prompt = "\"${"a".repeat(70_000)}\""
+    let .Err(prompt) = resource_pack(p, "", -1, mut lines) else { fail std.NotFound {} }
+    assert prompt.message == "resource-pack-prompt is too long"
+}
+
+test "numbers at their ends" {
+    // `getMaximumFlyingTicks`: without gravity nobody is kicked for flying.
+    assert most_floating(0.0) == i32.MAX && most_floating(0.08) == 80 && most_floating(0.04) == 160 && most_floating(1.0) == 80
+    // The number of a teleport never becomes the greatest one.
+    let l = Listener.new()
+    let b = mcphys.Body.new(0.0, 0.0, 0.0, 0.6, 1.8, 1.62)
+    l.teleport = i32.MAX - 2
+    l.teleport_to(mut b, mcphys.Vec3 { x: 1.0, y: 2.0, z: 3.0 }, 0.0, 0.0)
+    assert l.teleport == i32.MAX - 1
+    l.teleport_to(mut b, mcphys.Vec3 { x: 1.0, y: 2.0, z: 3.0 }, 0.0, 0.0)
+    assert l.teleport == 0
+    // A record that says it is longer than what follows.
+    assert record_at(b"\x01\0\0\0\x03\0\0\0ab", 0) is .None && record_at(b"\x01\0\0\0\x02\0\0\0ab", 0) is .Some(_) && record_at(b"\x01\0\0\0", 0) is .None
+    assert favicon_uri(Vec.filled(24, 0u8)) is .None
+    std.test.assert_eq("file name", file_part("a/b:c\n*.zip"), "a_b_c___zip")
+    for maps in ["7f00 r-xp 0 08:01 12 /srv/bmc\n", "zz-10 r-xp 0 08:01 12 /srv/bmc\n", "10-zz r-xp 0 08:01 12 /srv/bmc\n", "20-10 r-xp 0 08:01 12 /srv/bmc\n"] { assert program_ranges(maps).is_empty() }
+}

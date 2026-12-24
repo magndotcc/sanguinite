@@ -25,6 +25,8 @@ const plain = (id, w = Buffer.alloc(0)) => sized(Buffer.concat([varint(id), body
 const packed = (id, w = Buffer.alloc(0)) => sized(Buffer.concat([varint(0), varint(id), body(w)]))
 const squeezed = (id, b) => { const all = Buffer.concat([varint(id), b]); return sized(Buffer.concat([varint(all.length), zlib.deflateSync(all, { level: 9 })])) }
 const hello = (port, name) => Buffer.concat([plain(0, P.handshake(P.PROTOCOL, 'localhost', port, 2)), plain(0, P.hello(name, Buffer.alloc(16)))])
+/** The numbers of chickens, cows and sheep among the entity types (registries.json of the data reports). */
+const BEASTS = new Set([26, 30, 116])
 const mb = kb => (kb / 1024).toFixed(0) + ' MB'
 
 /** A bare connection from a loopback address of its own choice. */
@@ -166,9 +168,19 @@ const tests = {
     }
     const menus = await Promise.all(bad.map(open))
     const near = () => { const all = [...here.entityById.keys()]; assert.ok(all.length > 150, `${all.length} entities seen`); return all }
-    const entities = near(); const some = k => entities[k * 31 % entities.length]; const id = k => { const w = new Writer(); w.varint(some(k)); return w }
+    const entities = near(); const some = k => entities[k * 31 % entities.length]; // Whoever strikes an item, an arrow or themselves is thrown out, as in vanilla: strike the animals only.
+    const animals = [...here.entityById].filter(([, e]) => !here.playerEntities.has(e.uuid) && BEASTS.has(e.typeId)).map(([id]) => id); assert.ok(animals.length > 100, `${animals.length} animals seen`)
+    const id = k => { const w = new Writer(); w.varint(animals[k * 31 % animals.length]); return w }
     const click = (b, slot, button, input) => packed(18, P.containerClick(menus[bad.indexOf(b)], 0, slot, button, input))
-    const all = [...recordedBodies().entries()].filter(([name]) => name !== 'configuration_acknowledged' && name !== 'container_close' && name !== 'keep_alive' && !name.startsWith('move_') && name !== 'accept_teleportation').flatMap(([, set]) => [...set].slice(0, 6)).map(recompress)
+    // Some packets end their sender's stay, as in vanilla: one player tries each alone, and the mixture is made of the others.
+    const all = []; const fatal = []; let probe = await join(s.port, 'Probe', { from: '127.0.6.9' })
+    for (const [name, set] of recordedBodies()) {
+      if (name === 'configuration_acknowledged' || name === 'container_close' || name === 'accept_teleportation' || name === 'attack' || name.startsWith('move_')) continue
+      const frames = [...set].slice(0, 6).map(recompress); for (const f of [...frames, ...frames]) if (!probe.conn.socket.destroyed) probe.conn.socket.write(f)
+      await sleep(150)
+      if (probe.closed || probe.disconnectReason) { fatal.push(name); probe.close(); probe = await join(s.port, 'Probe', { from: '127.0.6.9' }) } else all.push(...frames)
+    }
+    probe.close(); console.log(`deep: ${all.length} frames to mix; thrown out for ${fatal.join(', ')}`); assert.ok(all.length > 200 && fatal.length < 15, `${all.length} frames, ${fatal.length} fatal`)
     const scenes = {
       nothing: null,
       'clicks on every slot': (b, k) => click(b, k % 63, 0, 0),
@@ -186,22 +198,24 @@ const tests = {
       const timer = make && setInterval(() => { for (const b of bad) if (!b.closed && !b.conn.socket.destroyed) { b.conn.socket.write(Buffer.concat(Array.from({ length: 400 }, () => make(b, k++)))); sent += 400 } }, 60)
       const w = await watch(s, here, 4000); clearInterval(timer)
       assert.equal(s.code, undefined, `${name} ended the server: ${s.log.slice(-600)}`)
+      if (make && sent < 20000) idle.push(`${name}: ${sent} sent, ${reason(bad.find(b => b.disconnectReason) ?? {}).slice(0, 200)}`)
       console.log(`deep, ${name}: ${sent} sent; ${w.text}; ${bad.filter(b => b.closed || b.disconnectReason).length} of 3 thrown out ${reason(bad.find(b => b.disconnectReason) ?? {}).slice(0, 90)}`)
       return w
     }
-    const slow = []
+    const slow = []; const idle = []
+    const back = async () => { for (const [i, b] of bad.entries()) if (b.closed || b.disconnectReason) { bad[i] = await join(s.port, b.name, { from: '127.0.6.' + (i + 1) }); await say(`tp ${b.name} ${i}.5 -60 1.5`); await sleep(300); menus[i] = await open(bad[i], i) } }
     for (const [name, make] of Object.entries(scenes)) {
-      if (make) for (const [i, b] of bad.entries()) if (b.closed || b.disconnectReason) { bad[i] = await join(s.port, b.name, { from: '127.0.6.' + (i + 1) }); await say(`tp ${b.name} ${i}.5 -60 1.5`); await sleep(300); menus[i] = await open(bad[i], i) }
+      if (make) await back()
       let w = await scene(name, make); if (w.rate <= 18 || w.slowest >= 500) w = await scene(name + ', once more', make)
       if (w.rate <= 18 || w.slowest >= 500) slow.push(`${name}: ${w.text}`)
     }
     // Creative players may make items out of nothing; vanilla lets them drop only so many.
-    for (const b of bad) await say(`gamemode creative ${b.name}`)
+    await back(); for (const b of bad) await say(`gamemode creative ${b.name}`)
     const w = await scene('creative drops', () => packed(57, P.setCreativeModeSlot(-1, P.encodeStack(1, 64)))); if (w.rate <= 18) slow.push('creative drops: ' + w.text)
     const items = Number(/count: (\d+)/i.exec(await say('execute if entity @e[type=item]'))?.[1])
     console.log(`deep: ${await crowd()} of the crowd left, ${items} items lie around`)
     assert.ok(items < 2000, `${items} items`)
-    assert.deepEqual(slow, []); await s.stop()
+    assert.deepEqual(idle, [], 'a scene in which nobody could send tests nothing'); assert.deepEqual(slow, []); await s.stop()
   },
 
   async packet_floods () {

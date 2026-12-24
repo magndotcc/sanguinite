@@ -458,6 +458,8 @@ public final class Rig {
                 }
                 case "sheared" -> ((net.minecraft.world.entity.animal.sheep.Sheep) e).setSheared(true);
                 case "grow" -> ((AgeableMob) e).ageUp(n(v), true);
+                // A golden dandelion: the age stands still, or goes on again.
+                case "lock" -> { var lock = AgeableMob.class.getDeclaredMethod("setAgeLockedData"); lock.setAccessible(true); lock.invoke(e); }
                 case "ignite" -> ((net.minecraft.world.entity.monster.Creeper) e).ignite();
                 case "charge" -> { var f = net.minecraft.world.entity.monster.Creeper.class.getDeclaredField("DATA_IS_POWERED"); f.setAccessible(true); @SuppressWarnings("unchecked") var a = (net.minecraft.network.syncher.EntityDataAccessor<Boolean>) f.get(null); e.getEntityData().set(a, true); }
                 case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(null);

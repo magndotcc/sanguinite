@@ -153,9 +153,9 @@ const tests = {
     const boss = await join(s.port, 'Boss'); for (let i = 0; i < 40; i++) say(boss, 'boss ' + i)
     await kicked('Ten', /disconnect.spam/, p => { for (let i = 0; i < 12; i++) say(p, 'ten ' + i) })
     await until_(() => heard(nine).filter(m => m.content.startsWith('boss')).length === 40, 3000, 'the operator')
-    // They may still be on their way when the kick is seen; one more than ten would follow them at once.
+    // Each message counts 20 of the 200 that are allowed, and each tick takes 1 away: when a tick falls among the messages, exactly one more fits. The rest would follow at once.
     const tens = () => heard(nine).filter(m => m.content.startsWith('ten')).length
-    await until_(() => tens() >= 10, 3000, 'the ten'); await sleep(150); assert.equal(tens(), 10); assert.ok(!nine.closed && !boss.closed)
+    await until_(() => tens() >= 10, 3000, 'the ten'); await sleep(150); assert.ok(tens() === 10 || tens() === 11, `${tens()} heard`); assert.ok(!nine.closed && !boss.closed)
     assert.equal((await s.stop()).code, 0)
   }
 }

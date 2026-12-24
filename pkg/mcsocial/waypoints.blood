@@ -36,6 +36,8 @@ pub struct Watcher {
     /// The attribute `waypoint_receive_range`.
     pub range: f64
     pub spectator: bool
+    /// Whether they may ride something; if not, `Field.rides` is not asked.
+    pub rides: bool = true
 }
 
 /// A dimension, as the waypoints need it. Entities go by their numbers on the wire.
@@ -85,10 +87,40 @@ pub struct Waypoints {
     // Kept for their room.
     packet: std.bytes.Bytes
     some: Vec<i32>
+    // What `packet` says while one thing is followed: an update of this entity, with its own icon, to this place.
+    held: Option<(i32, mcplay.WaypointBody)>
+    // Whether there may be links of players or to entities that are in neither set, as teams make them.
+    odd: bool
+    /// Whether `moved` and `player_moved` may do nothing for those who are still in the same block. Whoever turns it on has to
+    /// call `disturbed` or `stirred` when somebody's `Watcher` or `Beacon` changes in anything but the place, or
+    /// their view, and for a new place that `moved` and `player_moved` are not called for at once.
+    pub skips: bool
+    // Those for whom moving inside their block changes nothing: the block, and `changes` at that time.
+    calm_beacons: Map<i32, Calm>
+    calm_watchers: Map<i32, Calm>
+    // Grows whenever a link comes or goes.
+    changes: u64
 }
 
+@derive(Copy)
+struct Calm { at: mcwire.BlockPos, changes: u64 }
+
+/// How far from its range's end a link must be for a move of both inside their blocks not to matter.
+const LEEWAY: f64 = 8.0
+
 pub fn Waypoints.new() -> Waypoints {
-    Waypoints { beacons: mccoll.HashSet.new(), watchers: mccoll.HashSet.new(), links: mccoll.LinkedMap.new(), packet: std.bytes.Bytes.new(), some: [] }
+    Waypoints { beacons: mccoll.HashSet.new(), watchers: mccoll.HashSet.new(), links: mccoll.LinkedMap.new(), packet: std.bytes.Bytes.new(), some: [], held: .None, odd: false, skips: false, calm_beacons: Map.new(), calm_watchers: Map.new(), changes: 0 }
+}
+
+/// Something but the place of somebody has changed, see `skips`: everybody is looked at again when they move.
+pub fn Waypoints.disturbed(mut w: Waypoints) { w.changes = w.changes.wrapping_add(1) }
+
+/// The view of a player has changed, and `player_moved` is called for them next.
+pub fn Waypoints.stirred(mut w: Waypoints, player: i32) { let _ = w.calm_watchers.remove(player) }
+
+fn is_calm(all: Map<i32, Calm>, who: i32, at: mcwire.BlockPos, changes: u64) -> bool {
+    let .Some(c) = all.get_cloned(who) else { return false }
+    c.changes == changes && c.at.x == at.x && c.at.y == at.y && c.at.z == at.z
 }
 
 /// The entities that transmit, in vanilla's order, for `/waypoint list` (`transmitters`).
@@ -110,11 +142,14 @@ pub fn Waypoints.transmitters_with(w: Waypoints, more: [i32], mut out: Vec<i32>)
 /// Also when it did before and its range changed.
 pub fn Waypoints.track<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
     w.beacons.insert(entity)
+    w.changes = w.changes.wrapping_add(1)
     w.remake<F>(mut f, entity)
 }
 
 /// An entity transmits no more: it went, died or its range is 0 (`untrackWaypoint`).
 pub fn Waypoints.untrack<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
+    w.changes = w.changes.wrapping_add(1)
+    let _ = w.calm_beacons.remove(entity)
     // Everyone is told first, and the links go after.
     let c = w.links.cursor()
     while w.links.advance(mut c) {
@@ -133,6 +168,7 @@ pub fn Waypoints.untrack<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
 /// A player has a bar from now on: they came into the dimension or their range is no longer 0 (`addPlayer`).
 pub fn Waypoints.add_player<F: Field>(mut w: Waypoints, mut f: F, player: i32) {
     w.watchers.insert(player)
+    w.changes = w.changes.wrapping_add(1)
     let v = Field.watcher(f, player)
     let on = Field.bar_on(f)
     let c = w.beacons.map.cursor()
@@ -142,6 +178,7 @@ pub fn Waypoints.add_player<F: Field>(mut w: Waypoints, mut f: F, player: i32) {
 
 /// A player has no bar any more, and nobody sees them on theirs (`removePlayer`).
 pub fn Waypoints.remove_player<F: Field>(mut w: Waypoints, mut f: F, player: i32) {
+    let _ = w.calm_watchers.remove(player)
     if w.links.find(player) is .Some(at) {
         let c = w.links.map.entries[at].val.cursor()
         while w.links.map.entries[at].val.advance(mut c) { tell<F>(mut w.packet, mut f, player, UNTRACK, w.links.map.entries[at].val.map.entries[c.at].val.id, .None, .Empty) }
@@ -156,12 +193,39 @@ pub fn Waypoints.moved<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
     if !w.beacons.contains(entity) { return }
     let on = Field.bar_on(f)
     let b = Field.beacon(f, entity)
+    let place = block_of(b)
+    if w.skips && is_calm(w.calm_beacons, entity, place, w.changes) { return }
+    let calm = w.skips && on
+    w.held = .None
     let there = std.mem.take(mut w.some)
     there.clear()
+    there.reserve(w.links.len())
+    let linked: u64 = 0
     let c = w.links.cursor()
-    while w.links.advance(mut c) { if w.links.map.entries[c.at].val.contains(entity) { there.push(w.links.map.entries[c.at].key) } }
-    for player in there { w.follow<F>(mut f, player, Field.watcher(f, player), entity, b, on) }
+    while w.links.advance(mut c) {
+        let .Some(at) = w.links.map.entries[c.at].val.find(entity) else { continue }
+        linked += 1
+        let player = w.links.map.entries[c.at].key
+        let v = Field.watcher(f, player)
+        let last = w.links.map.entries[c.at].val.map.entries[at].val.last
+        if w.skips && is_touchy(v, b, last) {
+            calm = false
+            if !w.calm_watchers.is_empty() { let _ = w.calm_watchers.remove(player) }
+        }
+        if !unchanged<F>(f, player, v, entity, b, last) { there.push(player) }
+    }
+    for player in there {
+        if !w.follow<F>(mut f, player, Field.watcher(f, player), entity, b, on) {
+            calm = false
+            let _ = w.calm_watchers.remove(player)
+        }
+    }
     w.some = there
+    // Mostly everybody has a link already.
+    if !w.odd && linked + (if w.watchers.contains(entity) { 1u64 } else { 0u64 }) == w.watchers.map.len() {
+        if calm { w.calm_beacons.insert(entity, Calm { at: place, changes: w.changes }) }
+        return
+    }
     let p = w.watchers.map.cursor()
     while w.watchers.map.advance(mut p) {
         let player = w.watchers.map.entries[p.at].key
@@ -173,14 +237,39 @@ pub fn Waypoints.moved<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
 pub fn Waypoints.player_moved<F: Field>(mut w: Waypoints, mut f: F, player: i32) {
     let on = Field.bar_on(f)
     let v = Field.watcher(f, player)
+    let place = mcwire.BlockPos { x: mcphys.floor(v.x), y: mcphys.floor(v.y), z: mcphys.floor(v.z) }
+    if w.skips && is_calm(w.calm_watchers, player, place, w.changes) { return }
+    let calm = w.skips && on
+    w.held = .None
     let there = std.mem.take(mut w.some)
     there.clear()
+    let linked: u64 = 0
     if w.links.find(player) is .Some(at) {
+        linked = w.links.map.entries[at].val.len()
+        there.reserve(linked)
         let c = w.links.map.entries[at].val.cursor()
-        while w.links.map.entries[at].val.advance(mut c) { there.push(w.links.map.entries[at].val.map.entries[c.at].key) }
+        while w.links.map.entries[at].val.advance(mut c) {
+            let entity = w.links.map.entries[at].val.map.entries[c.at].key
+            let b = Field.beacon(f, entity)
+            let last = w.links.map.entries[at].val.map.entries[c.at].val.last
+            if w.skips && is_touchy(v, b, last) {
+                calm = false
+                if !w.calm_beacons.is_empty() { let _ = w.calm_beacons.remove(entity) }
+            }
+            if !unchanged<F>(f, player, v, entity, b, last) { there.push(entity) }
+        }
     }
-    for entity in there { w.follow<F>(mut f, player, v, entity, Field.beacon(f, entity), on) }
+    for entity in there {
+        if !w.follow<F>(mut f, player, v, entity, Field.beacon(f, entity), on) {
+            calm = false
+            let _ = w.calm_beacons.remove(entity)
+        }
+    }
     w.some = there
+    if !w.odd && linked + (if w.beacons.contains(player) { 1u64 } else { 0u64 }) == w.beacons.map.len() {
+        if calm { w.calm_watchers.insert(player, Calm { at: place, changes: w.changes }) }
+        return
+    }
     let c = w.beacons.map.cursor()
     while w.beacons.map.advance(mut c) {
         let entity = w.beacons.map.entries[c.at].key
@@ -199,6 +288,7 @@ pub fn Waypoints.break_all<F: Field>(mut w: Waypoints, mut f: F) {
         }
     }
     w.links.clear()
+    w.changes = w.changes.wrapping_add(1)
 }
 
 /// An entity looks different: its team or the team's colour changed (`remakeConnections`). Vanilla does so for
@@ -227,9 +317,11 @@ fn joined_link<F: Field>(mut packet: std.bytes.Bytes, mut f: F, player: i32, ent
 // `createConnection`.
 fn Waypoints.link<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watcher, entity: i32, on: bool) {
     if player == entity || !on { return }
+    w.held = .None
     match form<F>(f, player, v, entity, Field.beacon(f, entity)) {
         .Some(body) => {
             let l = joined_link<F>(mut w.packet, mut f, player, entity, body)
+            w.changes = w.changes.wrapping_add(1)
             w.put(player, entity, move l)
         }
         .None => w.unlink<F>(mut f, player, entity)
@@ -237,6 +329,7 @@ fn Waypoints.link<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watcher,
 }
 
 fn Waypoints.put(mut w: Waypoints, player: i32, entity: i32, move l: Link) {
+    if !w.watchers.contains(player) || !w.beacons.contains(entity) { w.odd = true }
     if w.links.find(player) is .None { let _ = w.links.insert(player, mccoll.LinkedMap.new()) }
     if w.links.find(player) is .Some(at) { let _ = w.links.map.entries[at].val.insert(entity, move l) }
 }
@@ -245,17 +338,19 @@ fn Waypoints.unlink<F: Field>(mut w: Waypoints, mut f: F, player: i32, entity: i
     let .Some(row) = w.links.find(player) else { return }
     let .Some(at) = w.links.map.entries[row].val.find(entity) else { return }
     tell<F>(mut w.packet, mut f, player, UNTRACK, w.links.map.entries[row].val.map.entries[at].val.id, .None, .Empty)
+    w.changes = w.changes.wrapping_add(1)
     w.links.map.entries[row].val.remove_index(at)
     if w.links.map.entries[row].val.is_empty() { w.links.remove_index(row) }
 }
 
-// `updateConnection`.
-fn Waypoints.follow<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watcher, entity: i32, b: Beacon, on: bool) {
-    if player == entity || !on { return }
-    let .Some(row) = w.links.find(player) else { return }
-    let .Some(at) = w.links.map.entries[row].val.find(entity) else { return }
+// `updateConnection`. Whether the link still has the form it had.
+fn Waypoints.follow<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watcher, entity: i32, b: Beacon, on: bool) -> bool {
+    if player == entity || !on { return true }
+    let .Some(row) = w.links.find(player) else { return true }
+    let .Some(at) = w.links.map.entries[row].val.find(entity) else { return true }
     let last = w.links.map.entries[row].val.map.entries[at].val.last
     if broken<F>(f, player, v, entity, b, last) {
+        w.held = .None
         match form<F>(f, player, v, entity, b) {
             .Some(body) => {
                 let l = joined_link<F>(mut w.packet, mut f, player, entity, body)
@@ -263,7 +358,7 @@ fn Waypoints.follow<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watche
             }
             .None => w.unlink<F>(mut f, player, entity)
         }
-        return
+        return false
     }
     let now: mcplay.WaypointBody = match last {
         .Position(_) => .Position(block_of(b))
@@ -277,10 +372,45 @@ fn Waypoints.follow<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watche
         .Azimuth(a) => !((if now is .Azimuth(n) { (n - a).abs() } else { 0.0f32 }) > TURN)
         .Empty => true
     }
-    if same { return }
+    if same { return true }
     w.links.map.entries[row].val.map.entries[at].val.last = now
+    let own = w.links.map.entries[row].val.map.entries[at].val.icon.is_none()
+    // All who see a thing's block or chunk are told the same.
+    if own && w.held is .Some((e, said)) && e == entity && is_same(said, now) {
+        Field.send(mut f, player, w.packet.view_of())
+        return true
+    }
     let icon = w.links.map.entries[row].val.map.entries[at].val.icon.clone() ?? Field.icon(f, entity)
     tell<F>(mut w.packet, mut f, player, UPDATE, w.links.map.entries[row].val.map.entries[at].val.id, .Some(icon), now)
+    w.held = if own { .Some((entity, now)) } else { .None }
+    true
+}
+
+fn is_same(a: mcplay.WaypointBody, b: mcplay.WaypointBody) -> bool {
+    match a {
+        .Position(p) => if b is .Position(q) { steps(p, q) == 0 } else { false }
+        .Chunk(x, z) => if b is .Chunk(u, w) { x == u && z == w } else { false }
+        // Directions differ with the player.
+        _ => false
+    }
+}
+
+// Whether a move inside a block can matter for a link: for a direction, near the end of a range, or when somebody rides.
+@inline(always)
+fn is_touchy(v: Watcher, b: Beacon, last: mcplay.WaypointBody) -> bool {
+    if v.rides || last is .Azimuth(_) { return true }
+    !(distance(v, b).to_f64() + LEEWAY < (if b.range < v.range { b.range } else { v.range }))
+}
+
+// Whether `follow` has nothing to do: the form still fits, and what it says is still right.
+@inline(always)
+fn unchanged<F: Field>(f: F, player: i32, v: Watcher, entity: i32, b: Beacon, last: mcplay.WaypointBody) -> bool {
+    match last {
+        .Position(p) => mcphys.floor(b.x) == p.x && mcphys.floor(b.z) == p.z && mcphys.floor(b.y) == p.y && !ignored<F>(f, player, v, entity, b)
+        .Chunk(x, z) => mcphys.floor(b.x) >> 4 == x && mcphys.floor(b.z) >> 4 == z && !ignored<F>(f, player, v, entity, b) && !Field.sees_chunk(f, player, x, z)
+        .Azimuth(a) => distance(v, b) > REALLY_FAR && !broken<F>(f, player, v, entity, b, last) && !((direction(v, b) - a).abs() > TURN)
+        .Empty => false
+    }
 }
 
 // ---- who sees whom, and how ----
@@ -313,7 +443,7 @@ fn broken<F: Field>(f: F, player: i32, v: Watcher, entity: i32, b: Beacon, last:
 // `doesSourceIgnoreReceiver`.
 fn ignored<F: Field>(f: F, player: i32, v: Watcher, entity: i32, b: Beacon) -> bool {
     if v.spectator { return false }
-    if b.spectator || Field.rides(f, player, entity) { return true }
+    if b.spectator || v.rides && Field.rides(f, player, entity) { return true }
     distance(v, b).to_f64() >= (if b.range < v.range { b.range } else { v.range })
 }
 

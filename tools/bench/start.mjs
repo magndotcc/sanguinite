@@ -11,7 +11,7 @@ const wait = () => new Promise(r => setTimeout(r, 1))
 const quit = (why, log) => { console.error(`${why}\n${log}`); process.exit(2) }
 async function once (from, dir) {
   const t0 = performance.now(); let log = ''; let ready; let code
-  const p = spawn(path.resolve(from, 'bmc'), [], { cwd: dir, env: { ...process.env, BMC_DATA: path.resolve(from, 'bmc.dat') } }); const end = new Promise(r => p.on('exit', c => { code = c; r(c) }))
+  const p = spawn(path.resolve(from, 'bmc'), [], { cwd: dir, env: { ...process.env, BMC_SESSION_SERVER: 'http://127.0.0.1:1', BMC_DATA: path.resolve(from, 'bmc.dat') } }); const end = new Promise(r => p.on('exit', c => { code = c; r(c) }))
   for (const o of [p.stdout, p.stderr]) o.on('data', d => { log += d; if (!ready && log.includes('Listening on')) ready = performance.now() - t0 })
   const late = () => { if (code !== undefined || performance.now() - t0 > 10000) { p.kill('SIGKILL'); quit(`${from} did not start`, log) } }
   while (!(await answered())) { late(); await wait() }

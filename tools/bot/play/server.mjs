@@ -2,7 +2,13 @@
 import { spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
+import { nobodyAsked } from './nobody.mjs'
 import { sleep } from './player.mjs'
+
+// A runner that falls over takes its servers with it: they would hold the ports of the next run.
+const running = new Set()
+process.on('exit', () => { for (const proc of running) proc.kill('SIGKILL') })
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(130))
 
 export class Server {
   constructor ({ bin, data, dir, port, args = [] }) { Object.assign(this, { bin, data, dir, port, args, log: '', asked: Promise.resolve() }) }
@@ -18,7 +24,8 @@ export class Server {
       fs.writeFileSync(path.join(this.dir, 'server.properties'), Object.entries(all).map(([k, v]) => `${k}=${v}\n`).join(''))
     }
     this.log = ''; this.ended = null
-    const proc = this.proc = spawn(this.bin, this.args, { cwd: this.dir, env: { ...process.env, BMC_DATA: this.data, ...this.env } })
+    const proc = this.proc = spawn(this.bin, this.args, { cwd: this.dir, env: { ...process.env, ...nobodyAsked(this.args), BMC_DATA: this.data, ...this.env } })
+    running.add(proc); proc.on('exit', () => running.delete(proc))
     proc.on('error', e => { this.ended = { code: null, signal: e.message } })
     proc.stdin.on('error', () => {})
     this.exited = new Promise(resolve => proc.on('exit', (code, signal) => { this.ended = { code, signal }; resolve(this.ended) }))
@@ -58,8 +65,15 @@ export class Server {
     const late = setTimeout(() => this.proc.kill('SIGKILL'), 20000)
     const how = await this.exited
     clearTimeout(late)
+    const refused = this.refused()
+    if (refused.length) throw Object.assign(new Error(`saved entities were refused: ${refused.join(' | ')}`), { how })
     return how
   }
+
+  /// Saved entities that did not come since the last start because somebody had their UUID already: the mob or thing is lost.
+  /// Pearls are saved with their thrower and with their chunk, as in vanilla, so one of the two is always refused. A scenario
+  /// that rightly brings somebody twice says so in `mayRefuse`, a pattern for the line.
+  refused () { return this.log.split('\n').filter(l => /UUID of added entity already exists/.test(l) && !/already exists: EnderPearl\[/.test(l) && !this.mayRefuse?.test(l)) }
 
   kill () { if (!this.ended) this.proc?.kill('SIGKILL') }
 }

@@ -27,11 +27,10 @@ export const ID = {
 }
 
 export function packetName (state, dir, id) {
-  const m = ID[state]?.[dir]
-  if (!m) return null
-  for (const [k, v] of Object.entries(m)) if (v === id) return k
-  return null
+  return NAMES[state]?.[dir]?.get(id) ?? null
 }
+/// The other way round, by number: asked for every packet that comes.
+const NAMES = Object.fromEntries(Object.entries(ID).map(([state, ways]) => [state, Object.fromEntries(Object.entries(ways).map(([way, all]) => [way, new Map(Object.entries(all).map(([name, id]) => [id, name]))]))]))
 
 // ---------- serverbound packet payload builders ----------
 export function handshake (protocol, host, port, intent) {

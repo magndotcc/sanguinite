@@ -156,4 +156,27 @@ final class Extremes {
         try { net.minecraft.world.item.ItemStack.validatedStreamCodec(net.minecraft.world.item.ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC).decode(raw); ok = true; } catch (io.netty.handler.codec.DecoderException e) { ok = false; }
         Play.out.println((ok ? "taken " : "refused ") + hex + " " + name);
     }
+
+    /** Tools, effects and attributes that break blocks at any speed and wear by any number. */
+    static void mined() {
+        String[] tools = {"stick[tool={rules:[],default_mining_speed:3.4028234E38f}]", "stick[tool={rules:[],default_mining_speed:-3.4028234E38f}]", "stick[tool={rules:[],default_mining_speed:1.4E-45f}]", "stick[tool={rules:[],default_mining_speed:0f}]",
+            "iron_pickaxe[tool={rules:[{blocks:\"#mineable/pickaxe\",speed:3.4028234E38f,correct_for_drops:true}],damage_per_block:2147483647}]", "iron_pickaxe[tool={rules:[{blocks:stone,speed:9f}],damage_per_block:0}]",
+            "iron_pickaxe[tool={rules:[{blocks:stone,correct_for_drops:false},{blocks:\"#mineable/pickaxe\",speed:20f,correct_for_drops:true}]}]", "iron_pickaxe[max_damage=2147483647,damage=2147483646]", "iron_pickaxe[max_damage=1,damage=0]", "iron_pickaxe[damage=249]",
+            "iron_pickaxe[max_damage=2147483647,damage=2147483646,tool={rules:[],default_mining_speed:100f,damage_per_block:2147483647}]", "iron_pickaxe[unbreakable={},tool={rules:[],default_mining_speed:100f,damage_per_block:2147483647}]",
+            "iron_pickaxe[enchantments={efficiency:255,unbreaking:255}]", "iron_pickaxe[enchantments={efficiency:255,unbreaking:255},damage=249]", "stick[enchantments={efficiency:255}]", "iron_pickaxe[tool={rules:[],default_mining_speed:100f,can_destroy_blocks_in_creative:false}]",
+            "iron_pickaxe[attribute_modifiers=[{type:mining_efficiency,amount:1.0E308d,id:x,operation:add_value,slot:mainhand}]]", "iron_pickaxe[attribute_modifiers=[{type:block_break_speed,amount:1.0E308d,id:x,operation:add_value,slot:mainhand}]]",
+            "iron_pickaxe[attribute_modifiers=[{type:block_break_speed,amount:-1.0E308d,id:x,operation:add_value,slot:mainhand}]]", "iron_pickaxe[attribute_modifiers=[{type:block_interaction_range,amount:-1.0E308d,id:x,operation:add_value,slot:mainhand}]]"};
+        String[] blocks = {"stone", "obsidian", "bedrock", "short_grass", "dirt", "oak_log"};
+        String[] states = {"", "effect=haste,200,127", "effect=haste,200,255", "effect=mining_fatigue,200,255", "effect=conduit_power,200,255"};
+        for (String tool : tools) for (String block : blocks) for (String state : states) for (GameType mode : new GameType[] {GameType.SURVIVAL, GameType.CREATIVE}) {
+            if (!state.isEmpty() && (mode == GameType.CREATIVE || block.equals("dirt") || block.equals("oak_log"))) continue;
+            ServerPlayer p = Digs.digger("mined " + tool.replace(' ', '_') + "/" + block + "/" + state, mode, tool, block);
+            Play.settle(p);
+            if (!state.isEmpty()) Play.set(p, state);
+            Play.dig(p, Digs.START, 1, 64, 2, net.minecraft.core.Direction.UP);
+            Play.mine(p, 5);
+            Play.dig(p, Digs.STOP, 1, 64, 2, net.minecraft.core.Direction.UP);
+            Play.mine(p, 40);
+        }
+    }
 }

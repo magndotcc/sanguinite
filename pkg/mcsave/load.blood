@@ -262,7 +262,8 @@ fn Store.upgraded_tag(s: Store, spec: LevelSpec, root: mcnbt.Compound, x: i32, z
 
 fn Store.read_compact(s: Store, level: Level, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
     if s.names.compact.is_empty() { return .Refused { why: "no names for mcstore" } }
-    level.chunks.with({ mut f => f.compact.read(s, level, s.names.compact[0], x, z, mut lines) })
+    let got = level.chunks.with({ mut f => f.compact.read(s, level, s.names.compact[0], x, z, mut lines) })
+    got
 }
 
 fn CompactFolder.read(mut c: CompactFolder, s: Store, level: Level, names: mcstore.GameNames, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
@@ -355,10 +356,10 @@ fn Store.region_tag(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Ve
     if s.peek(Key { kind, dim, a: x.to_i64(), b: z.to_i64() }) is .Some(p) {
         return match p {
             .Tag { tag: .Compound(c), .. } => .Ok(.Some(c.clone())),
-            .Joining(list) => {
+            .Joining { gone, new } => {
                 let there = s.on_disk(dim, kind, x, z, mut lines)?
                 let old = if there is .Some(c) { entities_of(c) } else { [] }
-                .Ok(.Some(entity_chunk(x, z, with_joining(old, list))))
+                .Ok(.Some(entity_chunk(x, z, with_joining(old, gone, new))))
             },
             _ => .Ok(.None),
         }
@@ -370,7 +371,8 @@ fn Store.region_tag(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Ve
 fn Store.on_disk(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs } {
     let level: view Level = s.levels[dim.to_u64()]
     let files: view std.sync.Mutex<mcanvil.RegionStore> = if kind == .Entities { level.entities } else { level.poi }
-    let bytes = match read_bytes(files, x, z, mut lines) {
+    let found = read_bytes(files, x, z, mut lines)
+    let bytes = match found {
         .Ok(.Some(b)) => b.clone(),
         .Ok(.None) => return .Ok(.None),
         .Err(why) => {
@@ -404,11 +406,7 @@ fn Store.on_disk(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Vec<m
 /// may still be there: don't save the chunk's entities.
 pub fn Store.load_entities(s: Store, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Vec<mcnbt.Compound>, str> needs { std.sys.Fs } {
     let root = s.read_region(dim, .Entities, x, z, mut lines)?
-    let level: view Level = s.levels[dim.to_u64()]
-    let c = root ?? {
-        level.known.with({ mut k => k.no_entities.insert(mcticket.pack_chunk(x, z), 1) })
-        return .Ok([])
-    }
+    let c = root ?? return .Ok([])
     let read = mcanvil.read_entity_chunk(x, z, c, mut lines)
     if read.problems.close("EntityStorage") is .Some(line) { lines.push(line) }
     .Ok(read.entities)
@@ -452,7 +450,33 @@ fn Store.load_progress(s: Store, files: mcanvil.ProgressFiles, key: Key, id: mca
         }
     }
     let path = files.locate(id.to_string(), name, mut lines)
-    files.load(path, mcfix.Fixer.new(), mut lines)
+    let before = lines.len()
+    let found = files.load(path, mcfix.Fixer.new(), mut lines)
+    // The game goes on without it, as vanilla's does, and the next save writes over it.
+    if lost_part(lines, before) || found is .Err(_) { set_aside(path, mcanvil.path_join(s.levels[0].damaged, if key.kind == .Stats { "stats" } else { "advancements" }), mut lines) }
+    found
+}
+
+/// Keeps a file that couldn't be read or not wholly, as the next save writes over it: a copy of it, or itself under another name
+/// if the disk doesn't give what is in it.
+fn set_aside(path: str, folder: str, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    if mcanvil.fs_missing(path) || mcanvil.fs_is_dir(path) { return }
+    let kept: Result<str, str> = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => mcanvil.keep_damaged(folder, mcanvil.base_path(path), bytes.view_of()),
+        .Err(_) => {
+            let n: u64 = 1
+            while !mcanvil.fs_missing("$path.unread$n") && n < 1000 { n += 1 }
+            let to = "$path.unread$n"
+            match (try std.sys.Fs.rename(path, to)) {
+                .Ok(_) => .Ok(to),
+                .Err(e) => .Err(mcanvil.fs_exception(e, path)),
+            }
+        },
+    }
+    lines.push(match kept {
+        .Ok(place) => mcanvil.LogLine.warn("What could not be read of $path is kept as $place"),
+        .Err(why) => mcanvil.LogLine.error("No copy of $path can be kept: $why"),
+    })
 }
 
 /// Saved data of a dimension or of the `WORLD`, or none where the world starts afresh with the
@@ -465,5 +489,10 @@ pub fn Store.load_data<T: mcanvil.SavedData>(s: Store, dim: u8, id: mcanvil.Save
         return found.value
     }
     let files: view mcanvil.SavedFiles = if dim == WORLD { s.saved } else { s.levels[dim.to_u64()].saved }
-    files.read_as(id, names, mcfix.Fixer.saved(id.ns, id.path), mut lines)
+    let before = lines.len()
+    let found: Option<T> = files.read_as(id, names, mcfix.Fixer.saved(id.ns, id.path), mut lines)
+    if lost_part(lines, before) {
+        if files.file(id) is .Ok(path) { set_aside(path, mcanvil.path_join(if dim == WORLD { s.levels[0].damaged } else { s.levels[dim.to_u64()].damaged }, "data"), mut lines) }
+    }
+    found
 }

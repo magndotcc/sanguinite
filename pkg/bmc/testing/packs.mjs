@@ -127,8 +127,9 @@ const tests = {
       'data/my/worldgen/template_pool/hut.json': { fallback: 'minecraft:empty', elements: [{ weight: 1, element: { element_type: 'minecraft:single_pool_element', location: 'minecraft:igloo/top', projection: 'rigid', processors: 'minecraft:empty' } }] },
       'data/my/worldgen/structure_set/huts.json': { structures: [{ structure: 'my:hut', weight: 1 }], placement: { type: 'minecraft:random_spread', spacing: 1, separation: 0, salt: 5 } }
     }); await start(s, { type: 'normal' })
-    await s.say('forceload add 0 0'); let told
-    await until_(async () => { told = await s.say('fill 0 200 0 15 212 15 minecraft:air'); return /filled \d+ block/.test(told) }, 40000, 'a hut').catch(e => { throw new Error(`${e.message}: ${told}`) })
+    // Turned at random around its chunk's corner, a hut may stand in the next chunk: four chunks have all of the one between them.
+    await s.say('forceload add 0 0 31 31'); let told
+    await until_(async () => { told = await s.say('fill 0 200 0 31 212 31 minecraft:air'); return /filled \d+ block/.test(told) }, 40000, 'a hut').catch(e => { throw new Error(`${e.message}: ${told}`) })
     assert.equal((await s.stop()).code, 0)
   },
 
@@ -202,6 +203,26 @@ const tests = {
     pack(s.dir, 'first', { 'data/my/slot_source/second.json': range('hotbar.2'), 'data/my/slot_source/third.json': range('hotbar.1') }); await s.say('reload')
     await until_(async () => /passed.*5/.test(await count('my:third')), 5000, 'the new sources'); assert.equal(await count('my:second'), '')
     b.close(); assert.equal((await s.stop()).code, 0)
+  },
+
+  // Vanilla's enchantments change nobody's waypoint range; those of a pack may.
+  async an_enchantment_hides_from_the_locator_bar () {
+    const hide = { 'data/my/enchantment/hide.json': {
+      description: 'Hide', supported_items: '#minecraft:enchantable/armor', weight: 1, max_level: 1, min_cost: { base: 1, per_level_above_first: 0 }, max_cost: { base: 9, per_level_above_first: 0 }, anvil_cost: 1, slots: ['armor'],
+      effects: { 'minecraft:attributes': [{ id: 'my:hide', attribute: 'minecraft:waypoint_transmit_range', amount: -1, operation: 'add_multiplied_total' }] }
+    } }
+    const s = fresh('packs-hide'); pack(s.dir, 'first', hide); await start(s)
+    const [ann, ben] = [await join(s.port, 'Ann'), await join(s.port, 'Ben')]
+    // The first byte: 0 there, 1 gone, 2 elsewhere.
+    const bar = () => ann.packets.filter(p => p.state === 'play' && p.name === 'waypoint').map(p => p.payload[0]).filter(k => k !== 2)
+    await until_(async () => /passed/.test(await s.say('execute if entity Ben')), 5000, 'Ben')
+    await until_(async () => { await s.say('tp Ben ~ ~ ~1'); await s.say('execute at Ben run tp Ben ~ ~ ~0.5'); return bar().join() === '0' }, 5000, 'Ben on the bar')
+    await s.say('item replace entity Ben armor.head with leather_helmet'); await sleep(200); assert.equal(bar().join(), '0')
+    await s.say('item replace entity Ben armor.head with leather_helmet[enchantments={"my:hide":1}]'); await until_(() => bar().join() === '0,1', 3000, 'Ben to be hidden')
+    // In the hand it does nothing.
+    await s.say('item replace entity Ben armor.head with air'); await until_(() => bar().join() === '0,1,0', 3000, 'Ben again')
+    await s.say('item replace entity Ben weapon.mainhand with leather_helmet[enchantments={"my:hide":1}]'); await sleep(200); assert.equal(bar().join(), '0,1,0')
+    ann.close(); ben.close(); assert.equal((await s.stop()).code, 0)
   },
 
   async a_pack_can_be_made () {

@@ -14,7 +14,7 @@ import bisect, functools, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, explore, extras, f3read, handmade, hands, journeys, novel, realms, wild
+import battle, explore, extras, f3read, handmade, hands, journeys, looks, novel, quest, realms, seldom, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -620,7 +620,7 @@ def fight():
     for a in ("9 151 7 11 153 7", "9 151 8 9 153 14", "11 151 8 11 153 14"):  # a lane, so that knocks do not end in the sea
         con(f"fill {a} glass", 0.05)
     mark = poll()
-    con("summon zombie 10.5 151 13.5")
+    con("summon zombie 10.5 151 13.5 {CanPickUpLoot:0b}")  # with data it gets no weapon by chance: one in a hundred has a shovel or a sword
     z = wait(mark, "add", 3, type=ENTITY["zombie"])
     if not z:
         raise Missing("summon zombie shows the client no zombie")
@@ -833,8 +833,8 @@ def portals():
     same_number("after changing dimension")
 
 
-def bounce(meanwhile=None):
-    """Stops the server by its own command, starts it and joins again; `meanwhile` is called while it is down."""
+def bounce(meanwhile=None, first=None):
+    """Stops the server by its own command, starts it and joins again; `meanwhile` is called while it is down, `first` before joining."""
     global second
     if second:
         bot("quit")
@@ -850,6 +850,8 @@ def bounce(meanwhile=None):
     if meanwhile:
         meanwhile()
     print(rc("server").strip())
+    if first:
+        first()
     mark = poll()
     join()
     return mark
@@ -905,12 +907,13 @@ MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.ta
 MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
 MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end, realms.taken]
 MORE += [letters, journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.darts, journeys.blast, journeys.pair]
-MORE += [explore.maps, explore.shared, explore.treasure, explore.raid, explore.locator, explore.rules, explore.packed, explore.phantoms, explore.parrot, explore.farmer, explore.wither, explore.spawner, explore.bees, explore.windows, explore.switcher]
+MORE += [explore.maps, explore.shared, explore.treasure, explore.raid, explore.locator, explore.bar, explore.rules, explore.packed, explore.phantoms, explore.parrot, explore.farmer, explore.wither, explore.spawner, explore.bees, explore.windows, explore.switcher]
 MORE += [extras.pack, extras.siege, extras.trap, extras.ink, extras.door, extras.explorer, extras.place, extras.packaward]
 MORE += [novel.sparks, novel.eyes, novel.rods, novel.books, novel.picks, novel.carried, novel.seek, novel.creaking, novel.shriek, novel.counts]
 MORE += [handmade.signs, handmade.jigsaw, handmade.golems, handmade.earned, handmade.bred, handmade.refused, handmade.bundle, handmade.vehicles]
+MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.allay, seldom.offended, seldom.jockeys]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
+quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 
 
 def ending():
@@ -923,7 +926,7 @@ def ending():
         bad = [x.strip() for x in open(f"{D}/game-{N}/logs/latest.log", errors="replace") if re.search(r"/(ERROR|FATAL)\]", x)]
     except OSError:
         bad = ["no log"]
-    bad = [x for x in bad if not re.search(r"user properties|narrator|Realms|SoundSystem", x)]
+    bad = [x for x in bad if not re.search(r"user properties|narrator|Realms|SoundSystem|Failed to create backend Vulkan$", x)]
     check("no errors in the client's log", not bad, bad[:2])
 
 

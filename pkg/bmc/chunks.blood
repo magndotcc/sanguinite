@@ -9,6 +9,9 @@ const TICKET_STEPS: u64 = 4096
 /// Chunks put into the world, and chunks encoded, in one tick at most.
 const LOADS: u64 = 256
 const ENCODES: u64 = 128
+/// Time a tick has for new chunks, in nanoseconds. Many at once would make it late, so past this only a quarter of those that wait
+/// are taken in, and the rest in the next ticks.
+pub const CHUNK_TIME: u64 = 4_000_000
 /// The frame of a chunk that changed is made again when many blocks changed, at most once a second, or
 /// after half a minute. Until then who gets it is sent the changes after it.
 const REFRAME: i64 = 20
@@ -19,6 +22,9 @@ const MANY_CHANGES: u64 = 64
 const FRAME_KEPT: i64 = 600
 /// How often the order in which chunks are made follows the players.
 const REORDER: i64 = 10
+/// Chunks around players that are on their way at once. Vanilla has 4, which leaves the makers one here and one there:
+/// made side by side chunks share their neighbours, and that is a tenth of the work.
+const UNDER_WAY: u64 = 256
 
 /// The chunks of one world.
 pub struct ChunkService {
@@ -46,6 +52,7 @@ pub struct ChunkService {
 
 pub fn ChunkService.new(view_distance: i32, simulation_distance: i32, move source: ChunkSource) -> ChunkService {
     let tickets = mcticket.DistanceManager.new(mcticket.TicketStorage.new())
+    tickets.set_most_in_execution(UNDER_WAY)
     tickets.update_player_tickets(view_distance)
     tickets.update_simulation_distance(simulation_distance)
     ChunkService {
@@ -110,10 +117,10 @@ pub fn ChunkService.is_still(s: ChunkService) -> bool {
 
 /// Works through the tickets, then loads, drops and frames chunks.
 /// In a frozen world no ticket gets older.
-pub fn ChunkService.update(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>, runs: bool = true) {
+pub fn ChunkService.update(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>, runs: bool = true, time: u64 = u64.MAX) needs { std.sys.Clock } {
     if runs { s.purge(l.w.time) }
     s.renew_held(l.w.time)
-    s.go_on(w, mut l)
+    s.go_on(w, mut l, time)
     s.note_ticking(mut l)
 }
 
@@ -128,8 +135,9 @@ fn ChunkService.waits_for(s: ChunkService, world: LiveWorld, chunk: i64) -> bool
     world.cells.find(chunk) is .None && s.wanted.contains(chunk) && (s.source.expects(chunk) || !s.source.at_hand.is_empty()) && !s.source.refused.contains(chunk)
 }
 
-/// As `update`, but no ticket grows older and no more chunks tick than before.
-fn ChunkService.go_on(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>) {
+/// As `update`, but no ticket grows older and no more chunks tick than before. `time` as `CHUNK_TIME`.
+fn ChunkService.go_on(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>, time: u64 = u64.MAX) needs { std.sys.Clock } {
+    let until = if time == u64.MAX { time } else { std.sys.Clock.now() + time }
     for chunk in std.mem.take(mut s.framed_now) { s.framed(w, mut l.w, chunk) }
     for _ in 0..TICKET_ROUNDS {
         let more = s.tickets.run_all_updates()
@@ -146,13 +154,15 @@ fn ChunkService.go_on(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWo
     }
     let _ = s.tickets.take_unloaded()
     let _ = s.tickets.drop_unloaded()
-    for _ in 0..LOADS {
+    let share = s.source.finished.len() / 4
+    for n in 0u64..LOADS {
+        if n > share && until != u64.MAX && std.sys.Clock.now() >= until { break }
         let .Some(c) = s.source.take(w) else { break }
         // Whoever wanted it may be gone.
-        if s.wanted.contains(mcticket.pack_chunk(c.chunk.x, c.chunk.z)) { l.w.add_chunk(c) } else if c.changed { s.lay_by(w, l.w, c) }
+        if s.wanted.contains(mcticket.pack_chunk(c.chunk.x, c.chunk.z)) { l.w.add_chunk(c) } else if c.changed { s.lay_by(w, mut l.w, mcticket.pack_chunk(c.chunk.x, c.chunk.z), c) }
     }
     if l.w.time % REORDER == 0 { for chunk in s.source.coming_chunks() { s.source.hurry(w, chunk, s.distance(chunk)) } }
-    s.encode(w, mut l)
+    s.encode(w, mut l, until)
 }
 
 /// Which chunks tick, once a tick. Vanilla's `areEntitiesLoaded` changes in `PersistentEntitySectionManager.tick` only, so a
@@ -241,19 +251,38 @@ pub fn has_neighbours(world: LiveWorld, chunk: i64) -> bool {
     world.cells.all[i].around == 9
 }
 
+/// How many of the waiting chunks could be settled now, which is what takes the time.
+priv fn ChunkService.settling(s: ChunkService, world: LiveWorld) -> u64 {
+    let n: u64 = 0
+    for k in 0..s.waiting.len() {
+        let .Some(chunk) = s.waiting.get(k) else { break }
+        if world.cells.find(chunk) is .Some(i) && !world.cells.all[i].settled && world.cells.all[i].around == 9 { n += 1 }
+    }
+    n
+}
+
 /// Hands chunks to the workers: new ones first, then those that changed.
-priv fn ChunkService.encode(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>) {
+priv fn ChunkService.encode(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>, until: u64) needs { std.sys.Clock } {
     let left = ENCODES
+    let share = if until == u64.MAX { 0 } else { s.settling(l.w) / 4 }
     for _ in 0..s.waiting.len() {
         if left == 0 { return }
         let .Some(chunk) = s.waiting.pop_front() else { break }
         let ticks = s.tickets.holder_status(chunk) is .BlockTicking | .EntityTicking
         if !ticks || s.flying.contains(chunk) || s.ready.contains(chunk) { continue }
         let .Some(i) = l.w.cells.find(chunk) else {
-            if s.wanted.contains(chunk) { s.waiting.push_back(chunk) }
+            if s.wanted.contains(chunk) {
+                s.waiting.push_back(chunk)
+                s.give_up(chunk)
+            }
             continue
         }
         if !has_neighbours(l.w, chunk) {
+            s.waiting.push_back(chunk)
+            s.give_up(chunk)
+            continue
+        }
+        if until != u64.MAX && !l.w.cells.all[i].settled && ENCODES - left > share && std.sys.Clock.now() >= until {
             s.waiting.push_back(chunk)
             continue
         }
@@ -278,6 +307,12 @@ priv fn ChunkService.encode(mut s: ChunkService, w: Wires, mut l: mcblock.Level<
         if !s.frame(w, mut l.w, i) { return }
         left -= 1
     }
+}
+
+/// A chunk beside one that cannot be made never ticks. Vanilla stops with an error then; here the rest goes on, so the
+/// chunk gives back its place among the four that may owe an answer (see `framed`). Otherwise no player got any more.
+priv fn ChunkService.give_up(mut s: ChunkService, chunk: i64) {
+    if s.source.hindered(chunk) && s.tickets.holder_status(chunk) is .EntityTicking { let _ = s.tickets.entity_ticking_ready(chunk) }
 }
 
 /// Has the net thread drop the frame of the chunk at place `i`, if it has one; the chunk goes on as before.
@@ -347,11 +382,18 @@ priv fn ChunkService.changed(mut s: ChunkService, w: Wires, mut world: LiveWorld
 priv fn ChunkService.unload(mut s: ChunkService, w: Wires, mut world: LiveWorld, chunk: i64) {
     let saved = w.saves() && world.plan.unload(chunk) is .Drop
     let _ = s.simulated.remove(chunk)
-    if move world.remove_chunk(chunk) is .Some(c) { if !saved { s.lay_by(w, world, c) } }
+    if move world.remove_chunk(chunk) is .Some(c) { if !saved { s.lay_by(w, mut world, chunk, c) } }
 }
 
 /// Saves a chunk nobody needs, or keeps it while nothing is saved.
-priv fn ChunkService.lay_by(mut s: ChunkService, w: Wires, world: LiveWorld, move c: Arrived) {
+priv fn ChunkService.lay_by(mut s: ChunkService, w: Wires, mut world: LiveWorld, chunk: i64, move c: Arrived) {
+    let c = c
+    c.rest.entities = world.life.without_ahead(chunk, std.mem.take(mut c.rest.entities))
+    if w.saves() && !world.plan.off && world.moves.tied.contains(chunk) {
+        // With those who moved items in it, at the end of this tick.
+        world.moves.leaving.push(Leaving { chunk, what: c })
+        return
+    }
     if w.saves() && !world.plan.off && world.work.data is .Some(d) { w.put_arrived(s.source.dim, c, d.view(), world.time) } else { s.source.put_back(c) }
 }
 

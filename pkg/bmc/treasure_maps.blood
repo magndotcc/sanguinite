@@ -15,6 +15,17 @@ pub struct Chart {
     open: Vec<Claim> = []
     /// They are not saved yet.
     dirty: bool = false
+    /// What structures are called, by their numbers. Empty until a generator is there.
+    names: Vec<str> = []
+    /// Searches for the workers, see chart_work.blood; maps they draw, and whether they have them.
+    asks: Vec<Quest> = []
+    next_ask: u32 = 0
+    drawings: Vec<(i32, bool)> = []
+    /// Whether there are workers.
+    helped: bool = false
+    /// Loot is rolled only to see what it asks for, and whether it asked for something not known yet.
+    probing: bool = false
+    missing: bool = false
 }
 
 /// A map that a loot table made.
@@ -95,7 +106,26 @@ fn Chart.take(mut c: Chart, d: mcdata.Dataset) -> Option<Finder> {
     if move std.mem.replace(mut c.finder, .None) is .Some(f) { return .Some(f.take()) }
     let .Some(files) = held_in(c.files) else { return .None }
     let made: Result<Finder, SetupFailed> = try Finder.open(files, d)
-    match move made { .Ok(f) => .Some(f), .Err(_) => .None }
+    match move made {
+        .Ok(f) => {
+            if f.maker.library is .Some(l) { c.learn(l) }
+            .Some(f)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Takes in how the structures are numbered.
+pub fn Chart.learn(mut c: Chart, l: mcstruct.Library) {
+    c.names.clear()
+    for k in 0..l.structures.len() { c.names.push(l.names[l.structures[k].name.to_u64()].clone()) }
+}
+
+fn Chart.name_of(c: Chart, structure: u32) -> str { if structure.to_u64() < c.names.len() { c.names[structure.to_u64()].clone() } else { "" } }
+
+fn Chart.number_of(c: Chart, name: str) -> Option<u32> {
+    for k in 0..c.names.len() { if c.names[k] == name { return .Some(k.to_u32()) } }
+    .None
 }
 
 fn Chart.keep(mut c: Chart, move f: Finder) {
@@ -104,31 +134,34 @@ fn Chart.keep(mut c: Chart, move f: Finder) {
 }
 
 /// The starts the level at hand knows, for a search that passes by those a map leads to.
-struct KnownHere {
+pub struct KnownHere {
     /// The loaded chunks with their starts and how often each is referenced.
     chunks: mcticket.LongMap<u32>
     starts: Vec<Vec<(u32, i32)>>
     claims: Vec<(i32, i32, u32)>
+    /// Starts that saved chunks lack.
+    absent: Vec<(i32, i32, u32)>
 }
 
 impl mcstruct.StartsKnown for KnownHere {
     fn known_start(k: KnownHere, x: i32, z: i32, structure: u32) -> mcstruct.KnownStart {
         for c in k.claims { if c.0 == x && c.1 == z && c.2 == structure { return .Present(1) } }
+        for c in k.absent { if c.0 == x && c.1 == z && c.2 == structure { return .Absent } }
         let .Some(at) = k.chunks.get_cloned(mcticket.pack_chunk(x, z)) else { return .Unknown }
         for (s, n) in k.starts[at.to_u64()] { if s == structure { return .Present(n) } }
         .Absent
     }
 }
 
-fn Chart.known_starts(c: Chart, w: LiveWorld, l: mcstruct.Library, dim: u8) -> KnownHere {
-    let k = KnownHere { chunks: mcticket.LongMap.new(1024), starts: [], claims: [] }
+fn Chart.known_starts(c: Chart, w: LiveWorld, dim: u8) -> KnownHere {
+    let k = KnownHere { chunks: mcticket.LongMap.new(1024), starts: [], claims: [], absent: [] }
     for i in 0..w.cells.all.len() {
         let list: Vec<(u32, i32)> = []
         for s in 0..w.cells.all[i].built.starts.len() { list.push((w.cells.all[i].built.starts[s].structure, w.cells.all[i].built.starts[s].references)) }
         k.chunks.insert(w.cells.all[i].key, i.to_u32())
         k.starts.push(list)
     }
-    for x in c.claims { if x.dim == dim && l.find_structure(x.name) is .Some(i) { k.claims.push((x.x, x.z, i)) } }
+    for x in c.claims { if x.dim == dim && c.number_of(x.name) is .Some(i) { k.claims.push((x.x, x.z, i)) } }
     k
 }
 
@@ -151,38 +184,53 @@ fn Chart.find(mut c: Chart, w: LiveWorld, d: mcdata.Dataset, destination: str, r
     // Written tables may leave the namespace out.
     let id = if bare.contains(":") { bare } else { "minecraft:${bare}" }
     let wanted = names_behind(d, "minecraft:worldgen/structure", id, destination.starts_with("#"))
-    let .Some(taken) = c.take(d) else { return .None }
-    let f = move taken
+    if c.names.is_empty() {
+        // Taking the finder out tells the names.
+        let .Some(f) = c.take(d) else { return .None }
+        c.keep(move f)
+    }
+    let ids: Vec<u32> = []
+    for name in wanted { if c.number_of(name) is .Some(i) { ids.push(i) } }
+    if ids.is_empty() { return .None }
     let dim = w.number()
-    let found: Result<Option<(mcstruct.FoundStructure, str)>, mcgen.Thrown> = try { c.search(w, mut f, dim, wanted, w.work.loot_at, radius, skip_known)? }
-    c.keep(move f)
-    let .Ok(.Some(there)) = found else { return .None }
-    let at = there.0
-    if skip_known { c.claim(Claim { dim, x: at.chunk_x, z: at.chunk_z, name: there.1.clone() }) }
+    let from = w.work.loot_at
+    if c.probing {
+        c.foresee(w, dim, from, destination, ids, radius, skip_known)
+        return .None
+    }
+    // `claimStructureAt`: a map found in one of the wanted structures does not lead back to it.
+    if skip_known && c.start_here(w, dim, ids, from) is .Some(here) { c.claim(here) }
+    let found = c.answer(w, dim, from, destination, radius, skip_known) ?? c.search_now(w, d, dim, ids, from, radius, skip_known)
+    let .Some(at) = found else { return .None }
+    if skip_known { c.claim(Claim { dim, x: at.chunk_x, z: at.chunk_z, name: c.name_of(at.structure) }) }
     let number = c.last.wrapping_add(1)
     c.last = number
     c.found.push(Treasure { id: number, dim, x: at.x, z: at.z, zoom })
     .Some(mcitem.TreasureMap { map: number, x: at.x, z: at.z })
 }
 
-priv fn Chart.search(mut c: Chart, w: LiveWorld, mut f: Finder, dim: u8, wanted: [str], from: mcblock.Pos, radius: i32, skip_known: bool) -> Option<(mcstruct.FoundStructure, str)> fails { mcgen.Thrown } {
-    let .Some(l) = held_in(f.maker.library) else { return .None }
-    let ids: Vec<u32> = []
-    for name in wanted { if l.find_structure(name) is .Some(i) { ids.push(i) } }
-    if ids.is_empty() { return .None }
-    if skip_known { c.claim_here(w, l, dim, ids, from) }
-    let world: view mcchunk.World = f.maker.worlds[dim.to_u64()]
-    let .Some(sites) = held_in(world.sites) else { return .None }
-    let known = c.known_starts(w, l, dim)
-    let found = mcstruct.find_nearest(l, world.gen, sites, mut f.worker, known, ids, from.x, from.y, from.z, std.num.clamp(radius, 0, 100), skip_known)?
-    if found is .Some(at) { .Some((at, name_of_structure(l, at.structure))) } else { .None }
+/// The search on this thread.
+priv fn Chart.search_now(mut c: Chart, w: LiveWorld, d: mcdata.Dataset, dim: u8, ids: [u32], from: mcblock.Pos, radius: i32, skip_known: bool) -> Option<mcstruct.FoundStructure> {
+    let .Some(taken) = c.take(d) else { return .None }
+    let f = move taken
+    let known = c.known_starts(w, dim)
+    let found: Result<Option<mcstruct.FoundStructure>, mcgen.Thrown> = try { f.search(dim, known, ids, from, radius, skip_known)? }
+    c.keep(move f)
+    match found { .Ok(at) => at, .Err(_) => .None }
 }
 
-/// `claimStructureAt`: a map found in one of the wanted structures does not lead back to it.
-priv fn Chart.claim_here(mut c: Chart, w: LiveWorld, l: mcstruct.Library, dim: u8, ids: [u32], p: mcblock.Pos) {
-    let .Some(refs) = w.structures_near(p.x, p.z) else { return }
-    let .Some(s) = mcstruct.structure_at(w, refs, ids, p.x, p.y, p.z) else { return }
-    if s.references == 0 { c.claim(Claim { dim, x: s.chunk_x, z: s.chunk_z, name: name_of_structure(l, s.structure) }) }
+priv fn Finder.search(mut f: Finder, dim: u8, known: KnownHere, ids: [u32], from: mcblock.Pos, radius: i32, skip_known: bool) -> Option<mcstruct.FoundStructure> fails { mcgen.Thrown } {
+    let .Some(l) = held_in(f.maker.library) else { return .None }
+    let world: view mcchunk.World = f.maker.worlds[dim.to_u64()]
+    let .Some(sites) = held_in(world.sites) else { return .None }
+    mcstruct.find_nearest(l, world.gen, sites, mut f.worker, known, ids, from.x, from.y, from.z, std.num.clamp(radius, 0, 100), skip_known)?
+}
+
+/// The start of one of these structures that a place lies in, if no map leads there.
+fn Chart.start_here(c: Chart, w: LiveWorld, dim: u8, ids: [u32], p: mcblock.Pos) -> Option<Claim> {
+    let refs = w.structures_near(p.x, p.z)?
+    let s = mcstruct.structure_at(w, refs, ids, p.x, p.y, p.z)?
+    if s.references == 0 { .Some(Claim { dim, x: s.chunk_x, z: s.chunk_z, name: c.name_of(s.structure) }) } else { .None }
 }
 
 /// `StructureManager.addReference`. `Game.settle_claims` notes it in the chunk.
@@ -201,8 +249,6 @@ fn LiveWorld.note_claim(mut w: LiveWorld, c: Claim) -> bool {
     true
 }
 
-fn name_of_structure(l: mcstruct.Library, structure: u32) -> str { l.names[l.structures[structure.to_u64()].name.to_u64()].clone() }
-
 /// Counts one more reference to a start in a chunk's saved `structures`. While the server runs `Chart.claims` tells of it.
 fn add_reference(mut saved: mcnbt.Compound, name: str) {
     let .Some(all) = saved.get_compound("starts") else { return }
@@ -214,14 +260,14 @@ fn add_reference(mut saved: mcnbt.Compound, name: str) {
     saved.put_compound("starts", starts)
 }
 
-/// Takes in the maps that loot tables made since the last time, drawn as `renderBiomePreviewMap` does. Before any
+/// Takes in the maps that loot tables made since the last time, to be drawn as `renderBiomePreviewMap` does. Before any
 /// other map is made: their numbers are given out already.
 fn Game.collect_maps(mut g: Game) {
     let made = std.mem.take(mut g.level.w.work.chart.found)
     for t in made {
         let m = mcmap.Map.fresh(DIMENSIONS[t.dim.to_u64()], t.x.to_f64(), t.z.to_f64(), std.num.clamp(t.zoom, 0, 4).to_i8(), true, true)
-        g.draw_shores(t.dim, mut m)
-        let _ = g.maps.all.add(m)
+        let id = g.maps.all.add(m)
+        g.plan_shores(id)
     }
     g.level.w.work.chart.last = g.maps.all.index().last
 }
@@ -238,29 +284,9 @@ fn Game.settle_claims(mut g: Game) {
             g.level.w.work.chart.dirty = true
             continue
         }
-        let _ = g.chunks.tickets.add_ticket(mcticket.pack_chunk(c.x, c.z), search_ticket())
+        g.chunks.ticket(mcticket.pack_chunk(c.x, c.z), search_ticket(), g.time)
         left.push(c.clone())
     }
     let _ = g.visit(old)
     g.level.w.work.chart.open = left
-}
-
-priv fn Game.draw_shores(mut g: Game, dim: u8, mut m: mcmap.Map) {
-    let .Some(taken) = g.level.w.work.chart.take(g.data) else { return }
-    let f = move taken
-    // The closure below changes it while the generator is looked at.
-    let worker = std.mem.replace(mut f.worker, mcstruct.StartWorker.new())
-    let gen: view mcgen.WorldGen = f.maker.worlds[dim.to_u64()].gen
-    let wet: Vec<bool> = Vec.filled(gen.biomes.names.len(), false)
-    for name in names_behind(g.data, "minecraft:worldgen/biome", "minecraft:water_on_map_outlines", true) {
-        for b in 0..gen.biomes.names.len() { if gen.biomes.names[b] == name { wet[b] = true } }
-    }
-    let y = gen.settings.sea_level
-    let seed = mcgen.biome_zoom_seed(g.rules.seed.cast_unsigned())
-    m.preview(g.sines, { x, z =>
-        let q = nearest_quart(seed, mcblock.Pos { x, y, z })
-        let b: Result<u16, mcgen.Thrown> = try worker.biome(gen, q[0], q[1], q[2])
-        b is .Ok(n) && wet[n.to_u64()]
-    })
-    g.level.w.work.chart.keep(move f)
 }

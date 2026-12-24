@@ -9,7 +9,8 @@ players, and compares what everybody is told, the chat, and the world afterwards
       --show 5              so many differences of each command
       --at-once 7           so many servers side by side
       --talk                what the setup says
-      --off                 leaves out every tenth command: each scene has to notice, or the comparison is blind
+      --slow                for a server built without optimisation: no watchdog
+      --off                 leaves out every tenth command, whose answers are expected all the same: each scene has to notice, or the comparison is blind
 
 Each scene has a server of its own, a flat world with nothing in it but what the recording had, the same functions, and
 four players with the recorded levels. Time stands still, as in the recording, unless a command changes that.
@@ -45,6 +46,9 @@ They hold Mojang's texts and stay out of this repository, in `~/.cache/bmc-ref/f
     LIVE=1 SCENES=12 ONLY="scores teams data execute functions players blocks server chat show area gear items gaps" python3 gen_scenes.py SCENES 5
     LIVE=1 ./run.sh CommandOps LOGS SCENES/*.txt
     node tools/bot/replay/prepare.mjs SCENES LOGS blocks.json OUT.json.gz     # blocks.json: vanilla's report
+
+Every single form of `data`, `clone`, `execute store`, `gamerule` and others has recordings of its own, `live-forms.json.gz`: made the same way with
+`LIVE=1 python3 gen_forms.py SCENES`, and played with `REPLAY_SCENES=.../live-forms.json.gz tools/bot/replay/run.sh FOLDER`.
 
 Not in them, since a server cannot be told to do it: other permission levels for the console, commands by command
 blocks, blocks and rules set behind the game's back, the clock of `/schedule`, and game tests. `pkg/mcexec` compares those.

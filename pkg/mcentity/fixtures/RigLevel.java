@@ -366,7 +366,16 @@ public class RigLevel extends FakeLevel {
             ParticleOptions small, ParticleOptions large, net.minecraft.util.random.WeightedList<net.minecraft.core.particles.ExplosionParticleInfo> blocks, net.minecraft.core.Holder<SoundEvent> sound) {
         event("X " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + Float.floatToRawIntBits(radius) + " " + (fire ? 1 : 0) + " " + interaction.ordinal());
     }
-    @Override public <T extends ParticleOptions> int sendParticles(T p, double x, double y, double z, int n, double a, double b, double c, double s) { return 0; }
+    /** With TOLD=1: every packet of particles, whoever is near enough to get it. */
+    @Override public <T extends ParticleOptions> int sendParticles(T p, boolean far, boolean always, double x, double y, double z, int n, double a, double b, double c, double u, double v, double w,
+            net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket.RandomizationType how) {
+        if (Rig.told == null) return 0;
+        int of = p instanceof net.minecraft.core.particles.BlockParticleOption q ? Block.getId(q.getState())
+            : p instanceof net.minecraft.core.particles.ItemParticleOption q ? net.minecraft.core.registries.BuiltInRegistries.ITEM.getId(q.getItem().item().value()) : -1;
+        Rig.told.println("s " + net.minecraft.core.registries.BuiltInRegistries.PARTICLE_TYPE.getId(p.getType()) + " " + of + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + n
+            + " " + Rig.f((float) a) + " " + Rig.f((float) b) + " " + Rig.f((float) c) + " " + Rig.f((float) u) + " " + Rig.f((float) v) + " " + Rig.f((float) w) + " " + how.ordinal());
+        return 0;
+    }
     @Override public void globalLevelEvent(int type, BlockPos p, int data) { levelEvent(null, type, p, data); }
     @Override public void levelEvent(Entity source, int type, BlockPos pos, int data) { event("L " + type + " " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + data); }
     @Override public void updateNeighborsAt(BlockPos pos, Block source) {}

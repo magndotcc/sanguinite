@@ -22,6 +22,8 @@ public class UseLevel extends RigLevel {
     static UseLevel live;
     /** Where the nearest stronghold is, or nowhere. */
     public BlockPos stronghold;
+    /** A block under spawn protection. */
+    static BlockPos guarded;
     /** A block nobody may touch. */
     public BlockPos shielded;
 
@@ -44,14 +46,15 @@ public class UseLevel extends RigLevel {
         @Override public int addRecipes(Collection<net.minecraft.world.item.crafting.RecipeHolder<?>> all, ServerPlayer p) { for (var r : all) log("Y " + r.id().identifier()); return all.size(); }
     }
 
-    public static UseLevel create() throws Exception {
+    public static UseLevel create() throws Exception { return create(UseLevel.class, Chunks.class); }
+    static UseLevel create(Class<? extends UseLevel> what, Class<? extends Chunks> how) throws Exception {
         RigLevel from = RigLevel.create();
-        UseLevel to = (UseLevel) allocate2(UseLevel.class);
+        UseLevel to = (UseLevel) allocate2(what);
         copy(RigLevel.class, from, to);
         live = to;
         Server.LEVEL = to;
         put(net.minecraft.server.MinecraftServer.class, "levels", SERVER, new LinkedHashMap<>(Map.of(Level.OVERWORLD, to)));
-        Chunks source = (Chunks) allocate2(Chunks.class);
+        Chunks source = (Chunks) allocate2(how);
         copy(FakeChunkSource.class, get(FakeLevel.class, "source", from), source);
         source.ourLevel = to;
         put(ServerChunkCache.class, "level", source, to);
@@ -167,7 +170,7 @@ public class UseLevel extends RigLevel {
     }
 
     public static class Chunks extends FakeChunkSource {
-        private Chunks() { super(); }
+        protected Chunks() { super(); }
         @Override public void sendToTrackingPlayersAndSelf(Entity e, Packet<? super ClientGamePacketListener> p) { sent(id(e), p); }
         @Override public void sendToTrackingPlayers(Entity e, Packet<? super ClientGamePacketListener> p) { sent(id(e), p); }
     }
@@ -275,6 +278,7 @@ public class UseLevel extends RigLevel {
         super.clear(seed);
         stronghold = null;
         shielded = null;
+        guarded = null;
         op(false);
         Dusty.strokes = 0;
     }

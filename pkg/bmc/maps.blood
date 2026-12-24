@@ -12,12 +12,16 @@ pub struct MapRoom {
     crowd: Crowd
     /// By item: whether it is a `MapItem`.
     kinds: Vec<bool>
+    /// The number of the compass, 0 for none.
+    compass: i32
     /// Framed maps that are not loaded.
     wanted: Vec<i32>
     /// The items of `map_invisibility_equipment`.
     hiding: Vec<i32>
     /// Maps that are not loaded whose files were asked for: they are on their way, or there are none.
     asked: std.SecureMap<i32, bool>
+    /// Maps that crafters wait for, and since which tick.
+    crafters: Vec<(i32, u64)>
 }
 
 /// Who may be on maps, looked up once a tick.
@@ -77,15 +81,20 @@ fn hiding_items(d: mcdata.Dataset) -> Vec<i32> {
 pub fn MapRoom.new(d: mcdata.Dataset) -> MapRoom fails { SetupFailed } {
     MapRoom {
         all: mcmap.Maps.new(mcanvil.MapIndexData {}), colors: mcmap.Palette.load(d), crowd: Crowd { all: [], tick: 0, item: 0 },
-        kinds: map_items(d)?, wanted: [], hiding: hiding_items(d), asked: std.SecureMap.with_key(still_key()),
+        kinds: map_items(d)?, compass: (mcdata.item_find(d, "minecraft:compass") ?? 0).to_i32(), wanted: [], hiding: hiding_items(d), asked: std.SecureMap.with_key(still_key()), crafters: [],
     }
 }
 
-/// The land of the level at hand. Vanilla loads the chunks around a map's holder that are not there; here they stay
-/// as they were on the map until the holder comes nearer.
+/// The land of the level at hand. Vanilla waits for the chunks around a map's holder that are not there; here they are
+/// asked for, and drawn when the scan comes by again, up to sixteen ticks after they are there.
 impl mcmap.MapLand for LiveWorld {
     fn enter(mut w: LiveWorld, chunk_x: i32, chunk_z: i32) -> bool {
-        let .Some(i) = w.cells.find(mcticket.pack_chunk(chunk_x, chunk_z)) else { return false }
+        let key = mcticket.pack_chunk(chunk_x, chunk_z)
+        let .Some(i) = w.cells.find(key) else {
+            w.map_chunks.insert(key, w.time)
+            return false
+        }
+        if !w.map_chunks.is_empty() && w.map_chunks.contains(key) { w.map_chunks.insert(key, w.time) }
         w.map_cell = i
         true
     }
@@ -137,6 +146,8 @@ fn Game.take_map(mut g: Game, id: i32, move m: mcmap.Map) {
 fn Game.tick_maps(mut g: Game, w: Wires) {
     g.collect_maps()
     g.settle_claims()
+    g.foresee_trades()
+    g.send_chart_work(w)
     for id in std.mem.take(mut g.maps.wanted) { let _ = g.maps.has(w, id) }
     let any: bool = false
     for p in g.players { for c in p.items.cells { any = any || is_map_item(c, g.maps.kinds) } }
@@ -165,6 +176,19 @@ fn Game.tick_maps(mut g: Game, w: Wires) {
 }
 
 fn is_map_item(s: mcslot.ItemStack, kinds: [bool]) -> bool { !s.is_empty() && s.item_id >= 0 && s.item_id.to_u64() < kinds.len() && kinds[s.item_id.to_u64()] }
+
+/// How long the chunks a map asked for stay when it asks no more: a scan comes by every sixteen ticks.
+const MAP_CHUNKS_KEPT: i64 = 20
+
+/// `getChunk` of `MapItem.update`: keeps the chunks that maps in the level at hand draw. Before its chunks are updated.
+fn Game.keep_map_chunks(mut g: Game) {
+    if g.level.w.map_chunks.is_empty() { return }
+    for key in g.level.w.map_chunks.keys_order() {
+        let asked = g.level.w.map_chunks.get_cloned(key) ?? 0
+        // The time may be set back, too.
+        if (g.time - asked).abs() > MAP_CHUNKS_KEPT { let _ = g.level.w.map_chunks.remove(key) } else { g.chunks.ticket(key, mcticket.Ticket.new(.Unknown, 33), g.time) }
+    }
+}
 
 /// The number of a filled map.
 fn map_in(s: mcslot.ItemStack, kinds: [bool]) -> Option<i32> {
@@ -229,6 +253,18 @@ fn Game.show_framed_map(mut g: Game, who: mcentity.Handle, i: u64) {
     }
 }
 
+/// `ItemFrame.kill`: the map in a frame that is taken away loses its mark.
+fn Game.unframe(mut g: Game, i: u64) {
+    let key = g.level.w.life.es.cold[i].simple.stack
+    let kind = g.level.w.life.es.hot[i].type_id
+    if key.empty() || !(kind == mcentity.TYPE_ITEM_FRAME || kind == mcentity.TYPE_GLOW_ITEM_FRAME) { return }
+    let .Some(id) = mcitem.map_id_of(g.level.w.life.stack(key)) else { return }
+    let .Some(k) = g.level.w.life.objects.find(g.level.w.life.es.at(i)) else { return }
+    let at = g.level.w.life.objects.list[k].decor.at
+    let entity = g.level.w.life.es.hot[i].entity_id
+    g.maps.all.with(id, { mut m => m.leave_frame(mcmap.Pos { x: at.0, y: at.1, z: at.2 }, entity) })
+}
+
 fn show_framed_to(mut all: mcmap.Maps, crowd: Crowd, mut p: Player, id: i32, frame: mcmap.FrameSeen, marks: [mcmap.ItemMark], time: i64) {
     all.with(id, { mut m => m.tick(crowd, id, p.entity, p.profile.name, .Some(frame), marks, time) })
     tell_map(mut all, mut p, id)
@@ -286,13 +322,57 @@ fn Game.save_maps(mut g: Game, w: Wires) {
 
 // ---------------------------------------------------------------- cartography tables and crafting
 
+/// The scale of the map in a crafter's grid, for `CraftInput.map_scale`.
+fn MapRoom.scale_in(r: MapRoom, input: mcitem.CraftInput) -> i32 {
+    let at = input.map_at() ?? return -1
+    let id = mcitem.map_id_of(input.stacks[at]) ?? return -1
+    match r.all.get(id) { .Some(m) => m.scale.to_i32(), .None => -1 }
+}
+
+/// How many ticks a crafter waits for a map's file. After that the map counts as one that is not there.
+const MAP_WAITS: u64 = 40
+
+/// Whether a crafter has to wait until the map in it is read from the disk, which vanilla does on the spot. It then tries
+/// again in the next tick.
+fn Game.crafter_waits(mut g: Game, p: mcblock.Pos, input: mcitem.CraftInput) -> bool {
+    let at = input.map_at() ?? return false
+    let id = mcitem.map_id_of(input.stacks[at]) ?? return false
+    // Numbers that were never given out have no file.
+    if id < 0 || id > g.maps.all.index().last || g.maps.all.has(id) { return false }
+    let now = g.ticks
+    // Who asks again after a while starts anew.
+    g.maps.crafters.retain({ c => now < c.1 + MAP_WAITS * 2 })
+    let since: Option<u64> = .None
+    for c in g.maps.crafters { if c.0 == id { since = .Some(c.1) } }
+    if since is .None {
+        if g.maps.crafters.len() >= MOST_ASKED { return false }
+        g.maps.crafters.push((id, now))
+    }
+    if now >= (since ?? now) + MAP_WAITS { return false }
+    if g.maps.wanted.len() < MOST_ASKED && !g.maps.wanted.contains(id) { g.maps.wanted.push(id) }
+    mcblock.World.schedule_block(mut g.level.w, p, g.level.b.block(mcblock.at(g.level, p)), 1, 0)
+    true
+}
+
+/// `MapItem.onCraftedPostProcess` for what a crafter made.
+fn Game.finish_map(mut g: Game, mut s: mcslot.ItemStack) {
+    if mcitem.component_patch_state(s, mcitem.C_MAP_POST_PROCESSING) != 1 { return }
+    let lock = mcitem.component_of(s, mcitem.C_MAP_POST_PROCESSING) is .Some(.MapPostProcessing(.Lock))
+    mcitem.unset_component(mut s, mcitem.C_MAP_POST_PROCESSING)
+    let from = mcitem.map_id_of(s) ?? return
+    g.collect_maps()
+    let made = g.maps.all.remake(from, lock)
+    g.level.w.work.chart.last = g.maps.all.index().last
+    if made is .Some(to) { mcitem.set_component(mut s, mcitem.C_MAP_ID, .MapId(to)) }
+}
+
 /// Menus know every map by its number, in one byte each. With more maps than this they make none.
 const MOST_IN_MENUS: i32 = 4_000_000
 
 /// Tells a menu that makes maps of maps what it has to know: how many there are, and of those at hand the scale and
 /// whether they are locked. Neither ever changes.
 fn Game.show_maps(mut g: Game, i: u64) {
-    if !(g.players[i].menu.kind is .Cartography | .Crafting) { return }
+    if !(g.players[i].menu.kind is .Cartography | .Crafting | .Crafter) { return }
     g.collect_maps()
     let last = g.maps.all.index().last
     if last < 0 || last >= MOST_IN_MENUS { return }
@@ -302,7 +382,7 @@ fn Game.show_maps(mut g: Game, i: u64) {
 fn show_maps_to(r: MapRoom, mut p: Player, count: u64) {
     if p.menu.maps.len() > count { p.menu.maps.truncate(count) }
     while p.menu.maps.len() < count { p.menu.maps.push(0) }
-    for k in 0..p.menu.own.len() { show_map_to(r, mut p.menu.maps, map_in(p.menu.own[k], r.kinds)) }
+    for k in 0..p.menu.own.len() { show_map_to(r, mut p.menu.maps, mcitem.map_id_of(p.menu.own[k])) }
     for k in 0..p.items.cells.len() { show_map_to(r, mut p.menu.maps, map_in(p.items.cells[k], r.kinds)) }
     let held = map_in(p.menu.carried, r.kinds)
     show_map_to(r, mut p.menu.maps, held)

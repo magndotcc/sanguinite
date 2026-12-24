@@ -198,21 +198,6 @@ public final class Facts {
         }
         o.append("]\n");
         array(o, "FACT_INSTRUMENT", "Note block instrument ordinal of each block", "u8", ins);
-        int[] snd = new int[blocks];
-        List<String> places = new ArrayList<>();
-        Rig.SimLevel quiet = Rig.level(new Rig.Env(), 1L);
-        for (int i = 0; i < blocks; i++) {
-            var t = BuiltInRegistries.BLOCK.byId(i).defaultBlockState().getSounds(quiet);
-            String k = t.placeSound().map(x -> x.value().location().getPath()).orElse("") + "\", " + t.volume() + "f32, " + t.pitch() + "f32";
-            if (!places.contains(k)) {
-                places.add(k);
-            }
-            snd[i] = places.indexOf(k);
-        }
-        array(o, "FACT_PLACE", "Row of `PLACE_SOUNDS` for each block", "u8", snd);
-        o.append("/// Placing sounds: name, volume and pitch of the sound type.\npub const PLACE_SOUNDS: [(str, f32, f32); ").append(places.size()).append("] = [\n");
-        places.forEach(k -> o.append("    (\"").append(k).append("),\n"));
-        o.append("]\n");
         array(o, "FACT_KIND", "Behaviour kind of each block", "u16", kind);
         array(o, "FACT_STAGE", "Copper stage of each block plus one, 0 for blocks that do not age", "u8", stage);
         array(o, "FACT_SET", "One-based block set of each block, or a fence gate's wood", "u8", set);

@@ -9,6 +9,8 @@ priv struct OpenRegion {
     z: i32,
     /// When it was last used, by the store's own count.
     used: u64,
+    /// And when it was opened.
+    opened: u64,
     /// Whether there is such a file. If not, `file` is blank.
     there: bool,
     file: RegionFile,
@@ -50,12 +52,13 @@ priv fn RegionStore.region(mut s: RegionStore, x: i32, z: i32, create: bool, mut
             if create && !s.open[i].there {
                 s.open[i].file = s.open_file(x, z, mut lines)?
                 s.open[i].there = true
+                s.open[i].opened = s.count
             }
             return i
         }
     }
     let path = path_join(s.folder, region_file_name(x, z))
-    let there = create || fs_is_file(path)
+    let there = create || !fs_missing(path)
     let file = if there { s.open_file(x, z, mut lines)? } else { blank_region(path, s.folder) }
     if s.open.len() >= OPEN_REGIONS {
         let oldest: u64 = 0
@@ -66,7 +69,7 @@ priv fn RegionStore.region(mut s: RegionStore, x: i32, z: i32, create: bool, mut
         s.open.swap(oldest, s.open.len() - 1)
         s.open.truncate(s.open.len() - 1)
     }
-    s.open.push(OpenRegion { x: rx, z: rz, used: s.count, there, file })
+    s.open.push(OpenRegion { x: rx, z: rz, used: s.count, opened: s.count, there, file })
     s.open.len() - 1
 }
 
@@ -151,7 +154,32 @@ pub fn RegionStore.write_packed(mut s: RegionStore, x: i32, z: i32, packed: Vec<
 /// Saves chunks and takes out those without bytes, and gives for each why that failed, or none.
 /// Those of one region wait for the disk together: see [`RegionFile.write_chunks`].
 pub fn RegionStore.write_many(mut s: RegionStore, batch: Vec<ChunkBytes>, now: i32, mut lines: Vec<LogLine>) -> Vec<Option<ChunkError>> needs { std.sys.Fs } {
-    let out: Vec<Option<ChunkError>> = Vec.filled(batch.len(), .None)
+    let p = s.place_many(batch, mut lines)
+    s.finish_many(batch, mut p, now)
+    p.failed
+}
+
+/// Chunks whose bytes are in their files, which don't lead to them yet.
+pub struct PlacedMany {
+    /// Why some couldn't be written, for each of the batch.
+    pub failed: Vec<Option<ChunkError>>
+    regions: Vec<PlacedHere>
+}
+
+struct PlacedHere {
+    /// Which opening of which file they are in.
+    x: i32
+    z: i32
+    opened: u64
+    /// Of the batch.
+    here: Vec<u64>
+    placed: Vec<InFile>
+}
+
+/// The first half of `write_many`, and the one a full or a read-only disk refuses. Follow it with `finish_many` or
+/// `forget_many`; others may use the store in between, but not write the same chunks.
+pub fn RegionStore.place_many(mut s: RegionStore, batch: Vec<ChunkBytes>, mut lines: Vec<LogLine>) -> PlacedMany needs { std.sys.Fs } {
+    let out = PlacedMany { failed: Vec.filled(batch.len(), .None), regions: [] }
     let left: Vec<u64> = Vec.with_capacity(batch.len())
     for i in 0..batch.len() { left.push(i) }
     while !left.is_empty() {
@@ -159,31 +187,63 @@ pub fn RegionStore.write_many(mut s: RegionStore, batch: Vec<ChunkBytes>, now: i
         let here: Vec<u64> = Vec.new()
         let others: Vec<u64> = Vec.new()
         for i in left { if region_coords_of_chunk(batch[i].x, batch[i].z) == (rx, rz) { here.push(i) } else { others.push(i) } }
-        s.write_here(batch, here, now, mut out, mut lines)
+        s.place_here(batch, here, mut out, mut lines)
         left = others
     }
     out
 }
 
-// Writes the chunks of `batch` at `here`, which are all in one region.
-priv fn RegionStore.write_here(mut s: RegionStore, batch: Vec<ChunkBytes>, here: Vec<u64>, now: i32, mut out: Vec<Option<ChunkError>>, mut lines: Vec<LogLine>) needs { std.sys.Fs } {
+// Places the chunks of `batch` at `here`, which are all in one region.
+priv fn RegionStore.place_here(mut s: RegionStore, batch: Vec<ChunkBytes>, here: Vec<u64>, mut out: PlacedMany, mut lines: Vec<LogLine>) needs { std.sys.Fs } {
     let first = here[0]
     let adds = here.any({ i => batch[i].data.is_some() })
     let at = match (try s.region(batch[first].x, batch[first].z, adds, mut lines)) {
         .Ok(at) => at,
         .Err(e) => {
-            for i in here { out[i] = .Some(e.clone()) }
+            for i in here { out.failed[i] = .Some(e.clone()) }
             return
         },
     }
     if !s.open[at].there { return }
     let sync = s.sync
-    let failed = if here.len() == batch.len() { s.open[at].file.write_chunks(batch, now, sync, mut lines) } else {
+    let failed: Vec<Option<std.sys.IoError>> = Vec.filled(here.len(), .None)
+    let placed = if here.len() == batch.len() { s.open[at].file.place_chunks(batch, sync, mut failed, mut lines) } else {
         let some: Vec<ChunkBytes> = Vec.with_capacity(here.len())
         for i in here { some.push(batch[i].clone()) }
-        s.open[at].file.write_chunks(some, now, sync, mut lines)
+        s.open[at].file.place_chunks(some, sync, mut failed, mut lines)
     }
-    for k in 0..here.len() { if failed[k] is .Some(e) { out[here[k]] = .Some(io_failed(e, s.open[at].file.path)) } }
+    for k in 0..here.len() { if failed[k] is .Some(e) { out.failed[here[k]] = .Some(io_failed(e, s.open[at].file.path)) } }
+    out.regions.push(PlacedHere { x: s.open[at].x, z: s.open[at].z, opened: s.open[at].opened, here: here.clone(), placed })
+}
+
+// Where the file that chunks were placed in is still open.
+priv fn RegionStore.still_open(s: RegionStore, h: PlacedHere) -> Option<u64> {
+    for i in 0..s.open.len() { if s.open[i].x == h.x && s.open[i].z == h.z && s.open[i].opened == h.opened { return .Some(i) } }
+    .None
+}
+
+/// The second half: from now on the files lead to what was placed.
+pub fn RegionStore.finish_many(mut s: RegionStore, batch: Vec<ChunkBytes>, mut p: PlacedMany, now: i32) needs { std.sys.Fs } {
+    let sync = s.sync
+    for h in std.mem.take(mut p.regions) {
+        let .Some(at) = s.still_open(h) else {
+            // Many other files were opened meanwhile. What was placed is nowhere noted, so it does no harm.
+            for i in h.here { if p.failed[i].is_none() { p.failed[i] = .Some(ChunkError { exception: "IOException", message: "the region file was closed meanwhile" }) } }
+            continue
+        }
+        let failed: Vec<Option<std.sys.IoError>> = Vec.filled(h.here.len(), .None)
+        if h.here.len() == batch.len() { s.open[at].file.lead_to(batch, h.placed, now, sync, mut failed) } else {
+            let some: Vec<ChunkBytes> = Vec.with_capacity(h.here.len())
+            for i in h.here { some.push(ChunkBytes { x: batch[i].x, z: batch[i].z, data: .None }) }
+            s.open[at].file.lead_to(some, h.placed, now, sync, mut failed)
+        }
+        for k in 0..h.here.len() { if failed[k] is .Some(e) { p.failed[h.here[k]] = .Some(io_failed(e, s.open[at].file.path)) } }
+    }
+}
+
+/// Leaves everything as it was before `place_many`.
+pub fn RegionStore.forget_many(mut s: RegionStore, mut p: PlacedMany) {
+    for h in std.mem.take(mut p.regions) { if s.still_open(h) is .Some(at) { s.open[at].file.leave_out(h.placed) } }
 }
 
 /// Takes a chunk out of its region file. Gives whether it was there.

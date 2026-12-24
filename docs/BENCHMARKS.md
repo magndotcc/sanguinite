@@ -242,8 +242,20 @@ tables stopped looking up tags for every block, and 161 to 162 / 160 to 164 ms w
 new tables of items had made it slower again, 241 / 241 ms. The first status answer stayed between 4 and 6 ms when nothing
 else was wrong with the machine.
 
+Four builds of that day by turns in one run (`test-1`, `BMC_LTO=full`, medians of 11 starts each, 15:44 UTC), ms:
+
+| state of | world ready, new world | world ready, world there | first status answer |
+|---|---:|---:|---:|
+| 09:15 | 253 | 254 | 7 to 8 |
+| 10:29 (the value noted until then) | 171 | 173 | 6 to 7 |
+| 11:52 | 172 | 176 | 7 |
+| 14:33 | 129 | 122 | 7 to 10 |
+
+The last step comes mostly from working out the tables of mobs beside the rest of the start. The same programs were
+up to a sixth faster in runs at other hours (the last one 109 / 105 ms), so compare only numbers of one run.
+
 `tools/bench/start-check FOLDER` tells within half a minute whether a full-LTO build starts more than 15 % slower than the value in
-`tools/bench/start.json` (161.5 / 159.9 ms), and measures it by turns with the program that value came from, so that a slow machine is
+`tools/bench/start.json` (129.4 / 123.0 ms, noted 24 December 16:07), and measures it by turns with the program that value came from, so that a slow machine is
 not taken for a slow server. Run it after merges that add tables. After the start became faster on purpose, note the new value with
 `--note`.
 
@@ -276,7 +288,7 @@ Middle of three runs, one run each for 50 and 500; Calcite's column is from the 
 
 One player, view distance 32, 3,725 chunks, `test-1`, a `BMC_LTO=full` build (12.8 MB). The tables above are older and
 from a build without link-time optimisation.
-Newer numbers are in the next section.
+Newer numbers are in the next two sections.
 
 | | median of 3 (lowest–highest) |
 |---|---:|
@@ -305,6 +317,41 @@ come later 32, `mcticket` 21.
 
 zlib levels for saving, 1,296 saved chunks, one core: level 6 takes 220 µs and 7,939 bytes on disk a chunk, level 3 takes
 118 µs and 8,545 bytes (7.6% more), level 2 75 µs and 9,083 bytes (14% more).
+
+## Making terrain against Calcite, and what both really make (2026-12-24, evening)
+
+One player, view distance 32, a new world, 4 cores (`test-1`), two runs each in turns; the host took 2.2 to 2.6% of the
+processor time away (`stolenPercent`). bmc is the merged state of about 15:10, `BMC_LTO=full`; Calcite is the nightly of
+2026-12-23. Both runs of each:
+
+| | bmc | Calcite |
+|---|---:|---:|
+| CPU per chunk sent, ms | 6.73, 6.77 | 5.43, 5.65 |
+| Chunks sent per second | 496, 502 | 513, 474 |
+| KB sent per chunk | 6.13, 6.12 | 5.51, 5.52 |
+| Peak memory, MB | 551, 551 | 607, 611 |
+
+bmc alone, with 0.8 to 0.9% taken away, needed 6.51 and 6.60 ms. So bmc still needs about a fifth more processor time than Calcite.
+
+The benchmark divides by the 3,725 chunks the player is sent, which form a circle. Servers finish more than that: vanilla's
+tickets spread in a square, so 69 x 69 = 4,761 chunks are finished. Counted in the world each server had saved after a run:
+
+| Chunks saved, by how far they were made | bmc | Calcite |
+|---|---:|---:|
+| finished (`full`) | 4,761 | 4,761 |
+| `initialize_light` | 0 | 280 |
+| `features` | 568 | 0 |
+| `terrain` | 296 | 288 |
+| `noise_biomes` | 0 | 296 |
+| `structure_starts` | 2 | 2,656 |
+| Saved world, MB | 79 | 252 |
+
+- Both finish the same square, so the figures compare the same finished work. Per finished chunk bmc needs 5.1 to 5.3 ms, Calcite 4.2 to 4.4.
+- bmc also makes 866 chunks partly. It does more in the outer rings than Calcite: 288 more chunks decorated and 296 more with
+  terrain. It lights a chunk only when the blocks of its eight neighbours are final, so that a seed always gives the same light.
+  By the profile's shares that costs about 0.2 ms per chunk sent (an estimate). It matters only at the edge
+  of what is made: a player who walks on needs those chunks anyway.
+- bmc doesn't save chunks that have only structure starts; it works them out again.
 
 ## Memory, and 200 mobs (2026-12-24, 07:05 state)
 
@@ -356,13 +403,34 @@ of each build on one kept world. New terrain: two rounds, in turns.
 | | before | with it |
 |---|---:|---:|
 | Known terrain: nobody online, 9 s after the start | 58 (58-58) | 54 (54-54) |
-| Known terrain: player standing | 132 (131-134) | 128 (128-128) |
+| Known terrain: player standing, 10 s after the last chunk | 132 (131-134) | 128 (128-129) |
+| Known terrain: player standing, after 20 s | 129, 128 | 124, 124 |
+| Known terrain: player standing, after 60 s | 126, 126 | 122, 122 |
 | New terrain: nobody online, 20 s after the start | 63, 63 | 59, 59 |
 | New terrain: player standing | 153, 153 | 150, 149 |
 | New terrain: 15 s after they left | 96, 96 | 94, 92 |
 | New terrain: tick while walking, ms | 1.78, 1.96 | 2.01, 1.75 |
 
-The goals of 30 MB idle and 120 MB with one player are still missed.
+Freed memory goes back 13 and 45 s after the last new chunk (`STILL_AFTER` in `pkg/bmc/idle.blood`), so the value after 60 s
+is the lasting one. The goals of 30 MB idle and 120 MB with one player are still missed, the second by 2 MB. What is left to save: `GAPS.md`, "Memory".
+
+## One player, normal difficulty (2026-12-24, 16:23 state)
+
+One `BMC_LTO=full` build on `test-1`, the server on 4 processors, view 10, normal terrain with structures, difficulty
+normal, a player in survival who stands still. Resident memory (`VmRSS`) in MB, the program's own code included; "own" is what
+belongs to the server alone (`RssAnon`).
+
+| | resident | own |
+|---|---:|---:|
+| New terrain, right after the last chunk (3 starts) | 244 (243-248) | 224 (224-228) |
+| New terrain, 10 s later | 227 (225-229) | 208 (205-209) |
+| New terrain, 60 s later | 153 (150-153) | 133 (131-134) |
+| Known terrain, 60 s after its last chunk (6 starts) | 121 (118-123) | 102 (99-103) |
+
+One more start on known terrain is left out: at 60 s it had 68 MB, with heap and stacks nearly gone. Most likely the system
+had moved part of it to the swap file, which was in use later that hour. That isn't proven: the server's log wasn't kept, so it may also
+have been ending. The kernel's log shows no crash, and four more starts with their logs kept were normal.
+The next measurement should count `VmSwap` too. The goal of 120 MB with one player is missed on known terrain by 1 MB, on new terrain by 33.
 
 ## How it is measured
 

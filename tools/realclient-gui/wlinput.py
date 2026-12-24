@@ -129,6 +129,8 @@ class Display:
         elif op == "at":
             self.send(self.p, 1, struct.pack("=IIIII", self.now(), int(a[0]), int(a[1]), 1280, 720))
             self.send(self.p, 4)
+            self.sync()
+            time.sleep(0.08)  # a frame, also where the processor draws: a click must not come before the client knows the place
         elif op == "click":
             self.button(a[0] if a else "left", 1)
             time.sleep(float(a[1]) if len(a) > 1 else 0.07)

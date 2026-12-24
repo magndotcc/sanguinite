@@ -4,7 +4,7 @@ import hashlib, http.server, io, json, math, os, re, struct, threading, time, zi
 import battle, explore, hands, journeys, realms, wild
 
 t = None
-WEB = 25873  # our own small web server, on this machine only
+WEB = int(os.environ.get("PORT", "25871")) + 2  # our own small web server, on this machine only
 
 
 def again_with(*props):

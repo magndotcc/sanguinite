@@ -125,6 +125,7 @@ final class Works {
             for (int i = 0; i < ticks; i++) {
                 c.l.events.clear();
                 if (i % every == 0 && i / every < changes) c.l.setBlock(C, i / every % 2 == 0 ? on : off, 3, 512);
+                if (lucky(c, boxes)) return skip("a dropper chooses by chance");
                 c.l.gameTick();
                 var changed = new TreeMap<Integer, Integer>();
                 IntArrayList v = c.l.events;
@@ -134,8 +135,8 @@ final class Works {
                         if (Math.abs(p.getX() - 8) > 7 || Math.abs(p.getZ() - 8) > 7) return skip("it leaves its chunk");
                         changed.put(Sim.packed(p), Block.getId(c.l.getBlockState(p)));
                     }
-                    // A thing on the ground is not part of this world, and hoppers would take it.
-                    if (v.getInt(j) == Rig.ENTITY && hoppers) return skip("things near hoppers");
+                    // A thing on the ground is not part of this world, and hoppers would take it. Those by hand throw nothing to theirs.
+                    if (v.getInt(j) == Rig.ENTITY && hoppers && name.startsWith("random")) return skip("things near hoppers");
                 }
                 if (v.size() > Machines.MOST) return skip("too much at once");
                 moved += changed.size();
@@ -165,6 +166,19 @@ final class Works {
         out.write(b.array());
         NAMES.add(name);
         return true;
+    }
+
+    /** Whether a dropper that has its signal, so will work soon, has more than one stack to choose from: by chance, which no two worlds share. */
+    static boolean lucky(Sim.Case c, List<BlockPos> boxes) {
+        for (BlockPos p : boxes) {
+            BlockState s = c.l.getBlockState(p);
+            if (!(s.getBlock() instanceof net.minecraft.world.level.block.DispenserBlock) || !s.getValue(net.minecraft.world.level.block.DispenserBlock.TRIGGERED)) continue;
+            Container m = (Container) c.l.getBlockEntity(p);
+            int stacks = 0;
+            for (int i = 0; i < m.getContainerSize(); i++) if (!m.getItem(i).isEmpty()) stacks++;
+            if (stacks > 1) return true;
+        }
+        return false;
     }
 
     static boolean skip(String why) {
@@ -225,9 +239,70 @@ final class Works {
 
     static int record(OutputStream out, int each, long salt, java.io.PrintStream err) throws IOException {
         out.write(new byte[] {'M', 'C', 'W', '1'});
+        classics(out);
+        err.println("  by hand: " + NAMES.size());
         random(out, each * 10, salt);
         err.println("  skipped: " + SKIPPED);
         return NAMES.size();
+    }
+
+    /** A machine by hand, all four ways: lines as `Machines.classic`; `fill` as `dx dy dz slot item count`. */
+    static void classic(OutputStream out, String name, int every, int changes, String on, String off, String[] lines, String... fill) throws IOException {
+        for (var turn : net.minecraft.world.level.block.Rotation.values()) {
+            Map<BlockPos, List<String[]>> into = new LinkedHashMap<>();
+            for (String f : fill) {
+                String[] w = f.split(" ");
+                into.computeIfAbsent(at(w, turn), k -> new ArrayList<>()).add(w);
+            }
+            int[] filled = {0};
+            int failed = Sim.failures.size();
+            boolean done = work(out, name + " " + turn, (name + turn).hashCode(), every, changes, 100, Machines.state(on).rotate(turn), Machines.state(off).rotate(turn), 5, all -> {
+                for (String line : lines) {
+                    String[] w = line.split(" ");
+                    all.put(at(w, turn), Machines.state(w[3]).rotate(turn));
+                }
+            }, (p, m) -> {
+                for (String[] w : into.getOrDefault(p, List.of())) {
+                    m.setItem(Integer.parseInt(w[3]), stack(w[4], Integer.parseInt(w[5])));
+                    filled[0]++;
+                }
+            });
+            if (!done || filled[0] != fill.length || Sim.failures.size() != failed) throw new IllegalStateException(name + " did not run: " + SKIPPED + " " + Sim.failures + " " + filled[0]);
+        }
+    }
+
+    static BlockPos at(String[] w, net.minecraft.world.level.block.Rotation turn) {
+        return C.offset(new BlockPos(Integer.parseInt(w[0]), Integer.parseInt(w[1]), Integer.parseInt(w[2])).rotate(turn));
+    }
+
+    static void classics(OutputStream out) throws IOException {
+        // The usual sorter: 41 of its item and four fillers hold the filter hopper; a torch locks the one below.
+        String[] sorter = Machines.join(Machines.row(-4, 3, "%d 3 0 hopper[facing=east]"), new String[] {
+            "4 3 0 chest", "-4 4 0 chest", "0 2 0 hopper[facing=south]", "0 2 1 comparator[facing=north]", "0 1 1 stone", "0 1 2 stone", "0 2 2 redstone_wire", "0 1 3 stone", "0 2 3 redstone_wire", "0 0 2 repeater[facing=south]", "0 -1 2 stone",
+            "0 0 3 redstone_wire", "0 -1 3 stone", "0 0 1 stone", "0 1 0 hopper[facing=down]", "0 0 0 barrel", "2 2 0 hopper[facing=south]", "2 2 1 comparator[facing=north]", "2 1 1 stone", "2 2 2 redstone_lamp", "2 1 0 hopper[facing=west]", "1 1 0 dropper[facing=west]", "-3 2 0 stone"});
+        String[] things = {"-4 4 0 0 redstone 20", "-4 4 0 1 dirt 9", "-4 4 0 2 redstone 5", "-4 4 0 3 ender_pearl 3", "0 2 0 0 redstone 41", "0 2 0 1 stick 1", "0 2 0 2 stick 1", "0 2 0 3 stick 1", "0 2 0 4 stick 1", "2 2 0 0 dirt 18", "2 2 0 1 stick 1"};
+        // The middle is the barrel that gets what is sorted out; nothing has to be switched.
+        classic(out, "item sorter", 50, 1, "barrel", "barrel", sorter, things);
+        for (int n : new int[] {1, 5, 17}) {
+            classic(out, "hopper clock " + n, 30, 2, "redstone_block", "stone", new String[] {"1 0 1 hopper[facing=east]", "2 0 1 hopper[facing=west]", "1 0 2 comparator[facing=north]", "1 -1 2 stone", "1 0 3 redstone_wire", "1 -1 3 stone", "2 0 2 comparator[facing=north]", "2 -1 2 stone",
+                "2 0 3 stone", "3 0 3 redstone_wall_torch[facing=east]", "3 0 1 redstone_lamp", "1 0 4 waxed_copper_bulb", "0 0 1 sticky_piston[facing=south]", "0 0 2 redstone_block"}, "1 0 1 0 dirt " + n, "2 0 1 1 stick 2");
+        }
+        classic(out, "dropper line", 4, 25, "redstone_block", "air", new String[] {"1 0 0 dropper[facing=up]", "1 1 0 dropper[facing=up]", "1 2 0 dropper[facing=east]", "2 2 0 dropper[facing=east]", "3 2 0 chest", "0 1 0 observer[facing=down]", "0 2 0 redstone_lamp", "3 2 1 comparator[facing=north]", "3 1 1 stone",
+            "3 2 2 redstone_lamp", "2 1 0 comparator[facing=west]", "2 0 0 stone", "3 1 0 redstone_lamp", "1 0 1 hopper[facing=north]", "1 1 1 barrel"}, "1 0 0 0 dirt 7", "1 1 1 0 dirt 30");
+        for (String front : new String[] {"chest", "crafter[orientation=east_up]", "hopper[facing=down]", "decorated_pot"}) {
+            classic(out, "crafter into " + front, 12, 8, "redstone_block", "air", new String[] {"1 0 0 crafter[orientation=east_up]", "2 0 0 " + front, "1 1 0 hopper[facing=down]", "1 2 0 barrel", "1 0 1 comparator[facing=north]", "1 -1 1 stone", "1 0 2 redstone_lamp", "1 0 -1 observer[facing=south]", "1 0 -2 redstone_lamp",
+                "2 -1 0 barrel", "2 0 1 comparator[facing=north]", "2 -1 1 stone", "2 0 2 redstone_wire", "2 -1 2 stone"}, Machines.join(Machines.row(0, 8, "1 0 0 %d iron_ingot 2"), new String[] {"1 2 0 0 iron_ingot 50"}));
+        }
+        classic(out, "crafter, sticks make nothing", 9, 8, "redstone_block", "air", new String[] {"1 0 0 crafter[orientation=up_north]", "1 1 0 dropper[facing=up]", "1 2 0 barrel", "1 0 1 comparator[facing=north]", "1 -1 1 stone", "1 0 2 redstone_lamp"}, "1 0 0 0 stick 3", "1 0 0 4 dirt 2", "1 1 0 0 dirt 4");
+        // Sensors, their comparators, and the filter: power into the calibrated one's side picks what it hears.
+        classic(out, "sculk sensor", 45, 3, "redstone_block", "air", new String[] {"1 0 0 piston[facing=up]", "4 0 0 sculk_sensor", "4 -1 0 stone", "5 0 0 comparator[facing=west]", "5 -1 0 stone", "6 0 0 redstone_lamp", "4 0 1 redstone_lamp", "3 0 3 sculk_sensor", "3 -1 3 stone", "3 0 4 observer[facing=north]", "3 0 5 waxed_copper_bulb", "4 0 3 white_wool"});
+        for (int power = 0; power <= 15; power++) {
+            // A barrel's fill gives the filter its strength.
+            int stacks = power == 0 ? 0 : Math.min(27, (int) Math.ceil((power - 1) * 27 / 14.0 + 0.01));
+            String[] lines = {"1 0 0 piston[facing=up]", "0 0 3 oak_trapdoor[facing=west]", "-1 0 0 iron_trapdoor", "5 0 0 calibrated_sculk_sensor[facing=west]", "5 -1 0 stone", "6 0 0 comparator[facing=east]", "6 -1 0 stone", "7 0 0 barrel", "5 0 1 comparator[facing=north]", "5 -1 1 stone", "5 0 2 redstone_lamp", "4 0 0 redstone_wire", "4 -1 0 stone",
+                "0 1 1 copper_bulb", "3 0 -2 note_block", "2 0 -2 stone", "0 0 -1 redstone_wire", "0 -1 -1 stone", "1 0 -1 redstone_wire", "1 -1 -1 stone", "1 -1 -2 stone", "1 0 -2 redstone_wire", "2 0 -1 repeater[facing=west]", "2 -1 -1 stone", "3 0 -1 stone"};
+            classic(out, "calibrated sensor " + power, 24, 4, "redstone_block", "air", lines, stacks == 0 ? new String[0] : Machines.row(0, stacks - 1, "7 0 0 %d dirt 64"));
+        }
     }
 
     private Works() {

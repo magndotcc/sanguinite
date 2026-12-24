@@ -1,0 +1,269 @@
+// Maps out of loot with the threads that make chunks at work: the tick itself never opens the generator.
+namespace bmc
+
+/// A tick, and after it what workers do. Without `maker` they don't answer.
+fn Stage.step_working(mut s: Stage, w: Wires, maker: Option<Finder>) needs { std.sys.Clock } {
+    s.now += 50
+    s.g.tick(w, s.now)
+    while w.jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Search(q) => if maker is .Some(f) {
+                let r = run_search(f.maker, q.view())
+                let _ = w.done.send(.Searched { id: q.view().id, able: r.0, found: r.1 })
+            },
+            .Draw(held) => if maker is .Some(f) {
+                let q: Drawing = held.take()
+                draw_shores(f.maker, s.g.sines, mut q)
+                let _ = w.done.send(.Drawn { id: q.id, map: Box.new(q.map) })
+            },
+            .Frame { key, .. } => { let _ = w.done.send(.Framed { key }) },
+            _ => {},
+        }
+    }
+    s.listen(w)
+}
+
+/// Lets workers help from the next tick on, as in the running server.
+fn Stage.hire(mut s: Stage, w: Wires, files: PlaceFiles) -> Finder needs { std.sys.Clock } fails { SetupFailed } {
+    s.g.level.w.work.chart.files = .Some(files.clone())
+    let f = Finder.open(files, s.g.data)?
+    if f.maker.library is .Some(l) { s.g.level.w.work.chart.learn(l) }
+    let _ = w.hands.fetch_add(1, std.sync.Ordering.AcqRel)
+    f
+}
+
+fn Stage.is_open(s: Stage, conn: u64) -> bool { s.g.players[s.at(conn)].window.own is .Some(_) }
+
+/// The first map with a target in the chest at a place.
+fn Stage.map_in_chest(s: Stage, x: i32, y: i32, z: i32) -> Option<mcslot.ItemStack> {
+    let .Some(e) = s.g.level.w.tiles.get(mctile.Pos { x, y, z }) else { return .None }
+    for k in 0u64..27 { if e.item(k) is .Some(i) && mcitem.map_id_of(i) is .Some(_) { return .Some(i.to_owned()) } }
+    .None
+}
+
+const WRECK: str = "minecraft:chest{LootTable:\"minecraft:chests/shipwreck_map\",LootTableSeed:5L}"
+
+test "a chest with a treasure map opens when a worker has found the treasure" {
+    provide { std.sys.Host } {
+        let files = files_of("minecraft:normal", 0)?
+        on_stage(.Creative, { mut s, w =>
+            s.with_op(w)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(f) = made else { assert false; return }
+            let hand: Option<Finder> = .Some(f)
+            s.step_working(w, hand)
+            let _ = s.run(w, "setblock 2 -60 2 $WRECK")
+            let _ = s.run(w, "setblock 3 -60 2 $WRECK")
+            s.g.open_block(s.at(2), mcblock.pos(2, -60, 2))
+            // Nothing is lost while the player waits.
+            assert !s.is_open(2) && s.g.openings.len() == 1 && s.map_in_chest(2, -60, 2) is .None
+            s.step_working(w, hand)
+            assert !s.is_open(2)
+            s.step_working(w, hand)
+            assert s.is_open(2) && s.g.openings.is_empty()
+            let .Some(map) = s.map_in_chest(2, -60, 2) else { assert false; return }
+            // The shores come one tick later.
+            assert s.drawn(0) == 0
+            s.step_working(w, hand)
+            let shores = s.drawn(0)
+            assert shores > 500 && s.g.level.w.work.chart.drawings.is_empty()
+            // The tick never made a generator of its own.
+            assert s.g.level.w.work.chart.finder is .None
+            // Without workers the same chest leads to the same place, on the same picture.
+            s.g.close_menu(s.at(2), true, false)
+            let _ = w.hands.fetch_sub(1, std.sync.Ordering.AcqRel)
+            s.g.level.w.work.chart.helped = false
+            s.g.level.w.work.chart.asks.clear()
+            s.g.open_block(s.at(2), mcblock.pos(3, -60, 2))
+            assert s.is_open(2)
+            s.step(w)
+            let .Some(other) = s.map_in_chest(3, -60, 2) else { assert false; return }
+            let .Some(a) = s.target_of(map) else { assert false; return }
+            let .Some(b) = s.target_of(other) else { assert false; return }
+            assert a.x == b.x && a.z == b.z && s.drawn(1) == shores
+            assert s.g.level.w.work.chart.finder is .Some(_)
+        })?
+    }
+}
+
+test "a chest opens after two seconds although no worker answers" {
+    provide { std.sys.Host } {
+        let files = files_of("minecraft:normal", 0)?
+        on_stage(.Creative, { mut s, w =>
+            s.with_op(w)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(_) = made else { assert false; return }
+            s.step_working(w, .None)
+            let _ = s.run(w, "setblock 2 -60 2 $WRECK")
+            s.g.open_block(s.at(2), mcblock.pos(2, -60, 2))
+            for _ in 0u64..OPENING_WAITS - 1 { s.step_working(w, .None) }
+            assert !s.is_open(2)
+            for _ in 0..2 { s.step_working(w, .None) }
+            assert s.is_open(2) && s.map_in_chest(2, -60, 2) is .Some(_)
+            // Its picture is still to come; it is there before the world is saved for the last time.
+            assert s.drawn(0) == 0
+            s.g.finish_shores()
+            assert s.drawn(0) > 500
+        })?
+    }
+}
+
+test "a chest that is gone or left does not open later" {
+    provide { std.sys.Host } {
+        let files = files_of("minecraft:normal", 0)?
+        on_stage(.Creative, { mut s, w =>
+            s.with_op(w)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(f) = made else { assert false; return }
+            let hand: Option<Finder> = .Some(f)
+            s.step_working(w, hand)
+            let _ = s.run(w, "setblock 2 -60 2 $WRECK")
+            s.g.open_block(s.at(2), mcblock.pos(2, -60, 2))
+            let _ = s.run(w, "setblock 2 -60 2 minecraft:stone")
+            for _ in 0..5 { s.step_working(w, hand) }
+            assert !s.is_open(2) && s.g.openings.is_empty()
+            // Something else was opened meanwhile.
+            let _ = s.run(w, "setblock 2 -60 2 $WRECK")
+            let _ = s.run(w, "setblock 3 -60 2 minecraft:barrel")
+            s.g.open_block(s.at(2), mcblock.pos(2, -60, 2))
+            s.g.open_block(s.at(2), mcblock.pos(3, -60, 2))
+            for _ in 0..5 { s.step_working(w, hand) }
+            assert s.is_open(2) && s.g.players[s.at(2)].window.first == .Some(mctile.Pos { x: 3, y: -60, z: 2 })
+            assert s.map_in_chest(2, -60, 2) is .None
+        })?
+    }
+}
+
+test "two explorer maps found at once lead to two places" {
+    provide { std.sys.Host } {
+        let files = files_of("minecraft:normal", 0)?
+        on_stage(.Creative, { mut s, w =>
+            s.with_op(w)
+            s.enter(w, 1)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(f) = made else { assert false; return }
+            let hand: Option<Finder> = .Some(f)
+            s.step_working(w, hand)
+            let from = mcblock.pos(2, -60, 2)
+            s.g.level.w.work.loot_at = from
+            // Both ask before either has its map.
+            for _ in 0..2 {
+                s.g.level.w.work.chart.probing = true
+                let _ = s.g.level.w.find_treasure(s.g.data, "#minecraft:on_plains_village_maps", 50, true, 2)
+                s.g.level.w.work.chart.probing = false
+            }
+            assert s.g.level.w.work.chart.asks.len() == 1 && s.g.level.w.work.chart.claims.is_empty()
+            for _ in 0..2 { s.step_working(w, hand) }
+            s.g.level.w.work.loot_at = from
+            let first = s.g.level.w.find_treasure(s.g.data, "#minecraft:on_plains_village_maps", 50, true, 2)
+            assert first is .Some(_) && s.g.level.w.work.chart.finder is .None
+            // The answer is used up now that a map leads there.
+            s.g.level.w.work.chart.probing = true
+            let _ = s.g.level.w.find_treasure(s.g.data, "#minecraft:on_plains_village_maps", 50, true, 2)
+            s.g.level.w.work.chart.probing = false
+            assert s.g.level.w.work.chart.missing
+            for _ in 0..2 { s.step_working(w, hand) }
+            s.g.level.w.work.loot_at = from
+            let second = s.g.level.w.find_treasure(s.g.data, "#minecraft:on_plains_village_maps", 50, true, 2)
+            if first is .Some(a) && second is .Some(b) { assert a.x != b.x || a.z != b.z } else { assert false }
+            assert s.g.level.w.work.chart.finder is .None && s.g.level.w.work.chart.claims.len() == 2
+        })?
+    }
+}
+
+test "a cartographer's next maps are searched for while the player trades" {
+    provide { std.sys.Host } {
+        let files = files_of("minecraft:normal", 0)?
+        on_stage(.Survival, { mut s, w =>
+            s.calm()
+            s.enter(w, 1)
+            s.steps(w, 3)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(f) = made else { assert false; return }
+            let hand: Option<Finder> = .Some(f)
+            s.step_working(w, hand)
+            // One trade from master, who sells the way to a mansion.
+            let h = s.bring("{id:\"minecraft:villager\",Pos:[1.5d,-60.0d,1.5d],NoAI:1b,Xp:249,VillagerData:{profession:\"minecraft:cartographer\",level:4,type:\"minecraft:plains\"},Offers:{Recipes:[{buy:{id:\"minecraft:dirt\",count:1},sell:{id:\"minecraft:stone\",count:1},maxUses:9,xp:5,rewardExp:1b}]}}")
+            assert s.trade(1, h) == 1
+            for _ in 0..12 { s.step_working(w, hand) }
+            assert s.is_open(1) && !s.g.level.w.work.chart.asks.is_empty()
+            let state = s.g.level.w.work.chart.asks[0].state
+            assert state is .Found(_)
+            let last = s.g.level.w.work.chart.last
+            s.g.trade_done(s.at(1), 0)
+            assert s.g.level.w.work.chart.last > last && s.g.level.w.work.chart.finder is .None
+        })?
+    }
+}
+
+test "looking what a table asks for draws no random numbers" {
+    provide { std.sys.Host } {
+        let files = files_of("minecraft:normal", 0)?
+        on_stage(.Creative, { mut s, w =>
+            s.with_op(w)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(_) = made else { assert false; return }
+            s.step_working(w, .None)
+            let name = "minecraft:chests/shipwreck_map"
+            let before = s.g.level.w.sequence(name)
+            let level = s.g.level.w.seed
+            assert s.g.level.w.foresees(mctile.Pos { x: 2, y: -60, z: 2 }, name, 0)
+            let after = s.g.level.w.sequence(name)
+            assert before.a == after.a && before.b == after.b && s.g.level.w.seed == level
+            assert s.g.level.w.work.chart.last == -1 && s.g.level.w.work.chart.claims.is_empty()
+            // A table without maps keeps nobody waiting.
+            assert !s.g.level.w.foresees(mctile.Pos { x: 2, y: -60, z: 2 }, "minecraft:chests/simple_dungeon", 0)
+        })?
+    }
+}
+
+/// A village as a worker finds it from the world's middle, with nothing told of loaded chunks.
+fn Wires.village_from(w: Wires, f: Finder, mut own: mcsave.Worker, id: u32, skip_known: bool) -> Option<mcstruct.FoundStructure> needs { std.sys.Fs, std.sys.Clock } {
+    let q = Search { id: 1, dim: 0, from: mcblock.pos(0, -60, 0), ids: [id], radius: 50, skip_known, known: KnownHere { chunks: mcticket.LongMap.new(16), starts: [], claims: [], absent: [] } }
+    w.search_saved(f.maker, mut own, mut q).1
+}
+
+/// `skip_known`: whether the map must lead to something new.
+fn try_saved_starts(files: PlaceFiles, compact: bool, skip_known: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.test.Asserts } fails { SetupFailed, std.sys.IoError } {
+    std.r#test.with_temp_dir("bmc-chart", { folder =>
+        on_saved_stage(folder, compact, { mut s, w, mut own =>
+            s.enter_saving(w, mut own, 1)
+            let made: Result<Finder, SetupFailed> = try s.hire(w, files)
+            let .Ok(f) = made else { assert false; return }
+            // The search is called by hand here, and commands must not wait for threads that are not there.
+            w.hands.store(0, std.sync.Ordering.Release)
+            let name = "minecraft:village_plains"
+            let .Some(id) = s.g.level.w.work.chart.number_of(name) else { assert false; return }
+            let .Some(first) = w.village_from(f, mut own, id, skip_known) else { assert false; return }
+            let (x, z) = (first.chunk_x, first.chunk_z)
+            // What the chunk says, and whether it is still found by a map to something new, and by one to anything.
+            let cases: Vec<(str, bool, bool)> = [
+                ("{starts:{\"minecraft:village_plains\":{id:\"minecraft:village_plains\",references:0}}}", true, true),
+                ("{starts:{\"minecraft:village_plains\":{id:\"minecraft:village_plains\",references:1}}}", false, true),
+                ("{starts:{\"minecraft:village_plains\":{id:\"INVALID\"}}}", false, false),
+                ("{starts:{}}", false, false),
+            ]
+            for (says, fresh, any) in cases {
+                s.g.console_command(w, "forceload add ${x * 16} ${z * 16}")
+                for _ in 0..8 { s.step_saving(w, mut own) }
+                let .Some(i) = s.g.level.w.cells.find(mcticket.pack_chunk(x, z)) else { assert false; return }
+                let tag = mcnbt.parse_snbt(says) catch { _ => { assert false; return } }
+                if tag is .Compound(c) { s.g.level.w.cells.all[i].rest.structures = c }
+                s.g.level.w.mark(i)
+                s.g.console_command(w, "forceload remove all")
+                for _ in 0..60 { s.step_saving(w, mut own) }
+                assert s.g.level.w.cells.find(mcticket.pack_chunk(x, z)) is .None
+                let a = w.village_from(f, mut own, id, skip_known)
+                if a is .Some(at) { std.test.assert_eq(says, at.chunk_x == x && at.chunk_z == z, if skip_known { fresh } else { any }) } else { assert false }
+            }
+        })?
+    })?
+}
+
+test "a map to something new asks the chunk on the disk, in vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { try_saved_starts(files_of("minecraft:normal", 0)?, false, true)? } }
+
+test "a map to anything asks the chunk on the disk, in vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { try_saved_starts(files_of("minecraft:normal", 0)?, false, false)? } }
+
+test "a map to something new asks the chunk on the disk, in bmc's format" { provide { std.sys.Host, std.tasks.PoolTasks } { try_saved_starts(files_of("minecraft:normal", 0)?, true, true)? } }
+
+test "a map to anything asks the chunk on the disk, in bmc's format" { provide { std.sys.Host, std.tasks.PoolTasks } { try_saved_starts(files_of("minecraft:normal", 0)?, true, false)? } }

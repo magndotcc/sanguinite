@@ -12,14 +12,26 @@ const SPARES_EACH: u64 = 4
 const MOST_SPARES: u64 = 32
 const OWN_SPARES: u64 = 9
 const WORKER_RESTS: u64 = 10_000_000_000
+/// Workers awake whenever there is anything to do. A step of a player in new terrain wants some 20 chunks.
+const SMALL_CREW: u64 = 3
+/// Another worker is woken for so many chunks still to make: each needs 4 to 8 MB of its own to work.
+const CHUNKS_EACH: u64 = 16
 /// How soon the planner tries again to hand over chunks nobody took, in nanoseconds.
 const TRY_AGAIN: u64 = 2_000_000
 /// How soon a worker that stands aside looks whether it may go on, in nanoseconds.
 const LOOK_AGAIN: u64 = 1_000_000
 
+/// What a worker finds in its queue.
+enum Order {
+    Do(Job)
+    /// Whoever gets this sleeps until it's woken.
+    Leave
+}
+
 enum Ask {
     Want { dim: u8, x: i32, z: i32, status: Status, priority: u32 }
     Unwant { dim: u8, x: i32, z: i32 }
+    Lost { dim: u8, x: i32, z: i32 }
     Done(Box<Done>)
     Flush
     Rest
@@ -27,7 +39,16 @@ enum Ask {
 
 pub struct Ports {
     ask: std.sync.Channel<Ask>
-    jobs: std.sync.Channel<Job>
+    jobs: std.sync.Channel<Order>
+    /// One for each worker that is to wake. Those sent and not taken back by a `Leave` are the workers awake, however many
+    /// threads there really are: who sleeps on one that was left over wakes at once.
+    wake: std.sync.Channel<()>
+    /// Wakes those that stand aside, who then look at `crowded`.
+    wake_aside: std.sync.Channel<()>
+    /// Whether all workers are wanted, those that stand aside too.
+    crowded: std.sync.Atomic<bool>
+    /// Workers awake, as the planner counts them.
+    awake: std.sync.Atomic<u64>
     /// Boxed, like `Done`: a queue has room for its longest line at any time.
     made: std.sync.Channel<Box<Made>>
     /// One worker may get the jobs that open chunks and another those that are done with them.
@@ -38,6 +59,8 @@ pub struct Ports {
     pub saves: bool
     /// How long a worker waits for a job before it lets go of what it keeps for the next, in nanoseconds.
     pub worker_rests: u64
+    /// For how many chunks still to make another worker is woken.
+    pub chunks_each: u64
     /// Until when, by `Clock.now`, those who run `make_chunks_aside` may begin a job.
     aside: std.sync.Atomic<u64>
 }
@@ -51,8 +74,9 @@ pub fn Ports.new(workers: u64) -> Ports {
     Ports {
         // Workers wait for room here, but the planner never waits for anything else, so it always comes.
         ask: std.sync.Channel.new(ASK_QUEUE), jobs: std.sync.Channel.new(n * (JOBS_AHEAD + 1)), made: std.sync.Channel.new(MADE_QUEUE),
-        spares: std.sync.Channel.new(std.num.min(n * SPARES_EACH, MOST_SPARES)), workers: n, limits: limits, saves: false, worker_rests: WORKER_RESTS,
-        aside: std.sync.Atomic.new(u64.MAX),
+        spares: std.sync.Channel.new(std.num.min(n * SPARES_EACH, MOST_SPARES)), workers: n, limits: limits, saves: false, worker_rests: WORKER_RESTS, chunks_each: CHUNKS_EACH,
+        aside: std.sync.Atomic.new(u64.MAX), wake: std.sync.Channel.new(n * 2), wake_aside: std.sync.Channel.new(n),
+        crowded: std.sync.Atomic.new(false), awake: std.sync.Atomic.new(0),
     }
 }
 
@@ -64,6 +88,10 @@ pub fn Ports.want(ports: Ports, dim: u8, x: i32, z: i32, status: Status, priorit
 
 /// Gives up a chunk. One that is on its way may still come. False if there's no room now.
 pub fn Ports.unwant(ports: Ports, dim: u8, x: i32, z: i32) -> bool { ports.ask.try_send(.Unwant { dim: dim, x: x, z: z }).is_ok() }
+
+/// A chunk that came as `.Saved` can't be read, and the store has given it up: a `want` after this makes it anew.
+/// False if there's no room now.
+pub fn Ports.lost(ports: Ports, dim: u8, x: i32, z: i32) -> bool { ports.ask.try_send(.Lost { dim: dim, x: x, z: z }).is_ok() }
 
 /// Gives up all wanted chunks and has every half-made one saved, before `close`; then `.Flushed` comes.
 /// False if there's no room now.
@@ -86,22 +114,65 @@ pub fn Ports.open_until(ports: Ports, time: u64) { ports.aside.store(time, .Rela
 pub fn Ports.close(ports: Ports) {
     ports.ask.close()
     ports.jobs.close()
+    ports.wake.close()
+    ports.wake_aside.close()
     ports.made.close()
     ports.spares.close()
 }
 
 pub fn Ports.release(move ports: Ports) {
-    let Ports { ask, jobs, made, spares, workers: _, limits: _, saves: _, worker_rests: _, aside: _ } = move ports
+    let Ports { ask, jobs, made, spares, wake, wake_aside, workers: _, limits: _, saves: _, worker_rests: _, chunks_each: _, aside: _, crowded: _, awake: _ } = move ports
     std.sync.Channel.release(move ask)
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move wake)
+    std.sync.Channel.release(move wake_aside)
     std.sync.Channel.release(move made)
     std.sync.Channel.release(move spares)
+}
+
+/// How many workers are awake.
+pub fn Ports.workers_awake(ports: Ports) -> u64 { ports.awake.load(.Relaxed) }
+
+/// Wakes as many workers as the chunks still to make need, and sends all but a few to sleep once there's nothing left. In
+/// between nobody is sent away: the last chunks would only take longer.
+priv fn Ports.call_workers(ports: Ports, p: Planner) {
+    let few = std.num.min(SMALL_CREW, ports.workers)
+    let awake = ports.awake.load(.Relaxed)
+    let waiting = p.waiting()
+    let wanted = 1 + waiting / std.num.max(ports.chunks_each, 1)
+    let done = waiting == 0 && p.jobs_out() == 0 && !p.flushing
+    // By itself, as with few workers all are awake for the first chunk already.
+    if p.flushing || waiting != 0 && wanted >= ports.workers {
+        if !ports.crowded.load(.Relaxed) {
+            ports.crowded.store(true, .Release)
+            for _ in 0..ports.workers { let _ = ports.wake_aside.try_send(()) }
+        }
+    } else if done {
+        ports.crowded.store(false, .Release)
+    }
+    let need = awake
+    if p.flushing {
+        need = ports.workers
+    } else if waiting != 0 {
+        need = std.num.max(awake, std.num.min(ports.workers, std.num.max(few, wanted)))
+    } else if done {
+        need = std.num.min(awake, few)
+    }
+    if need == awake { return }
+    while awake < need {
+        if ports.wake.try_send(()).is_err() { break }
+        awake += 1
+    }
+    while awake > need {
+        if ports.jobs.try_send(.Leave).is_err() { break }
+        awake -= 1
+    }
+    ports.awake.store(awake, .Relaxed)
 }
 
 /// The planner's thread: returns once the ports are closed.
 pub fn plan_chunks(ports: Ports, m: Maker) {
     let p = Planner.with_saves(m, ports.limits, ports.saves)
-    let most = ports.workers * JOBS_AHEAD
     loop {
         // Hand out all there's room for.
         let stuck = false
@@ -113,9 +184,11 @@ pub fn plan_chunks(ports: Ports, m: Maker) {
                 break
             }
         }
+        ports.call_workers(p)
+        let most = ports.workers_awake() * JOBS_AHEAD
         while p.jobs_out() < most {
             let .Some(job) = p.next() else { break }
-            if ports.jobs.try_send(move job).is_err() { return }
+            if ports.jobs.try_send(.Do(move job)).is_err() { return }
         }
         // A plan can find that a chunk is as far as it's wanted already.
         if p.made.len() != 0 && !stuck { continue }
@@ -148,6 +221,7 @@ priv fn Planner.hear(mut p: Planner, move a: Ask) {
             if !p.want(dim, x, z, status, priority) { p.made.push_back(Made { dim: dim, x: x, z: z, outcome: .Failed { why: "too many chunks are wanted, or it's too far out" } }) }
         },
         .Unwant { dim, x, z } => p.unwant(dim, x, z),
+        .Lost { dim, x, z } => p.lost(dim, x, z),
         .Done(d) => p.done(d.take()),
         .Flush => p.flush(),
         .Rest => p.rest(),
@@ -179,35 +253,61 @@ pub fn make_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) {
 /// writes. `ports.saves` must be on.
 pub fn go_on_with_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) needs { SavedChunks } {
     let w = Worker.new(move decorator)
+    let awake = false
+    // Whether it keeps nothing.
     let resting = true
     loop {
-        let job: Option<Job> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
-        if move job is .Some(j) {
-            resting = false
-            if !ports.do_job(m, mut w, move j) { return }
-        } else {
-            if resting || ports.jobs.is_closed() { return }
-            ports.let_go(mut w)
-            resting = true
+        if !awake {
+            let woken = if resting { (try ports.wake.recv()).is_ok() } else { ports.wake.recv_timeout(ports.worker_rests).is_ok() }
+            if woken {
+                awake = true
+            } else {
+                if resting || ports.wake.is_closed() { return }
+                ports.let_go(mut w)
+                resting = true
+            }
+            continue
+        }
+        let order: Option<Order> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
+        match move order {
+            .Some(.Do(j)) => {
+                resting = false
+                if !ports.do_job(m, mut w, move j) { return }
+            },
+            .Some(.Leave) => awake = false,
+            .None => {
+                if resting || ports.jobs.is_closed() { return }
+                ports.let_go(mut w)
+                resting = true
+            },
         }
     }
 }
 
 /// `go_on_with_chunks` for a thread more than there are processors to spare: it begins jobs only while `open_until` lets
-/// it, so that it doesn't take a processor from what has to be done in time. There must be others that always work.
+/// it, so that it doesn't take a processor from what has to be done in time, and only when all workers are wanted. There must
+/// be others that always work.
 pub fn make_chunks_aside<D: Decorator>(ports: Ports, m: Maker, move decorator: D) needs { SavedChunks, std.sys.Clock } {
     let w = Worker.new(move decorator)
     let resting = true
     loop {
+        if !ports.crowded.load(.Acquire) {
+            let woken = if resting { (try ports.wake_aside.recv()).is_ok() } else { ports.wake_aside.recv_timeout(ports.worker_rests).is_ok() }
+            if !woken {
+                if resting || ports.wake_aside.is_closed() { return }
+                ports.let_go(mut w)
+                resting = true
+            }
+            continue
+        }
         if !resting && std.sys.Clock.now() >= ports.aside.load(.Relaxed) {
             if ports.jobs.is_closed() { return }
             std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN))
             continue
         }
-        let job: Option<Job> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
-        if move job is .Some(j) {
-            resting = false
-            let mine: Option<Job> = .Some(move j)
+        let order: Option<Order> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
+        if move order is .Some(o) {
+            let mine: Option<Order> = .Some(move o)
             // It came after a wait. Somebody may be waiting for this very chunk, so it goes to the others and isn't kept.
             if std.sys.Clock.now() >= ports.aside.load(.Relaxed) {
                 if std.mem.replace(mut mine, .None) is .Some(back) {
@@ -216,11 +316,18 @@ pub fn make_chunks_aside<D: Decorator>(ports: Ports, m: Maker, move decorator: D
                     }
                 }
             }
-            let .Some(own) = move mine else {
+            let .Some(got) = move mine else {
                 std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN))
                 continue
             }
-            if !ports.do_job(m, mut w, move own) { return }
+            match move got {
+                .Do(own) => {
+                    resting = false
+                    if !ports.do_job(m, mut w, move own) { return }
+                },
+                // Meant for one of the others, which are awake until they get it.
+                .Leave => { if ports.jobs.send(.Leave).is_err() { return } },
+            }
         } else {
             if resting || ports.jobs.is_closed() { return }
             ports.let_go(mut w)

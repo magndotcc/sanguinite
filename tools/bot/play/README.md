@@ -17,8 +17,12 @@ runs them there on ports 28000 to 28099, and takes about a minute. Of servers no
 
 - **PASS**: does what vanilla does.
 - **FAIL**: does something else, sends a packet a client cannot read, or the server ended.
+- **saved entities were refused**: somebody with the same UUID was in the world already, so a saved mob or thing did not come back.
+  Every scenario fails by it, and a slow machine is no excuse. `server.mayRefuse` allows the one line a scenario expects.
 - **slow**: failed while the server could not keep up, most often because the shared machine stood still. It plays once more,
-  alone; the second result counts, and the end names it. The same name there every time is a slow server, not a slow machine.
+  alone. One that passes then is counted apart (`passed on the second try: NAME, first failure: ...`), for it may be a rare fault
+  of the server. The log of the first failure is kept in `playtest-out/first/`, and `playtest-out/second-tries.jsonl` remembers it.
+  Who needs that in two full runs is **OPEN** and fails the run, until a line `{"closed":"NAME","cause":"..."}` there tells the cause.
 - **WAIT**: the server shows no sign of the feature yet. Never counted as passed.
 
 Afterwards everything the players were sent is read once more by the strict client, `tools/realclient --recordings`, with
@@ -41,7 +45,7 @@ Once a scenario passes, add it to `landed.json`: from then on it fails where it 
 | `server.mjs` | Starts, stops and asks the server; `run` types at its console |
 | `saved.mjs` | Writes the mobs a scenario's `saved` list names into the world before the server starts |
 | `ids.mjs`, `ids-26.4.1.json` | Names and numbers, from vanilla's reports by `gen-ids.mjs` |
-| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `social`, `maps`, `journeys`, `raids`, `long` (ten minutes, only when named or with `--long`) |
+| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `social`, `maps`, `journeys`, `raids`, `nether`, `trials`, `monument`, `household` (four for an hour of the game), `career`, `long` (ten minutes, only when named or with `--long`) |
 
 ## Writing one
 

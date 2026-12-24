@@ -99,7 +99,8 @@ fn Store.read_anew(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: 
         .Vanilla => s.read_vanilla(mut w, level, x, z, mut lines),
         .Compact => s.read_compact(level, x, z, mut lines),
     }
-    s.count_failures(.Chunk, dim, mut lines, before, LOAD_FAILED)
+    s.read_at.store(std.sys.Clock.now(), .Release)
+    s.tell_of_read(.Chunk, dim, x, z, got is .Refused { .. }, mut lines, before)
     let got: Got = match move got {
         .Found(c) => .Found(if level.spec.sky_light { with_sky(move c) } else { move c }),
         other => other,
@@ -179,7 +180,9 @@ fn broken(level: Level, x: i32, z: i32, why: str, raw: [u8], mut lines: Vec<mcan
 
 fn Store.read_vanilla(s: Store, mut w: Worker, level: Level, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
     let before = lines.len()
+    s.read_begins()
     let stored = level.chunks.with({ mut f => (try f.vanilla.read_stored(x, z, mut lines)) })
+    s.read_done()
     let bytes = match move stored {
         .Ok(.Some(found)) => uncompressed(move found, x, z, mut lines),
         .Ok(.None) => return .Missing,
@@ -262,7 +265,9 @@ fn Store.upgraded_tag(s: Store, spec: LevelSpec, root: mcnbt.Compound, x: i32, z
 
 fn Store.read_compact(s: Store, level: Level, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs } {
     if s.names.compact.is_empty() { return .Refused { why: "no names for mcstore" } }
+    s.read_begins()
     let got = level.chunks.with({ mut f => f.compact.read(s, level, s.names.compact[0], x, z, mut lines) })
+    s.read_done()
     got
 }
 
@@ -292,27 +297,16 @@ fn CompactFolder.read(mut c: CompactFolder, s: Store, level: Level, names: mcsto
                     .Ok(.None) => Trouble.Broken("it has no status"),
                     .Err(why) => Trouble.Broken(why),
                 }
-            } else { Trouble.Broken("it is of a world of another height") }
-        },
-        .Err(e) => if e.kind is .OldVersion | .PartlyRead | .UnknownBlock | .UnknownBiome | .UnknownName {
-            // Whole, but not for this game as it is: read the way vanilla reads such a chunk.
-            let keep_names = mcstore.KeepNames.new(names.clone())
-            match (try c.open[at].file.read_nbt(x, z, mut keep_names)) {
-                .Ok(.Some((root, _))) => match move s.upgraded_tag(level.spec, root, x, z, mut lines) {
-                    .Ok(.Ok(.Some(r))) => {
-                        if unfinished(r) is .Some(why) { return .Stopped { chunk: .Some(r), why } }
-                        // One that is only older loses nothing, unless its upgrade said so.
-                        let given: Result<(), mcstore.StoreError> = if e.kind is .OldVersion && !lost_part(lines, before) { (try c.open[at].file.give_up_chunk(x, z)) } else { (try c.give_up(at, x, z, level.damaged, mut lines)) }
-                        if given is .Err(e) { return .Refused { why: e.detail.clone() } }
-                        return .Found(r)
-                    },
-                    .Ok(.Ok(.None)) => Trouble.Broken("it has no status"),
-                    .Ok(.Err(e)) => Trouble.Broken("${e.exception}: ${e.message}"),
-                    .Err(why) => Trouble.Unread(why),
-                },
-                .Ok(.None) => return .Missing,
-                .Err(e) => trouble(e),
+            } else {
+                // A data pack changed the height, or `bmc convert` didn't know it. Vanilla takes the sections that are in the world.
+                let (low, n) = (found.chunk.min_y() >> 4, found.chunk.section_count().to_i32())
+                let fits = low >= level.spec.min_section && low + n <= level.spec.min_section + level.spec.sections
+                match move c.read_by_nbt(s, level, names, at, x, z, fits, before, mut lines) { .Ok(got) => return got, .Err(t) => t }
             }
+        },
+        // Whole, but not for this game as it is.
+        .Err(e) => if e.kind is .OldVersion | .PartlyRead | .UnknownBlock | .UnknownBiome | .UnknownName {
+            match move c.read_by_nbt(s, level, names, at, x, z, e.kind is .OldVersion, before, mut lines) { .Ok(got) => return got, .Err(t) => t }
         } else { trouble(e) },
     }
     let why = problem.why()
@@ -321,6 +315,29 @@ fn CompactFolder.read(mut c: CompactFolder, s: Store, level: Level, names: mcsto
     match (try c.give_up(at, x, z, level.damaged, mut lines)) {
         .Ok(_) => .Damaged { why },
         .Err(e) => .Refused { why: "$why, and no copy of it can be kept: ${e.detail}" },
+    }
+}
+
+/// Reads a chunk the way vanilla reads one of another version: by way of its NBT. `whole` says that nothing of it is lost
+/// so, unless a line says otherwise; else a copy of what is stored is kept before anything goes over it.
+fn CompactFolder.read_by_nbt(mut c: CompactFolder, s: Store, level: Level, names: mcstore.GameNames, at: u64, x: i32, z: i32, whole: bool, before: u64, mut lines: Vec<mcanvil.LogLine>) -> Result<Got, Trouble> needs { std.sys.Fs } {
+    let keep = s.borrow_names(names)
+    let read = try c.open[at].file.read_nbt(x, z, mut keep)
+    s.return_names(move keep)
+    match move read {
+        .Ok(.Some((root, _))) => match move s.upgraded_tag(level.spec, root, x, z, mut lines) {
+            .Ok(.Ok(.Some(r))) => {
+                if unfinished(r) is .Some(why) { return .Ok(.Stopped { chunk: .Some(r), why }) }
+                let given: Result<(), mcstore.StoreError> = if whole && !lost_part(lines, before) { (try c.open[at].file.give_up_chunk(x, z)) } else { (try c.give_up(at, x, z, level.damaged, mut lines)) }
+                if given is .Err(e) { return .Ok(.Refused { why: e.detail.clone() }) }
+                .Ok(.Found(r))
+            },
+            .Ok(.Ok(.None)) => .Err(Trouble.Broken("it has no status")),
+            .Ok(.Err(e)) => .Err(Trouble.Broken("${e.exception}: ${e.message}")),
+            .Err(why) => .Err(Trouble.Unread(why)),
+        },
+        .Ok(.None) => .Ok(.Missing),
+        .Err(e) => .Err(trouble(e)),
     }
 }
 
@@ -348,7 +365,7 @@ fn CompactFolder.bad_file(mut f: CompactFolder, e: mcstore.StoreError, x: i32, z
 fn Store.read_region(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs } {
     let before = lines.len()
     let found = s.region_tag(dim, kind, x, z, mut lines)
-    s.count_failures(kind, dim, mut lines, before, LOAD_FAILED)
+    s.tell_of_read(kind, dim, x, z, found is .Err(_), mut lines, before)
     found
 }
 
@@ -371,7 +388,9 @@ fn Store.region_tag(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Ve
 fn Store.on_disk(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs } {
     let level: view Level = s.levels[dim.to_u64()]
     let files: view std.sync.Mutex<mcanvil.RegionStore> = if kind == .Entities { level.entities } else { level.poi }
+    s.read_begins()
     let found = read_bytes(files, x, z, mut lines)
+    s.read_done()
     let bytes = match found {
         .Ok(.Some(b)) => b.clone(),
         .Ok(.None) => return .Ok(.None),

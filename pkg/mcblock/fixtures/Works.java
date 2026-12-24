@@ -93,9 +93,10 @@ final class Works {
         all.values().removeIf(BlockState::isAir);
         Machines.lay(c, all);
         List<BlockPos> boxes = new ArrayList<>();
-        boolean hoppers = false;
+        boolean feels = false;
         for (BlockPos p : all.keySet()) {
-            hoppers |= c.l.getBlockState(p).getBlock() instanceof HopperBlock;
+            Block k = c.l.getBlockState(p).getBlock();
+            feels |= k instanceof HopperBlock || k instanceof net.minecraft.world.level.block.SculkSensorBlock;
             if (c.l.getBlockEntity(p) instanceof Container m) {
                 boxes.add(p);
                 filler.fill(p, m);
@@ -135,8 +136,8 @@ final class Works {
                         if (Math.abs(p.getX() - 8) > 7 || Math.abs(p.getZ() - 8) > 7) return skip("it leaves its chunk");
                         changed.put(Sim.packed(p), Block.getId(c.l.getBlockState(p)));
                     }
-                    // A thing on the ground is not part of this world, and hoppers would take it. Those by hand throw nothing to theirs.
-                    if (v.getInt(j) == Rig.ENTITY && hoppers && name.startsWith("random")) return skip("things near hoppers");
+                    // A thing on the ground is not part of this world: hoppers would take it, sensors hear it land. Those by hand throw nothing to theirs.
+                    if (v.getInt(j) == Rig.ENTITY && feels && name.startsWith("random")) return skip("things near hoppers or sensors");
                 }
                 if (v.size() > Machines.MOST) return skip("too much at once");
                 moved += changed.size();

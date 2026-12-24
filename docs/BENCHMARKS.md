@@ -282,6 +282,17 @@ Middle of three runs, one run each for 50 and 500; Calcite's column is from the 
   disk before they are made. Then flat worlds began to be made by the real generator, as in vanilla, instead of copying
   one chunk: 1,885 ms. Taking in finished chunks between two ticks, as vanilla does, brings that to 1,371 ms (each the
   middle or mean of three runs). A join costs 6.7 ms of processor time now, 4.75 ms on 23 December.
+- **Not every difference of this day was the server's.** `tools/build --symbols` left link-time optimisation out until 24 December
+  19:30 UTC, even with `BMC_LTO=full`. Programs with and without it were compared with each other, and it alone makes some
+  milliseconds of a tick with 200 players. `size bmc` tells them apart: the column `data` was 162 to 167 KB with it and 118 to
+  120 KB without. The 7.4 to 9.4 ms per join that were measured for builds of 12:07 and 13:11 are such cases.
+- **200 bots, mobs on, in the evening** (`test-1`, full link-time optimisation on both sides, by turns, three runs each):
+  build of 11:22, tick 6.7 to 7.4 ms, 99th percentile 12.7 to 15.8, 46 KB a second for each player; state of 16:01, which has the
+  locator bar, 9.6 to 11.3 ms, 13.1 to 21.9, 100 KB. The locator bar was far dearer at first: made cheaper it took the tick from
+  14.7 and 16.2 ms to 10.4 and 10.7 (two runs each, both without link-time optimisation).
+- **What joining costs, taken apart** (200 bots, full link-time optimisation, two runs each): builds of 08:31 and 09:19 took 3.5 to
+  3.9 and 6.0 to 6.6 ms for each join, but 2.9 to 3.3 and 4.2 to 4.3 when somebody had been there before and every chunk was made
+  (`--only joinmade`). So about half of that step is the flat world's chunks, made once by the real generator.
 - What one walking player is sent went from 1.79 to 0.73 KB a second, mostly through smaller chunk packets.
 
 ## Where time and memory go when making terrain (2026-12-24)
@@ -332,6 +343,20 @@ processor time away (`stolenPercent`). bmc is the merged state of about 15:10, `
 | Peak memory, MB | 551, 551 | 607, 611 |
 
 bmc alone, with 0.8 to 0.9% taken away, needed 6.51 and 6.60 ms. So bmc still needs about a fifth more processor time than Calcite.
+
+Later the same evening, with four savings in features and in unpacking half-made chunks, and with a test client that needs
+less processor time: three runs each in turns, median (lowest-highest), 1.6 to 3.3% taken away. bmc is the state of about 18:00.
+
+| | bmc | Calcite |
+|---|---:|---:|
+| CPU per chunk sent, ms | 6.48 (6.30-6.56) | 5.46 (5.40-5.47) |
+| Chunks sent per second | 503 (499-536) | 509 (502-510) |
+| KB sent per chunk | 6.10 (6.09-6.11) | 5.51 (5.50-5.54) |
+| Peak memory, MB | 539 (539-541) | 616 (612-616) |
+
+So bmc needs 19% more processor time, makes chunks about as fast and needs 12% less memory at its peak. The savings alone, bmc against
+bmc in turns while 0.2 to 0.4% was taken away, three runs each: 6.14 ms (5.95-6.14) instead of 6.25 (6.24-6.36). How much
+the host takes away changes bmc's figure by more than the savings do, so compare only runs made in turns.
 
 The benchmark divides by the 3,725 chunks the player is sent, which form a circle. Servers finish more than that: vanilla's
 tickets spread in a square, so 69 x 69 = 4,761 chunks are finished. Counted in the world each server had saved after a run:

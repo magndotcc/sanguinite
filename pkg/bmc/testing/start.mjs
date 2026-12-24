@@ -49,6 +49,15 @@ const tests = {
     other.close(); await s.start({ keep: true }); assert.equal((await s.stop()).code, 0)
   },
 
+  async damaged_settings_are_named () {
+    // Java's `Properties.load` throws at this escape, so vanilla doesn't start either.
+    const s = new Server('start-settings'); fs.rmSync(s.dir, { recursive: true, force: true }); fs.mkdirSync(s.dir, { recursive: true })
+    const text = 'motd=\\u12\nserver-ip=127.0.0.1\n'; fs.writeFileSync(path.join(s.dir, 'server.properties'), text)
+    await assert.rejects(s.start({ keep: true }), /did not start/)
+    assert.equal(s.code, 1, s.log); assert.match(s.log, /server\.properties: .+/, 'the file and what is wrong with it')
+    assert.equal(fs.readFileSync(path.join(s.dir, 'server.properties'), 'utf8'), text, 'the owner\'s file was changed'); assert.equal(fs.existsSync(path.join(s.dir, 'world')), false)
+  },
+
   async what_cannot_load_lets_everybody_go () {
     const s = new Server('start-broken'); fs.rmSync(s.dir, { recursive: true, force: true })
     const pack = path.join(s.dir, 'world/datapacks/bad'); fs.mkdirSync(path.join(pack, 'data/my/dimension_type'), { recursive: true })

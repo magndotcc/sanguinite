@@ -91,7 +91,7 @@ const ENTITIES: str = "entities"
 
 /// A saved chunk in mcstore's form. The quick way takes full chunks of bmc and vanilla; anything
 /// unusual goes through its NBT, which mcstore keeps whatever it holds.
-fn to_stored(mut w: Worker, names: Names, compact: mcstore.GameNames, move save: ChunkSave, saved_at: u32) -> mcstore.StoredChunk fails { mcanvil.ChunkError, mcstore.StoreError } {
+fn Store.to_stored(s: Store, mut w: Worker, names: Names, compact: mcstore.GameNames, move save: ChunkSave, saved_at: u32) -> mcstore.StoredChunk fails { mcanvil.ChunkError, mcstore.StoreError } {
     if quick_block_entities(save, names) is .Some(entities) {
         if quick_extra(save.rest) is .Some(extra) { return stored_quickly(move save, move entities, move extra, saved_at) }
     }
@@ -100,10 +100,26 @@ fn to_stored(mut w: Worker, names: Names, compact: mcstore.GameNames, move save:
     w.writer.write_chunk(names.anvil, save.chunk, save.rest, mut w.bytes)?
     let root = compound_of(w.bytes.view_of())?
     let shape = mcstore.WorldShape { dimension: save.chunk.dimension, min_section: save.chunk.min_y() >> 4, sections: save.chunk.section_count() }
-    let keep = mcstore.KeepNames.new(compact.clone())
+    let keep = s.borrow_names(compact)
     let c = mcstore.from_nbt(root, mut keep, shape, (save.rest.x, save.rest.z))?
+    s.return_names(move keep)
     c.saved_at = saved_at
     c
+}
+
+/// The game's names with room for others. A copy of them takes longer than all the rest of a chunk, so those that were used
+/// stay until `let_go`: as many as threads that write at once.
+fn Store.borrow_names(s: Store, compact: mcstore.GameNames) -> mcstore.KeepNames<mcstore.GameNames> {
+    if s.spare_names.with({ mut all => (try all.pop()).ok() }) is .Some(k) { return k }
+    let _ = s.copied_names.fetch_add(1, .Relaxed)
+    mcstore.KeepNames.new(compact.clone())
+}
+
+fn Store.return_names(s: Store, move k: mcstore.KeepNames<mcstore.GameNames>) {
+    let k = k
+    k.forget()
+    let given = Option.Some(move k)
+    s.spare_names.with({ mut all => if std.mem.replace(mut given, .None) is .Some(one) { all.push(one) } })
 }
 
 /// Where block entities of kinds nobody knows are in a compact chunk, whose own list has only known ones. Vanilla
@@ -137,7 +153,7 @@ fn show_strangers(mut rest: mcanvil.ChunkNbt) {
 }
 
 fn compound_of(bytes: [u8]) -> mcnbt.Compound fails { mcanvil.ChunkError } {
-    let named = mcnbt.read_named(bytes, mcanvil.CHUNK_QUOTA) catch { e => fail mcanvil.ChunkError { exception: "IOException", message: mcanvil.nbt_error_string(e) } }
+    let named = mcnbt.read_file_named(bytes, mcanvil.CHUNK_QUOTA) catch { e => fail mcanvil.ChunkError { exception: "IOException", message: mcanvil.nbt_error_string(e) } }
     match move named.tag {
         .Compound(c) => c,
         _ => fail mcanvil.ChunkError { exception: "IOException", message: "Root tag must be a named compound tag" },
@@ -158,28 +174,30 @@ fn quick_block_entities(save: ChunkSave, names: Names) -> Option<Vec<mcworld.Blo
         for e in c.entries() {
             if e.key != "id" && e.key != "x" && e.key != "y" && e.key != "z" { data.put(e.key, e.value.clone()) }
         }
-        out.push(mcworld.BlockEntity { x: x & 15, y, z: z & 15, type_id, data: unnamed(.Compound(move data))? })
+        out.push(mcworld.BlockEntity { x: x & 15, y, z: z & 15, type_id, data: unnamed(.Compound(move data), 2)? })
     }
     .Some(out)
 }
 
-fn unnamed(tag: mcnbt.Tag) -> Option<Vec<u8>> {
+/// A piece of a chunk that stands `depth` levels deep in its NBT; none for one that goes deeper than files may. Then the
+/// whole chunk goes through its NBT, which leaves out what is too deep.
+fn unnamed(tag: mcnbt.Tag, depth: u64) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
-    if (try mcnbt.write_unnamed(tag, mut out)) is .Err(_) { return .None }
+    if (try mcnbt.write_unnamed_with(tag, mcnbt.WriteOptions { depth }, mut out)) is .Err(_) { return .None }
     .Some(out.into_vec())
 }
 
 fn quick_extra(rest: mcanvil.ChunkNbt) -> Option<Vec<u8>> {
     if rest.status != FULL || !rest.entities.is_empty() { return .None }
     let extra = if rest.opaque.is_empty() { mcnbt.Compound.new() } else {
-        match (try mcnbt.read_unnamed(rest.opaque.view_of(), mcanvil.CHUNK_QUOTA)) {
+        match (try mcnbt.read_file_unnamed(rest.opaque.view_of(), mcanvil.CHUNK_QUOTA)) {
             .Ok(.Compound(c)) => c.clone(),
             _ => return .None,
         }
     }
     if extra.contains(mcanvil.SECTION_EXTRAS) { return .None }
     extra.put_compound(STRUCTURES, rest.structures.clone())
-    unnamed(.Compound(move extra))
+    unnamed(.Compound(move extra), 0)
 }
 
 fn stored_quickly(move save: ChunkSave, move entities: Vec<mcworld.BlockEntity>, move extra: Vec<u8>, saved_at: u32) -> mcstore.StoredChunk {
@@ -267,7 +285,7 @@ fn parsed(names: Names, root: mcnbt.Compound, x: i32, z: i32, dimension: mcworld
 
 fn loaded_quickly(c: mcstore.StoredChunk, names: Names) -> Option<mcanvil.ChunkNbt> {
     let all = if c.extra.is_empty() { mcnbt.Compound.new() } else {
-        match (try mcnbt.read_unnamed(c.extra.view_of(), mcanvil.CHUNK_QUOTA)) {
+        match (try mcnbt.read_file_unnamed(c.extra.view_of(), mcanvil.CHUNK_QUOTA)) {
             .Ok(.Compound(e)) => e.clone(),
             _ => return .None,
         }
@@ -275,7 +293,7 @@ fn loaded_quickly(c: mcstore.StoredChunk, names: Names) -> Option<mcanvil.ChunkN
     if all.contains(ENTITIES) || all.contains("mcstore:sections") { return .None }
     let rest = mcanvil.ChunkNbt.beside(c.chunk, FULL)
     rest.structures = match all.remove(STRUCTURES) { .Some(.Compound(s)) => s.clone(), _ => return .None }
-    if !all.is_empty() { rest.opaque = unnamed(.Compound(move all))? }
+    if !all.is_empty() { rest.opaque = unnamed(.Compound(move all), 0)? }
     rest.last_update = c.last_update
     rest.inhabited_time = c.inhabited_time
     rest.light_correct = c.light_correct
@@ -283,7 +301,7 @@ fn loaded_quickly(c: mcstore.StoredChunk, names: Names) -> Option<mcanvil.ChunkN
     set_marks(mut rest, c.post_processing)
     if c.post_processing.len() != rest.post_processing.len() { return .None }
     for b in c.chunk.block_entities {
-        let .Ok(.Compound(data)) = (try mcnbt.read_unnamed(b.data.view_of(), mcanvil.CHUNK_QUOTA)) else { return .None }
+        let .Ok(.Compound(data)) = (try mcnbt.read_file_unnamed(b.data.view_of(), mcanvil.CHUNK_QUOTA)) else { return .None }
         let tag = data.clone()
         tag.put_string("id", names.block_entities.name(b.type_id))
         tag.put_int("x", (c.chunk.x << 4) | b.x)

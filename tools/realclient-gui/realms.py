@@ -187,7 +187,7 @@ def end():
     t.con(f"execute in minecraft:the_end positioned 40 0 0 positioned over motion_blocking run tp {t.N} ~ ~2 ~ 90 0")
     time.sleep(3)
     mark, way, turns = wander(45, "92-end")
-    kinds = collections.Counter(f["name"] for f in t.since(begin, "add"))
+    kinds = collections.Counter({f["id"]: f["name"] for f in t.since(begin, "add")}.values())  # who leaves the view and comes back counts once
     server_well(begin)
     t.check("the dragon flies there", kinds["ender_dragon"] == 1, dict(kinds))
     fought = any("end_crystal" in f["types"] for f in t.since(0, "gone"))  # an earlier scene took the crystals

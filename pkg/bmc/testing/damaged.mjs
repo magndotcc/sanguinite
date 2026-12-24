@@ -94,11 +94,11 @@ function damageFile (file, d) {
 const TILES = `chest barrel furnace[lit=true] blast_furnace smoker hopper dropper dispenser crafter brewing_stand beacon spawner trial_spawner vault jukebox lectern
  oak_sign oak_hanging_sign campfire[lit=true] conduit beehive bell enchanting_table ender_chest decorated_pot chiseled_bookshelf suspicious_sand sculk_sensor
  calibrated_sculk_sensor sculk_shrieker sculk_catalyst creaking_heart daylight_detector comparator command_block repeating_command_block structure_block jigsaw shulker_box
- red_banner player_head end_gateway end_portal moving_piston shelf copper_golem_statue`.split(/\s+/)
+ red_banner player_head end_gateway end_portal moving_piston oak_shelf copper_golem_statue`.split(/\s+/)
 const MOBS = `pig cow sheep wolf cat villager wandering_trader zombie zombie_villager skeleton creeper enderman bee fox panda llama trader_llama horse skeleton_horse camel goat axolotl frog
  tadpole allay warden piglin hoglin zoglin strider ghast phantom slime magma_cube shulker evoker vindicator pillager ravager witch vex guardian squid dolphin turtle cod pufferfish rabbit
- parrot chicken armadillo sniffer breeze bogged iron_golem snow_golem copper_golem creaking item experience_orb tnt falling_block arrow trident fireball small_fireball wither_skull potion
- ender_pearl eye_of_ender firework_rocket fishing_bobber boat chest_boat minecart chest_minecart hopper_minecart furnace_minecart tnt_minecart spawner_minecart command_block_minecart armor_stand
+ parrot chicken armadillo sniffer breeze bogged iron_golem snow_golem copper_golem creaking item experience_orb tnt falling_block arrow trident fireball small_fireball wither_skull splash_potion lingering_potion
+ ender_pearl eye_of_ender firework_rocket fishing_bobber oak_boat oak_chest_boat minecart chest_minecart hopper_minecart furnace_minecart tnt_minecart spawner_minecart command_block_minecart armor_stand
  item_frame painting leash_knot area_effect_cloud lightning_bolt end_crystal block_display text_display item_display interaction marker evoker_fangs llama_spit shulker_bullet wind_charge
  ominous_item_spawner mannequin nautilus happy_ghast`.split(/\s+/)
 
@@ -115,14 +115,16 @@ async function made (format) {
   for (const line of [
     'data merge block -12 -59 8 {Items:[{Slot:0b,id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":5,"minecraft:enchantments":{"minecraft:sharpness":3}}},{Slot:4b,id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"stone",count:5}]}}]}',
     'data merge block -8 -59 8 {Items:[{Slot:0b,id:"minecraft:iron_ore",count:9},{Slot:1b,id:"minecraft:coal",count:9}]}',
-    'give Rita potion[potion_contents={potion:"strength",custom_effects:[{id:"speed",amplifier:3,duration:600}]}] 2', 'give Rita fireworks 5', 'give Rita filled_map 1', 'give Rita crossbow[charged_projectiles=[{id:"arrow"}]]',
+    'give Rita potion[potion_contents={potion:"strength",custom_effects:[{id:"speed",amplifier:3,duration:600}]}] 2', 'give Rita firework_rocket 5', 'give Rita filled_map 1', 'give Rita crossbow[charged_projectiles=[{id:"arrow"}]]',
     'effect give Rita speed 1000 3', 'effect give Rita absorption 1000 2', 'effect give @e[type=pig] poison 1000 1', 'xp add Rita 50 levels',
     'item replace entity Rita armor.head with diamond_helmet[enchantments={respiration:3}]', 'attribute Rita max_health base set 30',
     'time set 5000', 'weather thunder', 'scoreboard objectives add kills dummy', 'scoreboard players set Rita kills 42', 'bossbar add my:bar "Bar"', 'team add red', 'team join red Rita',
     'worldborder set 5000 100', 'data merge storage my:box {a:5}', 'schedule function a:b 100', 'spawnpoint Rita 1 -60 1', 'tick rate 20', 'setblock 6 -60 6 water', 'setblock 5 -60 6 redstone_wire', 'summon horse 0 -60 0 {Passengers:[{id:"pig"}],Tame:1b,SaddleItem:{id:"saddle",count:1}}',
   ]) await say(line)
   await sleep(1500); await say('save-all flush'); await sleep(500)
-  b.close?.(); const r = await s.stop()
+  b.close?.(); const r = await s.stop('SIGTERM', 40000)
+  // A misspelt name would be missing from every world.
+  const wrong = [...new Set(s.log.match(/(Can't find element|Unknown (item|block|entity)).*/g) ?? [])]; if (wrong.length) throw new Error(`not in the world: ${wrong.join('; ')}`)
   if (r.code !== 0) throw new Error(`the whole world could not be made: ${r.code}\n${s.log.slice(-3000)}`)
   return s.dir
 }
@@ -152,10 +154,10 @@ async function round (n, from, format) {
     b.close?.(); b.packets.length = 0
   } catch {}
   if (s.log.length > 3e6) much = 'logs without end'
-  // What a server that will not stop is at.
-  let threads = ''
-  const late = setTimeout(() => { try { for (const t of fs.readdirSync(`/proc/${s.pid}/task`)) { const at = `/proc/${s.pid}/task/${t}`; threads += `${fs.readFileSync(at + '/comm', 'utf8').trim()} ${fs.readFileSync(at + '/stat', 'utf8').split(') ')[1].split(' ').filter((_, i) => [0, 11, 12].includes(i)).join(' ')} ${fs.readFileSync(at + '/wchan', 'utf8')}\n` } } catch {} }, 8000)
-  const r = await s.stop(); clearTimeout(late); s.log += threads
+  // What a server that will not stop is at, whoever is not just waiting first. A busy disk may take many seconds for the files.
+  let threads = []
+  const late = setTimeout(() => { try { for (const t of fs.readdirSync(`/proc/${s.pid}/task`)) { const at = `/proc/${s.pid}/task/${t}`; threads.push(`${fs.readFileSync(at + '/comm', 'utf8').trim()} ${fs.readFileSync(at + '/stat', 'utf8').split(') ')[1].split(' ').filter((_, i) => [0, 11, 12].includes(i)).join(' ')} ${fs.readFileSync(at + '/wchan', 'utf8')}\n`) } } catch {} }, 35000)
+  const r = await s.stop('SIGTERM', 40000); clearTimeout(late); s.log += threads.sort((a, b) => /futex/.test(a) - /futex/.test(b)).join('')
   if (s.log.includes('blood trap')) return bad('trapped')
   if (much) return bad(much, Math.max(0, s.log.length - 1500))
   if (r.signal) return bad(`ended by ${r.signal}`)

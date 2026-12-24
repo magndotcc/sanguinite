@@ -6,7 +6,7 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { LEVELS, change, plain, probe } from './record_vanilla.mjs'
+import { LEVELS, change, living, plain, probe } from './record_vanilla.mjs'
 import { readNbt } from './world_files.mjs'
 
 const SEED = '42'
@@ -33,10 +33,12 @@ const run = probe(work, s => {
                     generator.spawnOriginalMobs(region(fake, world, state, seed, heights, containers, mx, mz, near));
                     CompoundTag all = new CompoundTag(); net.minecraft.nbt.ListTag es = new net.minecraft.nbt.ListTag();
                     // They are read back from the chunk as it becomes a whole one, ChunkStatusTasks.postLoadProtoChunk, which changes some of them.
-                    net.minecraft.world.entity.EntityType.loadEntitiesRecursive(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, access, mid.getEntities()), fake, net.minecraft.world.entity.EntitySpawnReason.LOAD).forEach(e -> {
+                    var read = net.minecraft.world.entity.EntityType.loadEntitiesRecursive(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, access, mid.getEntities()), fake, net.minecraft.world.entity.EntitySpawnReason.LOAD).toList();
+                    // Riders come by themselves here, and are saved with whom they ride on.
+                    for (var e : read) if (!e.isPassenger()) {
                         var one = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, access);
                         if (e.save(one)) es.add(one.buildResult());
-                    });
+                    }
                     if (es.size() != mid.getEntities().size()) throw new IllegalStateException("only " + es.size() + " of " + mid.getEntities().size() + " can be read back");
                     all.put("mobs", es); all.putInt("before", before);
                     // What decides about them: the biome over the chunk's corner, and how high the ground is.
@@ -48,38 +50,7 @@ const run = probe(work, s => {
                 for (int dz = -1; dz <= 1; dz++) {
                     for (int dx = -1; dx <= 1; dx++) {
                         write(`)
-  s = change(s, "        // The level's data, as the region's: what a structure's mob asks as it's made.", `        @Override
-        public net.minecraft.world.level.gamerules.GameRules getGameRules() {
-            return RULES;
-        }
-
-        @Override
-        public long getGameTime() {
-            return 0L;
-        }
-
-        // What a world saves beside its chunks: new, whoever asks.
-        @Override
-        public net.minecraft.world.level.storage.SavedDataStorage getDataStorage() {
-            try { return (Store) allocate(Store.class); } catch (Exception e) { throw new IllegalStateException(e); }
-        }
-
-        private static final class Store extends net.minecraft.world.level.storage.SavedDataStorage {
-            private Store() { super(null, null, null); }
-            @Override public <T extends net.minecraft.world.level.saveddata.SavedData> T computeIfAbsent(net.minecraft.world.level.saveddata.SavedDataType<T> type) { return type.constructor().get(); }
-        }
-
-        // The level's data, as the region's: what a structure's mob asks as it's made.`)
-  s = change(s, "    private static final Data DATA = new Data();", `    private static final net.minecraft.world.level.gamerules.GameRules RULES = new net.minecraft.world.level.gamerules.GameRules(FeatureFlags.DEFAULT_FLAGS);
-    private static final Data DATA = new Data();`)
-  s = change(s, "    private static final class Data implements LevelData {", `    private static final class Data implements net.minecraft.world.level.storage.WritableLevelData {
-        @Override
-        public void setSpawn(LevelData.RespawnData data) {
-        }
-`)
-  s = change(s, "            fake.source = (Source) allocate(Source.class);", `            Field levelData = net.minecraft.world.level.Level.class.getDeclaredField("levelData"); levelData.setAccessible(true); levelData.set(fake, DATA);
-            fake.source = (Source) allocate(Source.class);`)
-  return s
+  return living(s)
 })
 fs.mkdirSync(out, { recursive: true })
 for (const [name, places] of Object.entries(PLACES)) {

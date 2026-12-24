@@ -2,9 +2,13 @@
 // What players meet seldom and no other test runs: node pkg/bmc/testing/seldom.mjs [test ...]
 // Each expected value names the class of vanilla that says so.
 import assert from 'assert/strict'
+import fs from 'fs'
+import path from 'path'
+import zlib from 'zlib'
 import { sleep } from './server.mjs'
 import { runTests, until_ } from './client.mjs'
 import { open, enter } from './field.mjs'
+import { Writer } from '../../../tools/bot/lib/wire.mjs'
 
 const yes = t => /passed/i.test(t)
 /** A field nobody else changes: chunks around 0,0 are loaded, no mobs come by themselves. */
@@ -94,7 +98,9 @@ const tests = {
     await s.all([['time set midnight', /./], ['gamerule advance_time false', /./], ['summon enderman 4 -60 4 {Tags:["e"],carriedBlockState:{id:"minecraft:melon"},PersistenceRequired:1b}', /Summoned/]])
     const melon = async () => /melon/.test(await s.look('@e[tag=e,limit=1]', 'carriedBlockState'))
     assert.ok(await melon(), 'it came without the melon')
-    for (let i = 0; i < 12 && await melon(); i++) await s.sprint(3000)
+    // Looked at often: it takes the melon up again some thousand ticks later.
+    for (let i = 0; i < 120 && await melon(); i++) await s.sprint(200)
+    await s.say('gamerule mob_griefing false')
     assert.ok(await s.is('entity @e[tag=e]') && !await melon(), 'it still has the melon')
     assert.match(await s.say('fill -32 -60 -32 47 -59 47 air replace melon'), /filled 1 block/); await s.end()
   },
@@ -216,6 +222,34 @@ const tests = {
     await p.leave(); await s.end()
   },
 
+  /** ServerPlayer.findRespawnAndUseSpawnBlock asks for the rule of the player's own bed, where it stands: whoever slept comes back
+   * beside it after a restart, after somebody used a bed with another rule, and from another level. */
+  async bed_after_restart () {
+    let s = await field('bed'), p
+    const beside = async when => {
+      p.dead = false; await s.say('kill Bea'); await until_(() => p.dead, 3000, `the end of Bea ${when}`); await p.respawn(); await sleep(1500)
+      assert.ok(yes(await s.say('execute in overworld if entity @a[name=Bea,x=30,y=-60,z=4,distance=..4]')), `Bea is not back beside the bed ${when}: ${await s.look('Bea', 'Pos')}`)
+      assert.match(await s.look('Bea', 'respawn'), /31, -60, 4/, `the bed is forgotten ${when}`)
+    }
+    const again = async () => { await p.leave(); await s.end(); const t = await open('seldom-bed', undefined, true); t.look = async (who, at) => (await t.say(`data get entity ${who} ${at}`)).replace(/^.*?data: /s, ''); t.end = async () => assert.equal((await t.stop()).code, 0); s = t; p = await enter(s, 'Bea') }
+    await s.all([['gamerule spawn_mobs false', /./], ['setblock 31 -60 4 red_bed[facing=east,part=head]', /Changed/], ['setblock 30 -60 4 red_bed[facing=east,part=foot]', /Changed/]])
+    p = await enter(s, 'Bea'); await s.all([['tp Bea 28.5 -60 4.5', /./], ['time set 14000', /./]]); await sleep(1200)
+    await p.empty(); await p.use(at(30, -60, 4)); await until_(async () => /31, -60, 4/.test(await s.look('Bea', 'respawn')), 3000, 'the new spawn')
+    await until_(async () => /31, -60, 4/.test(await s.look('Bea', 'sleeping_pos')), 3000, 'Bea asleep'); await until_(async () => !/31, -60, 4/.test(await s.look('Bea', 'sleeping_pos')), 15000, 'the morning')
+    await again(); await s.say('tp Bea 0.5 -60 0.5'); await sleep(500); await beside('after a restart')
+    // Straw is no place to come back to, and says nothing about Bea's bed.
+    const q = await enter(s, 'Stan'); await s.all([['setblock -9 -60 4 straw_bed[facing=west,part=head]', /Changed/], ['setblock -8 -60 4 straw_bed[facing=west,part=foot]', /Changed/], ['tp Stan -6.5 -60 4.5', /./], ['time set 14000', /./]]); await sleep(1200)
+    await q.empty(); await q.use(at(-8, -60, 4)); await until_(async () => /-9, -60, 4/.test(await s.look('Stan', 'sleeping_pos')), 3000, 'Stan asleep')
+    await beside('after a click on straw'); await q.leave()
+    // From the Nether, where a bed blows up and is no spawn point.
+    await s.all([['execute in the_nether run forceload add 0 0', /./], ['execute in the_nether run fill 0 99 0 8 99 8 obsidian', /./], ['execute in the_nether run fill 0 100 0 8 104 8 air', /./],
+      ['execute in the_nether run setblock 6 100 4 red_bed[facing=east,part=head]', /./], ['execute in the_nether run setblock 5 100 4 red_bed[facing=east,part=foot]', /./], ['effect give Bea resistance infinite 4 true', /./], ['execute in the_nether run tp Bea 2.5 100 4.5', /./]])
+    await until_(() => /nether/.test(String(p.dimension)), 5000, 'the Nether'); await sleep(1200)
+    await p.empty(); await p.use(at(5, 100, 4)); await until_(async () => yes(await s.say('execute in the_nether if block 5 100 4 #air')) || yes(await s.say('execute in the_nether if block 5 100 4 fire')), 3000, 'the bed blown up')
+    await beside('from the Nether')
+    await again(); await beside('after another restart'); await p.leave(); await s.end()
+  },
+
   /** ServerPlayer.respawn in a hardcore world: as a spectator. */
   async hardcore () {
     const s = await field('hardcore', { hardcore: 'true' })
@@ -232,6 +266,94 @@ const tests = {
     await until_(() => p.packets.slice(from).some(k => k.name === 'game_event' && k.payload[0] === 4), 5000, 'the credits')
     await p.respawn(); await until_(() => /overworld/.test(String(p.dimension)), 5000, 'home'); await sleep(800)
     assert.ok(await s.is('entity @a[name=Enid,x=0,y=-60,z=0,distance=..40]')); await p.leave(); await s.end()
+  },
+
+  /** StructureTemplateManager.save and StructureTemplate.placeEntities: what a player saved is there after a restart, and turns with all that is in it. */
+  async structure_file () {
+    const s = await field('structure')
+    const p = await enter(s, 'Stella')
+    await s.all([['op Stella', /./], ['gamemode creative Stella', /./], ['tp Stella -2.5 -60 -2.5', /./],
+      ['setblock 0 -60 0 stone', /Changed/], ['setblock 3 -60 1 oak_stairs[facing=east]', /Changed/], ['setblock 1 -60 3 chest[facing=north]{Items:[{Slot:0b,id:"minecraft:diamond",count:5}]}', /Changed/], ['setblock 2 -59 0 stone', /Changed/],
+      ['summon item_frame 2 -59 1 {Facing:3b,Item:{id:"minecraft:apple",count:1}}', /Summoned/], ['summon pig 3.25 -60 3.5 {NoAI:1b,Rotation:[30f,0f],Tags:["p"]}', /Summoned/], ['setblock -1 -60 -1 structure_block[mode=save]', /Changed/]])
+    await sleep(300)
+    // Save the 5 x 4 x 5 blocks from 0 -60 0 on, with entities (no flag set).
+    const w = new Writer().i64((BigInt.asUintN(26, -1n) << 38n | BigInt.asUintN(26, -1n) << 12n | BigInt.asUintN(12, -60n)) - (1n << 64n)).varint(1).varint(0).string('minecraft:house')
+    for (const v of [1, 0, 1, 5, 4, 5]) w.i8(v)
+    p.send('play', 'set_structure_block', w.varint(0).varint(0).string('').f32(1).varlong(0n).i8(0))
+    const folder = path.join(s.dir, 'world/generated/minecraft/structure'); const file = path.join(folder, 'house.nbt')
+    await until_(() => fs.existsSync(file), 5000, 'the file of the structure')
+    await p.leave(); await s.end()
+    const deep = path.join(s.dir, 'world/generated/my/structure/a/b'); fs.mkdirSync(deep, { recursive: true }); fs.copyFileSync(file, path.join(deep, 'c.nbt')); fs.writeFileSync(path.join(folder, 'bad.nbt'), 'no structure')
+    const t = await open('seldom-structure', undefined, true)
+    await t.all([['place template minecraft:house 20 -60 20 clockwise_90', /Generated|Placed|Loaded/i], ['place template my:a/b/c 40 -60 20 none front_back', /Generated|Placed|Loaded/i]])
+    assert.match(await t.say('place template minecraft:bad 60 -60 20'), /no template|invalid|failed/i)
+    const block = async what => assert.ok(yes(await t.say('execute if block ' + what)), what)
+    await block('20 -60 20 stone'); await block('19 -60 23 oak_stairs[facing=south]'); await block('17 -60 21 chest[facing=east]'); assert.equal(await t.items('17 -60 21'), 5)
+    await block('40 -60 20 stone'); await block('37 -60 21 oak_stairs[facing=west]'); await block('39 -60 23 chest[facing=north]'); assert.equal(await t.items('39 -60 23'), 5)
+    const near = async (kind, x, y, z, at) => (await t.say(`data get entity @e[type=${kind},x=${x},y=${y},z=${z},distance=..0.6,limit=1] ${at}`)).replace(/^.*?data: /s, '')
+    assert.match(await near('item_frame', 19.97, -58.5, 22.5, 'Facing'), /^4b/); assert.match(await near('item_frame', 38.5, -58.5, 21.03, 'Facing'), /^3b/)
+    assert.match(await near('pig', 17.5, -60, 23.25, 'Rotation[0]'), /^120(\.0)?f/); assert.match(await near('pig', 37.75, -60, 23.5, 'Rotation[0]'), /^-30(\.0)?f/)
+    // StructureTemplate.transform, Entity.rotate and mirror: the other turns, and the other mirror.
+    await t.all([['place template minecraft:house 20 -60 -20 180', /Generated|Placed|Loaded/i], ['place template minecraft:house 40 -60 -20 counterclockwise_90', /Generated|Placed|Loaded/i], ['place template minecraft:house 0 -60 -20 none left_right', /Generated|Placed|Loaded/i]])
+    await block('17 -60 -21 oak_stairs[facing=west]'); await block('19 -60 -23 chest[facing=south]'); await block('41 -60 -23 oak_stairs[facing=north]'); await block('43 -60 -21 chest[facing=west]')
+    await block('3 -60 -21 oak_stairs[facing=east]'); await block('1 -60 -23 chest[facing=south]')
+    assert.match(await near('item_frame', 18.5, -58.5, -20.03, 'Facing'), /^2b/); assert.match(await near('item_frame', 41.03, -58.5, -21.5, 'Facing'), /^5b/); assert.match(await near('item_frame', 2.5, -58.5, -20.03, 'Facing'), /^2b/)
+    const yaw = async (x, z) => (parseFloat(await near('pig', x, -60, z, 'Rotation[0]')) + 720) % 360
+    assert.deepEqual([await yaw(17.75, -22.5), await yaw(43.5, -22.25), await yaw(3.25, -22.5)], [210, 300, 150])
+    // The six pigs are six, not one with the same UUID.
+    assert.equal(await t.count('@e[type=pig,tag=p]'), 6)
+    const r = await t.stop(); assert.equal(r.code, 0); assert.match(t.log, /Couldn't load structure/)
+  },
+
+  /** TemplateSource.load: a structure file of an older game is brought up to date (blocks, items, signs, entities). This one is as 1.15.2 writes it. */
+  async old_structure_file () {
+    const u16 = n => Buffer.from([n >> 8, n & 255]), i32 = n => { const b = Buffer.alloc(4); b.writeInt32BE(n); return b }
+    const str = s => Buffer.concat([u16(Buffer.byteLength(s)), Buffer.from(s)])
+    const I = n => [3, i32(n)], B = n => [1, Buffer.from([n & 255])], S = s => [8, str(s)], D = n => { const b = Buffer.alloc(8); b.writeDoubleBE(n); return [6, b] }
+    const L = all => [9, Buffer.concat([Buffer.from([all.length ? all[0][0] : 0]), i32(all.length), ...all.map(x => x[1])])]
+    const C = o => [10, Buffer.concat([...Object.entries(o).map(([k, [id, b]]) => Buffer.concat([Buffer.from([id]), str(k), b])), Buffer.from([0])])]
+    const block = (state, x, y, z, nbt) => C({ state: I(state), pos: L([I(x), I(y), I(z)]), ...(nbt && { nbt: C(nbt) }) })
+    const whole = C({ DataVersion: I(2230), size: L([I(3), I(2), I(2)]),
+      palette: L([C({ Name: S('minecraft:grass_path') }), C({ Name: S('minecraft:chest'), Properties: C({ facing: S('west'), type: S('single'), waterlogged: S('false') }) }), C({ Name: S('minecraft:oak_sign'), Properties: C({ rotation: S('4'), waterlogged: S('false') }) })]),
+      blocks: L([block(0, 0, 0, 0), block(1, 1, 0, 0, { id: S('minecraft:chest'), Items: L([C({ Slot: B(3), id: S('minecraft:diamond_sword'), Count: B(1), tag: C({ Damage: I(7), display: C({ Name: S('{"text":"Oldie"}') }) }) }), C({ Slot: B(4), id: S('minecraft:apple'), Count: B(6) })]) }),
+        block(2, 2, 0, 0, { id: S('minecraft:sign'), Text1: S('{"text":"Hello"}'), Text2: S('{"text":""}'), Text3: S('{"text":""}'), Text4: S('{"text":""}'), Color: S('red') })]),
+      entities: L([C({ pos: L([D(0.5), D(1), D(1.5)]), blockPos: L([I(0), I(1), I(1)]), nbt: C({ id: S('minecraft:zombie_pigman'), NoAI: B(1), Tags: L([S('old')]) }) })]) })
+    const s = await field('old-structure'); await s.end()
+    const folder = path.join(s.dir, 'world/generated/minecraft/structure'); fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(path.join(folder, 'old.nbt'), zlib.gzipSync(Buffer.concat([Buffer.from([10, 0, 0]), whole[1]])))
+    const t = await open('seldom-old-structure', undefined, true)
+    assert.match(await t.say('place template minecraft:old 4 -60 4'), /Generated|Placed|Loaded/i)
+    const has = async what => assert.ok(yes(await t.say('execute if ' + what)), what)
+    await has('block 4 -60 4 dirt_path'); await has('block 5 -60 4 chest[facing=west]'); await has('block 6 -60 4 oak_sign[rotation=4]')
+    await has('items block 5 -60 4 container.3 diamond_sword[damage=7]'); await has('items block 5 -60 4 container.4 apple[count=6]')
+    assert.match(await t.say('data get block 5 -60 4 Items[{Slot:3b}].components."minecraft:custom_name"'), /Oldie/)
+    assert.match(await t.say('data get block 6 -60 4 front_text.messages[0]'), /Hello/); assert.match(await t.say('data get block 6 -60 4 front_text.color'), /red/)
+    assert.equal(await t.count('@e[type=zombified_piglin,tag=old,x=4.5,y=-59,z=5.5,distance=..0.1]'), 1)
+    assert.equal((await t.stop()).code, 0)
+  },
+
+  /** ExplorationMapFunction with skip_existing_chunks: a treasure that a map leads to is taken, after a restart too (StructureManager.addReference). */
+  async maps_after_restart () {
+    const props = { 'level-type': 'minecraft:normal', 'level-seed': '42', gamemode: 'creative' }
+    const chart = '{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:buried_treasure_map",modifier:[{type:"minecraft:exploration_map",destination:"#minecraft:on_treasure_maps",decoration:"minecraft:red_x",zoom:1}]}]}]}'
+    const ask = async (s, k) => {
+      const p = await enter(s, 'Magda'); await s.say('clear Magda')
+      const all = []
+      for (let i = 0; i < k; i++) {
+        assert.match(await s.say(`execute at Magda run loot replace entity Magda hotbar.${i} loot ${chart}`), /Dropped|Replaced|\d/)
+        let said = ''
+        await until_(async () => /red_x|"\+"|x: /.test(said = await s.say(`data get entity Magda Inventory[{Slot:${i}b}].components."minecraft:map_decorations"`)), 20000, `map ${i}`)
+        const [x, z] = ['x', 'z'].map(n => said.match(new RegExp(`\\b${n}: (-?[\\d.]+)`))[1]); all.push(`${x} ${z}`)
+      }
+      await sleep(1500); await p.leave(); return all
+    }
+    const s = await open('seldom-maps', undefined, false, props)
+    const first = await ask(s, 2); assert.equal((await s.stop()).code, 0)
+    assert.notEqual(first[0], first[1], 'two maps to one treasure')
+    assert.ok(fs.existsSync(path.join(s.dir, 'world/data/bmc/claimed_structures.dat')), 'the list of treasures taken')
+    const t = await open('seldom-maps', undefined, true, props)
+    const then = await ask(t, 2); assert.equal((await t.stop()).code, 0)
+    assert.equal(new Set([...first, ...then]).size, 4, `after a restart ${then}, before it ${first}`)
   }
 }
 await runTests(tests, { limit: 70000 })

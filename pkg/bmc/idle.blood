@@ -10,6 +10,9 @@ pub shareable extern service Allocator {
     fn advise(from: u64, bytes: u64, what: i32) -> i32 = "madvise"
     /// How far a thread stands back behind the others, 0 to 19; `which` 0 and `who` 0 are the calling thread (on Linux).
     fn yield_by(which: i32, who: u32, much: i32) -> i32 = "setpriority"
+    /// A limit of the system's for this program: two numbers of 8 bytes, the one in force and the one it may be raised to.
+    fn limit(which: i32, mut out: [u8]) -> i32 = "getrlimit"
+    fn set_limit(which: i32, to: [u8]) -> i32 = "setrlimit"
 }
 
 /// How far those threads that make chunks between ticks only stand back behind all others, should a job last into a tick.
@@ -17,6 +20,10 @@ const BEHIND: i32 = 10
 const MADV_DONTNEED: i32 = 4
 const M_TRIM_THRESHOLD: i32 = -1
 const M_MMAP_THRESHOLD: i32 = -3
+const M_ARENA_MAX: i32 = -8
+/// How many separate heaps the threads share. With one for nearly every thread, 3000 logins left 50 MB behind in the gaps
+/// between what still lives there, with two 18 MB; chunks and joins took no longer.
+const ARENAS: i32 = 2
 /// Blocks from this size on are the system's own mappings, so that they are gone as soon as they are freed. Each new one
 /// costs page faults: from 128 KB on, those took 0.2 to 0.3 ms of every chunk that is made, from here on nothing measurable.
 const OWN_MAPPING: i32 = 1_048_576
@@ -26,12 +33,15 @@ const FREE_AT_END: i32 = 16_777_216
 /// Nobody has been here for this many ticks: half-made chunks may go.
 const REST_AFTER: u64 = 60
 /// When freed memory goes back to the system, counted the same way: once the levels have dropped their chunks,
-/// and once the threads that make chunks have let go of theirs.
-const TRIMS: [u64; 3] = [120, 300, 1200]
+/// once the threads that make chunks have let go of theirs, and for what came late.
+const TRIMS: [u64; 4] = [120, 190, 300, 1200]
 /// The same with players, in ticks since the last chunk was made: a little after those threads let go. Someone who
 /// walks wants new ones every few seconds, so it doesn't happen then.
 /// The second time is once the frames nobody asks for are gone (`FRAME_KEPT`).
-const STILL_AFTER: [u64; 2] = [260, 900]
+const STILL_AFTER: [u64; 2] = [160, 900]
+
+/// Room for this many players or connections stays when the last has left.
+const ROOM_KEPT: u64 = 16
 
 /// How long it has been quiet, in ticks.
 pub struct Quiet {
@@ -42,6 +52,9 @@ pub struct Quiet {
 }
 
 pub fn Quiet.new() -> Quiet { Quiet { empty: 0, still: 0 } }
+
+/// Before any other thread starts: one that has a heap of its own keeps it.
+pub fn share_heaps() needs { Allocator } { let _ = Allocator.option(M_ARENA_MAX, ARENAS) }
 
 /// The C library otherwise raises its limits with the largest block freed, and then keeps nearly everything.
 pub fn tune_allocator() needs { Allocator } {
@@ -94,8 +107,7 @@ pub fn Game.save_memory(mut g: Game, w: Wires, mut q: Quiet) {
     q.empty += 1
     for at in TRIMS {
         if q.empty == at {
-            g.level.w.cells.shrink()
-            for p in mut g.parked { p.world.cells.shrink() }
+            g.shrink(w)
             let _ = w.jobs.try_send(.GiveBack)
         }
     }
@@ -108,12 +120,63 @@ fn Game.waits_for_chunks(g: Game) -> bool {
     false
 }
 
-/// A level without chunks doesn't need the room it had for thousands.
-fn Cells.shrink(mut c: Cells) {
-    if c.all.is_empty() && c.all.cap() > 64 {
-        c.all = []
-        c.slots = mcticket.LongMap.new(1024)
+/// Lists that grew with the players go, once nobody plays. The few blocks of memory they lie in would also keep pages from
+/// being given back that are free but for them.
+fn Game.shrink(mut g: Game, w: Wires) {
+    g.level.w.shrink()
+    g.chunks.shrink()
+    for p in mut g.parked {
+        p.world.shrink()
+        p.chunks.shrink()
     }
+    if g.players.cap() > ROOM_KEPT {
+        g.players = []
+        g.index = Map.new()
+    }
+    g.lists = ChangeScratch.new()
+    g.scratch = std.bytes.Bytes.new()
+    g.spare_viewers = []
+    if g.bars is .Some(b) && b.is_empty() { g.bars = .Some(Bars.new()) }
+    w.drop_buffers()
+}
+
+/// A level without chunks doesn't need the room it had for thousands, nor for their light.
+fn LiveWorld.shrink(mut w: LiveWorld) {
+    w.life.forget_gone()
+    if !w.cells.all.is_empty() || w.cells.all.cap() <= 64 { return }
+    w.cells.all = []
+    w.cells.slots = mcticket.LongMap.new(1024)
+    if w.light.has_work() { return }
+    let tables = w.light.tables_view().to_owned()
+    w.light = mcworld.LightEngine.new(w.kind.min_y, w.kind.height, w.kind.has_skylight, tables)
+}
+
+/// Tickets and lists as at the start, once there is nothing in them. The distances stay, and so do tickets of the level's file
+/// that wait to count again.
+fn ChunkService.shrink(mut s: ChunkService) {
+    if !s.is_empty() { return }
+    let storage = std.mem.replace(mut s.tickets.tickets, mcticket.TicketStorage.new())
+    s.tickets = new_tickets(s.tickets.view_distance(), s.tickets.simulation_distance(), storage)
+    s.ready = mcticket.LongMap.new(256)
+    s.wanted = mcticket.LongMap.new(256)
+    s.flying = mcticket.LongMap.new(64)
+    s.simulated = mcticket.LongMap.new(256)
+    s.waiting = std.VecDeque.new()
+    s.source.shrink()
+}
+
+/// Whether nobody and nothing asks for a chunk, and none is here, on its way or going.
+fn ChunkService.is_empty(s: ChunkService) -> bool {
+    let t: view mcticket.DistanceManager = s.tickets
+    s.is_still() && s.held.is_empty() && s.ready.is_empty() && s.waiting.is_empty() && s.simulated.is_empty() && !t.tickets.has_tickets() && t.main.is_empty() && t.unloads_queued() == 0 && t.holder_chunks().is_empty() && t.unloading_chunks().is_empty() && t.releasing_chunks().is_empty() && t.executing_chunks().is_empty()
+}
+
+fn ChunkSource.shrink(mut s: ChunkSource) {
+    if s.at_hand.is_empty() { s.at_hand = std.VecDeque.new() }
+    if s.coming.is_empty() { s.coming = mcticket.LongMap.new(256) }
+    if s.unheard.is_empty() { s.unheard = std.VecDeque.new() }
+    if s.finished.is_empty() { s.finished = std.VecDeque.new() }
+    if s.reading.is_empty() { s.reading = mcticket.LongMap.new(16) }
 }
 
 test "only the program's code and constants are let go" {

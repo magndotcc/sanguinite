@@ -2,6 +2,7 @@
 // Selftest: runs every scenario against a correct fake server (must PASS) and against a fake
 // server replaying deliberately wrong packets for that scenario (must FAIL).
 import { spawn, spawnSync } from 'child_process'
+import fs from 'fs'
 import path from 'path'
 import { scenarios } from './scenarios.mjs'
 import { runScenario } from './run.mjs'
@@ -9,6 +10,23 @@ import { startFakeServer } from './fake-server.mjs'
 import { Cfb8, newX25519, x25519Shared, ivPair } from './lib/crypto.mjs'
 
 const dir = path.dirname(new URL(import.meta.url).pathname)
+
+/** Every line that starts the server names a session service nobody is, so that no test asks Mojang: those that don't. */
+function unguarded () {
+  const root = path.join(dir, '../..'), packages = path.join(root, 'pkg'), wrong = []
+  const places = [path.join(root, 'tools'), ...(fs.existsSync(packages) ? fs.readdirSync(packages).flatMap(p => ['testing', 'tools'].map(d => path.join(packages, p, d))) : [])].filter(d => fs.existsSync(d))
+  let starts = 0
+  for (const place of places) {
+    for (const name of fs.readdirSync(place, { recursive: true }).filter(f => /\.(mjs|py)$/.test(f) && !f.includes('node_modules') && !f.endsWith('selftest.mjs'))) {
+      for (const [i, line] of fs.readFileSync(path.join(place, name), 'utf8').split('\n').entries()) {
+        if (!/\bspawn\(|os\.environ/.test(line) || !/BMC_DATA|\.command\(\)/.test(line)) continue
+        starts++
+        if (!/nobodyAsked|BMC_SESSION_SERVER/.test(line)) wrong.push(`${path.relative(root, path.join(place, name))}:${i + 1}`)
+      }
+    }
+  }
+  return { starts, wrong }
+}
 
 async function checkScenario (sc) {
   const out = []
@@ -106,7 +124,11 @@ async function main () {
   if (loadOk) console.log(`PASS load_smoke: joined=${loadReport.botsJoined} joinsPerSecond=${loadReport.joinsPerSecond} bytesPerBot=${loadReport.bytesPerBot} cpuPercent=${loadReport.server.cpuPercent} rssMb=${loadReport.server.rssMb}`)
   else { failed++; console.log(`FAIL load_smoke: status=${load.status} stdout=${JSON.stringify((load.stdout || '').slice(0, 300))} stderr=${JSON.stringify((load.stderr || '').slice(0, 300))}`) }
 
-  const checks = all.length + 4
+  const { starts, wrong } = unguarded()
+  if (starts >= 2 && !wrong.length) console.log(`PASS nobody_asks_mojang: ${starts} places start the server`)
+  else { failed++; console.log(`FAIL nobody_asks_mojang: of ${starts} places these start it without nobodyAsked: ${wrong.join(', ')}`) }
+
+  const checks = all.length + 5
   console.log(`\nselftest: ${checks - failed}/${checks} checks passed in ${Date.now() - t0}ms`)
   if (failed > 0) process.exitCode = 1
 }

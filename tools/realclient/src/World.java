@@ -79,6 +79,20 @@ final class World implements BlockGetter {
     return ChunkPos.pack(x, z);
   }
 
+  /** Some block of this kind among the loaded chunks, or null. */
+  BlockPos find(Block b) {
+    for (var e : chunks.entrySet()) {
+      LevelChunkSection[] all = e.getValue().sections;
+      for (int i = 0; i < all.length; i++) {
+        if (!all[i].maybeHas(s -> s.is(b))) continue;
+        for (int k = 0; k < 4096; k++)
+          if (all[i].getBlockState(k & 15, k >> 8, k >> 4 & 15).is(b))
+            return new BlockPos(ChunkPos.getX(e.getKey()) * 16 + (k & 15), type.minY() + i * 16 + (k >> 8), ChunkPos.getZ(e.getKey()) * 16 + (k >> 4 & 15));
+      }
+    }
+    return null;
+  }
+
   /** The client keeps chunks up to this distance and ignores the others. */
   boolean inView(int x, int z) {
     int r = Math.max(2, radius) + 3;

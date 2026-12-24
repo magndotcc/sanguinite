@@ -785,7 +785,7 @@ def f3():
         else:
             same_light(f"light as sent, {name}", sky, block, cell)
         if server_light:
-            p = json.dumps({"condition": "minecraft:location_check", "predicate": {"light": {"light": total}}})
+            p = json.dumps({"type": "minecraft:location_check", "predicate": {"light": {"light": total}}})
             try:
                 check(f"light at the server, {name}", ask(f"predicate {p}", f"positioned {x} {y} {z}"), f"not {total}, which F3 shows")
             except Missing as e:
@@ -911,7 +911,7 @@ MORE += [explore.maps, explore.shared, explore.treasure, explore.raid, explore.l
 MORE += [extras.pack, extras.siege, extras.trap, extras.ink, extras.door, extras.explorer, extras.place, extras.packaward]
 MORE += [novel.sparks, novel.eyes, novel.rods, novel.books, novel.picks, novel.carried, novel.seek, novel.creaking, novel.shriek, novel.counts]
 MORE += [handmade.signs, handmade.jigsaw, handmade.golems, handmade.earned, handmade.bred, handmade.refused, handmade.bundle, handmade.vehicles]
-MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.allay, seldom.offended, seldom.jockeys]
+MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.arrives, seldom.allay, seldom.offended, seldom.jockeys, seldom.riding, seldom.pace, seldom.strides, seldom.homecoming, seldom.haggling, seldom.newborn, seldom.homemade]
 SCENES = {s.__name__: s for s in TOUR + MORE}
 quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 

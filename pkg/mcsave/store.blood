@@ -80,10 +80,19 @@ pub struct Store {
     /// What the console heard of saves that fail: see `quiet.blood`. And whether some failed that have not worked since.
     said: std.sync.Mutex<Vec<Said>>
     trouble: std.sync.Atomic<bool>
+    /// What could not be read so far though it may be there, and why; and when a chunk was read last: see `quiet.blood`.
+    unread: std.sync.Mutex<std.Map<str, str>>
+    read_at: std.sync.Atomic<u64>
+    /// Names for chunks that are packed by way of their NBT, and how often they were copied: see `borrow_names`.
+    spare_names: std.sync.Mutex<Vec<mcstore.KeepNames<mcstore.GameNames>>>
+    copied_names: std.sync.Atomic<u64>
     /// How often `saved_everything` was called since `warn_low_space` looked.
     rounds: std.sync.Atomic<u64>
     /// How many saves are written at once at most, for now.
     pace: std.sync.Atomic<u64>
+    /// Threads that read chunks or wait to, and how many reads there were.
+    asking: std.sync.Atomic<u64>
+    reads: std.sync.Atomic<u64>
 }
 
 /// Opens the files of `levels` in a world's folder, which `open_world` gave. Fails if a
@@ -139,7 +148,9 @@ pub fn Store.new(move folder: mcanvil.WorldFolder, move names: Names, options: S
         reports: "",
         said: std.sync.Mutex.new([]),
         trouble: std.sync.Atomic.new(false),
-        rounds: std.sync.Atomic.new(0), pace: std.sync.Atomic.new(MOST_AT_ONCE),
+        unread: std.sync.Mutex.new(std.Map.new()), read_at: std.sync.Atomic.new(0),
+        spare_names: std.sync.Mutex.new([]), copied_names: std.sync.Atomic.new(0),
+        rounds: std.sync.Atomic.new(0), pace: std.sync.Atomic.new(FIRST_PACE), asking: std.sync.Atomic.new(0), reads: std.sync.Atomic.new(0),
     })
 }
 
@@ -251,7 +262,9 @@ fn uuids_of(c: mcnbt.Compound, mut out: Vec<(i64, i64)>, deep: u64) {
     if c.get_list("Passengers") is .Some(all) { for t in all { if t is .Compound(one) { uuids_of(one, mut out, deep + 1) } } }
 }
 
-const MOST_RIDERS: u64 = 64
+/// As many riders on one another as a file holds: three levels to the lowest entity, and two for each on it. More than
+/// `mcspawn` saves; one deeper would be cut off in the new state, so an old copy of it must stay.
+const MOST_RIDERS: u64 = (mcnbt.FILE_MAX_DEPTH - 3) / 2
 
 /// `old` and `new` together, without the old ones that are in `gone` or whose UUIDs new ones or their riders have.
 fn with_joining(old: [mcnbt.Compound], gone: [(i64, i64)], new: [mcnbt.Compound]) -> Vec<mcnbt.Compound> {
@@ -310,22 +323,49 @@ pub fn Store.put_level(s: Store, level: mcanvil.LevelData, now: i64) {
     s.put(Key { kind: .Level, dim: 0, a: 0, b: 0 }, .Tag { tag: level.write(now), name: "" })
 }
 
-/// Frees chunks that were read for a load that didn't come. To be called now and then, every half minute or so.
-pub fn Store.let_go(s: Store) { for i in 0..s.levels.len_linear() { s.levels[i].recent.with({ mut r => r.let_go() }) } }
+/// Frees chunks that were read for a load that didn't come, and names kept for writing. To be called now and then, every half minute or so.
+pub fn Store.let_go(s: Store) {
+    for i in 0..s.levels.len_linear() { s.levels[i].recent.with({ mut r => r.let_go() }) }
+    let _ = s.spare_names.with({ mut all => std.mem.take(mut all) })
+}
 
 /// Writes the saves that have waited longest, up to a few chunks of one region at once, and
 /// gives whether more can be written now. Workers call it until it says no. A save that fails
 /// is logged as vanilla logs it, keeps waiting, and is tried again some seconds later: nothing
 /// is forgotten because a disk is full.
 pub fn Store.write_some(s: Store, mut w: Worker, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let began = std.sys.Clock.now()
     let most = s.pace.load(.Relaxed)
+    if most < MOST_AT_ONCE { s.let_read() }
+    let began = std.sys.Clock.now()
     let more = s.write(mut w, began, most, mut lines)
     // A region file that is written can't be read meanwhile, and players wait for chunks: on a slow disk fewer go at once.
     let took = std.sys.Clock.now() - began
     if took > SLOW_NS { s.pace.store(std.num.max(most / 4, 1), .Relaxed) } else if took < SLOW_NS / 8 { s.pace.store(std.num.min(most * 2, MOST_AT_ONCE), .Relaxed) }
     more
 }
+
+/// Lets those go first who read, as vanilla's worker does: somebody waits for them. On a slow disk every one of the hundred reads
+/// a chunk can need would otherwise wait for a write of its own. Not for ever, or nothing was written while a player flies.
+fn Store.let_read(s: Store) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LET_READ_NS
+    let seen = s.reads.load(.Acquire)
+    while std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+        let now = s.reads.load(.Acquire)
+        if now == seen && s.asking.load(.Acquire) == 0 { return }
+        seen = now
+    }
+}
+
+/// Begins a read, which `read_done` ends.
+fn Store.read_begins(s: Store) {
+    let _ = s.asking.fetch_add(1, .AcqRel)
+    let _ = s.reads.fetch_add(1, .AcqRel)
+}
+
+fn Store.read_done(s: Store) { let _ = s.asking.fetch_sub(1, .AcqRel) }
+
+const LET_READ_NS: u64 = 500_000_000
 
 /// Whether something was written or can be. Those that failed are tried again when `now`, in nanoseconds, is their time.
 fn Store.write(s: Store, mut w: Worker, now: u64, most: u64, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -338,7 +378,8 @@ fn Store.write(s: Store, mut w: Worker, now: u64, most: u64, mut lines: Vec<mcan
             if all.len() > 1 { group = all.clone() }
             for one in all { if move q.take_slot(one) is .Some(t) { batch.push_linear(move t) } }
             if all.len() == 1 && key.kind is .Chunk | .Entities | .Poi | .Player | .Stats | .Advancements {
-                while batch.len_linear() < most {
+                if most > MOST_AT_ONCE { q.take_region(key, most, mut batch) }
+                while batch.len_linear() < most && most <= MOST_AT_ONCE {
                     let .Some(more) = q.take_near(key) else { break }
                     batch.push_linear(move more)
                 }
@@ -384,5 +425,12 @@ fn Store.write(s: Store, mut w: Worker, now: u64, most: u64, mut lines: Vec<mcan
 /// Chunks of one region, their entities or points of interest, or files of players that are written together, so that
 /// the disk is waited for once for all of them.
 const MOST_AT_ONCE: u64 = 64
+/// The same when somebody waits for everything on a slow disk: a region file takes as many waits for two chunks as for all.
+const WHOLE_REGION: u64 = 1024
+
+/// How many a flush writes at once. On a fast disk packing takes the time, which more threads share when each has fewer.
+fn Store.flush_most(s: Store) -> u64 { if s.pace.load(.Relaxed) < FIRST_PACE { WHOLE_REGION } else { MOST_AT_ONCE } }
+/// With so many it begins, until it is known how fast the disk is.
+const FIRST_PACE: u64 = 8
 /// Writing them takes long, in nanoseconds.
 const SLOW_NS: u64 = 400_000_000

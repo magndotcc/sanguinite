@@ -7,6 +7,8 @@ priv struct Cursor {
     pos: u64
     used: u64
     budget: u64
+    /// Containers may nest this deep.
+    deepest: u64
 }
 
 priv fn Cursor.remaining(c: Cursor) -> u64 {
@@ -186,7 +188,7 @@ priv fn Cursor.read_data(mut c: Cursor, type_id: u8, depth: u64) -> Tag fails { 
         },
         STRING_ID => .String(c.string()?),
         LIST_ID => {
-            if depth >= MAX_DEPTH {
+            if depth >= c.deepest {
                 fail .DepthExceeded
             }
             let elem_type = c.u8()?
@@ -219,7 +221,7 @@ priv fn Cursor.read_data(mut c: Cursor, type_id: u8, depth: u64) -> Tag fails { 
             .List(move v)
         },
         COMPOUND_ID => {
-            if depth >= MAX_DEPTH {
+            if depth >= c.deepest {
                 fail .DepthExceeded
             }
             c.charge(48)?
@@ -276,8 +278,16 @@ priv fn Cursor.read_data(mut c: Cursor, type_id: u8, depth: u64) -> Tag fails { 
 }
 
 /// Reads a nameless root (network NBT, protocol 764+) using an explicit byte budget.
-pub fn read_unnamed(data: [u8], budget: u64) -> Tag fails { Error } {
-    let c = Cursor { data: data, pos: 0, used: 0, budget: budget }
+pub fn read_unnamed(data: [u8], budget: u64) -> Tag fails { Error } { unnamed_root(data, budget, MAX_DEPTH)? }
+
+/// Reads a nameless root of the server's own files, or of what it keeps of them, down to `FILE_MAX_DEPTH`.
+pub fn read_file_unnamed(data: [u8], budget: u64) -> Tag fails { Error } { unnamed_root(data, budget, FILE_MAX_DEPTH)? }
+
+/// Reads a nameless root nested up to `deepest`, the number its writer was given as `WriteOptions.deepest`.
+pub fn read_unnamed_within(data: [u8], budget: u64, deepest: u64) -> Tag fails { Error } { unnamed_root(data, budget, deepest)? }
+
+priv fn unnamed_root(data: [u8], budget: u64, deepest: u64) -> Tag fails { Error } {
+    let c = Cursor { data, pos: 0, used: 0, budget, deepest }
     c.need(1)?
     let id = c.u8()?
     if id > LONG_ARRAY_ID {
@@ -294,9 +304,17 @@ pub fn read_network(data: [u8]) -> Tag fails { Error } {
     read_unnamed(data, DEFAULT_BUDGET)?
 }
 
-/// Reads a named root (NBT file) using an explicit byte budget.
-pub fn read_named(data: [u8], budget: u64) -> NamedRoot fails { Error } {
-    let c = Cursor { data: data, pos: 0, used: 0, budget: budget }
+/// Reads a named root (NBT file) using an explicit byte budget, as deep as vanilla does.
+pub fn read_named(data: [u8], budget: u64) -> NamedRoot fails { Error } { named_root(data, budget, MAX_DEPTH)? }
+
+/// Reads a named root of the files of a world, down to `FILE_MAX_DEPTH`.
+pub fn read_file_named(data: [u8], budget: u64) -> NamedRoot fails { Error } { named_root(data, budget, FILE_MAX_DEPTH)? }
+
+/// The same for a named root.
+pub fn read_named_within(data: [u8], budget: u64, deepest: u64) -> NamedRoot fails { Error } { named_root(data, budget, deepest)? }
+
+priv fn named_root(data: [u8], budget: u64, deepest: u64) -> NamedRoot fails { Error } {
+    let c = Cursor { data, pos: 0, used: 0, budget, deepest }
     c.need(1)?
     let id = c.u8()?
     if id > LONG_ARRAY_ID {
@@ -340,10 +358,6 @@ priv fn is_plain_compound(t: Tag) -> bool {
     }
 }
 
-/// How deep a tag may nest to be written. Vanilla has no limit: this only guards the stack, and
-/// allows all that `parse_snbt` can read.
-priv const WRITE_MAX_DEPTH: u64 = 1100
-
 /// How binary NBT is written.
 @derive(Copy)
 pub struct WriteOptions {
@@ -352,6 +366,13 @@ pub struct WriteOptions {
     /// Writes a compound's entries in the order Java's `HashMap` walks them, as vanilla does, for
     /// comparing bytes with vanilla's. Readers don't care, and it costs a sort.
     pub java_order: bool = false
+    /// Leaves out a compound or list nested deeper than `deepest` rather than failing: the one around it is written
+    /// without it, a list as an empty one.
+    pub cut_deep: bool = false
+    /// The nesting depth at which the tag will stand in its file, for one that is written as a piece of it.
+    pub depth: u64 = 0
+    /// The depth that is refused or cut. Whoever changes it reads with the same one (`read_unnamed_within`).
+    pub deepest: u64 = FILE_MAX_DEPTH
 }
 
 priv fn write_string(s: str, how: WriteOptions, mut out: std.bytes.Bytes) fails { Error } {
@@ -362,8 +383,12 @@ priv fn write_string(s: str, how: WriteOptions, mut out: std.bytes.Bytes) fails 
     }
 }
 
+/// Whether a tag of this type nests others.
+priv fn holds_tags(id: u8) -> bool { id == COMPOUND_ID || id == LIST_ID }
+
 priv fn write_entry(e: CompoundEntry, how: WriteOptions, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
     let id = e.value.type_id()
+    if how.cut_deep && depth + 1 >= how.deepest && holds_tags(id) { return }
     out.push_byte(id)
     if id != END_ID {
         write_string(e.key, how, mut out)?
@@ -378,10 +403,14 @@ priv fn write_list_item(t: Tag, kind: u8, how: WriteOptions, mut out: std.bytes.
         if is_plain_compound(t) {
             write_payload(t, how, mut out, depth + 1)?
         } else {
-            if depth + 1 >= WRITE_MAX_DEPTH {
+            if depth + 1 >= how.deepest {
                 fail .DepthExceeded
             }
             let id = t.type_id()
+            if how.cut_deep && depth + 2 >= how.deepest && holds_tags(id) {
+                out.push_byte(END_ID)
+                return
+            }
             out.push_byte(id)
             if id != END_ID {
                 push_mutf8_string(mut out, "")?
@@ -433,7 +462,7 @@ priv fn write_payload(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes, dep
             }
         },
         .List(items) => {
-            if depth >= WRITE_MAX_DEPTH {
+            if depth >= how.deepest {
                 fail .DepthExceeded
             }
             let n = items.len()
@@ -450,6 +479,11 @@ priv fn write_payload(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes, dep
                     break
                 }
             }
+            if how.cut_deep && depth + 1 >= how.deepest && holds_tags(elem_type) {
+                out.push_byte(END_ID)
+                out.push_u32_be(0)
+                return
+            }
             out.push_byte(elem_type)
             out.push_u32_be(n.to_u32())
             for t in items {
@@ -457,7 +491,7 @@ priv fn write_payload(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes, dep
             }
         },
         .Compound(comp) => {
-            if depth >= WRITE_MAX_DEPTH {
+            if depth >= how.deepest {
                 fail .DepthExceeded
             }
             if how.java_order {
@@ -484,7 +518,7 @@ pub fn write_unnamed_with(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes)
     let id = tag.type_id()
     out.push_byte(id)
     if id != END_ID {
-        write_payload(tag, how, mut out, 0)?
+        write_payload(tag, how, mut out, how.depth)?
     }
 }
 
@@ -495,8 +529,37 @@ pub fn write_file(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes) fails {
     out.push_byte(id)
     if id != END_ID {
         out.push_u16_be(0)
-        write_payload(tag, WriteOptions { empty_long_strings: true, ..how }, mut out, 0)?
+        write_payload(tag, WriteOptions { empty_long_strings: true, ..how }, mut out, how.depth)?
     }
+}
+
+/// `write_unnamed_with`, but what nests deeper than `how.deepest` is left out: only the inside of that one thing is lost
+/// and not all of `tag`. Whether there was any; then the server should say so.
+pub fn write_unnamed_cut(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let from = out.len()
+    try { write_unnamed_with(tag, how, mut out)? } catch {
+        Error.DepthExceeded => {
+            out.truncate(from)
+            write_unnamed_with(tag, WriteOptions { cut_deep: true, ..how }, mut out)?
+            return true
+        },
+        e => fail e,
+    }
+    false
+}
+
+/// `write_file` in the same way.
+pub fn write_file_cut(tag: Tag, how: WriteOptions, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    let from = out.len()
+    try { write_file(tag, how, mut out)? } catch {
+        Error.DepthExceeded => {
+            out.truncate(from)
+            write_file(tag, WriteOptions { cut_deep: true, ..how }, mut out)?
+            return true
+        },
+        e => fail e,
+    }
+    false
 }
 
 /// Appends a named root (NBT file format) to `out`.

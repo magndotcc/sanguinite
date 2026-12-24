@@ -53,7 +53,7 @@ fn Store.write_batch(s: Store, mut w: Worker, batch: [Taken], group: bool, mut l
             for _ in part { done.push(false) }
             continue
         }
-        let written = s.commit(part, now, mut ready[i])
+        let written = s.commit(mut w, part, now, mut ready[i])
         // The compact format's files refuse only now. Chunks go first, so nothing else was written yet, but for more of them.
         if group && i == 0 && s.options.format == .Compact && part[0].key.kind == .Chunk && !written.contains(true) { refused = true }
         for ok in written { done.push(ok) }
@@ -108,9 +108,9 @@ fn Store.prepare(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepa
     }
 }
 
-fn Store.commit(s: Store, batch: [Taken], now: i64, mut p: Prepared) -> Vec<bool> needs { std.sys.Fs } {
+fn Store.commit(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) -> Vec<bool> needs { std.sys.Fs } {
     match batch[0].key.kind {
-        .Chunk => s.commit_chunks(batch, now, mut p),
+        .Chunk => s.commit_chunks(mut w, batch, now, mut p),
         .Entities | .Poi => s.commit_regions(batch, now, mut p),
         .Player => s.commit_players(mut p),
         .Stats => return s.write_progress(s.stats, batch, mut p.lines),
@@ -128,7 +128,8 @@ fn Store.prepare_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p
             p.skipped[i] = true
             continue
         }
-        // Encoding and compressing need no lock.
+        // Encoding and compressing need no lock. What had to be left out is said once the chunk is ready.
+        w.writer.cut = false
         match s.options.format {
             .Vanilla => {
                 let made: Result<Vec<u8>, mcanvil.ChunkError> = batch[i].held.with({ c => match c {
@@ -139,6 +140,7 @@ fn Store.prepare_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p
                     .Ok(bytes) => {
                         p.packed.push(mcanvil.ChunkBytes { x: key.a.to_i32(), z: key.b.to_i32(), data: .Some(bytes) })
                         p.of.push(i)
+                        if w.writer.cut { p.lines.push(mcanvil.cut_line("chunk ${key.a},${key.b}")) }
                     },
                     .Err(e) => failed_chunk(mut p.lines, key, "${e.exception}: ${e.message}"),
                 }
@@ -152,6 +154,7 @@ fn Store.prepare_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p
                     .Ok(c) => {
                         p.stored.push(.Some(c))
                         p.of.push(i)
+                        if w.writer.cut { p.lines.push(mcanvil.cut_line("chunk ${key.a},${key.b}")) }
                     },
                     .Err(why) => failed_chunk(mut p.lines, key, why),
                 }
@@ -160,7 +163,7 @@ fn Store.prepare_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p
     }
 }
 
-fn Store.commit_chunks(s: Store, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs } {
+fn Store.commit_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs } {
     let level: view Level = s.levels[batch[0].key.dim.to_u64()]
     match s.options.format {
         .Vanilla => {
@@ -173,7 +176,7 @@ fn Store.commit_chunks(s: Store, batch: [Taken], now: i64, mut p: Prepared) need
                 if failed[j] is .Some(e) { failed_chunk(mut p.lines, batch[i].key, "${e.exception}: ${e.message}") } else { p.done[i] = true }
             }
         },
-        .Compact => { for j in s.write_compact(level, p.stored, mut p.lines) { p.done[p.of[j]] = true } },
+        .Compact => { for j in s.write_compact(mut w, level, p.stored, mut p.lines) { p.done[p.of[j]] = true } },
     }
     level.known.with({ mut k =>
         for i in 0..batch.len() {
@@ -187,9 +190,17 @@ fn Store.commit_chunks(s: Store, batch: [Taken], now: i64, mut p: Prepared) need
     })
 }
 
-fn Store.write_compact(s: Store, level: Level, ready: Vec<Option<mcstore.StoredChunk>>, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
+/// Compressing, which takes nearly all the time, is done without the folder's lock, so that several threads can write.
+fn Store.write_compact(s: Store, mut w: Worker, level: Level, ready: Vec<Option<mcstore.StoredChunk>>, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
     if s.names.compact.is_empty() { return [] }
-    level.chunks.with({ mut f => f.compact.write(ready, s.names.compact[0], level.damaged, mut lines) })
+    let packings = level.chunks.with({ mut f => f.compact.begin(ready, s.names.compact[0]) })
+    for i in 0..packings.len() {
+        let .Some(p) = std.mem.replace(mut packings[i], .None) else { continue }
+        let p = p
+        // One that fails is begun again below, which says why.
+        if (try p.pack(mut w.compact)) is .Ok(_) { packings[i] = .Some(p) }
+    }
+    level.chunks.with({ mut f => f.compact.write(ready, mut packings, s.names.compact[0], level.damaged, mut lines) })
 }
 
 fn failed_chunk(mut lines: Vec<mcanvil.LogLine>, key: Key, why: str) { say(mut lines, "Failed to save chunk ${key.a},${key.b}: $why") }
@@ -208,7 +219,7 @@ fn Store.encode(s: Store, mut w: Worker, c: ChunkSave) -> Vec<u8> fails { mcanvi
 
 fn Store.store_form(s: Store, mut w: Worker, c: ChunkSave, now: u32) -> Result<mcstore.StoredChunk, str> {
     if s.names.compact.is_empty() { return .Err("no names for mcstore") }
-    try { .Ok(to_stored(mut w, s.names, s.names.compact[0], c.clone(), now)?) } catch {
+    try { .Ok(s.to_stored(mut w, s.names, s.names.compact[0], c.clone(), now)?) } catch {
         mcanvil.ChunkError { exception, message } => .Err("$exception: $message"),
         mcstore.StoreError { detail, .. } => .Err(detail.clone()),
     }
@@ -241,9 +252,22 @@ fn Store.may_write(s: Store, mut w: Worker, t: Taken, mut lines: Vec<mcanvil.Log
     }
 }
 
+/// Encodes chunks of one region for `write`. What can't be is left to it.
+fn CompactFolder.begin(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChunk>>, names: mcstore.GameNames) -> Vec<Option<mcstore.Packing>> needs { std.sys.Fs } {
+    let out: Vec<Option<mcstore.Packing>> = []
+    for i in 0..ready.len() {
+        let one: Option<mcstore.Packing> = .None
+        if held_in(ready[i]) is .Some(c) {
+            if (try f.file(c.chunk.x, c.chunk.z, true)) is .Ok(.Some(n)) { one = (try f.open[n].file.encode_chunk(c, names)).ok() }
+        }
+        out.push(one)
+    }
+    out
+}
+
 /// Stages and commits chunks of one region, and gives the places in `ready` of those that are on
 /// the disk.
-fn CompactFolder.write(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChunk>>, names: mcstore.GameNames, damaged: str, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
+fn CompactFolder.write(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChunk>>, mut packings: Vec<Option<mcstore.Packing>>, names: mcstore.GameNames, damaged: str, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
     let staged: Vec<u64> = []
     let at: u64 = 0
     for i in 0..ready.len() {
@@ -253,6 +277,12 @@ fn CompactFolder.write(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChu
         try {
             let .Some(n) = f.file(x, z, true)? else { continue }
             at = n
+            if std.mem.replace(mut packings[i], .None) is .Some(p) {
+                if f.open[n].file.stage_packed(p)? {
+                    staged.push(i)
+                    continue
+                }
+            }
             f.open[n].file.stage_chunk(c, names) catch { e => {
                 if !(e.kind is .Unreadable) { fail e }
                 f.give_up(n, x, z, damaged, mut lines)?
@@ -360,7 +390,10 @@ fn Store.write_one(s: Store, key: Key, held: std.sync.Shared<Payload>, mut lines
             .Data => {
                 let files: view mcanvil.SavedFiles = if key.dim == WORLD { s.saved } else { s.levels[key.dim.to_u64()].saved }
                 let id = mcanvil.SavedId.parse(name) ?? return true
-                match files.save_or(id, tag) {
+                let cut = false
+                let saved = files.save_or(id, tag, mut cut)
+                if cut { lines.push(mcanvil.cut_line(mcanvil.base_path(files.file(id).ok() ?? ""))) }
+                match saved {
                     .Ok(why) => {
                         // Vanilla's line, which names the file, and what the disk said.
                         if why != "" { say(mut lines, "Could not save data to ${mcanvil.base_path(files.file(id).ok() ?? "")}: $why") }
@@ -418,20 +451,24 @@ fn Store.prepare_regions(s: Store, mut w: Worker, batch: [Taken], mut p: Prepare
                 },
             }
         }
+        let cut = false
         let encoded: Result<bool, mcnbt.Error> = batch[i].held.with({ x => match x {
             .Joining { .. } => {
                 if nobody { return .Ok(false) }
                 w.bytes.clear()
-                (try { mcnbt.write_file(.Compound(whole.clone()), mcnbt.WriteOptions { empty_long_strings: true, java_order: true }, mut w.bytes)?; true })
+                (try { cut = mcnbt.write_file_cut(.Compound(whole.clone()), mcnbt.WriteOptions { empty_long_strings: true, java_order: true }, mut w.bytes)?; true })
             },
             .Tag { tag, .. } => {
                 w.bytes.clear()
-                (try { mcnbt.write_file(tag, mcnbt.WriteOptions { empty_long_strings: true, java_order: true }, mut w.bytes)?; true })
+                (try { cut = mcnbt.write_file_cut(tag, mcnbt.WriteOptions { empty_long_strings: true, java_order: true }, mut w.bytes)?; true })
             },
             _ => .Ok(false),
         } })
         let data: Option<Vec<u8>> = match encoded {
-            .Ok(true) => .Some(s.pack(mut w)),
+            .Ok(true) => {
+                if cut { p.lines.push(mcanvil.cut_line("the entities of chunk ${key.a},${key.b}")) }
+                .Some(s.pack(mut w))
+            },
             .Ok(false) => .None,
             .Err(e) => {
                 failed_chunk(mut p.lines, key, mcanvil.nbt_error_string(e))
@@ -493,7 +530,7 @@ fn Store.again_from(s: Store) -> u64 needs { std.sys.Clock } { std.sys.Clock.now
 /// is due later, however long all takes, so this ends.
 fn Store.write_until(s: Store, mut w: Worker, from: u64, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
     while s.waiting() > 0 {
-        if s.write(mut w, from, MOST_AT_ONCE, mut lines) { continue }
+        if s.write(mut w, from, s.flush_most(), mut lines) { continue }
         if s.busy.load(.Acquire) == 0 { break }
         std.sys.Clock.sleep(std.time.millis(1))
     }
@@ -516,7 +553,7 @@ fn unsynced(mut lines: Vec<mcanvil.LogLine>, why: str) { lines.push(mcanvil.LogL
 
 /// Finishes the region files and lets the world go. Call `flush` first: what still waits is lost.
 pub fn Store.close(move s: Store, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
-    let Store { folder, names: _, options: _, saved: _, players: _, stats: _, advancements: _, levels, queue, count: _, busy: _, time: _, failures: _, failed, reports: _, said, trouble: _, rounds: _, pace: _ } = move s
+    let Store { folder, names: _, options: _, saved: _, players: _, stats: _, advancements: _, levels, queue, count: _, busy: _, time: _, failures: _, failed, reports: _, said, trouble: _, unread, read_at: _, spare_names, copied_names: _, rounds: _, pace: _, asking: _, reads: _ } = move s
     levels.drain_with({ move l =>
         let Level { spec: _, damaged: _, saved: _, chunks, entities, poi, known, recent, olds, kept } = move l
         let files = std.sync.Mutex.into_inner(move chunks)
@@ -533,6 +570,8 @@ pub fn Store.close(move s: Store, mut lines: Vec<mcanvil.LogLine>) needs { std.s
     std.sync.Mutex.into_inner(move queue).release()
     let _ = std.sync.Mutex.into_inner(move failed)
     let _ = std.sync.Mutex.into_inner(move said)
+    let _ = std.sync.Mutex.into_inner(move unread)
+    let _ = std.sync.Mutex.into_inner(move spare_names)
     folder.close()
 }
 

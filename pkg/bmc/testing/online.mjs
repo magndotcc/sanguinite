@@ -45,7 +45,79 @@ const player = (s, name, more = {}) => join(s.port, name, { online: true, ...mor
 const infos = b => b.packets.filter(p => p.name === 'player_info_update').flatMap(p => p.decoded.entries)
 const plays = b => assert.equal(b.state, 'play', reason(b))
 
+/** Types a command and waits for a line that `sign` fits. */
+async function types (s, command, sign) { const from = s.log.length; s.type(command); await until_(() => sign.test(s.log.slice(from)), 5000, `${sign} after ${command}: ${s.log.slice(from)}`) }
+
 const tests = {
+  // `/fetchprofile`: where the discovery document says, once for each profile; and answers that are no good are none.
+  async profiles_by_name_and_id () {
+    const asked = [], id = idOf('Someone')
+    const bad = { broken: '{"id":', noid: '{"name":"Noid"}', noname: `{"id":"${idOf('x')}"}`, list: '[]' }
+    const service = http.createServer((req, res) => {
+      asked.push(req.url); const at = `http://127.0.0.1:${service.address().port}`, say = (status, text) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(text) }
+      if (req.url === '/discovery') return say(200, JSON.stringify({ discovery: { profiles: { endpoints: { getByName: { uri: at + '/name/{name}' } } }, session: { endpoints: { getProfileById: { uri: at + '/id/{profileId}' } } } } }))
+      const [, kind, what] = /^\/(\w+(?:\/profile)?)\/([^?]*)/.exec(req.url) ?? []
+      if (kind === 'name' && bad[what]) return say(200, bad[what])
+      if (kind === 'name' && what === 'someone') return say(200, JSON.stringify({ id, name: 'Someone' }))
+      if (kind === 'name' && what === 'halfway') return say(200, JSON.stringify({ id: idOf('Halfway'), name: 'Halfway' }))
+      if (kind !== 'name' && what === id) return say(200, profile('Someone').replace(idOf('Someone'), id))
+      if (kind !== 'name' && what === idOf('Halfway')) return say(200, '{"properties":[]')
+      say(404, '{}')
+    })
+    await new Promise(resolve => service.listen(0, '127.0.0.1', resolve)); const base = `http://127.0.0.1:${service.address().port}`
+    const s = await new Server('online-profiles').start({ args: ['--discovery-url', base + '/discovery'] })
+    await types(s, 'fetchprofile name Someone', /Resolved profile for name Someone: /)
+    assert.deepEqual(asked.splice(0), ['/discovery', '/name/someone', `/id/${id}?unsigned=false`])
+    await types(s, 'fetchprofile name Someone', /Resolved profile for name Someone: /); await types(s, `fetchprofile id ${dashed(id)}`, /Resolved profile for ID /)
+    assert.deepEqual(asked.splice(0), [], 'asked again for what is known')
+    for (const name of ['Broken', 'Noid', 'Noname', 'List', 'Halfway', 'Nobody']) await types(s, `fetchprofile name ${name}`, new RegExp(`Failed to resolve profile for name ${name}`))
+    asked.length = 0; await types(s, 'fetchprofile name Nobody', /Failed to resolve/); assert.deepEqual(asked, [], 'asked again for nobody')
+    await types(s, `fetchprofile id ${dashed(idOf('stranger'))}`, /Failed to resolve profile for ID /)
+    assert.equal((await s.stop()).code, 0)
+    // Another session server without a discovery document has profiles beside it, and nobody to ask for names.
+    asked.length = 0
+    const t = await new Server('online-profiles-session').start({ args: ['--session-server', base + '/session'] })
+    await types(t, `fetchprofile id ${dashed(id)}`, /Resolved profile for ID /); await types(t, 'fetchprofile name Someone', /Failed to resolve profile for name Someone/)
+    assert.deepEqual(asked, [`/session/profile/${id}?unsigned=false`])
+    assert.equal((await t.stop()).code, 0)
+    // A document that is none, and one whose addresses are none.
+    for (const text of ['nonsense', '{"discovery":{"profiles":{"endpoints":{"getByName":{"uri":5}}},"session":{"endpoints":{"getProfileById":{"uri":"file:///etc/passwd"}}}}}']) {
+      const odd = http.createServer((req, res) => res.end(text)); await new Promise(resolve => odd.listen(0, '127.0.0.1', resolve))
+      const u = await new Server('online-profiles-odd').start({ args: ['--discovery-url', `http://127.0.0.1:${odd.address().port}/`] })
+      await types(u, 'fetchprofile name Someone', /Failed to resolve/); await types(u, `fetchprofile id ${dashed(id)}`, /Failed to resolve/)
+      assert.equal((await u.stop()).code, 0); odd.close()
+    }
+    service.closeAllConnections(); service.close()
+  },
+
+  // No internet: a command with a new name is answered within vanilla's 5 seconds to connect and 5 to read, the next ones at
+  // once, and nobody is thrown out meanwhile.
+  async without_internet_names_are_answered () {
+    const waits = net.createServer(c => c.on('error', () => {})); await new Promise(resolve => waits.listen(0, '127.0.0.1', resolve))
+    // Refused at once; packets that vanish, as a connection nobody answers; the document there, the service for names gone.
+    const f = http.createServer((req, res) => res.end(JSON.stringify({ discovery: { profiles: { endpoints: { getByName: { uri: `http://127.0.0.1:${waits.address().port}/{name}` } } } } })))
+    await new Promise(resolve => f.listen(0, '127.0.0.1', resolve))
+    const cases = { refused: ['http://127.0.0.1:1/', 0, 1500, 5000], silent: [`http://127.0.0.1:${waits.address().port}/`, 4500, 7000, 5000], half: [`http://127.0.0.1:${f.address().port}/`, 1900, 4000, 2000] }
+    await Promise.all(Object.entries(cases).map(async ([kind, [url, least, most, limit]]) => {
+      const s = await new Server(`online-without-${kind}`).start({ props: { 'max-tick-time': limit - 500 }, args: ['--discovery-url', url, '--session-timeout-ms', String(limit)] })
+      const b = await join(s.port, 'Anna'); plays(b)
+      const took = async (command, sign) => { const from = s.log.length, t = Date.now(); s.type(command); await until_(() => sign.test(s.log.slice(from)), 12000, `${kind}: ${sign} after ${command}: ${s.log.slice(from)}`); return Date.now() - t }
+      const first = await took('op Newone', /Made newone a server operator/)
+      assert.ok(first >= least && first <= most, `${kind}: the first name took ${first} ms`)
+      const more = []
+      for (const [c, sign] of [['whitelist add Other', /Added other to the whitelist/], ['ban Third', /Banned third/], ['op Newone', /Nothing changed/]]) more.push(await took(c, sign))
+      // Where the document could be read, every new name is asked for, as in vanilla.
+      if (kind !== 'half') assert.ok(more.every(ms => ms < 1500), `${kind}: the next took ${more} ms`)
+      else assert.ok(more[0] <= most && more[1] <= most && more[2] < 1500, `${kind}: the next took ${more} ms`)
+      // Several names, in one tick and one after the other: the watchdog, which allows less than one wait here, does not count them.
+      const from = s.log.length; s.type('ban Fourth'); s.type('ban Fifth'); await until_(() => /Banned fifth/.test(s.log.slice(from)), 12000, `${kind}: both bans: ${s.log.slice(from)}`)
+      console.log(`  ${kind}: ${first} ms, then ${more} ms`)
+      assert.equal(b.state, 'play', `${kind}: ${reason(b)}`); assert.ok(!/A single server tick took/.test(s.log), 'the watchdog')
+      assert.equal((await s.stop()).code, 0)
+    }))
+    waits.close(); f.closeAllConnections(); f.close()
+  },
+
   async the_discovery_document_names_the_service () {
     const f = await service((name, res, u) => {
       if (u.pathname !== '/verify/here') return false
@@ -59,6 +131,35 @@ const tests = {
     assert.ok(f.asked.every(a => a.ip === null))
     await until_(() => s.log.includes(`UUID of player Anna is ${dashed(idOf('Anna'))}`), 1000)
     f.close(); await s.stop()
+  },
+
+  async a_key_service_that_fails_at_first () {
+    const der = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+    const failed = 'Failed to request Minecraft Services public key'
+    // Either the discovery document or the keys it leads to come only when asked a second time, five seconds later.
+    await Promise.all(['/discovery', '/keys'].map(async late => {
+      const count = { '/discovery': 0, '/keys': 0 }
+      const h = http.createServer((req, res) => {
+        const at = `http://127.0.0.1:${h.address().port}`; const { pathname } = new URL(req.url, at)
+        if (pathname in count && ++count[pathname] === 1 && pathname === late) { res.writeHead(500); return res.end('{"error":"later"}') }
+        const discovery = { authentication: { endpoints: { getPublicKeys: { uri: at + '/keys' } } }, session: { endpoints: { verify: { uri: at + '/verify' } } } }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(pathname === '/discovery' ? JSON.stringify({ discovery }) : pathname === '/keys' ? JSON.stringify({ playerCertificateKeys: [{ publicKey: der }] }) : profile(new URL(req.url, at).searchParams.get('username')))
+      })
+      await new Promise(resolve => h.listen(0, '127.0.0.1', resolve))
+      const s = await online('online-late' + late.replace('/', '-'), ['--discovery-url', `http://127.0.0.1:${h.address().port}/discovery`])
+      await until_(() => s.log.includes(failed), 5000, 'the failure in the log')
+      // Without the document nobody can be checked; without the keys only chat is unsigned.
+      const early = await player(s, 'Early')
+      if (late === '/discovery') assert.equal(told(early), kicked('multiplayer.disconnect.authservers_down')); else plays(early)
+      await until_(() => count['/keys'] === (late === '/keys' ? 2 : 1), 9000, 'the second attempt')
+      await sleep(500)
+      plays(await player(s, 'Later'))
+      await sleep(6000)
+      assert.deepEqual(count, { '/discovery': 2, '/keys': late === '/keys' ? 2 : 1 }, 'asked again after it had the keys')
+      assert.equal(s.log.split(failed).length, 2, 'said once')
+      h.closeAllConnections(); h.close(); await s.stop()
+    }))
   },
 
   async skins_reach_the_others () {

@@ -14,7 +14,8 @@ export async function open (name, format, keep = false, props = {}) {
   await s.start({ keep, props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw', 'spawn-protection': '0', ...(format ? { 'chunk-format': format } : {}), ...props } })
   const r = new Rcon(port); assert.equal((await r.ask(1, 3, 'pw')).id, 1)
   let n = 10
-  s.say = async line => (await r.ask(++n, 2, line)).text
+  // Several may be asked at once: each waits for the answer with its own number, not for the next that comes.
+  s.say = async line => { const id = ++n; r.s.write(Rcon.packet(id, 2, line)); let a; await until_(() => (a = r.got.find(p => p.id === id)) || r.closed, 30000, 'the answer to ' + line); if (!a) throw new Error('RCON closed'); return a.text }
   s.all = async list => { for (const [line, want] of list) assert.match(await s.say(line), want, line) }
   s.count = async what => { const t = await s.say(`execute if entity ${what}`); return Number(/count: (\d+)/i.exec(t)?.[1] ?? 0) }
   s.items = async at => { const t = (await s.say(`data get block ${at} Items`)); return [...t.matchAll(/count: (\d+)/g)].reduce((a, m) => a + Number(m[1]), 0) }

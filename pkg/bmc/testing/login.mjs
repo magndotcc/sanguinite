@@ -121,8 +121,40 @@ const tests = {
     assert.equal((await join(s.port, 'Boss')).state, 'play')
     await s.stop()
     const t = await new Server('lists-ip').start({ files: { 'banned-ips.json': JSON.stringify([{ ip: '127.0.0.1', created: '2026-01-01 00:00:00 +0000', source: 'Server', expires: 'forever', reason: 'Spam' }]) } })
-    assert.match(reason(await join(t.port, 'Friend')), /banned_ip\.reason.*Spam/)
-    return t
+    assert.match(reason(await join(t.port, 'Friend')), /banned_ip\.reason.*Spam/); await t.stop()
+    const u = await new Server('lists-ip-until').start({ files: { 'banned-ips.json': JSON.stringify([{ ip: '127.0.0.1', expires: '2099-01-02 03:04:05 +0000' }]) } })
+    assert.match(reason(await join(u.port, 'Friend')), /banned_ip\.reason.*reason\.default.*banned_ip\.expiration.*2099-01-02 at 03:04:05 UTC/)
+    return u
+  },
+  async lists_with_mistakes () {
+    const id = n => { const h = crypto.createHash('md5').update('OfflinePlayer:' + n).digest(); h[6] = (h[6] & 15) | 48; h[8] = (h[8] & 63) | 128; return h.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-') }
+    const friend = n => `{"uuid":"${id(n)}","name":"${n}"}`
+    // A comma forgotten, an entry without a name, a level that is none.
+    const white = `[${friend('Ann')} ${friend('Ben')}]`, ops = `[{"uuid":"${id('Boss')}","name":"Boss","level":4},{"uuid":"${id('Cid')}"},{"uuid":"${id('Dan')}","name":"Dan","level":"high"}]`
+    const bans = `[{"uuid":"nobody","name":"X"},{"uuid":"${id('Eva')}","name":"Eva","expires":"9999-12-31 23:59:59 +0000"},]`
+    const s = await new Server('lists-broken').start({ props: { 'white-list': 'true' }, files: { 'whitelist.json': white, 'ops.json': ops, 'banned-players.json': bans.replace(',]', ']') } })
+    const read = f => fs.readFileSync(path.join(s.dir, f), 'utf8'), names = f => JSON.parse(read(f)).map(e => e.name)
+    // Who can't be read isn't let in; the operators before the mistake count.
+    assert.match(reason(await join(s.port, 'Ann')), /not_whitelisted/); assert.equal((await join(s.port, 'Boss')).state, 'play')
+    assert.match(reason(await join(s.port, 'Eva')), /9999-12-31 at 23:59:59 UTC/)
+    assert.equal(read('ops.json.broken'), ops); assert.equal(read('whitelist.json.broken'), white); assert.equal(read('whitelist.json'), white)
+    assert.deepEqual([names('ops.json'), names('banned-players.json'), names('banned-ips.json')], [['Boss'], ['Eva'], []])
+    for (const said of [/WARN.*ops\.json could not be read to its end: entry 3: /, /ops\.json: entry 2 names nobody/, /whitelist\.json could not be read to its end/, /banned-players\.json: entry 1 names nobody/, /kept as whitelist\.json\.broken/]) assert.match(s.log, said)
+    // Read again: the good entries count, and another broken file gets a copy of its own.
+    fs.writeFileSync(path.join(s.dir, 'whitelist.json'), `[${friend('Ann')},{"uuid":"${id('Ben')}","name":null}]`)
+    s.type('whitelist reload'); await until_(() => /kept as whitelist\.json\.broken2/.test(s.log), 5000)
+    await until_(async () => (await join(s.port, 'Ann')).state === 'play', 5000, 'the new list'); assert.match(reason(await join(s.port, 'Ben')), /not_whitelisted/)
+    // Without the file the list stays.
+    fs.rmSync(path.join(s.dir, 'whitelist.json')); s.type('whitelist reload'); await until_(() => s.log.split('Reloaded the whitelist').length === 3, 5000)
+    assert.equal((await join(s.port, 'Ann')).state, 'play'); assert.equal((await s.stop()).code, 0)
+    // Bans that can't be read stop the start, and nothing is written.
+    for (const [file, text] of [['banned-players.json', bans.replace(',]', '')], ['banned-ips.json', '[{"ip":["1.2.3.4","1.2.3.5"]}]']]) {
+      const t = new Server('lists-refused'); await assert.rejects(t.start({ files: { [file]: text, 'ops.json': ops } }), new RegExp(`did not start[^]*${file.replace('.', '\\.')}, and without it banned players could get in`))
+      assert.notEqual((await t.exited).code, 0); assert.equal(fs.readFileSync(path.join(t.dir, file), 'utf8'), text); assert.equal(fs.readFileSync(path.join(t.dir, 'ops.json'), 'utf8'), ops)
+    }
+    // A new server has all four.
+    const n = await new Server('lists-new').start(); for (const f of ['ops', 'whitelist', 'banned-players', 'banned-ips']) assert.equal(fs.readFileSync(path.join(n.dir, f + '.json'), 'utf8'), '[]')
+    return n
   },
   async duplicate_login_and_full_server () {
     const s = await new Server('duplicate').start({ props: { 'max-players': 2 } })

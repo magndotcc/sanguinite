@@ -75,8 +75,10 @@ await must('tick sprint 45s'); await until_(() => /Sprint completed/.test(s.log)
 // The dragon's fight begins by itself; it is hurt, and one of its crystals is gone.
 await must('execute in minecraft:the_end run damage @e[type=ender_dragon,limit=1] 30', /damage/); await must('execute in minecraft:the_end run kill @e[type=end_crystal,limit=1]')
 for (let k = 0; k < seconds; k++) { await sleep(1000); if (k % 5 === 0) await say('execute as @a at @s run tp @s ~ ~ ~ ~20 ~') }
-await say('save-all flush'); const end = await s.stop()
-console.log(`played ${seconds} s, exit code ${end.code}`); for (const f of failed.slice(0, 40)) console.log('  not done: ' + f)
+await say('save-all flush'); const from = performance.now(), told = s.log.length, end = await s.stop('SIGTERM', 60000), took = performance.now() - from
+console.log(`played ${seconds} s, exit code ${end.code}, stopped in ${Math.round(took)} ms`)
+if (took > 5000 || end.code !== 0) console.log(s.log.slice(told).split('\n').map(l => '  stop: ' + l.slice(0, 200)).join('\n'))
+for (const f of failed.slice(0, 40)) console.log('  not done: ' + f)
 console.log(s.log.split('\n').filter(l => /\b(WARN|ERROR)\b/.test(l) && !/OFFLINE|authenticate|hacker|online-mode|start\.dat|No key layers/.test(l)).slice(0, 12).map(l => '  ' + l.slice(0, 220)).join('\n'))
 if (format === 'compact') {
   const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../..')

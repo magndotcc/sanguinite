@@ -4,8 +4,10 @@ namespace bmc
 
 /// How often it looks.
 const LOOK_MS: i64 = 100
-/// How long the tick may take to end after all and save the world, before the process ends without that.
-const LAST_CHANCE_MS: u64 = 10_000
+/// How long nothing at all may be saved after a crash, before the process ends without the rest.
+const QUIET_MS: u64 = 10_000
+/// How long saving may take then as long as it gets on: a world with many players on a slow disk needs minutes.
+const LONGEST_MS: u64 = 1_800_000
 
 /// How late the tick is that was due at `due_ns`, if that is more than `max_ms`. Nothing is due at 0.
 fn overdue(due_ns: u64, now_ns: u64, max_ms: u64) -> Option<u64> {
@@ -42,15 +44,97 @@ priv fn give_up(w: Wires, late: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.
     w.crash()
 }
 
-/// Ends the process if the world is not saved in time: a thread that trapped may have locked what that needs.
-priv fn last_chance(w: Wires) needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
-    let until = std.sys.Clock.now() + LAST_CHANCE_MS * 1_000_000
-    while std.sys.Clock.now() < until {
-        if w.world_closed.load(std.sync.Ordering.Acquire) { return }
-        std.sys.Clock.sleep(std.time.millis(20))
+/// Why saving after a crash is given up.
+enum GivenUp { Quiet, TooLong }
+
+/// Whether saving after a crash still gets on.
+struct Patience { began: u64, moved: u64, told: u64, left: u8, waiting: u64 }
+
+fn Patience.new(now: u64) -> Patience { Patience { began: now, moved: now, told: now, left: LEFT_PLAYERS, waiting: 0 } }
+
+/// `left` is how far saving came, `waiting` how many saves are not in their files, `disk` whether a thread waits for the disk:
+/// one write can take a slow disk longer than all else.
+fn Patience.look(mut p: Patience, now: u64, left: u8, waiting: u64, disk: bool) -> Option<GivenUp> {
+    if left != p.left || waiting != p.waiting || disk {
+        p.left = left
+        p.waiting = waiting
+        p.moved = now
     }
-    log_at("FATAL", "The world was not saved within ${LAST_CHANCE_MS / 1000} seconds. As in the last save: ${left_text(w.left.load(std.sync.Ordering.Acquire))}.")
-    std.os.exit(1)
+    if now.saturating_sub(p.moved) >= QUIET_MS * 1_000_000 { return .Some(.Quiet) }
+    if now.saturating_sub(p.began) >= LONGEST_MS * 1_000_000 { return .Some(.TooLong) }
+    .None
+}
+
+/// Whether to say again that saving goes on.
+fn Patience.tells(mut p: Patience, now: u64) -> bool {
+    if now.saturating_sub(p.told) < QUIET_MS * 1_000_000 { return false }
+    p.told = now
+    true
+}
+
+/// Ends the process if saving the world stands still: a thread that trapped may have locked what that needs. As long as it gets
+/// on it may take its time.
+priv fn last_chance(w: Wires) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let p = Patience.new(std.sys.Clock.now())
+    while !w.world_closed.load(std.sync.Ordering.Acquire) {
+        std.sys.Clock.sleep(std.time.millis(20))
+        let now = std.sys.Clock.now()
+        let left = w.left.load(std.sync.Ordering.Acquire)
+        let waiting: u64 = if w.saves() { w.stores[0].waiting() } else { 0 }
+        // Threads are asked only when nothing else moved for a moment, and only while there is something to write.
+        let quiet = now.saturating_sub(p.moved) > 1_000_000_000
+        let disk = quiet && (waiting > 0 || left == LEFT_DISK) && waits_for_disk()
+        if p.look(now, left, waiting, disk) is .Some(why) {
+            let what = "As in the last save: ${left_text(left)}${if waiting > 0 { " ($waiting saves)" } else { "" }}."
+            log_at("FATAL", match why {
+                .Quiet => "The world was not saved: nothing was written for ${QUIET_MS / 1000} seconds. $what",
+                .TooLong => "The world was not saved within ${LONGEST_MS / 60_000} minutes. $what",
+            })
+            std.os.exit(1)
+        }
+        if p.tells(now) { log_at("INFO", "Still saving the world, for at most ${LONGEST_MS / 60_000} minutes: $waiting saves wait for the disk") }
+    }
+}
+
+/// Whether one of this process's threads waits for a disk, which nothing can interrupt: state D. Who waits for a lock sleeps in S.
+priv fn waits_for_disk() -> bool needs { std.sys.Fs } {
+    let all = std.sys.Fs.list("/proc/self/task") catch { std.sys.IoError { .. } => return false }
+    for t in all {
+        let stat: Option<str> = try std.sys.Fs.read_text("/proc/self/task/${t.name}/stat")
+        if stat is .Some(line) && thread_state(line) == "D" { return true }
+    }
+    false
+}
+
+/// The state in a line of `/proc/.../stat`. The name stands before it in brackets and may hold anything.
+fn thread_state(line: str) -> str {
+    let .Ok(end) = (try line.rfind(")")) else { return "" }
+    line[end + 1..].trim().split(" ")[0].clone()
+}
+
+test "saving after a crash may go on as long as something is written, and not for ever" {
+    let s: u64 = 1_000_000_000
+    let p = Patience.new(5 * s)
+    // Each step, each save written, and a wait for the disk buys ten seconds more.
+    assert p.look(14 * s, LEFT_PLAYERS, 0, false) is .None
+    assert p.look(14 * s, LEFT_WORLD, 0, false) is .None
+    assert p.look(23 * s, LEFT_WORLD, 9, false) is .None
+    assert p.look(32 * s, LEFT_WORLD, 8, false) is .None
+    assert p.look(41 * s, LEFT_WORLD, 8, true) is .None
+    assert p.look(51 * s - 1, LEFT_WORLD, 8, false) is .None
+    assert p.look(51 * s, LEFT_WORLD, 8, false) is .Some(.Quiet)
+    // Nothing moves from the start.
+    let still = Patience.new(5 * s)
+    assert still.look(15 * s - 1, LEFT_PLAYERS, 0, false) is .None && still.look(15 * s, LEFT_PLAYERS, 0, false) is .Some(.Quiet)
+    // It always gets on, or the disk never answers.
+    let long = Patience.new(0)
+    for i in 1u64..1800 { assert long.look(i * s, LEFT_DISK, i, true) is .None }
+    assert long.look(1800 * s, LEFT_DISK, 0, true) is .Some(.TooLong)
+    assert !long.tells(10 * s - 1) && long.tells(10 * s) && !long.tells(19 * s) && long.tells(20 * s)
+}
+
+test "a thread's state is read behind its name, whatever that holds" {
+    assert thread_state("12 (bmc) D 1 2 3") == "D" && thread_state("12 (a) D (b) S 1 2") == "S" && thread_state("nothing") == ""
 }
 
 /// What the system knows of this process's threads: name, state, processor time in ticks of the clock, and where in the

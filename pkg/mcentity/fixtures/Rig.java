@@ -100,7 +100,7 @@ public final class Rig {
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
         switch (w[0]) {
-            case "case" -> { ((Map<?, ?>) RigLevel.get(net.minecraft.world.scores.Scoreboard.class, "teamsByPlayer", FakeLevel.SCOREBOARD)).clear(); had.clear(); if (instanced != null) instanced.println(line); if (told != null) told.println(line); gear = false; level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
+            case "case" -> { ((Map<?, ?>) RigLevel.get(net.minecraft.world.scores.Scoreboard.class, "teamsByPlayer", FakeLevel.SCOREBOARD)).clear(); had.clear(); if (instanced != null) instanced.println(line); if (told != null) told.println(line); gear = false; hits = false; FakeLevel.noted = FakeLevel.noted == null ? null : new ArrayList<>(); level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
             case "fill" -> {
                 BlockState s = state(w[7]);
                 for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) {
@@ -154,6 +154,7 @@ public final class Rig {
                         case "regen" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.NATURAL_HEALTH_REGENERATION, n(kv[1]) != 0, null);
                         case "keep" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.KEEP_INVENTORY, n(kv[1]) != 0, null);
                         case "gear" -> gear = n(kv[1]) != 0;
+                        case "hits" -> hits = n(kv[1]) != 0;
                         case "drops" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.MOB_DROPS, n(kv[1]) != 0, null);
                         case "anger" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.UNIVERSAL_ANGER, n(kv[1]) != 0, null);
                         default -> throw new IllegalArgumentException(kv[0]);
@@ -219,14 +220,14 @@ public final class Rig {
             }
             case "tick" -> {
                 out.println(line);
-                for (int i = 0; i < n(w[1]); i++) { level.events.setLength(0); if (ear != null) FakeLevel.noted.clear(); watch(); level.tickAll(); ticks++; dump(); }
+                for (int i = 0; i < n(w[1]); i++) { level.events.setLength(0); if (ear != null && !hits) FakeLevel.noted.clear(); watch(); level.tickAll(); ticks++; dump(); }
             }
             // The same, and then every player's own tick (`ServerPlayer.tick` and `doTick`), which puts them back where they were.
             case "live" -> {
                 out.println(line);
                 for (int i = 0; i < n(w[1]); i++) {
                     level.events.setLength(0);
-                    if (ear != null) FakeLevel.noted.clear();
+                    if (ear != null && !hits) FakeLevel.noted.clear();
                     watch();
                     level.tickAll();
                     var all = level.entities.stream().filter(e -> e instanceof ServerPlayer).map(e -> (ServerPlayer) e).toList();
@@ -451,6 +452,8 @@ public final class Rig {
                     m.setAccessible(true);
                     m.invoke(e, net.minecraft.world.entity.animal.rabbit.Rabbit.Variant.byId(n(v)));
                 }
+                // What a villager holds against a player: `MAJOR_NEGATIVE` gossip.
+                case "grudge" -> { String[] p = v.split(","); ((net.minecraft.world.entity.npc.villager.Villager) e).getGossips().add(ent(p[0]).getUUID(), net.minecraft.world.entity.ai.gossip.GossipType.MAJOR_NEGATIVE, n(p[1])); }
                 case "cure" -> {
                     var m = net.minecraft.world.entity.monster.zombie.ZombieVillager.class.getDeclaredMethod("startConverting", UUID.class, int.class);
                     m.setAccessible(true);
@@ -518,6 +521,8 @@ public final class Rig {
     static PrintWriter ear;
     /** With `world gear=1`: what every mob holds and wears, item and count for each slot, in a line of its own. */
     static boolean gear;
+    /** With `world hits=1`: what is heard between two ticks, of `hurt` and `do`, counts for the next one. */
+    static boolean hits;
     static PrintWriter instanced;
     static final Map<Integer, Long> had = new HashMap<>();
     /** One bit for every attribute, by its number in the registry. */

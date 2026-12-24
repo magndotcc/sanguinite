@@ -74,6 +74,7 @@ public final class Uses {
         GROUPS.put("cauldrons", Things::cauldrons);
         GROUPS.put("playerfiles", Saved::playerfiles);
         GROUPS.put("mined", Extremes::mined);
+        GROUPS.put("transforming", Transforms::transforming);
         for (int part = 0; part < 12; part++) { int n = part; GROUPS.put("table" + n, () -> Matrix.table(n)); }
         for (int part = 0; part < 4; part++) { int n = part; GROUPS.put("holders" + n, () -> Matrix.holders(n)); }
     }

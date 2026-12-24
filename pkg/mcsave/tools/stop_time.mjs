@@ -20,19 +20,32 @@ const side = Math.ceil(Math.sqrt(N))
 const place = i => [(i % side) * 400 + 200, Math.floor(i / side) * 400 + 200]
 const spots = i => { const [x, z] = place(i), out = []; for (let k = 0; k < 500; k++) out.push([((x >> 4) + k % 5 - 2) * 16 + (k * 7) % 16, 200 + k % 3, ((z >> 4) + Math.floor(k / 5) % 5 - 2) * 16 + (k * 11) % 16]); return out }
 
+// The players see as far as the server lets them.
+const far = b => { b.viewDistance = 8 }, VIEW = 257
+
 await start(false)
 r = new Rcon(port); await r.ask(1, 3, 'pw')
 const bots = []
 const place_all = async () => { for (let i = 0; i < N; i++) await say(`tp P${i} ${place(i)[0]} 205 ${place(i)[1]}`) }
-for (let i = 0; i < N; i += 20) bots.push(...await Promise.all([...Array(Math.min(20, N - i)).keys()].map(k => join(s.port, 'P' + (i + k), { until: b => b.joined }))))
+for (let i = 0; i < N; i += 20) bots.push(...await Promise.all([...Array(Math.min(20, N - i)).keys()].map(k => join(s.port, 'P' + (i + k), { tweak: far, until: b => b.joined }))))
 await place_all()
 const loaded = Date.now()
-await until_(async () => { await sleep(500); return bots.every(b => b.closed || b.chunks.length > 250) }, 600000, 'the land')
+// When none has come for a minute, say how many there are instead of keeping the machine.
+let had = 0, grew = Date.now()
+await until_(async () => { await sleep(500); const all = bots.reduce((a, b) => a + b.chunks.length, 0); if (all !== had) { had = all; grew = Date.now() } if (Date.now() - grew > 60000) throw new Error('no more land comes: ' + bots.map(b => b.chunks.length).slice(0, 20)); return bots.every(b => b.closed || b.chunks.length >= VIEW) }, 600000, 'the land')
 const land_ms = Date.now() - loaded
 if (bots.some(b => b.closed)) throw new Error('a player was thrown out')
 if (how === 'settled') { await sleep(12000); await say('save-all flush'); await sleep(11000) }
 for (let i = 0; i < N; i++) await say(`give P${i} minecraft:diamond ${1 + i % 60}`)
-if (how === 'settled') for (let i = 0; i < N; i++) for (const [x, y, z] of spots(i)) r.s.write(Rcon.packet(++n, 2, `setblock ${x} ${y} ${z} minecraft:gold_block`))
+// One connection each: the server answers one command after the other on each of them.
+if (how === 'settled') {
+  await Promise.all(bots.map(async (_, i) => {
+    const own = new Rcon(port); await own.ask(1, 3, 'pw'); const all = spots(i)
+    all.forEach(([x, y, z], k) => own.s.write(Rcon.packet(10 + k, 2, `setblock ${x} ${y} ${z} minecraft:gold_block`)))
+    await until_(() => own.closed || own.got.some(p => p.id === 9 + all.length), 300000, 'the blocks of ' + i)
+    if (own.closed) throw new Error('RCON closed'); own.s.destroy()
+  }))
+}
 await say('list')
 await say('list')
 const [log0, cpu0, t0] = [s.log.length, s.cpuMs(), performance.now()]
@@ -53,8 +66,8 @@ if (process.env.STOP_CHECK !== '0') {
   await start(true)
   r = new Rcon(port); await r.ask(1, 3, 'pw')
   for (let i = 0; i < N; i += Math.max(1, Math.floor(N / 10))) {
-    const b = await join(s.port, 'P' + i, { until: b => b.joined })
-    await until_(async () => { await sleep(300); return b.chunks.length > 100 }, 60000, 'the land again')
+    const b = await join(s.port, 'P' + i, { tweak: far, until: b => b.joined })
+    await until_(async () => { await sleep(300); return b.chunks.length >= VIEW }, 60000, 'the land again')
     if (how === 'settled') for (const [x, y, z] of spots(i)) if (!/passed/i.test(await say(`execute if block ${x} ${y} ${z} minecraft:gold_block`))) lost++
     if (!/diamond/.test(await say(`data get entity P${i} Inventory`))) lost++
     b.close()

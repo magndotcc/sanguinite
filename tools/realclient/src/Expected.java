@@ -22,16 +22,23 @@ import net.minecraft.server.ReloadableServerResources;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.permissions.PermissionLevel;
 import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.flag.FeatureFlags;
 
 /** What vanilla's own server would send a joining player from its data pack: the command tree and the recipes' inputs. */
 final class Expected {
   private static ReloadableServerResources managers;
-  private static final Map<Integer, List<String>> trees = new HashMap<>();
+  private static LayeredRegistryAccess<RegistryLayer> layers;
+  private static List<Registry.PendingTags<?>> tags;
+  private static final Map<String, List<String>> trees = new HashMap<>();
+  /** Vanilla's commands by the features of the world: some game rules exist only with one. */
+  private static final Map<FeatureFlagSet, net.minecraft.commands.Commands> commands = new HashMap<>();
   private static Map<String, TreeSet<String>> recipes;
   private static List<String> stonecutter;
 
   static void load(LayeredRegistryAccess<RegistryLayer> layers, List<Registry.PendingTags<?>> tags) {
+    Expected.layers = layers;
+    Expected.tags = tags;
     managers = ReloadableServerResources.loadResources(
             Game.pack, layers, tags, FeatureFlags.DEFAULT_FLAGS, net.minecraft.commands.Commands.CommandSelection.DEDICATED,
             PermissionSet.ALL_PERMISSIONS, Runnable::run, Runnable::run)
@@ -40,18 +47,25 @@ final class Expected {
     managers.getRecipeManager().finalizeRecipeLoading(FeatureFlags.DEFAULT_FLAGS);
   }
 
+  private static net.minecraft.commands.Commands commandsWith(FeatureFlagSet features) {
+    if (features.equals(FeatureFlags.DEFAULT_FLAGS)) return managers.getCommands();
+    return commands.computeIfAbsent(features, f -> ReloadableServerResources.loadResources(
+            Game.pack, layers, tags, f, net.minecraft.commands.Commands.CommandSelection.DEDICATED, PermissionSet.ALL_PERMISSIONS, Runnable::run, Runnable::run)
+        .join().getCommands());
+  }
+
   /** The command tree for an operator level, one line for each node, in vanilla's order. */
-  static List<String> commands(int level) {
-    return trees.computeIfAbsent(level, k -> {
+  static List<String> commands(int level, FeatureFlagSet features) {
+    return trees.computeIfAbsent(level + " " + FeatureFlags.REGISTRY.toNames(features), k -> {
       try {
         PermissionSet may = LevelBasedPermissionSet.forLevel(PermissionLevel.values()[level]);
         Class<?> context = Class.forName("net.minecraft.commands.suggestions.SuggestionContext");
         Object who = Proxy.newProxyInstance(Expected.class.getClassLoader(), new Class<?>[] {context}, (p, m, a) -> switch (m.getName()) {
           case "permissions" -> may;
-          case "enabledFeatures" -> FeatureFlags.DEFAULT_FLAGS;
+          case "enabledFeatures" -> features;
           default -> throw new UnsupportedOperationException(m.getName());
         });
-        SuggestionBox box = managers.getCommands().suggestionBox();
+        SuggestionBox box = commandsWith(features).suggestionBox();
         var field = CommandBox.class.getDeclaredField("dispatcher");
         field.setAccessible(true);
         CommandNode<?> from = ((com.mojang.brigadier.CommandDispatcher<?>) field.get(box)).getRoot();
@@ -157,9 +171,9 @@ final class Expected {
     return t.getClass().getSimpleName() + " " + io.netty.buffer.ByteBufUtil.hexDump(b);
   }
 
-  static void compare(ClientboundCommandsPacket p, int level, World.Say say) {
+  static void compare(ClientboundCommandsPacket p, int level, FeatureFlagSet features, World.Say say) {
     List<String> got = rulesSorted(lines(p));
-    List<String> want = rulesSorted(commands(level));
+    List<String> want = rulesSorted(commands(level, features));
     if (got.equals(want)) return;
     List<String> missing = new ArrayList<>(want);
     missing.removeAll(got);

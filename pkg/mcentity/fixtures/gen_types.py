@@ -21,8 +21,10 @@ for b, t in enumerate(tags): print(f'pub const TAG_{t.upper()}: u64 = {1 << b}')
 bits = [0] * len(ids)
 for b, t in enumerate(tags):
     for i in tag(t): bits[i] |= 1 << b
-print(f'\n/// `EntityType` tags, one `TAG_*` bit each, in entity type id order.\npub const TYPE_TAGS: [u64; {len(ids)}] = {bits}')
+# What tags_tests.blood compares the tags read from the data set with.
+folded = 0
+for x in bits: folded = ((folded << 7 | folded >> 57) & (1 << 64) - 1) ^ x
+print(f'folded tags for tags_tests.blood: {folded}', file=sys.stderr)
 print(f'\n/// The names of the `TAG_*` bits, from the lowest on.\nconst TAG_NAMES: [str; {len(tags)}] = [' + ', '.join(f'"{t}"' for t in tags) + ']')
 boats = sum(1 << i for n, i in ids.items() if n.endswith('_boat') or n.endswith('_raft'))
 print(f'\n/// A bit for each type that is an `AbstractBoat`.\nconst BOATS: [u64; {len(ids) // 64 + 1}] = {[boats >> 64 * k & (1 << 64) - 1 for k in range(len(ids) // 64 + 1)]}')
-print('\n/// Whether a type is in an entity type tag (`TAG_*`).\npub fn type_has_tag(type_id: u16, tag: u64) -> bool {\n    if type_id.to_u64() >= TYPE_TAGS.len() { return false }\n    return TYPE_TAGS[type_id.to_u64()] & tag != 0\n}')

@@ -41,7 +41,8 @@ Its own test of whether it can fail is in `Recorded.spoil`; `RECORDED_WHY=1` pri
 
 ## Sessions
 `known`, `unknown` (joins, vanilla pack known or not) · `changed-bytes` (needs those two) · `changed-stream` · `extras` (server list ping, code of
-conduct, resource pack, server links) · `online` (encryption, a made-up session
+conduct, resource pack, server links) · `carts` (a world with minecart_improvements) · `managed` (view and simulation distance over
+the management server, kicked) · `online` (encryption, a made-up session
 service on this machine, signed chat) · `life` (generated world, compressed) · `life-flat` (flat, not compressed).
 
 | File | Holds |

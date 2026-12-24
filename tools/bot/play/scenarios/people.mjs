@@ -11,7 +11,7 @@ const FARMER = ['15 beetroot for 1 emerald', '22 carrot for 1 emerald', '1 emera
 async function trade (s) {
   const p = await s.join(), o = await s.floor(8, 8)
   await s.bring(p, o)
-  const v = await s.summon(p, 'villager', plus(o, 2, 0, 0), '{NoAI:1b,VillagerData:{profession:"minecraft:farmer",level:1,type:"minecraft:plains"}}')
+  const v = await s.saved(p, 'villager', plus(o, 2, 0, 0))
   await p.empty(); p.interact(v)
   await s.sign('trading with villagers', () => p.window, 3000, 'a click on a farmer opens nothing')
   await until(() => p.window?.offers, 3000, 'the menu came without offers')
@@ -245,7 +245,7 @@ async function two_players (s) {
 
 const world = { 'level-type': 'minecraft\\:normal' }
 export default [
-  { name: 'trade', about: 'buy or sell with a farmer', run: trade, off: ['merchant_offers'] },
+  { name: 'trade', about: 'buy or sell with a farmer', run: trade, saved: [{ id: 'villager', x: 10.5, y: -60, z: 8.5, nbt: '{NoAI:1b,VillagerData:{profession:"minecraft:farmer",level:1,type:"minecraft:plains"}}' }], off: ['merchant_offers'] },
   { name: 'enchant', about: 'a sword on the enchanting table', run: enchant, off: ['container_set_data'] },
   { name: 'commands_not_allowed', about: 'players who are no operators', run: commands_not_allowed, off: ['system_chat'] },
   { name: 'command_op', about: '/op and /deop of somebody who is here', run: command_op, off: ['entity_event'] },

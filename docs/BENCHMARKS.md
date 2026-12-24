@@ -216,6 +216,27 @@ is found and fixed (2026-12-24). A chunk that became ready for entities while a 
 ready. Only four chunks may owe that report; once four did, no player got chunks any more. Besides, the tick could wait on a
 full queue to the network thread while that thread slept. `pkg/bmc` has a test that slows the workers down on purpose; it failed before.
 
+## The start: two numbers (2026-12-24)
+
+Since this day bmc opens its port before it loads the world. Two times therefore say different things:
+
+- **First status answer**: from starting the program until the server list gets an answer. The tables above measure this for
+  all servers. How soon after it players can join the others was not measured.
+- **World ready**: until bmc says "Listening on", when players can play. Who joins earlier waits until then.
+
+`test-1`, `BMC_LTO=full`, 25 starts each, median (lowest–highest), ms; "before" is a build of 02:46 the same day:
+
+| | first status answer | world ready |
+|---|---:|---:|
+| bmc before, new world | 160 (154–229) | 160 (154–229) |
+| bmc before, world there | 157 (155–161) | 157 (155–160) |
+| bmc now, new world | 3.9 (3.4–6.6) | 322 (317–335) |
+| bmc now, world there | 4.0 (3.7–6.0) | 320 (317–331) |
+
+The world takes twice as long as before because tables for mobs came in the same night, not because of the open port: a build
+with the open port but without those tables was ready after 185 ms. Compare "world ready", not the first answer, when the
+question is how soon somebody can play.
+
 ## Where time and memory go when making terrain (2026-12-24)
 
 One player, view distance 32, 3,725 chunks, `test-1`, a `BMC_LTO=full` build (12.8 MB). The tables above are older and

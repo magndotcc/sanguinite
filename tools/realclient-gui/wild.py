@@ -131,17 +131,19 @@ def melee(wanted=12):
     t.tp(8.5, 151, 8.5, 0, 0)
     begin = t.poll()
     t.con(f"gamemode survival {t.N}")
-    end, shots, lives = time.time() + 70, 0, 0
+    end, shots = time.time() + 70, 0
     hits = lambda: [f for f in t.since(begin, "hurt") if f["id"] == t.me() and f.get("by") == "mob_attack"]
     swings = lambda: [f for f in t.since(begin, "swing") if f.get("type") != "player"]
-    while time.time() < end and not t.since(begin, "left") and not (len(hits()) >= wanted and any(f.get("holds") for f in swings())):
+    deaths = lambda: len(t.since(begin, "died"))
+    while time.time() < end and not t.since(begin, "left") and not (len(hits()) >= wanted and deaths() >= 2 and any(f.get("holds") for f in swings())):
         mark = t.poll()
         if t.wait(mark, "swing", 3, lambda f: f.get("type") != "player") and shots < 8:
             t.rc("shot", f"44-swing{shots}")
             shots += 1
-    lives = len(t.since(begin, "died"))
+    lives = deaths()
     t.check("the client stays connected", not t.since(begin, "left"), "it left, see game-*/debug/disconnect-*")
     t.check(f"hit {wanted} times by hand", len(hits()) >= wanted, f"{len(hits())} hits: {collections.Counter(f.get('source') for f in hits())}")
+    t.check("two deaths and back", lives >= 2 and len(t.since(begin, "respawn")) >= lives - 1, f"{lives} deaths, {len(t.since(begin, 'respawn'))} respawns")
     kinds = collections.Counter((f.get("type"), f.get("holds")) for f in swings())
     t.check("each hit comes with a swing", len(swings()) >= len(hits()) * 0.8, f"{len(swings())} swings for {len(hits())} hits")
     t.check("one of them holds something", any(f.get("holds") for f in swings()), dict(kinds))
@@ -150,6 +152,41 @@ def melee(wanted=12):
     print(f"        {len(hits())} hits, {lives} deaths, swings {dict(kinds)}, packets {sorted({f['rest'] for f in swings()})}")
     for c in ("gamerule spawn_monsters false", "gamerule immediate_respawn false", "difficulty normal", "time set noon"):
         t.con(c, 0.05)
+
+
+def roam(seconds=60):
+    """A minute's run over land nobody has seen: the chunks have to be there before the player, and the server must not pull them back."""
+    t.con("time set 1000")
+    t.con(f"gamemode creative {t.N}")
+    t.tp(*MEADOW, 180, 0, settle=6)
+    t.play("shot 45-roam-begin")
+    begin, end, yaw = t.poll(), time.time() + seconds, 180
+    path, lost, late = [(MEADOW[0], MEADOW[2])], 0, []
+    while time.time() < end and not t.since(begin, "left"):
+        t.play("down w; wait 0.1; down ctrl space; wait 2.5; up w ctrl space")
+        p = t.last("at")
+        # Three chunks ahead of the player.
+        x, z = p["x"] - 48 * math.sin(math.radians(yaw)), p["z"] + 48 * math.cos(math.radians(yaw))
+        mark = t.poll()
+        t.rc("ask", f"cell {int(x)} {int(p['y'])} {int(z)}")
+        cell = t.wait(mark, "cell", 3)
+        if not cell or cell.get("missing"):
+            late.append((int(x) >> 4, int(z) >> 4))
+        if math.dist(path[-1], (p["x"], p["z"])) < 4:  # a tree or a wall: turn
+            yaw, lost = (yaw + 65) % 360, lost + 1
+            t.play("look 65 0")
+        path.append((p["x"], p["z"]))
+    t.play("wait 1; shot 46-roam-end")
+    way = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+    seen = {(int(x) >> 4, int(z) >> 4) for x, z in path}
+    pulled = len(t.since(begin, "put"))
+    t.check("the client stays connected", not t.since(begin, "left"))
+    t.check("got far", way > 150, f"{way:.0f} blocks in {seconds} s, turned {lost} times")
+    t.check("chunks ahead are there in time", not late, f"{len(late)} times not: {late[:4]}")
+    t.check("never pulled back", not pulled, f"{pulled} times")
+    p = t.last("at")
+    t.told("server agrees where", f"entity @a[name={t.N},x={p['x']},y={p['y']},z={p['z']},distance=..0.5]")
+    print(f"        {way:.0f} blocks through {len(seen)}+ chunks, turned {lost} times")
 
 
 def herd():

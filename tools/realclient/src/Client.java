@@ -1186,22 +1186,24 @@ final class Client {
       }
       case ClientboundRemoveMobEffectPacket r -> known(r.entityId());
       case ClientboundSetPassengersPacket s -> {
-        if (known(s.getVehicle()) == null) break;
+        // ServerEntity.sendPairingData tells of both ends as each comes into sight, so either may not be there yet.
+        if (!world.entities.containsKey(s.getVehicle())) {
+          odd("riders of something the client does not have", "id " + s.getVehicle());
+          break;
+        }
         world.entities.values().forEach(e -> {
           if (e.vehicle == s.getVehicle()) e.vehicle = -1;
         });
         for (int i : s.getPassengers()) {
-          World.Seen e = known(i);
+          World.Seen e = world.entities.get(i);
           if (e != null) e.vehicle = s.getVehicle();
         }
       }
       case ClientboundTakeItemEntityPacket t -> {
-        known(t.itemId());
-        known(t.playerId());
+        known(t.itemId()); // for a collector out of sight the client takes its own player
       }
       case ClientboundSetEntityLinkPacket l -> {
-        known(l.getSourceId());
-        if (l.getDestId() != 0) known(l.getDestId());
+        known(l.getSourceId()); // who holds the lead may come into sight later
       }
       default -> {
         // read and written again above; nothing more that a client could notice

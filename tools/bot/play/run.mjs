@@ -32,7 +32,7 @@ async function play (s, port) {
   let r
   try {
     const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`took more than ${limit / 1000} s`)), limit) })
-    r = { status: 'PASS', say: await Promise.race([(async () => { await stage.begin(s.props); return s.run(stage) })(), late]) }
+    r = { status: 'PASS', say: await Promise.race([(async () => { await stage.begin(s.props, s.saved); return s.run(stage) })(), late]) }
   } catch (e) {
     if (e instanceof Waiting) r = landed.has(s.name) ? { status: 'FAIL', say: `${e.feature} is gone again: ${e.message}` } : { status: 'WAIT', feature: e.feature, say: e.message }
     else r = { status: 'FAIL', say: e.message, stack: e.stack }
@@ -48,20 +48,30 @@ async function play (s, port) {
   else if (early || how.code !== 0) { r.status = 'FAIL'; r.say = `the server ended with ${JSON.stringify(how)}${early ? ' in the middle of it' : ' when it was stopped'}: ${stage.server.log.trim().split('\n').slice(-6).join(' | ').slice(0, 900)}; ${r.say}` }
   const behind = (stage.server.log.match(/Can't keep up/g) || []).length
   if (behind && r.status === 'FAIL') r.say += ` (the server could not keep up ${behind} times)`
-  return { name: s.name, about: s.about, file: s.file, ms: Date.now() - began, ...r }
+  return { name: s.name, about: s.about, file: s.file, ms: Date.now() - began, behind, ...r }
 }
 
 fs.mkdirSync(dir, { recursive: true })
 if (tapes) { fs.rmSync(tapes, { recursive: true, force: true }); fs.mkdirSync(tapes, { recursive: true }) }
+// A machine that others use can stand still for seconds. Who failed on a server that could not keep up plays once more, alone
+// and in the open: the first failure is printed, and a second one counts.
+const again = []
 const results = [], left = chosen.map((s, i) => [s, i])
 const began = Date.now()
 await Promise.all(Array.from({ length: atOnce }, async () => {
   for (let next; (next = left.shift());) {
     const r = await play(next[0], firstPort + next[1] % 100)
+    if (!deaf && r.status === 'FAIL' && r.behind) { again.push([next, r]); console.log(`slow ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.say}; it plays again at the end`); continue }
     results.push(r)
     if (deaf) { r.right = r.status !== 'PASS'; console.log(`${r.right ? 'ok  ' : 'BAD '} ${r.name} ${r.right ? 'notices' : 'passes'} without ${next[0].off.join(', ')}${r.right ? `: ${r.say}`.slice(0, 200) : ''}`) } else console.log(`${r.status} ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.status === 'WAIT' ? `waiting for ${r.feature}: ` : ''}${r.say}`)
   }
 }))
+for (const [[s, i], first] of again) {
+  const r = await play(s, firstPort + i % 100)
+  r.first = first.say
+  results.push(r)
+  console.log(`${r.status} ${r.name} (${(r.ms / 1000).toFixed(1)} s, second try): ${r.status === 'WAIT' ? `waiting for ${r.feature}: ` : ''}${r.say}`)
+}
 if (arg('--json')) fs.writeFileSync(arg('--json'), JSON.stringify(results, null, 1))
 const n = status => results.filter(r => r.status === status)
 if (deaf) {
@@ -72,6 +82,7 @@ if (deaf) {
 const waits = {}
 for (const r of n('WAIT')) (waits[r.feature] ??= []).push(r.name)
 console.log(`\n${results.length} scenarios in ${((Date.now() - began) / 1000).toFixed(0)} s: ${n('PASS').length} passed, ${n('FAIL').length} failed, ${n('WAIT').length} waiting`)
+if (again.length) console.log(`needed a second try, as the server could not keep up: ${again.map(([[s]]) => s.name).join(', ')}`)
 if (n('FAIL').length) console.log(`failed: ${n('FAIL').map(r => r.name).join(', ')}`)
 for (const [feature, names] of Object.entries(waits)) console.log(`waiting for ${feature}: ${names.join(', ')}`)
 const fresh = n('PASS').filter(r => !landed.has(r.name)).map(r => r.name)

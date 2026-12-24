@@ -18,7 +18,7 @@ export const text = p => `${p.x} ${p.y} ${p.z}`
 export async function until (ready, timeout, why) {
   const end = Date.now() + timeout
   for (;;) {
-    const got = ready()
+    const got = await ready()
     if (got) return got
     if (Date.now() > end) throw new Error(typeof why === 'function' ? why() : why)
     await sleep(20)

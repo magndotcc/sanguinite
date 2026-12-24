@@ -852,7 +852,7 @@ def home():
 
 TOUR = [walk, dig, menus, chat, items, redstone, furnace, two, portals]
 MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
-MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.herd, wild.reload]
+MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, wild.reload]
 SCENES = {s.__name__: s for s in TOUR + MORE}
 wild.t = sys.modules[__name__]
 

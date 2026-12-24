@@ -53,6 +53,16 @@ public class RecordPack {
       ListTag p = new ListTag(); for (BlockState s : palette) p.add(NbtUtils.writeBlockState(s)); t.put("palette", p);
       return NbtUtils.addCurrentDataVersion(t);
     }
+    /** The same with a second palette, where jigsaws face elsewhere or are none. */
+    CompoundTag twoPalettes() {
+      CompoundTag t = tag(); ListTag first = t.getListOrEmpty("palette"), second = new ListTag(), both = new ListTag();
+      for (BlockState s : palette) {
+        BlockState to = !s.is(Blocks.JIGSAW) ? s.is(Blocks.GLASS) ? Blocks.IRON_BLOCK.defaultBlockState() : s : switch (s.getValue(JigsawBlock.ORIENTATION)) {
+          case SOUTH_UP -> s.setValue(JigsawBlock.ORIENTATION, FrontAndTop.EAST_UP); case UP_EAST -> Blocks.EMERALD_BLOCK.defaultBlockState(); default -> s; };
+        second.add(NbtUtils.writeBlockState(to));
+      }
+      both.add(first.copy()); both.add(second); t.remove("palette"); t.put("palettes", both); return t;
+    }
   }
 
   /** A block entity's data as the game saves it, but for its place. */
@@ -96,6 +106,17 @@ public class RecordPack {
     return m.tag();
   }
 
+  /** Its two palettes don't have the same jigsaws. */
+  static CompoundTag two() {
+    Maker m = new Maker(new int[] {5, 3, 5});
+    for (int x = 0; x < 5; x++) for (int z = 0; z < 5; z++) for (int y = 0; y < 3; y++) if (!(y == 1 && (x == 2 && (z == 0 || z == 4) || x == 4 && z == 2) || y == 2 && x == 2 && z == 2)) m.put(x, y, z, y == 0 ? Blocks.COBBLESTONE : y == 1 ? Blocks.GLASS : Blocks.STONE_BRICK_SLAB);
+    m.jigsaw(2, 1, 0, FrontAndTop.NORTH_UP, "own:in", "own:side", "own:walls", "", "minecraft:cobblestone", 0, 1);
+    m.jigsaw(2, 1, 4, FrontAndTop.SOUTH_UP, "own:side", "own:in", "own:walls_b", "", "minecraft:oak_fence", 2, 0);
+    m.jigsaw(4, 1, 2, FrontAndTop.SOUTH_UP, "own:side", "own:in", "own:walls_a", "rollable", "minecraft:gold_block", 1, 3);
+    m.jigsaw(2, 2, 2, FrontAndTop.UP_EAST, "own:roof", "own:foot2", "own:walls_a", "aligned", "minecraft:diamond_block", 0, 2);
+    return m.twoPalettes();
+  }
+
   static void write(DataOutputStream o, String s) throws IOException { byte[] b = s.getBytes(StandardCharsets.UTF_8); o.writeInt(b.length); o.write(b); }
 
   /** The pack as one file: its JSON files and its templates, unpacked. */
@@ -122,7 +143,7 @@ public class RecordPack {
     RecordQueries.start();
     // The probe keeps registries of its own.
     Field f = Class.forName("calcite.rig.vanilla.RegistriesProbe").getDeclaredField("layers"); f.setAccessible(true); f.set(null, GenStruct.layers);
-    Map<String, CompoundTag> templates = new TreeMap<>(Map.of("own:base", base(), "own:wall", wall()));
+    Map<String, CompoundTag> templates = new TreeMap<>(Map.of("own:base", base(), "own:wall", wall(), "own:two", two()));
     Files.createDirectories(data.resolve("data/own/structure"));
     for (Map.Entry<String, CompoundTag> e : templates.entrySet()) NbtIo.writeCompressed(e.getValue(), data.resolve("data/own/structure/" + e.getKey().substring(4) + ".nbt"));
     save(source, templates, out.resolve("pack.bin"));
@@ -153,7 +174,7 @@ public class RecordPack {
 
   /** `JigsawPlacement.generateJigsaw` up to the pieces, for vanilla's pools and the pack's. */
   static void jigsaws(Path out) throws Exception {
-    String[][] wanted = {{"own:base", "own:foot"}, {"own:base", "own:side"}, {"own:base", "own:nothing"}, {"own:walls_a", "own:in"}, {"own:corner", "own:side"}, {"minecraft:empty", "minecraft:empty"},
+    String[][] wanted = {{"own:base", "own:foot"}, {"own:base", "own:side"}, {"own:base", "own:nothing"}, {"own:walls_a", "own:in"}, {"own:walls_b", "own:in"}, {"own:walls_b", "own:side"}, {"own:walls_b", "own:roof"}, {"own:corner", "own:side"}, {"minecraft:empty", "minecraft:empty"},
         {"minecraft:village/plains/town_centers", "minecraft:bottom"}, {"minecraft:village/plains/streets", "minecraft:street"}, {"minecraft:bastion/starts", "minecraft:empty"}, {"minecraft:trial_chambers/corridor", "minecraft:trial_chambers/corridor"},
         {"minecraft:ancient_city/city_center", "minecraft:city_anchor"}, {"minecraft:pillager_outpost/base_plates", "minecraft:bottom_opening"}, {"minecraft:trail_ruins/tower", "minecraft:trail_ruins/tower"}};
     JsonObject in = RecordQueries.input("-77", "minecraft:overworld", -64, 384, "{\"type\":\"minecraft:fixed\",\"biome\":\"minecraft:the_void\"}");

@@ -51,7 +51,7 @@ public class UseLevel extends RigLevel {
         put(net.minecraft.server.MinecraftServer.class, "packetProcessor", SERVER, new net.minecraft.network.PacketProcessor(Thread.currentThread()));
         // Nobody is an operator.
         var ops = allocate2(net.minecraft.server.players.ServerOpList.class);
-        put(net.minecraft.server.players.StoredUserList.class, "map", ops, new HashMap<>());
+        put(net.minecraft.server.players.StoredUserList.class, "map", ops, OPS);
         put(net.minecraft.server.players.PlayerList.class, "ops", SERVER.getPlayerList(), ops);
         put(net.minecraft.server.players.PlayerList.class, "server", SERVER.getPlayerList(), SERVER);
         var managers = allocate2(net.minecraft.server.ReloadableServerResources.class);
@@ -72,6 +72,32 @@ public class UseLevel extends RigLevel {
             return id.identifier().getPath().contains("known") ? Optional.of(new net.minecraft.world.item.crafting.RecipeHolder<>(id, null)) : Optional.empty();
         }
         @Override public <I extends net.minecraft.world.item.crafting.RecipeInput, T extends net.minecraft.world.item.crafting.Recipe<I>> Optional<net.minecraft.world.item.crafting.RecipeHolder<T>> getRecipeFor(net.minecraft.world.item.crafting.RecipeType<T> type, I input, Level l) { return Optional.empty(); }
+    }
+
+    static final Map<String, Object> OPS = new HashMap<>();
+    /** All players may use what only operators may, or none. */
+    static void op(boolean yes) {
+        OPS.clear();
+        for (Entity e : yes ? Rig.made : List.<Entity>of()) if (e instanceof ServerPlayer p) OPS.put(p.getUUID().toString(), new net.minecraft.server.players.ServerOpListEntry(p.nameAndId(), net.minecraft.server.permissions.LevelBasedPermissionSet.OWNER, false));
+    }
+
+    /** Suspicious sand and gravel: the brush itself is `mctile`'s, here every third stroke is the last. */
+    static class Dusty extends net.minecraft.world.level.block.entity.BrushableBlockEntity {
+        static int strokes;
+        Dusty(BlockPos p, net.minecraft.world.level.block.state.BlockState s) { super(p, s); }
+        @Override public boolean brush(long time, ServerLevel level, net.minecraft.world.entity.LivingEntity user, net.minecraft.core.Direction d, net.minecraft.world.item.ItemStack brush) {
+            log("Y brushed " + getBlockPos().getX() + " " + getBlockPos().getY() + " " + getBlockPos().getZ() + " " + d.get3DDataValue());
+            return ++strokes % 3 == 0;
+        }
+    }
+    @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) {
+        var s = getBlockState(p);
+        return s.getBlock() instanceof net.minecraft.world.level.block.BrushableBlock ? new Dusty(p.immutable(), s) : super.getBlockEntity(p);
+    }
+    @Override public <T extends Entity> boolean hasEntities(net.minecraft.world.level.entity.EntityTypeTest<Entity, T> type, net.minecraft.world.phys.AABB box, java.util.function.Predicate<? super T> which) { return !getEntities(type, box, which).isEmpty(); }
+    /** Only map 8 exists, and it covers this place. */
+    @Override public net.minecraft.world.level.saveddata.maps.MapItemSavedData getMapData(net.minecraft.world.level.saveddata.maps.MapId id) {
+        return id.id() == 8 ? net.minecraft.world.level.saveddata.maps.MapItemSavedData.createFresh(0, 0, (byte) 0, true, false, Level.OVERWORLD) : null;
     }
 
     static final Loot LOOT = new Loot();
@@ -113,7 +139,15 @@ public class UseLevel extends RigLevel {
             case ClientboundCooldownPacket c -> log("P " + to + " cooldown " + c.cooldownGroup() + " " + c.duration());
             case ClientboundEntityEventPacket e -> log("P " + to + " event " + e.getEventId());
             case ClientboundSetHeldSlotPacket s -> log("P " + to + " slot " + s.slot());
-            case ClientboundSystemChatPacket s -> log("P " + to + " chat " + s.overlay());
+            case ClientboundSystemChatPacket s -> {
+                log("P " + to + " chat " + s.overlay());
+                // The debug stick's words are part of what it does.
+                if (s.content().getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t && t.getKey().startsWith("item.minecraft.debug_stick")) {
+                    var line = new StringBuilder("Y " + t.getKey());
+                    for (Object x : t.getArgs()) line.append(' ').append(x);
+                    log(line.toString());
+                }
+            }
             case ClientboundPlayerAbilitiesPacket s -> log("P " + to + " abilities");
             case ClientboundOpenScreenPacket s -> log("P " + to + " screen");
             case ClientboundSetEntityLinkPacket s -> log("W " + s.getSourceId() + " led " + s.getDestId());
@@ -151,7 +185,7 @@ public class UseLevel extends RigLevel {
     /** The voices of mobs that are hurt, die or are just there are mcentity's: it only says that they cry. */
     static boolean voice(Holder<SoundEvent> sound) {
         String s = sound.value().location().getPath();
-        return s.startsWith("entity.") && !s.startsWith("entity.player.") && (s.contains(".hurt") || s.contains(".death") || s.contains(".ambient"));
+        return s.startsWith("entity.") && !s.startsWith("entity.player.") && (s.contains(".hurt") || s.contains(".death") || s.contains(".ambient") || s.contains(".idle"));
     }
 
     // Draws from the random source that only makes seeds for sounds are not written down.
@@ -214,6 +248,8 @@ public class UseLevel extends RigLevel {
 
     // The blocks around take their shapes, but are not told of the change: redstone is mcblock's.
     @Override public void updateNeighborsAt(BlockPos p, net.minecraft.world.level.block.Block b) {}
+    @Override public void neighborChanged(BlockPos p, net.minecraft.world.level.block.Block b, net.minecraft.world.level.redstone.Orientation o) {}
+    @Override public void neighborChanged(net.minecraft.world.level.block.state.BlockState s, BlockPos p, net.minecraft.world.level.block.Block b, net.minecraft.world.level.redstone.Orientation o, boolean moved) {}
     @Override public void updateNeighborsAt(BlockPos p, net.minecraft.world.level.block.Block b, net.minecraft.world.level.redstone.Orientation o) {}
     @Override public void updateNeighborsAtExceptFromFacing(BlockPos p, net.minecraft.world.level.block.Block b, net.minecraft.core.Direction d, net.minecraft.world.level.redstone.Orientation o) {}
 
@@ -233,5 +269,7 @@ public class UseLevel extends RigLevel {
         super.clear(seed);
         stronghold = null;
         shielded = null;
+        op(false);
+        Dusty.strokes = 0;
     }
 }

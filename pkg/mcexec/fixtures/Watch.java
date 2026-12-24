@@ -125,6 +125,7 @@ public final class Watch {
     static void stop() { summoning = null; depth = 0; changes('~'); on = false; }
     /** Hundreds of advancements may change in one command: what came of that is told once, before anything else. */
     static boolean late;
+    static final List<String> held = new ArrayList<>();
 
     /** Something done, with what came of it. */
     static void act(String what, Object r) { due(); done(what, r); }
@@ -145,6 +146,8 @@ public final class Watch {
         if (name.equals("sendSystemMessage")) failedSpread();
         // An act that threw never came to its end.
         if (name.equals("sendSystemMessage") && ((Component) a[0]).toString().contains("command.failed")) { depth = 0; line = null; }
+        // What it tells comes after it here.
+        if (depth > 0 && line != null && line.startsWith("tick.stopSprinting") && name.equals("sendSystemMessage")) held.add(describe(name, self, a) + "\t= -");
         if (depth++ > 0) return;
         if (name.equals("load") && self instanceof Entity e && !rig.seated(e)) {
             summoning = nbt(input(a[0]));
@@ -171,6 +174,8 @@ public final class Watch {
         late = line.startsWith("advancement\t");
         line = null;
         if (!late) changes(':');
+        held.forEach(out::println);
+        held.clear();
     }
 
     /** A number provider's arithmetic failed. */

@@ -7,7 +7,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.Difficulty;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.ai.sensing.Sensor;
@@ -233,4 +235,17 @@ public class BrainLevel extends RigLevel {
         gameTime--;
         super.tickAll();
     }
+
+    /** `K SOUND VOLUME PITCH` for every sound since the last tick was written down. */
+    static final StringBuilder noises = new StringBuilder();
+
+    private void noise(net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent> sound, float volume, float pitch) {
+        noises.append("K ").append(sound.value().location().getPath()).append(' ').append(Integer.toHexString(Float.floatToIntBits(volume))).append(' ').append(Integer.toHexString(Float.floatToIntBits(pitch))).append('\n');
+    }
+
+    @Override public void playSeededSound(Entity except, double x, double y, double z, net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent> sound, net.minecraft.sounds.SoundSource source, float volume, float pitch, long seed) { noise(sound, volume, pitch); }
+    @Override public void playSeededSound(Entity except, double x, double y, double z, net.minecraft.sounds.SoundEvent sound, net.minecraft.sounds.SoundSource source, float volume, float pitch, long seed) { noise(BuiltInRegistries.SOUND_EVENT.wrapAsHolder(sound), volume, pitch); }
+    @Override public void playSeededSound(Entity except, Entity by, net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent> sound, net.minecraft.sounds.SoundSource source, float volume, float pitch, long seed) { noise(sound, volume, pitch); }
+    @Override public void playSound(Entity except, double x, double y, double z, net.minecraft.sounds.SoundEvent sound, net.minecraft.sounds.SoundSource source, float volume, float pitch) { noise(BuiltInRegistries.SOUND_EVENT.wrapAsHolder(sound), volume, pitch); }
+    @Override public void playSound(Entity except, double x, double y, double z, net.minecraft.core.Holder<net.minecraft.sounds.SoundEvent> sound, net.minecraft.sounds.SoundSource source, float volume, float pitch) { noise(sound, volume, pitch); }
 }

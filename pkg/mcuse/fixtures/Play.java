@@ -59,6 +59,7 @@ public final class Play {
         cases++;
         level.clear(seed);
         Clicks.deep = false;
+        Things.mobs = false;
         Rig.made = new ArrayList<>();
         cells = new String[0];
         out.println("case " + name + " " + seed);
@@ -267,6 +268,7 @@ public final class Play {
                 case "glide" -> { try { var m = Entity.class.getDeclaredMethod("setSharedFlag", int.class, boolean.class); m.setAccessible(true); m.invoke(p, 7, v.equals("1")); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); } }
                 case "known" -> { try { RigLevel.put(ServerPlayer.class, "lastKnownClientMovement", p, new Vec3(Double.parseDouble(c[0]), Double.parseDouble(c[1]), Double.parseDouble(c[2]))); } catch (Exception e) { throw new IllegalStateException(e); } }
                 case "rest" -> RigLevel.put(LivingEntity.class, "damageCooldownTime", p, 0);
+                case "looked" -> { p.yHeadRotO = Float.parseFloat(c[0]); p.xRotO = Float.parseFloat(c[1]); }
                 case "strength" -> { RigLevel.put(LivingEntity.class, "attackStrengthTicker", p, Integer.parseInt(v)); }
                 case "water" -> { try { var m = Entity.class.getDeclaredMethod("updateFluidInteraction"); m.setAccessible(true); m.invoke(p); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); } }
                 case "rot" -> { p.setYRot(Float.parseFloat(c[0])); p.yHeadRot = p.getYRot(); p.setXRot(Float.parseFloat(c[1])); }
@@ -323,6 +325,8 @@ public final class Play {
         for (String w : words) {
             String[] kv = w.split("=");
             switch (kv[0]) {
+                case "op" -> UseLevel.op(kv[1].equals("1"));
+                case "mobs" -> Things.mobs = true;
                 case "deep" -> Clicks.deep = true;
                 case "rain" -> level.raining = kv[1].equals("1");
                 case "thunder" -> level.thunder = kv[1].equals("1");
@@ -350,6 +354,11 @@ public final class Play {
             if (a instanceof net.minecraft.world.entity.projectile.arrow.ThrownTrident x) last = "" + loyalty(x) + (x.isFoil() ? "f" : "");
             out.println("A " + e.getId() + " " + a.pickup.ordinal() + " " + (a.isCritArrow() ? 1 : 0) + " " + a.getPierceLevel() + " " + hex(a.getPickupItemStackOrigin()) + " " + (w == null ? "00" : hex(w)) + " " + last);
         }
+        if (Things.mobs && e instanceof net.minecraft.world.entity.animal.axolotl.Axolotl a) {
+            var wait = net.minecraft.world.entity.ai.memory.MemoryModuleType.HAS_HUNTING_COOLDOWN;
+            out.println("Y " + e.getId() + " waits " + (a.getBrain().hasMemoryValue(wait) ? a.getBrain().getTimeUntilExpiry(wait) : -1));
+        }
+        if (Things.mobs && e instanceof net.minecraft.world.entity.animal.frog.Tadpole) out.println("Y " + e.getId() + " old " + RigLevel.get(net.minecraft.world.entity.animal.frog.Tadpole.class, "age", e));
         if (e instanceof net.minecraft.world.entity.projectile.FishingHook h) {
             var c = net.minecraft.world.entity.projectile.FishingHook.class;
             @SuppressWarnings("unchecked") var holds = (net.minecraft.network.syncher.EntityDataAccessor<Integer>) RigLevel.get(c, "DATA_HOOKED_ENTITY", null);

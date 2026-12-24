@@ -50,8 +50,9 @@ final class Clicks {
         StringBuilder s = new StringBuilder("M ").append(e.getId());
         for (Object item : (Object[]) RigLevel.get(SynchedEntityData.class, "itemsById", e.getEntityData())) {
             var d = (SynchedEntityData.DataItem<?>) item;
-            if (!d.isSetToDefault()) s.append(' ').append(d.getAccessor().id()).append('=').append(value(d.getValue()));
+            if (!d.isSetToDefault() && !(e instanceof net.minecraft.world.entity.decoration.painting.Painting && d.getAccessor().id() == 9)) s.append(' ').append(d.getAccessor().id()).append('=').append(value(d.getValue()));
         }
+        if (e instanceof net.minecraft.world.entity.decoration.painting.Painting p) s.append(" shows ").append(p.getVariant().getRegisteredName());
         s.append(" on ").append(id(e.getVehicle()));
         if (e instanceof Leashable l) s.append(" led ").append(id(l.getLeashHolder()));
         if (e instanceof LivingEntity l) for (EquipmentSlot slot : Play.SLOTS) if (l.hasItemInSlot(slot)) s.append(" wears ").append(Arrays.asList(Play.SLOTS).indexOf(slot)).append(':').append(Play.hex(l.getItemBySlot(slot)));

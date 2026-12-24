@@ -1,0 +1,188 @@
+// A TLS connection as bytes in and bytes out, for a server that owns the sockets. Everything of the protocol is Blood's
+// own `tls`; here is what that needs around it: the keystore's key, buffers, and words for the log.
+//
+// A known difference from vanilla: Java also speaks TLS 1.2 and takes Ed25519 keys. This server speaks TLS 1.3 only,
+// with RSA, P-256 and P-384 keys. A client that offers nothing newer than 1.2 is turned away with the alert that
+// says so, and `Channel.feed` has a line about it for the log.
+namespace mctls
+
+/// The server's key and certificates, ready for connections.
+pub struct Tls {
+    server: tls.TlsServer
+}
+
+/// Reads the keystore. What is wrong comes back in words for the log.
+pub fn Tls.open(file: [u8], password: str) -> Result<Tls, str> {
+    let entries = read_keystore(file, password)?
+    let why = ""
+    // The first key that fits, as Java takes the first one a client's signatures go with.
+    for e in entries {
+        match identity(e) {
+            .Ok(one) => {
+                let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [one], fallback: .Some(0) }) catch { bad => return .Err(in_words(bad)) }
+                return .Ok(Tls { server })
+            }
+            .Err(w) => { if why.is_empty() { why = w } }
+        }
+    }
+    .Err(why)
+}
+
+/// Forgets the keys.
+pub fn Tls.close(move t: Tls) {
+    let Tls { server } = t
+    server.close()
+}
+
+fn identity(e: Entry) -> Result<tls.ServerIdentity, str> {
+    let chain: Vec<u8> = []
+    for c in e.chain { for b in tls.cert_pem(c) { chain.push(b) } }
+    let key = key_pem(e.key)
+    let one = tls.ServerIdentity.from_pem(chain, key, []) catch { bad => return .Err(in_words(bad)) }
+    .Ok(one)
+}
+
+fn in_words(e: tls.ServerConfigError) -> str {
+    match e {
+        .UnsupportedKey => "the keystore's private key is of a kind this server can't use: it takes RSA (2048 to 4096 bits), P-256 and P-384"
+        .KeyMismatch => "the keystore's private key and certificate don't belong together"
+        .EmptyChain => "the keystore has a private key without a certificate"
+        .ChainTooLarge => "the keystore's certificates are too large"
+        .BadChain { fault, depth } => "certificate ${depth + 1} of the keystore can't be used: $fault"
+        _ => "the keystore's private key is damaged"
+    }
+}
+
+fn key_pem(der: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN PRIVATE KEY-----\n")
+    let text = std.enc.base64_str(der, .Standard)
+    out.push_str(text)
+    out.push_str("\n-----END PRIVATE KEY-----\n")
+    out.into_vec()
+}
+
+enum State {
+    Greeting { hs: tls.ServerHandshake }
+    Open { session: tls.Session }
+    Over
+}
+
+/// One client's connection. End it with `done`.
+pub struct Channel {
+    state: State
+    rx: std.bytes.Bytes
+    /// What the client sent, deciphered. The reader takes it out.
+    pub plain: std.bytes.Bytes
+    /// What is to be sent.
+    pub out: std.bytes.Bytes
+}
+
+/// Starts a connection. `seed` is 32 fresh random bytes.
+pub fn Tls.greet(t: Tls, seed: [u8; 32]) -> Channel {
+    Channel { state: .Greeting { hs: t.server.handshake(seed) }, rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+}
+
+/// Takes bytes from the client. When that ends the connection the reason comes back; send what is in `out` and
+/// close then. A client's proper goodbye has no reason, see `is_over`.
+pub fn Channel.feed(mut c: Channel, bytes: [u8]) -> Option<str> {
+    if c.is_over() { return .None }
+    c.rx.push_bytes(bytes)
+    let why: Option<str> = .None
+    let state = std.mem.replace(mut c.state, .Over)
+    let next = advance(move state, mut c.rx, mut c.plain, mut c.out, mut why)
+    forget(std.mem.replace(mut c.state, move next))
+    why
+}
+
+// Goes as far as the bytes in `rx` allow.
+fn advance(move from: State, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes, mut why: Option<str>) -> State {
+    match move from {
+        .Greeting { hs } => {
+            let next = hs.step(mut rx, mut out) catch { e => {
+                why = .Some(why_ended(e))
+                return .Over
+            } }
+            match move next {
+                .NeedMore { hs: again } => .Greeting { hs: again }
+                .Established { session, .. } => read_on(move session, mut rx, mut plain, mut out, mut why)
+            }
+        }
+        .Open { session } => read_on(move session, mut rx, mut plain, mut out, mut why)
+        .Over => .Over
+    }
+}
+
+fn read_on(move session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes, mut why: Option<str>) -> State {
+    loop {
+        let got = session.open(mut rx, mut plain, mut out) catch { e => {
+            session.abort()
+            why = .Some(why_ended(e))
+            return .Over
+        } }
+        if got == .NeedMore { return .Open { session } }
+        if got == .PeerClosed {
+            session.close_notify(mut out)
+            return .Over
+        }
+    }
+}
+
+fn why_ended(e: tls.Error) -> str {
+    match e {
+        .Protocol { rule: .VersionDowngrade, .. } => "it speaks no TLS newer than 1.2, and this server only TLS 1.3"
+        .Protocol { rule, .. } => "it broke a rule of TLS ($rule)"
+        .Alert { code, .. } => "it ended TLS with alert $code"
+        _ => "TLS failed"
+    }
+}
+
+/// Whether the connection has come to its end: nothing is read or sent after what `out` holds.
+pub fn Channel.is_over(c: Channel) -> bool { c.state is .Over }
+
+/// Whether the greeting is done, so that `say` may be used.
+pub fn Channel.is_open(c: Channel) -> bool { c.state is .Open { .. } }
+
+/// Enciphers something for the client. Before the greeting is done and after the end it is dropped.
+pub fn Channel.say(mut c: Channel, plain: [u8]) {
+    if plain.is_empty() { return }
+    let state = std.mem.replace(mut c.state, .Over)
+    let next = enciphered(move state, plain, mut c.out)
+    forget(std.mem.replace(mut c.state, move next))
+}
+
+fn enciphered(move from: State, plain: [u8], mut out: std.bytes.Bytes) -> State {
+    match move from {
+        .Open { session } => {
+            // `seal` needs the room beforehand: 22 bytes a record, and a change of keys now and then.
+            out.reserve(plain.len() + (plain.len() / 16_384 + 2) * 128)
+            let _ = session.seal(plain, mut out)
+            .Open { session }
+        }
+        .Greeting { hs } => .Greeting { hs }
+        .Over => .Over
+    }
+}
+
+/// Says goodbye. Send `out` and close then.
+pub fn Channel.hang_up(mut c: Channel) {
+    match move std.mem.replace(mut c.state, .Over) {
+        .Greeting { hs } => { let _ = hs.abort() }
+        .Open { session } => session.close_notify(mut c.out)
+        .Over => {}
+    }
+}
+
+/// Forgets the connection and its keys.
+pub fn Channel.done(move c: Channel) {
+    let Channel { state, .. } = c
+    forget(move state)
+}
+
+fn forget(move s: State) {
+    match move s {
+        .Greeting { hs } => { let _ = hs.abort() }
+        .Open { session } => session.abort()
+        .Over => {}
+    }
+}

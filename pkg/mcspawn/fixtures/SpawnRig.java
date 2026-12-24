@@ -57,6 +57,7 @@ public final class SpawnRig {
                     case "finalize" -> finalizes(w);
                     case "natural" -> NaturalRig.record(w);
                     case "saved" -> SavedRig.record(w);
+                    case "shots" -> SavedRig.recordShots(w);
                     default -> throw new IllegalArgumentException(a[i]);
                 }
             }

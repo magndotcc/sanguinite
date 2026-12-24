@@ -6,6 +6,9 @@ namespace mcchunk
 const JOBS_AHEAD: u64 = 2
 const ASK_QUEUE: u64 = 16_384
 const MADE_QUEUE: u64 = 1024
+/// Emptied chunks the workers share, and how many of them each keeps to itself: as many as one job opens.
+const SHARED_SPARES: u64 = 32
+const OWN_SPARES: u64 = 9
 const WORKER_RESTS: u64 = 10_000_000_000
 /// How soon the planner tries again to hand over chunks nobody took, in nanoseconds.
 const TRY_AGAIN: u64 = 2_000_000
@@ -23,6 +26,8 @@ pub struct Ports {
     jobs: std.sync.Channel<Job>
     /// Boxed, like `Done`: a queue has room for its longest line at any time.
     made: std.sync.Channel<Box<Made>>
+    /// One worker may get the jobs that open chunks and another those that are done with them.
+    spares: std.sync.Channel<Box<mcgen.GenChunk>>
     workers: u64
     pub limits: Limits
     /// Whether the workers have `SavedChunks`: set it before the threads start.
@@ -40,7 +45,7 @@ pub fn Ports.new(workers: u64) -> Ports {
     Ports {
         // Workers wait for room here, but the planner never waits for anything else, so it always comes.
         ask: std.sync.Channel.new(ASK_QUEUE), jobs: std.sync.Channel.new(n * (JOBS_AHEAD + 1)), made: std.sync.Channel.new(MADE_QUEUE),
-        workers: n, limits: limits, saves: false, worker_rests: WORKER_RESTS,
+        spares: std.sync.Channel.new(SHARED_SPARES), workers: n, limits: limits, saves: false, worker_rests: WORKER_RESTS,
     }
 }
 
@@ -72,13 +77,15 @@ pub fn Ports.close(ports: Ports) {
     ports.ask.close()
     ports.jobs.close()
     ports.made.close()
+    ports.spares.close()
 }
 
 pub fn Ports.release(move ports: Ports) {
-    let Ports { ask, jobs, made, workers: _, limits: _, saves: _, worker_rests: _ } = move ports
+    let Ports { ask, jobs, made, spares, workers: _, limits: _, saves: _, worker_rests: _ } = move ports
     std.sync.Channel.release(move ask)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move made)
+    std.sync.Channel.release(move spares)
 }
 
 /// The planner's thread: returns once the ports are closed.
@@ -137,6 +144,22 @@ priv fn Planner.hear(mut p: Planner, move a: Ask) {
     }
 }
 
+/// Fills up what a worker has for its next job.
+priv fn Ports.hand_spares<D: Decorator>(ports: Ports, mut w: Worker<D>) {
+    while w.spare.len() < OWN_SPARES {
+        let one = ports.spares.try_recv()
+        if move one is .Ok(c) { w.spare.push(c.take()) } else { return }
+    }
+}
+
+/// Takes what a job left over; with enough of them there, they go.
+priv fn Ports.take_spares<D: Decorator>(ports: Ports, mut w: Worker<D>) {
+    while w.spare.len() > OWN_SPARES {
+        let c = w.spare.pop() catch { std.NotFound => return }
+        let _ = ports.spares.try_send(Box.new(c))
+    }
+}
+
 /// A worker's thread: returns once the ports are closed.
 pub fn make_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) {
     provide { SavedChunks.Nothing } { go_on_with_chunks(ports, m, move decorator) }
@@ -151,11 +174,14 @@ pub fn go_on_with_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D
         let job: Option<Job> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
         if move job is .Some(j) {
             resting = false
+            ports.hand_spares(mut w)
             let done = w.run(m, move j)
+            ports.take_spares(mut w)
             if ports.ask.send(.Done(Box.new(done))).is_err() { return }
         } else {
             if resting || ports.jobs.is_closed() { return }
             w.rest()
+            while ports.spares.try_recv() is .Ok(_) {}
             resting = true
         }
     }

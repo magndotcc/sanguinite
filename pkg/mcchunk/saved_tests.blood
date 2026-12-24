@@ -8,9 +8,14 @@ struct Shelf {
     /// How often a half-made chunk was saved, and read.
     saves: u64
     loads: u64
+    /// Whether any has `old`, and the heights noted for those.
+    olds: bool
+    heights: Map<u64, Vec<f32>>
+    /// What `starts_changed` told: it goes before what chunks are saved with.
+    told: Map<u64, Vec<mcstruct.Start>>
 }
 
-fn Shelf.new() -> Shelf { Shelf { chunks: Map.new(), saves: 0, loads: 0 } }
+fn Shelf.new() -> Shelf { Shelf { chunks: Map.new(), saves: 0, loads: 0, olds: false, heights: Map.new(), told: Map.new() } }
 
 fn clone_starts(from: [mcstruct.Start]) -> Vec<mcstruct.Start> {
     let out: Vec<mcstruct.Start> = []
@@ -18,10 +23,30 @@ fn clone_starts(from: [mcstruct.Start]) -> Vec<mcstruct.Start> {
     out
 }
 
+fn clone_old(o: Option<mcgen.OldFacts>) -> Option<mcgen.OldFacts> {
+    let .Some(f) = o else { return .None }
+    .Some(mcgen.OldFacts { min_section: f.min_section, max_section: f.max_section, heights: f.heights.clone(), blends: f.blends })
+}
+
+fn Shelf.again(s: Shelf, x: i32, z: i32) -> Option<Again> {
+    match s.chunks.get_view(place_key(x, z)) {
+        .Some(c) => c.again,
+        .None => .None,
+    }
+}
+
+fn Shelf.old(s: Shelf, x: i32, z: i32) -> Option<mcgen.OldFacts> {
+    match s.chunks.get_view(place_key(x, z)) {
+        .Some(c) => clone_old(c.old),
+        .None => .None,
+    }
+}
+
 fn clone_saved(c: SavedChunk) -> SavedChunk {
     SavedChunk {
         status: c.status, chunk: c.chunk.clone(), worldgen_heights: c.worldgen_heights.clone(), noise_biomes: c.noise_biomes.clone(),
         rest: Rest { extras: clone_extras(c.rest.extras), starts: clone_starts(c.rest.starts), references: clone_references(c.rest.references) },
+        again: c.again, old: clone_old(c.old),
     }
 }
 
@@ -34,7 +59,7 @@ fn Shelf.hash_at(s: Shelf, x: i32, z: i32) -> u64 {
 
 fn Shelf.status(s: Shelf, x: i32, z: i32) -> u8 {
     match s.chunks.get_view(place_key(x, z)) {
-        .Some(c) => c.status,
+        .Some(c) => saved_level(c.status, c.again),
         .None => 0,
     }
 }
@@ -48,6 +73,7 @@ fn Shelf.load(mut s: Shelf, x: i32, z: i32) -> Option<SavedChunk> {
 }
 
 fn Shelf.starts(s: Shelf, x: i32, z: i32) -> Option<Vec<mcstruct.Start>> {
+    if s.told.get_view(place_key(x, z)) is .Some(t) { return .Some(clone_starts(t[0..t.len()])) }
     match s.chunks.get_view(place_key(x, z)) {
         .Some(c) => .Some(clone_starts(c.rest.starts)),
         .None => .None,
@@ -70,6 +96,11 @@ layer SavedChunks.Shelved(shelf: view std.sync.Mutex<Shelf>): SavedChunks needs 
     }
     fn starts(_dim: u8, x: i32, z: i32) -> Option<Vec<mcstruct.Start>> { shelf.with { s => s.starts(x, z) } }
     fn save(_dim: u8, move c: SavedChunk) { shelf.with { s => s.save(move c) } }
+    fn again(_dim: u8, x: i32, z: i32) -> Option<Again> { shelf.with { s => s.again(x, z) } }
+    fn old_near(_dim: u8, _x: i32, _z: i32) -> bool { shelf.with { s => s.olds } }
+    fn old(_dim: u8, x: i32, z: i32) -> Option<mcgen.OldFacts> { shelf.with { s => s.old(x, z) } }
+    fn starts_changed(_dim: u8, x: i32, z: i32, move starts: Vec<mcstruct.Start>) { shelf.with { s => s.told.insert(place_key(x, z), starts) } }
+    fn note_heights(_dim: u8, x: i32, z: i32, move heights: Vec<f32>) { shelf.with { s => s.heights.insert(place_key(x, z), heights) } }
 }
 
 /// Does everything a planner asks for in any order. Finished chunks are saved as a server would, and
@@ -83,7 +114,7 @@ fn drain_saving(mut p: Planner, m: Maker, mut w: Worker<Scribbler>, shelf: std.s
             jobs.push(move j)
         }
         while p.take() is .Some(made) {
-            let Made { dim: _, x: cx, z: cz, outcome } = move made
+            let Made { dim: _, x: cx, z: cz, outcome, .. } = move made
             if move outcome is .Full { chunk, rest } {
                 came += 1
                 assert full_hash(chunk, rest) == plain[((cx - x) * side + cz - z).to_u64()]
@@ -322,6 +353,67 @@ test "a finished chunk is never written to, and one that can't be read fails tho
                 }
             }
             assert failed == 21 && fine == 60
+        }
+        let _ = std.sync.Mutex.into_inner(move shelf)
+    }
+}
+
+/// Counts in the state of every piece how often it was changed, and remembers how often at least the pieces of
+/// one start were when they came.
+@derive(Copy)
+struct Counter {
+    x: i32
+    z: i32
+    least: u32
+    seen: u64
+}
+
+impl Decorator for Counter {
+    fn rest(mut _d: Counter) {}
+
+    fn decorate(mut d: Counter, _m: Maker, _dim: u64, mut _nine: Vec<Proto>, near: NearStarts, mut changes: Vec<mcstruct.PieceChange>) fails { mcgen.Thrown } {
+        for i in 0..near.list.len() {
+            for k in 0..near.list[i].starts.len() {
+                let s: view mcstruct.Start = near.list[i].starts[k]
+                let ours = s.chunk_x == d.x && s.chunk_z == d.z
+                if ours { d.seen += 1 }
+                for p in 0..s.pieces.len() {
+                    let state = s.pieces[p].state()
+                    if ours && state.flags < d.least { d.least = state.flags }
+                    state.flags += 1
+                    changes.push(mcstruct.PieceChange { structure: s.structure, chunk_x: s.chunk_x, chunk_z: s.chunk_z, piece: p.to_u32(), state: state })
+                }
+            }
+        }
+    }
+}
+
+test "what decorating changed about a structure far from its chunk is known the next time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A mineshaft that starts at 5, -1 and reaches from -1 to 10.
+        let m = test_maker([0], true, true)?
+        let shelf = std.sync.Mutex.new(Shelf.new())
+        let w = Worker.new(Counter { x: 5, z: -1, least: 1000, seen: 0 })
+        provide { SavedChunks.Shelved(shelf) } {
+            let p = Planner.with_saves(m, Limits.of(1), true)
+            assert p.want(0, 10, -1, .Features, 0)
+            assert drain_plain(mut p, m, mut w) == 0
+            assert w.decorator.seen > 0 && w.decorator.least == 0
+            // It is told without being asked to save what's half made, and nothing else of the chunk is there.
+            let told = shelf.with { s => s.told.len() }
+            assert told != 0
+            let first: Option<Vec<mcstruct.Start>> = SavedChunks.starts(0, 5, -1)
+            let starts = first ?? []
+            assert starts.len() == 1 && starts[0].pieces.len() > 10
+            for i in 0..starts[0].pieces.len() { assert starts[0].pieces[i].state().flags > 0 }
+            p.flush()
+            assert drain_plain(mut p, m, mut w) == 0
+            w.decorator.least = 1000
+            w.decorator.seen = 0
+            let q = Planner.with_saves(m, Limits.of(1), true)
+            assert q.want(0, 0, 2, .Features, 0)
+            assert drain_plain(mut q, m, mut w) == 0
+            assert w.decorator.seen > 0 && w.decorator.least > 0
         }
         let _ = std.sync.Mutex.into_inner(move shelf)
     }

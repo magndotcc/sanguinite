@@ -1,0 +1,217 @@
+// The server's side against Blood's own TLS client, in memory, and against the first bytes of OpenSSL clients.
+namespace mctls
+
+@derive(Eq, Show)
+struct Unusable { why: str }
+
+struct Client {
+    hs: Option<tls.TlsHandshake>
+    session: Option<tls.Session>
+    rx: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    out: std.bytes.Bytes
+    failed: bool
+}
+
+// Without the file it says nothing, and then nothing opens.
+fn Client.new() -> Client needs { std.sys.Host } {
+    let c = Client { hs: .None, session: .None, rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), failed: false }
+    let roots = tls.TrustStore.from_pem(file("root.pem")) catch { _ => return c }
+    let config = tls.ClientConfig { server_name: .Dns { name: "localhost" }, roots }
+    let now = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000 }
+    drop_hs(std.mem.replace(mut c.hs, .Some(tls.TlsHandshake.client(config, [7u8; 32], now))))
+    c
+}
+
+fn Client.feed(mut c: Client, data: [u8]) {
+    c.rx.push_bytes(data)
+    let hs = std.mem.replace(mut c.hs, .None)
+    match move hs {
+        .Some(h) => {
+            let next = h.step(mut c.rx, mut c.out) catch { _ => {
+                c.failed = true
+                return
+            } }
+            match move next {
+                .NeedMore { hs: again } => { let none = std.mem.replace(mut c.hs, .Some(again)); drop_hs(move none); return }
+                .Established { session, .. } => { let none = std.mem.replace(mut c.session, .Some(session)); drop_session(move none) }
+            }
+        }
+        .None => {}
+    }
+    let s = std.mem.replace(mut c.session, .None)
+    match move s {
+        .Some(session) => {
+            loop {
+                let got = session.open(mut c.rx, mut c.plain, mut c.out) catch { _ => {
+                    c.failed = true
+                    session.abort()
+                    return
+                } }
+                if got == .NeedMore || got == .PeerClosed { break }
+            }
+            let none = std.mem.replace(mut c.session, .Some(session))
+            drop_session(move none)
+        }
+        .None => {}
+    }
+}
+
+fn Client.say(mut c: Client, plain: [u8]) {
+    let s = std.mem.replace(mut c.session, .None)
+    match move s {
+        .Some(session) => {
+            c.out.reserve(plain.len() + 4096)
+            let _ = session.seal(plain, mut c.out)
+            let none = std.mem.replace(mut c.session, .Some(session))
+            drop_session(move none)
+        }
+        .None => {}
+    }
+}
+
+fn Client.bye(mut c: Client) {
+    let s = std.mem.replace(mut c.session, .None)
+    match move s { .Some(session) => session.close_notify(mut c.out), .None => {} }
+}
+
+fn drop_hs(move x: Option<tls.TlsHandshake>) { match move x { .Some(h) => { let _ = h.abort() }, .None => {} } }
+fn drop_session(move x: Option<tls.Session>) { match move x { .Some(s) => s.abort(), .None => {} } }
+
+fn Client.done(move c: Client) {
+    let Client { hs, session, .. } = c
+    drop_hs(move hs)
+    drop_session(move session)
+}
+
+fn taken(mut b: std.bytes.Bytes) -> Vec<u8> {
+    let out = b.view_of().to_vec()
+    b.clear()
+    out
+}
+
+// Hands everything over, `step` bytes at a time, until both are silent.
+fn exchange(mut server: Channel, mut client: Client, step: u64) -> Option<str> {
+    let why: Option<str> = .None
+    loop {
+        let up = taken(mut client.out)
+        let at = 0u64
+        while at < up.len() {
+            let end = std.num.min(at + step, up.len())
+            if server.feed(up[at..end]) is .Some(w) { why = .Some(w.clone()) }
+            at = end
+        }
+        let down = taken(mut server.out)
+        at = 0
+        while at < down.len() {
+            let end = std.num.min(at + step, down.len())
+            client.feed(down[at..end])
+            at = end
+        }
+        if up.is_empty() && down.is_empty() { return why }
+    }
+}
+
+fn open_or_fail(name: str) -> Tls needs { std.sys.Host } fails { Unusable } {
+    match move Tls.open(keystore(name), "secret1") { .Ok(t) => t, .Err(why) => { fail Unusable { why } } }
+}
+
+test "a client and the server talk" {
+    provide { std.sys.Host } {
+        let server = open_or_fail("ssl")?
+        for step in [1u64, 7, 100_000] {
+            let c = server.greet([step.to_u8(); 32])
+            let client = Client.new()
+            client.feed([])
+            assert !c.is_open()
+            // Before the greeting is done nothing goes out.
+            c.say(std.bytes.of_str("too early"))
+            assert c.out.is_empty()
+            assert exchange(mut c, mut client, step) is .None
+            assert c.is_open() && !client.failed
+            assert client.plain.is_empty()
+            client.say(std.bytes.of_str("GET / HTTP/1.1\r\n"))
+            assert exchange(mut c, mut client, step) is .None
+            assert std.bytes.eq(taken(mut c.plain), std.bytes.of_str("GET / HTTP/1.1\r\n"))
+            // More than one record, both ways.
+            let large: Vec<u8> = []
+            for i in 0..70_000u64 { large.push((i * 31 & 255).to_u8()) }
+            c.say(large)
+            client.say(large)
+            assert exchange(mut c, mut client, step) is .None
+            assert std.bytes.eq(taken(mut c.plain), large)
+            assert std.bytes.eq(taken(mut client.plain), large)
+            if step == 7 {
+                c.hang_up()
+                assert !c.out.is_empty()
+            } else {
+                client.bye()
+                assert exchange(mut c, mut client, step) is .None
+            }
+            assert c.is_over()
+            c.say(std.bytes.of_str("too late"))
+            assert c.feed([1, 2, 3]) is .None
+            client.done()
+            c.done()
+        }
+        server.close()
+    }
+}
+
+test "a client of TLS 1.2 is turned away with a word about it" {
+    provide { std.sys.Host } {
+        let server = open_or_fail("java-ec")?
+        let old = file("hello-12.bin")
+        assert old.len() > 100
+        let c = server.greet([1u8; 32])
+        assert c.feed(old) == .Some("it speaks no TLS newer than 1.2, and this server only TLS 1.3")
+        assert c.is_over()
+        // A fatal alert: protocol_version.
+        assert std.bytes.eq(taken(mut c.out), [21u8, 3, 3, 0, 2, 2, 70])
+        c.done()
+        let new = server.greet([1u8; 32])
+        assert new.feed(file("hello-both.bin")) is .None
+        // The server's hello, or its wish for another key share.
+        assert new.out.len() > 90 && new.out.view_of()[0] == 22
+        new.done()
+        server.close()
+    }
+}
+
+test "garbage ends a connection and nothing else" {
+    provide { std.sys.Host } {
+        let server = open_or_fail("ssl")?
+        let hello = file("hello-both.bin")
+        assert hello.len() > 100
+        let c = server.greet([1u8; 32])
+        assert c.feed(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")) is .Some(_)
+        assert c.is_over()
+        c.done()
+        let (ended, went_on) = (0u64, 0u64)
+        for i in 0..hello.len() {
+            let bad = hello.clone()
+            bad[i] ^= [1u8, 0x80, 0xff][i % 3]
+            let one = server.greet([1u8; 32])
+            if one.feed(bad) is .Some(_) {
+                ended += 1
+                assert one.is_over()
+            } else { went_on += 1 }
+            one.done()
+        }
+        let _ = dbg("$ended damaged greetings refused, $went_on taken or waited for")
+        assert ended > 50 && ended + went_on == hello.len()
+        // A connection that is open, and then damaged.
+        let open = server.greet([1u8; 32])
+        let client = Client.new()
+        client.feed([])
+        assert exchange(mut open, mut client, 1000) is .None
+        client.say(std.bytes.of_str("hello"))
+        let sent = taken(mut client.out)
+        sent[sent.len() - 1] ^= 1
+        assert open.feed(sent) == .Some("it broke a rule of TLS (BadRecordMac)")
+        assert open.is_over() && open.plain.is_empty()
+        client.done()
+        open.done()
+        server.close()
+    }
+}

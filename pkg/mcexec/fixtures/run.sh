@@ -18,5 +18,5 @@ touch "$cls/built"
 fi
 cd "$HOME/.cache/bmc-ws/mcexec-run"
 main=$1; shift
-"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xlog:disable --sun-misc-unsafe-memory-access=allow -Duser.timezone=UTC --add-opens java.base/java.util=ALL-UNNAMED \
+"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xlog:disable --sun-misc-unsafe-memory-access=allow -Duser.timezone=UTC -Dtests.pack="$here/tests_pack" --add-opens java.base/java.util=ALL-UNNAMED \
   -javaagent:"$agent" -cp "$cls:$cp" "mcexecfixtures.$main" "$@"

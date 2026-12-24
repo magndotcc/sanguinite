@@ -272,7 +272,12 @@ class OtherLevel extends TickLevel {
         settled();
         return addFreshEntity(e);
     }
-    @Override public void broadcastEntityEvent(Entity e, byte event) { if (event == 20) log("a " + born); }
+    /** How often a minecart said that its spawner waits again. */
+    int waits;
+    @Override public void broadcastEntityEvent(Entity e, byte event) {
+        if (event == 20) log("a " + born);
+        if (event == 1 && e instanceof net.minecraft.world.entity.vehicle.minecart.MinecartSpawner) waits++;
+    }
     @Override public <T extends ParticleOptions> int sendParticles(T p, double x, double y, double z, int n, double a, double b, double c, double s) {
         if (p instanceof VibrationParticleOption v) {
             Vec3 to = v.getDestination().getPosition(this).get();

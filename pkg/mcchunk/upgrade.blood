@@ -1,0 +1,177 @@
+// Ported from Calcite (MIT)
+// What a chunk's upgrade from before 1.13 left to do, done as the chunk starts to tick: vanilla's
+// `UpgradeData.upgrade`, the last step of `LevelChunk.postProcessGeneration`. Old worlds did not save which
+// way a fence, stair, door or chest joins its neighbours, so the blocks that depend on them were marked by
+// section, and so were the sides of the chunk whose neighbours could not be looked at.
+namespace mcchunk
+
+/// `UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE`.
+const UPGRADE_FLAGS: u32 = 18
+/// How much NBT a chunk may be, as mcanvil has it.
+const UPGRADE_QUOTA: u64 = 1_073_741_824
+/// `Direction8`: whether each side is north, east, south and west.
+const UPGRADE_SIDES: [(bool, bool, bool, bool); 8] = [
+    (true, false, false, false), (true, true, false, false), (false, true, false, false), (false, true, true, false),
+    (false, false, true, false), (false, false, true, true), (false, false, false, true), (true, false, false, true),
+]
+
+/// What upgrading a chunk needs of a world beside block behaviour.
+pub trait UpgradedWorld {
+    /// Swaps all items of the chests at `a` and `b`; nothing when either is missing (`ChestBlockEntity.swapContents`).
+    fn swap_chest_items(mut w: Self, a: mcblock.Pos, b: mcblock.Pos)
+    /// Schedules a fluid tick with a priority; `fluid` is `mcblock.FLUID_*`, or 0 for none.
+    fn schedule_kept_fluid(mut w: Self, p: mcblock.Pos, fluid: u8, delay: i32, priority: i32)
+}
+
+/// A tick the old world had waiting at a neighbour's place. Kind 0 stands for whatever is there by then.
+@derive(Copy)
+struct KeptTick {
+    kind: u32,
+    p: mcblock.Pos,
+    delay: i32,
+    priority: i32,
+}
+
+/// `UpgradeData`: what is left to do.
+pub struct UpgradeData {
+    /// Marked blocks by section from the bottom, as `y << 8 | z << 4 | x`.
+    marked: Vec<Vec<i32>>
+    /// A bit for each `Direction8`.
+    sides: u8
+    block_ticks: Vec<KeptTick>
+    fluid_ticks: Vec<KeptTick>
+}
+
+/// Takes the upgrade data out of a chunk's `ChunkNbt.opaque`, so that it is done once and not saved again. The other
+/// keys stay. None when there is none.
+pub fn take_upgrade_data(d: mcdata.Dataset, mut opaque: Vec<u8>) -> Option<UpgradeData> {
+    if opaque.is_empty() { return .None }
+    let tag = mcnbt.read_unnamed(opaque.view_of(), UPGRADE_QUOTA) catch { _ => return .None }
+    let .Compound(all) = tag else { return .None }
+    let .Some(was) = all.remove("UpgradeData") else { return .None }
+    if all.is_empty() { opaque.clear() } else {
+        let out = std.bytes.Bytes.new()
+        mcnbt.write_unnamed_with(.Compound(move all), mcnbt.WriteOptions { empty_long_strings: true }, mut out) catch { _ => return .None }
+        opaque = out.view_of().to_vec()
+    }
+    let .Some(fields) = was.as_compound() else { return .None }
+    .Some(read_upgrade_data(d, fields))
+}
+
+priv fn read_upgrade_data(d: mcdata.Dataset, fields: mcnbt.Compound) -> UpgradeData {
+    let marked: Vec<Vec<i32>> = []
+    if fields.get_compound("Indices") is .Some(by_section) {
+        for i in 0u64..256 {
+            let list = by_section.get_int_array("$i") ?? []
+            if list.len == 0 { continue }
+            while marked.len() <= i { marked.push([]) }
+            marked[i] = list.to_vec()
+        }
+    }
+    let sides = fields.get_byte("Sides") ?? 0
+    UpgradeData {
+        marked: move marked,
+        sides: sides.to_u8(),
+        block_ticks: kept_ticks(d, fields.get_list("neighbor_block_ticks") ?? [], false),
+        fluid_ticks: kept_ticks(d, fields.get_list("neighbor_fluid_ticks") ?? [], true),
+    }
+}
+
+priv fn kept_ticks(d: mcdata.Dataset, list: [mcnbt.Tag], fluid: bool) -> Vec<KeptTick> {
+    let out: Vec<KeptTick> = []
+    for tag in list {
+        let .Some(t) = tag.as_compound() else { continue }
+        let name = t.get_string("i") ?? ""
+        let kind = if !fluid { mcdata.block_find(d, name) ?? 0 } else if name == "minecraft:water" { mcblock.FLUID_WATER.to_u32() } else if name == "minecraft:lava" { mcblock.FLUID_LAVA.to_u32() } else { 0 }
+        let p = mcblock.Pos { x: t.get_int("x") ?? 0, y: t.get_int("y") ?? 0, z: t.get_int("z") ?? 0 }
+        out.push(KeptTick { kind, p, delay: t.get_int("t") ?? 0, priority: t.get_int("p") ?? 0 })
+    }
+    out
+}
+
+/// Does what is left to do for the chunk at `cx`, `cz` (`UpgradeData.upgrade`). Its neighbours must be loaded.
+pub fn upgrade_chunk<W: mcblock.World + UpgradedWorld>(mut l: mcblock.Level<W>, cx: i32, cz: i32, u: UpgradeData) {
+    let (west, north) = (cx.wrapping_mul(16), cz.wrapping_mul(16))
+    let floor = mcblock.World.min_y(l.w)
+    let roof = mcblock.World.max_y(l.w)
+    for i in 0..u.marked.len() {
+        let bottom = floor + i.to_i32() * 16
+        if bottom > roof { break }
+        for c in u.marked[i] {
+            if c < 0 || c > 4095 { continue }
+            upgrade_block(mut l, mcblock.Pos { x: west + (c & 15), y: bottom + (c >> 8), z: north + ((c >> 4) & 15) })
+        }
+    }
+    for i in 0u64..8 {
+        if (u.sides.to_u32() >> i.to_u32()) & 1 == 0 { continue }
+        let (n, e, s, w) = UPGRADE_SIDES[i]
+        // A side leaves out its corners, which have bits of their own.
+        let (x0, x1): (i32, i32) = if i % 2 == 0 && (n || s) { (1, 14) } else if w { (0, 0) } else { (15, 15) }
+        let (z0, z1): (i32, i32) = if i % 2 == 0 && (e || w) { (1, 14) } else if n { (0, 0) } else { (15, 15) }
+        for z in z0..=z1 { for y in floor..=roof { for x in x0..=x1 { upgrade_block(mut l, mcblock.Pos { x: west + x, y, z: north + z }) } } }
+    }
+    for t in u.block_ticks {
+        let block = if t.kind == 0 { l.b.block(mcblock.at(l, t.p)) } else { t.kind }
+        mcblock.World.schedule_block(mut l.w, t.p, block, t.delay, t.priority)
+    }
+    for t in u.fluid_ticks {
+        let fluid = if t.kind == 0 { mcblock.fluid_id(l.b.fluid(mcblock.at(l, t.p))) } else { t.kind.to_u8() }
+        UpgradedWorld.schedule_kept_fluid(mut l.w, t.p, fluid, t.delay, t.priority)
+    }
+}
+
+/// Makes one block again from its six neighbours; each time the fixer of what it has become by then decides.
+priv fn upgrade_block<W: mcblock.World + UpgradedWorld>(mut l: mcblock.Level<W>, p: mcblock.Pos) {
+    let old = mcblock.at(l, p)
+    if l.b.air(old) { return }
+    let new = old
+    for d in mcblock.ALL_DIRS {
+        let from = p.at(d)
+        let near = mcblock.at(l, from)
+        let block = l.b.block(new)
+        if block == mcblock.B_CHEST || block == mcblock.B_TRAPPED_CHEST {
+            new = join_chests(mut l, new, p, d, from, near)
+        } else if block == mcblock.B_MELON_STEM || block == mcblock.B_PUMPKIN_STEM {
+            new = attach_stem(l.b, new, d, near)
+        } else if !stays_as_it_is(block) {
+            new = mcblock.update_shape(mut l, new, p, d, from, near)
+        }
+    }
+    mcblock.update_or_destroy(mut l, old, new, p, UPGRADE_FLAGS, mcblock.UPDATE_LIMIT)
+}
+
+/// `BlockFixers.CHEST`: two single chests side by side that look the same way become a double one. Where they look
+/// north or east their items change places, because old worlds filled double chests from the west or north.
+priv fn join_chests<W: mcblock.World + UpgradedWorld>(mut l: mcblock.Level<W>, s: u32, p: mcblock.Pos, d: u8, from: mcblock.Pos, near: u32) -> u32 {
+    if d < mcblock.NORTH || !l.b.same_block(s, near) || l.b.ix(s, mcblock.P_TYPE) != 0 || l.b.ix(near, mcblock.P_TYPE) != 0 { return s }
+    let facing = l.b.facing(s)
+    if mcblock.axis_of(d) == mcblock.axis_of(facing) || facing != l.b.facing(near) { return s }
+    // 1 is the left half, 2 the right one.
+    let half: u32 = if d == mcblock.clockwise(facing) { 1 } else { 2 }
+    let other = l.b.with_ix(near, mcblock.P_TYPE, 3 - half)
+    let _ = mcblock.set_block_limited(mut l, from, other, UPGRADE_FLAGS, mcblock.UPDATE_LIMIT)
+    if facing == mcblock.NORTH || facing == mcblock.EAST { UpgradedWorld.swap_chest_items(mut l.w, p, from) }
+    l.b.with_ix(s, mcblock.P_TYPE, half)
+}
+
+/// `BlockFixers.STEM_BLOCK`: a grown stem beside its fruit bends towards it. Above or below its fruit vanilla would throw
+/// (no stem bends that way); here it stays as it is.
+priv fn attach_stem(b: mcblock.Blocks, s: u32, d: u8, near: u32) -> u32 {
+    if d < mcblock.NORTH || b.num(s, mcblock.P_AGE) != 7 { return s }
+    let pumpkin = b.of(s, mcblock.B_PUMPKIN_STEM)
+    if !b.of(near, if pumpkin { mcblock.B_PUMPKIN } else { mcblock.B_MELON }) { return s }
+    b.with_dir(b.dflt(if pumpkin { mcblock.B_ATTACHED_PUMPKIN_STEM } else { mcblock.B_ATTACHED_MELON_STEM }), mcblock.P_FACING, d)
+}
+
+/// `BlockFixers.BLACKLIST`, exactly as vanilla has it: no cherry wall or hanging signs, no mangrove or bamboo.
+priv fn stays_as_it_is(block: u32) -> bool {
+    if block >= mcblock.B_WHITE_CONCRETE_POWDER && block <= mcblock.B_BLACK_CONCRETE_POWDER { return true }
+    match block {
+        mcblock.B_OBSERVER | mcblock.B_NETHER_PORTAL | mcblock.B_ANVIL | mcblock.B_CHIPPED_ANVIL | mcblock.B_DAMAGED_ANVIL | mcblock.B_DRAGON_EGG | mcblock.B_GRAVEL | mcblock.B_SAND | mcblock.B_RED_SAND => true,
+        mcblock.B_OAK_SIGN | mcblock.B_SPRUCE_SIGN | mcblock.B_BIRCH_SIGN | mcblock.B_ACACIA_SIGN | mcblock.B_CHERRY_SIGN | mcblock.B_JUNGLE_SIGN | mcblock.B_DARK_OAK_SIGN | mcblock.B_PALE_OAK_SIGN | mcblock.B_POPLAR_SIGN => true,
+        mcblock.B_OAK_WALL_SIGN | mcblock.B_SPRUCE_WALL_SIGN | mcblock.B_BIRCH_WALL_SIGN | mcblock.B_ACACIA_WALL_SIGN | mcblock.B_JUNGLE_WALL_SIGN | mcblock.B_DARK_OAK_WALL_SIGN | mcblock.B_PALE_OAK_WALL_SIGN | mcblock.B_POPLAR_WALL_SIGN => true,
+        mcblock.B_OAK_HANGING_SIGN | mcblock.B_SPRUCE_HANGING_SIGN | mcblock.B_BIRCH_HANGING_SIGN | mcblock.B_ACACIA_HANGING_SIGN | mcblock.B_JUNGLE_HANGING_SIGN | mcblock.B_DARK_OAK_HANGING_SIGN | mcblock.B_PALE_OAK_HANGING_SIGN | mcblock.B_POPLAR_HANGING_SIGN => true,
+        mcblock.B_OAK_WALL_HANGING_SIGN | mcblock.B_SPRUCE_WALL_HANGING_SIGN | mcblock.B_BIRCH_WALL_HANGING_SIGN | mcblock.B_ACACIA_WALL_HANGING_SIGN | mcblock.B_JUNGLE_WALL_HANGING_SIGN | mcblock.B_DARK_OAK_WALL_HANGING_SIGN | mcblock.B_PALE_OAK_WALL_HANGING_SIGN | mcblock.B_POPLAR_WALL_HANGING_SIGN => true,
+        _ => false,
+    }
+}

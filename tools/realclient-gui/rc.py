@@ -106,7 +106,7 @@ def proxy():
     out = open(f"{RUN}/proxy.log", "w")
     open(f"{RUN}/facts.jsonl", "w").close()
     p = subprocess.Popen(["nice", "node", f"{here}/proxy.mjs", os.path.abspath(ARGS[0]), ARGS[1], PORT], stdin=fifo("proxy-in"),
-                         stdout=out, stderr=out, env=dict(os.environ, FACTS=f"{RUN}/facts.jsonl"), start_new_session=True)
+                         stdout=out, stderr=out, env=dict(os.environ, FACTS=f"{RUN}/facts.jsonl", **({"NAMES": f"{D}/names.json"} if os.path.exists(f"{D}/names.json") else {})), start_new_session=True)
     remember(f"{RUN}/proxy.pid", p.pid)
     for _ in range(100):
         if p.poll() is None and listening(ARGS[1]):

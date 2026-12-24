@@ -113,7 +113,13 @@ public final class BrainRig {
             case "zombify" -> { level.zombify = Rig.n(w[1]) != 0; level.env = null; Rig.out.println(line); }
             case "case" -> { BrainLevel.noises.setLength(0); SHOWN.clear(); bolts.clear(); level.zombify = false; level.env = null; Rig.command(line); level.sweep(); }
             case "trade" -> { Villager v = (Villager) Rig.ent(w[1]); v.notifyTrade(v.getOffers().get(Rig.n(w[2]))); Rig.out.println(line); }
+            // `summon X Y Z`: what a shrieker there does at its fourth warning.
+            case "summon" -> {
+                var came = net.minecraft.util.SpawnUtil.trySpawnMob(EntityTypes.WARDEN, EntitySpawnReason.TRIGGERED, level, new BlockPos(Rig.n(w[1]), Rig.n(w[2]), Rig.n(w[3])), 20, 5, 6, net.minecraft.util.SpawnUtil.Strategy.ON_TOP_OF_COLLIDER, false);
+                Rig.out.println(line + " = " + (came.isPresent() ? cell(came.get().blockPosition()) : "-"));
+            }
             case "points" -> Lookups.points(level.points, Rig.n(w[1]), Rig.n(w[2]));
+            case "converts" -> Lookups.converts(Rig.n(w[1]), Rig.n(w[2]));
             case "gossips" -> Lookups.gossips(Rig.n(w[1]), Rig.n(w[2]));
             case "children" -> Clicks.children(level, Rig.n(w[1]), Rig.n(w[2]));
             case "tadpoles" -> Clicks.tadpoles(level, Rig.n(w[1]), Rig.n(w[2]));

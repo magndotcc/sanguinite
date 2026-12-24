@@ -1,7 +1,7 @@
 import java.io.BufferedWriter; import java.nio.file.*; import java.util.*;
 import net.minecraft.nbt.*; import com.mojang.brigadier.*; import com.mojang.brigadier.exceptions.*;
 import net.minecraft.network.chat.*; import net.minecraft.network.chat.contents.*;
-/** Run: java -cp "$(cat /tmp/mc-oracle/classpath.txt)" SnbtFuzz.java OUT.tsv 60000 SEED
+/** Run: tools/java -Xmx1g -cp "$(cat /tmp/mc-oracle/classpath.txt)" SnbtFuzz.java OUT.tsv 60000 SEED
  * Writes random SNBT and vanilla's answer to each: `input \t mode \t ok|err \t snbt-or-key \t args \t cursor \t message`. */
 public class SnbtFuzz {
   static Random r;

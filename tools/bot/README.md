@@ -36,6 +36,10 @@ scenario at its own height, and check what the *other* one is told: `chest_share
 `piston_door`, `tree_grows`, `tnt_explodes`, `item_dropped`. With `--off` the packets that tell of the feature are thrown away on
 their way in, and each scenario must then fail: one that passes checks nothing. All of them take about a minute.
 
+## Playing survival
+
+`tools/playtest` runs the scenarios of `play/` on a rented machine: see `play/README.md`.
+
 ## Server assumptions
 
 - Target is vanilla-compatible 26.4.1 (protocol 779).

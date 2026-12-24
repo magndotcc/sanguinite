@@ -77,7 +77,10 @@ public final class CommandRig {
         Bootstrap.bootStrap();
         PackRepository repository = ServerPacksSource.createVanillaTrustedRepository();
         Pair<WorldDataConfiguration, CloseableResourceManager> packs = new WorldLoader.PackConfig(repository, WorldDataConfiguration.DEFAULT, false, true).createResourceManager();
-        CloseableResourceManager resources = packs.getSecond();
+        // Vanilla's own data, and the game tests of `tests_pack`.
+        List<net.minecraft.server.packs.PackResources> all = new ArrayList<>(packs.getSecond().listPacks().toList());
+        all.add(new net.minecraft.server.packs.PathPackResources(new net.minecraft.server.packs.PackLocationInfo("tests", net.minecraft.network.chat.Component.literal("tests"), net.minecraft.server.packs.repository.PackSource.BUILT_IN, Optional.empty()), Path.of(System.getProperty("tests.pack"))));
+        CloseableResourceManager resources = new net.minecraft.server.packs.resources.MultiPackResourceManager(net.minecraft.server.packs.PackType.SERVER_DATA, all);
         LayeredRegistryAccess<RegistryLayer> initial = RegistryLayer.createRegistryAccess();
         List<Registry.PendingTags<?>> tags = TagLoader.loadTagsForExistingRegistries(resources, initial.getLayer(RegistryLayer.STATIC));
         List<HolderLookup.RegistryLookup<?>> lookups = TagLoader.buildUpdatedLookups(initial.getAccessForLoading(RegistryLayer.WORLD), tags);
@@ -98,12 +101,14 @@ public final class CommandRig {
     final ServerAdvancementManager advancements;
     /** Whether players have real advancements, and items and attributes are told. */
     boolean gear;
+    /** Whether game tests run, for which it can rain. */
+    boolean tests;
 
     // --- A fresh world ---
 
     @SuppressWarnings("unchecked") void reset(long seed) throws Exception {
         Watch.on = false;
-        gear = false;
+        gear = tests = false;
         Watch.known.clear();
         if (Files.isDirectory(files.resolve("datapacks"))) try (var all = Files.walk(files.resolve("datapacks"))) { for (Path p : all.sorted(Comparator.reverseOrder()).toList()) Files.delete(p); }
         if (Files.isDirectory(files.resolve("debug"))) for (File f : files.resolve("debug").toFile().listFiles()) f.delete();
@@ -601,8 +606,12 @@ public final class CommandRig {
         @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return rig.recipes; }
         @Override public int getBrightness(LightLayer l, BlockPos p) { return 15; }
         @Override public int getSkyDarken() { return 0; }
-        @Override public boolean isRaining() { return false; }
-        @Override public boolean isThundering() { return false; }
+        @Override public boolean isRaining() { return rig.tests && rig.server.rains; }
+        @Override public boolean isThundering() { return rig.tests && rig.server.thunders; }
+        @Override public void resetWeatherCycle() {}
+        @Override public boolean areEntitiesActuallyLoadedAndTicking(ChunkPos p) { return around(p.x(), p.z()); }
+        @Override public void clearBlockEvents(net.minecraft.world.level.levelgen.structure.BoundingBox b) {}
+        @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem setEnvironmentAttributes(net.minecraft.world.attribute.EnvironmentAttributeSystem e) { var old = env; env = e; return old; }
         @Override public boolean isRainingAt(BlockPos p) { return false; }
         @Override public void playSeededSound(Entity x, double a, double b, double c, Holder<net.minecraft.sounds.SoundEvent> s, net.minecraft.sounds.SoundSource o, float v, float p, long seed) {}
         @Override public void playSound(Entity x, double a, double b, double c, net.minecraft.sounds.SoundEvent s, net.minecraft.sounds.SoundSource o, float v, float p) {}
@@ -699,6 +708,8 @@ public final class CommandRig {
     public static final class Ticks extends net.minecraft.world.ticks.LevelTicks<Block> {
         private Ticks() { super(null); }
         @Override public void schedule(net.minecraft.world.ticks.ScheduledTick<Block> t) {}
+        @Override public boolean willTickThisTick(BlockPos p, Block b) { return false; }
+        @Override public void clearArea(net.minecraft.world.level.levelgen.structure.BoundingBox b) { if (Watch.open()) Watch.act("ticks.clear\t" + sim.number + "\t" + Watch.box(b), null); }
         Sim sim;
         @Override public void copyAreaFrom(net.minecraft.world.ticks.LevelTicks<Block> from, net.minecraft.world.level.levelgen.structure.BoundingBox a, Vec3i by) {
             if (Watch.open()) Watch.act("ticks\t" + ((Ticks) from).sim.number + "\t" + a.minX() + "\t" + a.minY() + "\t" + a.minZ() + "\t" + a.maxX() + "\t" + a.maxY() + "\t" + a.maxZ() + "\t" + sim.number + "\t" + by.getX() + "\t" + by.getY() + "\t" + by.getZ(), null);
@@ -733,11 +744,12 @@ public final class CommandRig {
         @Override public boolean shouldRconBroadcast() { return rconOps; }
         @Override public boolean isPublished() { return published; }
         @Override public boolean isSingleplayerOwner(NameAndId who) { return false; }
-        @Override public void sendSystemMessage(Component m) { Watch.failedSpread(); Watch.summoning = null; if (m.toString().contains("command.failed")) Watch.depth = 0; Watch.due(); act("tell\tserver\t" + Watch.text(m), null); }
+        @Override public void sendSystemMessage(Component m) { if (Watch.sprints()) { Watch.held.add("tell\tserver\t" + Watch.text(m) + "\t= -"); return; } Watch.failedSpread(); Watch.summoning = null; if (m.toString().contains("command.failed")) Watch.depth = 0; Watch.due(); act("tell\tserver\t" + Watch.text(m), null); }
         @Override public void execute(Runnable r) { r.run(); }
         @Override public void executeIfPossible(Runnable r) { r.run(); }
         @Override public boolean isSameThread() { return true; }
-        @Override public void setWeatherParameters(int clear, int rain, boolean raining, boolean thunder) { Watch.due(); act("weather\t" + clear + "\t" + rain + "\t" + raining + "\t" + thunder, null); }
+        boolean rains, thunders;
+        @Override public void setWeatherParameters(int clear, int rain, boolean raining, boolean thunder) { Watch.due(); rains = raining; thunders = thunder; act("weather\t" + clear + "\t" + rain + "\t" + raining + "\t" + thunder, null); }
         @Override public boolean saveEverything(boolean silent, boolean flush, boolean force) { Watch.due(); act("saveall\t" + flush, saves); return saves; }
         @Override public boolean setAutoSave(boolean on) { Watch.due(); boolean r = super.setAutoSave(on); act("autosave\t" + on, r); return r; }
         @Override public void setPlayerIdleTimeout(int n) { Watch.due(); act("idletimeout\t" + n, null); }
@@ -837,7 +849,7 @@ public final class CommandRig {
         @Override public boolean isAcceptingMessages() { return true; }
     }
     /** The packets that commands themselves make. */
-    static final Set<Class<?>> TOLD = Set.of(ClientboundSetObjectivePacket.class, ClientboundSetScorePacket.class, ClientboundResetScorePacket.class, ClientboundSetDisplayObjectivePacket.class,
+    static final Set<Class<?>> TOLD = Set.of(net.minecraft.network.protocol.game.ClientboundGameTestHighlightPosPacket.class, ClientboundSetObjectivePacket.class, ClientboundSetScorePacket.class, ClientboundResetScorePacket.class, ClientboundSetDisplayObjectivePacket.class,
         ClientboundSetPlayerTeamPacket.class, ClientboundBossEventPacket.class, ClientboundSetTitleTextPacket.class, ClientboundSetSubtitleTextPacket.class, ClientboundSetActionBarTextPacket.class,
         ClientboundSetTitlesAnimationPacket.class, ClientboundClearTitlesPacket.class, ClientboundLevelParticlesPacket.class, ClientboundSoundPacket.class, ClientboundStopSoundPacket.class,
         net.minecraft.network.protocol.common.ClientboundTransferPacket.class, net.minecraft.network.protocol.common.ClientboundClearDialogPacket.class);

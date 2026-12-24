@@ -63,7 +63,7 @@ def parts(t):
     """The type arguments a type is made of."""
     if t.startswith('('): return split(t[1:-1])
     if t.startswith('['): return [t[1:-1].split(';')[0]]
-    for g in ('Vec', 'Option'):
+    for g in ('Vec', 'Option', 'Box'):
         if generic(t, g): return [generic(t, g)]
     return []
 
@@ -116,6 +116,7 @@ def least(t, stack=()):
     if t in OWN: return OWN[t]
     if t in IDS or generic(t, 'Vec') or generic(t, 'Option') or t in stack: return 1
     if t.startswith('['): return least(parts(t)[0]) * int(t[1:-1].split(';')[1])
+    if generic(t, 'Box'): return least(parts(t)[0], stack)
     if parts(t): return sum(least(x, stack) for x in parts(t))
     kind, rows = fields(t)
     if kind == 'struct': return max(1, sum(least(x, stack + (t,)) for _, x in rows))
@@ -129,6 +130,7 @@ def put(t, v, pad):
     if generic(t, 'Option'):
         inner = put(generic(t, 'Option'), 'x', pad + '        ')
         return [f'{pad}match {v} {{', f'{pad}    .Some(x) => {{', f'{pad}        s.bool(true)', *inner, f'{pad}    }},', f'{pad}    .None => {{ s.bool(false) }},', f'{pad}}}']
+    if generic(t, 'Box'): return put(generic(t, 'Box'), f'{v}.view()', pad)
     if t.startswith('['):
         n = int(t[1:-1].split(';')[1])
         return [x for i in range(n) for x in put(parts(t)[0], f'{v}[{i}]', pad)]
@@ -145,6 +147,7 @@ def get(t, left):
     if t in OWN: return f'get_{mangle(t)}(mut s)'
     if t in IDS: return f'mcslot.{IDS[t][0]}(s.uint_to({IDS[t][1] or most_animation}).to_i32())'
     if generic(t, 'Option'): return f'if s.bool() {{ .Some({get(generic(t, "Option"), left)}) }} else {{ .None }}'
+    if generic(t, 'Box'): return f'Box.new({get(generic(t, "Box"), left)})'
     e = generic(t, 'Vec')
     if e in LISTS: return f's.{LISTS[e]}()'
     if e: return f'get_{mangle(e)}_list(mut s{more})'

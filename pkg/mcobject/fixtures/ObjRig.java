@@ -42,7 +42,7 @@ public final class ObjRig {
 
     static void run(String[] a) throws Exception {
         Support.start();
-        RigLevel.KIND = ObjLevel.class;
+        RigLevel.KIND = EndRig.class;
         level = (ObjLevel) RigLevel.create();
         Rig.level = level;
         for (var fluid : BuiltInRegistries.FLUID) for (var st : fluid.getStateDefinition().getPossibleStates()) st.getShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
@@ -68,6 +68,7 @@ public final class ObjRig {
 
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
+        if (((EndRig) level).command(line, w, out)) return;
         switch (w[0]) {
             case "rule" -> {
                 switch (w[1]) {
@@ -77,6 +78,7 @@ public final class ObjRig {
                     case "speed" -> level.rules.set(GameRules.MAX_MINECART_SPEED, Rig.n(w[2]), null);
                     case "grief" -> level.rules.set(GameRules.MOB_GRIEFING, Rig.n(w[2]) != 0, null);
                     case "blocks" -> level.rules.set(GameRules.BLOCK_DROPS, Rig.n(w[2]) != 0, null);
+                    case "loot" -> level.rules.set(GameRules.MOB_DROPS, Rig.n(w[2]) != 0, null);
                     case "news" -> level.news = Rig.n(w[2]) != 0;
                     case "guarded" -> level.guarded = Rig.n(w[2]) != 0;
                     default -> throw new IllegalArgumentException(w[1]);
@@ -165,9 +167,10 @@ public final class ObjRig {
                 Entity cause = w.length > 4 ? Rig.ent(w[4]) : null, direct = w.length > 5 ? Rig.ent(w[5]) : cause;
                 var type = level.registryAccess().lookupOrThrow(Registries.DAMAGE_TYPE).getOrThrow(ResourceKey.create(Registries.DAMAGE_TYPE, Identifier.parse(w[2])));
                 level.events.setLength(0);
-                boolean did = Rig.ent(w[1]).hurtServer(level, new net.minecraft.world.damagesource.DamageSource(type, direct, cause), (float) Rig.num(w[3]));
+                boolean did = !(Rig.ent(w[1]) instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon gone && gone.isRemoved()) && Rig.ent(w[1]).hurtServer(level, new net.minecraft.world.damagesource.DamageSource(type, direct, cause), (float) Rig.num(w[3]));
                 out.println(line);
                 out.println("P " + b(did));
+                ((EndRig) level).tellPlaced();
                 out.print(level.events);
                 level.events.setLength(0);
             }
@@ -189,19 +192,30 @@ public final class ObjRig {
             }
             // `shove N X Y Z`: `push`; `bolt N`: lightning.
             case "shove" -> { level.events.setLength(0); Rig.ent(w[1]).push(Rig.num(w[2]), Rig.num(w[3]), Rig.num(w[4])); out.println(line); }
+            // `piston N D FAR`: a piston moves it by FAR along direction D.
+            case "piston" -> {
+                level.events.setLength(0);
+                var move = net.minecraft.world.level.block.piston.PistonMovingBlockEntity.class.getDeclaredMethod("moveEntityByPiston", Direction.class, Entity.class, double.class, Direction.class);
+                move.setAccessible(true);
+                var d = Direction.from3DDataValue(Rig.n(w[2]));
+                if (!Rig.ent(w[1]).isRemoved()) move.invoke(null, d, Rig.ent(w[1]), Rig.num(w[3]), d);
+                out.println(line);
+            }
             case "struck" -> { level.events.setLength(0); Rig.ent(w[1]).thunderHit(level, null); out.println(line); }
             case "adventure" -> { ((ServerPlayer) Rig.ent(w[1])).setGameMode(net.minecraft.world.level.GameType.ADVENTURE); out.println(line); }
+            // `name N [NAME]`: a custom name, the empty one when none is given.
+            case "name" -> { Rig.ent(w[1]).setCustomName(net.minecraft.network.chat.Component.literal(w.length > 2 ? w[2] : "")); out.println(line); }
             case "off" -> { Rig.ent(w[1]).stopRiding(); out.println(line); }
             case "push" -> { Rig.ent(w[1]).push(Rig.ent(w[2])); out.println(line); }
             case "tick" -> {
                 out.println(line);
-                for (int i = 0; i < Rig.n(w[1]); i++) { level.events.setLength(0); Rig.watch(); level.tickAll(); Rig.ticks++; dump(); }
+                for (int i = 0; i < Rig.n(w[1]); i++) { level.events.setLength(0); Rig.watch(); if (level.getDragonFight() != null) level.getDragonFight().tick(); level.tickAll(); Rig.ticks++; dump(); }
             }
             // `skip N`: ticks of which only the last is shown, with the events of all.
             case "skip" -> {
                 out.println(line);
                 level.events.setLength(0);
-                for (int i = 0; i < Rig.n(w[1]); i++) { Rig.watch(); level.tickAll(); Rig.ticks++; }
+                for (int i = 0; i < Rig.n(w[1]); i++) { Rig.watch(); if (level.getDragonFight() != null) level.getDragonFight().tick(); level.tickAll(); Rig.ticks++; }
                 dump();
             }
             case "show" -> { out.println(line); dump(); }
@@ -217,7 +231,7 @@ public final class ObjRig {
     }
 
     /** What living entities keep that is not all living entities'. */
-    static final Set<String> OWN = Set.of("Invisible", "Small", "ShowArms", "DisabledSlots", "NoBasePlate", "Marker", "Pose", "profile", "hidden_layers", "main_hand", "pose", "immovable", "description", "hide_description", "Life", "LifeTime", "FireworksItem", "ShotAtAngle");
+    static final Set<String> OWN = Set.of("Invisible", "Small", "ShowArms", "DisabledSlots", "NoBasePlate", "Marker", "Pose", "profile", "hidden_layers", "main_hand", "pose", "immovable", "description", "hide_description", "DragonPhase", "DragonDeathTime", "sitting_damage_received", "Life", "LifeTime", "FireworksItem", "ShotAtAngle");
 
     static void call(Entity e, String name, Class<?> type, Object arg) throws Exception {
         for (Class<?> c = e.getClass(); c != null; c = c.getSuperclass()) {
@@ -236,10 +250,18 @@ public final class ObjRig {
     /** The entities as mcentity's rig writes them, then a line `O` for what each vehicle and item adds. */
     static void dump() {
         level.data = false;
+        ((EndRig) level).tellPlaced();
         Rig.dump();
+        String fight = ((EndRig) level).fight();
+        if (fight != null) out.println(fight);
         for (Entity e : level.entities) {
             StringBuilder s = new StringBuilder("O ").append(e.getId());
-            if (e instanceof ItemEntity i) stack(s, 0, i.getItem());
+            if (e instanceof ItemEntity i) {
+                stack(s, 0, i.getItem());
+                var name = i.getItem().get(net.minecraft.core.component.DataComponents.CUSTOM_NAME);
+                if (name != null) s.append(" =").append(name.getString());
+            }
+            else if (e instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon q) EndRig.dragon(s, q);
             else if (e instanceof VehicleEntity) {
                 Object[] items = (Object[]) get(net.minecraft.network.syncher.SynchedEntityData.class, "itemsById", e.getEntityData());
                 for (int i = 8; i < items.length; i++) {

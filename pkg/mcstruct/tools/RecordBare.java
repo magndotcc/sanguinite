@@ -1,6 +1,6 @@
 // Records chunks that vanilla's own classes place structures in, without any feature, for the tests:
 // the goldens' `structured` cases (`cases`), and chunks chosen for the mobs that those lack (`mobs`).
-// Run it through record-bare.sh, which gives it Calcite's `features` probe (MIT) with features off.
+// or a data pack's (`pack`, RecordPack.java). Run it through record-bare.sh, which gives it Calcite's `features` probe (MIT) with features off.
 
 import com.google.gson.*;
 import java.io.*;
@@ -84,11 +84,16 @@ public class RecordBare {
   }
 
   public static void main(String[] a) throws Exception {
-    RecordQueries.start();
     Path dir = Path.of(a[2]); Files.createDirectories(dir);
     log = new PrintWriter(new FileWriter(dir.resolve("record.log").toFile()));
     List<JsonObject> cases = new ArrayList<>();
-    if (a[0].equals("cases")) {
+    if (a[0].equals("pack")) {
+      RecordPack.prepare(Path.of(a[1]), Path.of(a[3]), dir);
+      RecordPack.jigsaws(dir.resolve("jigsaws.bin"));
+      RecordPack.cases(cases);
+    } else RecordQueries.start();
+    if (a[0].equals("pack")) {
+    } else if (a[0].equals("cases")) {
       try (BufferedReader r = Files.newBufferedReader(Path.of(a[1], "features.jsonl"))) {
         for (String l; (l = r.readLine()) != null;) {
           if (!l.substring(0, Math.min(60, l.length())).contains("structured-")) continue;

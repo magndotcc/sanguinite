@@ -590,8 +590,10 @@ def bolts(s, k):
     for _ in range(r.randint(0, 5)):
         x, z = r.uniform(-4.5, 4.5), r.uniform(-4.5, 4.5)
         kind = r.choice(["pig", "creeper", "cow", "armor_stand", "item", "minecart", "oak_boat", "end_crystal", "interaction", "marker", "block_display", "chicken", "zombie"])
-        if kind == "item": s.spawn("item", x, 60.0, z, 0.0, "item=" + r.choice(["stone*3", "egg"]))
-        else: s.spawn(kind, x, 60.0, z, 0.0, *(["goals=none"] if kind in ("pig", "creeper", "cow", "chicken", "zombie") else []))
+        # It reaches up to 9 blocks above where it strikes.
+        y, more = (r.uniform(65.0, 71.5), ["nogravity"]) if r.random() < 0.3 else (60.0, [])
+        if kind == "item": s.spawn("item", x, y, z, 0.0, "item=" + r.choice(["stone*3", "egg"]), *more)
+        else: s.spawn(kind, x, y, z, 0.0, *(["goals=none"] if kind in ("pig", "creeper", "cow", "chicken", "zombie") else []), *more)
     if r.random() < 0.3:
         s.n += 1
         s.say("cushion 1.5 60.0 1.5")
@@ -697,9 +699,243 @@ def shows(s, k):
     s.say(f"save {v}")
 
 
+class JavaRandom:
+    def __init__(self, seed): self.s = (seed ^ 0x5DEECE66D) & ((1 << 48) - 1)
+
+    def next(self, bits):
+        self.s = (self.s * 0x5DEECE66D + 11) & ((1 << 48) - 1)
+        v = self.s >> (48 - bits)
+        return v - (1 << bits) if v >> (bits - 1) else v
+
+    def below(self, n):
+        while True:
+            u = self.next(31) & 0x7FFFFFFF
+            if n & (n - 1) == 0: return (n * u) >> 31
+            if u - u % n + n - 1 < 1 << 31: return u % n
+
+
+def names(s, k):
+    """Named and nameless things broken: the item they leave has their name, what they held keeps its own."""
+    r = s.r
+    s.say("rule news 1")
+    s.fill((-6, 57, -6), (6, 59, 6), "stone")
+    kinds = BOATS + CARTS[3:] + ["armor_stand", "armor_stand", "item_frame", "item_frame", "glow_item_frame", "painting", "cushion", "cushion"]
+    kind = kinds[k % len(kinds)]
+    if kind in ("item_frame", "glow_item_frame", "painting", "cushion"):
+        s.n += 1
+        c = s.n
+        if kind == "cushion": s.say("cushion 0.5 60.0 0.5")
+        else:
+            s.fill((0, 61, 1), (0, 61, 1), "stone")
+            s.say("paintas 0 61 0 2 kebab" if kind == "painting" else f"hang {kind} 0 61 0 2")
+            if kind != "painting" and r.random() < 0.6: s.say(f"frame {c} item={r.choice(['stone', 'diamond_sword'])}")
+    else: c = s.spawn(kind, 0.5, 60.0, 0.5, 0.0)
+    if kind == "armor_stand": s.say(f"do {c} equip=head,iron_helmet")
+    if r.random() < 0.8: s.say(" ".join(["name", str(c)] + r.choice([["Bob"], ["Bob"], ["x"], []])))
+    p, z = people(s)
+    s.say("tick 1")
+    for _ in range(3):
+        if "cart" in kind or "boat" in kind or "raft" in kind: s.say(f"hurt {c} player_attack 5.0 {p}")
+        elif r.random() < 0.7: s.say(f"strike {c} player_attack 4.0 {p}")
+        else: s.say(f"strike {c} explosion 4.0")
+        s.say("tick %d" % r.choice([1, 1, 6]))
+    s.say("tick 2")
+
+
+def pistons(s, k):
+    """Everything of this package pushed by pistons: into walls, fluids and each other, from rails, several times a tick."""
+    r = s.r
+    if k % 4 == 1: s.say("rule fresh 1")
+    tell(s, 0.9, 0.9)
+    s.fill((-8, 57, -8), (8, 59, 8), r.choice(["stone", "stone", "ice", "soul_sand", "slime_block", "honey_block"]))
+    kind = k % 10
+    x, y, z = 0, 60, 0
+    if kind < 4:
+        if r.random() < 0.6: x, y, z = r.choice(track(s, 60, r.randint(2, 6)))[:3]
+        c = s.spawn(r.choice(CARTS), x + 0.5, y + r.choice([0.0, 0.0625, 0.6]), z + 0.5, r.uniform(-180, 180), s.v(r.choice([0.0, 0.4])))
+    elif kind < 6: c = s.spawn(r.choice(BOATS), 0.5, 60.0, 0.5, r.uniform(-180, 180))
+    elif kind == 6: c = s.spawn("armor_stand", 0.5, 60.0, 0.5, r.uniform(-180, 180))
+    elif kind == 7: c = s.spawn("end_crystal", 0.5, 60.0, 0.5, 0.0)
+    elif kind == 8:
+        s.n += 1
+        c = s.n
+        if r.random() < 0.5: s.say("cushion 0.5 60.0 0.5")
+        else:
+            s.fill((0, 60, 0), (0, 60, 0), "oak_fence")
+            s.say("hang leash_knot 0 60 0 0")
+    else: c = s.spawn("mannequin", 0.5, 60.0, 0.5, r.uniform(-180, 180))
+    for _ in range(r.randint(0, 3)):
+        a = (x + r.randint(-2, 2), y + r.randint(0, 2), z + r.randint(-2, 2))
+        if a != (x, y, z): s.fill(a, a, r.choice(["stone", "water", "lava", "cobweb", "sweet_berry_bush[age=3]", "stone_slab[type=bottom]", "fire", "cactus", "powder_snow"]))
+    if kind < 6 and r.random() < 0.5: rider(s, c, x + 0.5, float(y), z + 0.5)
+    if r.random() < 0.4: mob(s, x + r.uniform(-0.5, 1.5), float(y), z + r.uniform(-0.5, 1.5))
+    s.say("tick %d" % r.choice([1, 1, 2, 5]))
+    for _ in range(r.randint(1, 4)):
+        d = r.randint(0, 5)
+        for _ in range(r.choice([1, 1, 1, 2, 3])):
+            s.say("piston %d %d %r" % (c, d, r.choice([0.51, 0.51, 0.26, 0.01, 0.5, r.uniform(0.0, 0.51)])))
+            s.say("show")
+            if r.random() < 0.3: d = r.randint(0, 5)
+        s.say("tick %d" % r.choice([1, 1, 2, 3]))
+    s.say("tick 4")
+
+
+def pillars(seed):
+    """`getSpikesForLevel`: x, z, radius and height of the ten."""
+    r = JavaRandom(seed)
+    r = JavaRandom(((r.next(32) << 32) + r.next(32)) & 65535)
+    sizes = list(range(10))
+    for i in range(10, 1, -1):
+        k = r.below(i)
+        sizes[i - 1], sizes[k] = sizes[k], sizes[i - 1]
+    return [(math.floor(42 * math.cos(2 * (-math.pi + math.pi / 10 * i))), math.floor(42 * math.sin(2 * (-math.pi + math.pi / 10 * i))), 2 + n // 3, 76 + 3 * n) for i, n in enumerate(sizes)]
+
+
+STRONG = ["attr=max_health,900", "health=900"]
+DRAGON_BLOWS = ["player_attack", "player_attack", "arrow", "trident", "thrown", "wind_charge", "explosion", "player_explosion", "mob_attack", "in_fire", "magic", "fall", "generic_kill"]
+
+
+def end_ground(s, wide=40):
+    """The island: end stone up to y 59, with hills, holes and trees that change how high the nodes are."""
+    r = s.r
+    s.fill((-wide, 58, -wide), (wide, 59, wide), "end_stone")
+    for _ in range(r.randint(0, 6)):
+        x, z, w = r.randint(-62, 58), r.randint(-62, 58), r.randint(0, 5)
+        s.fill((x, 60, z), (min(x + w, 63), r.randint(60, 90), min(z + w, 63)), r.choice(["end_stone", "obsidian", "oak_leaves", "glass", "water", "bedrock"]))
+
+
+def blow(s, d, p, a, most=60.0):
+    r = s.r
+    how = r.choice(DRAGON_BLOWS)
+    by = f" {p}" if how.startswith("player") else r.choice([f" {p} {a}", f" {p} {a}", "", f" {p}"]) if how in ("arrow", "trident", "thrown", "wind_charge") else r.choice(["", f" {p}"]) if how == "explosion" else ""
+    n = r.choice([0.5, 3.0, 12.0, most, r.uniform(1, most)])
+    if r.random() < 0.6: s.say(f"part {d} {r.randint(0, 7)} {how} {n!r}{by}")
+    else: s.say(f"strike {d} {how} {n!r}{by}")
+
+
+def dragons(s, k):
+    """A dragon without a fight in each of its phases, among players, mobs, crystals and blocks."""
+    r = s.r
+    s.say("rule news 1")
+    if r.random() < 0.2: s.say("rule grief 0")
+    if r.random() < 0.5: s.say("rule loot 1")
+    end_ground(s)
+    if r.random() < 0.6: s.say("podium %d 0 %d 0" % (r.random() < 0.3, r.choice([59, 60, 63])))
+    phase = k % 11
+    low = phase in (3, 5, 6, 7)
+    if low: x, y, z = r.uniform(-1.5, 1.5) + 0.5, r.uniform(62, 68), r.uniform(-1.5, 1.5) + 0.5
+    else: x, y, z = r.uniform(-60, 60), r.uniform(61, 115), r.uniform(-60, 60)
+    d = s.spawn("ender_dragon", x, y, z, r.uniform(-180, 180), *([s.v(0.8, 0.4)] if r.random() < 0.6 else []))
+    s.say("load %d {DragonPhase:%d%s%s}" % (d, phase, ",DragonDeathTime:%d" % r.choice([0, 100, 179, 195]) if r.random() < 0.3 else "", ",sitting_damage_received:%rf" % r.uniform(0, 49) if r.random() < 0.4 else ""))
+    if r.random() < 0.4: s.say(f"do {d} health={r.choice([200.0, 150.0, 40.0, 3.0, 1.0, 199.5])!r}")
+    if phase == 9 and r.random() < 0.3: s.say(f"do {d} health=0")
+    if r.random() < 0.1: s.say("origin %d %d,0,%d" % (d, r.randint(-20, 20), r.randint(-20, 20)))
+    near = 14 if low else 40
+    p = s.player(r.uniform(-near, near), r.choice([60.0, 60.0, y]), r.uniform(-near, near), r.uniform(-180, 180), *STRONG, *(["creative"] if r.random() < 0.12 else ["nogravity"] if r.random() < 0.3 else []))
+    if r.random() < 0.4: s.player(x + r.uniform(-9, 9), y + r.uniform(-4, 4), z + r.uniform(-9, 9), 0.0, *STRONG, "nogravity")
+    a = s.spawn("arrow", 0.5, 150.0, 0.5, 0.0, "nogravity")
+    for _ in range(r.randint(0, 4)):
+        kind = r.choice(["zombie", "armor_stand", "pig", "item", "end_crystal", "end_crystal", "oak_boat"])
+        more = ["item=stone*3"] if kind == "item" else ["goals=none", "nogravity"] if kind in ("zombie", "pig") else []
+        s.spawn(kind, x + r.uniform(-9, 9), max(60.0, y + r.uniform(-5, 5)), z + r.uniform(-9, 9), 0.0, *more)
+    for _ in range(r.randint(1, 4)):
+        s.say("tick %d" % r.choice([3, 8, 12]))
+        if r.random() < 0.6: blow(s, d, p, a)
+        if r.random() < 0.15:
+            s.spawn("arrow", x + r.uniform(-3, 3), y + 12.0, z + r.uniform(-3, 3), 0.0, "v=0.0,-1.5,0.0")
+        if r.random() < 0.5:
+            s.say("skip %d" % r.choice([20, 60, 130, 240]))
+    s.say("tick 3")
+    if r.random() < 0.1: s.say(f"slaykill {d}")
+    s.say(f"save {d}") if r.random() < 0.9 else None
+
+
+def crystal_near(s, x, y, z, *more): return s.spawn("end_crystal", x + 0.5, float(y), z + 0.5, 0.0, *more)
+
+
+def fights(s, k):
+    """The dragon fight: found in old worlds, fought to its end, and begun again."""
+    r = s.r
+    s.say("rule news 1")
+    if r.random() < 0.7: s.say("rule loot 1")
+    if r.random() < 0.1: s.say("rule grief 0")
+    end_ground(s)
+    seed = r.choice([0, 1, r.getrandbits(40), -r.getrandbits(50)])
+    all_pillars = pillars(seed)
+    kind = ["scan", "scan", "fly", "fly", "fly", "kill", "kill", "return", "return", "stage"][k % 10]
+    origin = (0, 0, 0)
+    exit_y = r.choice([59, 60, 62])
+    p = s.player(r.uniform(-12, 12), 60.0, r.uniform(5, 15), 0.0, *STRONG, "nogravity") if r.random() < 0.95 else s.player(0.5, 60.0, 250.0, 0.0, "nogravity")
+    if r.random() < 0.3: s.player(r.uniform(-30, 30), 60.0, r.uniform(-30, 30), 0.0, *STRONG, "nogravity")
+    a = s.spawn("arrow", 0.5, 150.0, 0.5, 0.0, "nogravity")
+    crystals = []
+    for x, z, radius, high in all_pillars:
+        if kind not in ("return", "stage") and r.random() < 0.5:
+            if r.random() < 0.5: s.fill((x - 1, 60, z - 1), (x + 1, high - 1, z + 1), "obsidian")
+            crystals.append(crystal_near(s, x, high + 1, z))
+    if kind == "scan":
+        if r.random() < 0.4: s.say(f"podium {r.choice([0, 1])} 0 {exit_y} 0")
+        if r.random() < 0.4: s.spawn("ender_dragon", 20.0, 100.0, 5.0, 0.0)
+        s.say(f"fight {seed} scan=1" + (" exit=0,%d,0" % exit_y if r.random() < 0.2 else ""))
+        s.say("tick 3")
+        s.say("skip 40")
+        s.say("tick 2")
+        return
+    if kind in ("fly", "kill"):
+        s.say(f"podium 0 0 {exit_y} 0")
+        if kind == "fly": d = s.spawn("ender_dragon", r.uniform(-50, 50), r.uniform(80, 110), r.uniform(-50, 50), r.uniform(-180, 180))
+        else: d = s.spawn("ender_dragon", r.uniform(-20, 20), r.uniform(65, 90), r.uniform(-20, 20), r.uniform(-180, 180))
+        s.say("load %d {DragonPhase:%d}" % (d, r.choice([0, 0, 0, 1, 2, 4, 8]) if kind == "fly" else r.choice([9, 9, 0, 3, 6])))
+        s.say(f"fight {seed} dragon={d}" + ("" if r.random() < 0.2 else f" exit=0,{exit_y},0") + (" before=1" if r.random() < 0.4 else "") + (" gates=" + ",".join(map(str, r.sample(range(20), r.randint(1, 4)))) if r.random() < 0.3 else "") + (" seen=1195" if r.random() < 0.15 else ""))
+        s.say("tick 2")
+        if kind == "kill":
+            s.say(f"do {d} health=1")
+            s.say(f"strike {d} player_attack 40.0 {p}")
+            s.say("skip %d" % r.choice([60, 150]))
+            s.say("tick 2")
+            s.say("skip 100")
+            s.say("tick 2")
+            s.say("skip 160")
+            if r.random() < 0.2: s.say(f"slaykill {d}")
+            s.say("tick 2")
+            return
+        for _ in range(r.randint(2, 4)):
+            s.say("skip %d" % r.choice([20, 90, 101, 200, 400]))
+            if crystals and r.random() < 0.7: s.say(f"strike {crystals.pop(r.randrange(len(crystals)))} {r.choice(['player_attack', 'explosion', 'generic'])} 1.0" + (f" {p}" if r.random() < 0.6 else ""))
+            if r.random() < 0.6: blow(s, d, p, a)
+            s.say("tick 3")
+        return
+    s.say(f"podium 1 0 {exit_y} 0")
+    ring = [crystal_near(s, x, exit_y + 1, z) for x, z in ((0, -3), (3, 0), (0, 3), (-3, 0))]
+    if kind == "return":
+        if r.random() < 0.15: s.say(f"do {ring[1]} pos=20.5,60.0,3.5")
+        s.say(f"fight {seed} killed=1 before=1" + ("" if r.random() < 0.4 else f" exit=0,{exit_y},0"))
+        s.say("tick 1")
+        s.say("respawn")
+        s.say("tick 2")
+        s.say("skip %d" % r.choice([50, 98]))
+        s.say("tick 5")
+        if r.random() < 0.5:
+            s.say(f"strike {ring[2]} player_attack 1.0 {p}")
+            s.say("tick 3")
+            return
+        s.say("skip 60")
+        s.say("tick 2")
+        return
+    # Somewhere in the middle of the return, up to the new dragon.
+    stage, time = r.choice([(3, 360), (3, 398), (4, 0), (4, 78), (4, 98), (3, r.randint(0, 9) * 40 + 38)])
+    s.say(f"fight {seed} killed=1 before=1 exit=0,{exit_y},0 back={stage},{time} callers={','.join(map(str, ring))}")
+    s.say("tick 5")
+    s.say("skip 30")
+    s.say("tick 3")
+    if r.random() < 0.4: s.say("skip 120")
+    s.say("tick 2")
+
+
 GROUPS = {"boats": (boats, 500), "carts": (carts, 600), "new_carts": (new_carts, 600), "loose_carts": (loose_carts, 400), "hits": (hits, 400), "hoppers": (hoppers, 300), "getting_off": (getting_off, 500), "saved": (saved, 480),
           "frames": (frames, 600), "paintings": (paintings, 500), "cushions": (cushions, 500), "knots": (knots, 200), "stands": (stands, 600), "mannequins": (mannequins, 400), "decor_saved": (decor_saved, 720),
-          "bolts": (bolts, 500), "crystals": (crystals, 300), "shows": (shows, 1100)}
+          "bolts": (bolts, 500), "crystals": (crystals, 300), "shows": (shows, 1100), "pistons": (pistons, 800), "names": (names, 300),
+          "dragons": (dragons, 440), "fights": (fights, 300)}
 
 
 def main():

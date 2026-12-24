@@ -125,7 +125,11 @@ public final class Watch {
     static void stop() { summoning = null; depth = 0; changes('~'); on = false; }
     /** Hundreds of advancements may change in one command: what came of that is told once, before anything else. */
     static boolean late;
+    static boolean sprints() { return on && line != null && (line.startsWith("tick.stopSprinting") || line.startsWith("test.reset")); }
     static final List<String> held = new ArrayList<>();
+    public static <T, K> java.util.stream.Collector<T, ?, Map<K, List<T>>> grouping(java.util.function.Function<? super T, ? extends K> by) {
+        return java.util.stream.Collectors.groupingBy(by, LinkedHashMap::new, java.util.stream.Collectors.toList());
+    }
 
     /** Something done, with what came of it. */
     static void act(String what, Object r) { due(); done(what, r); }
@@ -147,7 +151,7 @@ public final class Watch {
         // An act that threw never came to its end.
         if (name.equals("sendSystemMessage") && ((Component) a[0]).toString().contains("command.failed")) { depth = 0; line = null; }
         // What it tells comes after it here.
-        if (depth > 0 && line != null && line.startsWith("tick.stopSprinting") && name.equals("sendSystemMessage")) held.add(describe(name, self, a) + "\t= -");
+        if (depth == 1 && sprints() && name.equals("sendSystemMessage")) held.add(describe(name, self, a) + "\t= -");
         if (depth++ > 0) return;
         if (name.equals("load") && self instanceof Entity e && !rig.seated(e)) {
             summoning = nbt(input(a[0]));
@@ -170,7 +174,8 @@ public final class Watch {
         if (line.startsWith("attribute.reset") && Boolean.FALSE.equals(r)) { line = null; return; }
         // A shape that stays as it is needs no telling.
         if (line.startsWith("shape\t") && line.endsWith("\t" + result(r))) { line = null; return; }
-        out.println(line + "\t= " + result(r));
+        // `resetTest` tells only of a structure that was placed.
+        out.println(line + "\t= " + (line.startsWith("test.reset\t") ? held.isEmpty() ? "0" : "1" : line.startsWith("pick\t") ? pos(((BlockHitResult) r).getBlockPos()).replace('\t', ',') : line.startsWith("test.set") || line.startsWith("timelines") ? "-" : result(r)));
         late = line.startsWith("advancement\t");
         line = null;
         if (!late) changes(':');
@@ -241,6 +246,7 @@ public final class Watch {
                     var all = (Collection<net.minecraft.world.item.crafting.RecipeHolder<?>>) a[0];
                     return name + "\t" + who(e) + "\t" + (all.size() == 1 ? all.iterator().next().id().identifier() : all.size() == rig.server.getRecipeManager().getLearnableRecipes().size() ? "*" : "?");
                 }
+                case "pick": return w + "\t" + d((double) a[0]);
                 case "setCamera": return w + "\t" + who((Entity) a[0]);
                 case "addPostEffect", "removePostEffect": return w + "\t" + a[0];
                 case "clearPostEffects": return w;
@@ -258,6 +264,16 @@ public final class Watch {
                 default: return null;
             }
         }
+        if (self instanceof net.minecraft.world.level.block.entity.TestInstanceBlockEntity b && !name.startsWith("load")) return test(name, b, a);
+        if (self instanceof net.minecraft.world.level.block.entity.TestBlockEntity b && a.length == 0) return "test." + name + "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos());
+        if (self instanceof net.minecraft.gametest.framework.GameTestInfo i) {
+            if (i.hasFailed()) return null;
+            AABB b = i.getStructureBounds().inflate(1.0);
+            return "test.discard\t" + rig.dim(i.getLevel()) + "\t" + d(b.minX) + "\t" + d(b.minY) + "\t" + d(b.minZ) + "\t" + d(b.maxX) + "\t" + d(b.maxY) + "\t" + d(b.maxZ);
+        }
+        if (name.equals("clearSpaceForStructure")) return "test.space\t" + rig.dim((ServerLevel) a[1]) + "\t" + box((net.minecraft.world.level.levelgen.structure.BoundingBox) a[0]);
+        if (self instanceof net.minecraft.gametest.framework.TestEnvironmentDefinition.Timelines t)
+            return name.equals("setup") ? "timelines.push\t" + rig.dim((ServerLevel) a[0]) + "\t" + String.join(",", t.timelines().stream().map(WorldRig::name).toList()) : "timelines.pop\t" + rig.dim((ServerLevel) a[0]);
         if (self instanceof BlockEntity b && name.equals("setComponents"))
             return name + "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos()) + "\t" + nbt(net.minecraft.core.component.DataComponentMap.CODEC.encodeStart(rig.access.createSerializationContext(NbtOps.INSTANCE), (net.minecraft.core.component.DataComponentMap) a[0]).getOrThrow());
         if (self instanceof net.minecraft.server.waypoints.ServerWaypointManager m) {
@@ -352,6 +368,28 @@ public final class Watch {
         }
         if (self instanceof net.minecraft.server.ServerTickRateManager) return "tick." + name + (a.length == 0 || name.equals("stopSprinting") ? "" : "\t" + (a[0] instanceof Float v ? f(v) : a[0]));
         return null;
+    }
+    static String box(net.minecraft.world.level.levelgen.structure.BoundingBox b) { return b.minX() + "\t" + b.minY() + "\t" + b.minZ() + "\t" + b.maxX() + "\t" + b.maxY() + "\t" + b.maxZ(); }
+    /** What is done with a test instance block. */
+    private static String test(String name, net.minecraft.world.level.block.entity.TestInstanceBlockEntity b, Object[] a) {
+        String at = "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos());
+        switch (name) {
+            case "set": {
+                var d = (net.minecraft.world.level.block.entity.TestInstanceBlockEntity.Data) a[0];
+                return "test.set" + at + "\t" + d.test().map(k -> k.identifier().toString()).orElse("-") + "\t" + d.size().getX() + "," + d.size().getY() + "," + d.size().getZ() + "\t" + d.rotation().ordinal()
+                    + "\t" + d.ignoreEntities() + "\t" + d.status().ordinal() + "\t" + d.errorMessage().map(Watch::text).orElse("-");
+            }
+            case "setRunning": return "test.note" + at + "\t1\t-";
+            case "setSuccess": return "test.note" + at + "\t2\t-";
+            case "setErrorMessage": return "test.note" + at + "\t2\t" + text((Component) a[0]);
+            case "markError": return "test.mark" + at + "\t" + pos((BlockPos) a[0]) + "\t" + text((Component) a[1]);
+            case "resetTest": return "test.reset" + at;
+            case "placeStructure": return a.length == 0 ? "test.place" + at : null;
+            default: {
+                var test = b.test().flatMap(rig.access::get);
+                return "test.wall\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + box(b.getStructureBoundingBox()) + "\t" + test.map(h -> h.value().skyAccess()).orElse(false) + "\t" + name.equals("encaseStructure");
+            }
+        }
     }
     /** The name of what a registry has, by the thing itself: some written out are equal to it. */
     @SuppressWarnings("unchecked") private static <T> String named(net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<T>> of, Object x) {

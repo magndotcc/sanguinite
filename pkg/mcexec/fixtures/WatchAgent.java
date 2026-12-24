@@ -16,7 +16,7 @@ public final class WatchAgent implements ClassFileTransformer {
     /** What is watched in every entity class. */
     static final Set<String> ENTITY = Set.of("addTag", "removeTag", "load", "kill", "lookAt", "forceSetRotation", "startRiding", "stopRiding", "hurtServer",
         "addEffect", "removeEffect", "removeAllEffects", "giveExperiencePoints", "giveExperienceLevels", "setExperiencePoints", "setExperienceLevels",
-        "finalizeSpawn", "swing", "setCamera", "addPostEffect", "removePostEffect", "clearPostEffects", "openDialog", "setRespawnPosition", "setGameMode", "sendSystemMessage", "sendChatMessage", "teleportTo", "awardRecipes", "resetRecipes");
+        "finalizeSpawn", "swing", "setCamera", "addPostEffect", "removePostEffect", "clearPostEffects", "openDialog", "setRespawnPosition", "setGameMode", "sendSystemMessage", "sendChatMessage", "teleportTo", "awardRecipes", "resetRecipes", "pick");
     static final Map<String, Set<String>> OTHERS = Map.ofEntries(
         Map.entry("net/minecraft/world/level/block/entity/BlockEntity", Set.of("loadWithComponents", "loadCustomOnly", "setComponents")),
         Map.entry("net/minecraft/world/entity/player/Inventory", Set.of("add", "clearOrCountMatchingItems")),
@@ -39,6 +39,11 @@ public final class WatchAgent implements ClassFileTransformer {
         Map.entry("net/minecraft/server/ServerTickRateManager", Set.of("setFrozen", "stepGameIfPaused", "stopStepping", "stopSprinting", "requestGameToSprint", "setTickRate")),
         Map.entry("net/minecraft/server/waypoints/ServerWaypointManager", Set.of("trackWaypoint")),
         Map.entry("net/minecraft/server/commands/SpreadPlayersCommand", Set.of("spreadPositions", "setPlayerPositions")),
+        Map.entry("net/minecraft/world/level/block/entity/TestInstanceBlockEntity", Set.of("set", "setRunning", "setSuccess", "setErrorMessage", "markError", "resetTest", "placeStructure", "encaseStructure", "removeBarriers")),
+        Map.entry("net/minecraft/world/level/block/entity/TestBlockEntity", Set.of("trigger", "reset")),
+        Map.entry("net/minecraft/gametest/framework/GameTestInfo", Set.of("succeed")),
+        Map.entry("net/minecraft/gametest/framework/StructureUtils", Set.of("clearSpaceForStructure")),
+        Map.entry("net/minecraft/gametest/framework/TestEnvironmentDefinition$Timelines", Set.of("setup", "teardown")),
         Map.entry("net/minecraft/world/level/block/Block", Set.of("updateFromNeighbourShapes")));
 
     public static void premain(String args, Instrumentation i) { i.addTransformer(new WatchAgent()); }
@@ -60,6 +65,8 @@ public final class WatchAgent implements ClassFileTransformer {
         if (name == null || !name.startsWith("net/minecraft/")) return null;
         try {
             if (name.equals("net/minecraft/util/RandomSource")) return random(in);
+            if (name.equals("net/minecraft/gametest/framework/GameTestBatchFactory")) return grouped(in);
+            if (name.equals("net/minecraft/gametest/framework/FailedTestTracker")) return linked(in);
             Set<String> stubs = name.equals(RECORDER) ? Set.of("start") : STUBS.get(name);
             if (stubs == null && name.startsWith("net/minecraft/world/level/levelgen/feature/")) stubs = Set.of("place");
             if (stubs != null) { byte[] r = stub(in, stubs); return r; }
@@ -78,7 +85,7 @@ public final class WatchAgent implements ClassFileTransformer {
         "net/minecraft/world/level/levelgen/RandomState", Set.of("createClimateSampler"),
         "net/minecraft/world/level/block/entity/StructureBlockEntity", Set.of("createRandom"),
         "net/minecraft/world/level/chunk/ChunkGenerator", Set.of("findNearestMapStructure"),
-        "net/minecraft/world/entity/ai/village/poi/PoiManager", Set.of("findClosestWithType"),
+        "net/minecraft/world/entity/ai/village/poi/PoiManager", Set.of("findClosestWithType", "findAll"),
         "net/minecraft/util/Util", Set.of("nonCriticalIoPool", "getFilenameFormattedDateTime"));
     /** Flight Recorder can't be started: bmc has none. */
     static final String RECORDER = "net/minecraft/util/profiling/jfr/JfrProfiler";
@@ -111,6 +118,26 @@ public final class WatchAgent implements ClassFileTransformer {
         });
     }
 
+    /** Batches come in the order in which they are first met, not in that of a hash map whose keys hash by their address. */
+    static byte[] grouped(byte[] in) {
+        ClassFile cf = ClassFile.of();
+        return cf.transformClass(cf.parse(in), ClassTransform.transformingMethodBodies((b, e) -> {
+            if (e instanceof java.lang.classfile.instruction.InvokeInstruction i && i.name().equalsString("groupingBy")) b.invokestatic(WATCH, "grouping", i.typeSymbol());
+            else b.with(e);
+        }));
+    }
+
+    /** Failed tests keep the order in which they failed, for the same reason. */
+    static byte[] linked(byte[] in) {
+        ClassFile cf = ClassFile.of();
+        ClassDesc to = ClassDesc.of("java.util.LinkedHashSet");
+        return cf.transformClass(cf.parse(in), ClassTransform.transformingMethodBodies((b, e) -> {
+            if (e instanceof java.lang.classfile.instruction.NewObjectInstruction n && n.className().asInternalName().equals("java/util/HashSet")) b.new_(to);
+            else if (e instanceof java.lang.classfile.instruction.InvokeInstruction i && i.owner().asInternalName().equals("java/util/HashSet") && i.name().equalsString("<init>")) b.invokespecial(to, "<init>", i.typeSymbol());
+            else b.with(e);
+        }));
+    }
+
     static byte[] random(byte[] in) {
         ClassFile cf = ClassFile.of();
         return cf.transformClass(cf.parse(in), ClassTransform.transformingMethodBodies(
@@ -122,7 +149,7 @@ public final class WatchAgent implements ClassFileTransformer {
     }
 
     static boolean wanted(MethodModel m, Set<String> names) {
-        return names.contains(m.methodName().stringValue()) && (!m.flags().has(AccessFlag.STATIC) || m.methodName().stringValue().startsWith("spread") || m.methodName().stringValue().startsWith("setPlayerPos") || m.methodName().stringValue().startsWith("updateFrom") || m.methodName().stringValue().equals("getAdvancements") || m.methodName().stringValue().startsWith("lambda$applyModifier")) && m.code().isPresent() && (!m.flags().has(AccessFlag.SYNTHETIC) || m.methodName().stringValue().startsWith("lambda$applyModifier"));
+        return names.contains(m.methodName().stringValue()) && (!m.flags().has(AccessFlag.STATIC) || m.methodName().stringValue().startsWith("spread") || m.methodName().equalsString("clearSpaceForStructure") || m.methodName().stringValue().startsWith("setPlayerPos") || m.methodName().stringValue().startsWith("updateFrom") || m.methodName().stringValue().equals("getAdvancements") || m.methodName().stringValue().startsWith("lambda$applyModifier")) && m.code().isPresent() && (!m.flags().has(AccessFlag.SYNTHETIC) || m.methodName().stringValue().startsWith("lambda$applyModifier"));
     }
 
     static byte[] wrap(byte[] in, Set<String> names) {

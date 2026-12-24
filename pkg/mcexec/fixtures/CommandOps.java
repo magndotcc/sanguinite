@@ -76,6 +76,16 @@ public final class CommandOps {
                     try { net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE.getOrCreate(h, sets.byId(k)); }
                     catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { w.println("unfit\t" + k + " " + of.identifier() + "\t" + h.key().identifier()); }
             for (var h : rig.recipes.getRecipes()) if (h.value().isSpecial()) w.println("special\t" + h.id().identifier());
+            // Entity types: whether they may be there in peaceful, and whether they are mobs.
+            for (var t : BuiltInRegistries.ENTITY_TYPE)
+                w.println("kind\t" + BuiltInRegistries.ENTITY_TYPE.getKey(t) + "\t" + t.isAllowedInPeaceful() + "\t" + (net.minecraft.world.entity.ai.attributes.DefaultAttributes.hasSupplier(t)
+                    && !Set.of("player", "mannequin", "armor_stand").contains(BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath())));
+            // Game tests and their environments, as they are written.
+            var ops = rig.access.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE);
+            for (var h : rig.access.lookupOrThrow(Registries.TEST_INSTANCE).listElements().toList())
+                w.println("gametest\t" + h.key().identifier() + "\t" + Watch.nbt(net.minecraft.gametest.framework.GameTestInstance.DIRECT_CODEC.encodeStart(ops, h.value()).getOrThrow()));
+            for (var h : rig.access.lookupOrThrow(Registries.TEST_ENVIRONMENT).listElements().toList())
+                w.println("environment\t" + h.key().identifier() + "\t" + Watch.nbt(net.minecraft.gametest.framework.TestEnvironmentDefinition.DIRECT_CODEC.encodeStart(ops, h.value()).getOrThrow()));
             var english = net.minecraft.locale.Language.getInstance();
             // Every text of the server's language, for what is written down as plain text.
             try (var in = new java.io.InputStreamReader(net.minecraft.locale.Language.class.getResourceAsStream("/assets/minecraft/lang/en_us.json"), java.nio.charset.StandardCharsets.UTF_8)) {
@@ -165,6 +175,7 @@ public final class CommandOps {
                     case "rconops" -> rig.server.rconOps = on;
                     case "gear" -> rig.gear = on;
                     case "world" -> WorldRig.open = on;
+                    case "tests" -> rig.tests = on;
                     case "forced" -> rig.server.forced = GameType.byId(Integer.parseInt(w[2]));
                     default -> throw new IllegalArgumentException(line);
                 }
@@ -177,6 +188,25 @@ public final class CommandOps {
                 out.println("function\t" + p[1] + "\t" + Watch.esc(p[2]) + "\t" + (why == null ? "-" : Watch.esc(why)));
             }
             case "functiontag" -> { rig.functionTag(w[1], List.of(w).subList(2, w.length)); out.println(line); }
+            // testticks N: that many ticks of the game tests
+            case "testticks" -> {
+                for (int i = 0; i < Integer.parseInt(w[1]); i++) {
+                    rig.now += 50;
+                    out.println("testtick\t" + rig.now);
+                    Watch.start();
+                    WorldRig.tick();
+                    Watch.stop();
+                    out.println("end\t-");
+                }
+            }
+            // hit MODE: every test block of this kind is triggered, as by redstone
+            case "hit" -> {
+                for (var l : rig.levels) for (var t : l.tiles.values()) if (t instanceof net.minecraft.world.level.block.entity.TestBlockEntity b && b.getMode().getSerializedName().equals(w[1])) {
+                    b.trigger();
+                    out.println("hit\t" + rig.dim(l) + "\t" + Watch.pos(b.getBlockPos()));
+                }
+                tell();
+            }
             // time TICKS MILLIS: goes on, then runs what was scheduled
             case "time" -> {
                 rig.gameTime += Long.parseLong(w[1]);

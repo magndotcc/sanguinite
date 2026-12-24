@@ -116,6 +116,29 @@ const tests = {
     const u = await again(s); await unchanged(u); assert.equal((await u.stop()).code, 0)
   },
 
+  async entities_live_on_and_none_twice () {
+    const s = await open('save-mobs')
+    const count = async (t, what) => { const m = /count: (\d+)/i.exec(await t.say(`execute if entity ${what}`)); return m ? Number(m[1]) : 0 }
+    await s.say('forceload add 0 0 40 0'); await s.say('gamerule spawn_mobs false')
+    const summon = async (kind, x, tag, more = '') => assert.match(await s.say(`summon ${kind} ${x} -60 4.5 {Tags:["${tag}"]${more}}`), /Summoned/)
+    await summon('cow', 4.5, 'cow', ',NoAI:1b'); await summon('item', 5.5, 'item', ',Item:{id:"minecraft:diamond",count:3},PickupDelay:32767')
+    await summon('skeleton_horse', 9.5, 'horse', ',NoAI:1b,Passengers:[{id:"minecraft:skeleton",Tags:["rider"],NoAI:1b}]')
+    await summon('minecart', 12.5, 'cart'); await summon('armor_stand', 13.5, 'stand'); await summon('experience_orb', 14.5, 'orb', ',Value:7s')
+    const tags = ['cow', 'item', 'horse', 'rider', 'cart', 'stand', 'orb']
+    const all = async t => { for (const tag of tags) assert.equal(await count(t, `@e[tag=${tag}]`), 1, tag) }
+    await all(s); await s.say('save-all flush')
+    // Over the border of its chunk, and killed after the next save.
+    await s.say('tp @e[tag=cow] 36.5 -60 4.5'); await s.say('save-all flush'); await s.stop('SIGKILL')
+    let t = await again(s); await until_(async () => await count(t, '@e[tag=cow]') > 0, 5000, 'the cow'); await sleep(300); await all(t)
+    assert.match(await t.say('execute if entity @e[tag=cow,x=36,y=-61,z=4,dx=1,dy=3,dz=1]'), /passed/)
+    // Away with their chunks, and back.
+    await t.say('forceload remove all'); await until_(async () => await count(t, '@e[tag=cow]') === 0, 9000, 'the chunks to go')
+    await t.say('forceload add 0 0 40 0'); await until_(async () => await count(t, '@e[tag=cow]') > 0, 5000, 'the cow again'); await sleep(300); await all(t)
+    await t.say('kill @e[tag=stand]'); assert.equal((await t.stop()).code, 0)
+    t = await again(t); await until_(async () => await count(t, '@e[tag=cow]') > 0, 5000, 'the cow'); await sleep(300)
+    assert.equal(await count(t, '@e[tag=stand]'), 0); tags.splice(tags.indexOf('stand'), 1); await all(t); assert.equal((await t.stop()).code, 0)
+  },
+
   async an_unfinished_conversion_is_refused () {
     const s = await open('save-marker'); assert.equal((await s.stop()).code, 0)
     const mark = path.join(s.dir, 'world', 'mcstore-converting'); fs.writeFileSync(mark, '')

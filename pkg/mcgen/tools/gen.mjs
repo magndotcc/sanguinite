@@ -23,7 +23,7 @@ const REGISTRIES = [
   'dimension_type',
   'worldgen/biome', 'worldgen/block_state_provider', 'worldgen/carver', 'worldgen/density_function', 'worldgen/feature',
   'worldgen/material_condition', 'worldgen/material_rule', 'worldgen/multi_noise_biome_source_parameter_list', 'worldgen/noise',
-  'worldgen/noise_settings', 'worldgen/placed_feature', 'worldgen/processor_list', 'worldgen/world_preset', 'tags/block', 'tags/fluid', 'tags/worldgen/biome', 'tags/worldgen/feature',
+  'worldgen/noise_settings', 'worldgen/placed_feature', 'worldgen/processor_list', 'worldgen/structure', 'worldgen/structure_set', 'worldgen/template_pool', 'worldgen/world_preset', 'tags/block', 'tags/fluid', 'tags/worldgen/biome', 'tags/worldgen/feature',
 ];
 
 /** JSON without its white space. Numbers keep their text, which vanilla reads floats from. */

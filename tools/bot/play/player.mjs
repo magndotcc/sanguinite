@@ -97,6 +97,7 @@ export class Player extends Bot {
     this.healths = []
     this.xp = null
     this.effects = new Map()
+    this.clocks = new Map() // ticks by the clock's number; most packets name none
     this.texts = []
     this.broken = [] // packets that could not be read
     this.riding = null
@@ -189,11 +190,18 @@ export class Player extends Bot {
         }
         break
       }
-      case 'entity_position_sync': case 'teleport_entity': {
-        const d = name === 'teleport_entity' ? P.decodeTeleportEntity(payload) : P.decodeEntityPositionSync(payload), e = this.entities.get(d.entityId)
-        if (e && d.x !== undefined) { e.x = d.x; e.y = d.y; e.z = d.z }
+      case 'entity_position_sync': {
+        const e = this.entities.get(r.varint()), kind = r.varint()
+        let at
+        // A path of steps ends where its last step does.
+        if (kind === 0) at = [r.f64(), r.f64(), r.f64()]
+        else { for (let n = r.count(1000); n > 0; n--) { at = [r.f64(), r.f64(), r.f64()]; r.varint() } r.bool() }
+        r.f32(); r.f32(); r.f32(); r.bool()
+        if (r.left()) throw new ProtoError(`${r.left()} bytes too many`)
+        if (e) [e.x, e.y, e.z] = at
         break
       }
+      case 'teleport_entity': { const d = P.decodeTeleportEntity(payload), e = this.entities.get(d.entityId); if (e) { e.x = d.x; e.y = d.y; e.z = d.z } break }
       case 'set_entity_data': {
         const id = r.varint(), e = id === this.playLogin?.playerId ? (this.self ??= { data: {} }) : this.entities.get(id)
         for (let at = r.u8(); at !== 255; at = r.u8()) { const v = readEntityValue(r); if (e) e.data[at] = v }
@@ -227,6 +235,7 @@ export class Player extends Bot {
       case 'container_set_data': { const id = r.varint(), key = r.i16(), v = r.i16(); if (this.window?.id === id) this.window.data[key] = v; break }
       case 'set_player_inventory': { const cell = r.varint(); this.cells[cell] = readStack(r); break }
       case 'set_cursor_item': this.cursor = readStack(r); break
+      case 'set_time': for (const c of P.decodeSetTime(payload).clocks) this.clocks.set(c.clock, Number(c.totalTicks)); break
       case 'set_held_slot': this.held = r.varint(); break
       case 'open_screen': { const id = r.varint(), type = ids.menuName(r.varint()); this.window = { id, type, title: componentText(readNbt(r)), own: [], data: {}, size: null }; break }
       case 'container_close': this.window = null; break

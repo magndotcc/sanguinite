@@ -23,7 +23,7 @@ PORT = os.environ.get("PORT", "25871")
 VIA = str(int(PORT) + 1)
 # Numbers of 26.4.1, from vanilla's registries report.
 ITEM = dict(stone=1, oak_planks=75, gold_block=140, oak_button=881, oak_boat=998, flint_and_steel=1028, apple=1030, coal=1033, diamond=1035,
-            raw_iron=1040, iron_ingot=1041, iron_sword=1068, diamond_shovel=1074, bread=1090)
+            raw_iron=1040, iron_ingot=1041, iron_sword=1068, diamond_shovel=1074, bread=1090, cookie=1260)
 ENTITY = dict(item=74, oak_boat=92, zombie=156, player=161)
 MENU = dict(chest=2, crafting=13, furnace=15)
 SLEEPING, DEATH = 2, 3
@@ -467,17 +467,31 @@ def fall():
     give("diamond", 5)
     mark = poll()
     tp(10.5, 191, 5.5, settle=0)
-    died = wait(mark, "died", 6, who=me())
+    died = wait(mark, "died", 6)
     if not check("40 blocks kill", died, f"no death; health sent: {[f['health'] for f in since(mark, 'health')][:4] or 'never'}"):
         return
     check("health 0 is sent", any(f["health"] <= 0 for f in since(mark, "health")))
-    check("death message", wait_log(f"{N} fell from a high place", 1) or f"{N} hit the ground too hard" in log(), died["text"])
+    check("the death names the client's own number", died["who"] == me(), f"the client is {me()}, player_combat_kill says {died['who']}")
+    check("death message", died["text"].startswith("death.fell.accident.generic"), died["text"])
+    check("the console tells of the death", wait_log(f"{N} fell from a high place", 1), "nothing in the server's log")
+    check("the items are dropped", wait(mark, "add", 1, type=ENTITY["item"]), "no item entity was sent")
     play("wait 1.5; shot 20-death")
-    told("items lie where the player died", "entity @e[type=item,x=10,y=151,z=5,distance=..6]")
+    told("the server's selectors find those items", "entity @e[type=item,x=10,y=151,z=5,distance=..6]")
     respawn()
     con("kill @e[type=item]")
     n = server_has("diamond", move=True)
     check("inventory is empty", not inventory() and not n, f"client told of {inventory()}, server has {n} diamonds")
+    same_number("after a respawn")
+
+
+def same_number(when):
+    """The client keeps the entity number of its first login for good, so the server has to as well."""
+    con(f"gamemode survival {N}")
+    tp(10.5, 151, 5.5)
+    mark = poll()
+    tp(10.5, 157, 5.5, settle=1.8)
+    hurt = since(mark, "hurt")
+    check(f"the player's entity number stays, {when}", hurt and hurt[0]["id"] == me(), f"the client is {me()}, damage came for {[h['id'] for h in hurt]}")
 
 
 def respawn():
@@ -525,27 +539,31 @@ def eat():
     tp(10.5, 151, 5.5, 0, 0)
     mark = poll()
     con(f"effect give {N} hunger 3 255 true")
+    food, gives, fills = "bread", 5, 6
     if not wait(mark, "health", 4, lambda f: f["food"] <= 14):
-        con(f"effect clear {N}")
-        raise Missing("the hunger effect does not lower the food bar, so there is nothing to eat for")
+        # No hunger effect: healing makes hungry too, down to 17, where a cookie fits.
+        missing("hunger effect", "`effect give NAME hunger` does not lower the food bar")
+        food, gives, fills = "cookie", 2, 0.4
+        tp(10.5, 168, 5.5, settle=0)
+        check("healing makes hungry", wait(mark, "health", 40, lambda f: f["food"] == 17), f"last sent: {last('health')}")
     con(f"effect clear {N}")
     time.sleep(1.2)
-    give("bread", 3)
-    hold("bread")
-    loaves = have("bread")
+    give(food, 3)
+    hold(food)
+    had = have(food)
     before = last("health")
-    if not before["food"] <= 15:
+    if not before["food"] <= 17:
         raise Broken(f"food is {before['food']}")
     mark = poll()
     play("hold right; wait 1.2; release right; wait 0.4")
-    check("stopping early eats nothing", have("bread") == loaves and not [f for f in since(mark, "health") if f["food"] > before["food"]])
+    check("stopping early eats nothing", have(food) == had and not [f for f in since(mark, "health") if f["food"] > before["food"]])
     before, mark = last("health"), poll()
     play("hold right; wait 1.9; shot 21-eating; release right; wait 0.6")
     check("the client uses the item", since(mark, "use_item"), "no use_item was sent")
     fed = [f for f in since(mark, "health") if f["food"] > before["food"]]
-    check("bread gives 5 food", fed and fed[0]["food"] == before["food"] + 5, f"from {before['food']} to {fed[0]['food'] if fed else 'the same'}")
-    check("bread gives 6 saturation", fed and abs(fed[0]["saturation"] - min(before["saturation"] + 6, fed[0]["food"])) < 0.6, f"{before} -> {fed[:1]}")
-    check("one bread is gone", have("bread") == loaves - 1, f"the client was told of {have('bread')}")
+    check(f"{food} gives {gives} food", fed and fed[0]["food"] == before["food"] + gives, f"from {before['food']} to {fed[0]['food'] if fed else 'the same'}")
+    check(f"{food} gives {fills} saturation", fed and abs(fed[0]["saturation"] - min(before["saturation"] + fills, fed[0]["food"])) < 0.1, f"{before} -> {fed[:1]}")
+    check("one is gone", have(food) == had - 1, f"the client was told of {have(food)}, before {had}")
 
 
 def fight():
@@ -766,6 +784,7 @@ def portals():
     con(f"execute in minecraft:overworld run tp {N} 8.5 151 12.5")
     check("back in the overworld", wait(mark, "respawn", 6, lambda f: f["dim"].endswith("overworld")))
     time.sleep(3)
+    same_number("after changing dimension")
 
 
 def restart():
@@ -796,7 +815,7 @@ def restart():
     p = wait(mark, "put", 5)
     check("same place", p and math.dist((p["x"], p["y"], p["z"]), (17.5, 151, 17.5)) < 0.6, f"put at {p and [round(p[c], 1) for c in 'xyz']}")
     check("same items", kept and inventory() == kept, f"before {kept}, after {inventory()}")
-    if xp:
+    if check("experience set is shown", xp, "no set_experience with level 5 came before the restart"):
         check("same experience", wait(mark, "xp", 2, level=5), f"{last('xp')}")
     if health:
         h = wait(mark, "health", 2)
@@ -807,6 +826,22 @@ def restart():
     t = wait(mark, "time", 3)
     check("the time went on", t and day and t["game"] >= day["game"], f"{day and day['game']} -> {t and t['game']}")
     told("still in survival", f"entity @a[name={N},gamemode=survival]")
+
+
+def home():
+    """A scene starts alive and on the platform, whatever the one before left behind."""
+    poll()
+    life = [f["k"] for f in facts if f["k"] in ("died", "respawn", "join")]
+    if life[-1] == "died":
+        play("tap esc; wait 0.3; at 640 344; click; wait 2")
+        if [f["k"] for f in facts[:poll()] if f["k"] in ("died", "respawn", "join")][-1] == "died":
+            raise SystemExit("the player is dead and the respawn button does nothing")
+    con(f"gamemode survival {N}")
+    p = last("at") or last("put")
+    if math.dist((p["x"], p["z"]), (10, 10)) > 60 or p["y"] < 100:
+        con(f"gamemode spectator {N}")
+        tp(8.5, 151, 12.5, settle=5)
+        con(f"gamemode survival {N}")
 
 
 TOUR = [walk, dig, menus, chat, items, redstone, furnace, two, portals]
@@ -839,6 +874,7 @@ def main():
         for name in wanted:
             print(f"-- {name}", flush=True)
             try:
+                home()
                 SCENES[name]()
             except Missing as e:
                 missing(name, e)

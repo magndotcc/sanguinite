@@ -1,0 +1,376 @@
+// What the ender dragon does (`DragonPhaseInstance` and all its kinds).
+namespace mcobject
+
+/// `EnderDragonPhase`, by id.
+pub const PHASE_HOLDING: i32 = 0
+pub const PHASE_STRAFE: i32 = 1
+pub const PHASE_LANDING_APPROACH: i32 = 2
+pub const PHASE_LANDING: i32 = 3
+pub const PHASE_TAKEOFF: i32 = 4
+pub const PHASE_FLAMING: i32 = 5
+pub const PHASE_SCANNING: i32 = 6
+pub const PHASE_ATTACKING: i32 = 7
+pub const PHASE_CHARGING: i32 = 8
+pub const PHASE_DYING: i32 = 9
+pub const PHASE_HOVER: i32 = 10
+
+pub fn phase_of(es: mcentity.Entities, i: u64) -> i32 { es.cold[i].data.int(PHASE_FIELD) }
+
+/// Whether it sits on the portal; a hovering dragon counts as sitting, but is not proof against arrows (`sits`).
+fn perches(phase: i32) -> bool { phase >= PHASE_FLAMING && phase <= PHASE_ATTACKING }
+/// `isSitting`.
+fn sits(phase: i32) -> bool { perches(phase) || phase == PHASE_HOVER }
+
+fn fly_speed(phase: i32) -> f32 {
+    if phase == PHASE_LANDING { 1.5f32 } else if phase == PHASE_CHARGING || phase == PHASE_DYING { 3.0f32 } else if phase == PHASE_HOVER { 1.0f32 } else { 0.6f32 }
+}
+
+fn turn_speed(es: mcentity.Entities, i: u64, phase: i32) -> f32 {
+    let speed = motion_of(es, i).flat_len().to_f32() + 1.0f32
+    let most = if speed < 40.0f32 { speed } else { 40.0f32 }
+    if phase == PHASE_LANDING { most / speed } else { 0.7f32 / most / speed }
+}
+
+/// `EnderDragonPhaseManager.setPhase`.
+pub fn set_phase<W: Host>(mut es: mcentity.Entities, mut w: W, i: u64, to: i32) {
+    let old = phase_of(es, i)
+    if old == to { return }
+    let d = dragon_of(w, es, i)
+    if old == PHASE_FLAMING && d.flame != mcentity.NO_HANDLE {
+        if es.slot(d.flame) is .Some(j) { mcentity.discard(mut es, j, mcentity.REMOVED_DISCARDED) }
+        d.flame = mcentity.NO_HANDLE
+    }
+    let _ = es.cold[i].data.set_int(PHASE_FIELD, to)
+    d.old_target = d.target
+    d.target = .None
+    d.on_way = false
+    d.ticks = 0
+    d.charge = 0
+    d.prey = mcentity.NO_HANDLE
+    d.first_tick = true
+    if to == PHASE_FLAMING { d.flames += 1 }
+    set_dragon(mut w, es, i, d)
+}
+
+/// `doServerTick` of the phase.
+fn tick_phase<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, phase: i32) {
+    match phase {
+        PHASE_HOLDING => { if wants_place(es, w, i) { holds_pattern(mut es, mut w, env, i) } }
+        PHASE_STRAFE => tick_strafe(mut es, mut w, mut env, i),
+        PHASE_LANDING_APPROACH => { if wants_place(es, w, i) { approaches(mut es, mut w, env, i) } }
+        PHASE_LANDING => lands(mut es, mut w, i),
+        PHASE_TAKEOFF => takes_off(mut es, mut w, env, i),
+        PHASE_FLAMING => breathes_fire(mut es, mut w, mut env, i),
+        PHASE_SCANNING => looks_around(mut es, mut w, env, i),
+        PHASE_ATTACKING => {
+            let d = dragon_of(w, es, i)
+            d.ticks += 1
+            set_dragon(mut w, es, i, d)
+            if d.ticks > 40 { set_phase(mut es, mut w, i, PHASE_FLAMING) }
+        }
+        PHASE_CHARGING => {
+            let d = dragon_of(w, es, i)
+            if d.target is .None {
+                set_phase(mut es, mut w, i, PHASE_HOLDING)
+                return
+            }
+            let over = d.ticks >= 10
+            if d.ticks > 0 { d.ticks += 1 }
+            if !over && wants_place(es, w, i) { d.ticks += 1 }
+            set_dragon(mut w, es, i, d)
+            if over { set_phase(mut es, mut w, i, PHASE_HOLDING) }
+        }
+        PHASE_DYING => {
+            let d = dragon_of(w, es, i)
+            if d.target is .None {
+                let p = d.origin
+                d.target = .Some(v3(p.0.to_f64() + 0.5, top_y(w, mcentity.HEIGHTMAP_MOTION_BLOCKING, p.0, p.2).to_f64(), p.2.to_f64() + 0.5))
+                set_dragon(mut w, es, i, d)
+            }
+            mcentity.set_health(mut es, i, if wants_place(es, w, i) { 0.0f32 } else { 1.0f32 })
+        }
+        PHASE_HOVER => {
+            let d = dragon_of(w, es, i)
+            if d.target is .None {
+                d.target = .Some(place_of(es, i))
+                set_dragon(mut w, es, i, d)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether it is there, lost, or stopped: within 10 blocks, beyond 150, or against something.
+fn wants_place<W: Host>(es: mcentity.Entities, w: W, i: u64) -> bool { reached(es, w, i) || es.hot[i].horizontal_collision || es.hot[i].vertical_collision }
+
+fn reached<W: Host>(es: mcentity.Entities, w: W, i: u64) -> bool {
+    let to = dragon_of(w, es, i).target ?? return true
+    let far = to.far_sqr(place_of(es, i))
+    far < 100.0 || far > 22500.0
+}
+
+/// The lowest free block over the podium, where the egg would lie.
+fn egg_place<W: mcentity.World + Host>(w: W, es: mcentity.Entities, i: u64) -> (i32, i32, i32) {
+    let p = dragon_of(w, es, i).origin
+    (p.0, top_y(w, mcentity.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, p.0, p.2), p.2)
+}
+
+/// `distToCenterSqr`.
+fn from_middle(b: (i32, i32, i32), p: V3) -> f64 { p.far_sqr(v3(b.0.to_f64() + 0.5, b.1.to_f64() + 0.5, b.2.to_f64() + 0.5)) }
+
+/// `DragonHoldingPatternPhase.findNewTarget`.
+fn holds_pattern<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64) {
+    if way_done(w, es, i) {
+        let egg = egg_place(w, es, i)
+        let crystals = crystals_left(w, es, i).0
+        if es.hot[i].random.below(crystals + 3) == 0 {
+            set_phase(mut es, mut w, i, PHASE_LANDING_APPROACH)
+            return
+        }
+        if nearest_to(mut es, w, env, i, v3(egg.0.to_f64(), egg.1.to_f64(), egg.2.to_f64()), -1.0, false, false) is .Some(j) {
+            let far = from_middle(egg, place_of(es, j)) / 512.0
+            if es.hot[i].random.below((far + 2.0).to_i32()) == 0 || es.hot[i].random.below(crystals + 2) == 0 {
+                set_phase(mut es, mut w, i, PHASE_STRAFE)
+                strafe_at(mut es, mut w, env, i, j)
+                return
+            }
+        }
+    }
+    if next_place(w, es, i).is_none() {
+        let (crystals, fight) = crystals_left(w, es, i)
+        let d = dragon_of(w, es, i)
+        fly_round(mut es, mut w, env, i, d.clockwise, false, fight && crystals >= 0)
+    }
+    go_on(mut es, mut w, i)
+}
+
+/// The next stretch of its rounds: mostly to the node beside, at times across, and then the other way round. `outer` is the
+/// ring of twelve, which it leaves to those that guard crystals.
+fn fly_round<W: mcentity.World + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64, clockwise: bool, strafing: bool, outer: bool) {
+    let start = node_near_it(mut w, es, env, i)
+    let to = start
+    let right = clockwise
+    if es.hot[i].random.below(8) == 0 {
+        right = !right
+        to += 6
+        let d = dragon_of(w, es, i)
+        if strafing { d.strafes_clockwise = right } else { d.clockwise = right }
+        set_dragon(mut w, es, i, d)
+    }
+    if right { to += 1 } else { to -= 1 }
+    take_way(mut w, es, i, start, on_ring(to, outer), .None, true)
+}
+
+fn on_ring(node: i32, outer: bool) -> i32 {
+    if !outer { return (node - 12 & 7) + 12 }
+    let n = node % 12
+    if n < 0 { n + 12 } else { n }
+}
+
+/// `strafePlayer`, once a crystal is gone.
+fn strafe<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64, j: u64) {
+    set_phase(mut es, mut w, i, PHASE_STRAFE)
+    strafe_at(mut es, mut w, env, i, j)
+}
+
+/// `DragonStrafePlayerPhase.setTarget`.
+fn strafe_at<W: mcentity.World + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64, j: u64) {
+    let d = dragon_of(w, es, i)
+    d.prey = es.at(j)
+    set_dragon(mut w, es, i, d)
+    let start = node_near_it(mut w, es, env, i)
+    let end = node_near(w, es, i, place_of(es, j))
+    let (x, _, z) = mcentity.block_pos(es, j)
+    let flat = v3(x.to_f64() - es.hot[i].x, 0.0, z.to_f64() - es.hot[i].z).flat_len()
+    take_way(mut w, es, i, start, end, .Some((x, mcphys.floor(es.hot[j].y + above_prey(flat)), z)), true)
+    go_on(mut es, mut w, i)
+}
+
+fn above_prey(flat: f64) -> f64 { mcphys.java_min_f64(0.4000000059604645 + flat / 80.0 - 1.0, 10.0) }
+
+/// Where it looks along the ground.
+fn heading_of(es: mcentity.Entities, env: mcentity.Env, i: u64) -> V3 {
+    let a = es.hot[i].y_rot * DEG
+    v3(sin_f(env, a).to_f64(), 0.0, -cos_f(env, a).to_f64()).unit()
+}
+
+/// How far somebody is from straight ahead, in degrees and half of one.
+fn off_ahead(es: mcentity.Entities, env: mcentity.Env, i: u64, to: V3) -> f32 {
+    let aim = v3(to.x - es.hot[i].x, 0.0, to.z - es.hot[i].z).unit()
+    let dot = heading_of(es, env, i).dot(aim).to_f32().to_f64()
+    if dot > 1.0 || dot < -1.0 { return f32.NAN }
+    (std.f64.acos(dot) * 57.2957763671875).to_f32() + 0.5f32
+}
+
+fn tick_strafe<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let d = dragon_of(w, es, i)
+    if d.prey == mcentity.NO_HANDLE {
+        set_phase(mut es, mut w, i, PHASE_HOLDING)
+        return
+    }
+    // It keeps after one who died or left, where they were last.
+    let there = es.slot(d.prey)
+    if there is .Some(j) {
+        d.prey_at = place_of(es, j)
+        d.prey_eyes = mcentity.eye_y(es, j)
+        d.prey_middle = es.hot[j].y + es.hot[j].height.to_f64() * 0.5
+    }
+    let prey = d.prey_at
+    if way_done(w, es, i) { d.target = .Some(v3(prey.x, prey.y + above_prey(prey.minus(place_of(es, i)).flat_len()), prey.z)) }
+    set_dragon(mut w, es, i, d)
+    if reached(es, w, i) {
+        if next_place(w, es, i).is_none() { fly_round(mut es, mut w, env, i, d.strafes_clockwise, true, crystals_left(w, es, i).0 > 0) }
+        go_on(mut es, mut w, i)
+    }
+    d = dragon_of(w, es, i)
+    if prey.far_sqr(place_of(es, i)) < 4096.0 && (if there is .Some(j) { mcentity.line_of_sight(es, w, env, i, j) } else { sees_place(es, w, env, i, v3(prey.x, d.prey_eyes, prey.z)) }) {
+        d.charge += 1
+        set_dragon(mut w, es, i, d)
+        let off = off_ahead(es, env, i, prey)
+        if d.charge >= 5 && off >= 0.0f32 && off < 10.0f32 { shoots_fireball(mut es, mut w, mut env, i, v3(prey.x, d.prey_middle, prey.z)) }
+    } else if d.charge > 0 {
+        d.charge -= 1
+        set_dragon(mut w, es, i, d)
+    }
+}
+
+/// `hasLineOfSight` to the eyes of one who is gone.
+fn sees_place<W: mcentity.World + mcphys.BlockAccess>(es: mcentity.Entities, w: W, env: mcentity.Env, i: u64, to: V3) -> bool {
+    let from = v3(es.hot[i].x, mcentity.eye_y(es, i), es.hot[i].z)
+    if to.far(from) > 128.0 { return false }
+    mcphys.clip_collider_misses(env.table.states.shapes, w, mcentity.mover_of(es, i), mcphys.Vec3 { x: from.x, y: from.y, z: from.z }, mcphys.Vec3 { x: to.x, y: to.y, z: to.z })
+}
+
+fn shoots_fireball<W: mcentity.World + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, at: V3) {
+    let view = mcentity.view_of(env, es.hot[i].x_rot, es.cold[i].living.y_head)
+    let head = part_at(es, i, PART_HEAD)
+    let from = v3(head.x - view.0, head.y + 0.5 + 0.5, head.z - view.2)
+    let way = at.minus(from).unit()
+    if !es.hot[i].silent {
+        let (x, y, z) = mcentity.block_pos(es, i)
+        mcentity.World.emit(mut w, .LevelEvent { event: 1017, x: x, y: y, z: z, data: 0 })
+    }
+    let h = mcentity.launch(mut es, mut env, mcentity.TYPE_DRAGON_FIREBALL, i, mcphys.Vec3 { x: way.x, y: way.y, z: way.z })
+    if es.slot(h) is .Some(f) {
+        put(mut es, f, from)
+        es.hot[f].y_rot = 0.0f32
+        es.hot[f].x_rot = 0.0f32
+    }
+    set_phase(mut es, mut w, i, PHASE_HOLDING)
+}
+
+/// `DragonLandingApproachPhase.findNewTarget`.
+fn approaches<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64) {
+    if next_place(w, es, i).is_none() {
+        let start = node_near_it(mut w, es, env, i)
+        let egg = egg_place(w, es, i)
+        let to = v3(40.0, egg.1.to_f64(), 0.0)
+        if nearest_to(mut es, w, env, i, v3(egg.0.to_f64(), egg.1.to_f64(), egg.2.to_f64()), -1.0, false, false) is .Some(j) {
+            let aim = v3(es.hot[j].x, 0.0, es.hot[j].z).unit()
+            to = v3(-aim.x * 40.0, 105.0, -aim.z * 40.0)
+        }
+        take_way(mut w, es, i, start, node_near(w, es, i, to), .Some(egg), true)
+    }
+    go_on(mut es, mut w, i)
+    if way_done(w, es, i) { set_phase(mut es, mut w, i, PHASE_LANDING) }
+}
+
+fn lands<W: mcentity.World + Host>(mut es: mcentity.Entities, mut w: W, i: u64) {
+    let d = dragon_of(w, es, i)
+    if d.target is .None {
+        let egg = egg_place(w, es, i)
+        d.target = .Some(v3(egg.0.to_f64() + 0.5, egg.1.to_f64(), egg.2.to_f64() + 0.5))
+        set_dragon(mut w, es, i, d)
+    }
+    let to = d.target ?? return
+    if to.far_sqr(place_of(es, i)) < 1.0 {
+        d.flames = 0
+        set_dragon(mut w, es, i, d)
+        set_phase(mut es, mut w, i, PHASE_SCANNING)
+    }
+}
+
+fn takes_off<W: mcentity.World + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64) {
+    let d = dragon_of(w, es, i)
+    let egg = egg_place(w, es, i)
+    if !d.first_tick && d.on_way {
+        if !(from_middle(egg, place_of(es, i)) < 100.0) { set_phase(mut es, mut w, i, PHASE_HOLDING) }
+        return
+    }
+    d.first_tick = false
+    set_dragon(mut w, es, i, d)
+    let start = node_near_it(mut w, es, env, i)
+    // `getHeadLookVector`.
+    let far = from_middle(egg, place_of(es, i)).sqrt().to_f32() / 4.0f32
+    let tilt = 6.0f32 / (if far > 1.0f32 { far } else { 1.0f32 })
+    let look = mcentity.view_of(env, -tilt * 1.5f32 * 5.0f32, es.cold[i].living.y_head)
+    let to = node_near(w, es, i, v3(-look.0 * 40.0, 105.0, -look.2 * 40.0))
+    take_way(mut w, es, i, start, on_ring(to, crystals_left(w, es, i).0 > 0), .None, true)
+    go_on(mut es, mut w, i)
+}
+
+fn breathes_fire<W: mcentity.World + Host>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64) {
+    let d = dragon_of(w, es, i)
+    d.ticks += 1
+    set_dragon(mut w, es, i, d)
+    if d.ticks >= 200 {
+        set_phase(mut es, mut w, i, if d.flames >= 4 { PHASE_TAKEOFF } else { PHASE_SCANNING })
+        return
+    }
+    if d.ticks != 10 { return }
+    let head = part_at(es, i, PART_HEAD)
+    let look = v3(head.x - es.hot[i].x, 0.0, head.z - es.hot[i].z).unit()
+    let x = head.x + look.x * 5.0 / 2.0
+    let z = head.z + look.z * 5.0 / 2.0
+    let start = head.y + 0.5
+    let y = start
+    while env.table.has(mcentity.World.state(w, mcphys.floor(x), mcphys.floor(y), mcphys.floor(z)), mcentity.STATE_AIR) {
+        y -= 1.0
+        if y < 0.0 {
+            y = start
+            break
+        }
+    }
+    let h = mcentity.spawn_new(mut es, mut env, mcentity.TYPE_AREA_EFFECT_CLOUD, x, (mcphys.floor(y) + 1).to_f64(), z)
+    let c = es.slot(h) ?? return
+    es.cold[c].simple.owner = es.at(i)
+    es.cold[c].simple.breath = true
+    es.cold[c].simple.tip = .Some(mcentity.Effect { id: mcentity.EFFECT_INSTANT_DAMAGE, duration: 0 })
+    es.cold[c].simple.scale = 0.25f32
+    es.cold[c].simple.time = 200
+    mcentity.set_cloud_radius(mut es, c, 5.0f32)
+    d.flame = h
+    set_dragon(mut w, es, i, d)
+}
+
+fn looks_around<W: mcentity.World + mcphys.BlockAccess + Host>(mut es: mcentity.Entities, mut w: W, env: mcentity.Env, i: u64) {
+    let d = dragon_of(w, es, i)
+    d.ticks += 1
+    set_dragon(mut w, es, i, d)
+    if nearest_to(mut es, w, env, i, place_of(es, i), 20.0, true, true) is .Some(j) {
+        if d.ticks > 25 {
+            set_phase(mut es, mut w, i, PHASE_ATTACKING)
+            return
+        }
+        let off = off_ahead(es, env, i, place_of(es, j))
+        if !(off < 0.0f32 || off > 10.0f32) { return }
+        let head = part_at(es, i, PART_HEAD)
+        let (x, z) = (es.hot[j].x - head.x, es.hot[j].z - head.z)
+        let by = clampd(mcphys.wrap_degrees_f64(180.0 - mcentity.atan2(x, z) * 57.2957763671875 - es.hot[i].y_rot.to_f64()), -100.0, 100.0)
+        let far = (x * x + z * z).sqrt().to_f32() + 1.0f32
+        d.turn *= 0.8f32
+        d.turn += by.to_f32() * (0.7f32 / (if far > 40.0f32 { 40.0f32 } else { far }) / far)
+        set_dragon(mut w, es, i, d)
+        es.hot[i].y_rot += d.turn
+        return
+    }
+    if d.ticks < 100 { return }
+    let found = nearest_to(mut es, w, env, i, place_of(es, i), 150.0, true, false)
+    set_phase(mut es, mut w, i, PHASE_TAKEOFF)
+    if found is .Some(j) {
+        set_phase(mut es, mut w, i, PHASE_CHARGING)
+        d = dragon_of(w, es, i)
+        d.target = .Some(place_of(es, j))
+        set_dragon(mut w, es, i, d)
+    }
+}

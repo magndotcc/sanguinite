@@ -10,7 +10,7 @@ The exit code is 0 only when every check is ok. Without SCENE the basic tour run
 in DIR/shots, for looking into a failure. BOT is the folder of our bot (default ../bot), KEEP=1 leaves everything running,
 and a later call plays on with what still runs.
 """
-import json, math, os, re, subprocess, sys, time
+import bisect, functools, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -127,6 +127,9 @@ def told(name, condition, context="", seconds=0.0, note=""):
 facts, facts_at = [], 0
 
 
+kinds = {}  # kind: (places in facts, those facts), since a long session has hundreds of thousands
+
+
 def poll():
     global facts_at
     with open(f"{RUN}/facts.jsonl", "rb") as f:
@@ -134,13 +137,19 @@ def poll():
         data = f.read()
     whole = data[:data.rfind(b"\n") + 1]
     facts_at += len(whole)
-    facts.extend(json.loads(x) for x in whole.splitlines())
+    for x in whole.splitlines():
+        f = json.loads(x)
+        kinds.setdefault(f["k"], ([], []))
+        kinds[f["k"]][0].append(len(facts))
+        kinds[f["k"]][1].append(f)
+        facts.append(f)
     return len(facts)
 
 
 def since(mark, kind, **want):
     poll()
-    return [f for f in facts[mark:] if f["k"] == kind and all(f.get(k) == v for k, v in want.items())]
+    at, found = kinds.get(kind, ((), ()))
+    return [f for f in found[bisect.bisect_left(at, mark):] if all(f.get(k) == v for k, v in want.items())]
 
 
 def wait(mark, kind, seconds, test=lambda f: True, **want):
@@ -166,8 +175,15 @@ def me():
 
 def mine():
     """Every number the server has used for the player. It ought to be one, see same_number."""
-    now = [f["id"] for f in since(0, "hurt") if f.get("type") is None and f["id"] >= me()]
-    return {me()} | {f["who"] for f in since(0, "died")} | set(now)
+    poll()
+    return players(*(len(kinds.get(k, ((), ()))[0]) for k in ("join", "hurt", "died")))
+
+
+@functools.lru_cache(1)
+def players(*_):  # worked out again when one of these kinds has grown
+    self = me()
+    now = [f["id"] for f in since(0, "hurt") if f.get("type") is None and f["id"] >= self]
+    return {self} | {f["who"] for f in since(0, "died")} | set(now)
 
 
 def inventory():
@@ -425,6 +441,7 @@ def with_second():
                               stderr=subprocess.STDOUT, text=True)
     if not need("second player joins", wait_log("Second joined the game", 15), "see run/second.log"):
         raise Broken
+    con("op Second")  # else the protection of the spawn point, 16 blocks about it, refuses their clicks
 
 
 def bot(line):

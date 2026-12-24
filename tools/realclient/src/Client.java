@@ -166,7 +166,7 @@ final class Client {
   int opLevel;
   RootCommandNode<Object> commands;
   private AdvancementTree advancements = new AdvancementTree();
-  private final Set<Integer> recipeIds = new HashSet<>();
+  final Set<Integer> recipeIds = new HashSet<>();
   final Map<UUID, String> players = new HashMap<>();
   final Map<UUID, RemoteChatSession> chatSessions = new HashMap<>();
   private final Map<UUID, SignedMessageValidator> validators = new HashMap<>();
@@ -181,6 +181,12 @@ final class Client {
   final Map<String, Integer> received = new HashMap<>();
   int reconfigured;
   int respawns;
+  /** The bytes of the packet at hand. */
+  private byte[] nowRaw;
+  /** Kinds of entities that were ever added. */
+  final Set<EntityType<?>> shown = new HashSet<>();
+  /** Entities of the level that was left: vanilla takes them away after the packet that brings the client to the new one. */
+  private final Set<Integer> leftBehind = new HashSet<>();
 
   Client(String name, Report report) {
     this.name = name;
@@ -439,6 +445,7 @@ final class Client {
   /** Writes the packet again with vanilla's codec: the same bytes, or the same in another order where vanilla uses hash maps. */
   private void again(byte[] raw, Packet<?> p, Report.Seen seen) {
     byte[] mine;
+    nowRaw = raw;
     try {
       ByteBuf b = Unpooled.buffer(raw.length);
       encode(in, b, p);
@@ -459,8 +466,36 @@ final class Client {
       seen.reordered++;
       return;
     }
+    if (sameMotion(p)) {
+      seen.same++;
+      return;
+    }
     int at = Arrays.mismatch(raw, mine);
     error("vanilla writes other bytes", "first at " + at + " of " + raw.length + ", vanilla " + mine.length + " bytes: " + Report.hex(mine));
+  }
+
+  /**
+   * A motion is rounded when it is written, so that one just above a whole number is read as that number, and written again
+   * with the next smaller scale. Then the bytes differ and both servers are right: all else has to be the same, and the
+   * motion as near as the rounding.
+   */
+  private boolean sameMotion(Packet<?> p) {
+    Vec3 v;
+    if (p instanceof ClientboundSetEntityMotionPacket m) v = m.movement();
+    else if (p instanceof ClientboundAddEntityPacket a) v = a.getMovement();
+    else return false;
+    double most = Math.max(Math.abs(v.x), Math.max(Math.abs(v.y), Math.abs(v.z)));
+    double whole = Math.rint(most);
+    if (whole < 1 || Math.abs(most - whole) > 2 * (whole + 1) / 32766) return false;
+    // As the server had it: a little faster along that axis.
+    double up = whole + 1e-7;
+    Vec3 had = new Vec3(Math.abs(v.x) == most ? Math.copySign(up, v.x) : v.x, Math.abs(v.y) == most ? Math.copySign(up, v.y) : v.y, Math.abs(v.z) == most ? Math.copySign(up, v.z) : v.z);
+    Packet<?> q = p instanceof ClientboundAddEntityPacket a
+      ? new ClientboundAddEntityPacket(a.getId(), a.getUUID(), a.getX(), a.getY(), a.getZ(), a.getXRot(), a.getYRot(), a.getType(), a.getData(), had, a.getYHeadRot())
+      : new ClientboundSetEntityMotionPacket(((ClientboundSetEntityMotionPacket) p).id(), had);
+    ByteBuf b = Unpooled.buffer(32);
+    encode(in, b, q);
+    return Arrays.equals(nowRaw, bytes(b));
   }
 
   // ------------------------------------------------------------------ login and configuration
@@ -625,7 +660,12 @@ final class Client {
     String level = s.dimension().identifier().toString();
     if (!levels.contains(s.dimension())) error("dimension that is not in the list of levels", level + " " + levels);
     int r = world == null ? radius : world.radius;
-    if (world == null || !world.name.equals(level)) {
+    if (world != null && world.name.equals(level)) {
+      // Who is dead is not told to forget the chunks (`PlayerChunkSender.dropChunk`).
+      if (dead) world.again.addAll(world.chunks.keySet());
+    } else {
+      leftBehind.clear();
+      if (world != null) leftBehind.addAll(world.entities.keySet());
       world = new World(access, level, s.dimensionType(), r);
       loaded = false;
       chunksStarted = false;
@@ -787,7 +827,8 @@ final class Client {
       }
       case ClientboundBlockChangedAckPacket a -> {
         if (a.sequence() > sequence) error("acknowledges a change never made", a.sequence() + " of " + sequence);
-        if (a.sequence() < acked) odd("acknowledges backwards", a.sequence() + " after " + acked);
+        // Digging that stops has the number 0.
+        if (a.sequence() != 0 && a.sequence() < acked) odd("acknowledges backwards", a.sequence() + " after " + acked);
         acked = Math.max(acked, a.sequence());
       }
       case ClientboundCommandsPacket c -> commands(c);
@@ -812,7 +853,15 @@ final class Client {
         menuItems = new ItemStack[Menus.slots(menuType)];
         Arrays.fill(menuItems, ItemStack.EMPTY);
       }
-      case ClientboundMountScreenOpenPacket m -> odd("mount screens are not modelled", "");
+      case ClientboundMountScreenOpenPacket m -> {
+        known(m.getEntityId());
+        menu = m.getContainerId();
+        menuType = null;
+        if (menu < 1 || menu > 100) error("container id out of range", "" + menu);
+        // Saddle and armour, what a chest on its back holds, and the player's own.
+        menuItems = new ItemStack[2 + 3 * m.getInventoryColumns() + 36];
+        Arrays.fill(menuItems, ItemStack.EMPTY);
+      }
       case ClientboundContainerClosePacket c -> {
         menu = 0;
         menuType = null;
@@ -1108,12 +1157,14 @@ final class Client {
         s.pos = new Vec3(a.getX(), a.getY(), a.getZ());
         s.fields = Game.fieldsOf(Game.entityClass.get(a.getType()));
         world.entities.put(a.getId(), s);
+        shown.add(a.getType());
         if (a.getType() == EntityTypes.FALLING_BLOCK && Block.BLOCK_STATE_REGISTRY.byId(a.getData()) == null) error("falling block without a block", "" + a.getData());
         if ((a.getType() == EntityTypes.ITEM_FRAME || a.getType() == EntityTypes.GLOW_ITEM_FRAME || a.getType() == EntityTypes.PAINTING) && (a.getData() < 0 || a.getData() > 5))
           error("hanging entity without a side", "" + a.getData());
       }
       case ClientboundRemoveEntitiesPacket r -> r.entityIds().forEach(i -> {
         if (i == me) error("removes the player themself", "");
+        else if (!world.entities.containsKey(i) && leftBehind.remove(i)) return;
         else if (known(i) != null) world.entities.remove(i);
       });
       case ClientboundSetEntityDataPacket d -> data(d);

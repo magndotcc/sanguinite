@@ -443,7 +443,7 @@ def vessels():
     t.play("click right; wait 0.7; shot 74-cart-chest")
     t.need("a chest minecart opens", t.wait(mark, "open", 1))
     t.play(f"at {x} 508; wait 0.2; down shift; wait 0.1; click; wait 0.1; up shift; wait 0.4; shot 75-cart-filled; tap esc; wait 0.4")
-    t.need("coal goes into it", not t.have("coal"), t.inventory())
+    t.need("coal goes into it", t.ask_or_none(f"items entity {t.N} container.* coal") is False, "the player still has it")
     t.bounce()
     time.sleep(3)
     face(12.5, 151.4, 8.5, at=(12.5, 6.8))

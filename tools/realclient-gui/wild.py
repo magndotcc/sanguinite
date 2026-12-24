@@ -124,11 +124,16 @@ def melee(wanted=12):
     for _ in range(6):
         t.con(f"give {t.N} iron_sword", 0.05)
     t.tp(8.5, 151, 8.5, settle=22)
+    t.con("gamerule mob_griefing true", 0.05)  # without it no mob picks anything up
+    for x in (6.5, 10.5):
+        t.con(f"summon zombie {x} 151 10.5 {{CanPickUpLoot:1b}}", 0.05)
+    time.sleep(0.5)
     near = sorted(mobs(["zombie"]), key=lambda m: math.dist((m["x"], m["z"]), (8, 8)))
     for k, m in enumerate([m for m in near if m["y"] > 149][:6]):
         t.tp(round(m["x"], 1), 151, round(m["z"], 1), 0, 80, settle=0.2)
         t.play(f"tap {k + 1}; wait 0.1; tap q; wait 0.2")
-    t.tp(8.5, 151, 8.5, 0, 0)
+    t.tp(8.5, 151, 8.5, 0, 0, settle=2)
+    t.con("gamerule mob_griefing false", 0.05)
     begin = t.poll()
     t.con(f"gamemode survival {t.N}")
     end, shots = time.time() + 70, 0
@@ -200,6 +205,7 @@ def herd():
     watch(VILLAGE)
     time.sleep(4)
     kinds = ANIMALS + ["villager", "iron_golem"]
+    mark = t.poll()
     before = {m["uuid"]: m for m in mobs(kinds)}
     t.need("there are some to keep", len(before) >= 5, len(before))
     for _ in range(2):
@@ -207,7 +213,8 @@ def herd():
         time.sleep(8)
     after = {m["uuid"]: m for m in mobs(kinds)}
     lost = [m["type"] for u, m in before.items() if u not in after]
-    t.check("they are still there after two restarts", len(lost) <= len(before) // 10, f"{len(lost)} of {len(before)} gone: {collections.Counter(lost)}")
+    dead = len(t.since(mark, "event", event=t.DEATH))  # cats hunt rabbits, and a smith's lava takes villagers
+    t.check("they are still there after two restarts", len(lost) <= dead + len(before) // 20, f"{len(lost)} of {len(before)} gone, {dead} seen dying: {collections.Counter(lost)}")
     t.check("none came twice", len(after) <= len(before) + 3, f"{len(before)} before, {len(after)} after")
     far = [m["type"] for u, m in before.items() if u in after and math.dist((m["x"], m["z"]), (after[u]["x"], after[u]["z"])) > 25]
     t.check("near where they were", not far, far)

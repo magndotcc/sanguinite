@@ -220,7 +220,8 @@ class Play {
     }
     // Where the ticks themselves are asked about they go on, as in the recording, and no mob may come.
     if (scene.runs.some(r => /\btick /.test(r.text))) { await must('gamerule advance_time false'); await must('tick unfreeze') }
-    else { await must('gamerule spawn_mobs true'); await must('tick rate 200'); this.fast = true }
+    // New chunks of the Nether bring striders; the recording's are empty. Who asks for the rule finds it as it was there.
+    else { if (JSON.stringify(scene.runs).includes('spawn_mobs')) await must('gamerule spawn_mobs true'); await must('tick rate 200'); this.fast = true }
     await must('gamerule mob_drops false')
     // Players live on while the rest stands still; in the recording nobody does.
     if (!JSON.stringify(scene.runs).includes('natural_health_regeneration')) await must('gamerule natural_health_regeneration false')
@@ -289,6 +290,7 @@ class Play {
       await sleep(1)
     }
     const said = this.server.log; this.server.log = ''
+    for (const l of said.split('\n')) if (/lost connection|disconnect|kicked/i.test(l)) (this.lost ??= []).push(l.trim())
     for (const b of this.bots) { b.old = b.heard; b.heard = [] }
     const lines = said.split('\n'), i = lines.findIndex(l => l.includes(mark))
     lines.splice(Math.max(0, i - 1), i > 0 ? 2 : 1)
@@ -388,7 +390,7 @@ class Play {
     }
     const lines = await this.quiet()
     // Nobody leaves unless a command throws them out.
-    for (const b of this.bots) if (b.closed && !b.missed) { b.missed = true; if (!this.over && !ending(r, feeds)) this.wrong.push({ at: i, who: r.who, text: `(a player has gone) ${r.text}`, bad: [{ who: b.name, want: 'still here', got: JSON.stringify(b.disconnectReason ?? b.connectionError?.message ?? 'the connection was closed') }] }) }
+    for (const b of this.bots) if (b.closed && !b.missed) { b.missed = true; if (!this.over && !ending(r, feeds)) this.wrong.push({ at: i, who: r.who, text: `(a player has gone) ${r.text}`, bad: [{ who: b.name, want: 'still here', got: `${JSON.stringify(b.disconnectReason ?? b.connectionError?.message ?? 'the connection was closed')} ${(this.lost ?? []).filter(l => l.includes(b.name)).join(' / ')}` }] }) }
     const why = this.over ?? unlike(r, this.scene, feeds)
     this.over ??= ending(r, feeds)
     if (!this.over) await this.heal()

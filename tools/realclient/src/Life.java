@@ -6,6 +6,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.*;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MenuType;
@@ -44,11 +45,15 @@ final class Life {
       l.part("fly", l::fly);
       l.part("second player", l::together);
       l.part("commands", l::commands);
+      l.part("things and menus", l::things);
+      l.part("mounts and mobs", l::mounts);
+      l.part("two near each other", l::near);
       l.part("every entity", l::entities);
       l.part("every block entity", l::tiles);
       l.part("the Nether and back", l::nether);
       l.part("death", l::death);
       l.part("leave and return", l::again);
+      l.part("sent elsewhere", l::sent);
       String bad = s.stop();
       if (bad != null) m.report.add(Report.Level.ERROR, "session", "stops cleanly", bad, null);
     }
@@ -109,6 +114,27 @@ final class Life {
     return BlockPos.containing(c.pos);
   }
 
+  /** Whether a click does something else than placing what one holds. */
+  static boolean answersClicks(BlockState s) {
+    for (Class<?> c = s.getBlock().getClass(); c != net.minecraft.world.level.block.state.BlockBehaviour.class; c = c.getSuperclass())
+      for (var m : c.getDeclaredMethods()) if (m.getName().equals("useWithoutItem") || m.getName().equals("useItemOn")) return true;
+    return false;
+  }
+
+  /** A full block near Anna with room above it, to place something on: in a village there may be anything beside them. */
+  BlockPos ground() throws Exception {
+    BlockPos f = feet(a);
+    for (int far = 2; far <= 3; far++)
+      for (int y = 0; y >= -3; y--)
+        for (int x = -far; x <= far; x++)
+          for (int z = -far; z <= far; z++) {
+            BlockPos q = f.offset(x, y, z);
+            BlockState s = a.world.getBlockState(q);
+            if (Math.max(Math.abs(x), Math.abs(z)) == far && !answersClicks(s) && s.isCollisionShapeFullBlock(a.world, q) && a.world.getBlockState(q.above()).isAir()) return q;
+          }
+    throw new Main.Failed("no block to place something on near " + f);
+  }
+
   void digAndPlace() throws Exception {
     fallDown(a);
     m.expect("Anna stands on the ground", 1, () -> a.onGround);
@@ -131,9 +157,7 @@ final class Life {
     a.send(new ServerboundSetCreativeModeSlotPacket(36, new ItemStack(Items.STONE, 64)));
     a.send(new ServerboundSetCarriedItemPacket(0));
     a.heldSlot = 0;
-    BlockPos ground = feet(a).offset(2, -1, 0);
-    for (int i = 0; i < 4 && a.world.getBlockState(ground).isAir(); i++) ground = ground.below();
-    BlockPos on = ground;
+    BlockPos on = ground();
     a.use(on, Direction.UP);
     BlockState before = a.world.getBlockState(on);
     if (!before.isAir()) m.expect("a placed block appears", 2, () -> a.world.getBlockState(on.above()).is(Blocks.STONE) || a.world.getBlockState(on).is(Blocks.STONE));
@@ -215,8 +239,13 @@ final class Life {
     int respawned = a.world.centerX;
     double startX = a.pos.x;
     for (int i = 0; i < 60 && a.pos.y < 150; i++) step(a, 0, 0, 1.6);
+    // Under a roof.
+    if (a.pos.y < 150) {
+      command(a, "tp Anna ~ 150 ~");
+      m.need("above the roofs", 2, () -> a.pos.y >= 149);
+    }
     double way = 16 * 20;
-    while (a.pos.x < startX + way && a.disconnected == null) step(a, 1.09, 0, 0);
+    for (int i = 0; i < 400 && a.pos.x < startX + way && a.disconnected == null; i++) step(a, 1.09, 0, 0);
     m.expect("the server follows the flight", 3, () -> a.world.centerX - respawned >= 19);
     m.expect("all chunks in view after the flight", 20, () -> missing(a) == 0);
     m.expect("200 new chunks on the way", 0, () -> a.chunksSeen - seen >= 200);
@@ -319,6 +348,164 @@ final class Life {
     return p;
   }
 
+  /** Whether this kind of packet comes within two seconds of doing something. */
+  void brings(Client c, String type, Step s) throws Exception {
+    int n = c.received.getOrDefault("play minecraft:" + type, 0);
+    s.run();
+    m.expect(type + " comes", 2, () -> c.received.getOrDefault("play minecraft:" + type, 0) > n);
+  }
+
+  /** Puts a thing into the empty hand. */
+  void hold(Client c, String item) throws Exception {
+    command(a, "item replace entity " + c.name + " weapon.mainhand with " + item);
+    m.run(0.15);
+  }
+
+  void useItem(Client c) {
+    c.send(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++c.sequence, c.yaw, c.pitch));
+  }
+
+  void interact(Client c, int entity, boolean sneaking) {
+    c.send(new ServerboundInteractPacket(entity, InteractionHand.MAIN_HAND, new Vec3(0, 0.5, 0), sneaking));
+  }
+
+  /** Summons something beside Anna and gives its number. */
+  int summon(String what, String where, String nbt) throws Exception {
+    var before = new java.util.HashSet<>(a.world.entities.keySet());
+    a.command("summon " + what + " " + where + " " + nbt);
+    m.need(what + " is there", 3, () -> one(before, what) != 0);
+    return one(before, what);
+  }
+
+  int one(java.util.Set<Integer> before, String what) {
+    for (var e : a.world.entities.entrySet())
+      if (!before.contains(e.getKey()) && BuiltInRegistries.ENTITY_TYPE.getKey(e.getValue().type).toString().equals(what)) return e.getKey();
+    return 0;
+  }
+
+  /** What one does alone: items in the hand, blocks with a menu, questions to the server. */
+  void things() throws Exception {
+    BlockPos p = platform("minecraft:stone");
+    command(a, "tp Anna " + p.getX() + " 200 " + p.getZ());
+    command(a, "clear Anna");
+    m.run(0.3);
+    brings(a, "game_rule_values", () -> a.send(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.REQUEST_GAMERULE_VALUES)));
+    brings(a, "pong_response", () -> a.send(new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(77)));
+    brings(a, "select_advancements_tab", () -> a.send(new ServerboundSeenAdvancementsPacket(ServerboundSeenAdvancementsPacket.Action.OPENED_TAB, net.minecraft.resources.Identifier.parse("minecraft:story/root"))));
+    a.command("gamemode survival");
+    a.command("recipe give Anna *");
+    m.need("recipes are known", 2, () -> !a.recipeIds.isEmpty());
+    int recipe = a.recipeIds.iterator().next();
+    brings(a, "place_ghost_recipe", () -> a.send(new ServerboundPlaceRecipePacket(0, new net.minecraft.world.item.crafting.display.RecipeDisplayId(recipe), false)));
+    BlockPos q = new BlockPos(p.getX() + 2, 200, p.getZ());
+    command(a, String.format("setblock %d 200 %d minecraft:chest", q.getX(), q.getZ()));
+    brings(a, "open_screen", () -> a.use(q, Direction.WEST));
+    brings(a, "container_close", () -> a.command(String.format("setblock %d 200 %d minecraft:air", q.getX(), q.getZ())));
+    command(a, String.format("setblock %d 200 %d minecraft:furnace{Items:[{Slot:0b,id:\"minecraft:porkchop\",count:5},{Slot:1b,id:\"minecraft:coal\",count:2}]}", q.getX(), q.getZ()));
+    brings(a, "container_set_data", () -> a.use(q, Direction.WEST));
+    a.send(new ServerboundContainerClosePacket(a.menu));
+    a.menu = 0;
+    command(a, String.format("setblock %d 200 %d minecraft:oak_sign", q.getX(), q.getZ()));
+    brings(a, "open_sign_editor", () -> a.use(q, Direction.WEST));
+    brings(a, "block_entity_data", () -> a.send(new ServerboundSignUpdatePacket(q, List.of("one", "two", "", "four"), net.minecraft.world.level.block.entity.SignTextSlot.FRONT)));
+    brings(a, "tag_query", () -> a.send(new ServerboundBlockEntityTagQueryPacket(5, q)));
+    hold(a, "minecraft:written_book[written_book_content={title:\"T\",author:\"A\",pages:[\"page\"]}]");
+    brings(a, "open_book", () -> useItem(a));
+    hold(a, "minecraft:map");
+    brings(a, "map_item_data", () -> useItem(a));
+    hold(a, "minecraft:ender_pearl");
+    brings(a, "cooldown", () -> useItem(a));
+    m.run(1);
+    brings(a, "chunks_biomes", () -> a.command(String.format("fillbiome %d 199 %d %d 205 %d minecraft:desert", p.getX(), p.getZ(), p.getX() + 8, p.getZ() + 8)));
+    brings(a, "player_look_at", () -> a.command("tp Anna ~ ~ ~ facing " + p.getX() + " 210 " + p.getZ()));
+    brings(a, "player_look_at", () -> a.command("rotate Anna facing " + p.getX() + " 200 " + p.getZ()));
+    command(a, "gamemode creative");
+    command(a, String.format("setblock %d 200 %d minecraft:test_instance_block", q.getX(), q.getZ()));
+    brings(a, "test_instance_block_status", () -> a.send(new ServerboundTestInstanceBlockActionPacket(q, ServerboundTestInstanceBlockActionPacket.Action.INIT, new net.minecraft.world.level.block.entity.TestInstanceBlockEntity.Data(java.util.Optional.empty(), net.minecraft.core.Vec3i.ZERO, net.minecraft.world.level.block.Rotation.NONE, false, net.minecraft.world.level.block.entity.TestInstanceBlockEntity.Status.CLEARED, java.util.Optional.empty()))));
+    command(a, String.format("setblock %d 200 %d minecraft:air", q.getX(), q.getZ()));
+  }
+
+  void mounts() throws Exception {
+    BlockPos p = platform("minecraft:stone");
+    command(a, "tp Anna " + p.getX() + " 200 " + p.getZ());
+    command(a, "clear Anna");
+    int villager = summon("minecraft:villager", "~2 ~ ~", "{NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"},Offers:{Recipes:[{buy:{id:\"minecraft:emerald\",count:1},sell:{id:\"minecraft:bread\",count:3},maxUses:9}]}}");
+    brings(a, "merchant_offers", () -> interact(a, villager, false));
+    a.send(new ServerboundContainerClosePacket(a.menu));
+    a.menu = 0;
+    int horse = summon("minecraft:horse", "~ ~ ~2", "{Tame:1b,NoAI:1b,equipment:{saddle:{id:\"minecraft:saddle\",count:1}}}");
+    brings(a, "tag_query", () -> a.send(new ServerboundEntityTagQueryPacket(6, horse)));
+    hold(a, "minecraft:lead");
+    brings(a, "set_entity_link", () -> interact(a, horse, false));
+    hold(a, "minecraft:diamond_sword[enchantments={\"minecraft:sharpness\":5}]");
+    brings(a, "animate", () -> a.send(new ServerboundAttackPacket(horse)));
+    hold(a, "minecraft:air");
+    a.command("ride Anna mount @e[type=horse,limit=1]");
+    m.need("sits on the horse", 2, () -> a.world.entities.get(a.me).vehicle == horse);
+    var self = net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action.OPEN_INVENTORY;
+    brings(a, "mount_screen_open", () -> a.send(playerCommand(a, self)));
+    a.send(new ServerboundContainerClosePacket(a.menu));
+    a.menu = 0;
+    brings(a, "teleport_entity", () -> a.command("tp @e[type=horse,limit=1] ~3 ~ ~"));
+    a.command("ride Anna dismount");
+    m.run(0.3);
+    int boat = summon("minecraft:oak_boat", "~ ~ ~-2", "{}");
+    a.command("ride Anna mount @e[type=oak_boat,limit=1]");
+    m.need("sits in the boat", 2, () -> a.world.entities.get(a.me).vehicle == boat);
+    Vec3 at = a.world.entities.get(boat).pos;
+    // Farther than anything may go at once: the server puts it back.
+    brings(a, "move_vehicle", () -> a.send(new ServerboundMoveVehiclePacket(net.minecraft.core.PositionAndRotation.of(at.add(150, 0, 0), 0, 0), true)));
+    a.command("ride Anna dismount");
+    a.command("gamemode spectator");
+    m.run(0.3);
+    brings(a, "set_camera", () -> a.command("spectate @e[type=horse,limit=1] Anna"));
+    brings(a, "set_camera", () -> a.command("spectate"));
+    a.command("gamemode creative");
+    command(a, "tp Anna " + p.getX() + " 200 " + p.getZ());
+    brings(a, "projectile_power", () -> a.command("summon minecraft:fireball ~ ~20 ~ {acceleration_power:0.05d,Motion:[0.0,0.3,0.0]}"));
+    brings(a, "add_transient_block", () -> a.command("summon minecraft:falling_block ~4 ~3 ~ {BlockState:{Name:\"minecraft:sand\"}}"));
+    a.command("gamemode survival");
+    // Far enough to live through it.
+    brings(a, "add_entity_motion", () -> a.command("summon minecraft:tnt ~5 ~ ~ {fuse:3}"));
+    a.command("effect give Anna minecraft:instant_health 1 5");
+    m.run(1.2);
+    brings(a, "player_combat_enter", () -> a.command("damage Anna 1 minecraft:mob_attack by @e[type=horse,limit=1]"));
+    m.run(1);
+    brings(a, "hurt_animation", () -> a.command("damage Anna 1 minecraft:mob_attack by @e[type=horse,limit=1]"));
+    a.command("gamemode creative");
+    a.command("kill @e[type=!player]");
+    m.run(1.5);
+  }
+
+  static ServerboundPlayerCommandPacket playerCommand(Client c, ServerboundPlayerCommandPacket.Action what) throws Exception {
+    // It takes the number from an entity, and there is none here.
+    var b = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+    b.writeVarInt(c.me);
+    b.writeEnum(what);
+    b.writeVarInt(0);
+    return ServerboundPlayerCommandPacket.STREAM_CODEC.decode(b);
+  }
+
+  /** What one only sees of others. */
+  void near() throws Exception {
+    BlockPos p = platform("minecraft:dirt");
+    command(a, "tp Anna " + p.getX() + " 200 " + p.getZ());
+    command(a, "tp Bert " + (p.getX() + 3) + " 200 " + p.getZ());
+    command(a, "gamemode survival Bert");
+    command(a, "clear Bert");
+    m.need("Bert is near", 3, () -> a.world.entities.containsKey(b.me) && b.gameMode == 0 && b.pos.distanceTo(a.pos) < 5);
+    BlockPos q = feet(b).offset(1, -1, 0);
+    brings(a, "block_destruction", () -> b.dig(q, ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK));
+    b.dig(q, ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK);
+    hold(b, "minecraft:goat_horn[instrument=\"minecraft:ponder_goat_horn\"]");
+    brings(a, "sound_entity", () -> useItem(b));
+    // The bar that shows where the others are.
+    command(a, "tp Bert ~60 ~ ~");
+    command(a, "gamemode creative Bert");
+    m.expect("waypoint comes", 2, () -> a.received.containsKey("play minecraft:waypoint"));
+    command(a, "tp Bert Anna");
+  }
+
   void entities() throws Exception {
     BlockPos p = platform("minecraft:stone");
     List<EntityType<?>> made = new ArrayList<>();
@@ -333,7 +520,8 @@ final class Life {
     }
     m.run(2);
     List<String> never = new ArrayList<>();
-    for (EntityType<?> t : made) if (a.world.entities.values().stream().noneMatch(e -> e.type == t)) never.add(BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath());
+    // What vanilla never tells of has no range.
+    for (EntityType<?> t : made) if (t.clientTrackingRange() != 0 && !a.shown.contains(t)) never.add(BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath());
     if (!never.isEmpty()) m.report.add(Report.Level.ODD, "session", "summoned entities that were not seen", never.toString(), null);
     same("after the entities");
     a.command("kill @e[type=!player]");
@@ -446,6 +634,9 @@ final class Life {
     command(a, String.format("fill %d 200 %d %d 204 %d minecraft:air", p.getX() - 19, p.getZ() - 19, p.getX() + 20, p.getZ() + 20));
     command(a, String.format("fill %d 200 %d %d 204 %d minecraft:obsidian", p.getX(), p.getZ() + 3, p.getX() + 3, p.getZ() + 3));
     command(a, String.format("fill %d 201 %d %d 203 %d minecraft:nether_portal", p.getX() + 1, p.getZ() + 3, p.getX() + 2, p.getZ() + 3));
+    command(a, "gamemode creative");
+    a.abilities.flying = true;
+    a.send(new ServerboundPlayerAbilitiesPacket(a.abilities));
     command(a, String.format("tp @s %f 201 %f", p.getX() + 2.0, p.getZ() + 2.0));
     m.run(0.3);
     for (int i = 0; i < 10 && a.world.name.endsWith("overworld"); i++) step(a, 0, 0.15, 0);
@@ -464,12 +655,19 @@ final class Life {
   void death() throws Exception {
     int n = a.respawns;
     command(a, "gamemode survival");
-    a.command("kill @s");
+    command(a, "damage Anna 1 minecraft:mob_attack");
+    brings(a, "player_combat_end", () -> a.command("kill @s"));
     m.need("dies", 3, () -> a.dead);
     m.run(0.5);
     a.send(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
     m.need("comes back to life", 10, () -> a.respawns > n && a.health > 0 && a.positioned);
     m.run(1);
+  }
+
+  void sent() throws Exception {
+    if (b.disconnected != null || !m.clients.contains(b)) return;
+    b.command("transfer localhost 1");
+    m.expect("transfer comes", 2, () -> b.received.containsKey("play minecraft:transfer"));
   }
 
   void again() throws Exception {

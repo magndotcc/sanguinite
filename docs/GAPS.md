@@ -40,9 +40,7 @@ A hook that keeps its default does nothing or gives a fixed value. About 30 of t
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Signs whose click runs a command | `mctile/level.blood:103` | mctile agent | medium |
 | missing | Zombified piglins do not come out of nether portals | `mcblock/world.blood:240` | nobody | medium |
-| missing | Worlds of older versions: new chunks do not blend into old ones | `mcgen/blending.blood:219` | mcgen agent | medium |
 | missing | Ominous trial spawners drop arrows and potions instead of shooting them down | `mcobject/host.blood:110` | mcobject agent | medium |
 | missing | Loot and advancement conditions with `can_see_sky` are false where they are asked about an entity without a place | `bmc/conditions.blood:24`, `bmc/tile_loot.blood:85` | nobody | low |
 | missing | Suspicious sand and gravel do not go back when brushing stops | `mcblock/world.blood:330` | nobody | low |
@@ -50,14 +48,13 @@ A hook that keeps its default does nothing or gives a fixed value. About 30 of t
 | missing | Ender pearls in flight are not saved with their thrower who leaves | `bmc/player_save.blood` | mccoll agent (this list's author) | low |
 | missing | Written books are not resolved (selectors, scores) when opened or put on a lectern | `mcuse/host.blood:198`, `mctile/level.blood:114` | mcuse agent, mctile agent | low |
 | missing | Text with selectors or scores on signs and name displays is not resolved | `mctile/level.blood:112`, `mcobject/host.blood:113` | mctile agent, mcobject agent | low |
+| missing | An enchantment's summoned mob does not join the team of whoever wears it (`join_team`; only data packs use it) | `bmc/hands_magic.blood`, `summon_by` | mcitem agent | low |
 | missing | Friendly fire of teams for vehicles, stands and frames | `mcobject/host.blood:98` | mcobject agent | low |
 | missing | `/summon` with `Team`: the new mob joins no team | `mcspawn/saved.blood:19` | mcitem agent | low |
 | missing | `/tp` of an entity into another dimension makes it anew by code of its own, not by the one way for all | `bmc/command_entities.blood:95` | mccoll agent (this list's author) | low |
-| waits | Raids | `mobs` | mcstruct agent | high |
 | waits | Ender dragon, its fight and the way home it opens | `objboth` | mcobject agent | high |
 | waits | Eyes of ender find the stronghold | `hands-live` | mcuse agent | high |
 | waits | Explorer and treasure maps from chests and loot, markers of banners and frames | `maps-live/two` | mctext agent (maps) | medium |
-| waits | Signs that open a dialog | `levels` | mctile agent | low |
 | waits | Loot conditions that ask for a structure or an attribute | `live` | mcblock agent | low |
 | waits | Fireworks of villagers after a raid | `brains/wardens` | mcbrain agent | low |
 
@@ -123,8 +120,7 @@ All 49 kinds load, save and tick through `mctile`; counted here is whether what 
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Signs, both kinds: commands and resolved text, see the hooks above | `mctile/level.blood:103` | mctile agent | medium |
-| missing | Test instance block: its tests do not run | `mctile/level.blood:144` | nobody | low |
+| missing | Signs, both kinds: resolved text, see the hooks above | `mctile/level.blood:112` | mctile agent | low |
 | waits | Beacon: `construct_beacon` is not told | `life/trig` | mcslot agent | low |
 
 ## Menus
@@ -159,7 +155,6 @@ All 41 are known to `mcentity`, which works them out each tick. Blindness, darkn
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | `bad_omen`, `raid_omen` | `mobs` | mcstruct agent | medium |
 
 ## Enchantment effect functions (`mcitem.EffectBook`)
 
@@ -176,7 +171,6 @@ Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse`
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `voluntary_exile` (killing a raid captain) | `mcadv/trigger.blood:45` | mcstruct agent (raids) | low |
 | missing | `kill_mob_near_sculk_catalyst` | `mcadv/trigger.blood:62` | mcslot agent | low |
 | waits | 22 triggers: `villager_trade`, `bred_animals`, `enchanted_item`, `brewed_potion`, `construct_beacon`, `enter_block`, `summoned_entity`, `cured_zombie_villager`, `killed_by_arrow`, `hero_of_the_village`, `target_hit`, `lightning_strike`, `channeled_lightning`, `fall_after_explosion`, `player_generates_container_loot`, `crafter_recipe_crafted`, `slide_down_block`, `bee_nest_destroyed`, `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`, `allay_drop_item_on_block`, `avoid_vibration` | `life/trig` | mcslot agent | high |
 
@@ -193,7 +187,6 @@ Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse`
 
 | # | What | Status | Owner |
 |---|---|---|---|
-| 1 | Raids and bad omen | waits | mcstruct agent |
 | 2 | Ender dragon fight and the way home it opens | waits | mcobject agent |
 | 3 | Wither built from blocks: charging up, boss bar | waits | mcobject agent |
 | 4 | Maps: empty maps make none, filled ones show nothing | waits | mctext agent (maps) |
@@ -207,9 +200,7 @@ Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse`
 | 12 | Statistics of distances by vehicle, jumps, crafted and picked up things | waits | playtest agent |
 | 13 | The game rule screen of the client stays empty | missing | nobody |
 | 14 | Zombified piglins out of nether portals | missing | nobody |
-| 15 | Signs whose click runs a command | missing | mctile agent |
 | 16 | Ominous trial spawners shoot nothing | missing | mcobject agent |
-| 17 | Borders between old and new chunks in worlds of older versions | missing | mcgen agent |
 | 18 | `/place jigsaw` and `/place structure` | waits | mcblock agent |
 | 20 | No watchdog (`max-tick-time`), `log-ips` ignored | missing | network agent |
 

@@ -113,11 +113,17 @@ const tests = {
     const start = async name => { const b = await player(name); await sleep(150); return [b, system(b).length] }
     // Well signed: everybody gets it with the signature, and the next one too, for the chain holds.
     const said = (b, n) => until_(() => b.packets.filter(p => p.name === 'player_chat').length >= n, 3000, `chat ${n}`).then(() => b.packets.filter(p => p.name === 'player_chat')[n - 1].decoded)
-    const [a, n] = await start('Anna')
+    let [a, n] = await start('Anna')
     command(a, 'me waves', [['action', 'waves']]); const first = await said(a, 1)
     assert.equal(first.content, 'waves'); assert.ok(first.signature)
     command(a, 'me waves again', [['action', 'waves again']]); assert.equal((await said(a, 2)).content, 'waves again')
     await until_(() => /\* Anna waves\n/.test(s.log), 3000, 'the line')
+    // A selector: what was signed stays, and beside it goes what it stands for.
+    s.type('op Anna'); await until_(() => /Made Anna a server operator/.test(s.log), 3000, 'the operator')
+    command(a, 'me sees @s', [['action', 'sees @s']]); const third = await said(a, 3), whole = JSON.stringify(third.unsignedContent, (k, v) => typeof v === 'bigint' ? String(v) : v)
+    assert.equal(third.content, 'sees @s'); assert.ok(third.signature); assert.match(whole, /sees /); assert.match(whole, /Anna/); assert.doesNotMatch(whole, /@s/)
+    await until_(() => /\* Anna sees Anna/.test(s.log), 3000, 'the line'); s.type('deop Anna'); await until_(() => /no longer a server operator/.test(s.log), 3000, 'the end of it')
+    n = system(a).length
     // Unsigned where a signature is needed.
     a._send('play', 'chat_command', P.chatCommand('me hi')); assert.ok((await heard(a, n + 1)).includes(refused))
     await until_(() => /Received unsigned command packet from Anna, but the command requires signable arguments: me hi/.test(s.log), 3000, 'the warning')
@@ -146,7 +152,7 @@ const tests = {
     assert.equal(await say('execute if block 0 -50 0 gold_block run time set noon'), 'Set minecraft:overworld to time marker minecraft:noon')
     assert.match(await say('give Rita diamond 3'), /^Gave 3 \[Diamond\] to Rita$/)
     assert.equal(await say('whitelist add Rita'), 'Added Rita to the whitelist')
-    assert.equal(await say('ban Nobody_Here noise'), 'Banned Nobody_Here: noise')
+    assert.equal(await say('ban Nobody_Here noise'), 'Banned nobody_here: noise') // Offline, an unknown name stands for the player of its small letters.
     assert.equal(await say('whitelist on'), 'Whitelist is now turned on')
     s.type('say from the console')
     await until_(() => s.log.includes('[Not Secure] [Server] from the console'), 3000, 'the console says it')
@@ -156,11 +162,11 @@ const tests = {
     const read = f => JSON.parse(fs.readFileSync(path.join(s.dir, f), 'utf8'))
     assert.equal(read('ops.json')[0].name, 'Rita'); assert.equal(read('ops.json')[0].level, 4)
     assert.equal(read('whitelist.json')[0].name, 'Rita')
-    assert.deepEqual([read('banned-players.json')[0].name, read('banned-players.json')[0].reason, read('banned-players.json')[0].source], ['Nobody_Here', 'noise', 'Rcon'])
+    assert.deepEqual([read('banned-players.json')[0].name, read('banned-players.json')[0].reason, read('banned-players.json')[0].source], ['nobody_here', 'noise', 'Rcon'])
     assert.match(fs.readFileSync(path.join(s.dir, 'server.properties'), 'utf8'), /^white-list=true$/m)
     // Started again, the lists count: the banned and the unlisted stay out.
     const again = await server.start({ keep: true })
-    assert.match(reason(await join(again.port, 'Nobody_Here')), /banned/)
+    assert.match(reason(await join(again.port, 'nobody_here')), /banned/)
     assert.match(reason(await join(again.port, 'Stranger')), /not_whitelisted/)
     const back = await join(again.port, 'Rita'); assert.equal(back.state, 'play', reason(back)); back.close()
     assert.equal((await again.stop()).code, 0)

@@ -31,20 +31,32 @@ struct Secured {
     channel: mctls.Channel
 }
 
-/// The door, closed with a `listener` of -1. End it with `forget`.
+/// The time before the tick answers, when the net thread does what vanilla does without its server thread.
+struct Early {
+    management: mcmanage.Management
+    /// There is a server, though it does not tick yet: what needs it waits.
+    exists: bool
+    /// Messages that wait, with the numbers of their clients.
+    held: Vec<(u64, Vec<u8>)>
+}
+
+/// The door, closed with a `listener` of -1. End it with `forget`. What reads the clients' messages goes beside it as `desk`:
+/// it holds a view of the game's data, and this goes from thread to thread.
 pub struct Manage {
     listener: i32
     door: mcmanage.Door
-    /// One, unless the door is closed.
-    desks: Vec<mcmanage.Desk>
     clients: Vec<Manager>
     last: u64
     /// The server's key, if TLS is on, and the clients' connections.
     tls: Vec<mctls.Tls>
     secured: Vec<Secured>
+    /// One until `begin`, unless the door is closed.
+    early: Vec<Early>
+    /// The listener is in the poll queue.
+    watching: bool
 }
 
-fn Manage.shut() -> Manage { Manage { listener: -1, door: mcmanage.Door.new("", ""), desks: [], clients: [], last: 0, tls: Vec.new_linear(), secured: Vec.new_linear() } }
+fn Manage.shut() -> Manage { Manage { listener: -1, door: mcmanage.Door.new("", ""), clients: [], last: 0, tls: Vec.new_linear(), secured: Vec.new_linear(), early: [], watching: false } }
 
 /// How the settings want the door, or none if they don't.
 fn manage_settings(p: mcconf.ServerProperties) -> Option<mcmanage.Settings> {
@@ -55,13 +67,12 @@ fn manage_settings(p: mcconf.ServerProperties) -> Option<mcmanage.Settings> {
     })
 }
 
-/// Opens the door if server.properties asks for it. As in vanilla the server does not start when that fails. `data` is the
-/// game's data, needed only for an open door, which keeps a reference to it.
-pub fn Manage.open(p: mcconf.ServerProperties, data: [mcdata.Dataset]) -> Manage needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
+/// Opens the door if server.properties asks for it, before anything of the world is. As in vanilla the server does not start
+/// when that fails.
+pub fn Manage.open(p: mcconf.ServerProperties) -> Manage needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
     let .Some(s) = manage_settings(p) else { return Manage.shut() }
     let how = match mcmanage.Opening.of(s) { .Ok(o) => o, .Err(why) => fail SetupFailed { message: why.clone() } }
     log_at(level_word(how.log.level), how.log.message)
-    let desk = match mcmanage.Desk.new(data[0]) { .Ok(x) => x, .Err(why) => fail SetupFailed { message: "the management server's messages: ${why}" } }
     let at = find_host(how.host, how.port) ?? fail SetupFailed { message: "java.net.UnknownHostException: ${how.host}" }
     let m = Manage.shut()
     if how.keystore is .Some(path) {
@@ -84,9 +95,33 @@ pub fn Manage.open(p: mcconf.ServerProperties, data: [mcdata.Dataset]) -> Manage
     }
     let l = how.listening(own_port(m.listener) ?? how.port)
     log_at(level_word(l.level), l.message)
+    let management = mcmanage.Management.new(mctext.Language.empty(), GAME_VERSION, mcdata.PROTOCOL_VERSION.to_i32(), p.status_heartbeat_interval, std.sys.Clock.now() / 1_000_000)
     let Manage { listener, clients, tls, secured, .. } = move m
-    // A list literal: `push` of something that holds a reference is refused by the compiler.
-    Manage { listener, door: how.door, desks: [desk], clients, last: 0, tls, secured }
+    Manage { listener, door: how.door, clients, last: 0, tls, secured, early: [Early { management, exists: false, held: [] }], watching: false }
+}
+
+/// The heartbeat, which goes with the game to the tick.
+fn Manage.pulse(m: Manage) -> Option<mcmanage.Heartbeat> { if m.early.is_empty() { .None } else { .Some(m.early[0].management.pulse()) } }
+
+/// Whether there is a server yet, as vanilla sees it.
+fn Manage.exist(mut m: Manage, does: bool) { if !m.early.is_empty() { m.early[0].exists = does } }
+
+/// The world is there: what `DedicatedServer.initServer` tells last, and the messages that waited for the tick.
+fn Manage.begin(mut m: Manage, mut desk: mcmanage.Desk, w: Wires, mut poll: std.sys.Poller, now_ms: u64) -> Vec<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked: Vec<NetEvent> = []
+    if m.early.is_empty() { return asked }
+    for n in [mcmanage.Notice.Saving, .Saved, .Started] { m.say(w, mut poll, n, now_ms) }
+    let held = std.mem.take(mut m.early[0].held)
+    m.early.clear()
+    for (client, text) in held { if m.find(client) is .Some(_) { asked.push(.Managed { client, work: desk.read(text) }) } }
+    asked
+}
+
+/// Closes every socket without a word: the server does not start.
+fn Manage.abandon(move m: Manage) needs { std.sys.Net } {
+    for c in m.clients { sock_close(c.fd) }
+    if m.listener >= 0 { sock_close(m.listener) }
+    m.forget()
 }
 
 /// The address of a host's name or the address itself; `localhost` and an empty host need no asking.
@@ -108,8 +143,10 @@ priv fn open_tls(path: str, p: mcconf.ServerProperties) -> Result<mctls.Tls, str
 }
 
 /// Asks the poll queue to watch the door.
-fn Manage.watch(m: Manage, mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
-    if m.listener >= 0 { std.sys.Poll.register(mut poll, m.listener, std.sys.Token { raw: TOKEN_MANAGE }, std.sys.Interest.of(.Readable))? }
+fn Manage.watch(mut m: Manage, mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if m.listener < 0 || m.watching { return }
+    std.sys.Poll.register(mut poll, m.listener, std.sys.Token { raw: TOKEN_MANAGE }, std.sys.Interest.of(.Readable))?
+    m.watching = true
 }
 
 priv fn Manage.find(m: Manage, number: u64) -> Option<u64> { m.clients.find_index({ c => c.number == number }) }
@@ -121,6 +158,7 @@ fn Manage.accept(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64)
             sock_close(raw)
             continue
         }
+        m.beat(now_ms)
         m.last += 1
         let number = m.last
         if m.has_tls() {
@@ -150,7 +188,7 @@ priv fn Manage.channel_of(m: Manage, number: u64) -> Option<u64> {
 }
 
 /// Reads or writes one client. What it asks for comes back.
-fn Manage.on_ready(mut m: Manage, w: Wires, mut poll: std.sys.Poller, token: u64, mut rx: std.bytes.Bytes, e: std.sys.PollEvent, now_ms: u64) -> Option<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Manage.on_ready(mut m: Manage, mut desk: mcmanage.Desk, w: Wires, mut poll: std.sys.Poller, token: u64, mut rx: std.bytes.Bytes, e: std.sys.PollEvent, now_ms: u64) -> Option<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some(i) = m.find(token - FIRST_MANAGER) else { return .None }
     let asked: Option<NetEvent> = .None
     if e.readable {
@@ -158,7 +196,7 @@ fn Manage.on_ready(mut m: Manage, w: Wires, mut poll: std.sys.Poller, token: u64
         match sock_recv(m.clients[i].fd, mut rx, 65_536) {
             .Moved(_) => {
                 m.hear(w, i, rx.view_of())
-                asked = m.go_on(w, i)
+                asked = m.go_on(mut desk, w, i)
             },
             .Blocked => {},
             .Ended => m.clients[i].ended = true,
@@ -184,29 +222,55 @@ priv fn Manage.hear(mut m: Manage, w: Wires, i: u64, data: [u8]) needs { std.sys
 }
 
 /// Reads what client `i` said up to its next message, which the tick has to answer first.
-priv fn Manage.go_on(mut m: Manage, w: Wires, i: u64) -> Option<NetEvent> needs { std.sys.Clock } {
+priv fn Manage.go_on(mut m: Manage, mut desk: mcmanage.Desk, w: Wires, i: u64) -> Option<NetEvent> needs { std.sys.Clock } {
     loop {
         if m.clients[i].asked { return .None }
         match m.clients[i].session.next(m.door) {
             .Nothing => return .None,
             .Log(l) => w.log_as(level_word(l.level), l.message),
             .Message(text) => {
+                if m.answered_early(mut desk, w, i, text) { continue }
                 m.clients[i].asked = true
-                return .Some(.Managed { client: m.clients[i].number, work: m.desks[0].read(text) })
+                if !m.early.is_empty() {
+                    m.early[0].held.push((m.clients[i].number, text.clone()))
+                    return .None
+                }
+                return .Some(.Managed { client: m.clients[i].number, work: desk.read(text) })
             },
         }
     }
 }
 
+/// Answers a message without the tick, if vanilla does that now.
+priv fn Manage.answered_early(mut m: Manage, mut desk: mcmanage.Desk, w: Wires, i: u64, text: [u8]) -> bool needs { std.sys.Clock } {
+    if m.early.is_empty() { return false }
+    let work = desk.read(text)
+    if m.early[0].exists && !work.is_early() { return false }
+    let r = m.early[0].management.run_early(work)
+    for l in r.log { w.log_as(level_word(l.level), l.message) }
+    if r.text is .Some(t) { m.clients[i].session.say(t) }
+    if r.close { m.clients[i].session.hang_up() }
+    true
+}
+
+/// Sends the heartbeats that are due before the tick does. Those nobody is there for are gone, as in vanilla.
+priv fn Manage.beat(mut m: Manage, now_ms: u64) {
+    if m.early.is_empty() { return }
+    while m.early[0].management.beat(now_ms) {
+        let text = m.early[0].management.early_state_notice()
+        for c in mut m.clients { if c.session.ready() { c.session.say(text) } }
+    }
+}
+
 /// What the tick answers to a message, or `client` 0 and only notifications. The client's next message comes back.
-fn Manage.take_reply(mut m: Manage, w: Wires, mut poll: std.sys.Poller, client: u64, notices: [str], text: Option<str>, close: bool, now_ms: u64) -> Option<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Manage.take_reply(mut m: Manage, mut desk: mcmanage.Desk, w: Wires, mut poll: std.sys.Poller, client: u64, notices: [str], text: Option<str>, close: bool, now_ms: u64) -> Option<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for c in mut m.clients { if c.session.ready() { for n in notices { c.session.say(n) } } }
     let asked: Option<NetEvent> = .None
     if m.find(client) is .Some(i) {
         if text is .Some(t) { m.clients[i].session.say(t) }
         if close { m.clients[i].session.hang_up() }
         m.clients[i].asked = false
-        asked = m.go_on(w, i)
+        asked = m.go_on(mut desk, w, i)
     }
     m.settle_all(w, mut poll, now_ms)
     asked
@@ -224,7 +288,7 @@ priv fn Manage.settle_all(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now
 /// Tells every client of something that is not the tick's to say.
 fn Manage.say(mut m: Manage, w: Wires, mut poll: std.sys.Poller, n: mcmanage.Notice, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if m.clients.is_empty() { return }
-    let .Some(text) = n.text(true) else { return }
+    let .Some(text) = n.text(m.early.is_empty() || m.early[0].exists) else { return }
     for c in mut m.clients { if c.session.ready() { c.session.say(text) } }
     m.settle_all(w, mut poll, now_ms)
 }
@@ -233,6 +297,7 @@ fn Manage.is_open(m: Manage) -> bool { m.listener >= 0 }
 
 /// Now and then: ends handshakes that take too long and connections whose client does not take its last words.
 fn Manage.sweep(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    m.beat(now_ms)
     if m.clients.is_empty() { return }
     for c in mut m.clients { c.session.expire(now_ms) }
     m.settle_all(w, mut poll, now_ms)
@@ -240,6 +305,7 @@ fn Manage.sweep(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64) 
 
 /// Whether somebody has to be looked at now and then.
 fn Manage.is_busy(m: Manage) -> bool {
+    if !m.early.is_empty() && !m.clients.is_empty() { return true }
     for c in m.clients { if c.leaving || c.session.deadline() is .Some(_) { return true } }
     false
 }

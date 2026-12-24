@@ -5,6 +5,8 @@ namespace bmc
 pub fn serve() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { SetupFailed, std.sys.IoError } {
     let began = std.sys.Clock.now()
     std.sys.Process.ignore_sigpipe()
+    share_heaps()
+    let _ = most_open_files()
     // Signals are watched before any thread starts, so that every thread leaves them alone. Loading the
     // generator starts some already.
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -28,9 +30,8 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
         convert_to(settings.props.level_name, to, target, load_dataset_at(settings.data_path)?)?
         return
     }
-    // Which data packs are on is in the world's folder, and they say what there is.
-    let folder = open_folder(settings.props, settings.compact, "")?
-    // The port is open before the rest is loaded, as in vanilla; only the server list is answered until then.
+    // As in vanilla before anything of the world: its clients hear of an upgrade.
+    let manage = Manage.open(settings.props)?
     let opened: Result<Net, str> = try { Result<Net, str>.Ok(open_net(settings)?) } catch {
         SetupFailed { message } => .Err(message.clone()),
         std.sys.IoError { kind, .. } => .Err("the system refused something the server needs: ${kind}"),
@@ -38,26 +39,21 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
     let net = match move opened {
         .Ok(n) => n,
         .Err(message) => {
-            folder.give_up()
+            manage.abandon()
             fail SetupFailed { message: message.clone() }
         },
     }
     let access = net.ctx.host.access.clone()
-    let door = Door.new(net) catch {
-        std.sys.IoError { kind, .. } => {
-            folder.give_up()
-            fail SetupFailed { message: "the system refused something the server needs: ${kind}" }
-        },
+    let door = Door.new(net, manage) catch {
+        std.sys.IoError { kind, .. } => fail SetupFailed { message: "the system refused something the server needs: ${kind}" },
     }
-    // A job cannot take a value with it, and here nothing else holds the folder.
-    let folders = std.sync.Channel.new<OpenedFolder>(1)
-    let _ = folders.try_send(folder)
     let ran: Result<Option<str>, std.sys.IoError> = scope {
         let front = fork { door.keep() }
         door.wait()
         let r: Result<Option<str>, std.sys.IoError> = try {
             let failure: Option<str> = try {
-                if folders.try_recv() is .Ok(f) { load_and_serve(f, settings, access, door, signals, began)? }
+                let folder = open_world_and_port(settings, door)?
+                load_and_serve(folder, settings, access, door, signals, began)?
                 Option<str>.None
             } catch { SetupFailed { message } => .Some(message.clone()), _ => ? }
             failure
@@ -66,17 +62,32 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
         front.join_ok()
         r
     }
-    std.sync.Channel.release(move folders)
     door.release()
     if ran? is .Some(message) { fail SetupFailed { message: message.clone() } }
+}
+
+/// The world's folder, which says which data packs are on, and then the game's port, open as in vanilla before the rest is
+/// loaded: only the server list is answered until then.
+priv fn open_world_and_port(settings: ServerSettings, door: Door) -> OpenedFolder needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
+    let notes: Vec<mcfix.UpgradeNote> = []
+    let opened: Result<OpenedFolder, SetupFailed> = try open_folder(settings.props, settings.compact, "", mut notes)
+    for n in notes { door.tell(match n { .Started => .UpgradeStarted, .Progress(f) => .UpgradeProgress(f), .Finished => .UpgradeFinished, .Failed(why) => .UpgradeFailed(why.clone()) }) }
+    let folder = move opened?
+    let port: Result<(), SetupFailed> = try door.open(settings.props)
+    if port is .Err(e) {
+        folder.give_up()
+        fail SetupFailed { message: e.message.clone() }
+    }
+    folder
 }
 
 /// Loads what the folder and its packs say there is, and serves it.
 priv fn load_and_serve(move folder: OpenedFolder, settings: ServerSettings, access: AccessData, door: Door, signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { SetupFailed, std.sys.IoError } {
     let prepared: Result<(mcload.Loaded, PreparedConfig, mcgen.PackFiles), SetupFailed> = try {
         let l = load_packs(settings, mut folder.level, folder.fresh)?
-        let c = build_config(l.data, settings.props.network_compression_threshold, bug_link(settings.props), l.features, l.world)?
-        let files = mcgen.PackFiles.read_packed(read_data(beside(settings.data_path, "mcgen.dat"))?) catch { _ => fail SetupFailed { message: "mcgen.dat is damaged" } }
+        let c = build_config(l.data, settings.props.network_compression_threshold, bug_link(settings.props), l.features, l.world, l.items)?
+        let packed = read_data(beside(settings.data_path, "mcgen.dat"))?
+        let files = mcgen.PackFiles.read_packed(packed) catch { mcgen.BadPacked { why } => fail SetupFailed { message: "mcgen.dat ${why}" } }
         let lines: Vec<mcanvil.LogLine> = []
         lay_over(mut files, l.generation, l.world, mut lines)
         print_lines(mut lines)
@@ -89,6 +100,7 @@ priv fn load_and_serve(move folder: OpenedFolder, settings: ServerSettings, acce
             fail SetupFailed { message: e.message.clone() }
         },
     }
+    door.exist()
     let (stores, opened) = open_stores(move folder, settings.props, settings.compact, settings.compression_level, loaded.data, BlockFacts.new(loaded.data), files)?
     // From here on the world's folder is ours, whatever goes wrong.
     let ran: Result<Option<str>, std.sys.IoError> = try {
@@ -123,7 +135,7 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
     let maker: Option<mcchunk.Maker> = .Some(making)
     // Structures in the world's chunks are read and saved also when the generator makes none.
     if move unmade is .Some(l) { formats.library.push(l) }
-    formats.structures.push(structures_of(maker, formats, data, rules.seed)?)
+    formats.structures.push(structures_of(maker, formats, rules.seed)?)
     if names_of(maker, formats) is .Some(n) { formats.names.push(n) }
     if maker is .Some(m) {
         // As the world was made, whatever the settings say now.
@@ -141,6 +153,7 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
         level.w.first_mobs = !m.worlds[0].gen.settings.no_mobs
         level.w.first_random = .Some(first_random_of(m.worlds[0].gen))
     }
+    for id in strange_dimensions(plan, generation.dimensions) { log_at("WARN", "The dimension ${id} is ignored: this server has no levels besides the three of vanilla yet. What is saved of it stays as it is.") }
     let sources = slot_sources(data)
     let (laid, laid_biomes) = (generation.clone(), biomes_of(generation, world))
     if !settings.props.online_mode {
@@ -152,6 +165,7 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
     // Creative players choose the numbers of maps they ask for, so they must not know this.
     game.maps.asked = std.SecureMap.with_key(std.crypto.SipKey.random() catch { _ => fail SetupFailed { message: "the system has no random numbers" } })
     game.registries = items
+    game.names.known = load_names()
     game.packs = .Some(PackState {
         packs, features, world, generation, tags, sources, places: pack_places(settings.data_path, settings.props.level_name), level: settings.props.function_permission_level.to_u8(),
         threshold: settings.props.network_compression_threshold, bug_link: bug_link(settings.props), seen: mcexec.Packs { all: [], chosen: [] }, fresh: [],
@@ -173,13 +187,9 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
         game.level.w.border.limit = settings.props.max_world_size
         let _ = game.visit(old)
     }
-    if settings.props.management_server_enabled { game.office = .Some(Office.new(game.item_rules.names, settings.props.status_heartbeat_interval, std.sys.Clock.now() / 1_000_000)) }
-    // It reads messages by the game's data, and the game goes to a thread of its own.
-    let data_there: Vec<mcdata.Dataset> = if settings.props.management_server_enabled { [game.data.clone()] } else { [] }
-    let manage = Manage.open(settings.props, data_there)?
-    let ran: Result<bool, std.sys.IoError> = try run_threads(mut stores, formats, settings, game, config, door, mut manage, signals, began, maker, growables)
-    manage.forget()
-    if ran? { fail SetupFailed { message: "a tick took longer than max-tick-time; see crash-reports" } }
+    if run_threads(mut stores, formats, settings, game, config, door, signals, began, maker, growables)? {
+        fail SetupFailed { message: "a tick took longer than max-tick-time; see crash-reports" }
+    }
 }
 
 /// What a game needs besides its generator.
@@ -224,11 +234,10 @@ fn load_engine() -> Engine needs { std.sys.Random } fails { SetupFailed } {
 }
 
 /// How structures are saved, from the generator's library or, when it makes none, from `f`'s.
-priv fn structures_of(m: Option<mcchunk.Maker>, f: Formats, d: mcdata.Dataset, seed: i64) -> mcsave.Structures fails { SetupFailed } {
-    let n = biome_count(d)?
+priv fn structures_of(m: Option<mcchunk.Maker>, f: Formats, seed: i64) -> mcsave.Structures fails { SetupFailed } {
     let made: Option<mcsave.Structures> = .None
-    if m is .Some(maker) { if library_of(maker) is .Some(l) { made = mcsave.Structures.new(l, d, n, seed.cast_unsigned()) } }
-    if made is .None && !f.library.is_empty() { made = mcsave.Structures.new(f.library[0], d, n, seed.cast_unsigned()) }
+    if m is .Some(maker) { if library_of(maker) is .Some(l) { made = mcsave.Structures.new(l, seed.cast_unsigned()) } }
+    if made is .None && !f.library.is_empty() { made = mcsave.Structures.new(f.library[0], seed.cast_unsigned()) }
     made ?? fail SetupFailed { message: "structures.dat has no names to save" }
 }
 
@@ -236,12 +245,6 @@ priv fn structures_of(m: Option<mcchunk.Maker>, f: Formats, d: mcdata.Dataset, s
 priv fn names_of(m: Option<mcchunk.Maker>, f: Formats) -> Option<mcstruct.SavedNames> {
     if m is .Some(maker) { if library_of(maker) is .Some(l) { return (try mcstruct.SavedNames.new(l)).ok() } }
     if f.library.is_empty() { .None } else { (try mcstruct.SavedNames.new(f.library[0])).ok() }
-}
-
-/// How many biomes chunks may have.
-priv fn biome_count(d: mcdata.Dataset) -> u32 fails { SetupFailed } {
-    let .Some(r) = mcdata.synced_registry_find(d, "minecraft:worldgen/biome") else { fail SetupFailed { message: "the data file has no biomes" } }
-    mcdata.synced_entry_count(d, r)
 }
 
 /// A path in the folder of the data file.
@@ -329,7 +332,18 @@ fn Game.open_other_levels(mut g: Game, environment: mcenv.EnvData, m: mcchunk.Ma
 }
 
 /// Starts every thread, serves on this one, and joins them all. Whether a tick trapped or the watchdog stopped it.
-priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settings: ServerSettings, move game: Game, move config: PreparedConfig, door: Door, mut manage: Manage, signals: std.sys.SignalWatcher, began: u64, move maker: Option<mcchunk.Maker>, move growables: Growables) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { std.sys.IoError } {
+priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settings: ServerSettings, move game: Game, move config: PreparedConfig, door: Door, signals: std.sys.SignalWatcher, began: u64, move maker: Option<mcchunk.Maker>, move growables: Growables) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { std.sys.IoError, SetupFailed } {
+    // Management clients' messages are read by the game's data, and the game goes to a thread of its own. It must outlive the desk.
+    let data_there: Vec<mcdata.Dataset> = if settings.props.management_server_enabled { [game.data.clone()] } else { [] }
+    // List literals: the compiler refuses to `push` what holds references.
+    let desks: Vec<mcmanage.Desk> = [mcmanage.Desk.early()]
+    if !data_there.is_empty() {
+        let desk = match move mcmanage.Desk.new(data_there[0]) {
+            .Ok(d) => d,
+            .Err(why) => fail SetupFailed { message: "the management server's messages: ${why}" },
+        }
+        desks = [desk]
+    }
     let threshold = settings.props.network_compression_threshold
     let .Some(net) = door.take() else { return false }
     net.ctx.host.config = config
@@ -339,10 +353,21 @@ priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settin
     net.asks = !settings.session_discovered || settings.discovery_url.is_empty()
     let makers: u64 = if maker is .Some(_) { chunk_threads(settings.chunk_threads, std.os.cpu_count()) } else { 0 }
     let waker = net.poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
+    let .Some(manage) = door.take_manage() else {
+        waker.release()
+        return false
+    }
+    if manage.pulse() is .Some(pulse) {
+        let office = Office.new(game.item_rules.names, settings.props.status_heartbeat_interval, std.sys.Clock.now() / 1_000_000)
+        office.management.go_on(pulse)
+        game.office = .Some(office)
+    }
     let wires = Wires.with_disk(waker, makers, std.mem.replace(mut stores, Vec.new_linear()), [formats])
     wires.maker = maker
     wires.growables = .Some(growables)
-    wires.trap_test = trap_wanted()
+    let (kind, ticks, again) = trap_wanted()
+    wires.trap_test = (kind, ticks)
+    wires.trap_again = again
     mctrap.catch_traps()
     // Before any thread starts: a command that waits for its chunks gives up when nobody makes them.
     if wires.maker is .Some(_) { let _ = wires.hands.fetch_add(CHUNK_WORKERS, std.sync.Ordering.AcqRel) }
@@ -374,7 +399,7 @@ priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settin
         tasks.push_linear(fork { save_worker(wires) })
         tasks.push_linear(fork { log_worker(wires) })
         wires.log("Listening on ${listen_text(settings.props)}, started in ${(std.sys.Clock.now() - began) / 1_000_000} ms")
-        let ran: Result<(), std.sys.IoError> = try net.run(wires, mut manage, signals)
+        let ran: Result<(), std.sys.IoError> = try net.run(wires, mut manage, mut desks[0], signals)
         wires.stop()
         // Nobody sends what the tick still says, and the tick must not wait for that.
         wires.commands.close()
@@ -389,6 +414,7 @@ priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settin
         ran
     }
     std.sync.Channel.release(move games)
+    manage.forget()
     let crashed = wires.crashed.load(std.sync.Ordering.Acquire)
     let back = wires.take_apart()
     std.mem.swap(mut stores, mut back)
@@ -447,7 +473,7 @@ fn build_host(s: ServerSettings) -> Host needs { std.sys.Fs, std.sys.Clock, std.
         config: PreparedConfig.empty(),
         conducts: if p.enable_code_of_conduct { load_conducts(threshold)? } else { [] },
         resource_pack: pack?,
-        access: load_access(std.sys.Clock.wall().ns / 1_000_000)?,
+        access: load_access()?,
     }
 }
 

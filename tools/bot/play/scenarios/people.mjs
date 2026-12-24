@@ -33,6 +33,17 @@ async function trade (s) {
   return known[0]
 }
 
+/** What the three offers cost without bookshelves: three rolls of 1 to 8 from Java's generator, each with an empty roll for the shelves. */
+function offersWithoutShelves (seed) {
+  let x = (BigInt(seed) ^ 0x5DEECE66Dn) & 0xFFFFFFFFFFFFn
+  const next = () => { x = (x * 0x5DEECE66Dn + 0xBn) & 0xFFFFFFFFFFFFn; return Number(x >> 17n) }
+  return [0, 1, 2].map(i => {
+    const roll = (next() >> 28) + 1; next()
+    const cost = i === 0 ? Math.max(Math.floor(roll / 3), 1) : i === 1 ? Math.floor(roll * 2 / 3) + 1 : roll
+    return cost > i ? cost : 0
+  })
+}
+
 async function enchant (s) {
   const p = await s.join(), o = await s.floor(8, 8), at = plus(o, 2, 0, 0)
   await s.bring(p, o)
@@ -42,21 +53,24 @@ async function enchant (s) {
   await s.sign('experience levels', () => p.xp?.level === 30, 2000, () => `/experience set 30 levels: the client was told ${JSON.stringify(p.xp)}`)
   await p.open(at, 'enchantment')
   await p.put('iron_sword', 0); await p.put('lapis_lazuli', 1, 5)
-  const d = await until(() => p.window.data[2] > 0 && p.window.data[6] >= 0 && p.window.data, 3000, () => `no offers: ${JSON.stringify(p.window.data)}`)
-  assert(d[0] >= 1 && d[0] <= 2 && d[1] >= 1 && d[1] <= 6 && d[2] >= 1 && d[2] <= 8, `without bookshelves the three cost 1-2, 1-6 and 1-8 levels, here ${d[0]}, ${d[1]}, ${d[2]}`)
-  const clue = [d[6], d[9]]
-  const w = new Writer(); w.varint(p.window.id); w.varint(2); p.send('play', 'container_button_click', w)
+  // The seed decides what is offered; an offer below its place in the list is none (0), so the third may be missing.
+  const seed = Number(/(-?\d+)\s*$/.exec(await s.must(`data get entity ${p.name} XpSeed`))?.[1] ?? NaN)
+  assert(Number.isInteger(seed) && seed !== 0, `the seed of the enchantments is ${seed}: every new player would be offered the same`)
+  const costs = offersWithoutShelves(seed), best = costs.findLastIndex(c => c > 0)
+  const d = await until(() => costs.every((c, i) => p.window.data[i] === c && (p.window.data[4 + i] >= 0) === c > 0) && p.window.data, 3000, () => `for the seed ${seed} the offers cost ${costs}, here: ${JSON.stringify(p.window.data)}`)
+  const clue = [d[4 + best], d[7 + best]], price = best + 1
+  const w = new Writer(); w.varint(p.window.id); w.varint(best); p.send('play', 'container_button_click', w)
   await until(() => p.slot(0)?.parts.enchantments, 3000, 'the sword was not enchanted')
   const got = p.slot(0).parts.enchantments
   same(`the level of the enchantment that was shown (${clue[0]})`, got[clue[0]], clue[1])
-  await until(() => p.xp.level === 27, 2000, () => `the third offer costs 3 levels, 30 became ${p.xp.level}`)
-  await p.inSlot(1, 'lapis_lazuli', 2, 2000, 'three lapis were used')
-  return `enchantments ${JSON.stringify(got)}`
+  await until(() => p.xp.level === 30 - price, 2000, () => `offer ${price} costs ${price} levels, 30 became ${p.xp.level}`)
+  await p.inSlot(1, 'lapis_lazuli', 5 - price, 2000, 'the lapis was used')
+  return `offers for ${costs} levels, enchantments ${JSON.stringify(got)}`
 }
 
-/// Somebody who was made an operator before they came.
+/// Somebody who was made an operator before they came. In small letters: offline, that is whom a name nobody knows stands for.
 async function operator (s, at = null) {
-  const name = 'Op' + Math.random().toString(36).slice(2, 9)
+  const name = 'op' + Math.random().toString(36).slice(2, 9)
   await s.must(`op ${name}`)
   const p = await s.join(name)
   if (at) await s.bring(p, at)
@@ -331,6 +345,8 @@ async function exchange (s) {
   await last.lookAt({ x: to.at.x, y: to.at.y + 1, z: to.at.z }); last.drop(true)
   await last.has('diamond', 0)
   const item = await until(() => to.lying('diamond', 10)[0], 2000, 'the thrown diamonds are not seen')
+  // They land between the two, within reach of both: whoever threw steps back before they can be picked up.
+  await last.walk(last.at.x, last.at.z + (last === a ? -2 : 2))
   await sleep(2200)
   if (to.entities.has(item.id)) await to.walk(item.x, item.z, { within: 0.4 })
   await to.has('diamond', 6, 3000, 'thrown by one, picked up by the other')

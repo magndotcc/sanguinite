@@ -212,6 +212,19 @@ public class UseLevel extends RigLevel {
         log("Z " + BuiltInRegistries.PARTICLE_TYPE.getKey(p.getType()).getPath() + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + n + " " + Rig.d(a) + " " + Rig.d(b) + " " + Rig.d(c) + " " + Rig.d(s));
         return 0;
     }
+    /** All other ways to send particles come through here: three speeds, and how the client scatters them. */
+    @Override public <T extends ParticleOptions> int sendParticles(T p, boolean far, boolean always, double x, double y, double z, int n, double a, double b, double c, double u, double v, double w, net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket.RandomizationType how) {
+        String with = p instanceof net.minecraft.core.particles.SpellParticleOption s ? ":" + RigLevel.get(net.minecraft.core.particles.SpellParticleOption.class, "color", s) + ":" + f(s.getPower()) : "";
+        log("Zz " + BuiltInRegistries.PARTICLE_TYPE.getKey(p.getType()).getPath() + with + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + n + " " + Rig.d(a) + " " + Rig.d(b) + " " + Rig.d(c) + " " + Rig.d(u) + " " + Rig.d(v) + " " + Rig.d(w) + " " + how.ordinal() + (far ? " far" : "") + (always ? " always" : ""));
+        return 0;
+    }
+    /** Whom a smash with a mace left with dust to throw up when they land; asked once after each step. */
+    static void dusty() {
+        for (Entity e : live.entities) if (e instanceof net.minecraft.server.level.ServerPlayer p && (Boolean) RigLevel.get(net.minecraft.server.level.ServerPlayer.class, "spawnExtraParticlesOnFall", p)) {
+            log("dusty " + e.getId());
+            p.setSpawnExtraParticlesOnFall(false);
+        }
+    }
     @Override public void destroyBlockProgress(int id, BlockPos p, int progress) { log("K " + id + " " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + progress); }
     @Override public void globalLevelEvent(int type, BlockPos p, int data) { log("G " + type + " " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + data); }
     /** Lightning that came down since the last step was written: it gets its place and its cause only after it is added. */

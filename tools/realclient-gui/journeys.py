@@ -457,7 +457,7 @@ def darts():
     t.con(f"{IN_END} run fill -20 62 -20 20 74 20 air replace obsidian", 0.1)  # what other scenes stood on would stop arrows
     # only what a player has shot hurts it
     owner = "[I;" + ",".join(re.findall(r"-?\d+", t.con(f"data get entity {t.N} UUID", 0.1).split("[I;")[-1].split("]")[0])) + "]"
-    for name, x, y, z in (("the west", -8, 1.5, 0), ("the east", 8, 1.5, 0), ("the north", 0, 1.5, -8), ("the south", 0, 1.5, 8), ("above", 0, 8, 0)):
+    for name, x, y, z in (("the west", -8, 1.5, 0), ("the east", 8, 1.5, 0), ("the north", 0, 1.5, -8), ("the south", 0, 1.5, 8), ("above", 0, 7, 0)):  # not 8: at 5 a tick it would begin its second tick just on the edge, which is no hit
         lands()
         t.con("tick freeze", 0.2)  # perched it keeps the speed it landed with, and hovering it slides on by it, out of an arrow's way
         t.con(f"data merge entity {DRAGON} {{Motion:[0.0d,0.0d,0.0d],DragonPhase:10}}", 0.05)  # it does not heed arrows while it sits

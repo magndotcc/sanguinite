@@ -6,7 +6,7 @@ import { decodeLevelChunk, chunkBlock, validateChunkSections } from '../../../to
 import { join, runTests, until_ } from './client.mjs'
 import { Server, sleep } from './server.mjs'
 
-const BLOCKS = JSON.parse(fs.readFileSync('/tmp/mc-ref-26/generated/reports/blocks.json', 'utf8'))
+const BLOCKS = JSON.parse(fs.readFileSync(process.env.BMC_BLOCKS || '/tmp/mc-ref-26/generated/reports/blocks.json', 'utf8'))
 /** The states of a block, by its name. */
 const states = name => new Set(BLOCKS['minecraft:' + name].states.map(s => s.id))
 const [NETHERRACK, BEDROCK, END_STONE, PORTAL, OBSIDIAN] = ['netherrack', 'bedrock', 'end_stone', 'nether_portal', 'obsidian'].map(states)

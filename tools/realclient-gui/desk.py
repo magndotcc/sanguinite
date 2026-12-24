@@ -64,6 +64,7 @@ def start():
         f.write(f"{p.pid} " + open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[19])
     for _ in range(100):
         if all(env().values()) and not message("-t", "get_version").returncode:
+            subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--session", NAME, "keep"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             return
         if p.poll() is not None:
             break
@@ -98,6 +99,14 @@ elif CMD == "stop":
             os.kill(pid, signal.SIGKILL)
 elif not alive():
     sys.exit("the hidden desktop does not run")
+elif CMD == "keep":
+    # A mouse and a keyboard that stay: when the last one is unplugged, programs let go of theirs, and on a busy machine the next click
+    # comes before they have taken up the new one. Ends with the desktop.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import wlinput
+    held = wlinput.Display(f"{DIR}/{env()['WAYLAND_DISPLAY']}")
+    while alive():
+        time.sleep(1)
 elif CMD == "windows":
     print(json.dumps(windows(json.loads(message("-t", "get_tree").stdout))))
 elif CMD == "run":

@@ -16,7 +16,7 @@ import * as P from '../../../tools/bot/lib/packets.mjs'
 import { Writer } from '../../../tools/bot/lib/wire.mjs'
 import { join, reason, runTests, status, until_ } from './client.mjs'
 import { Rcon } from './rcon.mjs'
-import { Server, freePort, sleep } from './server.mjs'
+import { ROOT, Server, freePort, sleep } from './server.mjs'
 
 const varint = v => { const w = new Writer(); w.varint(v); return w.bytes() }
 const body = w => Buffer.isBuffer(w) ? w : w.bytes()
@@ -99,6 +99,57 @@ const tests = {
     for (const c of [...all, ...more]) c.destroy()
     await sleep(1500); console.log(`half open: ${mb(s.rssKb())} after`)
     fine(r, { status: 1000 }); assert.equal(late.state, 'play'); assert.ok(r.most < before + 700000, r.text)
+    await s.stop()
+  },
+
+  async half_logged_in () {
+    const s = await start('flood-login'); const here = await join(s.port, 'Here')
+    // From four addresses everything the server keeps open, each stopped where it says that it wants to log in.
+    const begin = plain(0, P.handshake(P.PROTOCOL, 'localhost', s.port, 2)); const all = []
+    for (let i = 0; i < 4096; i++) { const c = raw(s.port, `127.0.2.${1 + i % 4}`); c.on('connect', () => c.write(begin)); all.push(c); if (i % 200 === 199) await sleep(30) }
+    await sleep(1000)
+    const gone = () => all.filter(c => c.gone).length; const before = gone()
+    const late = []; for (let i = 0; i < 5; i++) late.push((await join(s.port, 'Late' + i, { from: '127.0.4.1' }).catch(e => ({ state: String(e) }))).state)
+    console.log(`half logged in: ${all.length - before} open, then five players: ${late.join(' ')}; ${gone() - before} were let go for them`)
+    assert.ok(before < 10, `${before} were gone too early`); assert.deepEqual(late, Array(5).fill('play')); assert.ok(gone() - before < 20); assert.equal(here.closed, false)
+    for (const c of all) c.destroy()
+    await s.stop()
+  },
+
+  async few_descriptors () {
+    // A system that lets a process open few files: silent connections must neither keep players out nor stop the world from being saved.
+    const run = path.join(ROOT, 'build', 'few-files'); fs.writeFileSync(run, '#!/bin/sh\nulimit -n 200\nexec "$REAL_BMC" "$@"\n', { mode: 0o755 })
+    const real = process.env.BMC_BIN || path.join(ROOT, 'build/bmc'), was = process.env.BMC_BIN
+    process.env.REAL_BMC = real; process.env.BMC_BIN = run
+    let s; try { s = await start('flood-files') } finally { if (was === undefined) delete process.env.BMC_BIN; else process.env.BMC_BIN = was }
+    const here = await join(s.port, 'Here'); const all = [], quiet = s.log.length
+    for (let i = 0; i < 400; i++) { all.push(raw(s.port, `127.0.10.${1 + i % 4}`)); if (i % 50 === 49) await sleep(20) }
+    await sleep(500)
+    const from = Date.now(); const late = await join(s.port, 'Late', { from: '127.0.4.1' }).catch(e => ({ state: String(e) })); const took = Date.now() - from
+    s.type('setblock 3 -50 3 stone'); s.type('save-all flush'); await until_(() => /Saved the game/.test(s.log.slice(quiet)), 8000, 'the world to be saved').catch(() => {})
+    const files = fs.readdirSync(`/proc/${s.pid}/fd`).length
+    console.log(`few descriptors: ${files} open of 200, ${all.filter(c => c.gone).length} of 400 silent ones dropped; a player who came then: ${late.state} after ${took} ms`)
+    const said = s.log.slice(quiet).split('\n').filter(l => /WARN|ERROR/.test(l)); console.log(said.slice(0, 6).join('\n'))
+    assert.equal(late.state, 'play'); assert.ok(took < 5000, `${took} ms`); assert.ok(!here.closed, 'a player was dropped'); assert.match(s.log.slice(quiet), /Saved the game/); assert.deepEqual(said, [])
+    for (const c of all) c.destroy()
+    await s.stop()
+  },
+
+  async full_house () {
+    // Every place taken by somebody who says nothing, or stops after 3 bytes: each newcomer takes the place of the one who came first.
+    const PLACES = 4096; const s = await start('flood-full'); const here = await join(s.port, 'Here')
+    const all = []; const dropped = () => all.filter(c => c.gone).length
+    for (let i = 0; i < PLACES - 1; i++) { const c = raw(s.port, `127.0.9.${1 + i % 8}`); if (i % 2) c.on('connect', () => c.write(Buffer.from([255, 255, 127]))); all.push(c); if (i % 50 === 49) await sleep(10) }
+    await until_(() => all.every(c => !c.connecting), 5000, 'all to be connected'); await status(s.port).catch(() => {})
+    // The status request itself was one too many, unless it was gone before the next came.
+    const early = dropped(); assert.ok(early <= 1, `${early} dropped while there was room`)
+    const more = []; for (let i = 0; i < 5; i++) { more.push(raw(s.port, '127.0.9.9')); await sleep(20) }
+    await until_(() => dropped() >= 5, 3000, 'the first to be dropped')
+    const gone = all.flatMap((c, i) => c.gone ? [i] : []); const late = await join(s.port, 'Late', { from: '127.0.4.1' }).catch(e => ({ state: String(e) }))
+    console.log(`full house: ${gone.length} dropped for 5 newcomers, numbers ${gone.join(' ')}; a player who came then: ${late.state}`)
+    assert.ok(Math.max(...gone) < 40, 'those who came first go first'); assert.ok(gone.length <= 6, `${gone.length} dropped`)
+    assert.ok(more.every(c => !c.gone), 'a newcomer was dropped'); assert.equal(late.state, 'play'); assert.ok(!here.closed, 'a player was dropped')
+    for (const c of [...all, ...more]) c.destroy()
     await s.stop()
   },
 

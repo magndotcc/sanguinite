@@ -10,6 +10,8 @@ const PROFILE_KEPT_NS: u64 = 600_000_000_000
 
 pub enum Errand {
     Profile { number: u64, who: mcexec.ProfileAsk }
+    /// Only the id and the right spelling of a name.
+    Name { number: u64, name: str }
     /// The files of a finished `/perf` and the name for them, without `.zip`.
     Report { number: u64, name: str, files: Vec<(str, str)> }
 }
@@ -21,6 +23,7 @@ pub struct ErrandDone {
 
 pub enum ErrandResult {
     Profile(Option<mcproto.GameProfile>)
+    Name(Option<(std.Uuid, str)>)
     Report(Option<str>)
 }
 
@@ -38,6 +41,8 @@ pub struct Errands {
     waiting: Vec<Waiting> = []
     /// Not yet handed to the thread: commands cannot reach it.
     unsent: Vec<Errand> = []
+    /// What came while a command waited for something else.
+    early: Vec<ErrandDone> = []
 }
 
 fn Errands.add(mut e: Errands, src: mcexec.Source, who: Option<mcexec.ProfileAsk>) -> u64 {
@@ -55,10 +60,10 @@ fn Game.ask_profile(mut g: Game, src: mcexec.Source, who: mcexec.ProfileAsk) {
 /// Hands over what commands asked for, and tells what has come.
 fn Game.run_errands(mut g: Game, w: Wires) needs { std.sys.Clock } {
     for e in std.mem.replace(mut g.errands.unsent, []) {
-        let number = match e { .Profile { number, .. } => number, .Report { number, .. } => number }
-        let nothing: ErrandResult = if e is .Profile { .. } { .Profile(.None) } else { .Report(.None) }
+        let (number, nothing): (u64, ErrandResult) = match e { .Profile { number, .. } => (number, .Profile(.None)), .Name { number, .. } => (number, .Name(.None)), .Report { number, .. } => (number, .Report(.None)) }
         if w.errands.try_send(e.clone()).is_err() { g.errand_ended(w, number, nothing) }
     }
+    for done in std.mem.replace(mut g.errands.early, []) { g.errand_ended(w, done.number, done.what) }
     for _ in 0..ERRAND_QUEUE {
         let .Ok(done) = w.errands_done.try_recv() else { break }
         g.errand_ended(w, done.number, done.what)
@@ -77,6 +82,8 @@ priv fn Game.errand_ended(mut g: Game, w: Wires, number: u64, what: ErrandResult
             let tag: Option<mcnbt.Tag> = if profile is .Some(p) { tag_of_profile(p) } else { .None }
             g.with_engine(w, { mut c, mut g => mcexec.profile_came(mut g, c.state.scores, src, who, tag) })
         },
+        // Who asked waits elsewhere, see names.blood.
+        .Name(_) => {},
         .Report(name) => {
             if name is .None { w.log_as("ERROR", "The report of /perf could not be written") }
             g.with_engine(w, { mut c, mut g => mcexec.perf_saved(mut g, c.state.scores, src, name) })
@@ -169,25 +176,38 @@ fn read_whole_profile(status: u16, body: [u8]) -> Option<mcproto.GameProfile> {
     read_profile(body, name.clone())
 }
 
+/// Five minutes after the first failure, twice as long after each further one, up to 64 times as long.
+fn failure_pause(before: u64) -> u64 { 300_000_000_000u64 << std.num.min(before, 6).to_u32() }
+
 priv struct Asker {
     discovery: str
     session: str
     timeout_ms: u64
     places: Option<ProfilePlaces>
+    /// How often in a row the discovery document could not be read, and until when it is left alone therefore.
+    failures: u64
+    not_before: u64
     by_name: ProfileCache
     by_id: ProfileCache
 }
 
 /// The addresses, from the discovery document once it could be read. Another session server than Mojang's has its
-/// profiles where Mojang's once were.
-priv fn Asker.find_places(mut a: Asker) needs { std.sys.Process } {
+/// profiles where Mojang's once were. Without a connection only the first asker waits: the next try is minutes away, as in
+/// vanilla (`RetryableFetch`), and until then nobody is found, at once.
+priv fn Asker.find_places(mut a: Asker) needs { std.sys.Process, std.sys.Clock } {
     if a.places is .Some(_) { return }
     if a.discovery.is_empty() {
         let end = if a.session.ends_with("/") { a.session.len() - 1 } else { a.session.len() }
         a.places = .Some(ProfilePlaces { by_name: "", by_id: "${a.session[..end]}/profile/{profileId}" })
         return
     }
-    let .Some((200, document)) = http_get(a.discovery, a.timeout_ms) else { return }
+    if std.sys.Clock.now() < a.not_before { return }
+    let .Some((200, document)) = http_get(a.discovery, a.timeout_ms) else {
+        a.not_before = std.sys.Clock.now() + failure_pause(a.failures)
+        a.failures += 1
+        return
+    }
+    a.failures = 0
     a.places = .Some(profile_places(document))
 }
 
@@ -204,23 +224,29 @@ priv fn Asker.by_id(mut a: Asker, id: std.Uuid) -> Option<mcproto.GameProfile> n
     profile
 }
 
+/// `findProfileByName`: the id of a name, and how it is spelt.
+priv fn Asker.id_of(mut a: Asker, name: str) -> Option<(std.Uuid, str)> needs { std.sys.Process, std.sys.Clock } {
+    if !is_player_name(name) { return .None }
+    a.find_places()
+    let .Some(places) = a.places else { return .None }
+    if places.by_name.is_empty() { return .None }
+    let .Some((status, body)) = http_get(places.by_name.replace("{name}", url_encode(std.text.ascii_lower_str(name))), a.timeout_ms) else { return .None }
+    read_name_and_id(status, body)
+}
+
 priv fn Asker.by_name(mut a: Asker, name: str) -> Option<mcproto.GameProfile> needs { std.sys.Process, std.sys.Clock } {
     if !is_player_name(name) { return .None }
     if a.by_name.find(name, std.sys.Clock.now()) is .Some(known) { return known }
-    a.find_places()
-    let .Some(places) = a.places else { return .None }
     let profile: Option<mcproto.GameProfile> = .None
-    if !places.by_name.is_empty() {
-        let address = places.by_name.replace("{name}", url_encode(std.text.ascii_lower_str(name)))
-        if http_get(address, a.timeout_ms) is .Some((status, body)) { if read_name_and_id(status, body) is .Some((id, _)) { profile = a.by_id(id) } }
-    }
+    if a.id_of(name) is .Some((id, _)) { profile = a.by_id(id) }
     a.by_name.keep(name, profile, std.sys.Clock.now())
     profile
 }
 
 /// Runs errands until the queue closes.
 pub fn errand_worker(w: Wires, discovery: str, session: str, timeout_ms: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let a = Asker { discovery: discovery.clone(), session: session.clone(), timeout_ms, places: .None, by_name: ProfileCache { kept: [] }, by_id: ProfileCache { kept: [] } }
+    w.runner.store(true, std.sync.Ordering.Release)
+    let a = Asker { discovery: discovery.clone(), session: session.clone(), timeout_ms, places: .None, failures: 0, not_before: 0, by_name: ProfileCache { kept: [] }, by_id: ProfileCache { kept: [] } }
     while (try w.errands.recv()).ok() is .Some(errand) {
         let done = match errand {
             .Profile { number, who } => {
@@ -228,6 +254,7 @@ pub fn errand_worker(w: Wires, discovery: str, session: str, timeout_ms: u64) ne
                 let profile: Option<mcproto.GameProfile> = if w.stopping() { .None } else { match who { .Name(n) => a.by_name(n), .Id(hi, lo) => a.by_id(std.Uuid { hi, lo }) } }
                 ErrandDone { number, what: .Profile(profile) }
             },
+            .Name { number, name } => ErrandDone { number, what: .Name(if w.stopping() { .None } else { a.id_of(name) }) },
             .Report { number, name, files } => ErrandDone { number, what: .Report(save_report("debug/profiling", name, files) catch { std.sys.IoError { .. } => Option<str>.None }) },
         }
         if w.errands_done.send(done).is_err() { return }

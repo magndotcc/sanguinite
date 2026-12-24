@@ -1,0 +1,114 @@
+// Whom the server knows by name (`CachedUserNameToIdResolver`), kept in usercache.json: everybody who was here in the
+// last month and everybody a command named. Others are asked of Mojang, while the game stands still as vanilla's does.
+namespace bmc
+
+/// More names than this are cut back to the latest, `mcconf.USER_CACHE_KEPT`: in offline mode anybody can bring new ones.
+const NAMES_AT_MOST: u64 = 4096
+/// The game waits for Mojang no longer than this: vanilla's 5 seconds to connect and 5 to read.
+const NAME_WAIT_NS: u64 = 10_000_000_000
+
+pub struct Names {
+    pub known: mcconf.UserCache
+    /// A name in small letters that is not known: the command that needs it runs again when Mojang has answered.
+    wanted: Option<str>
+    /// That answer, for whom it was asked.
+    answer: Option<(str, Option<(std.Uuid, str)>)>
+    /// How long this tick has stood still for answers.
+    waited_ns: u64
+}
+
+fn Names.new() -> Names { Names { known: mcconf.UserCache.new(), wanted: .None, answer: .None, waited_ns: 0 } }
+
+/// usercache.json. One that cannot be read counts as empty, as in vanilla.
+fn load_names() -> mcconf.UserCache needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let read: Result<mcconf.UserCache, mcconf.ConfError> = try mcconf.UserCache.load("usercache.json")
+    match move read {
+        .Ok(names) => names,
+        .Err(e) => {
+            log_at("WARN", "Failed to load profile cache usercache.json: ${e.message}")
+            mcconf.UserCache.new()
+        },
+    }
+}
+
+/// `UserNameToIdResolver.add`.
+fn Game.remember_name(mut g: Game, id: std.Uuid, name: str) {
+    if g.names.known.len() >= NAMES_AT_MOST {
+        let all = g.names.known.entries()
+        g.names.known = mcconf.UserCache.new()
+        for k in 1..mcconf.USER_CACHE_KEPT + 1 {
+            let e = mcconf.USER_CACHE_KEPT - k
+            g.names.known.add(all[e].id, all[e].name, all[e].expires_ms)
+        }
+    }
+    let _ = g.names.known.remove_uuid(id)
+    g.names.known.add_now(id, name, g.wall_ms, g.measuring.zone)
+    g.after.save(.Names)
+}
+
+/// Somebody comes in: from now on they are known. The name they had when they were here last, if it was another.
+fn Game.meet(mut g: Game, i: u64) -> Option<str> needs { std.sys.Clock } {
+    g.note_zone()
+    let id = std.Uuid { hi: g.players[i].profile.id.high, lo: g.players[i].profile.id.low }
+    let name = g.players[i].profile.name.clone()
+    let old: Option<str> = .None
+    // Also one that has expired: only looking for a name forgets those.
+    if g.names.known.by_uuid(id, i64.MIN) is .Some(e) { if std.text.ascii_lower_str(e.name) != std.text.ascii_lower_str(name) { old = .Some(e.name.clone()) } }
+    g.remember_name(id, name)
+    old
+}
+
+/// `UserNameToIdResolver.get`. None with `Names.wanted` set: ask again after `await_name`. In offline mode Mojang is asked
+/// too, and who is not known there gets the id of an offline player, of the name in small letters.
+fn Game.profile_named(mut g: Game, name: str) -> Option<mcexec.Profile> {
+    let small = std.text.ascii_lower_str(name)
+    if g.names.known.by_name(small, g.wall_ms) is .Some(e) { return .Some(mcexec.Profile { hi: e.id.hi, lo: e.id.lo, name: e.name.clone() }) }
+    let found: Option<(std.Uuid, str)> = .None
+    if is_player_name(small) {
+        let answer = std.mem.replace(mut g.names.answer, .None)
+        let mine = if answer is .Some((asked, _)) { asked == small } else { false }
+        if !mine {
+            g.names.wanted = .Some(small)
+            return .None
+        }
+        if answer is .Some((_, what)) { found = what }
+    }
+    if found is .None && !g.rules.online_mode {
+        let id = mccrypt.offline_uuid(small)
+        found = .Some((std.Uuid { hi: id.hi, lo: id.lo }, small))
+    }
+    let .Some((id, spelt)) = found else { return .None }
+    g.remember_name(id, spelt)
+    .Some(mcexec.Profile { hi: id.hi, lo: id.lo, name: spelt.clone() })
+}
+
+/// Waits for what Mojang says about a name; no answer counts as nobody. The watchdog does not count this time, nor do later
+/// ticks catch it up: a dozen new names would end the server while the name service is down.
+fn Game.await_name(mut g: Game, w: Wires, name: str) needs { std.sys.Clock } {
+    g.errands.last += 1
+    let number = g.errands.last
+    let result: Option<(std.Uuid, str)> = .None
+    let until = std.sys.Clock.now() + NAME_WAIT_NS
+    // Nobody is there to ask, as in most tests.
+    if !w.runner.load(std.sync.Ordering.Acquire) {
+        g.names.answer = .Some((name.clone(), result))
+        return
+    }
+    let from = std.sys.Clock.now()
+    let due = w.due_ns.load(std.sync.Ordering.Acquire)
+    let waits = w.errands.try_send(.Name { number, name: name.clone() }).is_ok()
+    while waits && !w.stopping() && std.sys.Clock.now() < until {
+        if w.errands_done.try_recv() is .Ok(done) {
+            if done.number == number {
+                if done.what is .Name(who) { result = who.clone() }
+                break
+            }
+            g.errands.early.push(done)
+            continue
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+        if due != 0 { w.due_ns.store(due + (std.sys.Clock.now() - from), std.sync.Ordering.Release) }
+    }
+    g.names.waited_ns += std.sys.Clock.now() - from
+    g.names.answer = .Some((name.clone(), result))
+}

@@ -175,6 +175,7 @@ public final class Play {
         level.events.setLength(0);
         out.println("> " + command);
         try { s.run(); } catch (Exception e) { throw new IllegalStateException(command, e); }
+        UseLevel.dusty();
         dump();
     }
 

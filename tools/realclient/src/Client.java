@@ -119,6 +119,7 @@ final class Client {
   RegistryAccess.Frozen access;
   boolean brandSeen;
   boolean featuresSeen;
+  net.minecraft.world.flag.FeatureFlagSet features = net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
   final List<KnownPack> serverPacks = new ArrayList<>();
 
   // --- play
@@ -614,6 +615,7 @@ final class Client {
     switch (p) {
       case ClientboundUpdateEnabledFeaturesPacket f -> {
         featuresSeen = true;
+        features = net.minecraft.world.flag.FeatureFlags.REGISTRY.fromNames(f.features(), i -> error("a feature vanilla does not know", i.toString()));
         if (!f.features().contains(Identifier.withDefaultNamespace("vanilla"))) error("vanilla's features not enabled", f.features().toString());
       }
       case ClientboundSelectKnownPacks k -> {
@@ -983,7 +985,11 @@ final class Client {
       }
     });
     if (commands.getChildren().isEmpty()) error("no commands", "");
-    Expected.compare(c, opLevel, say);
+    Expected.compare(c, opLevel, features, say);
+  }
+
+  private static String few(String s) {
+    return s.length() > 300 ? s.substring(0, 300) + "..." : s;
   }
 
   private void advancements(ClientboundUpdateAdvancementsPacket a) {
@@ -991,7 +997,14 @@ final class Client {
     a.removed().forEach(i -> {
       if (advancements.get(i) == null) odd("removes an advancement the client does not have", i.toString());
     });
-    advancements.remove(a.removed());
+    // Vanilla's server lists them as a HashSet does.
+    Set<Identifier> listed = new HashSet<>();
+    a.removed().forEach(listed::add);
+    if (!new ArrayList<>(listed).equals(new ArrayList<>(a.removed()))) odd("removes advancements in another order than vanilla", few(a.removed().toString()));
+    // With an advancement go those below it. Vanilla's client then warns of each that is named later, with its own server too.
+    a.removed().forEach(i -> {
+      if (advancements.get(i) != null) advancements.remove(Set.of(i));
+    });
     int before = advancements.nodes().size();
     Set<Identifier> added = new HashSet<>();
     a.added().forEach(x -> {

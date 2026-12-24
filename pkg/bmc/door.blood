@@ -1,5 +1,6 @@
 // The port while the world loads. The net loop starts on a thread of its own before anything is loaded and answers the
-// server list; who wants to play waits. Once everything is there, the thread that loaded it goes on with the same loop.
+// server list; who wants to play waits. The management server is there even before the game's port, so that its clients hear of
+// a world's upgrade. Once everything is there, the thread that loaded it goes on with the same loop.
 namespace bmc
 
 /// Lends the net loop to the thread that keeps the port open, and gets it back.
@@ -7,47 +8,86 @@ pub struct Door {
     /// The loop on its way there and back, one place each.
     lent: std.sync.Channel<Net>
     back: std.sync.Channel<Net>
+    lent_manage: std.sync.Channel<Manage>
+    back_manage: std.sync.Channel<Manage>
     /// Says that the thread runs. Without that, whoever loads could be handed its job while waiting for another one,
     /// and would wait for itself.
     begun: std.sync.Channel<bool>
     loaded: std.sync.Atomic<bool>
+    /// The game's port once it is open, -1 before.
+    port: std.sync.Atomic<i32>
+    /// Whether vanilla would have its server object: from then on management clients wait instead of being refused.
+    exists: std.sync.Atomic<bool>
+    /// What management clients are to be told.
+    news: std.sync.Channel<mcmanage.Notice>
     waker: std.sys.Waker
 }
 
-/// Opens the port for `settings`. Its loop has a `Host` without configuration packets.
-priv fn open_net(settings: ServerSettings) -> Net needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed, std.sys.IoError } {
+/// The net loop for `settings`, without its port. It has a `Host` without configuration packets.
+priv fn open_net(settings: ServerSettings) -> Net needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, Allocator } fails { SetupFailed, std.sys.IoError } {
     let host = build_host(settings)?
     let factory = mccrypt.ServerSideFactory.new(settings.props.key_rotation_period_seconds.to_i64() * 1000) catch {
         _ => fail SetupFailed { message: "the system has no random numbers" },
     }
-    let address = listen_address(settings.props)?
+    let net = Net.new(Ctx.waiting(host, factory), std.sys.Poll.open()?, -1, Remote.open(settings.props)?)?
+    net.most = connections_for(most_open_files())
+    net
+}
+
+/// Opens the game's port, and the thread at the door goes on with it.
+fn Door.open(d: Door, p: mcconf.ServerProperties) needs { std.sys.Net } fails { SetupFailed } {
+    let address = listen_address(p)?
     // Without server-ip: IPv6 and IPv4 on one socket, or only IPv4 where the system has no IPv6.
-    let listener = if settings.props.server_ip.is_empty() {
+    let listener = if p.server_ip.is_empty() {
         open_listener(std.sys.SocketAddr.unspecified_v6(address.port())) catch { SetupFailed { .. } => open_listener(address)? }
     } else {
         open_listener(address)?
     }
-    Net.new(Ctx.waiting(host, factory), std.sys.Poll.open()?, listener, Remote.open(settings.props)?)?
+    d.port.store(listener, std.sync.Ordering.Release)
+    d.waker.wake()
 }
 
-pub fn Door.new(move net: Net) -> Door fails { std.sys.IoError } {
-    let waker = net.poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
-    let d = Door { lent: std.sync.Channel.new(1), back: std.sync.Channel.new(1), begun: std.sync.Channel.new(1), loaded: std.sync.Atomic.new(false), waker }
+/// Has the management clients told of something.
+fn Door.tell(d: Door, move n: mcmanage.Notice) {
+    let _ = d.news.try_send(n)
+    d.waker.wake()
+}
+
+/// The packs are loaded: vanilla makes its server object now.
+fn Door.exist(d: Door) { d.exists.store(true, std.sync.Ordering.Release) }
+
+pub fn Door.new(move net: Net, move manage: Manage) -> Door fails { std.sys.IoError } {
+    let waker = net.poll.waker(std.sys.Token { raw: TOKEN_WAKER }) catch {
+        std.sys.IoError { kind, path } => {
+            manage.forget()
+            fail std.sys.IoError { kind, path: path.clone() }
+        },
+    }
+    let d = Door {
+        lent: std.sync.Channel.new(1), back: std.sync.Channel.new(1), lent_manage: std.sync.Channel.new(1), back_manage: std.sync.Channel.new(1), begun: std.sync.Channel.new(1),
+        loaded: std.sync.Atomic.new(false), port: std.sync.Atomic.new(-1), exists: std.sync.Atomic.new(false), news: std.sync.Channel.unbounded(), waker,
+    }
     let _ = d.lent.try_send(net)
+    if move d.lent_manage.try_send(manage) is .Err(e) { lost(e) }
     d
 }
+
+fn lost(move e: std.sync.SendError<Manage>) { match move e { .Full { item } => item.forget(), .Closed { item } => item.forget() } }
 
 /// The job of the thread at the door: serves until `Door.take`.
 fn Door.keep(d: Door) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, mccrypt.AesNative } {
     let _ = d.begun.try_send(true)
     let .Ok(net) = d.lent.try_recv() else { return }
+    let .Ok(manage) = d.lent_manage.try_recv() else { return }
     // Nobody is at the other end of these: before the world is there no connection has anything to tell the tick.
     let wires = Wires.new(d.waker.share(), 0)
-    let went: Result<(), std.sys.IoError> = try net.serve_door(wires, d.loaded)
+    let went: Result<(), std.sys.IoError> = try net.serve_door(wires, mut manage, d)
     // Whatever is wrong with the queue is seen again by the loop that goes on with it.
     if went is .Err(e) { log_at("WARN", "The port has to wait for the world: ${e.kind}") }
     while wires.lines.try_recv() is .Ok(line) { print_line(line) }
     wires.release()
+    // There is room for one, and this is the only one.
+    if move d.back_manage.try_send(manage) is .Err(e) { lost(e) }
     let _ = d.back.try_send(net)
 }
 
@@ -58,16 +98,26 @@ fn Door.wait(d: Door) { let _ = try d.begun.recv() }
 fn Door.take(d: Door) -> Option<Net> {
     if d.loaded.swap(true, std.sync.Ordering.AcqRel) { return .None }
     d.waker.wake()
-    (try d.back.recv()).ok()
+    let net = (try d.back.recv()).ok() ?? return .None
+    // It may have been opened when the loop had ended already.
+    if net.listener < 0 { net.listener = d.port.load(std.sync.Ordering.Acquire) }
+    .Some(net)
 }
+
+/// The management server's door, after `take`.
+fn Door.take_manage(d: Door) -> Option<Manage> { match move d.back_manage.try_recv() { .Ok(m) => .Some(m), .Err(_) => .None } }
 
 /// Closes the port if nobody took the loop: nothing could be loaded.
 fn Door.shut(d: Door) needs { std.sys.Net, std.sys.Poll } {
     if d.take() is .Some(net) { net.abandon() }
+    if move d.take_manage() is .Some(m) { m.abandon() }
 }
 
 fn Door.release(move d: Door) {
-    let Door { lent, back, begun, loaded: _, waker } = move d
+    let Door { lent, back, lent_manage, back_manage, begun, loaded: _, port: _, exists: _, news, waker } = move d
+    std.sync.Channel.close_drain(move lent_manage, { move m => m.forget() })
+    std.sync.Channel.close_drain(move back_manage, { move m => m.forget() })
+    std.sync.Channel.release(move news)
     std.sync.Channel.release(move lent)
     std.sync.Channel.release(move back)
     std.sync.Channel.release(move begun)

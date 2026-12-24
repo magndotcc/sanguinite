@@ -35,15 +35,14 @@ const MAKING_MS: u64 = 3000
 
 /// The part of a tick.
 @derive(Copy)
-pub enum Step { Start, Packets, World, Entities, Blocks, Players }
+pub enum Step { Packets, World, Entities, Blocks, Players }
 
 /// What the tick is at, and the network id of the entity or player it is about.
 @derive(Copy)
-pub struct Doing { pub step: Step = .Start, pub who: i32 = 0 }
+pub struct Doing { pub step: Step = .Packets, pub who: i32 = 0 }
 
 fn step_text(s: Step) -> str {
     match s {
-        .Start => "starting",
         .Packets => "what players sent",
         .World => "the level: ticks, spawning, chunks",
         .Entities => "entities",
@@ -84,7 +83,7 @@ fn Game.gather(mut g: Game) {
 }
 
 /// The end of the tick thread after a trap, here or on another thread.
-fn Game.end_after_trap(mut g: Game, w: Wires) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, mctrap.Traps } {
+fn Game.end_after_trap(mut g: Game, w: Wires) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, mctrap.Traps } {
     let elsewhere = !g.trapped && mctrap.lost_threads() > 0
     let doing = g.doing
     let who = mctrap.caught(mut g, { mut g => g.gather() })
@@ -107,36 +106,77 @@ fn Game.end_after_trap(mut g: Game, w: Wires) needs { std.sys.Fs, std.sys.Stdio,
         if !whole || mctrap.caught(mut g, { mut g => g.save_player(w, i) }) { not_saved("player ${g.players[i].profile.name}") }
     }
     w.left.store(LEFT_WORLD, std.sync.Ordering.Release)
+    if w.trap_again == AGAIN_HANG { std.sys.Clock.sleep(std.time.millis(600_000)) }
     if !level { not_saved("the levels and the world's data") }
     if level {
         if g.engine is .None { not_saved("scores, boss bars and command storage") }
-        if mctrap.caught(mut g, { mut g => g.save_level(w) }) { not_saved("a part of the world's data") }
+        if mctrap.caught(mut g, { mut g =>
+            fail_again(w, AGAIN_LEVEL)
+            g.save_level(w)
+        }) { not_saved("a part of the world's data") }
         w.left.store(LEFT_CHUNKS, std.sync.Ordering.Release)
         // The damaged level comes last, so that a trap in it costs the others nothing.
         let hurt = g.dim
         for k in 1..g.level_count() + 1 {
             let dim = (hurt + k) % g.level_count()
-            if mctrap.caught(mut g, { mut g => let _ = g.visit(dim) }) { break }
             let name = DIMENSIONS[dim.to_u64()]
+            let _ = mctrap.caught(mut g, { mut g =>
+                if dim == NETHER { fail_again(w, AGAIN_VISIT) }
+                let _ = g.visit(dim)
+            })
+            // Nothing of it has changed places then, and the others can still be reached.
+            if g.dim != dim {
+                not_saved(name)
+                continue
+            }
             if g.level.w.away & AWAY_TILES != 0 { not_saved("chunks of ${name}") }
-            else if mctrap.caught(mut g, { mut g => g.save_all_chunks(w) }) { not_saved("some chunks of ${name}") }
+            else if mctrap.caught(mut g, { mut g =>
+                fail_again(w, AGAIN_CHUNKS)
+                g.save_all_chunks(w)
+            }) { not_saved("some chunks of ${name}") }
             if !g.has_entities() { not_saved("entities of ${name}") }
-            else if mctrap.caught(mut g, { mut g => g.save_entities(w) }) { not_saved("some entities of ${name}") }
+            else if mctrap.caught(mut g, { mut g =>
+                fail_again(w, AGAIN_ENTITIES)
+                g.save_entities(w)
+            }) { not_saved("some entities of ${name}") }
             let _ = mctrap.caught(mut g, { mut g => g.save_what_is_kept(w) })
         }
         let until = std.sys.Clock.now() + MAKING_MS * 1_000_000
         let _ = mctrap.caught(mut g, { mut g => g.save_what_is_made(w, until) })
     }
     w.left.store(LEFT_DISK, std.sync.Ordering.Release)
-    w.nudge()
-    if mctrap.lost_threads() == 0 { return }
-    // With a thread missing nobody can wait for all of them: this one writes the rest and ends the process.
+    g.write_the_rest(w)
+}
+
+/// Writes what waits, with several threads: each writes until nothing is left, so one that stands still in a trap or waits for
+/// its locks doesn't keep the others from the rest. `last_chance` watches that this gets on.
+priv fn Game.write_the_rest(mut g: Game, w: Wires) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, mctrap.Traps } {
+    scope {
+        let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for k in 1..saving_hands() {
+            others.push_linear(fork {
+                if k == 1 { fail_again(w, AGAIN_WRITER) }
+                let _ = write_all(w)
+            })
+        }
+        let whole = false
+        // A save that traps is lost, not those behind it.
+        for _ in 0..3 { if !mctrap.caught(mut g, { mut g => whole = write_all(w) }) { break } }
+        // With a thread missing nobody can wait for all of them: the process ends here.
+        if mctrap.lost_threads() > 0 {
+            log_at("INFO", if whole { "Saved. Stopping after a crash" } else { "Not everything reached the disk" })
+            std.os.exit(1)
+        }
+        Vec.drain_with(move others) { move t => t.join_ok() }
+    }
+}
+
+priv fn write_all(w: Wires) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let own = mcsave.Worker.new()
     let lines: Vec<mcanvil.LogLine> = []
     let whole = w.stores[0].flush(mut own, mut lines)
-    for l in lines { log_at("WARN", l.message) }
-    log_at("INFO", if whole { "Saved. Stopping after a crash" } else { "Not everything reached the disk" })
-    std.os.exit(1)
+    print_lines(mut lines)
+    whole
 }
 
 /// Chunks on their way, and half-made ones, for as long as there is time.
@@ -189,14 +229,39 @@ const TRAP_WORKER: u8 = 4
 const TRAP_TILE: u8 = 5
 /// Not a trap: one tick takes three seconds, for the watchdog.
 const TRAP_STALL: u8 = 6
+/// While the level is lent to block entities that need mobs, in the players' part of the tick, and with the commands lent out.
+const TRAP_MOBS: u8 = 7
+const TRAP_PLAYERS: u8 = 8
+const TRAP_ENGINE: u8 = 9
 
-/// Where and after how many ticks the environment wants a trap: `BMC_TEST_TRAP=entity:200`. Players and commands can't reach it.
-fn trap_wanted() -> (u8, u64) needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var("BMC_TEST_TRAP") else { return (0, 0) }
+/// Where saving after a trap traps again, `Wires.trap_again`; a level that cannot be reached is the nether.
+const AGAIN_LEVEL: u8 = 1
+const AGAIN_VISIT: u8 = 2
+const AGAIN_CHUNKS: u8 = 3
+const AGAIN_ENTITIES: u8 = 4
+/// Not a trap: saving never ends.
+const AGAIN_HANG: u8 = 5
+/// One of the threads that write the rest.
+const AGAIN_WRITER: u8 = 6
+
+priv fn fail_again(w: Wires, at: u8) { if w.trap_again == at { trap_on_purpose() } }
+
+/// Where and after how many ticks the environment wants a trap, and where another while the world is saved then:
+/// `BMC_TEST_TRAP=entity:200` or `tick:200:chunks`. Players and commands can't reach it.
+fn trap_wanted() -> (u8, u64, u8) needs { std.sys.Env } { trap_of(std.sys.Env.var("BMC_TEST_TRAP") ?? "") }
+
+priv fn trap_of(text: str) -> (u8, u64, u8) {
     let parts = text.split(":")
-    if parts.len() != 2 { return (0, 0) }
-    let kind = match parts[0] { "tick" => TRAP_TICK, "entity" => TRAP_ENTITY, "packet" => TRAP_PACKET, "worker" => TRAP_WORKER, "tile" => TRAP_TILE, "stall" => TRAP_STALL, _ => 0 }
-    (kind, std.num.parse_u64(parts[1]) catch { _ => return (0, 0) })
+    let kind = match parts[0] { "tick" => TRAP_TICK, "entity" => TRAP_ENTITY, "packet" => TRAP_PACKET, "worker" => TRAP_WORKER, "tile" => TRAP_TILE, "stall" => TRAP_STALL, "mobs" => TRAP_MOBS, "players" => TRAP_PLAYERS, "engine" => TRAP_ENGINE, _ => 0 }
+    let ticks = if parts.len() > 1 { (try std.num.parse_u64(parts[1])).ok() } else { Option<u64>.None }
+    let again = if parts.len() < 3 { 0u8 } else { match parts[2] { "level" => AGAIN_LEVEL, "visit" => AGAIN_VISIT, "chunks" => AGAIN_CHUNKS, "entities" => AGAIN_ENTITIES, "hang" => AGAIN_HANG, "writer" => AGAIN_WRITER, _ => 0 } }
+    if ticks is .Some(n) { (kind, n, again) } else { (0, 0, 0) }
+}
+
+test "the switch for traps on purpose reads what crash.mjs says, and nothing else" {
+    assert trap_of("entity:200") == (TRAP_ENTITY, 200, 0) && trap_of("tick:7:chunks") == (TRAP_TICK, 7, AGAIN_CHUNKS)
+    for bad in ["", "tick", "tick:", "tick:x", "tick:-1", "tick:99999999999999999999999"] { assert trap_of(bad) == (0, 0, 0) }
+    assert trap_of("moon:5").0 == 0 && trap_of("tick:5:moon").2 == 0
 }
 
 fn Game.arm_trap(mut g: Game, w: Wires) needs { std.sys.Clock } {

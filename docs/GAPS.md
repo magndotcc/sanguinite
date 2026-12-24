@@ -45,9 +45,7 @@ A hook that keeps its default does nothing or gives a fixed value. About 30 of t
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Conditions of advancements that ask for command storage find none while a command runs (teams and scores are lent, `swap_scores`; storage is not) | `bmc/conditions.blood`, `stored` | mcitem agent with the mcexec agent | low |
 | missing | Loot function `set_name`/`set_lore`: selectors and scores in the text are not resolved | `mcitem/scene.blood:263` | mcitem agent | low |
-| waits | Whether mobs that care know who broke a leash knot is not tested; for paintings, frames and armor stands they do | `mcbrain/host.blood:140`, `brains` | brains agent | low |
 
 ## Serverbound play packets
 
@@ -93,7 +91,6 @@ All 49 kinds load, save and tick through `mctile`; counted here is whether what 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
 | missing | Block transformers a data pack defines itself: dispensers (`transform_block`) know only axe, shovel, hoe and honeycomb | `bmc/dispensers.blood`, `dispense_as` | checklist agent, then mcblock agent | low |
-| missing | A hopper that finds no room does not tell the comparators at the container it tries to take from (machine 363 of `works_tests.blood`; the other 407 match vanilla) | `mctile`, `pull_in` | mctile agent, being written | low |
 
 ## Menus
 
@@ -108,6 +105,7 @@ Every type can be in the world and has its own behaviour.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
+| missing | Projectiles don't take over `can_break` of the item they were shot or thrown from (`Projectile.canBreak`), and nobody asks the one a saved projectile brings (`mcspawn/saved_shots.blood` keeps it), so an adventurer's special arrow breaks no pot or chorus flower | `bmc/live_touch.blood`, `Game.striker` | mcuse agent | low |
 
 ## Item classes and their use
 
@@ -123,15 +121,12 @@ All 41 are known to `mcentity`, which works them out each tick. Blindness, darkn
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
 
-Found by playing (`fortress`, build 13b, 24 Dec): a potion that is drunk shows one tick too little, fire resistance 3599 instead of 3600. `Game.tick_body` in `bmc/hands.blood` runs `mcuse.tick_use` before `mcentity.player_tick`; vanilla uses the item up after the effects have ticked. Open, mcuse agent (told 24 Dec). Not in the totals: the code is there, its order is wrong.
-
 ## Enchantment effect functions (`mcitem.EffectBook`)
 
 Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse` calls. The 43 enchantments are data on top of them.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `explode` with `offset`, `create_fire` or `damage_type`, `summon_entity` with `join_team`, and perhaps `replace_block`: only data packs use them | `mcitem/effect_run.blood`, `bmc/hands_magic.blood` | mcitem agent (told 24 Dec 15:17) | low |
 
 ## Advancement triggers
 
@@ -171,21 +166,26 @@ Limits after a fault and deliberate differences from vanilla: see `DIFFERENCES.m
 
 ## Calcite's checklist, entry by entry
 
-Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (24 Dec 17:13 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
+Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (24 Dec 18:46 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
 "Proven" means that a recorded answer of vanilla or a test of ours comes to this entry, not that every case of it was compared.
+Since the evening of 24 Dec an entry with a gap that the running game shows counts as partly missing although its parts are tested; found by the compiler's list of what
+the server never reaches (`blood lint --dead --entry bmc.main`) and by `tools/unused/hooks.py`, which lists what the game asks but the server leaves at its default.
 
 | Covered whole by recorded answers (blocks, items, recipes, loot tables) | Proven one by one | Code is there, nothing proves it | Missing or partly missing | Not applicable (the client's, or not in the game) |
 |---|---|---|---|---|
-| 6577 | 5217 | 76 | 15 | 952 |
+| 6577 | 5199 | 70 | 39 | 952 |
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | Dust under who lands after a blow with a mace; smoke and scent of a brown mooshroom that is fed flowers | `maps-live/dust`, `maps-live/mace` | checklist agent | medium |
-| waits | Particles of entities (landing dust, bubble columns, powder snow, children that grow, shulker bullets, trampled eggs): made by `mcentity`, not sent yet | `maps-live/dust` | checklist agent | medium |
-| waits | `block_transformer` given to a single stack; roots dug out of rooted dirt fly off the clicked side; who opens a door or gate is the source of its vibration | `maps-live/dust`, `maps-live/mace` | checklist agent | low |
+| waits | `/kill` does nothing to an ender dragon, and the fight does not hear of an end crystal killed so | `maps-live/tf`: `bmc/command_life.blood` | checklist agent | medium |
+| waits | Whoever puts something into a pot, shelf, bookshelf, lectern or cauldron, or treats a sign, does not hear it; the omens given by a command or a village are not heard by anybody | `maps-live/tf`: `bmc/live_blocks.blood`, `bmc/entity_tick.blood` | checklist agent | high |
+| waits | A bed with a solid block over it lets people sleep; who is teleported by command while asleep is not woken first | `maps-live/tf`: `bmc/travel.blood` | checklist agent | medium |
+| waits | Autosave does not follow `/tick rate`: at rate 1 it comes after 100 minutes instead of 5 | `maps-live/tf`: `bmc/saving.blood` | checklist agent | medium |
+| waits | A furnace that burns already keeps its old recipe after `/reload`; `can_break` and `can_place_on` with `nbt` never fit; a pack's feature `redstone_experiments` does not reach the blocks | `maps-live/tf`: `bmc/packs.blood`, `hands_host.blood`, `game.blood` | checklist agent | low |
+| missing | Loot: `set_name` and `set_lore` with `entity` do not look up selectors, scores and data; what block loot asks of who broke the block (tags, scores, data, slots, effects, team) is never true. Only packs do either | `bmc/tile_loot.blood`, `bmc/conditions.blood` | checklist agent | low |
 | waits | `mob_visibility` given to a single stack | `mcentity`; the part in `bmc` is with its agent | mcentity agent | low |
 
-There, but unproven: 74 sounds that no test names: each was looked up, and each is played by our code (by name, or out of data or names put together), or is made by the client; the goal `DefendVillageTargetGoal` (iron golems against who harms villagers); the placed feature `dark_oak_checked`.
+There, but unproven: 69 sounds that no test names: each was looked up, and each is played by our code (by name, or out of data or names put together), or is made by the client; the placed feature `dark_oak_checked`.
 
 ## Memory: what is left to save
 
@@ -193,17 +193,16 @@ Goals: 30 MB with nobody online, 120 MB with one player. Reached on 24 Dec (`BMC
 
 | What | MB | Risk | How |
 |---|---|---|---|
-| Buffers of the save thread after its last save | 1.7 | low | Free them when nothing waits |
 | One data set for the block entities and the disk threads in place of two compact copies | 1.3 | medium to high | `std.sync.Shared<Dataset>`: read-only, counted. It is linear, so `Formats`, `Work` and every level that holds one become linear, and about 40 places must read inside `Shared.with` |
 | The same for the game's own data set | 1.1 more | high | `g.data` is read directly nearly everywhere, and a view can't leave `with`. Not worth it before the rest |
 | Structure templates | 1.6 | medium | Keep their block data packed, unpack a template when it is placed. Costs time where structures are made; not measured |
 | `mcgen.ClimateList.tree`, two lists | 3.0 | medium | On the hot path of making terrain: only with a measurement of speed |
 | Placed features, `mcchunk.read_features` | 2.9 | medium | One list alone has room for 0.5 MB; its slots may be wide |
-| `Nature.new` 2.6, other dimensions 2.1, `entity_env` with a second table of states 1.6, `DiskNeeds` 1.4, `Wires` 1.4, `mcchunk.Facts` twice 1.0, odd shapes twice about 1 | 11 | low to medium | Drop the second copies first |
+| `Nature.new` 2.6, other dimensions 2.1, `DiskNeeds` 1.4, `Wires` 1.4, `mcchunk.Facts` twice 1.0, odd shapes twice about 1 | 9 | low to medium | Drop the second copies first. Not worth it: the second table of shapes in `entity_env` (0.4 MB when counted entry by entry; about 40 places in six packages would change) |
 
 These add up to less than the 24 MB that idle is above its goal, so 30 MB also needs less of the program's code in memory.
 
-Idle on 24 Dec, a build from just before the 16:26 merge (no LTO, test-2), 58 MB: heaps 36 (4 of them empty pages, 0.7 cached by threads), own mappings 4, code 11 to 13, thread stacks 1.6, libraries 1.8. The threads' arenas no longer matter: there are two for all of them. Of the code a quiet server uses 0.5 MB in 3 seconds; the rest is there because the system maps 64 KB around every page that is used. Functions of the quiet tick next to each other in the program would save most of it.
+Idle on 24 Dec, a build from just before the 16:26 merge (no LTO, test-2), 58 MB: heaps 36 (4 of them empty pages, 0.7 cached by threads), own mappings 4, code 11 to 13, thread stacks 1.6, libraries 1.8. The threads' arenas no longer matter: there are two for all of them. Of the code a quiet server uses 0.5 MB in 3 seconds. Tried on 24 Dec: linking the 366 functions that run while nobody plays next to each other (LTO, test-1, three rounds) saved about 0.7 MB in two rounds and 5 in one that did not come again, so it was left out; the trial is in `~/.cache/bmc-ws/size/tw/order`.
 
 After a rush of 3000 logins 16 to 18 MB more stay after ten seconds with the world on a RAM disk, 31 to 33 MB on a busy real disk: the goal of 30 MB is missed there, since player files still wait to be written (`testing/memory.mjs`). About 2 MB are `mcentity.Entities`' lists, which keep the size of the crowd.
 
@@ -211,13 +210,12 @@ After a rush of 3000 logins 16 to 18 MB more stay after ten seconds with the wor
 
 ## Worlds on the disk, and back to vanilla
 
-Checked 24 Dec by `pkg/mcsave/tools`: `played.sh` lets vanilla's own classes load a world played in bmc (three dimensions, structures, a raid, a dragon fight, vehicles with riders, every block entity, players) and write it again: about 6,470 things of 178 kinds and 4,500 chunks, in vanilla's format and in the compact one converted back. `live_disk.mjs` has a full, read-only, damaged, unreadable and very slow disk under a running server, `live_convert.mjs` the same for `bmc convert`.
+Checked 24 Dec by `pkg/mcsave/tools`: `played.sh` lets vanilla's own classes load a world played in bmc (three dimensions, structures, a raid, a dragon fight, vehicles with riders, every block entity, players) and write it again: about 6,470 things of 174 to 178 kinds and 4,500 chunks. In vanilla's format there is no difference left (17:21 UTC), nor in the compact one converted back (18:26 UTC). `live_disk.mjs` has a full, read-only, damaged, unreadable and very slow disk under a running server, `live_convert.mjs` the same for `bmc convert`.
 
 | What is missing | State |
 |---|---|
-| Entities made with the land have no UUID while their chunk is unfinished. Killed at the wrong moment, a chest minecart can come twice | with the mcgen agent |
 | On the way back to vanilla: its reader stays at 512 NBT levels, so it refuses a chunk or player of ours that nests deeper (at most 1100), as it refuses its own (docs/DIFFERENCES.md) | stays |
-| A very slow disk (0.1 s a write): reading waits behind writing, `/forceload` can stand for a minute | repair written, being tested |
+| Stopping on a very slow disk (0.1 s a write) takes about 13 s in vanilla's format and 8 s in the compact one, after 20 jumps through fresh land | every region file still waits four times, one after the other |
 | As in vanilla the exit code is 0 even if saves were lost at the stop; the console says how many | left as it is |
 | POI are compared by `VanillaReads.java`, players' statistics and advancements by the goldens of `mcanvil`, not by `played.sh` | |
 
@@ -229,9 +227,7 @@ A pack's entries are sorted between vanilla's (path first, then namespace), so n
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Jukebox songs: length and comparator signal come from vanilla's list, by vanilla's numbers. A pack's own disc plays nothing | `mctile/songs.blood`, `tables.blood` `SONGS` | mctile agent | medium |
-| missing | Trial spawner configurations: vanilla's 28, as text. A pack's own name is refused, a changed one ignored | `mctile/trial.blood`, `tables.blood` `TRIAL_CONFIGS` | mctile agent | medium |
-| partial | A sound that a pack's sound variant or block sound set writes out (`{sound_id: ..}`) in place of a registered name: silent for mobs' voices and steps, and a range of its own is lost | `mcentity` `WorldEvent.Sound` carries a registry number | nobody | low |
+| partial | The range that a pack gives a sound written out in a block sound set is lost: it is heard as far as any other. The sound itself is heard, and those of mobs' sound variants keep their range | `mcdata` keeps only the name (`sound_type_step_sound`) | nobody | low |
 | missing | `block_transformer` (axes, shovels, hoes, honeycomb): the entries are not read from the data set. A pack's own does nothing, a changed one of vanilla's still acts as vanilla's, for tools and dispensers alike. The `block_transformer` a single stack names (merge pending) is looked up among vanilla's four only | `mcblock/tools.blood`; `mcuse/using_on.blood` `transforms` | checklist agent, next | low |
 
 Looked at and in order: villager trades, enchantments and their providers, loot, recipes, advancements, paintings, instruments, potions, points of interest, game events, dispenser behaviours, sulfur cube archetypes, damage types, the horns goats lose, sound variants of mobs, the sounds of blocks and the tag `sounds_wooden`, entity type tags, looks of mobs (`mcspawn/looks_data.blood` stands in only for data sets without files), biomes, structures, features.
@@ -249,3 +245,10 @@ Looked at and in order: villager trades, enchantments and their providers, loot,
 |---|---|---|---|---|
 | waits for Blood | `management-server-tls-keystore` with a certificate marked as an authority's (`CA:TRUE`, as `openssl req -x509` makes them): the server doesn't start. Until then make it with `-addext basicConstraints=critical,CA:FALSE` | Blood's `tls` refuses it (`CaAsLeaf`), Java takes it; see `blood-tls-ca-certificate.md` | network agent | low |
 | partial | Clients hear of a world's upgrade (`world/upgrade_started`, `_progress`, `_finished`) only once it is over; vanilla tells them while it works | `mcfix` gives its notices back at the end; `bmc/start.blood` passes them on | network agent | low |
+
+## More gaps in data packs
+
+| Status | What | Where | Owner | Seen |
+|---|---|---|---|---|
+| missing | Dimensions a data pack adds (`data/<namespace>/dimension/*.json`): commands say "Unknown dimension"; the log names each one at the start. A pack that gives one of the three another dimension type under a new name: probably without effect on the running level (from reading, not tried) | `bmc/start.blood` makes exactly three levels; `bmc/dimension.blood` takes a level's name for its type's | mcpack agent, working on it since 24 Dec 17:50 | medium: any pack with a world of its own |
+| partial | A dimension type of a pack whose `monster_spawn_light_level` is drawn in another way than evenly (`weighted_list`, `clamped`, `clamped_normal`, `trapezoid`, `biased_to_bottom`, `very_biased_to_bottom`): it is drawn evenly between its least and most, or 0 to 7 when it names none. A plain number and `uniform` are exact, and vanilla uses only those | `bmc/dimension.blood`, `monster_light`; `mcspawn.MonsterLight` knows no other draw | mcpack agent, mobs agent | low |

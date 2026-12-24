@@ -7,6 +7,7 @@ import net from 'net'
 import os from 'os'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { nobodyAsked } from '../../../tools/bot/play/nobody.mjs'
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 const BASE = process.env.BMC_SCRATCH || path.join(os.homedir(), '.cache/bmc-ws/e2e')
@@ -25,22 +26,27 @@ export async function freePort () {
 }
 
 export class Server {
-  constructor (name) { this.dir = path.join(BASE, name); this.log = '' }
+  /** `mayRefuse`: what a test may bring twice, as a pattern for the line in the log. */
+  constructor (name) { this.dir = path.join(BASE, name); this.log = ''; this.mayRefuse = null }
 
-  /** props: server.properties lines, without them a flat world with nothing on it; files: other files; args: command line. */
-  async start ({ props = {}, files = {}, args = [], env = {}, keep = false } = {}) {
+  /** Saved entities that did not come because somebody had their UUID already: lost mobs or items. Pearls are in the file of
+   * their thrower and in their chunk, as in vanilla, so one of the two is always refused. */
+  refused () { return this.log.split('\n').filter(l => /UUID of added entity already exists/.test(l) && !/already exists: EnderPearl\[/.test(l) && !this.mayRefuse?.test(l)) }
+
+  /** props: server.properties lines, without them a flat world with nothing on it; files: other files; args: command line; bin: another program. */
+  async start ({ props = {}, files = {}, args = [], env = {}, keep = false, bin = process.env.BMC_BIN || path.join(ROOT, 'build/bmc') } = {}) {
     if (!keep) fs.rmSync(this.dir, { recursive: true, force: true })
     fs.mkdirSync(this.dir, { recursive: true })
     // A folder used again keeps its settings, the port too.
     const kept = path.join(this.dir, 'server.properties')
-    const old = keep && fs.existsSync(kept) && /^server-port=(\d+)/m.exec(fs.readFileSync(kept, 'utf8'))?.[1]
+    let old; try { old = keep && /^server-port=(\d+)/m.exec(fs.readFileSync(kept, 'utf8'))?.[1] } catch {}
     this.port = Number(old || props['server-port'] || await freePort())
     const all = { 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': 'minecraft:flat', ...(props['level-type'] ? {} : { 'generate-structures': 'false' }), ...props, 'server-port': this.port }
     if (!keep) fs.writeFileSync(path.join(this.dir, 'server.properties'), Object.entries(all).map(([k, v]) => `${k}=${v}\n`).join(''))
     for (const [k, v] of Object.entries(files)) fs.writeFileSync(path.join(this.dir, k), v)
     this.log = ''; this.code = undefined; this.signal = undefined
     this.startedAt = performance.now()
-    this.proc = spawn(process.env.BMC_BIN || path.join(ROOT, 'build/bmc'), args, { cwd: this.dir, env: { ...process.env, ...env, BMC_DATA: path.join(ROOT, 'build/bmc.dat') } })
+    this.proc = spawn(bin, args, { cwd: this.dir, env: { ...process.env, ...nobodyAsked(args), BMC_DATA: path.join(ROOT, 'build/bmc.dat'), ...env } })
     this.exited = new Promise(resolve => this.proc.on('exit', (code, signal) => { this.code = code; this.signal = signal; resolve({ code, signal }) }))
     const kill = () => this.proc.kill('SIGKILL')
     process.on('exit', kill)
@@ -57,12 +63,13 @@ export class Server {
   get pid () { return this.proc.pid }
   type (line) { this.proc.stdin.write(line + '\n') }
 
-  /** Asks for a clean stop and gives the exit code; kills after 10 s. */
-  async stop (how = 'SIGTERM') {
+  /** Asks for a clean stop and gives the exit code; kills after `ms`. */
+  async stop (how = 'SIGTERM', ms = 10000) {
     if (how === 'console') this.type('stop'); else this.proc.kill(how)
-    const late = setTimeout(() => this.proc.kill('SIGKILL'), 10000)
+    const late = setTimeout(() => this.proc.kill('SIGKILL'), ms)
     const r = await this.exited
     clearTimeout(late)
+    if (this.refused().length) throw new Error(`saved entities were refused: ${this.refused().join('\n')}`)
     return r
   }
 

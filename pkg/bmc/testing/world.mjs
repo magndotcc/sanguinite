@@ -63,7 +63,7 @@ function attributes (payload) {
   }
   return out
 }
-const blocks = JSON.parse(fs.readFileSync('/tmp/mc-ref-26/generated/reports/blocks.json'))
+const blocks = JSON.parse(fs.readFileSync(process.env.BMC_BLOCKS || '/tmp/mc-ref-26/generated/reports/blocks.json'))
 const state = name => blocks['minecraft:' + name].states.find(x => x.default).id
 
 /** Where a player appeared, which must be a place vanilla's PlayerSpawnFinder may pick: the middle of a block on the
@@ -191,8 +191,10 @@ const tests = {
     assert.equal((await s.stop()).code, 0)
   },
   async deaf_player_is_dropped (s) {
-    // A player who stops reading costs at most what one who reads costs, and the backlog at which the server drops them.
+    // A player who stops reading is dropped as soon as more waits for them than `MAX_OUTBOUND_BACKLOG`, by the server's own count
+    // of the bytes, and the process never holds much more than that; what one who reads costs is measured beside it.
     // `Busy` lets the world come to rest first: making chunks takes memory of its own (`few_new_chunks_take_little_memory`).
+    const BACKLOG = 16777216
     const cost = async (s, deaf) => {
       // Both appear at the same place, so that the second one needs no new chunk.
       s.type('gamerule respawn_radius 0'); await sleep(100)
@@ -213,6 +215,10 @@ const tests = {
       s.type('say that was all'); await until(() => s.log.includes('that was all'), 9000, 'the end of the commands')
       await sleep(300); clearInterval(watch)
       assert.equal(gone(), deaf); assert.equal(busy.closed, false)
+      const unread = [...s.log.matchAll(/(\w+) did not read what was sent: (\d+) bytes waited/g)].map(m => [m[1], Number(m[2])])
+      assert.deepEqual(unread.map(u => u[0]), deaf ? ['Late'] : [])
+      // One packet is what goes over it; the texts here take less than 64 KB each.
+      if (deaf) assert.ok(unread[0][1] > BACKLOG && unread[0][1] <= BACKLOG + 65536, `${unread[0][1]} bytes waited`)
       busy.close(); late.close()
       console.log(`${deaf ? 'deaf' : 'reads'}: ${before} kB before the text, at most ${most}, ${s.rssKb() - from} at the end`)
       return most
@@ -220,8 +226,9 @@ const tests = {
     const other = await new Server('world-reader').start()
     const [deaf, reads] = await Promise.all([cost(s, true), cost(other, false)])
     await other.stop()
-    // `MAX_OUTBOUND_BACKLOG` is 16 MB; up to 4 more are on their way between the threads or in the texts that still came. Without it: all 36.
-    assert.ok(deaf <= reads + 16384 + 4096, `a deaf player cost ${deaf} kB, one who reads ${reads} kB`)
+    // Only roughly: twice the backlog, for what is on its way between the threads, for texts that still came and for what the
+    // allocator keeps, which differs by machine (16 to 23 MB were seen). Without the limit all 36 MB of text would wait.
+    assert.ok(deaf <= reads + 2 * 16384, `a deaf player cost ${deaf} kB, one who reads ${reads} kB`)
   },
 
   async few_new_chunks_take_little_memory (s) {

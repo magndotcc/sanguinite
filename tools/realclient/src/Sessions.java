@@ -11,6 +11,8 @@ final class Sessions {
     all.put("changed-stream", Sessions::stream);
     all.put("extras", Sessions::extras);
     all.put("online", Online::run);
+    all.put("carts", Sessions::carts);
+    all.put("managed", Sessions::managed);
     all.put("life", m -> Life.run(m, false, "256"));
     all.put("life-flat", m -> Life.run(m, true, "-1"));
   }
@@ -102,6 +104,71 @@ final class Sessions {
       b.acceptResourcePack = false;
       b.connect("127.0.0.1", s.port);
       m.expect("who declines the required pack is thrown out", 10, () -> b.disconnected != null);
+      String bad = s.stop();
+      if (bad != null) m.report.add(Report.Level.ERROR, "session", "stops cleanly", bad, null);
+    }
+  }
+
+  /** A world with the feature minecart_improvements: a cart tells its way along the track. */
+  static void carts(Main m) throws Exception {
+    Client a = m.client("Anna");
+    try (Server s = new Server(m.program, m.work.resolve("carts"), true, Map.of("initial-enabled-packs", "vanilla,minecart_improvements", "gamemode", "creative"), List.of(a), List.of())) {
+      a.connect("127.0.0.1", s.port);
+      m.need("joins a world with a feature that is not on by default", 20, () -> a.loaded);
+      m.expect("is told of the feature", 0, () -> a.received.containsKey("configuration minecraft:update_enabled_features"));
+      m.run(0.5);
+      net.minecraft.core.BlockPos p = net.minecraft.core.BlockPos.containing(a.pos);
+      a.command(String.format("fill %d %d %d %d %d %d minecraft:rail", p.getX() + 3, p.getY(), p.getZ() - 8, p.getX() + 3, p.getY(), p.getZ() + 8));
+      m.run(0.5);
+      a.command(String.format("summon minecraft:minecart %d.5 %d.0625 %d.5 {Motion:[0.0d,0.0d,0.35d]}", p.getX() + 3, p.getY(), p.getZ() - 6));
+      m.expect("move_minecart_along_track comes", 3, () -> a.received.getOrDefault("play minecraft:move_minecart_along_track", 0) > 3);
+      m.expect("is still there", 0.1, () -> a.disconnected == null);
+      String bad = s.stop();
+      if (bad != null) m.report.add(Report.Level.ERROR, "session", "stops cleanly", bad, null);
+    }
+  }
+
+  /** What whoever runs the server changes over the management server, and being thrown out. */
+  static void managed(Main m) throws Exception {
+    Client a = m.client("Anna");
+    int port;
+    try (var s = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+      port = s.getLocalPort();
+    }
+    String secret = "realclient0realclient0realclient0realcli";
+    try (Server s = new Server(m.program, m.work.resolve("managed"), true, Map.of("management-server-enabled", "true", "management-server-host", "127.0.0.1",
+        "management-server-port", "" + port, "management-server-secret", secret, "management-server-tls-enabled", "false"), List.of(a), List.of());
+        var http = java.net.http.HttpClient.newHttpClient()) {
+      a.connect("127.0.0.1", s.port);
+      m.need("joins", 20, () -> a.loaded);
+      var answers = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+      var socket = http.newWebSocketBuilder().header("Authorization", "Bearer " + secret).buildAsync(java.net.URI.create("ws://127.0.0.1:" + port), new java.net.http.WebSocket.Listener() {
+        final StringBuilder text = new StringBuilder();
+
+        @Override
+        public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket w, CharSequence part, boolean last) {
+          text.append(part);
+          if (last) {
+            answers.add(text.toString());
+            text.setLength(0);
+          }
+          w.request(1);
+          return null;
+        }
+      }).get(10, java.util.concurrent.TimeUnit.SECONDS);
+      int id = 0;
+      for (var x : List.of(Map.entry("view_distance", "set_chunk_cache_radius"), Map.entry("simulation_distance", "set_simulation_distance"))) {
+        int n = a.received.getOrDefault("play minecraft:" + x.getValue(), 0);
+        String mark = "\"id\":" + ++id;
+        socket.sendText("{\"jsonrpc\":\"2.0\"," + mark + ",\"method\":\"minecraft:serversettings/" + x.getKey() + "/set\",\"params\":[5]}", true).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        m.expect("the management server answers for " + x.getKey(), 3, () -> answers.stream().anyMatch(t -> t.contains(mark) && t.contains("\"result\":5")));
+        m.expect(x.getValue() + " comes", 3, () -> a.received.getOrDefault("play minecraft:" + x.getValue(), 0) > n);
+      }
+      m.expect("sees only the chunks of the smaller view", 5, () -> a.world.radius == 5 && a.world.chunks.keySet().stream().allMatch(k -> a.world.inView(net.minecraft.world.level.ChunkPos.getX(k), net.minecraft.world.level.ChunkPos.getZ(k))));
+      socket.abort();
+      a.command("kick Anna out you go");
+      m.expect("is thrown out with the reason", 3, () -> "play: out you go".equals(a.disconnected));
+      m.clients.remove(a);
       String bad = s.stop();
       if (bad != null) m.report.add(Report.Level.ERROR, "session", "stops cleanly", bad, null);
     }

@@ -520,13 +520,24 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
     r.ensure_external_files()
     let placed: Vec<InFile> = Vec.new()
     let wrote = false
+    let run = Run { at: 0, bytes: std.bytes.Bytes.new(), of: [] }
     for i in 0..batch.len() {
         let x = batch[i].x
         let z = batch[i].z
         let idx = region_index(x, z)
         let at: u64 = 0
         let count: u64 = 0
-        if bytes_in(batch[i]) is .Some(data) {
+        // The same chunk again takes the place of the one before, so that one has to be in its place.
+        if run.of.any({ k => batch[k].x == x && batch[k].z == z }) { wrote = r.write_run(batch, mut run, mut placed, mut failed) || wrote }
+        if bytes_in(batch[i]) is .Some(data) && sectors_for(data.len()) < EXTERNAL_SECTORS {
+            count = sectors_for(data.len())
+            at = r.allocate(count)
+            if !run.of.is_empty() && (at != run.end() || run.bytes.len() >= MOST_IN_RUN) { wrote = r.write_run(batch, mut run, mut placed, mut failed) || wrote }
+            if run.of.is_empty() { run.at = at }
+            while run.bytes.len() < (at - run.at) * SECTOR { run.bytes.push_byte(0) }
+            run.bytes.push_bytes(data.view_of())
+            run.of.push(i)
+        } else if bytes_in(batch[i]) is .Some(data) {
             match (try r.place(x, z, data, sync, mut lines)) {
                 .Ok((a, n)) => {
                     at = a
@@ -549,6 +560,7 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
         }
         placed.push(InFile { i, idx, at, count, external: batch_is_external(batch[i]), old: r.offsets[idx], old_time: r.timestamps[idx] })
     }
+    wrote = r.write_run(batch, mut run, mut placed, mut failed) || wrote
     if sync && wrote {
         if (try sync_path(r.path)) is .Err(e) {
             for p in placed {
@@ -559,6 +571,56 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
         }
     }
     placed
+}
+
+/// Chunks whose sectors lie side by side, to be written at once: a slow disk is waited for once.
+struct Run {
+    /// Its first sector.
+    at: u64
+    /// All but the last end with a sector.
+    bytes: std.bytes.Bytes
+    /// Where the chunks are in the batch.
+    of: Vec<u64>
+}
+
+/// Bytes after which another run begins.
+const MOST_IN_RUN: u64 = 1048576
+
+/// The sector behind it.
+fn Run.end(r: Run) -> u64 { r.at + (r.bytes.len() + SECTOR - 1) / SECTOR }
+
+/// Writes a run, if there is anything in it, and empties it. Whether something was written. If the disk refuses it as a whole, each
+/// chunk is tried on its own, as some may still fit; those that don't leave `placed`.
+fn RegionFile.write_run(mut r: RegionFile, batch: [ChunkBytes], mut run: Run, mut placed: Vec<InFile>, mut failed: Vec<Option<std.sys.IoError>>) -> bool needs { std.sys.Fs } {
+    if run.of.is_empty() { return false }
+    let wrote = false
+    if (try write_at_path(r.path, run.at * SECTOR, run.bytes.view_of())) is .Ok(_) {
+        r.grow(run.at * SECTOR + run.bytes.len())
+        wrote = true
+    } else {
+        for i in run.of {
+            let k: u64 = 0
+            while k < placed.len() && placed[k].i != i { k += 1 }
+            if k == placed.len() { continue }
+            let .Some(data) = bytes_in(batch[i]) else { continue }
+            let here = placed[k]
+            match (try write_at_path(r.path, here.at * SECTOR, data.view_of())) {
+                .Ok(_) => {
+                    r.grow(here.at * SECTOR + data.len())
+                    wrote = true
+                },
+                .Err(e) => {
+                    r.free(here.at, here.count)
+                    failed[i] = .Some(e.clone())
+                    placed.swap(k, placed.len() - 1)
+                    placed.truncate(placed.len() - 1)
+                },
+            }
+        }
+    }
+    run.bytes.clear()
+    run.of.clear()
+    wrote
 }
 
 /// Lets go of what `place_chunks` put into the file.
@@ -603,8 +665,8 @@ priv fn batch_is_external(c: ChunkBytes) -> bool {
     if bytes_in(c) is .Some(d) { sectors_for(d.len()) >= EXTERNAL_SECTORS } else { false }
 }
 
-// Puts a chunk's bytes into free sectors, or most of them into a file of its own, and gives the
-// first sector and how many. The header doesn't lead there yet.
+// Puts the bytes of a chunk that is too big for the file into one of its own, and gives the sector that says so and how many.
+// The header doesn't lead there yet.
 priv fn RegionFile.place(
     mut r: RegionFile,
     x: i32,
@@ -614,16 +676,6 @@ priv fn RegionFile.place(
     mut lines: Vec<LogLine>,
 ) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dlen = data.len()
-    let count = sectors_for(dlen)
-    if count < EXTERNAL_SECTORS {
-        let at = r.allocate(count)
-        if (try write_at_path(r.path, at * SECTOR, data.view_of())) is .Err(e) {
-            r.free(at, count)
-            fail e.clone()
-        }
-        r.grow(at * SECTOR + dlen)
-        return (at, count)
-    }
     let external = r.external_path(x, z)
     lines.push(LogLine.warn(
         "Saving oversized chunk [${x}, ${z}] (${dlen} bytes) to external file ${external}"

@@ -48,6 +48,7 @@ final class Life {
       l.part("things and menus", l::things);
       l.part("mounts and mobs", l::mounts);
       l.part("two near each other", l::near);
+      l.part("rarely sent", l::rare);
       l.part("every entity", l::entities);
       l.part("every block entity", l::tiles);
       l.part("the Nether and back", l::nether);
@@ -433,24 +434,24 @@ final class Life {
     brings(a, "merchant_offers", () -> interact(a, villager, false));
     a.send(new ServerboundContainerClosePacket(a.menu));
     a.menu = 0;
-    int horse = summon("minecraft:horse", "~ ~ ~2", "{Tame:1b,NoAI:1b,equipment:{saddle:{id:\"minecraft:saddle\",count:1}}}");
+    int horse = summon("minecraft:horse", "~ ~ ~2", "{Tags:[\"mine\"],Tame:1b,NoAI:1b,equipment:{saddle:{id:\"minecraft:saddle\",count:1}}}");
     brings(a, "tag_query", () -> a.send(new ServerboundEntityTagQueryPacket(6, horse)));
     hold(a, "minecraft:lead");
     brings(a, "set_entity_link", () -> interact(a, horse, false));
     hold(a, "minecraft:diamond_sword[enchantments={\"minecraft:sharpness\":5}]");
     brings(a, "animate", () -> a.send(new ServerboundAttackPacket(horse)));
     hold(a, "minecraft:air");
-    a.command("ride Anna mount @e[type=horse,limit=1]");
+    a.command("ride Anna mount @e[tag=mine,limit=1]");
     m.need("sits on the horse", 2, () -> a.world.entities.get(a.me).vehicle == horse);
     var self = net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action.OPEN_INVENTORY;
     brings(a, "mount_screen_open", () -> a.send(playerCommand(a, self)));
     a.send(new ServerboundContainerClosePacket(a.menu));
     a.menu = 0;
-    brings(a, "teleport_entity", () -> a.command("tp @e[type=horse,limit=1] ~3 ~ ~"));
+    brings(a, "teleport_entity", () -> a.command("tp @e[tag=mine,limit=1] ~3 ~ ~"));
     a.command("ride Anna dismount");
     m.run(0.3);
-    int boat = summon("minecraft:oak_boat", "~ ~ ~-2", "{}");
-    a.command("ride Anna mount @e[type=oak_boat,limit=1]");
+    int boat = summon("minecraft:oak_boat", "~ ~ ~-2", "{Tags:[\"boat\"]}");
+    a.command("ride Anna mount @e[tag=boat,limit=1]");
     m.need("sits in the boat", 2, () -> a.world.entities.get(a.me).vehicle == boat);
     Vec3 at = a.world.entities.get(boat).pos;
     // Farther than anything may go at once: the server puts it back.
@@ -458,7 +459,7 @@ final class Life {
     a.command("ride Anna dismount");
     a.command("gamemode spectator");
     m.run(0.3);
-    brings(a, "set_camera", () -> a.command("spectate @e[type=horse,limit=1] Anna"));
+    brings(a, "set_camera", () -> a.command("spectate @e[tag=mine,limit=1] Anna"));
     brings(a, "set_camera", () -> a.command("spectate"));
     a.command("gamemode creative");
     command(a, "tp Anna " + p.getX() + " 200 " + p.getZ());
@@ -469,9 +470,9 @@ final class Life {
     brings(a, "add_entity_motion", () -> a.command("summon minecraft:tnt ~5 ~ ~ {fuse:3}"));
     a.command("effect give Anna minecraft:instant_health 1 5");
     m.run(1.2);
-    brings(a, "player_combat_enter", () -> a.command("damage Anna 1 minecraft:mob_attack by @e[type=horse,limit=1]"));
+    brings(a, "player_combat_enter", () -> a.command("damage Anna 1 minecraft:mob_attack by @e[tag=mine,limit=1]"));
     m.run(1);
-    brings(a, "hurt_animation", () -> a.command("damage Anna 1 minecraft:mob_attack by @e[type=horse,limit=1]"));
+    brings(a, "hurt_animation", () -> a.command("damage Anna 1 minecraft:mob_attack by @e[tag=mine,limit=1]"));
     a.command("gamemode creative");
     a.command("kill @e[type=!player]");
     m.run(1.5);
@@ -506,6 +507,40 @@ final class Life {
     command(a, "tp Bert Anna");
   }
 
+  /** What a server sends only when asked for, or when a client is wrong. */
+  void rare() throws Exception {
+    BlockPos p = platform("minecraft:stone");
+    command(a, "tp Bert ~15 200 ~15");
+    command(a, "clear Anna");
+    command(a, String.format("tp Anna %.1f 200 %.1f", p.getX() + 0.5, p.getZ() + 0.5));
+    command(a, "gamemode survival Anna");
+    brings(a, "take_item_entity", () -> a.command("summon minecraft:item ~ ~ ~ {Item:{id:\"minecraft:stick\",count:3}}"));
+    m.expect("the item is in the inventory", 1, () -> a.inventory[36].is(Items.STICK) && a.inventory[36].getCount() == 3);
+    // The client says that its hand stays empty: the server must tell it what it holds.
+    var none = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<net.minecraft.network.HashedStack>();
+    brings(a, "set_cursor_item", () -> a.send(new ServerboundContainerClickPacket(0, a.inventoryState, (short) 36, (byte) 0, ContainerInput.PICKUP, none, a.hashed(ItemStack.EMPTY))));
+    m.expect("the cursor holds what was picked up", 1, () -> a.cursor.is(Items.STICK) && a.cursor.getCount() == 3 && a.inventory[36].isEmpty());
+    a.send(new ServerboundContainerClosePacket(0));
+    m.run(0.3);
+    brings(a, "debug_sample", () -> a.send(new ServerboundDebugSubscriptionRequestPacket(java.util.Set.of(net.minecraft.util.debug.DebugSubscriptions.DEDICATED_SERVER_TICK_TIME))));
+    a.send(new ServerboundDebugSubscriptionRequestPacket(java.util.Set.of()));
+    command(a, "gamemode creative Anna");
+    String made = command(a, "test create minecraft:realclient 3 3 3");
+    m.expect("a test is made", 0, () -> made.contains("realclient"));
+    m.run(0.5);
+    BlockPos t = a.world.find(Blocks.TEST_INSTANCE_BLOCK);
+    if (t == null) throw new Main.Failed("the test instance block can't be seen");
+    // Looks down at the floor of the test, which begins one block behind its block.
+    a.abilities.flying = true;
+    a.send(new ServerboundPlayerAbilitiesPacket(a.abilities));
+    command(a, String.format("tp Anna %.1f %d %.1f 0 90", t.getX() + 1.5, t.getY() + 3, t.getZ() + 2.5));
+    m.run(0.3);
+    brings(a, "game_test_highlight_pos", () -> command(a, "test pos here"));
+    command(a, "test clearall 50");
+    m.run(0.3);
+    m.expect("no test is left", 1, () -> a.world.find(Blocks.TEST_INSTANCE_BLOCK) == null);
+  }
+
   void entities() throws Exception {
     BlockPos p = platform("minecraft:stone");
     List<EntityType<?>> made = new ArrayList<>();
@@ -527,16 +562,15 @@ final class Life {
     a.command("kill @e[type=!player]");
     a.command("summon minecraft:lightning_bolt ~5 ~ ~");
     a.command("summon minecraft:tnt ~8 ~-2 ~ {fuse:10}");
-    a.command("summon minecraft:horse ~2 ~-3 ~ {Tame:1b}");
+    int horse = summon("minecraft:horse", "~2 ~-3 ~", "{Tame:1b,Tags:[\"mine\"]}");
     m.run(1.5);
-    var h = a.world.entities.entrySet().stream().filter(e -> BuiltInRegistries.ENTITY_TYPE.getKey(e.getValue().type).getPath().equals("horse")).findAny();
-    if (h.isPresent()) {
-      a.command("ride @s mount @e[type=horse,limit=1]");
-      m.expect("sits on the horse", 2, () -> a.world.entities.get(a.me).vehicle == h.get().getKey());
+    if (a.world.entities.containsKey(horse)) {
+      a.command("ride @s mount @e[tag=mine,limit=1]");
+      m.expect("sits on the horse", 2, () -> a.world.entities.get(a.me).vehicle == horse);
       a.command("ride @s dismount");
       m.run(0.3);
-      a.send(new ServerboundAttackPacket(h.get().getKey()));
-      a.command("damage @e[type=horse,limit=1] 3");
+      a.send(new ServerboundAttackPacket(horse));
+      a.command("damage @e[tag=mine,limit=1] 3");
       m.run(0.5);
     }
     a.command("kill @e[type=!player]");
@@ -625,7 +659,12 @@ final class Life {
   }
 
   static String text(Object o) {
-    return o instanceof ItemStack s ? s + " " + s.getComponentsPatch() : String.valueOf(o);
+    if (o instanceof ItemStack s) return s + " " + s.getComponentsPatch();
+    // Some particles have no words of their own.
+    if (o instanceof net.minecraft.core.particles.ParticleOptions p)
+      return net.minecraft.core.particles.ParticleTypes.CODEC.encodeStart(Game.vanilla.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), p).toString();
+    if (o instanceof List<?> l) return l.stream().map(Life::text).toList().toString();
+    return String.valueOf(o);
   }
 
   void nether() throws Exception {
@@ -655,7 +694,8 @@ final class Life {
   void death() throws Exception {
     int n = a.respawns;
     command(a, "gamemode survival");
-    command(a, "damage Anna 1 minecraft:mob_attack");
+    // A fight begins only with somebody who lives.
+    command(a, "damage Anna 1 minecraft:mob_attack by Bert");
     brings(a, "player_combat_end", () -> a.command("kill @s"));
     m.need("dies", 3, () -> a.dead);
     m.run(0.5);

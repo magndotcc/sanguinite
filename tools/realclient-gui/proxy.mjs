@@ -106,11 +106,22 @@ class Session {
 
   toClient (name, p) {
     const r = new Reader(p)
+    if (name === 'login') this.came = []
+    if (this.came) { // everything told from joining till the first chunk, by its name
+      this.came.push(name === 'game_event' ? `game_event ${p[0]}` : name === 'entity_event' ? `entity_event ${p[4]}` : name)
+      if (name === 'level_chunk_with_light' || this.came.length > 400) { fact('came', { names: this.came }); this.came = null }
+    }
     switch (name) {
       case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.mobs.clear(); this.chunks.clear(); this.lights.clear(); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
       case 'respawn': { const d = P.decodeRespawn(p); this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.minY = d.spawn.dimension.endsWith('overworld') ? -64 : 0; return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
       case 'player_position': { const d = P.decodePlayerPosition(p); return fact('put', { x: d.x, y: d.y, z: d.z, relatives: d.relatives }) }
       case 'set_health': return fact('health', P.decodeSetHealth(p))
+      case 'update_attributes': {
+        if (r.varint() !== this.me) return
+        const all = {}
+        for (let n = r.count(200); n > 0; n--) { const k = r.varint(); const base = r.f64(); const mods = []; for (let m = r.count(200); m > 0; m--) mods.push([r.string(), r.f64(), r.u8()]); all[k] = { base, mods } }
+        return fact('attrs', { all, tick: this.tick ?? 0 })
+      }
       case 'set_experience': return fact('xp', { bar: r.f32(), level: r.varint(), total: r.varint() })
       case 'player_combat_kill': { const d = P.decodePlayerCombatKill(p); return fact('died', { who: d.playerId, text: d.text }) }
       case 'open_screen': return fact('open', { menu: r.varint(), type: r.varint() })
@@ -264,7 +275,8 @@ class Session {
   toServer (name, p) {
     const r = new Reader(p)
     switch (name) {
-      case 'move_player_pos': case 'move_player_pos_rot': return fact('at', { x: r.f64(), y: r.f64(), z: r.f64() })
+      case 'move_player_pos': case 'move_player_pos_rot': return fact('at', { x: r.f64(), y: r.f64(), z: r.f64(), tick: this.tick ?? 0 })
+      case 'client_tick_end': this.tick = (this.tick ?? 0) + 1; return
       case 'move_vehicle': return fact('vehicle', { from: 'client', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
       case 'paddle_boat': return fact('paddle', { left: r.bool(), right: r.bool() })
       case 'attack': return fact('attack', { id: r.varint() })
@@ -273,7 +285,8 @@ class Session {
       case 'set_game_rule': return fact('setsrule', { text: p.toString('latin1') })
       case 'change_game_mode': return fact('asksmode', { mode: r.varint() })
       case 'client_command': return fact('asks', { action: r.varint() })
-      case 'use_item': case 'use_item_on': case 'interact': case 'player_action': case 'player_command': return fact(name)
+      case 'use_item': case 'use_item_on': case 'interact': case 'player_action': return fact(name)
+      case 'player_command': { r.varint(); return fact(name, { action: ['wake', 'sprint', 'nosprint', 'jump', 'nojump', 'inventory', 'glide'][r.varint()], tick: this.tick ?? 0 }) }
     }
   }
 }
@@ -310,19 +323,29 @@ function reader (side, session) {
 }
 
 let last = null
+let delay = 0 // each way, in ms; `delay N` on stdin changes it
 net.createServer(client => {
   const server = net.connect(Number(port), '127.0.0.1')
   const session = last = new Session()
   const see = { s2c: reader('s2c', session), c2s: reader('c2s', session) }
   const watch = (side, d) => { try { see[side](d) } catch (e) { fact('unread', { name: side, why: String(e.message) }); see[side] = () => {} } }
-  server.on('data', d => { client.write(d); watch('s2c', d) })
-  client.on('data', d => { server.write(d); watch('c2s', d) })
+  const later = to => { // passes bytes on, `delay` ms later and never out of turn
+    let due = 0
+    return d => {
+      due = Math.max(due, Date.now() + delay)
+      if (due <= Date.now()) to.write(d); else setTimeout(() => to.destroyed || to.write(d), due - Date.now())
+    }
+  }
+  const down = later(client); const up = later(server)
+  server.on('data', d => { down(d); watch('s2c', d) })
+  client.on('data', d => { up(d); watch('c2s', d) })
   let over = false
   const end = () => { client.destroy(); server.destroy(); if (!over) { over = true; fact('left') } }
   client.on('close', end).on('error', end); server.on('close', end).on('error', end)
 }).listen(Number(listen), '127.0.0.1', () => say(`listening on ${listen}`))
 readline.createInterface({ input: process.stdin }).on('line', l => {
   const [cmd, ...a] = l.split(' ')
+  if (cmd === 'delay') delay = Number(a[0]) || 0
   if (cmd === 'mobs' && last) fact('mobs', { all: [...last.mobs.values()] })
   if (cmd === 'cell' && last) try { last.cell(...a.map(Number)) } catch (e) { fact('cell', { missing: true, why: String(e.message) }) }
 })

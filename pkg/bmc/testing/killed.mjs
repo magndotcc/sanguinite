@@ -46,6 +46,8 @@ async function riding (format, later = false) {
   if (later) await s.all([['tick unfreeze', /./], ['ride Rita dismount', /./], ['tp @e[tag=donkey] 30.5 -60 3.5', /./], ['tp @e[tag=boat] 34.5 -60 -6.5', /./], ['kill @e[type=ender_pearl]', /./], ['setblock 9 -60 8 air', /Changed/]])
   if (later) await sleep(700)
   s = await again(s, format)
+  // With `later` the donkey may be in its chunk, saved since, and still in the file of Rita, who rode it before: one comes.
+  if (later) s.mayRefuse = /already exists: Donkey\[/
   if (!later) assert.equal(await s.count('@e[tag=donkey]'), 0, 'the donkey is there without its rider')
   // Vanilla has the pearl in its chunk (Entity.shouldBeSaved) and in its thrower's file, and ServerPlayer.loadAndSpawnEnderPearl
   // brings it only when ServerLevel.addWithUUID finds none with its UUID. So it may be there already, but never twice.
@@ -154,7 +156,7 @@ async function anytime (format) {
     // The last two rounds end with everything on the disk; the others are killed while save-all still writes, player files and
     // chunks by different threads, as in vanilla: there the diamonds may be parted, and it is said how often. Nothing else may.
     const whole = round >= 6
-    if (whole) await s.say('save-all flush'); else await sleep(23 * round)
+    if (whole) assert.match(await s.say('save-all flush'), /Saved the game/, 'the answer to save-all flush'); else await sleep(23 * round)
     s = await again(s, format); p = await enter(s, 'Rita'); await sleep(500)
     const now = [await s.count('@e[tag=donkey]'), await s.count('@e[tag=boat]'), await s.count('@e[tag=pig]'), await s.items('2 -60 1') + await s.has('Rita', 'diamond')]
     if (now.slice(0, 3).join() !== '1,1,1' || (whole && now[3] !== 20) || ![0, 20, 40].includes(now[3])) wrong.push(`round ${round}: donkeys, boats, pigs, diamonds ${now.join()}`)

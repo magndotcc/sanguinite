@@ -197,13 +197,14 @@ def raid():
     bar = t.wait(begin, "boss", 45, lambda f: f["op"] == 0 and "raid" in f.get("name", ""))
     t.need("the raid begins, with its bar", bar, t.since(begin, "boss")[:3])
     kinds = ["pillager", "vindicator", "ravager", "witch", "evoker"]
+    raiders = lambda: [m for m in wild.mobs(kinds) if m["born"] >= bar["t"]]  # a witch may live near by
     waves, end, hero = [], time.time() + 170, None
     while time.time() < end and not hero:
         mark = t.poll()
-        got = t.wait(mark, "add", 1, lambda f: f["name"] in kinds) or wild.mobs(kinds)
+        got = t.wait(mark, "add", 1, lambda f: f["name"] in kinds) or raiders()
         if got:
             time.sleep(4 if waves else 9)  # lets the first wave come nearer
-            there = wild.mobs(kinds)
+            there = raiders()
             waves.append(sorted(m["type"] for m in there))
             if len(waves) == 1:
                 walked = [round(m["way"], 1) for m in there]

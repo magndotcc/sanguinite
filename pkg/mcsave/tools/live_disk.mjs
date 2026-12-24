@@ -100,6 +100,19 @@ async function stopped_in (name, trouble, better, says) {
   await better(s)
   const t = await open(name, true); await load(t); await old_state(t); assert.equal((await t.stop()).code, 0); assert.deepEqual(wrong(t), [])
 }
+/** The trouble is there as the server starts: it says why it doesn't, and nothing in the world is touched. */
+async function not_started (name, trouble, better, says) {
+  const [first] = await begun(name); assert.equal((await first.stop()).code, 0)
+  // level.dat is written at every start; those before it are what counts then.
+  const all = () => fs.readdirSync(world(first), { recursive: true }).filter(f => fs.statSync(path.join(world(first), f)).isFile() && !/session\.lock$/.test(f)).sort().map(f => f + ' ' + fs.readFileSync(path.join(world(first), f)).toString('base64'))
+  const before = all(); await trouble(first)
+  let why = ''; const t0 = performance.now()
+  try { const s = await open(name, true); why = 'it started'; await s.stop() } catch (e) { why = String(e.message) }
+  console.log(`  ${name}: ${Math.round(performance.now() - t0)} ms, ${why.trim().split('\n').slice(-2).join(' | ').slice(0, 300)}`)
+  assert.match(why, says); assert.deepEqual(all(), before, 'the world was changed')
+  await better(first)
+  const t = await open(name, true); await load(t); await old_state(t); assert.equal((await t.stop()).code, 0); assert.deepEqual(wrong(t), [])
+}
 const mount = (...a) => execFileSync('mount', a)
 const locked = s => { mount('--bind', world(s), world(s)); mount('-o', 'remount,bind,ro', world(s)) }
 const unlocked = s => { mount('-o', 'remount,bind,rw', world(s)) }
@@ -134,6 +147,9 @@ const tests = {
     // Nothing of what was there is thrown away: a copy is kept.
     const all = fs.readdirSync(world(s), { recursive: true }); assert(all.some(f => /damaged|corrupt/.test(f)), 'no copy of the damaged bytes')
   },
+
+  start_full: () => not_started('start_full', async () => fill(), async () => fs.rmSync(FILL()), /No space left on device|nothing can be saved/),
+  start_read_only: () => not_started('start_read_only', async s => locked(s), async s => unlocked(s), /Read-only file system|nothing can be saved/),
 
   /** Files that can't be opened: their chunks don't come, not empty and not made anew, until they can. */
   async unreadable () {

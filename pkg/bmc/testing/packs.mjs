@@ -200,6 +200,9 @@ const tests = {
     assert.match(await count('hotbar.1'), /passed.*5/); assert.match(await count('my:second'), /passed.*5/); assert.equal(await count('my:third'), '')
     assert.match(await count('my:second', '#my:gems'), /passed/); assert.equal(await count('my:second', 'stone'), '')
     assert.match(await count('{type:"minecraft:group",terms:["my:third","my:second"]}'), /passed/); assert.match(await count('my:none'), /HERE/)
+    // Those of a tag, one after the other; alone a tag is no source.
+    const both = '{type:"minecraft:group",terms:"#my:both"}'
+    assert.match(await count(both), /passed.*5/); assert.equal(await count(both, 'stone'), ''); assert.match(await count('#my:both'), /HERE/)
     pack(s.dir, 'first', { 'data/my/slot_source/second.json': range('hotbar.2'), 'data/my/slot_source/third.json': range('hotbar.1') }); await s.say('reload')
     await until_(async () => /passed.*5/.test(await count('my:third')), 5000, 'the new sources'); assert.equal(await count('my:second'), '')
     b.close(); assert.equal((await s.stop()).code, 0)
@@ -223,6 +226,32 @@ const tests = {
     await s.say('item replace entity Ben armor.head with air'); await until_(() => bar().join() === '0,1,0', 3000, 'Ben again')
     await s.say('item replace entity Ben weapon.mainhand with leather_helmet[enchantments={"my:hide":1}]'); await sleep(200); assert.equal(bar().join(), '0,1,0')
     ann.close(); ben.close(); assert.equal((await s.stop()).code, 0)
+  },
+
+  /** A dimension type of a pack: another height, other blocks that burn for ever (a tag, a list or one block) and a fixed light for monsters. */
+  async a_dimension_type_of_a_pack () {
+    const kind = burns => ({ 'data/minecraft/dimension_type/overworld.json': {
+      ambient_light: 0, attributes: {}, coordinate_scale: 1, default_clock: 'minecraft:overworld', has_ceiling: false, has_ender_dragon_fight: false, has_skylight: true, min_y: 0, height: 256, logical_height: 256,
+      infiniburn: burns, monster_spawn_block_light_limit: 15, monster_spawn_light_level: { type: 'minecraft:constant', value: 15 }, timelines: '#minecraft:in_overworld'
+    } })
+    await Promise.all([['tag', '#my:soft'], ['list', ['minecraft:clay', 'minecraft:stone']], ['one', 'minecraft:stone']].map(async ([name, burns]) => {
+      const s = fresh(`packs-kind-${name}`); pack(s.dir, 'first', { ...kind(burns), 'data/my/tags/block/soft.json': { values: ['minecraft:stone'] } }); await start(s)
+      await s.say('forceload add 0 0'); await s.say('gamerule minecraft:fire_spread_radius_around_player -1')
+      await until_(async () => /passed/.test(await s.say('execute if loaded 1 100 1')), 5000, 'the chunk')
+      assert.match(await s.say('setblock 1 -1 1 stone'), /not loaded|outside|Could not|out of/i); assert.match(await s.say('setblock 1 255 1 stone'), /Changed/); assert.match(await s.say('setblock 1 256 1 stone'), /not loaded|outside|Could not|out of/i)
+      // Old fire goes out within 40 ticks, except on what burns for ever; netherrack does not here.
+      for (const [x, what] of [[1, 'stone'], [5, 'netherrack']]) { await s.say(`setblock ${x} 99 1 ${what}`); assert.match(await s.say(`setblock ${x} 100 1 fire[age=10]`), /Changed/) }
+      await until_(async () => /passed/.test(await s.say('execute if block 5 100 1 air')), 5000, 'the fire on netherrack to go out')
+      await sleep(2200); assert.match(await s.say('execute if block 1 100 1 fire'), /passed/, name)
+      assert.equal((await s.stop()).code, 0)
+    }))
+  },
+
+  /** Until there are levels for them, the log says so. */
+  async a_new_dimension_of_a_pack_is_told_in_the_log () {
+    const s = fresh('packs-dimension'); pack(s.dir, 'first', { 'data/my/dimension/hall.json': { type: 'minecraft:overworld', generator: { type: 'minecraft:flat', settings: { biome: 'minecraft:plains', layers: [{ block: 'minecraft:stone', height: 3 }] } } } }); await start(s)
+    assert.match(s.log, /WARN.*dimension my:hall is ignored/); assert.doesNotMatch(s.log, /dimension minecraft:.* is ignored/)
+    assert.equal((await s.stop()).code, 0)
   },
 
   async a_pack_can_be_made () {

@@ -18,6 +18,10 @@ export const entityName = id => data.entities[id] ?? `entity ${id}`
 export const menuName = id => data.menus[id] ?? `menu ${id}`
 export const componentName = id => data.components[id] ?? `component ${id}`
 
+export const { stats, customStats, items, entities, potions } = data
+/// Blocks in the order of their registry, which is that of their states.
+export const blockNames = Object.entries(data.blocks).sort(([, a], [, b]) => a[0] - b[0]).map(([name]) => name)
+
 const byState = []
 for (const [name, [first, , ...props]] of Object.entries(data.blocks)) {
   const count = props.reduce((n, p) => n * (p.length - 1), 1)

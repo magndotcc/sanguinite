@@ -21,12 +21,12 @@ function structure (name) {
   ;[...letters].forEach((c, i) => {
     const mode = MODES[c]
     if (!mode) return
-    let state = palette.findIndex(p => p.Properties.mode === mode)
-    if (state < 0) state = palette.push({ Name: 'minecraft:test_block', Properties: { mode } }) - 1
+    let state = palette.findIndex(p => p.properties.mode === mode)
+    if (state < 0) state = palette.push({ id: 'minecraft:test_block', properties: { mode } }) - 1
     blocks.push({ pos: [i, 0, 0], state, nbt: { id: 'minecraft:test_block', mode, message: c === 'f' ? `It broke at ${i + 1}` : '', powered: false } })
   })
   // A structure with nothing in it is not placed at all.
-  if (!blocks.length) blocks.push({ pos: [0, 0, 0], state: palette.push({ Name: 'minecraft:air' }) - 1 })
+  if (!blocks.length) blocks.push({ pos: [0, 0, 0], state: palette.push({ id: 'minecraft:air' }) - 1 })
   const all = { DataVersion: 5141, size: size.split('_').map(Number), palette, blocks, entities: [] }
   return zlib.gzipSync(Buffer.concat([Buffer.from([10]), text(''), body(all)]))
 }

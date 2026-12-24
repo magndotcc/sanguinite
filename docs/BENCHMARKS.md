@@ -346,6 +346,24 @@ What the heap holds with nobody online, 49.6 MB, from samples of the 04:54 state
 `mcgen` 5.0, `mcadv` 3.7 (smaller since), `mcstruct` 2.9, `mcfeat` 2.8, `mcphys` 2.0, `mcchunk` 1.7, `mcanvil` 1.4,
 `mcbrain` 1.2, `mcblock` 1.2, others below 1 each.
 
+## Memory again (2026-12-24, 12:40 state)
+
+What one merge saved: compact copies of the data set for the threads beside the tick, vanilla's English held once in the
+game, and the generator's files let go after the start. Both `BMC_LTO=full` builds have the same other packages, on
+`test-1`, view 10, RSS in MB. On known terrain the world had been walked before, so runs can be compared; three starts
+of each build on one kept world. New terrain: two rounds, in turns.
+
+| | before | with it |
+|---|---:|---:|
+| Known terrain: nobody online, 9 s after the start | 58 (58-58) | 54 (54-54) |
+| Known terrain: player standing | 132 (131-134) | 128 (128-128) |
+| New terrain: nobody online, 20 s after the start | 63, 63 | 59, 59 |
+| New terrain: player standing | 153, 153 | 150, 149 |
+| New terrain: 15 s after they left | 96, 96 | 94, 92 |
+| New terrain: tick while walking, ms | 1.78, 1.96 | 2.01, 1.75 |
+
+The goals of 30 MB idle and 120 MB with one player are still missed.
+
 ## How it is measured
 
 - One rented machine, `test-1`, that does nothing else meanwhile, under a lock that all measurements share. The

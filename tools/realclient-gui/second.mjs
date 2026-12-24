@@ -2,6 +2,7 @@
 //   circle X Y Z   walks round that point, 3 blocks away (the server's console has to teleport it near first)
 //   stand          stops walking
 //   use X Y Z      right-clicks the top of that block, a bed for example
+//   creative SLOT ITEM COUNT   puts an item, by its number, into a slot as a creative client does
 //   quit
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
@@ -19,6 +20,7 @@ readline.createInterface({ input: process.stdin }).on('line', l => {
   if (cmd === 'circle') circle = { x, y, z }
   if (cmd === 'stand') circle = null
   if (cmd === 'use') { bot.send('play', 'use_item_on', P.useItemOn(0, { x, y, z }, 1, 0.5, 0.5, 0.5, false, false, ++sequence)); bot.send('play', 'punch') }
+  if (cmd === 'creative') bot.send('play', 'set_creative_mode_slot', P.setCreativeModeSlot(x, P.encodeStack(y, z)))
   if (cmd === 'quit') process.exit(0)
   console.log('did', l)
 }).on('close', () => process.exit(0))

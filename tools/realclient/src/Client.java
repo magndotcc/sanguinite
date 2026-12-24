@@ -938,7 +938,10 @@ final class Client {
 
   private void item(ItemStack s, String where) {
     if (s.isEmpty()) return;
-    ItemStack.validateStrict(s).error().ifPresent(e -> error("item vanilla refuses", where + " " + s + ": " + e.message()));
+    // `Mob.dropCustomDeathLoot` drops things worn to their very maximum now and then: `getMaxDamage() - nextInt(1 + nextInt(..))`.
+    ItemStack judged = s;
+    if (s.isDamageableItem() && s.getOrDefault(net.minecraft.core.component.DataComponents.DAMAGE, 0) == s.getMaxDamage()) { judged = s.copy(); judged.setDamageValue(0); }
+    ItemStack.validateStrict(judged).error().ifPresent(e -> error("item vanilla refuses", where + " " + s + ": " + e.message()));
   }
 
   private void content(ClientboundContainerSetContentPacket c) {

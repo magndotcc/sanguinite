@@ -6,8 +6,10 @@
 | 24 Dec 08:50 | 1906 | 1655 | 156 | 79 | 16 |
 | 24 Dec 12:08 | 1914 | 1778 | 59 | 61 | 16 |
 | 24 Dec 12:26 | 1916 | 1783 | 62 | 55 | 16 |
+| 24 Dec 13:27 (statistics only) | 1916 | 1799 | 46 | 55 | 16 |
+| 24 Dec 13:47 | 1919 | 1848 | 12 | 43 | 16 |
 
-State of the live `pkg/bmc` on 24 Dec 2026, 12:26 UTC. Found by reading, not by running: a row says that the code that would do it is not there. The reverse is weaker: "connected" means a caller exists, not that it was tested against vanilla. The recorded tests are in `GOLDENS.md`.
+State of the live `pkg/bmc` on 24 Dec 2026, 13:47 UTC. Found by reading, not by running: a row says that the code that would do it is not there. The reverse is weaker: "connected" means a caller exists, not that it was tested against vanilla. The recorded tests are in `GOLDENS.md`.
 
 - **missing**: neither in the live server nor in an agent's copy.
 - **waits**: written in the copy named under "Where" (`~/.cache/bmc-ws/<name>`) and not merged. Copies count as they were at that time.
@@ -18,39 +20,43 @@ State of the live `pkg/bmc` on 24 Dec 2026, 12:26 UTC. Found by reading, not by 
 
 | Area | Looked at | Connected | Waits for a merge | Missing | Not applicable |
 |---|---|---|---|---|---|
-| Hook methods of the packages, implemented by `bmc` | 961 | 900 | 18 | 43 | 0 |
-| Serverbound play packets | 69 | 68 | 1 | 0 | 0 |
-| Clientbound play packets | 145 | 131 | 1 | 4 | 9 |
+| Hook methods of the packages, implemented by `bmc` | 964 | 918 | 10 | 36 | 0 |
+| Serverbound play packets | 69 | 69 | 0 | 0 | 0 |
+| Clientbound play packets | 145 | 132 | 0 | 4 | 9 |
 | `server.properties` | 73 | 69 | 0 | 2 | 2 |
-| Game rules | 59 | 57 | 1 | 1 | 0 |
-| Commands | 94 | 93 | 0 | 1 | 0 |
-| Block entities | 49 | 45 | 3 | 1 | 0 |
+| Game rules | 59 | 59 | 0 | 0 | 0 |
+| Commands | 94 | 94 | 0 | 0 | 0 |
+| Block entities | 49 | 48 | 0 | 1 | 0 |
 | Menus | 26 | 22 | 0 | 0 | 4 |
 | Entity types and how they appear | 163 | 163 | 0 | 0 | 0 |
-| Item classes and their use | 64 | 63 | 1 | 0 | 0 |
+| Item classes and their use | 64 | 64 | 0 | 0 | 0 |
 | Status effects | 41 | 41 | 0 | 0 | 0 |
-| Enchantment effect functions (`mcitem.EffectBook`) | 27 | 25 | 0 | 2 | 0 |
-| Advancement triggers | 58 | 35 | 21 | 1 | 1 |
-| Statistics (78 custom, 9 kinds) | 87 | 71 | 16 | 0 | 0 |
-| **All** | **1916** | **1783** | **62** | **55** | **16** |
+| Enchantment effect functions (`mcitem.EffectBook`) | 27 | 25 | 2 | 0 | 0 |
+| Advancement triggers | 58 | 57 | 0 | 0 | 1 |
+| Statistics (78 custom, 9 kinds) | 87 | 87 | 0 | 0 | 0 |
+| **All** | **1919** | **1848** | **12** | **43** | **16** |
 
 One gap can count in two areas: a packet and the hook behind it, for example. The rows below group items, so there are fewer of them.
 
 ## Hook methods of the packages, implemented by `bmc`
 
-A hook that keeps its default does nothing or gives a fixed value. About 30 of the 43 are harmless defaults (the drawing helpers of `mcblock.World`, text helpers of `mcexec.Reading`). Connected in another way, so counted as such: `check_brushing` (`bmc/ticking.blood`) and `run_command` of command blocks (`bmc/command_blocks.blood`). The full list: `python3 ~/.cache/bmc-ws/gaps/cross.py`. Rows here are those with an effect.
+A hook that keeps its default does nothing or gives a fixed value. About 30 of the 36 are harmless defaults (the drawing helpers of `mcblock.World`, text helpers of `mcexec.Reading`). Connected in another way, so counted as such: `check_brushing` (`bmc/ticking.blood`), `run_command` of command blocks (`bmc/command_blocks.blood`), and resolved text in signs, lecterns and books, three hooks (`bmc/texts.blood`, `bmc/books.blood`). The full list: `python3 ~/.cache/bmc-ws/gaps/cross.py`. Rows here are those with an effect.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Text with selectors or scores in name displays is not resolved | `mcobject/host.blood:117` | mcobject agent | low |
-| missing | Friendly fire of teams for vehicles, stands and frames | `mcobject/host.blood:98` | mcobject agent | low |
-| missing | `/summon` with `Team`: the new mob joins no team | `mcspawn/saved.blood:19` | mcitem agent | low |
-| waits | Eyes of ender find the stronghold | `hands-live` | mcuse agent | high |
-| waits | Ominous trial spawners drop arrows and potions instead of shooting them down | `phase` | mcobject agent | medium |
+| missing | Test instance block: its buttons to run, clear and keep loaded do nothing (`/test` works) | `mctile/level.blood:146` | mcitem agent | low |
+| missing | Loot function `set_name`/`set_lore`: selectors and scores in the text are not resolved | `mcitem/scene.blood:263` | mcitem agent | low |
+| waits | Text with selectors or scores in name displays is not resolved | `mcobject/host.blood:117`, `phase` | mcobject agent | low |
+| waits | Friendly fire of teams for mobs with a brain and others in `mcentity` | `mcentity/world.blood:236`, `lives` | lead: to be named | low |
+| waits | Who broke a painting, frame or knot is not known to mobs that care | `mcbrain/host.blood:137`, `brains` | brains agent | low |
+| waits | Loot conditions about lightning (blocks set on fire, entities hit) | `mcitem/scene.blood:250`, `phase` | mcobject agent | low |
+| waits | Loot conditions about components of an entity | `mcitem/scene.blood:258`, `life` | mcslot agent | low |
+| waits | `/test`: the timelines of a test's environment | `mcexec/world.blood:593`, `item-b` | mcitem agent | low |
+| waits | Enchantments of data packs that change the experience of mobs and tools | `mcentity/world.blood:234`, `item-b` | mcitem agent | low |
 
 ## Serverbound play packets
 
-Match in `bmc/game.blood:386`, keep-alive in `game.blood` beside it.
+Match in `bmc/game.blood:393`, keep-alive in `game.blood` beside it.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
@@ -61,8 +67,7 @@ Not applicable: vanilla itself never sends these in play (`cookie_request`, `sto
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Four `debug/*` packets for developer views; as far as read, a normal client never asks for them | `bmc/game.blood:455` | nobody | low |
-| waits | `move_minecart_along_track`: only with the experiment `minecart_improvements` | `phase` | mcobject agent | low |
+| missing | Four `debug/*` packets for developer views; as far as read, a normal client never asks for them | `bmc/game.blood:463` | nobody | low |
 
 ## `server.properties`
 
@@ -74,18 +79,17 @@ Not applicable: `use-native-transport` and `enable-jmx-monitoring` are about Jav
 
 ## Game rules
 
+`max_minecart_speed` counts only with the experiment `minecart_improvements`, as in vanilla.
+
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `global_sound_events`: withers, dragons and end portals | no use in `bmc` | mcobject agent | low |
-| waits | `max_minecart_speed`: only with the experiment | `phase` | mcobject agent | low |
 
 ## Commands
 
-Counted by command. All parse.
+Counted by command. All parse. `/test` runs tests since the merge of `item-b`; its timelines wait, see the hooks.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `/test` (game tests): it lists and finds them, but none runs. Its environments wait in `item-b` | `mctile/level.blood:146` | mcitem agent | low |
 
 ## Block entities
 
@@ -93,8 +97,7 @@ All 49 kinds load, save and tick through `mctile`; counted here is whether what 
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Test instance block: its tests do not run | `mctile/level.blood:146` | mcitem agent | low |
-| waits | Beacon: `construct_beacon` is not told | `life/trig` | mcslot agent | low |
+| missing | Test instance block, see the hooks above | `mctile/level.blood:146` | mcitem agent | low |
 
 ## Menus
 
@@ -116,7 +119,6 @@ By class of item.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | Ender eye thrown: see the stronghold above. Setting one into a portal frame works | `hands-live` | mcuse agent | high |
 
 ## Status effects
 
@@ -131,8 +133,7 @@ Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse`
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `mob_experience`: only data packs use it | `mcitem/effect_run.blood:212` | mcitem agent | low |
-| missing | `block_experience`: only data packs notice, since `mcblock` answers for silk touch by itself | `mcitem/effect_run.blood:189` | mcitem agent | low |
+| waits | `mob_experience`, `block_experience`: only data packs use them | `mcitem/effect_run.blood:212`, `item-b` | mcitem agent | low |
 
 ## Advancement triggers
 
@@ -140,38 +141,40 @@ Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse`
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `kill_mob_near_sculk_catalyst` | `mcadv/trigger.blood:62` | mcslot agent | low |
-| waits | 21 triggers, among them: `villager_trade`, `bred_animals`, `enchanted_item`, `brewed_potion`, `construct_beacon`, `enter_block`, `summoned_entity`, `cured_zombie_villager`, `killed_by_arrow`, `target_hit`, `lightning_strike`, `channeled_lightning`, `fall_after_explosion`, `player_generates_container_loot`, `crafter_recipe_crafted`, `slide_down_block`, `bee_nest_destroyed`, `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`, `allay_drop_item_on_block`, `avoid_vibration` | `life/trig` | mcslot agent | high |
 
 ## Statistics (78 custom, 9 kinds)
 
-64 custom ones and seven kinds count, and they are saved.
+All count, and they are saved.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | 14 custom ones: distances by vehicle and mount, `jump`, `leave_game`, `damage_blocked_by_shield`, `animals_bred`, `enchant_item`, `play_record`, `target_hit` | `stats` | playtest agent | medium |
-| waits | Kinds `crafted` and `picked_up` | `stats` | playtest agent | medium |
 
 ## What a player or owner of a server would notice first
 
 | # | What | Status | Owner |
 |---|---|---|---|
-| 1 | Eyes of ender find no stronghold | waits | mcuse agent |
-| 2 | 21 advancement triggers (trading, breeding, enchanting, brewing ...) | waits | mcslot agent |
-| 3 | Statistics of distances by vehicle, jumps, crafted and picked up things | waits | playtest agent |
-| 4 | Ominous trial spawners shoot nothing | waits | mcobject agent |
-| 6 | Selectors and scores in name displays | missing | mcobject agent |
-| 7 | Withers, dragons and end portals are not heard everywhere (`global_sound_events`) | missing | mcobject agent |
-| 10 | Beacon: the advancement for building one | waits | mcslot agent |
-| 11 | Friendly fire of teams for vehicles, stands and frames | missing | mcobject agent |
-| 12 | `/summon` with `Team` | missing | mcitem agent |
-| 13 | `/test` and the test instance block run no test | missing | mcitem agent |
-| 14 | Text filtering | missing | network agent |
-| 15 | Minecart experiment: new carts, their packet and speed rule | waits | mcobject agent |
-| 16 | Enchantments of data packs that change experience | missing | mcitem agent |
-| 17 | `kill_mob_near_sculk_catalyst` | missing | mcslot agent |
-| 18 | Four `debug/*` packets | missing | nobody |
+| 1 | Selectors and scores in name displays are not resolved | waits | mcobject agent |
+| 2 | Friendly fire of teams for mobs | waits | lead: to be named |
+| 3 | Test instance block: its buttons | missing | mcitem agent |
+| 4 | Selectors and scores in names given by loot tables | missing | mcitem agent |
+| 5 | Loot conditions about lightning and entity components | waits | mcobject and mcslot agents |
+| 6 | Enchantments of data packs that change experience | waits | mcitem agent |
+| 7 | Text filtering | missing | network agent |
+| 8 | Four `debug/*` packets | missing | nobody |
 
 ## Not looked at
 
 World generation, loot tables, recipes, trades, sounds and particles entry by entry: their recorded tests cover them better than reading does. Calcite's `docs/parity/checklist` lists 12289 entries; its categories were used here, its single blocks, items and trades were not gone through.
+
+## Known limits after a fault
+
+- **A chunk whose making throws** (a fault in a data pack, in us, or a saved chunk that cannot be read). Vanilla stops with an error; bmc goes on without it and logs the cause once. The chunks up to 2 away (4 away from one that cannot be read) are missing then, and are neither handed out nor saved, so they are made again after the next start. Those further off are made and saved. If they had put something into a missing one (half a tree at the border, say), that is not put there a second time when it is made at last; and a missing one that is made again puts its own features once more into neighbours that are not finished. So a seam can stay. No cheap cure is known.
+
+## Deliberate differences from vanilla
+
+Only on numbers that no normal game reaches: an operator, a data pack or a damaged world has to set them. In the first three vanilla itself would hang or stall, and staying alive wins; in the last its clock wraps around.
+
+- **Explosions next to a giant `interaction`** (`explosion_exposure` in `mcphys/raycast.blood`). Vanilla sends a line from points all over an entity's box, and an `interaction` may be of any size, so it counts for minutes or for ever. When the lines of one box would pass more than 536,870,912 blocks together, only the part of the box within 16 blocks of the centre counts. The greatest living thing, a ghast of 16 times its size, needs less than that and stays exact.
+- **Lines of great length** (`clip_block` in the same file). A line ends after 1,048,576 blocks and then hits nothing. Vanilla walks all of it: a fireball with a damaged `acceleration_power` flies billions of blocks in a tick.
+- **Experience at level 477218606** (`mcentity/xp.blood`). The points needed for the next level wrap to 0 there, and vanilla never leaves its loop; bmc divides by 1.
+- **The age of a world** (`bmc/saving.blood`). A saved game time is held within ±2^62 when it is loaded, so that sums with it cannot overflow.

@@ -37,7 +37,7 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 | Boats, minecarts, horses and donkeys with their windows, armour stands, item frames, the new minecart physics (experimental in vanilla) | | |
 | The ender dragon's fight, the wither | | |
 | Maps, treasure and explorer maps | | |
-| Advancements, also from data packs | The last advancement triggers, statistics | |
+| Advancements, also from data packs; statistics | A few advancements about animal variants | |
 | Redstone, pistons, fluids, TNT, dropped items, spawners, bee hives, hopper minecarts, structure blocks | | |
 | Data packs with their structures, and `/reload`; dialogs, the locator bar, required resource packs | | Waypoints of mobs |
 | Rain, snow, day and night | | |

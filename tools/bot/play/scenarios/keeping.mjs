@@ -150,11 +150,46 @@ async function restart_twice (s) {
   return 'seven with their uuids, twice'
 }
 
+/// Mobs that fly over chunk borders while chunks come and go, and the server stops in the middle of it. Each stays one.
+async function borders (s) {
+  let p = await s.join('Ranger')
+  const many = 60, places = [[8, 8], [104, 8], [56, 72], [8, 104], [152, 56]]
+  const there = async ([x, z]) => { await s.must(`tp Ranger ${x + 0.5} -40 ${z + 0.5}`); await until(() => Math.hypot(p.at.x - x, p.at.z - z) < 30, 3000, 'setting up: not teleported') }
+  await s.must('gamemode spectator Ranger')
+  const counted = async () => Number(/count: (\d+)/i.exec((await s.server.run('execute if entity @e[type=bat]')).text)?.[1] ?? 0)
+  const square = ['-72 -72 55 55', '56 -72 183 55', '-72 56 55 183', '56 56 183 183']
+  const load = async () => { for (const part of square) await s.must(`forceload add ${part}`) }
+  await load()
+  for (let i = 0; i < many; i++) {
+    const at = `${i % 10 * 16 - 8} ${-52 + i % 3} ${Math.floor(i / 10) * 32 - 40}`
+    await until(async () => !/not loaded/.test((await s.server.run(`summon bat ${at} {PersistenceRequired:1b}`)).text), 10000, `setting up: no bat at ${at}`)
+  }
+  same('bats', await counted(), many)
+  let rounds = 0
+  for (; rounds < 4; rounds++) {
+    await s.must('forceload remove all')
+    // Never at the same moment of a chunk's coming and going.
+    for (let k = 0; k < 6; k++) { await there(places[(rounds + k) % places.length]); await sleep(250 + (rounds * 6 + k) * 37 % 700) }
+    if (rounds % 2) await p.leave()
+    await s.server.stop(); const said = s.server.log
+    await s.server.start({}, { keep: true })
+    await load()
+    let had = -1; await until(async () => { const n = await counted(), still = n === had && n >= many; had = n; return still }, 8000, () => `after restart ${rounds + 1} there are ${had} of ${many} bats`)
+    await sleep(500)
+    const twice = `${said}\n${s.server.log}`.split('\n').filter(l => /already exists/.test(l))
+    assert(!twice.length, `after restart ${rounds + 1} ${twice.length} are saved twice: ${twice[0]}`)
+    same(`bats after restart ${rounds + 1}`, await counted(), many)
+    p = await s.join('Ranger')
+  }
+  return `${many} bats, ${rounds} restarts`
+}
+
 export default [
   { name: 'rejoin', about: 'leave and join: place, look, inventory', run: rejoin, off: ['container_set_content'] },
   { name: 'rejoin_hurt', about: 'leave and join: health and experience', run: rejoin_hurt, off: ['set_experience'] },
   { name: 'restart', about: 'stop and start the server: player, chest, furnace, time', run: restart, limit: 100, off: ['container_set_content'] },
   { name: 'restart_mobs', about: 'stop and start the server: a cow and things on the ground', run: restart_mobs, off: ['add_entity'] },
   { name: 'restart_things', about: 'stop and start: an item frame and a chest minecart keep what is in them', run: restart_things, limit: 90, off: ['set_entity_data'] },
+  { name: 'borders', about: 'sixty bats over chunk borders, chunks come and go, four restarts: nobody is lost or double', run: borders, limit: 150, off: ['player_position'] },
   { name: 'restart_twice', about: 'stop and start twice: mobs keep their uuids, and none is there double', run: restart_twice, limit: 90, off: ['add_entity'] }
 ]

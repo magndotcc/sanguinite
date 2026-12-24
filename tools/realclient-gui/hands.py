@@ -279,9 +279,12 @@ def farm():
     t.hold("wheat")
     mark = t.poll()
     for cow in (a, b):
-        m = next(m for m in wild.mobs(["cow"]) if m["id"] == cow["id"])
-        face(m["x"], m["y"] + 0.9, m["z"], at=(round(m["x"], 1), 6.4), settle=0.15)
-        t.play("click right; wait 0.3")
+        for _ in range(4):  # it walks about, so a click may miss
+            m = next(m for m in wild.mobs(["cow"]) if m["id"] == cow["id"])
+            face(m["x"], m["y"] + 0.9, m["z"], at=(round(m["x"], 1), 6.4), settle=0.15)
+            t.play("click right; wait 0.3")
+            if t.since(mark, "event", event=18, id=cow["id"]):
+                break
     t.check("both cows fall in love", {f["id"] for f in t.since(mark, "event", event=18)} >= {a["id"], b["id"]}, f"{t.have('wheat')} of 4 wheat left")
     calf = t.wait(mark, "add", 12, name="cow")
     t.play("shot 66-calf")

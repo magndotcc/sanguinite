@@ -44,6 +44,12 @@ export function readStack (r) {
     } else if (['custom_name', 'item_name'].includes(name)) s.parts[name] = componentText(readNbt(r))
     else if (name === 'custom_data') s.parts[name] = readNbt(r)
     else if (name === 'unbreakable') s.parts[name] = true
+    else if (name === 'potion_contents') {
+      s.parts[name] = r.bool() ? ids.potions[r.varint()] : 'nothing'
+      if (r.bool()) r.i32()
+      if (r.varint()) throw new Unknown('a potion with effects of its own')
+      if (r.bool()) r.string()
+    }
     else throw new Unknown(`component ${name}`)
   }
   for (let i = 0; i < removed; i++) s.parts[ids.componentName(r.varint())] = null
@@ -100,6 +106,9 @@ export class Player extends Bot {
     this.effects = new Map()
     this.clocks = new Map() // ticks by the clock's number; most packets name none
     this.maps = new Map()
+    this.bosses = new Map() // the bars at the top, by UUID: name, progress
+    this.counted = new Map() // the statistics, by kind:name
+    this.toldStats = 0
     this.texts = []
     this.broken = [] // packets that could not be read
     this.bar = new Map() // the locator bar, by UUID
@@ -256,6 +265,27 @@ export class Player extends Bot {
       }
       case 'show_dialog': { const known = r.varint(); this.dialog = known > 0 ? { number: known - 1 } : { written: readNbt(r) }; if (r.left()) throw new ProtoError(`${r.left()} bytes too many`); break }
       case 'clear_dialog': this.dialog = null; break
+      case 'game_event': { const what = r.u8(), v = r.f32(); if (what === 3) this.gameMode = v; break }
+      case 'boss_event': {
+        const id = bytesToUuid(r.uuid()), what = r.varint(), b = this.bosses.get(id)
+        if (what === 0) { this.bosses.set(id, { name: componentText(readNbt(r)), progress: r.f32(), color: r.varint(), overlay: r.varint(), flags: r.u8() }) } else if (!b) throw new ProtoError('news of a boss bar that is not there')
+        else if (what === 1) this.bosses.delete(id); else if (what === 2) b.progress = r.f32(); else if (what === 3) b.name = componentText(readNbt(r))
+        else if (what === 4) { b.color = r.varint(); b.overlay = r.varint() } else if (what === 5) b.flags = r.u8(); else throw new ProtoError(`a boss bar can't do ${what}`)
+        if (r.left()) throw new ProtoError(`${r.left()} bytes too many`)
+        break
+      }
+      case 'award_stats': {
+        // Only what counts, by kind and value: `custom:jump`, `crafted:bread`.
+        for (let n = r.count(20000); n > 0; n--) {
+          const kind = ids.stats[r.varint()], value = r.varint(), count = r.varint()
+          const name = kind === 'custom' ? ids.customStats[value] : kind === 'mined' ? ids.blockNames[value] : /^killed/.test(kind) ? ids.entities[value] : ids.items[value]
+          if (!kind || !name) throw new ProtoError(`a statistic there is not: ${kind} ${value}`)
+          this.counted.set(`${kind}:${name}`, count)
+        }
+        if (r.left()) throw new ProtoError(`${r.left()} bytes too many`)
+        this.toldStats++
+        break
+      }
       case 'set_passengers': {
         const id = r.varint(), riders = []
         for (let n = r.count(1000); n > 0; n--) riders.push(r.varint())
@@ -638,6 +668,13 @@ export class Player extends Bot {
     await this.command(command)
     await until(() => this.texts.length > from, timeout, `/${command} was not answered`)
     return this.texts[from]
+  }
+
+  /// The statistics, asked for as the client's screen does; gives what stands for a name, 0 for one that never counted.
+  async stats () {
+    const from = this.toldStats, w = new Writer(); w.varint(1); this.send('play', 'client_command', w)
+    await until(() => this.toldStats > from, 3000, 'no answer to the request for statistics')
+    return name => this.counted.get(name) ?? 0
   }
 
   async respawn () { const w = new Writer(); w.varint(0); this.send('play', 'client_command', w) }

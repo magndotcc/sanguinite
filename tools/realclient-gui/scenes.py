@@ -14,7 +14,7 @@ import bisect, functools, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, explore, extras, f3read, hands, journeys, realms, wild
+import battle, explore, extras, f3read, handmade, hands, journeys, novel, realms, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -904,11 +904,13 @@ MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, 
 MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.tab, battle.summons, battle.zoo]
 MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
 MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end, realms.taken]
-MORE += [letters, journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.blast, journeys.pair]
+MORE += [letters, journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.darts, journeys.blast, journeys.pair]
 MORE += [explore.maps, explore.shared, explore.treasure, explore.raid, explore.locator, explore.rules, explore.packed, explore.phantoms, explore.parrot, explore.farmer, explore.wither, explore.spawner, explore.bees, explore.windows, explore.switcher]
 MORE += [extras.pack, extras.siege, extras.trap, extras.ink, extras.door, extras.explorer, extras.place, extras.packaward]
+MORE += [novel.sparks, novel.eyes, novel.rods, novel.books, novel.picks, novel.carried, novel.seek, novel.creaking, novel.shriek, novel.counts]
+MORE += [handmade.signs, handmade.jigsaw, handmade.golems, handmade.earned, handmade.bred, handmade.refused, handmade.bundle, handmade.vehicles]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
+handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 
 
 def ending():

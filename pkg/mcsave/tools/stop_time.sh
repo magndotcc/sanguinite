@@ -15,6 +15,6 @@ exec 8> "$ws/bench.lock"; echo "waiting for the measuring lock" >&2; flock 8
 rsync -az --delete --exclude /servers -e "${ssh[*]/-n/}" "$stage/" "$user@$addr:$far/"
 for one in "$@"; do for k in $(seq 0 $((n - 1))); do
   echo "program $k: $one"
-  "${ssh[@]}" "$user@$addr" "cd $far && ulimit -n 65536 2>/dev/null; rm -rf servers; STOP_CHECK=${STOP_CHECK:-1} BMC_BIN=$far/build/bmc-$k BMC_SCRATCH=$far/servers timeout 900 node pkg/mcsave/tools/stop_time.mjs $one 2>&1 | tail -n 5" || true
+  "${ssh[@]}" "$user@$addr" "cd $far && ulimit -n 65536 2>/dev/null; rm -rf servers; STOP_CHECK=${STOP_CHECK:-1} BMC_BIN=$far/build/bmc-$k BMC_SCRATCH=$far/servers timeout 900 node pkg/mcsave/tools/stop_time.mjs $one 2>&1 | tail -n 15" || true
 done; done
 "${ssh[@]}" "$user@$addr" "rm -rf $far/servers"

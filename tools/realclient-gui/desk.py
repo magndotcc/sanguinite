@@ -65,7 +65,11 @@ def start():
     for _ in range(100):
         if all(env().values()) and not message("-t", "get_version").returncode:
             subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--session", NAME, "keep"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-            return
+            for _ in range(100):  # until it takes steps
+                if os.path.exists(f"{DIR}/input"):
+                    return
+                time.sleep(0.1)
+            break
         if p.poll() is not None:
             break
         time.sleep(0.1)
@@ -100,13 +104,36 @@ elif CMD == "stop":
 elif not alive():
     sys.exit("the hidden desktop does not run")
 elif CMD == "keep":
-    # A mouse and a keyboard that stay: when the last one is unplugged, programs let go of theirs, and on a busy machine the next click
-    # comes before they have taken up the new one. Ends with the desktop.
+    # One mouse and one keyboard, which stay as long as the desktop: plugged in and out for every step, a busy machine lost clicks and even
+    # a shift that was held. Takes steps of wlinput.py, one JSON list a line, on the socket `input`, and answers each when it is done.
+    # What was pressed stays pressed until it is released, also from one connection to the next.
+    import socket
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import wlinput
     held = wlinput.Display(f"{DIR}/{env()['WAYLAND_DISPLAY']}")
+    door = socket.socket(socket.AF_UNIX)
+    door.bind(f"{DIR}/input")
+    door.listen()
+    door.settimeout(1)
+    done = open(f"{DIR}/steps", "w", buffering=1)  # every step with its time, to look into a session afterwards
     while alive():
-        time.sleep(1)
+        try:
+            line = door.accept()[0]
+        except TimeoutError:
+            continue
+        with line, line.makefile("rw") as f:
+            try:
+                for text in f:
+                    step = json.loads(text)
+                    done.write(f"{time.time():.3f} {' '.join(step)} | {' '.join(sorted(held.pressed))}\n")
+                    try:
+                        held.step(step[0], step[1:])
+                        f.write("ok\n")
+                    except (SystemExit, KeyError, IndexError, ValueError) as e:
+                        f.write(f"no: {step} {e!r}\n".replace("\n", " ").strip() + "\n")
+                    f.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 elif CMD == "windows":
     print(json.dumps(windows(json.loads(message("-t", "get_tree").stdout))))
 elif CMD == "run":

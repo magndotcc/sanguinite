@@ -15,13 +15,14 @@
 
 DIR/mc comes from fetch.py. PORT (default 25871) and SESSION (default bmcgui) come from the environment.
 """
-import hashlib, json, os, re, shutil, signal, subprocess, sys, time, uuid
+import hashlib, json, os, random, re, shutil, signal, subprocess, sys, time, uuid
 
 D = os.path.abspath(sys.argv[1])
 CMD, ARGS = sys.argv[2], sys.argv[3:]
 PORT = os.environ.get("PORT", "25871")
 SESSION = os.environ.get("SESSION", "bmcgui")
 NICE = os.environ.get("NICE", "10")
+LOSE = float(os.environ.get("LOSE", 0))  # this share of the clicks, and of the held shifts, is lost on purpose: do the scenes bear it?
 RUN, MC = f"{D}/run", f"{D}/mc"
 NAME = "BmcTester"
 F3 = ("player_position light_levels heightmap biome local_difficulty day_count looking_at_block_state looking_at_fluid_state "
@@ -108,6 +109,7 @@ def proxy():
     here = os.path.dirname(os.path.abspath(__file__))
     out = open(f"{RUN}/proxy.log", "w")
     open(f"{RUN}/facts.jsonl", "w").close()
+    os.path.exists(f"{RUN}/pulse") and os.remove(f"{RUN}/pulse")
     p = subprocess.Popen(["nice", "-n", NICE, "node", f"{here}/proxy.mjs", os.path.abspath(ARGS[0]), ARGS[1], PORT], stdin=fifo("proxy-in"),
                          stdout=out, stderr=out, env=dict(os.environ, FACTS=f"{RUN}/facts.jsonl", **({"NAMES": f"{D}/names.json"} if os.path.exists(f"{D}/names.json") else {})), start_new_session=True)
     remember(f"{RUN}/proxy.pid", p.pid)
@@ -223,14 +225,71 @@ def shot(name):
     return oma("shot", "--out", f"{D}/shots/{name}.png", stdout=subprocess.DEVNULL).returncode
 
 
+def pulse():
+    """What the proxy last told of the client: its ticks, the packets by which it did something, its clicks in menus without shift, and
+    whether a menu is open. None without a proxy, and for a client that does not go through it (PROOF=0)."""
+    try:
+        return [int(x) for x in open(f"{RUN}/pulse").read().split()]
+    except OSError:
+        return None
+
+
+def until(test, ticks, seconds=8):
+    """Waits until the test holds for the pulse, at most so many ticks of the client: a slow client gets more time."""
+    first, end = pulse(), time.time() + seconds
+    while True:
+        p = pulse()
+        if test(p):
+            return True
+        if p[0] - first[0] >= ticks or p[0] < first[0] or time.time() > end:  # its ticks start again when it joins anew
+            return False
+        time.sleep(0.01)
+
+
+def again(what):
+    with open(f"{RUN}/again.log", "a") as f:
+        f.write(f"{time.time():.1f} {what}: {' '.join(ARGS)[:300]}\n")
+
+
+def proven(d, w, shift):
+    """A click counts only when the client has told the server something: until then it is done again, which cannot do anything twice.
+    One in a menu that came without the held shift is taken back and done again."""
+    for turn in range(5):
+        before = pulse()
+        if shift and before[3] and random.random() < LOSE:
+            again("LOSE: shift let go")
+            d.step("up", ["shift"])
+        if random.random() >= LOSE:
+            d.step(w[0], w[1:])
+        if until(lambda p: p[1] != before[1], 6):
+            break
+        if turn < 4:
+            again(f"click {turn + 1} sent nothing")
+            if w[0] == "hold":
+                d.step("release", w[1:])
+    if shift and before[3] and pulse()[2] > before[2]:
+        again("shift was lost")
+        d.step("up", ["shift"])
+        for held in (False, True):  # puts it back, then takes it rightly; in less than 0.25 s two clicks would be a double click
+            held and d.step("down", ["shift"])
+            d.step("wait", ["0.4"])
+            now = pulse()
+            d.step("click", [])
+            until(lambda p: p[1] != now[1], 6)  # the client asks for shift when it draws, not when the button moves: no key before that
+
+
 def play():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import wlinput
-    d = wlinput.Display(hidden())
+    d = wlinput.on(hidden())
+    sure = os.environ.get("PROOF") != "0" and alive(f"{RUN}/proxy.pid") and pulse()
+    pointing = used = shift = False  # pointing: at a place in a window, which may be one the server knows nothing of
+    late = 0.0  # what the proofs took is taken off the next wait
     for line in " ".join(ARGS).split(";"):
         w = line.split()
         if not w:
             continue
+        start = time.time()
         if w[0] == "cmd":
             for step in (["tap", "t"], ["wait", "0.7"], ["text", *w[1:]], ["wait", "0.1"], ["tap", "enter"], ["wait", "0.5"]):
                 d.step(step[0], step[1:])
@@ -239,7 +298,28 @@ def play():
             time.sleep(0.2)
         elif w[0] == "shot":
             shot(w[1])
+        elif w[0] == "wait":
+            time.sleep(max(0.05, float(w[1]) - late))
+            late = 0.0
+        elif sure and w[0] in ("click", "hold") and (not pointing or pulse()[3]):
+            proven(d, w, shift)
+            used = w[1:2] == ["right"]
+            late += max(0.0, time.time() - start - 0.1)
+        elif sure and w == ["tap", "esc"] and pulse()[3]:
+            d.step(w[0], w[1:])
+            if not until(lambda p: not p[3], 6):
+                again("esc closed nothing")
+                d.step(w[0], w[1:])
+            pointing = False
         else:
+            if w[0] == "at":
+                if sure and used and not pointing and until(lambda p: p[3], 30):
+                    until(lambda p: False, 3)  # the menu is there; the client draws it
+                pointing = True
+            elif w[:2] == ["tap", "esc"]:
+                pointing = False
+            elif "shift" in w[1:] and w[0] in ("down", "up"):
+                shift = w[0] == "down"
             d.step(w[0], w[1:])
 
 

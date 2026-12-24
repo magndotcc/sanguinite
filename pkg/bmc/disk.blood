@@ -39,16 +39,26 @@ pub struct OpenedWorld {
     pub fresh: bool
     pub formats: Formats
     pub plan: WorldPlan
+    pub stems: Vec<Stem>
 }
 
-/// Vanilla's three levels as the store wants them.
-fn level_specs(d: mcdata.Dataset) -> Vec<mcsave.LevelSpec> fails { SetupFailed } {
+/// The levels as the store wants them.
+fn level_specs(d: mcdata.Dataset, stems: Vec<Stem>) -> Vec<mcsave.LevelSpec> fails { SetupFailed } {
     let out: Vec<mcsave.LevelSpec> = []
-    for (dim, dimension) in [(OVERWORLD, mcworld.Dimension.Overworld), (NETHER, .Nether), (THE_END, .End)] {
-        let k = LevelKind.load(d, dim)?
-        out.push(mcsave.LevelSpec { ns: "minecraft", path: k.name[10..].clone(), dimension, min_section: k.min_y / 16, sections: k.height / 16, sky_light: k.has_skylight })
+    for i in 0..stems.len() {
+        let k = LevelKind.of(d, i.to_u8(), stems[i].name, stems[i].kind)?
+        let (ns, path) = id_halves(k.name)
+        // Which of vanilla's kinds a chunk says it is of; its height and its light are the type's.
+        let dimension: mcworld.Dimension = match k.dim { NETHER => .Nether, THE_END => .End, _ => .Overworld }
+        out.push(mcsave.LevelSpec { ns, path, dimension, min_section: k.min_y / 16, sections: k.height / 16, sky_light: k.has_skylight })
     }
     out
+}
+
+/// The namespace and the path of an identifier.
+fn id_halves(id: str) -> (str, str) {
+    let parts = id.split(":")
+    if parts.len() == 2 { (parts[0].clone(), parts[1].clone()) } else { ("minecraft", id.clone()) }
 }
 
 /// The world's folder, locked, and what its level.dat says, or what a new one is to say.
@@ -88,36 +98,65 @@ fn save_format(compact: bool) -> mcsave.Format { if compact { .Compact } else { 
 /// Opens the world in `universe` with vanilla's data `d` and the presets of `pack`. The store must be closed with `close_stores`.
 fn open_disk(p: mcconf.ServerProperties, compact: bool, universe: str, d: mcdata.Dataset, facts: BlockFacts, pack: mcgen.PackFiles) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
     let notes: Vec<mcfix.UpgradeNote> = []
-    open_stores(open_folder(p, compact, universe, mut notes)?, p, compact, mcanvil.CHUNK_LEVEL, d, facts, pack)?
+    open_stores(open_folder(p, compact, universe, mut notes)?, p, compact, mcanvil.CHUNK_LEVEL, d, facts, pack, [])?
 }
 
 /// What reading and writing the world needs of its data, before the folder is handed on.
 struct DiskNeeds {
-    specs: Vec<mcsave.LevelSpec>
     names: mcsave.Names
     kinds: mcanvil.SavedNames
     key: Vec<u8>
 }
 
 fn DiskNeeds.of(p: mcconf.ServerProperties, compact: bool, d: mcdata.Dataset) -> DiskNeeds needs { std.sys.Random } fails { SetupFailed } {
-    let specs = level_specs(d)?
     let generator: Option<str> = .Some(if is_flat(p) { "minecraft:flat" } else { "minecraft:noise" })
     let names = mcsave.Names.new(d, [], save_format(compact), generator) ?? fail SetupFailed { message: "the data file lacks names worlds are saved with" }
     let kinds = mcanvil.SavedNames.of(d) ?? fail SetupFailed { message: "the data file lacks names worlds are saved with" }
     let key = std.sys.Random.bytes(16) catch { _ => fail SetupFailed { message: "the system has no random numbers" } }
-    DiskNeeds { specs, names, kinds, key }
+    DiskNeeds { names, kinds, key }
+}
+
+/// What the levels are to be.
+struct Planned {
+    plan: WorldPlan
+    /// To be saved: those of a new world.
+    settings: Option<mcanvil.WorldGenSettingsData>
+    stems: Vec<Stem>
+    specs: Vec<mcsave.LevelSpec>
+}
+
+priv fn planned(p: mcconf.ServerProperties, saved: Option<mcanvil.WorldGenSettingsData>, key: [u8], d: mcdata.Dataset, pack: mcgen.PackFiles, packs: Vec<mcload.Dimension>) -> Planned needs { std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
+    let (plan, settings): (WorldPlan, Option<mcanvil.WorldGenSettingsData>) = match saved {
+        .Some(s) => (WorldPlan.saved(s)?, .None),
+        .None => {
+            let (plan, new) = WorldPlan.asked(p, parse_seed(p.level_seed) ?? std.bytes.load_u64_be(key, 0).cast_signed(), pack, d)?
+            (plan, .Some(new))
+        },
+    }
+    let stems = plan.stems(packs)?
+    let specs = level_specs(d, stems)?
+    Planned { plan, settings, stems, specs }
 }
 
 /// Opens the stores of a folder; `d` and `pack` are what its data packs define. They must be closed with `close_stores`.
-fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, level: u8, d: mcdata.Dataset, facts: BlockFacts, pack: mcgen.PackFiles) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
-    let made: Result<DiskNeeds, SetupFailed> = try DiskNeeds.of(p, compact, d)
-    let DiskNeeds { specs, names, kinds, key } = match move made {
+fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, level: u8, d: mcdata.Dataset, facts: BlockFacts, pack: mcgen.PackFiles, packs: Vec<mcload.Dimension>) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
+    let made: Result<(DiskNeeds, Planned), SetupFailed> = try {
+        let n = DiskNeeds.of(p, compact, d)?
+        // Read before there is a store, for the store wants to know the levels. It reads it again and says what is wrong with it.
+        let unsaid: Vec<mcanvil.LogLine> = []
+        let id = mcanvil.vanilla_id("world_gen_settings")
+        let saved: Option<mcanvil.WorldGenSettingsData> = mcanvil.SavedFiles.world(o.world.folder).read_as(id, n.kinds, mcfix.Fixer.saved(id.ns, id.path), mut unsaid)
+        (n, planned(p, saved, n.key, d, pack, packs)?)
+    }
+    let (needed, plans) = match move made {
         .Ok(n) => n,
         .Err(e) => {
             o.give_up()
             fail SetupFailed { message: e.message.clone() }
         },
     }
+    let DiskNeeds { names, kinds, key } = move needed
+    let Planned { plan, settings, stems, specs } = move plans
     let format = save_format(compact)
     let options = mcsave.StoreOptions { format, compression: mcanvil.Compression.from_name(p.region_file_compression) ?? .Deflate, level, sync: p.sync_chunk_writes }
     let lines: Vec<mcanvil.LogLine> = []
@@ -134,7 +173,7 @@ fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, 
             let store = move store
             // Where vanilla puts its reports, beside the world's folder.
             store.set_reports("debug")
-            let saved: Option<mcanvil.WorldGenSettingsData> = store.load_kind(0, kinds, mut lines)
+            let _: Option<mcanvil.WorldGenSettingsData> = store.load_kind(0, kinds, mut lines)
             print_lines(mut lines)
             let stores: Vec<mcsave.Store> = Vec.new_linear()
             stores.push_linear(move store)
@@ -142,25 +181,9 @@ fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, 
                 close_stores(move stores)
                 fail SetupFailed { message: "nothing can be saved in the world's folder" }
             }
-            let seed: i64 = match saved { .Some(s) => s.seed, .None => parse_seed(p.level_seed) ?? std.bytes.load_u64_be(key, 0).cast_signed() }
-            let planned: Result<WorldPlan, SetupFailed> = try {
-                match saved {
-                    .Some(s) => WorldPlan.saved(s)?,
-                    .None => {
-                        let (plan, settings) = WorldPlan.asked(p, seed, pack, d)?
-                        stores[0].put_kind(0, settings, kinds)
-                        plan
-                    },
-                }
-            }
-            let plan = match move planned {
-                .Ok(one) => one,
-                .Err(e) => {
-                    close_stores(move stores)
-                    fail SetupFailed { message: e.message.clone() }
-                },
-            }
-            (move stores, OpenedWorld { level, seed, fresh, formats: Formats { data: mcdata.copy_tables(d, false), facts: facts.clone(), structures: [], library: [], names: [], seed, kinds }, plan })
+            if settings is .Some(new) { stores[0].put_kind(0, new, kinds) }
+            let seed = plan.seed
+            (move stores, OpenedWorld { level, seed, fresh, formats: Formats { data: mcdata.copy_tables(d, false), facts: facts.clone(), structures: [], library: [], names: [], seed, kinds }, plan, stems })
         },
     }
 }

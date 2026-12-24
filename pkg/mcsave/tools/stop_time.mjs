@@ -18,7 +18,8 @@ let r, n = 10
 const say = async line => { const id = ++n; r.s.write(Rcon.packet(id, 2, line)); let a; await until_(() => r.closed || (a = r.got.find(p => p.id === id)), 120000, 'the answer to ' + line); if (!a) throw new Error('RCON closed'); return a.text }
 const side = Math.ceil(Math.sqrt(N))
 const place = i => [(i % side) * 400 + 200, Math.floor(i / side) * 400 + 200]
-const spots = i => { const [x, z] = place(i), out = []; for (let k = 0; k < 500; k++) out.push([((x >> 4) + k % 5 - 2) * 16 + (k * 7) % 16, 200 + k % 3, ((z >> 4) + Math.floor(k / 5) % 5 - 2) * 16 + (k * 11) % 16]); return out }
+// 500 blocks a player, 20 in each of 25 chunks; with a hundred players or more 4 in each, or the commands take many minutes.
+const spots = i => { const [x, z] = place(i), out = []; for (let k = 0; k < (N < 100 ? 500 : 100); k++) out.push([((x >> 4) + k % 5 - 2) * 16 + (k * 7) % 16, 200 + k % 3, ((z >> 4) + Math.floor(k / 5) % 5 - 2) * 16 + (k * 11) % 16]); return out }
 
 // The players see as far as the server lets them.
 const far = b => { b.viewDistance = 8 }, VIEW = 257

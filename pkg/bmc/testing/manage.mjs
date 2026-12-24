@@ -258,9 +258,11 @@ const tests = {
   async heartbeat_save_and_stop () {
     const s = await open('manage-stop', { 'status-heartbeat-interval': 1 }), m = await new Manager(s.at).open()
     await m.news('server/status', 2); assert.equal(m.told('server/status')[0].params[0].started, true)
-    assert.equal(await m.ask('server/save', [true]), true); await m.news('server/saving'); await m.news('server/saved')
+    // Whoever comes early has heard of the start's saving, too.
+    const had = m.told('server/saved').length
+    assert.equal(await m.ask('server/save', [true]), true); await m.news('server/saving', had + 1); await m.news('server/saved', had + 1)
     assert.equal(await m.ask('server/stop'), true)
-    await m.news('server/stopping'); await m.news('server/saving', 2); await m.news('server/saved', 2)
+    await m.news('server/stopping'); await m.news('server/saving', had + 2); await m.news('server/saved', had + 2)
     await until_(() => m.closed, 5000, 'the end of the connection')
     assert.equal((await s.exited).code, 0)
   },

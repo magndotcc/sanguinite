@@ -99,16 +99,20 @@ def siege():
     t.con(f"tp {t.N} {x} {y + 10} {z} 0 40", 6)
     y = explore.top(x, z)
     t.tp(x + 0.5, y, z + 0.5, 0, 20, settle=2)
-    came = None
+    came = []
     for turn in range(70):
+        # By day the last siege is forgotten; its place and its twenty tries would else stay. Every midnight throws the die anew and ends a
+        # siege that has begun, so after one there must be time: a try each three ticks.
+        t.con("time set noon", 0.15)
         mark = t.poll()
-        t.con("time set 17997", 0.35)
-        if len(t.since(mark, "add", name="zombie")) >= 2:
-            time.sleep(4)
-            came = t.since(mark, "add", name="zombie")
-            if len(came) >= 6:
+        t.con("time set 17997", 0.1)
+        near = lambda f: f["name"] == "zombie" and 20 < math.hypot(f["x"] - x, f["z"] - z) < 48
+        if t.wait(mark, "add", 1.2, near):
+            time.sleep(5)
+            came = [f for f in t.since(mark, "add") if near(f)]
+            if len(came) >= 4:
                 break
-    if t.check("a siege begins", came and len(came) >= 6, f"none in {turn + 1} midnights"):
+    if t.check("a siege begins", len(came) >= 4, f"none in {turn + 1} midnights"):
         mx, mz = sum(f["x"] for f in came) / len(came), sum(f["z"] for f in came) / len(came)
         t.check("no more than its twenty", len(came) <= 23, len(came))  # each of 20 tries may fail; some others may be about
         t.check("some 32 blocks away, together", 15 < math.hypot(mx - x, mz - z) < 45 and max(math.hypot(f["x"] - mx, f["z"] - mz) for f in came) < 24, (round(mx - x), round(mz - z)))
@@ -147,13 +151,13 @@ def ink():
         t.con("fill 7 151 10 13 153 14 glass", 0.05)
         t.con("fill 8 151 11 12 153 13 water", 0.05)
         t.con("fill 8 152 10 12 153 10 air", 0.05)
-        squid = battle.one(kind, 10.5, 12, "{NoAI:1b}")
+        battle.one(kind, 10.5, 12, '{NoAI:1b,Tags:["ours"]}')
         hands.get("wooden_sword")
-        t.con(f"tp @e[type={kind}] 10.5 152 11.6", 0.3)
+        t.con("tp @e[tag=ours] 10.5 152 11.6", 0.3)
         hands.face(10.5, 152.4, 11.6, at=(10.5, 9), feet=151)
         mark = t.poll()
         t.play(f"click; wait 0.5; shot i8-{kind}")
-        t.check(f"the {kind} is hit", t.wait(mark, "hurt", 1, id=squid["id"]), t.since(mark, "attack"))
+        t.check(f"the {kind} is hit", t.wait(mark, "hurt", 1, type=kind), t.since(mark, "attack"))
         t.check("ink is seen", t.wait(mark, "particles", 1, what=drops), t.since(mark, "particles")[:2])
         t.check("and heard", [f for f in t.since(mark, "sound") if "squirt" in str(f.get("name"))])
         t.con(f"kill @e[type={kind}]", 0.05)

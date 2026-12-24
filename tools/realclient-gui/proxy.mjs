@@ -18,6 +18,11 @@ const P = await load('lib/packets.mjs')
 const { Reader } = await load('lib/wire.mjs')
 const facts = process.env.FACTS ? fs.openSync(process.env.FACTS, 'a') : null
 const fact = (k, o = {}) => facts !== null && fs.writeSync(facts, JSON.stringify({ t: Date.now(), k, ...o }) + '\n')
+// For every tick of the client one line in a file beside the facts: its ticks, what it did so far, how many of its clicks in a menu came
+// without shift, and whether a menu of the server's is open. So rc.py can tell a click that is still to come from one that got lost.
+const pulse = process.env.FACTS ? path.join(path.dirname(process.env.FACTS), 'pulse') : null
+const IDLE = new Set(['accept_teleportation', 'chunk_batch_received', 'client_tick_end', 'client_information', 'custom_payload', 'keep_alive', 'pong', 'ping_request', 'resource_pack',
+  'move_player_pos', 'move_player_pos_rot', 'move_player_rot', 'move_player_status_only', 'set_carried_item', 'recipe_book_seen_recipe', 'seen_advancements', 'player_abilities', 'move_vehicle', 'paddle_boat', 'player_input', 'player_command', 'player_loaded', 'chat_ack', 'chat_session_update', 'command_suggestion'])
 const say = t => console.log(`${new Date().toISOString().slice(11, 23)} ${t}`)
 const names = process.env.NAMES ? JSON.parse(fs.readFileSync(process.env.NAMES)) : {}
 const named = (kind, id) => names[kind]?.[id] ?? id
@@ -124,8 +129,9 @@ class Session {
       }
       case 'set_experience': return fact('xp', { bar: r.f32(), level: r.varint(), total: r.varint() })
       case 'player_combat_kill': { const d = P.decodePlayerCombatKill(p); return fact('died', { who: d.playerId, text: d.text }) }
-      case 'open_screen': return fact('open', { menu: r.varint(), type: r.varint() })
-      case 'container_close': return fact('shut')
+      case 'open_screen': this.menu = true; return fact('open', { menu: r.varint(), type: r.varint() })
+      case 'container_close': this.menu = false; return fact('shut')
+      case 'player_abilities': { const f = r.i8(); return fact('abilities', { flying: !!(f & 2), may: !!(f & 4) }) }
       case 'container_set_content': {
         const menu = r.varint(); r.varint(); const n = r.count(256); this.size.set(menu, n)
         for (let i = 0; i < n; i++) { const s = stack(r); this.item(menu, i, s); if (s.cut) return fact('cut', { menu, from: i + 1 }) }
@@ -151,7 +157,7 @@ class Session {
       case 'set_entity_motion': return fact('push', { id: r.varint() })
       case 'set_entity_link': return fact('leash', { id: r.i32(), to: r.i32() })
       case 'boss_event': { r.i64(); r.i64(); const op = r.varint(); return fact('boss', { op, ...(op === 2 ? { left: r.f32() } : {}), ...(op === 0 || op === 3 ? { name: p.toString('latin1').match(/[a-z]+(?:\.[a-z_]+)+/g)?.join(' ') } : {}) }) }
-      case 'mount_screen_open': return fact('mount', { menu: r.varint(), columns: r.varint(), id: r.i32() })
+      case 'mount_screen_open': this.menu = true; return fact('mount', { menu: r.varint(), columns: r.varint(), id: r.i32() })
       case 'map_item_data': {
         const f = { id: r.varint(), scale: r.u8(), locked: r.bool() }
         if (r.bool()) {
@@ -187,7 +193,7 @@ class Session {
       case 'open_book': return fact('book', { hand: r.varint() })
       case 'show_dialog': return fact('dialog', { bytes: p.length })
       case 'clear_dialog': return fact('undialog')
-      case 'level_particles': { const what = named('particle_type', r.varint()); return ['squid_ink', 'glow_squid_ink', 'crit', 'enchanted_hit'].includes(what) && fact('particles', { what }) }
+      case 'level_particles': { const what = named('particle_type', r.varint()); return ['squid_ink', 'glow_squid_ink', 'crit', 'enchanted_hit', 'dust', 'dust_color_transition'].includes(what) && fact('particles', { what }) }
       case 'block_destruction': return fact('crack', { id: r.varint(), at: String(r.i64()), stage: r.u8() })
       case 'level_event': return fact('level', { event: r.i32() })
       case 'set_camera': return fact('camera', { id: r.varint() })
@@ -274,12 +280,15 @@ class Session {
 
   toServer (name, p) {
     const r = new Reader(p)
+    if (!IDLE.has(name)) this.acts = (this.acts ?? 0) + 1
     switch (name) {
       case 'move_player_pos': case 'move_player_pos_rot': return fact('at', { x: r.f64(), y: r.f64(), z: r.f64(), tick: this.tick ?? 0 })
-      case 'client_tick_end': this.tick = (this.tick ?? 0) + 1; return
+      case 'client_tick_end': this.tick = (this.tick ?? 0) + 1; if (pulse) { fs.writeFileSync(`${pulse}.new`, `${this.tick} ${this.acts ?? 0} ${this.shiftless ?? 0} ${this.menu ? 1 : 0}`); fs.renameSync(`${pulse}.new`, pulse) } return
       case 'move_vehicle': return fact('vehicle', { from: 'client', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
       case 'paddle_boat': return fact('paddle', { left: r.bool(), right: r.bool() })
       case 'attack': return fact('attack', { id: r.varint() })
+      case 'container_click': { const menu = r.varint(); r.varint(); const slot = r.i16(); const button = r.i8(); const mode = r.varint(); if (mode !== 1) this.shiftless = (this.shiftless ?? 0) + 1; return fact('clicks', { menu, slot, button, mode }) }
+      case 'container_close': this.menu = false; return fact('closes')
       case 'bundle_item_selected': return fact('chooses', { slot: r.varint(), at: r.varint() })
       case 'jigsaw_generate': return fact('generate', { at: String(r.i64()), levels: r.varint(), keep: r.bool() })
       case 'set_game_rule': return fact('setsrule', { text: p.toString('latin1') })

@@ -290,6 +290,11 @@ Middle of three runs, one run each for 50 and 500; Calcite's column is from the 
   build of 11:22, tick 6.7 to 7.4 ms, 99th percentile 12.7 to 15.8, 46 KB a second for each player; state of 16:01, which has the
   locator bar, 9.6 to 11.3 ms, 13.1 to 21.9, 100 KB. The locator bar was far dearer at first: made cheaper it took the tick from
   14.7 and 16.2 ms to 10.4 and 10.7 (two runs each, both without link-time optimisation).
+- **A new hot list** (`tools/size/hot.txt`, the functions built for speed): 3,527 names instead of 2,278, made from profiles of this day.
+  Both full link-time optimisation, the same source of 24 December 18:12 UTC, by turns on `test-1`, mobs on. 200 walking bots: tick 11.2 and
+  10.7 ms with the old list, 9.5 and 10.0 with the new one; tick thread 10.25 and 10.5 against 9.58 and 9.75 (7 % less). Start: 132 and 130 ms
+  with a new world, 126 and 127 with a kept one. New terrain at view distance 32: 583 and 569 chunks a second, 5.99 and 6.10 ms of processor
+  time each (means of three runs that overlap, so perhaps chance: both lists hold `mcgen`, `mcfeat` and `mcchunk` whole). The program grows from 19,805,712 to 20,734,336 bytes.
 - **What joining costs, taken apart** (200 bots, full link-time optimisation, two runs each): builds of 08:31 and 09:19 took 3.5 to
   3.9 and 6.0 to 6.6 ms for each join, but 2.9 to 3.3 and 4.2 to 4.3 when somebody had been there before and every chunk was made
   (`--only joinmade`). So about half of that step is the flat world's chunks, made once by the real generator.

@@ -247,6 +247,47 @@ const tests = {
     }))
   },
 
+  /** The three dimensions with types of a pack under names of their own: heights, scale and what is said of them are the type's, their names stay. After a restart too. */
+  async the_three_with_types_of_a_pack () {
+    const type = (min_y, height, more = {}) => ({ ambient_light: 0, attributes: {}, coordinate_scale: 1, has_ceiling: false, has_ender_dragon_fight: false, has_skylight: true, min_y, height, logical_height: height,
+      infiniburn: '#minecraft:infiniburn_overworld', monster_spawn_block_light_limit: 0, monster_spawn_light_level: 7, ...more })
+    const flat = (type, block) => ({ type, generator: { type: 'minecraft:flat', settings: { biome: 'minecraft:plains', layers: [{ block, height: 3 }] } } })
+    const s = fresh('packs-types'); pack(s.dir, 'first', {
+      'data/my/dimension_type/high.json': type(32, 512, { default_clock: 'minecraft:overworld' }), 'data/my/dimension_type/low.json': type(-128, 64, { coordinate_scale: 4 }),
+      'data/minecraft/dimension/overworld.json': flat('my:high', 'minecraft:gold_block'), 'data/minecraft/dimension/the_nether.json': flat('my:low', 'minecraft:iron_block')
+    }); await start(s)
+    const holds = async () => {
+      for (const [level, low, high, block] of [['overworld', 32, 543, 'gold_block'], ['the_nether', -128, -65, 'iron_block'], ['the_end', 0, 255, null]]) {
+        const at = async line => await s.say(`execute in minecraft:${level} run ${line}`)
+        await at('forceload add 0 0'); await until_(async () => /passed/.test(await at(`execute if loaded 1 ${low} 1`)), 8000, level)
+        if (block) { assert.match(await at(`execute if block 1 ${low} 1 ${block}`), /passed/, level); assert.match(await at(`execute if block 1 ${low + 3} 1 air`), /passed/, level) }
+        assert.match(await at(`setblock 1 ${high} 1 stone`), /Changed|Could not set/); assert.match(await at(`execute if block 1 ${high} 1 stone`), /passed/, level)
+        for (const y of [low - 1, high + 1]) assert.match(await at(`setblock 1 ${y} 1 stone`), /not loaded|outside|out of/i, `${level} ${y}`)
+      }
+    }
+    await holds()
+    const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b)); await until_(async () => /passed/.test(await s.say('execute if entity @a')), 5000, 'Rita')
+    assert.match(await s.say('execute as Rita at Rita if dimension minecraft:overworld'), /passed/)
+    await s.say('execute in minecraft:the_nether run tp Rita 5 -100 5'); await until_(async () => /passed/.test(await s.say('execute as Rita at Rita if dimension minecraft:the_nether')), 5000, 'the nether')
+    b.close(); await until_(async () => /failed/.test(await s.say('execute if entity @a')), 5000, 'Rita to go')
+    assert.equal((await s.stop()).code, 0); await start(s, { keep: true }); await holds()
+    const c = await join(s.port, 'Rita'); await until_(async () => /passed/.test(await s.say('execute as Rita at Rita if dimension minecraft:the_nether')), 5000, 'Rita where they left')
+    c.close(); assert.equal((await s.stop()).code, 0)
+  },
+
+  /** ClampedInt with a source beside its ends: mcpack hands it on as vanilla writes it, with the ends the wrong way round (9 to 4). It is a 4 all the same. */
+  async a_spawn_count_beside_its_ends () {
+    const s = fresh('packs-beside'); const of = (type, count) => [{ type, weight: 1, count }]
+    pack(s.dir, 'counts', { 'data/minecraft/worldgen/biome/plains.json': {
+      temperature: 0.8, downfall: 0.4, has_precipitation: true, effects: { water_color: '#3f76e4' }, carvers: [], features: [],
+      attributes: { 'minecraft:gameplay/natural_mob_spawns': { modifier: 'overlay', argument: { spawn_costs: {}, spawns_by_category: {
+        monster: of('minecraft:husk', { type: 'minecraft:weighted_list', distribution: [{ weight: 1, data: { type: 'minecraft:clamped', source: 9, min_inclusive: 2, max_inclusive: 4 } }] }) } } } } } })
+    await start(s); await s.say('time set midnight'); await s.say('difficulty normal'); const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b))
+    const count = async type => Number(/count: (\d+)/i.exec(await s.say(`execute if entity @e[type=${type}]`))?.[1] ?? 0)
+    await until_(async () => await count('husk') >= 4, 20000, 'the husks'); assert.equal(await count('zombie') + await count('spider') + await count('creeper'), 0)
+    b.close(); assert.equal((await s.stop()).code, 0)
+  },
+
   /** Until there are levels for them, the log says so. */
   async a_new_dimension_of_a_pack_is_told_in_the_log () {
     const s = fresh('packs-dimension'); pack(s.dir, 'first', { 'data/my/dimension/hall.json': { type: 'minecraft:overworld', generator: { type: 'minecraft:flat', settings: { biome: 'minecraft:plains', layers: [{ block: 'minecraft:stone', height: 3 }] } } } }); await start(s)

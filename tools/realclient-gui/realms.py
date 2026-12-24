@@ -16,6 +16,10 @@ def make_bed(x, z=12):
 
 def bed():
     """One player alone: refused by monsters, woken by a hit, sleeping till morning. And a bed in the Nether."""
+    if t.second:  # left over from another scene: awake, they would keep the night going
+        t.bot("quit")
+        t.second = None
+        time.sleep(1)
     hands.stage()
     t.con("gamerule players_sleeping_percentage 100", 0.05)
     make_bed(3)

@@ -5,7 +5,7 @@ run(socket_path, steps): each step is a list of words.
   tap KEY[+KEY..] [S] | down KEY.. | up KEY.. | text WORDS.. | wait S | look DYAW DPITCH (degrees)
   at X Y (pointer, in windows) | click [left|right|middle] [S] | hold BUTTON | release BUTTON | scroll N
 """
-import array, os, socket, struct, tempfile, time
+import array, json, os, socket, struct, tempfile, time
 
 KEYS = {k: i + 2 for i, k in enumerate("1234567890-=")}
 KEYS |= {k: i + 16 for i, k in enumerate("qwertyuiop[]")} | {k: i + 30 for i, k in enumerate("asdfghjkl;'`")}
@@ -20,12 +20,34 @@ key <FK09> { type = "ONE_LEVEL", symbols[Group1] = [ eacute ] }; key <FK10> { ty
 KEYS |= {"\u00e9": 67, "\U0001f600": 68}  # e acute and a grinning face, in the places of F9 and F10
 
 
+class Remote:
+    """The same steps, done by the mouse and keyboard that stay on a desktop of desk.py."""
+    def __init__(self, path):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(120)
+        s.connect(path)
+        self.f = s.makefile("rw")
+
+    def step(self, op, a):
+        self.f.write(json.dumps([op, *a]) + "\n")
+        self.f.flush()
+        said = self.f.readline().strip()
+        if said != "ok":
+            raise SystemExit(f"input: {said or 'the desktop is gone'}")
+
+
+def on(path):
+    """Input for the display with this socket: by what stays there, else by a mouse and keyboard of our own."""
+    door = os.path.join(os.path.dirname(path), "input")
+    return Remote(door) if os.path.exists(door) else Display(path)
+
+
 class Display:
     def __init__(self, path):
         self.s = socket.socket(socket.AF_UNIX)
         self.s.settimeout(5)
         self.s.connect(path)
-        self.last, self.buf, self.mods = 1, b"", 0
+        self.last, self.buf, self.mods, self.pressed = 1, b"", 0, set()
         reg = self.new()
         self.send(1, 1, struct.pack("=I", reg))
         self.globals = {}
@@ -84,6 +106,9 @@ class Display:
         return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
     def key(self, name, on):
+        if (name in self.pressed) == bool(on):  # released twice, a shift counted as held: only what changes something is passed on
+            return
+        (self.pressed.add if on else self.pressed.discard)(name)
         code = KEYS[name]
         self.send(self.k, 1, struct.pack("=III", self.now(), code, on))
         bit = {"shift": 1, "ctrl": 4, "alt": 8}.get(name, 0)
@@ -92,6 +117,8 @@ class Display:
             self.send(self.k, 2, struct.pack("=IIII", self.mods, 0, 0, 0))
 
     def button(self, name, on):
+        if self.mods:  # said again: a click with a held shift must not lose it
+            self.send(self.k, 2, struct.pack("=IIII", self.mods, 0, 0, 0))
         self.send(self.p, 2, struct.pack("=III", self.now(), BUTTONS[name], on))
         self.send(self.p, 4)
 

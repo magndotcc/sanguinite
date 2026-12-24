@@ -142,7 +142,10 @@ public class UseLevel extends RigLevel {
     static String f(float v) { return Rig.f(v); }
 
     /** What a player is sent. */
+    /** Whether the screen for a sign's text is written down: only `Boards` asks for it. */
+    static boolean editors;
     static void sent(int to, Packet<?> p) {
+        if (editors && p instanceof ClientboundOpenSignEditorPacket s) log("E " + s.slot().name().toLowerCase(java.util.Locale.ROOT));
         switch (p) {
             case ClientboundSetEntityMotionPacket m -> log("P " + to + " motion " + m.id());
             case ClientboundBlockUpdatePacket b -> log("P " + to + " block " + b.getPos().getX() + " " + b.getPos().getY() + " " + b.getPos().getZ());

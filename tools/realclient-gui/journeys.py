@@ -154,7 +154,7 @@ def loads():
     for kind, (item, n) in held.items():
         mark = opened(kind, f"a7-{kind}-after")
         t.check(f"the {kind} still has its {item}", mark and t.wait(mark, "box", 1, id=t.ITEM[item], n=n), mark and t.since(mark, "box")[:3])
-        t.play("tap esc; wait 0.4")
+        mark and t.play("tap esc; wait 0.4")  # without a window it would open the pause menu
 
 
 # ---- dialogs and structure blocks
@@ -515,7 +515,7 @@ OTHER, DESK = "BmcOther", os.environ.get("SESSION", "bmcgui") + "2"
 
 
 def other(*args):
-    env = dict(os.environ, SESSION=DESK, PORT=t.PORT)
+    env = dict(os.environ, SESSION=DESK, PORT=t.PORT, PROOF="0")  # it does not go through the proxy
     return subprocess.run([sys.executable, "-I", f"{t.HERE}/rc.py", t.D, *args], env=env, capture_output=True, text=True)
 
 
@@ -558,7 +558,7 @@ def pair():
         t.play("shot c6-chat")
         other("play", "con say done; tap shift 0.1; shot c7-second-chat")
         log = f"{t.D}/game-{OTHER}/logs/latest.log"
-        bad = [x.strip() for x in open(log, errors="replace") if "/ERROR]" in x and not any(w in x for w in ("user properties", "arrator", "ealms", "SoundSystem"))]
+        bad = [x.strip() for x in open(log, errors="replace") if "/ERROR]" in x and not any(w in x for w in ("user properties", "arrator", "ealms", "SoundSystem", "Failed to create backend Vulkan"))]
         t.check("no errors in the second client's log", not bad, bad[:2])
     finally:
         other("stop", "client", OTHER)

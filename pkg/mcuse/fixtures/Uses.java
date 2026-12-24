@@ -77,6 +77,8 @@ public final class Uses {
         GROUPS.put("transforming", Transforms::transforming);
         for (int part = 0; part < 12; part++) { int n = part; GROUPS.put("table" + n, () -> Matrix.table(n)); }
         for (int part = 0; part < 4; part++) { int n = part; GROUPS.put("holders" + n, () -> Matrix.holders(n)); }
+        GROUPS.put("signs", Boards::signs);
+        GROUPS.put("shelves", Boards::shelves);
     }
 
     public static void main(String[] a) throws Exception {

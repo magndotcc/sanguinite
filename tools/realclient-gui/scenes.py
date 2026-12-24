@@ -14,7 +14,7 @@ import bisect, functools, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, explore, extras, f3read, handmade, hands, journeys, looks, novel, quest, realms, seldom, wild
+import battle, explore, extras, f3read, handmade, hands, journeys, looks, novel, quest, realms, returns, seldom, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -23,7 +23,7 @@ PORT = os.environ.get("PORT", "25871")
 VIA = str(int(PORT) + 1)
 # Numbers of 26.4.1, from vanilla's registries report.
 ITEM = dict(stone=1, oak_planks=75, gold_block=140, oak_button=881, oak_boat=998, flint_and_steel=1028, apple=1030, coal=1033, diamond=1035,
-            raw_iron=1040, iron_ingot=1041, iron_sword=1068, diamond_shovel=1074, bread=1090, cookie=1260)
+            raw_iron=1040, iron_ingot=1041, raw_gold=1044, gold_ingot=1045, iron_sword=1068, diamond_shovel=1074, bread=1090, cookie=1260)
 ENTITY = dict(item=74, oak_boat=92, zombie=156, player=161)
 MENU = dict(chest=2, crafting=13, furnace=15)
 SLEEPING, DEATH = 2, 3
@@ -431,20 +431,20 @@ def furnace():
     clean()
     con("setblock 5 151 3 air")
     con("setblock 5 151 3 furnace")
-    give("raw_iron")
+    give("raw_gold")
     give("coal")
     tp(5.5, 151, 5.5, 180, 30)
-    ore, coal, had = slot("raw_iron"), slot("coal"), have("iron_ingot")
+    ore, coal, had = slot("raw_gold"), slot("coal"), have("gold_ingot")
     mark = poll()
     play("click right; wait 0.8")
     need("furnace opens", since(mark, "open", type=MENU["furnace"]))
     play(f"down shift; at {496 + 35.8 * ore:.0f} 493; click; wait 0.2; at {496 + 35.8 * coal:.0f} 493; click; up shift; wait 0.5")
     told("furnace burns", "block 5 151 3 furnace[lit=true]")
-    check("furnace smelted", wait(mark, "box", 13, at=2, id=ITEM["iron_ingot"]), "no ingot in the output slot within 13 s")
+    check("furnace smelted", wait(mark, "box", 13, at=2, id=ITEM["gold_ingot"]), "no ingot in the output slot within 13 s")
     mark = poll()
     play("shot 12-furnace; down shift; at 712 279; click; up shift; wait 0.3; tap esc; wait 0.5")
     got = since(mark, "add") or since(mark, "xp")
-    n = server_has("iron_ingot", move=True)
+    n = server_has("gold_ingot", move=True)
     check("ingot taken out", n == had + 1, f"the server has {n}, before {had}")
     check("smelting gives experience", got, "neither an orb nor experience was sent")
 
@@ -911,9 +911,9 @@ MORE += [explore.maps, explore.shared, explore.treasure, explore.raid, explore.l
 MORE += [extras.pack, extras.siege, extras.trap, extras.ink, extras.door, extras.explorer, extras.place, extras.packaward]
 MORE += [novel.sparks, novel.eyes, novel.rods, novel.books, novel.picks, novel.carried, novel.seek, novel.creaking, novel.shriek, novel.counts]
 MORE += [handmade.signs, handmade.jigsaw, handmade.golems, handmade.earned, handmade.bred, handmade.refused, handmade.bundle, handmade.vehicles]
-MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.arrives, seldom.allay, seldom.offended, seldom.jockeys, seldom.riding, seldom.pace, seldom.strides, seldom.homecoming, seldom.haggling, seldom.newborn, seldom.homemade]
+MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.arrives, seldom.allay, seldom.offended, seldom.jockeys, seldom.riding, seldom.pace, seldom.strides, seldom.homecoming, seldom.haggling, seldom.newborn, seldom.homemade, returns.boosted, returns.aboard, returns.below, returns.turning, returns.mounted, returns.ended, returns.benches, returns.pets, returns.pets_restart, returns.pets_later, returns.aloft, returns.rolled_burning, returns.rolled_flying, returns.abed, returns.bursting_dust]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
+returns.t = quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 
 
 def ending():

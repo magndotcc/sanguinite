@@ -39,7 +39,7 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 | Maps, treasure and explorer maps | | |
 | Advancements, also from data packs; statistics | | |
 | Redstone, pistons, fluids, TNT, dropped items, spawners, bee hives, hopper minecarts, structure blocks | | |
-| Data packs with their structures, and `/reload`; dialogs, the locator bar, also for mobs, required resource packs | Data packs that add enchantments: don't use them yet, items are saved with wrong ones | |
+| Data packs with their structures, and `/reload`; dialogs, the locator bar, also for mobs, required resource packs | Data packs that add enchantments: don't use them yet, items are saved with wrong ones | Dimensions that a data pack adds (they are ignored so far) |
 | Rain, snow, day and night | | |
 | Saving, in vanilla's format or a compact one of its own; worlds of older versions; the world is saved even after a crash | | |
 | Vanilla's management server with TLS | | |

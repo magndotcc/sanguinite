@@ -190,7 +190,8 @@ def end():
     kinds = collections.Counter(f["name"] for f in t.since(begin, "add"))
     server_well(begin)
     t.check("the dragon flies there", kinds["ender_dragon"] == 1, dict(kinds))
-    t.check("so do crystals and endermen", kinds["end_crystal"] and kinds["enderman"], dict(kinds))
+    fought = any("end_crystal" in f["types"] for f in t.since(0, "gone"))  # an earlier scene took the crystals
+    t.check("so do endermen" + ("" if fought else " and crystals"), (fought or kinds["end_crystal"]) and kinds["enderman"], dict(kinds))
     print(f"        {way:.0f} blocks, turned {turns} times, deaths {[f['text'] for f in t.since(begin, 'died')]}, seen {dict(kinds)}")
     t.home()
     t.con(f"effect clear {t.N}", 0.05)

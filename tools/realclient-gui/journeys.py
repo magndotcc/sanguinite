@@ -194,7 +194,7 @@ def dialogs():
 
 
 def structures():
-    """Saves a little house with one structure block and loads it with another, by their windows."""
+    """Saves a little house with one structure block and loads it with another, by their windows, which close themselves."""
     hands.stage("creative")
     t.con(f"op {t.N}")
     t.con("fill 5 151 9 7 152 11 oak_planks hollow", 0.05)
@@ -203,13 +203,13 @@ def structures():
     t.con('setblock 13 151 8 structure_block[mode=load]{name:"tour:hut",mode:"LOAD",posX:1,posY:0,posZ:1,sizeX:3,sizeY:3,sizeZ:3}', 0.05)
     hands.face(4.5, 151.5, 8.5, at=(4.5, 6.3))
     mark = t.poll()
-    t.play("click right; wait 0.8; shot b5-structure-save; at 897 405; click; wait 0.8; shot b6-saved; tap esc; wait 0.3")
+    t.play("click right; wait 0.8; shot b5-structure-save; at 897 405; click; wait 0.8; shot b6-saved")
     t.check("saving is confirmed", any("structure_block.save_success" in x or "saved" in x.lower() for x in realms.chats(mark)), realms.chats(mark)[-2:])
     hands.face(13.5, 151.5, 8.5, at=(13.5, 6.3))
     mark = t.poll()
-    t.play("click right; wait 0.8; shot b7-structure-load; at 897 405; click; wait 0.8; tap esc; wait 0.3")
+    t.play("click right; wait 0.8; shot b7-structure-load; at 897 405; click; wait 0.8")
     if not t.ask("block 15 153 10 gold_block"):  # the first press may only show how big it is
-        t.play("click right; wait 0.8; at 897 405; click; wait 0.8; tap esc; wait 0.3")
+        t.play("click right; wait 0.8; at 897 405; click; wait 0.8")
     t.told("the house stands again", "block 15 153 10 gold_block")
     t.told("with its walls", "block 14 151 9 oak_planks")
     t.play("shot b8-loaded")
@@ -384,6 +384,21 @@ def strike(name, part, bow, reach, shot, tries):
     print(f"        {before:.2f} -> {after['hp']:.2f}, phase {after['phase']}", flush=True)
 
 
+DRAGON = "@e[type=ender_dragon,limit=1]"
+
+
+def lands():
+    """Sends the dragon to its perch; with only a creative player about it leaves again after 5 seconds."""
+    t.con(f"data merge entity {DRAGON} {{DragonPhase:2}}", 0.05)
+    end = time.time() + 45
+    while time.time() < end:
+        d = beast()
+        if d["phase"] in (5, 6, 7) and math.hypot(d["x"], d["z"]) < 6:
+            return
+        time.sleep(0.2)
+    raise t.Broken("it does not land on the portal")
+
+
 def slay():
     """After `again`, with the dragon alive: a crystal by the bow, then the dragon itself by bow and sword, on head and body."""
     hands.items()
@@ -406,19 +421,8 @@ def slay():
                 break
         t.check("an arrow blows up a crystal", t.wait(mark, "gone", 0.5, lambda f: c["id"] in f["ids"]), f"crystal {c['id']} still stands")
     t.con("kill @e[type=end_crystal]", 0.05)
-    one = "@e[type=ender_dragon,limit=1]"
     t.con(f"clear {t.N}", 0.2)
     hands.get("iron_sword")
-
-    def lands():  # with only a creative player about it leaves again after 5 seconds
-        t.con(f"data merge entity {one} {{DragonPhase:2}}", 0.05)
-        end = time.time() + 45
-        while time.time() < end:
-            d = beast()
-            if d["phase"] in (5, 6, 7) and math.hypot(d["x"], d["z"]) < 6:
-                return
-            time.sleep(0.2)
-        raise t.Broken("it does not land on the portal")
 
     lands()
     strike("sword on the head", "head", False, 2.2, "d6-sword-head", 2)
@@ -429,8 +433,42 @@ def slay():
     hands.get("bow")
     for name, part, reach, shot in (("bow from ahead", "head", 4, "d4-bow-head"), ("bow from the side", "body", 4, "d5-bow-body")):
         lands()
-        t.con(f"data merge entity {one} {{DragonPhase:10}}", 0.1)  # hovers from where it sits; arrows bounce off a sitting one
+        t.con(f"data merge entity {DRAGON} {{DragonPhase:10}}", 0.1)  # hovers from where it sits; arrows bounce off a sitting one
         strike(name, part, True, reach, shot, 4)
+    back()
+
+
+def blast():
+    """After `slay`, with the dragon alive: a bed and a crystal burst at the head of the perched dragon, by the player's hand."""
+    hands.items()
+    t.con(f"gamemode creative {t.N}", 0.05)
+    mark = t.poll()
+    t.con(f"{IN_END} run tp {t.N} 8.5 75 0.5", 0.05)
+    t.wait(mark, "respawn", 8)
+    time.sleep(4)
+    t.con(f"clear {t.N}", 0.1)
+    for name in ("bed", "crystal"):
+        for _ in range(3):  # it may leave before the click
+            lands()
+            mark, d = t.poll(), beast()
+            head, _, way, side = parts(d)
+            x, y, z = (math.floor(head[0] + 2 * way[0]), math.floor(head[1]), math.floor(head[2] + 2 * way[1]))
+            t.con(f"{IN_END} run fill {x - 1} {y - 1} {z - 1} {x + 1} {y - 1} {z + 1} obsidian", 0.02)
+            if name == "bed":
+                t.con(f"{IN_END} run setblock {x} {y} {z} red_bed[part=foot,facing=north]", 0.02)
+                t.con(f"{IN_END} run setblock {x} {y} {z - 1} red_bed[part=head,facing=north]", 0.02)
+            else:
+                t.con(f"{IN_END} run summon end_crystal {x + 0.5} {y} {z + 0.5}", 0.02)
+            facing((x + 0.5, y + (0.4 if name == "bed" else 1), z + 0.5), (x + 0.5 + 3 * way[0], z + 0.5 + 3 * way[1]), y, 0.2)
+            t.play(f"shot d8-{name}; click {'right' if name == 'bed' else 'left'}; wait 0.5")
+            after = beast()["hp"]
+            if t.since(mark, "boom") and after < d["hp"]:
+                break
+        t.check(f"the {name} bursts", t.since(mark, "boom"))
+        t.check(f"and hurts the dragon", after < d["hp"] - 1, f"{d['hp']} before, {after} after")
+        t.check("its bar shows it", t.since(mark, "boss", op=2))
+        print(f"        {d['hp']:.2f} -> {after:.2f}", flush=True)
+        t.con("kill @e[type=item]", 0.05)
     back()
 
 
@@ -444,12 +482,17 @@ def other(*args):
     return subprocess.run([sys.executable, "-I", f"{t.HERE}/rc.py", t.D, *args], env=env, capture_output=True, text=True)
 
 
-def pair():
-    """Two real clients see each other: walking, held things, arms, chat, a blow. Only when the machine is quiet enough."""
+def room():
+    """Raises Missing when the machine is too busy for a second client."""
     free = next(int(x.split()[1]) // 1024 for x in open("/proc/meminfo") if x.startswith("MemAvailable"))
     load, cores = os.getloadavg()[0], os.cpu_count()
     if free < 7000 or load > cores * 0.5:
         raise t.Missing(f"no room for a second client: {free} MB free, load {load:.1f} on {cores} cores")
+
+
+def pair():
+    """Two real clients see each other: walking, held things, arms, chat, a blow. Only when the machine is quiet enough."""
+    room()
     hands.stage()
     mark = t.poll()
     try:

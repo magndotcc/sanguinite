@@ -99,6 +99,7 @@ export class Player extends Bot {
     this.xp = null
     this.effects = new Map()
     this.clocks = new Map() // ticks by the clock's number; most packets name none
+    this.maps = new Map()
     this.texts = []
     this.broken = [] // packets that could not be read
     this.bar = new Map() // the locator bar, by UUID
@@ -283,6 +284,7 @@ export class Player extends Bot {
       case 'open_screen': { const id = r.varint(), type = ids.menuName(r.varint()); this.window = { id, type, title: componentText(readNbt(r)), own: [], data: {}, size: null }; break }
       case 'container_close': this.window = null; break
       case 'set_camera': this.camera = r.varint(); break
+      case 'map_item_data': this._map(r); break
       case 'merchant_offers': {
         const id = r.varint(), offers = []
         for (let n = r.count(256); n > 0; n--) offers.push({ cost: readCost(r), gives: readStack(r), also: r.bool() ? readCost(r) : null, out: r.bool(), uses: r.i32(), most: r.i32(), xp: r.i32(), special: r.i32(), factor: r.f32(), demand: r.i32() })
@@ -324,6 +326,24 @@ export class Player extends Bot {
   }
 
   // ---- the world
+
+  /// A map as this player was told: `scale`, `locked`, 128 rows of 128 `colors`, and `marks` in half pixels from the middle.
+  _map (r) {
+    const id = r.varint(), scale = r.i8(), locked = r.bool()
+    const m = this.maps.get(id) ?? { colors: new Uint8Array(128 * 128), marks: [] }
+    this.maps.set(id, m); m.scale = scale; m.locked = locked
+    if (r.bool()) {
+      m.marks = []
+      for (let n = r.count(256); n > 0; n--) m.marks.push({ type: r.varint(), x: r.i8(), y: r.i8(), turn: r.i8(), name: r.bool() ? componentText(readNbt(r)) : null })
+    }
+    const wide = r.u8()
+    if (wide) {
+      const high = r.u8(), x0 = r.u8(), y0 = r.u8(), n = r.varint()
+      if (n !== wide * high || x0 + wide > 128 || y0 + high > 128) throw new ProtoError(`a piece of a map, ${wide} by ${high} at ${x0} ${y0}, with ${n} colours`)
+      for (let i = 0; i < n; i++) m.colors[x0 + i % wide + (y0 + Math.floor(i / wide)) * 128] = r.u8()
+    }
+    if (r.left()) throw new ProtoError(`${r.left()} bytes too many`)
+  }
 
   feet () { return { x: Math.floor(this.at.x), y: Math.floor(this.at.y + 1e-6), z: Math.floor(this.at.z) } }
 

@@ -167,7 +167,8 @@ async function bow (s) {
   await until(() => cow.data[HEALTH] < 10 || !p.entities.has(cow.id), 2000, 'the arrow does nothing to the cow')
   assert(cow.data[HEALTH] >= 0 && cow.data[HEALTH] <= 4, `a cow of 10 has 0 to 4 health left after a full draw, here ${cow.data[HEALTH]}`)
   const full = 10 - cow.data[HEALTH]
-  await s.must('kill @e[type=cow]')
+  // The best shot has killed it already.
+  if (full < 10) await s.must('kill @e[type=cow]')
   const other = await s.summon(p, 'cow', plus(o, 0, 0, 6), '{NoAI:1b}')
   await shoot(p, { x: other.x, y: other.y + 1.3, z: other.z }, 500)
   await until(() => other.data[HEALTH] < 10, 2000, 'half a draw does nothing to the cow')

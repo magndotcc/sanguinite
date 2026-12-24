@@ -3,91 +3,135 @@ namespace mcsave
 
 fn say(mut lines: Vec<mcanvil.LogLine>, why: str) { lines.push(mcanvil.LogLine.error(why)) }
 
-/// Whether each save of `batch` is safely in its file. They're one thing without a region, or
-/// things of one kind in one region.
+/// What was made ready of saves with the same place, so that writing them takes no longer than it must.
+struct Prepared {
+    /// Which of the batch they are.
+    from: u64
+    to: u64
+    done: Vec<bool>
+    skipped: Vec<bool>
+    packed: Vec<mcanvil.ChunkBytes>
+    /// Whose each of `packed` is.
+    of: Vec<u64>
+    stored: Vec<Option<mcstore.StoredChunk>>
+    players: Vec<mcanvil.SavedPlayer>
+    temps: Vec<str>
+    lines: Vec<mcanvil.LogLine>
+}
+
+fn Prepared.new(from: u64, to: u64) -> Prepared {
+    let n = to - from
+    Prepared { from, to, done: Vec.filled(n, false), skipped: Vec.filled(n, false), packed: [], of: [], stored: [], players: [], temps: [], lines: [] }
+}
+
+/// Whether each save of `batch` is safely in its file. Those with the same place follow each other in it. All are made ready
+/// before the first is written.
 fn Store.write_batch(s: Store, mut w: Worker, batch: [Taken], mut lines: Vec<mcanvil.LogLine>) -> Vec<bool> needs { std.sys.Fs, std.sys.Clock } {
-    let before = lines.len()
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let done = match batch[0].key.kind {
-        .Chunk => s.write_chunks(mut w, batch, now, mut lines),
-        .Entities | .Poi => s.write_regions(mut w, batch, now, mut lines),
-        .Player => return s.write_players(batch, mut lines),
-        .Stats => return s.write_progress(s.stats, batch, mut lines),
-        .Advancements => return s.write_progress(s.advancements, batch, mut lines),
-        _ => return [s.write_one(batch[0].key, batch[0].held, mut lines)],
+    let ready: Vec<Prepared> = []
+    let from: u64 = 0
+    while from < batch.len() {
+        let place = batch[from].key.place()
+        let to = from + 1
+        while to < batch.len() && batch[to].key.place() == place { to += 1 }
+        let p = Prepared.new(from, to)
+        s.prepare(mut w, batch[from..to], now, mut p)
+        ready.push(p)
+        from = to
     }
-    s.count_failures(batch[0].key.kind, batch[0].key.dim, mut lines, before, SAVE_FAILED)
+    let done: Vec<bool> = []
+    for i in 0..ready.len() { for ok in s.commit(batch[ready[i].from..ready[i].to], now, mut ready[i]) { done.push(ok) } }
+    for i in 0..ready.len() {
+        let key = batch[ready[i].from].key
+        if key.kind is .Chunk | .Entities | .Poi { s.count_failures(key.kind, key.dim, mut ready[i].lines, 0, SAVE_FAILED) }
+        for line in ready[i].lines { lines.push(line.clone()) }
+    }
     done
 }
 
-fn Store.write_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut lines: Vec<mcanvil.LogLine>) -> Vec<bool> needs { std.sys.Fs, std.sys.Clock } {
-    let key = batch[0].key
-    let done: Vec<bool> = Vec.filled(batch.len(), false)
-    let skipped: Vec<bool> = Vec.filled(batch.len(), false)
-    let level: view Level = s.levels[key.dim.to_u64()]
-    match s.options.format {
-        .Vanilla => {
-            // Encoding and compressing need no lock.
-            let packed: Vec<mcanvil.ChunkBytes> = []
-            let of: Vec<u64> = []
-            for i in 0..batch.len() {
-                if !s.may_write(mut w, batch[i], mut lines) {
-                    done[i] = true
-                    skipped[i] = true
-                    continue
-                }
-                let made: Result<Vec<u8>, mcanvil.ChunkError> = batch[i].held.with({ p => match p {
+fn Store.prepare(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs, std.sys.Clock } {
+    match batch[0].key.kind {
+        .Chunk => s.prepare_chunks(mut w, batch, now, mut p),
+        .Entities | .Poi => s.prepare_regions(mut w, batch, mut p),
+        .Player => s.prepare_players(batch, mut p),
+        _ => {},
+    }
+}
+
+fn Store.commit(s: Store, batch: [Taken], now: i64, mut p: Prepared) -> Vec<bool> needs { std.sys.Fs } {
+    match batch[0].key.kind {
+        .Chunk => s.commit_chunks(batch, now, mut p),
+        .Entities | .Poi => s.commit_regions(batch, now, mut p),
+        .Player => s.commit_players(mut p),
+        .Stats => return s.write_progress(s.stats, batch, mut p.lines),
+        .Advancements => return s.write_progress(s.advancements, batch, mut p.lines),
+        _ => return [s.write_one(batch[0].key, batch[0].held, mut p.lines)],
+    }
+    p.done.clone()
+}
+
+fn Store.prepare_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..batch.len() {
+        let key = batch[i].key
+        if !s.may_write(mut w, batch[i], mut p.lines) {
+            p.done[i] = true
+            p.skipped[i] = true
+            continue
+        }
+        // Encoding and compressing need no lock.
+        match s.options.format {
+            .Vanilla => {
+                let made: Result<Vec<u8>, mcanvil.ChunkError> = batch[i].held.with({ c => match c {
                     .Chunk(c) => (try s.encode(mut w, c)),
                     _ => .Ok([]),
                 } })
                 match move made {
                     .Ok(bytes) => {
-                        packed.push(mcanvil.ChunkBytes { x: batch[i].key.a.to_i32(), z: batch[i].key.b.to_i32(), data: .Some(bytes) })
-                        of.push(i)
+                        p.packed.push(mcanvil.ChunkBytes { x: key.a.to_i32(), z: key.b.to_i32(), data: .Some(bytes) })
+                        p.of.push(i)
                     },
-                    .Err(e) => failed_chunk(mut lines, batch[i].key, "${e.exception}: ${e.message}"),
+                    .Err(e) => failed_chunk(mut p.lines, key, "${e.exception}: ${e.message}"),
                 }
-            }
-            let failed = level.chunks.with({ mut f => f.vanilla.write_many(packed, now.to_i32(), mut lines) })
-            for j in 0..of.len() {
-                if failed[j] is .Some(e) { failed_chunk(mut lines, batch[of[j]].key, "${e.exception}: ${e.message}") } else { done[of[j]] = true }
-            }
-        },
-        .Compact => {
-            let ready: Vec<Option<mcstore.StoredChunk>> = []
-            for i in 0..batch.len() {
-                if !s.may_write(mut w, batch[i], mut lines) {
-                    done[i] = true
-                    skipped[i] = true
-                    ready.push(.None)
-                    continue
-                }
-                let made: Result<mcstore.StoredChunk, str> = batch[i].held.with({ p => match p {
+            },
+            .Compact => {
+                let made: Result<mcstore.StoredChunk, str> = batch[i].held.with({ c => match c {
                     .Chunk(c) => s.store_form(mut w, c, now.to_u32()),
                     _ => .Err("not a chunk"),
                 } })
                 match move made {
-                    .Ok(c) => ready.push(.Some(c)),
-                    .Err(why) => {
-                        failed_chunk(mut lines, batch[i].key, why)
-                        ready.push(.None)
+                    .Ok(c) => {
+                        p.stored.push(.Some(c))
+                        p.of.push(i)
                     },
+                    .Err(why) => failed_chunk(mut p.lines, key, why),
                 }
+            },
+        }
+    }
+}
+
+fn Store.commit_chunks(s: Store, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs } {
+    let level: view Level = s.levels[batch[0].key.dim.to_u64()]
+    match s.options.format {
+        .Vanilla => {
+            let failed = level.chunks.with({ mut f => f.vanilla.write_many(p.packed, now.to_i32(), mut p.lines) })
+            for j in 0..p.of.len() {
+                let i = p.of[j]
+                if failed[j] is .Some(e) { failed_chunk(mut p.lines, batch[i].key, "${e.exception}: ${e.message}") } else { p.done[i] = true }
             }
-            for i in s.write_compact(level, ready, mut lines) { done[i] = true }
         },
+        .Compact => { for j in s.write_compact(level, p.stored, mut p.lines) { p.done[p.of[j]] = true } },
     }
     level.known.with({ mut k =>
         for i in 0..batch.len() {
-            if !done[i] { continue }
+            if !p.done[i] { continue }
             let at = mcticket.pack_chunk(batch[i].key.a.to_i32(), batch[i].key.b.to_i32())
             // One that wasn't written left what was there, and what is known already is this state or a newer one.
-            if skipped[i] || (k.chunks.get_cloned(at) ?? REFUSED) != REFUSED { continue }
+            if p.skipped[i] || (k.chunks.get_cloned(at) ?? REFUSED) != REFUSED { continue }
             let (level_there, facts) = level_in(batch[i].held)
             k.note(at, level_there, facts)
         }
     })
-    done
 }
 
 fn Store.write_compact(s: Store, level: Level, ready: Vec<Option<mcstore.StoredChunk>>, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
@@ -207,22 +251,24 @@ fn CompactFolder.give_up(mut f: CompactFolder, at: u64, x: i32, z: i32, damaged:
 }
 
 /// Players who are saved together, so that their folder is waited for once.
-fn Store.write_players(s: Store, batch: [Taken], mut lines: Vec<mcanvil.LogLine>) -> Vec<bool> needs { std.sys.Fs } {
-    let players: Vec<mcanvil.SavedPlayer> = []
+fn Store.prepare_players(s: Store, batch: [Taken], mut p: Prepared) needs { std.sys.Fs } {
     for t in batch {
         // Keys go in the order of Java's maps, as vanilla's do.
-        let one = t.held.with({ p => match p {
+        let one = t.held.with({ x => match x {
             .Tag { tag, name } => mcanvil.SavedPlayer { id: player_of(t.key), name: name.clone(), data: mcanvil.java_order_tag(tag.clone()) },
             _ => mcanvil.SavedPlayer { id: player_of(t.key), name: "", data: .Compound(mcnbt.Compound.new()) },
         } })
-        players.push(one)
+        p.players.push(one)
     }
-    let done = s.players.save_all(players, mut lines)
+    p.temps = s.players.prepare_all(p.players, mut p.lines)
+}
+
+fn Store.commit_players(s: Store, mut p: Prepared) needs { std.sys.Fs } {
+    p.done = s.players.commit_all(p.players, p.temps, mut p.lines)
     if (try s.players.sync()) is .Err(e) {
-        unsynced(mut lines, mcanvil.fs_exception(e, s.players.folder))
-        for i in 0..done.len() { done[i] = false }
+        unsynced(mut p.lines, mcanvil.fs_exception(e, s.players.folder))
+        for i in 0..p.done.len() { p.done[i] = false }
     }
-    done
 }
 
 /// Statistics or advancements of several players, for which the disk is waited for together.
@@ -281,34 +327,32 @@ fn player_of(key: Key) -> mcanvil.PlayerId {
 }
 
 /// Entities or points of interest, which are in vanilla's region files in both formats.
-fn Store.write_regions(s: Store, mut w: Worker, batch: [Taken], now: i64, mut lines: Vec<mcanvil.LogLine>) -> Vec<bool> needs { std.sys.Fs } {
+fn Store.prepare_regions(s: Store, mut w: Worker, batch: [Taken], mut p: Prepared) needs { std.sys.Fs } {
     let level: view Level = s.levels[batch[0].key.dim.to_u64()]
     let entities = batch[0].key.kind == .Entities
     // What can never be written isn't tried again.
-    let done: Vec<bool> = Vec.filled(batch.len(), true)
-    let packed: Vec<mcanvil.ChunkBytes> = []
-    let of: Vec<u64> = []
+    p.done = Vec.filled(batch.len(), true)
     for i in 0..batch.len() {
         let key = batch[i].key
         let x = key.a.to_i32()
         let z = key.b.to_i32()
-        let joining: Vec<mcnbt.Compound> = batch[i].held.with({ p => if p is .Joining(list) { list.clone() } else { [] } })
+        let joining: Vec<mcnbt.Compound> = batch[i].held.with({ x => if x is .Joining(list) { list.clone() } else { [] } })
         let whole = mcnbt.Compound.new()
         if !joining.is_empty() {
-            match s.on_disk(key.dim, key.kind, x, z, mut lines) {
+            match s.on_disk(key.dim, key.kind, x, z, mut p.lines) {
                 .Ok(there) => {
                     let old = if there is .Some(c) { entities_of(c) } else { [] }
                     whole = entity_chunk(x, z, with_joining(old, joining))
                 },
                 // It may be read another time; nothing goes over it.
                 .Err(why) => {
-                    failed_chunk(mut lines, key, why)
-                    done[i] = false
+                    failed_chunk(mut p.lines, key, why)
+                    p.done[i] = false
                     continue
                 },
             }
         }
-        let encoded: Result<bool, mcnbt.Error> = batch[i].held.with({ p => match p {
+        let encoded: Result<bool, mcnbt.Error> = batch[i].held.with({ x => match x {
             .Joining(_) => {
                 w.bytes.clear()
                 (try { mcnbt.write_file(.Compound(whole.clone()), mcnbt.WriteOptions { empty_long_strings: true, java_order: true }, mut w.bytes)?; true })
@@ -323,34 +367,38 @@ fn Store.write_regions(s: Store, mut w: Worker, batch: [Taken], now: i64, mut li
             .Ok(true) => .Some(s.pack(mut w)),
             .Ok(false) => .None,
             .Err(e) => {
-                failed_chunk(mut lines, key, mcanvil.nbt_error_string(e))
+                failed_chunk(mut p.lines, key, mcanvil.nbt_error_string(e))
                 continue
             },
         }
         // `EntityStorage.emptyChunks`: there's nothing to forget.
         if data.is_none() && entities && level.known.with({ mut k => k.no_entities.contains(mcticket.pack_chunk(x, z)) }) { continue }
-        packed.push(mcanvil.ChunkBytes { x, z, data })
-        of.push(i)
+        p.packed.push(mcanvil.ChunkBytes { x, z, data })
+        p.of.push(i)
     }
-    if packed.is_empty() { return done }
+}
+
+fn Store.commit_regions(s: Store, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs } {
+    if p.packed.is_empty() { return }
+    let level: view Level = s.levels[batch[0].key.dim.to_u64()]
+    let entities = batch[0].key.kind == .Entities
     let folder: view std.sync.Mutex<mcanvil.RegionStore> = if entities { level.entities } else { level.poi }
-    let failed = folder.with({ mut r => r.write_many(packed, now.to_i32(), mut lines) })
-    for j in 0..of.len() {
+    let failed = folder.with({ mut r => r.write_many(p.packed, now.to_i32(), mut p.lines) })
+    for j in 0..p.of.len() {
         if failed[j] is .Some(e) {
-            failed_chunk(mut lines, batch[of[j]].key, "${e.exception}: ${e.message}")
-            done[of[j]] = false
+            failed_chunk(mut p.lines, batch[p.of[j]].key, "${e.exception}: ${e.message}")
+            p.done[p.of[j]] = false
         }
     }
     if entities {
         level.known.with({ mut k =>
-            for j in 0..of.len() {
-                if !done[of[j]] { continue }
-                let at = mcticket.pack_chunk(packed[j].x, packed[j].z)
-                if packed[j].data.is_some() { let _ = k.no_entities.remove(at) } else { k.no_entities.insert(at, 1) }
+            for j in 0..p.of.len() {
+                if !p.done[p.of[j]] { continue }
+                let at = mcticket.pack_chunk(p.packed[j].x, p.packed[j].z)
+                if p.packed[j].data.is_some() { let _ = k.no_entities.remove(at) } else { k.no_entities.insert(at, 1) }
             }
         })
     }
-    done
 }
 
 /// Writes everything that waits, by itself or with other workers, and waits until the disk has

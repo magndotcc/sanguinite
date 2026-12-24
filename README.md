@@ -29,12 +29,12 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 |---|---|---|
 | Joining, chat, nearly all commands (`/summon`, `/execute`, `/scoreboard`, `/place`, `/locate`, `/advancement`, ...) | The last few answers of commands | |
 | Vanilla's terrain, biomes, caves, structures; flat and other world types; old worlds continue without a hard edge | | |
-| The Nether and the End; portals for players, mobs, items and vehicles | Eyes of ender | |
+| The Nether and the End; portals for players, mobs, items and vehicles; eyes of ender | | |
 | Health, hunger, eating, sleeping, death, respawn, spectating | | |
 | Digging, placing, crafting, smelting, enchanting, brewing | | |
-| Fighting, armour, bows, shields, potions, fishing, breeding, taming | Critical hits' sparks | |
+| Fighting, armour, bows, shields, potions, fishing, breeding, taming | | |
 | Animals and monsters that spawn, fight, wear armour and drop loot; villagers, trading, wardens, raids, phantoms, cats, sieges | | |
-| Boats, minecarts, horses and donkeys with their windows, armour stands, item frames | New minecart physics (experimental in vanilla) | |
+| Boats, minecarts, horses and donkeys with their windows, armour stands, item frames, the new minecart physics (experimental in vanilla) | | |
 | The ender dragon's fight, the wither | | |
 | Maps, treasure and explorer maps | | |
 | Advancements, also from data packs | The last advancement triggers, statistics | |

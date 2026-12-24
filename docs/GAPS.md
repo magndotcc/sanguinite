@@ -4,8 +4,10 @@
 |---|---|---|---|---|---|
 | 24 Dec 05:27 | 1896 | 1173 | 530 | 177 | 16 |
 | 24 Dec 08:50 | 1906 | 1655 | 156 | 79 | 16 |
+| 24 Dec 12:08 | 1914 | 1778 | 59 | 61 | 16 |
+| 24 Dec 12:26 | 1916 | 1783 | 62 | 55 | 16 |
 
-State of the live `pkg/bmc` on 24 Dec 2026, 08:50 UTC. Found by reading, not by running: a row says that the code that would do it is not there. The reverse is weaker: "connected" means a caller exists, not that it was tested against vanilla. The recorded tests are in `GOLDENS.md`.
+State of the live `pkg/bmc` on 24 Dec 2026, 12:26 UTC. Found by reading, not by running: a row says that the code that would do it is not there. The reverse is weaker: "connected" means a caller exists, not that it was tested against vanilla. The recorded tests are in `GOLDENS.md`.
 
 - **missing**: neither in the live server nor in an agent's copy.
 - **waits**: written in the copy named under "Where" (`~/.cache/bmc-ws/<name>`) and not merged. Copies count as they were at that time.
@@ -16,56 +18,42 @@ State of the live `pkg/bmc` on 24 Dec 2026, 08:50 UTC. Found by reading, not by 
 
 | Area | Looked at | Connected | Waits for a merge | Missing | Not applicable |
 |---|---|---|---|---|---|
-| Hook methods of the packages, implemented by `bmc` | 951 | 806 | 89 | 56 | 0 |
+| Hook methods of the packages, implemented by `bmc` | 961 | 900 | 18 | 43 | 0 |
 | Serverbound play packets | 69 | 68 | 1 | 0 | 0 |
-| Clientbound play packets | 145 | 125 | 4 | 7 | 9 |
-| `server.properties` | 73 | 56 | 10 | 5 | 2 |
-| Game rules | 59 | 54 | 2 | 3 | 0 |
-| Commands | 94 | 90 | 3 | 1 | 0 |
-| Block entities | 49 | 45 | 1 | 3 | 0 |
+| Clientbound play packets | 145 | 131 | 1 | 4 | 9 |
+| `server.properties` | 73 | 69 | 0 | 2 | 2 |
+| Game rules | 59 | 57 | 1 | 1 | 0 |
+| Commands | 94 | 93 | 0 | 1 | 0 |
+| Block entities | 49 | 45 | 3 | 1 | 0 |
 | Menus | 26 | 22 | 0 | 0 | 4 |
-| Entity types and how they appear | 163 | 162 | 1 | 0 | 0 |
-| Item classes and their use | 64 | 61 | 3 | 0 | 0 |
-| Status effects | 41 | 39 | 2 | 0 | 0 |
+| Entity types and how they appear | 163 | 163 | 0 | 0 | 0 |
+| Item classes and their use | 64 | 63 | 1 | 0 | 0 |
+| Status effects | 41 | 41 | 0 | 0 | 0 |
 | Enchantment effect functions (`mcitem.EffectBook`) | 27 | 25 | 0 | 2 | 0 |
-| Advancement triggers | 58 | 33 | 22 | 2 | 1 |
-| Statistics (78 custom, 9 kinds) | 87 | 69 | 18 | 0 | 0 |
-| **All** | **1906** | **1655** | **156** | **79** | **16** |
+| Advancement triggers | 58 | 35 | 21 | 1 | 1 |
+| Statistics (78 custom, 9 kinds) | 87 | 71 | 16 | 0 | 0 |
+| **All** | **1916** | **1783** | **62** | **55** | **16** |
 
 One gap can count in two areas: a packet and the hook behind it, for example. The rows below group items, so there are fewer of them.
 
 ## Hook methods of the packages, implemented by `bmc`
 
-A hook that keeps its default does nothing or gives a fixed value. About 30 of the 56 are harmless defaults (the drawing helpers of `mcblock.World`, text helpers of `mcexec.Reading`). Three that exist but only answer "nothing" are not counted as connected (`new_map`, `treasure_map`, `sky_above`). The full list: `python3 ~/.cache/bmc-ws/gaps/cross.py`. Rows here are those with an effect.
+A hook that keeps its default does nothing or gives a fixed value. About 30 of the 43 are harmless defaults (the drawing helpers of `mcblock.World`, text helpers of `mcexec.Reading`). Connected in another way, so counted as such: `check_brushing` (`bmc/ticking.blood`) and `run_command` of command blocks (`bmc/command_blocks.blood`). The full list: `python3 ~/.cache/bmc-ws/gaps/cross.py`. Rows here are those with an effect.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Zombified piglins do not come out of nether portals | `mcblock/world.blood:240` | nobody | medium |
-| missing | Ominous trial spawners drop arrows and potions instead of shooting them down | `mcobject/host.blood:110` | mcobject agent | medium |
-| missing | Loot and advancement conditions with `can_see_sky` are false where they are asked about an entity without a place | `bmc/conditions.blood:24`, `bmc/tile_loot.blood:85` | nobody | low |
-| missing | Suspicious sand and gravel do not go back when brushing stops | `mcblock/world.blood:330` | nobody | low |
-| missing | The particles of a pale garden eyeblossom have no trail | `mcblock/world.blood:273` | nobody | low |
-| missing | Ender pearls in flight are not saved with their thrower who leaves | `bmc/player_save.blood` | mccoll agent (this list's author) | low |
-| missing | Written books are not resolved (selectors, scores) when opened or put on a lectern | `mcuse/host.blood:198`, `mctile/level.blood:114` | mcuse agent, mctile agent | low |
-| missing | Text with selectors or scores on signs and name displays is not resolved | `mctile/level.blood:112`, `mcobject/host.blood:113` | mctile agent, mcobject agent | low |
-| missing | An enchantment's summoned mob does not join the team of whoever wears it (`join_team`; only data packs use it) | `bmc/hands_magic.blood`, `summon_by` | mcitem agent | low |
+| missing | Text with selectors or scores in name displays is not resolved | `mcobject/host.blood:117` | mcobject agent | low |
 | missing | Friendly fire of teams for vehicles, stands and frames | `mcobject/host.blood:98` | mcobject agent | low |
 | missing | `/summon` with `Team`: the new mob joins no team | `mcspawn/saved.blood:19` | mcitem agent | low |
-| missing | `/tp` of an entity into another dimension makes it anew by code of its own, not by the one way for all | `bmc/command_entities.blood:95` | mccoll agent (this list's author) | low |
-| waits | Ender dragon, its fight and the way home it opens | `objboth` | mcobject agent | high |
 | waits | Eyes of ender find the stronghold | `hands-live` | mcuse agent | high |
-| waits | Explorer and treasure maps from chests and loot, markers of banners and frames | `maps-live/two` | mctext agent (maps) | medium |
-| waits | Loot conditions that ask for a structure or an attribute | `live` | mcblock agent | low |
-| waits | Fireworks of villagers after a raid | `brains/wardens` | mcbrain agent | low |
+| waits | Ominous trial spawners drop arrows and potions instead of shooting them down | `phase` | mcobject agent | medium |
 
 ## Serverbound play packets
 
-Match in `bmc/game.blood:336`, keep-alive in `game.blood` beside it.
+Match in `bmc/game.blood:386`, keep-alive in `game.blood` beside it.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | In packets that are handled. `client_command` 2: the game rule screen gets no values | `bmc/game.blood:401` | nobody | medium |
-| waits | `jigsaw_generate` | `live/jg` | mcblock agent | low |
 
 ## Clientbound play packets
 
@@ -73,13 +61,8 @@ Not applicable: vanilla itself never sends these in play (`cookie_request`, `sto
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `game_rule_values`: see `client_command` above | `bmc/game.blood:401` | nobody | medium |
-| missing | `add_transient_block`: what clients are told when a falling block lands | `bmc/live_entities.blood`, `land_block` | nobody | low |
-| missing | `move_minecart_along_track`: only with the experiment `minecart_improvements` | `mcobject/host.blood:117` | mcobject agent | low |
-| missing | Four `debug/*` packets for the F3 developer views | `bmc/game.blood:403` | nobody | low |
-| waits | `map_item_data` | `maps-live` | mctext agent (maps) | high |
-| waits | `waypoint`: the locator bar | `manage2`, `social` | bmc agent | medium |
-| waits | `set_chunk_cache_radius`, `set_simulation_distance`: changed while the server runs | `manage2` | bmc agent | low |
+| missing | Four `debug/*` packets for developer views; as far as read, a normal client never asks for them | `bmc/game.blood:455` | nobody | low |
+| waits | `move_minecart_along_track`: only with the experiment `minecart_improvements` | `phase` | mcobject agent | low |
 
 ## `server.properties`
 
@@ -87,21 +70,14 @@ Not applicable: `use-native-transport` and `enable-jmx-monitoring` are about Jav
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `max-tick-time`: no watchdog, a server that hangs stays up | `mcconf/server_properties.blood` reads it, `bmc` never does | network agent | medium |
-| missing | `log-ips=false` is ignored: addresses are logged anyway | `bmc/net.blood`, "lost connection" | network agent | medium |
-| missing | `max-world-size`: the border may go past it | `bmc/border.blood` | network agent | low |
 | missing | `text-filtering-config`, `text-filtering-version` | `bmc/host.blood` always says it is off | network agent | low |
-| waits | Eight `management-server-*`, `status-heartbeat-interval`, `entity-broadcast-range-percentage` | `manage2` | bmc agent | medium |
 
 ## Game rules
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
 | missing | `global_sound_events`: withers, dragons and end portals | no use in `bmc` | mcobject agent | low |
-| missing | `spectators_generate_chunks` | no use in `bmc` | nobody | low |
-| missing | `max_minecart_speed`: only with the experiment | `mcobject/host.blood:118` | mcobject agent | low |
-| waits | `spawn_phantoms` | `brains/wardens` | mcbrain agent | high |
-| waits | `locator_bar` | `manage2` | bmc agent | medium |
+| waits | `max_minecart_speed`: only with the experiment | `phase` | mcobject agent | low |
 
 ## Commands
 
@@ -109,10 +85,7 @@ Counted by command. All parse.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | `/test` (game tests): it lists and finds them, but none runs | `mctile/level.blood:144` | nobody | low |
-| waits | `/advancement` | `cb2` | mcitem agent | high |
-| waits | `/place jigsaw`, `/place structure` (`feature` and `template` work) | `live/jg` | mcblock agent | medium |
-| waits | `/waypoint` | `manage2`, `social` | bmc agent | low |
+| missing | `/test` (game tests): it lists and finds them, but none runs. Its environments wait in `item-b` | `mctile/level.blood:146` | mcitem agent | low |
 
 ## Block entities
 
@@ -120,7 +93,7 @@ All 49 kinds load, save and tick through `mctile`; counted here is whether what 
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Signs, both kinds: resolved text, see the hooks above | `mctile/level.blood:112` | mctile agent | low |
+| missing | Test instance block: its tests do not run | `mctile/level.blood:146` | mcitem agent | low |
 | waits | Beacon: `construct_beacon` is not told | `life/trig` | mcslot agent | low |
 
 ## Menus
@@ -132,13 +105,10 @@ Not applicable: chests of 1, 2, 4 and 5 rows, which no block of vanilla opens. E
 
 ## Entity types and how they appear
 
-Every type can be in the world and has its own behaviour. Counted as waiting: phantoms, which never appear by themselves yet.
+Every type can be in the world and has its own behaviour.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | Phantoms | `brains/wardens` | mcbrain agent | high |
-| waits | A wither built from blocks charges up and has its boss bar | `objboth` | mcobject agent | high |
-| waits | Cats of villages and swamp huts (the type also appears in new chunks), zombie sieges | `brains/wardens` | mcbrain agent | medium |
 
 ## Item classes and their use
 
@@ -146,7 +116,6 @@ By class of item.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | Maps: an empty map makes none (`bmc/hands_host.blood:132`), a filled one shows nothing | `maps-live` | mctext agent (maps) | high |
 | waits | Ender eye thrown: see the stronghold above. Setting one into a portal frame works | `hands-live` | mcuse agent | high |
 
 ## Status effects
@@ -172,37 +141,36 @@ Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse`
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
 | missing | `kill_mob_near_sculk_catalyst` | `mcadv/trigger.blood:62` | mcslot agent | low |
-| waits | 22 triggers: `villager_trade`, `bred_animals`, `enchanted_item`, `brewed_potion`, `construct_beacon`, `enter_block`, `summoned_entity`, `cured_zombie_villager`, `killed_by_arrow`, `hero_of_the_village`, `target_hit`, `lightning_strike`, `channeled_lightning`, `fall_after_explosion`, `player_generates_container_loot`, `crafter_recipe_crafted`, `slide_down_block`, `bee_nest_destroyed`, `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`, `allay_drop_item_on_block`, `avoid_vibration` | `life/trig` | mcslot agent | high |
+| waits | 21 triggers, among them: `villager_trade`, `bred_animals`, `enchanted_item`, `brewed_potion`, `construct_beacon`, `enter_block`, `summoned_entity`, `cured_zombie_villager`, `killed_by_arrow`, `target_hit`, `lightning_strike`, `channeled_lightning`, `fall_after_explosion`, `player_generates_container_loot`, `crafter_recipe_crafted`, `slide_down_block`, `bee_nest_destroyed`, `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`, `allay_drop_item_on_block`, `avoid_vibration` | `life/trig` | mcslot agent | high |
 
 ## Statistics (78 custom, 9 kinds)
 
-62 custom ones and seven kinds count, and they are saved.
+64 custom ones and seven kinds count, and they are saved.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| waits | 16 custom ones: distances by vehicle and mount, `jump`, `leave_game`, `damage_blocked_by_shield`, `animals_bred`, `enchant_item`, `play_record`, `target_hit`, `raid_trigger`, `raid_win` | `stats` | playtest agent | medium |
+| waits | 14 custom ones: distances by vehicle and mount, `jump`, `leave_game`, `damage_blocked_by_shield`, `animals_bred`, `enchant_item`, `play_record`, `target_hit` | `stats` | playtest agent | medium |
 | waits | Kinds `crafted` and `picked_up` | `stats` | playtest agent | medium |
 
-## The 20 a player or owner of a server would notice first
+## What a player or owner of a server would notice first
 
 | # | What | Status | Owner |
 |---|---|---|---|
-| 2 | Ender dragon fight and the way home it opens | waits | mcobject agent |
-| 3 | Wither built from blocks: charging up, boss bar | waits | mcobject agent |
-| 4 | Maps: empty maps make none, filled ones show nothing | waits | mctext agent (maps) |
-| 5 | Eyes of ender find no stronghold | waits | mcuse agent |
-| 6 | Phantoms | waits | mcbrain agent |
-| 7 | 22 advancement triggers (trading, breeding, enchanting, brewing ...) | waits | mcslot agent |
-| 8 | `/advancement` | waits | mcitem agent |
-| 9 | Zombie sieges, cats of villages | waits | mcbrain agent |
-| 10 | Explorer and treasure maps in chests | waits | mctext agent (maps) |
-| 11 | Locator bar and `/waypoint` | waits | bmc agent |
-| 12 | Statistics of distances by vehicle, jumps, crafted and picked up things | waits | playtest agent |
-| 13 | The game rule screen of the client stays empty | missing | nobody |
-| 14 | Zombified piglins out of nether portals | missing | nobody |
-| 16 | Ominous trial spawners shoot nothing | missing | mcobject agent |
-| 18 | `/place jigsaw` and `/place structure` | waits | mcblock agent |
-| 20 | No watchdog (`max-tick-time`), `log-ips` ignored | missing | network agent |
+| 1 | Eyes of ender find no stronghold | waits | mcuse agent |
+| 2 | 21 advancement triggers (trading, breeding, enchanting, brewing ...) | waits | mcslot agent |
+| 3 | Statistics of distances by vehicle, jumps, crafted and picked up things | waits | playtest agent |
+| 4 | Ominous trial spawners shoot nothing | waits | mcobject agent |
+| 6 | Selectors and scores in name displays | missing | mcobject agent |
+| 7 | Withers, dragons and end portals are not heard everywhere (`global_sound_events`) | missing | mcobject agent |
+| 10 | Beacon: the advancement for building one | waits | mcslot agent |
+| 11 | Friendly fire of teams for vehicles, stands and frames | missing | mcobject agent |
+| 12 | `/summon` with `Team` | missing | mcitem agent |
+| 13 | `/test` and the test instance block run no test | missing | mcitem agent |
+| 14 | Text filtering | missing | network agent |
+| 15 | Minecart experiment: new carts, their packet and speed rule | waits | mcobject agent |
+| 16 | Enchantments of data packs that change experience | missing | mcitem agent |
+| 17 | `kill_mob_near_sculk_catalyst` | missing | mcslot agent |
+| 18 | Four `debug/*` packets | missing | nobody |
 
 ## Not looked at
 

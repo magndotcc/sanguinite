@@ -25,12 +25,10 @@ async function locator_bar (s) {
   assert(onBar(b, a), 'who sneaks sees nobody any more')
   b.sneak(false); await until(() => onBar(a, b), 2000, 'who stands up again is not on the bar')
   // `Waypoint.addHideAttribute` on heads.
-  await s.must(`item replace entity ${b.name} armor.head with carved_pumpkin`).catch(() => null)
-  if (b.cells[39]?.name === 'carved_pumpkin') {
-    await until(() => !onBar(a, b), 2000, 'who wears a pumpkin is still on the bar')
-    await s.must(`item replace entity ${b.name} armor.head with air`)
-    await until(() => onBar(a, b), 2000, 'without the pumpkin they are not on the bar')
-  }
+  await s.must(`item replace entity ${b.name} armor.head with carved_pumpkin`)
+  await until(() => !onBar(a, b), 2000, 'who wears a pumpkin is still on the bar')
+  await s.must(`item replace entity ${b.name} armor.head with air`)
+  await until(() => onBar(a, b), 2000, 'without the pumpkin they are not on the bar')
   // `TeamColor.RED` is 0xff5555, and black is drawn as 0x303030.
   await s.must('team add reds'); await s.must('team modify reds color red'); await s.must(`team join reds ${b.name}`)
   await until(() => onBar(a, b)?.color === 0xff5555, 2000, () => `one of a red team is on the bar in ${onBar(a, b)?.color}`)

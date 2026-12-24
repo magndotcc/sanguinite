@@ -14,6 +14,7 @@ import { Reader, Writer } from '../lib/wire.mjs'
 import { Server } from '../play/server.mjs'
 import { parse, print, readTag } from './nbt.mjs'
 import { plain, setWords } from './text.mjs'
+import { lookAt } from './turn.mjs'
 import { ending, unlike } from './unlike.mjs'
 
 const arg = (name, other) => { const i = process.argv.indexOf(name); return i < 0 ? other : process.argv[i + 1] }
@@ -29,6 +30,13 @@ const dir = path.resolve(arg('--dir', 'replay')), firstPort = Number(arg('--port
 const off = has('--off')
 const DIMS = ['overworld', 'the_nether', 'the_end'], MODES = ['survival', 'creative', 'adventure', 'spectator']
 const FIRST_TIME = 5000
+/// A place no scene looks at.
+const BARREL = '100 -40 100'
+
+/// Older servers cannot be told which numbers to draw.
+const feeds = fs.readFileSync(arg('--bin')).includes('BMC_DRAWS')
+/// A command as it is typed here.
+const sent = r => r.text.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
 
 /// The id of a player on a server in offline mode.
 function offlineId (name) {
@@ -45,6 +53,16 @@ const exact = at => at.map(v => /[.e]/.test(String(v)) ? v : `${v}.0`).join(' ')
 const sortedNames = t => t.replace(/(player\(s\): )([\w, ]+)/g, (_, a, b) => a + b.split(', ').sort().join(', '))
 const plainAttributes = t => t.replace(/\{id: "[^"]*", base: [^,{}\]]*\}(, )?/g, '').replace(/\}, \]/g, '}]')
 
+/// How high a standing player's eyes are, a float.
+const EYES = Math.fround(1.62)
+
+/// What a mob got by lot when it came: how far it sees, its hand, its voice, whether it breaks doors.
+const born = t => t.replace(/amount: [^,}]+(?=, id: "minecraft:random_spawn_bonus")/g, 'amount: <drawn>').replace(/(LeftHanded|CanBreakDoors): [01]b/g, '$1: <drawn>').replace(/sound_variant: "[^"]*"/g, 'sound_variant: <drawn>')
+
+/// The scores of one name, in one order: as text, or as components of which each has its line.
+const sortedScores = t => t.replace(/(?<= score\(s\):)(\n?\[.*?\]: -?\d+)+/g, all => all.match(/\[.*?\]: -?\d+/g).sort().join('\n'))
+  .replace(/(^.*"commands\.scoreboard\.players\.list\.entity\.entry".*\n?)+/gm, all => all.split('\n').filter(Boolean).sort().join('\n') + '\n')
+
 class Listener extends Bot {
   constructor (o) { super({ viewDistance: 7, ...o }); this.patience = 30000; this.heard = []; this.pongs = new Set() }
   _handle (state, name, decoded, entry, raw) {
@@ -54,6 +72,16 @@ class Listener extends Bot {
       else if (name === 'player_chat' && decoded) this.heard.push({ chat: decoded.chatType.chatType, text: chatText(raw.payload), sender: chatNames(raw.payload)[0], target: chatNames(raw.payload)[1] })
       else if (name === 'set_health' && decoded) this.health = decoded.health
       else if (name === 'pong_response') this.pongs.add(decoded.time)
+      else if (name === 'player_look_at' && this.lastPosition) {
+        const r = new Reader(raw.payload), eyes = r.varint() === 1, at = this.lastPosition
+        Object.assign(at, lookAt({ x: at.x, y: at.y + (eyes ? EYES : 0), z: at.z }, { x: r.f64(), y: r.f64(), z: r.f64() }))
+      } else if (name === 'player_rotation' && this.lastPosition) {
+        const r = new Reader(raw.payload), at = this.lastPosition, yaw = r.f32(), turns = r.bool(), pitch = r.f32(), tilts = r.bool()
+        at.yaw = Math.fround(turns ? at.yaw + yaw : yaw)
+        at.pitch = Math.max(-90, Math.min(90, Math.fround(tilts ? at.pitch + pitch : pitch)))
+        this.send('play', 'move_player_rot', P.movePlayerRot(at.yaw, at.pitch, 0))
+        this.answered = true
+      }
     }
     super._handle(state, name, decoded, entry, raw)
     if (this.settled) this.packets.length = 0
@@ -144,7 +172,11 @@ class Play {
       'broadcast-rcon-to-ops': flags.rconops === 'true', 'broadcast-console-to-ops': flags.tellops === 'true', 'command-spam-threshold-seconds': 0, 'chat-spam-threshold-seconds': 0, 'max-players': 20
     }
     write(path.join(home, 'server.properties'), Object.entries(props).map(([k, v]) => `${k}=${v}\n`).join(''))
+    // The numbers commands drew in the recording. Every command that has some is there each time, with or without.
+    const drew = new Set(scene.runs.filter(r => r.draws.length).map(r => r.text))
+    write(path.join(home, 'draws.txt'), scene.runs.filter(r => drew.has(r.text)).map(r => [`run ${sent(r)}`, ...r.draws].join('\n')).join('\n'))
     this.server = new Server({ bin: path.resolve(arg('--bin')), data: path.resolve(arg('--data')), dir: home, port: this.port })
+    if (feeds) this.server.env = { BMC_DRAWS: path.join(home, 'draws.txt') }
     await this.server.start({}, { keep: true })
     this.rcon = new Rcon(this.port + 100)
     await this.rcon.ask('x', 3)
@@ -153,6 +185,8 @@ class Play {
     // Before anyone is here no mob comes, and none may come later.
     await must('gamerule spawn_mobs false')
     await must('tick freeze')
+    // What has its place in the End, and what falls from blocks that go, is not in the recording.
+    await must('gamerule block_drops false')
     this.bots = []
     for (const p of scene.players) {
       const b = new Listener({ host: '127.0.0.1', port: this.port, name: p.name, localAddress: `127.0.0.${7 + this.bots.length}` })
@@ -165,6 +199,8 @@ class Play {
     if (scene.runs.some(r => /\btick /.test(r.text))) { await must('gamerule advance_time false'); await must('tick unfreeze') }
     else { await must('gamerule spawn_mobs true'); await must('tick rate 200') }
     await must('gamerule mob_drops false')
+    // Players live on while the rest stands still; in the recording nobody does.
+    if (!JSON.stringify(scene.runs).includes('natural_health_regeneration')) await must('gamerule natural_health_regeneration false')
     await must('gamerule max_block_modifications 2000000')
     await must('setworldspawn 0 0 0')
     for (const d of [1, 2]) { await must(`execute in ${DIMS[d]} run forceload add -64 -64 79 79`); await this.until(`execute in ${DIMS[d]} if loaded -64 0 -64 if loaded 79 0 79 if loaded 0 0 0`) }
@@ -175,6 +211,8 @@ class Play {
     for (let y = -64; y < 320; y += 64) await must(`fillbiome 64 ${y} -112 127 ${y + 63} 127 minecraft:desert`)
     for (const d of [1, 2]) for (const [a, b, what] of [[-64, 63, 'plains'], [64, 79, 'desert']]) for (let y = 0; y < 256; y += 64) await must(`execute in ${DIMS[d]} run fillbiome ${a} ${y} -64 ${b} ${y + 63} 79 minecraft:${what}`)
     await must('gamerule max_block_modifications 32768')
+    await must('kill @e[type=!player]', /No entity/)
+    for (const clock of ['overworld', 'the_end']) await must(`time of ${clock} set 0`)
     for (const p of scene.players) {
       await must(`execute in ${DIMS[p.dim]} run tp ${p.name} ${exact(p.at)} ${p.turn.join(' ')}`)
       await must(`gamemode ${MODES[p.mode]} ${p.name}`)
@@ -200,14 +238,26 @@ class Play {
     } else if (s.do === 'block') await this.must(`${inside}setblock ${s.at} ${s.state} strict`)
     else if (s.do === 'fill') await this.must(`${inside}fill ${s.box} ${s.state} strict`)
     // Things that are gone or have no such slot were left out in the recording too.
-    else if (s.do === 'slot') { if (s.slot) await this.rcon.ask(`item replace entity ${who(s.being)} ${s.slot} with ${s.item}`) } else await this.rcon.ask(`item replace block ${s.at} ${s.slot} with ${s.item}`)
+    else if (s.slot) {
+      const to = `item replace ${s.do === 'slot' ? `entity ${who(s.being)}` : `block ${s.at}`} ${s.slot}`
+      // More than fit on one stack no command gives, but a barrel can have them, and they can be taken from there.
+      if (/can only stack up to/.test(await this.rcon.ask(`${to} with ${s.item}`))) {
+        await this.must(`setblock ${BARREL} barrel{Items:[{Slot:0b,${s.stack.slice(1)}]} strict`)
+        await this.must(`${to} from block ${BARREL} container.0`)
+        await this.must(`setblock ${BARREL} air strict`)
+      }
+    }
   }
 
   /// Everything said so far has arrived.
   async quiet () {
     const mark = `mark${crypto.randomInt(2 ** 40)}`
     this.server.proc.stdin.write(`${mark}\n`)
-    await Promise.all(this.bots.map(b => b.closed || b.fence()))
+    await Promise.all(this.bots.map(async b => {
+      if (b.closed) return
+      await b.fence()
+      if (b.answered) { b.answered = false; await b.fence() }
+    }))
     const end = Date.now() + 30000
     while (!this.server.log.includes(`${mark}<--[HERE]`)) {
       if (this.server.ended) throw new Error(`the server has ended: ${this.server.log.slice(-700)}`)
@@ -227,11 +277,26 @@ class Play {
     vanilla = vanilla.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
     // Lists of names go by a hash of the ids, and those are others here.
     if (/ (whitelisted player|ban)\(s\): ?/.test(vanilla)) { vanilla = sortedNames(vanilla); ours = sortedNames(ours) }
-    if (/\/gamerule \(/.test(vanilla)) { vanilla = anyOrder(vanilla); ours = anyOrder(ours) }
+    // Scores of one name go by a hash of addresses in vanilla, and all names by a hash that holds other ids here.
+    if (/^There are \d+ tracked entity/.test(vanilla)) { [vanilla, ours] = this.namesApart(vanilla, ours) }
+    if (/ has \d+ score\(s\):|players\.list\.entity\.entry/.test(vanilla)) { vanilla = sortedScores(vanilla); ours = sortedScores(ours) }
+    if (/\/gamerule \(/.test(vanilla)) {
+      // The recording has the experiments' rules too.
+      vanilla = vanilla.replace(/max_minecart_speed\|minecraft:max_minecart_speed\|?/, '')
+      vanilla = anyOrder(vanilla); ours = anyOrder(ours) }
     if (/\{id: "[^"]*", base: /.test(vanilla)) { vanilla = plainAttributes(vanilla); ours = plainAttributes(ours) }
     if (this.ids.same(vanilla, ours)) return true
-    const moved = vanilla.replace(/\b5\d{3}(?=L?\b)/g, n => String(Number(n) - FIRST_TIME + this.time))
+    if (/has the following entity data: \{/.test(vanilla) && this.ids.same(born(vanilla), born(ours))) { this.drawn = (this.drawn ?? 0) + 1; return true }
+    const moved = vanilla.replace(/(?<=\bgametime )\d+/g, n => String(Number(n) - FIRST_TIME + this.time)).replace(/\b5\d{3}(?=L?\b)/g, n => String(Number(n) - FIRST_TIME + this.time))
     return moved !== vanilla && this.ids.same(moved, ours)
+  }
+
+  /// Two lists of names with what is in both in one order, and the rest, ids not met before, as it comes.
+  namesApart (vanilla, ours) {
+    const names = s => { const at = s.indexOf(': '); return [s.slice(0, at), s.slice(at + 2).split(', ')] }
+    const [a, there] = names(vanilla), [b, here] = names(ours)
+    const known = here.map(n => this.ids.here.get(n) ?? n), rest = there.filter(n => !known.includes(n))
+    return [`${a}: ${there.filter(n => known.includes(n)).sort().concat(rest).join(', ')}`, `${b}: ${known.filter(n => there.includes(n)).sort().concat(here.filter((_, i) => !there.includes(known[i]))).join(', ')}`]
   }
 
   /// The world here goes on between the commands, and a block set on a player hurts until it kills. In the recording nobody is hurt.
@@ -254,17 +319,24 @@ class Play {
     await this.quiet()
   }
 
-  /// In the recording nothing that is hurt goes away. What `/damage` destroyed here comes back as the scene made it.
+  /// In the recording nothing that is hurt goes away. What `/damage` destroyed here comes back; its teams
+  /// and scores do not, which the recording forgets too.
   async restore (r, i) {
     const kind = /^damage @e\[type=(\w+)/.exec(r.text)?.[1]
     if (!kind || !r.tell.some(t => /damage\.success/.test(t[1]))) return
     const before = this.scene.runs.slice(0, i), from = before.findLastIndex(b => b.text.startsWith(`summon ${kind} `))
     if (from < 0) return
-    for (const b of before.slice(from)) if (b.text.includes(kind) && !b.text.startsWith('damage')) await this.rcon.ask(b.text)
+    for (const b of before.slice(from)) if (b.text.startsWith(`summon ${kind} `)) await this.rcon.ask(b.text)
     await this.quiet()
   }
 
-  async one (r, i) { await this.compare(r, i); await this.restore(r, i); if (/(^|run )setworldspawn/.test(r.text)) { await this.must('setworldspawn 0 0 0'); await this.quiet() } }
+  async one (r, i) {
+    await this.compare(r, i)
+    await this.restore(r, i)
+    // The recording has these places without anybody asking for them.
+    if (/the_(nether|end) run forceload (add|remove)/.test(r.text)) { for (const d of [1, 2]) await this.rcon.ask(`execute in ${DIMS[d]} run forceload add -64 -64 79 79`); await this.quiet() }
+    if (/(^|run )setworldspawn/.test(r.text)) { await this.must('setworldspawn 0 0 0'); await this.quiet() }
+  }
   /// The console and RCON stand at the world's spawn; in the recording they never move, so that is put back.
   async compare (r, i) {
     const late = this.scene.setup.filter(s => s.before === i && i > 0)
@@ -274,7 +346,7 @@ class Play {
     if (!this.over) await this.shield(!NOTICES.test(r.text))
     if (/(^|run )stop$/.test(r.text)) this.stopping = true
     let answer = null
-    const text = r.text.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
+    const text = sent(r)
     if (r.who === 'rcon') answer = await this.rcon.ask(text)
     else if (r.who === 'server') this.server.proc.stdin.write(`${text}\n`)
     else {
@@ -284,9 +356,10 @@ class Play {
       await b.fence()
     }
     const lines = await this.quiet()
-    const why = this.over ?? unlike(r, this.scene)
-    this.over ??= ending(r)
+    const why = this.over ?? unlike(r, this.scene, feeds)
+    this.over ??= ending(r, feeds)
     if (!this.over) await this.heal()
+    if (r.tell.some(t => t[1].includes('argument.pos.unloaded')) && /\b127\b/.test(r.text)) { this.skip('a place beside the edge of the recording\'s world: here more is loaded'); return }
     if (why || (this.hurt && /Health|HurtTime|run data get entity @[as]$|health/.test(r.text))) { this.skip(why ?? 'health of players who were hurt by the world, a block or hunger: the recording has no such ticks'); return }
     const bad = []
     if (r.who === 'rcon') this.check(bad, 'RCON', r.tell.filter(t => t[0] === 'rcon').map(t => plain(parse(t[1]))).join(''), answer)
@@ -350,7 +423,7 @@ await Promise.all(Array.from({ length: atOnce }, async (_, lane) => {
     }
     const how = await p.end().catch(e => ({ code: null, signal: e.message }))
     if (how.code !== 0) trouble = `${trouble ?? ''} the server ended with ${JSON.stringify(how)}: ${p.server?.log.slice(-500)}`
-    results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, left: Object.fromEntries(p.left), trouble })
+    results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, drawn: p.drawn ?? 0, left: Object.fromEntries(p.left), trouble })
     if (trouble) console.log(`${next[0].name}: ${trouble}`)
   }
 }))
@@ -365,6 +438,8 @@ for (const [k, all] of [...kinds].sort((a, b) => b[1].length - a[1].length)) {
   console.log(`\n${k}: ${all.length} differ`)
   for (const w of all.slice(0, show)) { console.log(`  ${w.scene} #${w.at} ${w.who}: /${w.text.slice(0, 260)}`); for (const b of w.bad.slice(0, 2)) console.log(`    ${b.who}\n      vanilla ${b.want.slice(0, 500) || 'nothing'}\n      here    ${b.got.slice(0, 500) || 'nothing'}`) }
 }
+const drawn = sum(r => r.drawn)
+if (drawn) console.log(`\n${drawn} answers are the same but for what mobs got by lot when they came: sight, hand, voice, doors`)
 if (skipped.size) console.log('\nnot compared:')
 for (const [why, n] of [...skipped].sort((a, b) => b[1] - a[1])) console.log(`  ${n}: ${why}`)
 const wrong = sum(r => r.wrong.length), troubled = results.filter(r => r.trouble)

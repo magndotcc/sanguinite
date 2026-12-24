@@ -135,7 +135,22 @@ class Session {
       case 'take_item_entity': return fact('take', { item: r.varint(), by: r.varint(), n: r.varint() })
       case 'set_passengers': { const v = r.varint(); const ids = []; for (let n = r.count(1000); n > 0; n--) ids.push(r.varint()); return fact('riders', { on: v, ids }) }
       case 'move_vehicle': return fact('vehicle', { from: 'server', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
-      case 'update_mob_effect': return fact('effect', { id: r.varint() })
+      case 'update_mob_effect': return fact('effect', { id: r.varint(), effect: named('mob_effect', r.varint()), level: r.varint(), ticks: r.varint() })
+      case 'remove_mob_effect': return fact('uneffect', { id: r.varint(), effect: named('mob_effect', r.varint()) })
+      case 'set_entity_motion': return fact('push', { id: r.varint() })
+      case 'set_entity_link': return fact('leash', { id: r.i32(), to: r.i32() })
+      case 'cooldown': return fact('cooldown', { group: r.string(), ticks: r.varint() })
+      case 'merchant_offers': {
+        const f = { menu: r.varint(), offers: [] }
+        const cost = () => { const c = { id: r.varint(), n: r.varint() }; if (r.varint()) throw new Error('a trade that asks for components'); return c }
+        for (let n = r.count(256); n > 0; n--) {
+          const o = { buy: cost(), sell: stack(r) }
+          if (o.sell.cut) { f.offers.push(o); return fact('offers', f) } // the rest cannot be read
+          if (r.bool()) o.also = cost()
+          o.out = r.bool(); o.uses = r.i32(); o.max = r.i32(); o.xp = r.i32(); r.i32(); r.f32(); r.i32(); f.offers.push(o)
+        }
+        return fact('offers', { ...f, level: r.varint(), xp: r.varint() })
+      }
       case 'system_chat': { const d = P.decodeSystemChat(p); return fact('chat', { text: d.text, bar: d.overlay }) }
       case 'set_time': { const d = P.decodeSetTime(p); return fact('time', { game: Number(d.gameTime), clocks: d.clocks.map(c => [c.clock, Number(c.totalTicks) + c.partialTick, c.rate]) }) }
       case 'game_event': return fact('game', P.decodeGameEvent(p))
@@ -173,6 +188,9 @@ class Session {
       }
       case 'sound_entity': { const s = sound(r); r.varint(); const m = this.mobs.get(r.varint()); if (m) m.sounds[s] = (m.sounds[s] || 0) + 1; return fact('sound', { name: s, of: m?.type }) }
       case 'sound': { const s = sound(r); r.varint(); return fact('sound', { name: s, x: r.i32() / 8, y: r.i32() / 8, z: r.i32() / 8 }) }
+      case 'explode': return fact('boom', { x: r.f64(), y: r.f64(), z: r.f64() })
+      case 'command_suggestions': return fact('suggest', { n: (r.varint(), r.varint(), r.varint(), r.varint()) })
+      case 'commands': return fact('tree', { bytes: p.length })
       case 'disconnect': return fact('kicked', { text: P.decodeDisconnect(p).text })
       case 'level_chunk_with_light': return this.chunk(p)
       case 'light_update': {

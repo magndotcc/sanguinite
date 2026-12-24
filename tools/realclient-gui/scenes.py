@@ -14,7 +14,7 @@ import json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import f3read, wild
+import battle, f3read, hands, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -162,6 +162,12 @@ def last(kind, **want):
 
 def me():
     return last("join")["me"]
+
+
+def mine():
+    """Every number the server has used for the player. It ought to be one, see same_number."""
+    now = [f["id"] for f in since(0, "hurt") if f.get("type") is None and f["id"] >= me()]
+    return {me()} | {f["who"] for f in since(0, "died")} | set(now)
 
 
 def inventory():
@@ -576,12 +582,14 @@ def fight():
     give("iron_sword")
     tp(10.5, 151, 8.5, 0, 12)
     hold("iron_sword")
+    for a in ("9 151 7 11 153 7", "9 151 8 9 153 14", "11 151 8 11 153 14"):  # a lane, so that knocks do not end in the sea
+        con(f"fill {a} glass", 0.05)
     mark = poll()
     con("summon zombie 10.5 151 13.5")
     z = wait(mark, "add", 3, type=ENTITY["zombie"])
     if not z:
         raise Missing("summon zombie shows the client no zombie")
-    check("zombie comes and hurts", wait(mark, "hurt", 12, id=me()), "no damage to the player within 12 s")
+    check("zombie comes and hurts", wait(mark, "hurt", 12, lambda f: f["id"] in mine()), "no damage to the player within 12 s")
     hits = [f["health"] for f in since(mark, "health") if f["health"] < 20]
     check("health drops by a zombie's hit", hits and hits[0] in (17, 16.5), f"health sent: {hits[:3]}")
     mark = poll()
@@ -854,8 +862,10 @@ def home():
 TOUR = [walk, dig, menus, chat, items, redstone, furnace, two, portals]
 MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
 MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, wild.reload]
+MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.tab, battle.summons, battle.zoo]
+MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-wild.t = sys.modules[__name__]
+wild.t = battle.t = hands.t = sys.modules[__name__]
 
 
 def ending():

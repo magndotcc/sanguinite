@@ -90,13 +90,13 @@ fn Game.touches_shape(g: Game, p: mcblock.Pos, state: u32, at: Place, top: f64) 
 /// `PERFORM_RESPAWN` of a client: after death, or after the credits.
 pub fn Game.respawn(mut g: Game, i: u64) {
     let conn = g.players[i].conn
-    let back = mctravel.ask_respawn(mut g, conn, g.players[i].health())
+    // Whose body is gone has died.
+    let health = if g.body_slot(i) is .Some(k) { g.level.w.life.es.cold[k].living.health } else { 0.0f32 }
+    let back = mctravel.ask_respawn(mut g, conn, health)
     g.players[i].trip.returning = back is .Later
+    if back is .FromDeath && g.rules.hardcore { let _ = g.change_mode(i, SPECTATOR) }
     if back is .FromEnd | .FromDeath { g.players[i].motion.load_timer = LOAD_TICKS }
 }
-
-/// Until players can be hurt.
-fn Player.health(p: Player) -> f32 { 20.0f32 }
 
 /// `ServerPlayer.teleportTo` for commands: anywhere, in any level.
 pub fn Game.travel_to(mut g: Game, i: u64, dim: u8, to: mctravel.Move, relative: u16) -> bool {
@@ -292,6 +292,7 @@ impl mctravel.Game for Game {
         g.players[i].trip = Trip { away: true, seen_credits: t.seen_credits, entered: t.entered, contact: if all { t.contact } else { .None } }
         g.players[i].dig = Dig.new()
         g.players[i].motion = Listener { teleport: g.players[i].motion.teleport, ticks: g.players[i].motion.ticks, ..Listener.new() }
+        g.renew_player(i, all)
         // Only here a player gets a new network id.
         g.players[i].entity = g.level.w.life.es.next_entity_id
         g.level.w.life.es.next_entity_id += 1
@@ -306,6 +307,7 @@ priv fn Game.come_into_level(mut g: Game, i: u64) {
     g.players[i].trip.away = false
     let at = g.players[i].at
     g.players[i].body = g.level.w.life.join(g.players[i].profile.id, at, .Some(g.players[i].entity))
+    if std.mem.replace(mut g.players[i].past, Option.None) is .Some(life) { if g.body_slot(i) is .Some(k) { (move life).give(mut g.level.w.life.es, k) } }
     g.players[i].look_again = true
     g.players[i].chunk = at.chunk()
     g.chunks.tickets.add_player(g.players[i].chunk, g.players[i].entity)
@@ -318,6 +320,7 @@ priv fn Game.come_into_level(mut g: Game, i: u64) {
 priv fn Game.go_out_of_level(mut g: Game, i: u64) {
     g.players[i].trip.away = true
     g.chunks.tickets.remove_player(g.players[i].chunk, g.players[i].entity)
+    if g.body_slot(i) is .Some(k) { g.players[i].past = .Some(CarriedBody.take(mut g.level.w.life.es, k)) }
     g.take_away(g.players[i].body)
     // Their client is not told to forget the chunks: it is on its way out of them.
     g.players[i].view = mcticket.ChunkTracking.new()
@@ -328,6 +331,12 @@ priv fn Game.go_out_of_level(mut g: Game, i: u64) {
 fn Game.spawn_info_for(g: Game, i: u64, dim: u8) -> mcplay.SpawnInfo {
     let s = g.world_of(dim).spawn_info()
     s.game_type = g.players[i].mode
+    s.previous_game_type = g.players[i].mode_before
+    if g.players[i].last_death is .Some(at) {
+        s.has_last_death = true
+        s.last_death_dimension = g.world_of(at.0).kind.name.clone()
+        s.last_death_pos = mcwire.BlockPos { x: at.1.x, y: at.1.y, z: at.1.z }
+    }
     s.portal_cooldown = g.players[i].trip.cooldown
     s
 }
@@ -374,7 +383,6 @@ fn Game.send_trip(mut g: Game, i: u64, p: mctravel.Packet) {
         .Inventory => {
             g.players[i].menu.open(g.data, g.item_rules, mut g.players[i].items)
             g.send_menu(i)
-            g.players[i].send_body()
         },
         .HeldSlot => {
             g.players[i].out.begin(mcplay.ID_SET_HELD_SLOT)
@@ -382,9 +390,8 @@ fn Game.send_trip(mut g: Game, i: u64, p: mctravel.Packet) {
             g.players[i].out.finish()
         },
         .Experience => {
-            g.players[i].out.begin(mcplay.ID_SET_EXPERIENCE)
-            mcplay.encode_set_experience(mut g.players[i].out.bytes, 0.0, 0, 0)
-            g.players[i].out.finish()
+            let xp = if g.players[i].past is .Some(p) { p.living.xp } else if g.body_slot(i) is .Some(k) { g.level.w.life.es.cold[k].living.xp } else { mcentity.Xp {} }
+            g.players[i].tell_experience(xp)
         },
         .PortalSound => {
             g.players[i].out.begin(mcplay.ID_LEVEL_EVENT)
@@ -411,14 +418,19 @@ fn Game.send_trip(mut g: Game, i: u64, p: mctravel.Packet) {
             let ok = try { mcplay.encode_sound(mut g.players[i].out.bytes, holder, 4, pos.x * 8, pos.y * 8, pos.z * 8, 1.0f32, 1.0f32, seed)?; true } catch { _ => false }
             g.players[i].out.finish_if(ok)
         },
-        // Players have no effects yet.
-        .Effects { .. } | .PostEffects => {},
+        // The client forgot them with its old player.
+        .Effects { .. } => {
+            g.players[i].told.effects.clear()
+            g.tell_effects(i, false)
+        },
+        .PostEffects => g.players[i].tell_post_effects(),
     }
 }
 
 /// `connection.teleport` once `at` is the new place: what the client says of its place is ignored until it confirms this.
 fn Player.ask_there(mut p: Player, to: mctravel.Move, relative: u16) {
     p.wake_mover()
+    p.halted = true
     p.motion.teleport_to(mut p.mover, mcphys.Vec3 { x: p.at.x, y: p.at.y, z: p.at.z }, p.at.yaw, p.at.pitch)
     p.out.begin(mcplay.ID_PLAYER_POSITION)
     mcplay.encode_player_position(mut p.out.bytes, p.motion.teleport, to.at.x, to.at.y, to.at.z, to.speed.x, to.speed.y, to.speed.z, to.yaw, to.pitch, relative.to_i32())

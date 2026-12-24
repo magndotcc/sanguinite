@@ -10,8 +10,8 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 *Sanguinite is a blood-red mineral. Inside the code the server is still called `bmc`.*
 
 > **Work in progress.** You can join with the real game, walk, chat, use commands, dig and build in real generated
-> terrain, and the world is there again after a restart. It is not ready to be played on: mobs, health and picking up
-> items are still being connected, and dropped items are not saved yet.
+> terrain, get hurt, get hungry, die and respawn, pick up items, and the world is there again after a restart. Mobs, eating
+> and armour are still being connected, and dropped items are not saved yet, so a real survival game has to wait a little.
 >
 > **Do not open an existing world with it.** Worlds from older versions could lose what was built in them.
 
@@ -21,10 +21,11 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 | In the running server | Written and tested, being connected | Still being written |
 |---|---|---|
-| Joining, chat, basic commands | Mobs and villagers | Using items: food, bows, buckets |
-| Vanilla's terrain, biomes, caves, structures | Health, hunger, damage | Boats, minecarts, item frames |
-| The Nether and the End, portals | Loot, enchanting and trading rules | The ender dragon |
-| Digging, placing, creative mode | Advancements, statistics, maps | Dialogs, waypoints |
+| Joining, chat, basic commands | Mobs and villagers | Boats, minecarts, item frames |
+| Vanilla's terrain, biomes, caves, structures | Using items: food, bows, buckets | The ender dragon |
+| The Nether and the End, portals | Loot, enchanting and trading rules | Dialogs, waypoints |
+| Health, hunger, falling, drowning, death, respawn | Sleeping, advancements, maps | |
+| Digging, placing, creative mode, picking up items | Armour and weapon damage | |
 | Redstone, pistons, fluids, TNT, dropped items | Data packs and `/reload` | |
 | Chests, furnaces, signs, hoppers, crafting | Upgrading worlds of older versions | |
 | Rain, snow, day and night | Vanilla's management server | |

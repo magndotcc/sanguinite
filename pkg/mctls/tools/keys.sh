@@ -9,6 +9,8 @@ kt=$(ls /usr/lib/jvm/java-25*/bin/keytool | head -1)
 java() { local n=$1; shift; "$kt" -J-Xmx128m -genkeypair -alias server -validity 9000 -dname "CN=localhost" -ext san=dns:localhost,ip:127.0.0.1 -storetype PKCS12 -keystore "$n.p12" -storepass secret1 "$@" 2>/dev/null; add "$n" secret1; }
 java java-rsa -keyalg RSA -keysize 2048 & java java-ec -keyalg EC -groupname secp256r1 & wait
 java java-p384 -keyalg EC -groupname secp384r1 & java java-ed -keyalg Ed25519 & wait
+# A kind of key Java can use and this server not.
+java java-p521 -keyalg EC -groupname secp521r1
 # A second key in the same file.
 cp java-ec.p12 java-two.p12
 "$kt" -J-Xmx128m -genkeypair -alias other -validity 9000 -dname "CN=other" -storetype PKCS12 -keystore java-two.p12 -storepass secret1 -keyalg EC -groupname secp256r1 2>/dev/null; add java-two secret1

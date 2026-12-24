@@ -114,7 +114,8 @@ class Session {
           const kind = r.varint()
           if (i === 6 && kind === POSE) return fact('pose', { pose: r.varint() })
           if (!SIMPLE[kind]) return
-          SIMPLE[kind](r)
+          const v = SIMPLE[kind](r)
+          if (i === 1) fact('air', { air: v })
         }
         return
       }

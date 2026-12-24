@@ -274,7 +274,7 @@ const scenarios = [
   { run: furnace_smelts, off: ['container_set_slot', 'container_set_content'] },
   { run: hopper_line, off: ['container_set_slot', 'container_set_content'] },
   { run: piston_door, off: ['block_event'] },
-  { run: tree_grows, off: ['section_blocks_update', 'block_update'] },
+  { run: tree_grows, off: ['section_blocks_update'] },
   { run: tnt_explodes, off: ['explode'] },
   { run: item_dropped, off: ['take_item_entity'] }
 ]

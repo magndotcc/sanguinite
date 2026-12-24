@@ -73,7 +73,7 @@ public final class BrainRig {
         RigLevel.put(Support.class, "worldAccess", null, new RegistryAccess.ImmutableRegistryAccess(all));
     }
 
-    static final Set<String> OWN = Set.of("multishot", "blocked", "job", "kind", "food", "give", "gossip", "trader", "xp", "settle", "day", "calm", "nohunt", "immune", "hunted", "home", "mem", "scute", "data", "sprint", "like", "hear", "dance", "heart", "weather", "flag", "jump", "off", "midair");
+    static final Set<String> OWN = Set.of("loot", "multishot", "blocked", "job", "kind", "food", "give", "gossip", "trader", "xp", "settle", "day", "calm", "nohunt", "immune", "hunted", "home", "mem", "scute", "data", "sprint", "like", "hear", "dance", "heart", "weather", "flag", "jump", "off", "midair");
 
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
@@ -179,6 +179,7 @@ public final class BrainRig {
                 bow.enchant(level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(net.minecraft.world.item.enchantment.Enchantments.MULTISHOT), Rig.n(v));
                 ((LivingEntity) e).setItemSlot(EquipmentSlot.MAINHAND, bow);
             }
+            case "loot" -> ((Mob) e).setCanPickUpLoot(Rig.n(v) != 0);
             // Somebody held up a shield against its blow.
             case "blocked" -> {
                 try {

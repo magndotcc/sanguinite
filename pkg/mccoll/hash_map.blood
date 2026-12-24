@@ -11,7 +11,8 @@ pub struct Entry<K, V> {
 }
 
 /// `java.util.HashMap`. Entries stay where they are in `entries` until they're removed, and a
-/// removal's place is used again by the next key, so it allocates only as it grows.
+/// removal's place is used again by the next key, so it allocates only as it grows. A clone has
+/// the same table and trees, as Java's `new HashMap(other)` has not: that's `for_count` and `insert`s.
 pub struct HashMap<K, V> {
     /// Entries by the index `find` and a cursor give. Those not in the map are leftovers.
     pub entries: Vec<Entry<K, V>>
@@ -57,7 +58,7 @@ pub fn HashMap.with_capacity<K, V>(capacity: u64) -> HashMap<K, V> {
 }
 
 /// `HashMap.newHashMap(count)`, and `new HashMap(other)` for an `other` of `count`: room for
-/// `count` before it grows.
+/// `count` before it grows. Of an empty `other` Java makes `HashMap.new()` instead: 16 buckets, here 1.
 pub fn HashMap.for_count<K, V>(count: u64) -> HashMap<K, V> {
     HashMap.with_capacity(count + (count + 2) / 3)
 }
@@ -178,11 +179,50 @@ pub fn HashMap.insert<K: std.Eq + JavaHash + JavaOrd, V: std.Storable>(mut m: Ha
     .None
 }
 
+/// `computeIfAbsent`: the index in `entries` of `k`'s entry, whose value `make` gives when it's new.
+///
+/// Not a `put` with a condition, for Java's order differs: a new key goes to the front of its bucket, a bucket
+/// becomes a tree with 8 entries instead of 9, and a full table grows before the next call instead of
+/// after this one, even if that call finds its key. `make` is not told the key and can't touch the map.
+pub fn HashMap.compute_if_absent<K: std.Eq + JavaHash + JavaOrd, V>(mut m: HashMap<K, V>, move k: K, make: () -> V) -> u64 {
+    before_compute(mut m)
+    let hash = spread(k)
+    let old = find_hashed(m, hash, k)
+    if old != 0 { return (old - 1).to_u64() }
+    let b = hash.to_u64() & (m.table.len() - 1)
+    let head = m.table[b]
+    // In a tree it goes where `put` would put it. That can't grow the table here: it has just had its chance.
+    if head >= TREE {
+        let id = add_to_tree(mut m, b, hash, move k, make())
+        m.size += 1
+        return (id - 1).to_u64()
+    }
+    let count: u64 = 0
+    let p = head
+    while p != 0 {
+        count += 1
+        p = m.entries[p - 1].next
+    }
+    let id = new_entry(mut m, move k, make(), hash, head)
+    m.table[b] = id
+    if count >= 7 { if m.table.len() < 64 { grow(mut m) } else { treeify(mut m, b) } }
+    m.size += 1
+    (id - 1).to_u64()
+}
+
+/// What `computeIfAbsent` does to the table before it looks for its key. Alone it's a call whose function
+/// gives null, or finds the key.
+fn before_compute<K: JavaHash + JavaOrd, V>(mut m: HashMap<K, V>) {
+    if m.table.is_empty() { first_table(mut m) } else if m.size > m.table.len() * 3 / 4 { grow(mut m) }
+}
+
+fn first_table<K, V>(mut m: HashMap<K, V>) {
+    for _ in 0..if m.first_size == 0 { 16 } else { m.first_size } { m.table.push(0) }
+}
+
 /// Adds a key that isn't there, and gives its number.
 fn insert_new<K: std.Eq + JavaHash + JavaOrd, V>(mut m: HashMap<K, V>, hash: u32, move k: K, move v: V) -> u32 {
-    if m.table.is_empty() {
-        for _ in 0..if m.first_size == 0 { 16 } else { m.first_size } { m.table.push(0) }
-    }
+    if m.table.is_empty() { first_table(mut m) }
     let b = hash.to_u64() & (m.table.len() - 1)
     let head = m.table[b]
     let id: u32 = 0
@@ -190,24 +230,7 @@ fn insert_new<K: std.Eq + JavaHash + JavaOrd, V>(mut m: HashMap<K, V>, hash: u32
         id = new_entry(mut m, move k, move v, hash, 0)
         m.table[b] = id
     } else if head >= TREE {
-        // The new entry goes under its parent in the tree, and right after it in the order.
-        let root = root_of(m.links, head & ID)
-        let p = root
-        let up = root
-        let left = true
-        while p != 0 {
-            up = p
-            left = !(side(m, p, hash, k) is .Greater)
-            p = if left { m.links[p].left } else { m.links[p].right }
-        }
-        let after = m.entries[up - 1].next
-        id = new_entry(mut m, move k, move v, hash, after)
-        m.links[id] = Link { parent: up, prev: up }
-        if left { m.links[up].left = id } else { m.links[up].right = id }
-        m.entries[up - 1].next = id
-        if after != 0 { m.links[after].prev = id }
-        let top = balance_insertion(mut m.links, root, id)
-        move_root_to_front(mut m, b, top)
+        id = add_to_tree(mut m, b, hash, move k, move v)
     } else {
         let last = head
         let count: u64 = 1
@@ -223,6 +246,29 @@ fn insert_new<K: std.Eq + JavaHash + JavaOrd, V>(mut m: HashMap<K, V>, hash: u32
     }
     m.size += 1
     if m.size > m.table.len() * 3 / 4 { grow(mut m) }
+    id
+}
+
+/// `putTreeVal` of a key that isn't in bucket `b`'s tree; gives its number.
+fn add_to_tree<K: std.Eq + JavaHash + JavaOrd, V>(mut m: HashMap<K, V>, b: u64, hash: u32, move k: K, move v: V) -> u32 {
+    // The new entry goes under its parent in the tree, and right after it in the order.
+    let root = root_of(m.links, m.table[b] & ID)
+    let p = root
+    let up = root
+    let left = true
+    while p != 0 {
+        up = p
+        left = !(side(m, p, hash, k) is .Greater)
+        p = if left { m.links[p].left } else { m.links[p].right }
+    }
+    let after = m.entries[up - 1].next
+    let id = new_entry(mut m, move k, move v, hash, after)
+    m.links[id] = Link { parent: up, prev: up }
+    if left { m.links[up].left = id } else { m.links[up].right = id }
+    m.entries[up - 1].next = id
+    if after != 0 { m.links[after].prev = id }
+    let top = balance_insertion(mut m.links, root, id)
+    move_root_to_front(mut m, b, top)
     id
 }
 

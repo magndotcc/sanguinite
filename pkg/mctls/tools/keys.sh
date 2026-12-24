@@ -35,6 +35,10 @@ p ssl-open-key secret1 -keypbe NONE
 p ssl-long "$(printf 'a long password, %.0s' $(seq 8))"
 p ssl-umlaut "Schlüssel"
 p ssl-rc2 secret1 -legacy
+# Signed by itself: by OpenSSL's defaults it says it is an authority, and told not to.
+self() { o req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout $w/$1.key -out $w/$1.pem -days 9000 -subj "/CN=localhost" "${@:2}"; o pkcs12 -export -inkey $w/$1.key -in $w/$1.pem -name server -out "$1.p12" -passout pass:secret1; add "$1" secret1; }
+self ssl-self
+self ssl-own -addext basicConstraints=critical,CA:FALSE
 p ssl-nomac secret1 -nomac
 o pkcs12 -export -nokeys -in $w/leaf.pem -out only-certs.p12 -passout pass:secret1; add only-certs secret1
 # The wrong password, and none.

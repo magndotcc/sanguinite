@@ -1,7 +1,9 @@
 // What scenarios are made of: a server of their own, players, and a floor to stand on.
 import crypto from 'crypto'
+import fs from 'fs'
 import { Player, sleep, until, plus, text } from './player.mjs'
 import { Server } from './server.mjs'
+import { saveMobs } from './saved.mjs'
 
 /// The server has nothing of a feature: not a failure, and never a success.
 export class Waiting extends Error { constructor (feature, saw) { super(saw); this.feature = feature } }
@@ -10,8 +12,19 @@ export class Stage {
   constructor (opts) { this.opts = opts; this.players = []; this.server = new Server(opts) }
 
   /// The usual place: a flat world, day, no mobs of its own, nothing that changes by itself.
-  async begin (props = {}) {
+  /// `saved` has mobs that are there from the start, for `saved()`.
+  async begin (props = {}, saved = []) {
     await this.server.start(props)
+    if (saved.length) {
+      // Our server reads the mobs of a chunk only when the chunk itself was saved, so it has to be there first.
+      const chunks = new Set(saved.map(m => `${Math.floor(m.x) >> 4 << 4} ${Math.floor(m.z) >> 4 << 4}`))
+      for (const c of chunks) await this.must(`forceload add ${c}`)
+      for (const m of saved) await until(async () => /passed/i.test((await this.server.run(`execute if loaded ${Math.floor(m.x)} ${m.y} ${Math.floor(m.z)}`)).text), 5000, 'setting up: a chunk for the mobs does not come')
+      await this.must('forceload remove all')
+      await this.server.stop()
+      saveMobs(this.opts.dir, saved)
+      await this.server.start({}, { keep: true })
+    }
     for (const rule of ['spawn_mobs false', 'advance_time false', 'advance_weather false', 'random_tick_speed 0']) await this.must(`gamerule ${rule}`)
   }
 
@@ -29,6 +42,7 @@ export class Stage {
       p._hear = (kind, r, payload) => { if (!this.opts.deaf.includes(kind)) hear(kind, r, payload) }
       p._handle = (state, kind, decoded, entry, raw) => { if (state === 'play' && this.opts.deaf.includes(kind)) { entry.name = `lost ${kind}`; return } handle(state, kind, decoded, entry, raw) }
     }
+    if (this.opts.tapes) p.keep()
     this.players.push(p)
     await p.join()
     return p
@@ -81,6 +95,12 @@ export class Stage {
     }
   }
 
+  /// The mob of the scenario's `saved` list that stands nearest to `at`: scenarios about mobs need no /summon for them.
+  async saved (p, type, at) {
+    const away = e => Math.hypot(e.x - at.x - 0.5, e.z - at.z - 0.5)
+    return until(() => p.near(type).sort((a, b) => away(a) - away(b))[0], 5000, `the ${type} that was saved in the world is not there`)
+  }
+
   /// A mob or thing by /summon, as `p` sees it.
   async summon (p, type, at, nbt = '') {
     const known = new Set(p.entities.keys())
@@ -90,6 +110,7 @@ export class Stage {
 
   async end () {
     for (const p of this.players) p.close()
+    if (this.opts.tapes) for (const p of this.players) fs.writeFileSync(`${this.opts.tapes}.${p.name}.rec.gz`, p.taped())
     return this.server.stop()
   }
 }

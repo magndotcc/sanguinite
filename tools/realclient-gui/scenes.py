@@ -14,7 +14,7 @@ import json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import f3read
+import f3read, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -787,20 +787,12 @@ def portals():
     same_number("after changing dimension")
 
 
-def restart():
+def bounce():
+    """Stops the server by its own command, starts it and joins again."""
     global second
-    clean()
     if second:
         bot("quit")
         second = None
-    con("setblock 1 151 19 gold_block")
-    give("diamond", 7)
-    give("bread", 2)
-    mark = poll()
-    con(f"experience set {N} 5 levels")
-    xp = wait(mark, "xp", 2, level=5)
-    tp(17.5, 151, 17.5, 90, 20, settle=2)
-    kept, health, day = inventory(), last("health"), last("time")
     mark = poll()
     con("stop")
     end = time.time() + 40
@@ -812,6 +804,20 @@ def restart():
     print(rc("server").strip())
     mark = poll()
     join()
+    return mark
+
+
+def restart():
+    clean()
+    con("setblock 1 151 19 gold_block")
+    give("diamond", 7)
+    give("bread", 2)
+    mark = poll()
+    con(f"experience set {N} 5 levels")
+    xp = wait(mark, "xp", 2, level=5)
+    tp(17.5, 151, 17.5, 90, 20, settle=2)
+    kept, health, day = inventory(), last("health"), last("time")
+    mark = bounce()
     p = wait(mark, "put", 5)
     check("same place", p and math.dist((p["x"], p["y"], p["z"]), (17.5, 151, 17.5)) < 0.6, f"put at {p and [round(p[c], 1) for c in 'xyz']}")
     check("same items", kept and inventory() == kept, f"before {kept}, after {inventory()}")
@@ -846,7 +852,9 @@ def home():
 
 TOUR = [walk, dig, menus, chat, items, redstone, furnace, two, portals]
 MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
+MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, wild.reload]
 SCENES = {s.__name__: s for s in TOUR + MORE}
+wild.t = sys.modules[__name__]
 
 
 def ending():

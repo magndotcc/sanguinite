@@ -1,5 +1,6 @@
 // Fights with mobs and between players.
 import { assert, same, near, until, sleep, plus } from '../stage.mjs'
+import { Reader } from '../../lib/wire.mjs'
 
 const HEALTH = 9 // entity data of the living
 
@@ -15,12 +16,11 @@ async function strike (p, e) {
 async function kill_cow (s) {
   const p = await s.join(), o = await s.floor(8, 8)
   await s.bring(p, o); await s.give(p, 'iron_sword'); await p.hold('iron_sword')
-  const cow = await s.summon(p, 'cow', plus(o, 2, 0, 0), '{NoAI:1b}')
+  const cow = await s.saved(p, 'cow', plus(o, 2, 0, 0))
   await until(() => cow.data[HEALTH] !== undefined, 2000, 'the health of the cow was not told')
   same('health of a cow', cow.data[HEALTH], 10)
   await s.sign('attacking mobs', () => { if (!s.tried) { s.tried = true; p.hit(cow) } return cow.data[HEALTH] < 10 || !p.entities.has(cow.id) }, 2000, 'an attack does nothing to a cow')
-  await s.must('kill @e[type=cow]'); await until(() => !p.entities.has(cow.id), 4000, 'the cow does not go'); await s.must('kill @e[type=item]'); await sleep(500)
-  const second = await s.summon(p, 'cow', plus(o, 2, 0, 0), '{NoAI:1b}')
+  const second = await s.saved(p, 'cow', plus(o, 0, 0, 2))
   await until(() => second.data[HEALTH] === 10, 2000, 'the second cow has not 10 health')
   await strike(p, second)
   near('health of a cow after an iron sword (6 damage)', second.data[HEALTH], 4)
@@ -42,19 +42,35 @@ async function kill_cow (s) {
   return `${p.count('beef')} beef, ${p.xp.total} experience`
 }
 
-async function zombie (s) {
+/// A zombie at night that has come and bitten: the player, who has an iron sword, and the zombie.
+async function bitten (s) {
+  await s.must('time set midnight'); await s.must('gamerule natural_health_regeneration false')
   const p = await s.join(), o = await s.floor(8, 8)
-  await s.must('time set midnight')
-  await s.bring(p, o); await s.give(p, 'iron_sword'); await p.hold('iron_sword')
-  await s.must('gamerule natural_health_regeneration false')
-  const z = await s.summon(p, 'zombie', plus(o, 5, 0, 0), '{IsBaby:0b}')
-  const start = { x: z.x, z: z.z }
-  await s.sign('mobs that move', () => Math.hypot(z.x - start.x, z.z - start.z) > 0.5, 5000, 'a zombie five blocks away at night does not come')
-  await s.sign('mobs that attack', () => p.health.health < 20, 8000, 'a zombie beside a player does nothing')
+  await s.give(p, 'iron_sword'); await p.hold('iron_sword'); await s.bring(p, o)
+  const z = await s.saved(p, 'zombie', plus(o, 14, 0, 0)), start = { x: z.x, z: z.z }
+  await s.sign('mobs that move', () => Math.hypot(z.x - start.x, z.z - start.z) > 0.5, 6000, 'a zombie fourteen blocks away at night does not come')
+  await s.sign('mobs that attack', () => p.health.health < 20, 15000, 'a zombie beside a player does nothing')
   near('health after a zombie on normal difficulty (3 damage)', p.health.health, 17)
-  assert(p.packets.some(x => x.name === 'damage_event') && p.packets.some(x => x.name === 'set_entity_motion' || x.name === 'hurt_animation'), 'no damage_event with a push for the bitten player')
+  return [p, z]
+}
+
+async function zombie_bites (s) {
+  const [p, z] = await bitten(s)
+  const about = (name, id) => p.packets.some(x => x.name === name && new Reader(x.payload).varint() === id)
+  await until(() => about('damage_event', p.id), 1000, 'no damage_event for the bitten player')
+  await until(() => about('set_entity_motion', p.id), 1000, 'the bitten player is not pushed')
+  await until(() => about('swing_animation', z.id), 1000, 'the zombie does not swing its arm')
+  // Half a second nobody can be hurt again, and a zombie strikes once a second.
+  await until(() => p.health.health < 17, 5000, 'it bites once and never again')
+  near('health after the second bite', p.health.health, 14)
+  return 'from 20 to 17 to 14'
+}
+
+async function zombie (s) {
+  const [p, z] = await bitten(s)
   same('health of a zombie', z.data[HEALTH] ?? 20, 20)
-  await strike(p, z)
+  await p.lookAt({ x: z.x, y: z.y + 0.9, z: z.z }); await sleep(700); p.hit(z)
+  await s.sign('attacking mobs', () => z.data[HEALTH] < 20 || !p.entities.has(z.id), 2000, 'an attack does nothing to a zombie')
   // Armour 2 against 6 damage: 6 * (1 - 0.4 / 25).
   near('health of a zombie after an iron sword', z.data[HEALTH], 14.096, 1e-3)
   for (let i = 0; i < 4 && p.entities.has(z.id) && z.data[HEALTH] > 0; i++) await strike(p, z)
@@ -64,6 +80,22 @@ async function zombie (s) {
   await sleep(2500)
   same('experience for a zombie', p.xp.total, 5)
   return `bitten to ${p.health.health}, 5 experience`
+}
+
+// What the biome plains has at night, data/minecraft/worldgen/biome/plains.json, and slimes of flat worlds.
+const NIGHT = ['zombie', 'zombie_villager', 'skeleton', 'creeper', 'spider', 'enderman', 'witch', 'slime', 'zombie_horse', 'chicken']
+
+async function night (s) {
+  await s.must('time set midnight')
+  const p = await s.join()
+  await s.must(`gamemode creative ${p.name}`)
+  await s.must('gamerule spawn_mobs true')
+  const seen = () => [...p.entities.values()].filter(e => NIGHT.includes(e.type) && e.type !== 'chicken')
+  await s.sign('mobs that come by themselves', () => seen().length, 20000, 'twenty seconds of night on a plain, and nobody came')
+  await until(() => new Set(seen().map(e => e.type)).size > 1 || seen().length > 4, 20000, `only ${seen().length} came`)
+  for (const e of seen()) assert(Math.hypot(e.x - p.at.x, e.z - p.at.z) > 0 && e.y >= -61, `a ${e.type} at ${e.x} ${e.y} ${e.z}`)
+  await sleep(6000) // they walk, turn and make sounds: food for the strict client
+  return [...new Set(seen().map(e => e.type))].join(', ')
 }
 
 async function players_fight (s) {
@@ -84,8 +116,12 @@ async function players_fight (s) {
   return '20 to 14, pushed'
 }
 
+const ZOMBIE = [{ id: 'zombie', x: 22.5, y: -60, z: 8.5, nbt: '{IsBaby:0b}' }]
+
 export default [
-  { name: 'kill_cow', about: 'a cow by the sword: its health, loot and experience', run: kill_cow, off: ['set_entity_data', 'set_experience'] },
-  { name: 'zombie', about: 'be bitten by a zombie, then kill it', run: zombie, off: ['set_health', 'set_entity_data'] },
+  { name: 'kill_cow', about: 'a cow by the sword: its health, loot and experience', run: kill_cow, saved: [{ id: 'cow', x: 10.5, y: -60, z: 8.5, nbt: '{NoAI:1b}' }, { id: 'cow', x: 8.5, y: -60, z: 10.5, nbt: '{NoAI:1b}' }], off: ['set_entity_data', 'set_experience'] },
+  { name: 'zombie_bites', about: 'a zombie comes at night and bites', run: zombie_bites, saved: ZOMBIE, off: ['set_health'] },
+  { name: 'night', about: 'a night on a plain, with the mobs that come', run: night, off: ['add_entity'] },
+  { name: 'zombie', about: 'be bitten by a zombie, then kill it', run: zombie, limit: 75, saved: ZOMBIE, off: ['set_health', 'set_entity_data'] },
   { name: 'players_fight', about: 'one player hits another', run: players_fight, off: ['set_health'] }
 ]

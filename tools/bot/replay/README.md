@@ -1,0 +1,33 @@
+# Vanilla's recorded commands on the running server
+
+`pkg/mcexec` plays some 40,000 commands on a stand-in for a world and compares them with what vanilla 26.4.1 answered.
+This plays the part of them that can be brought about on a real server: every command, by the console, over RCON and by
+players, and compares what everybody is told, the chat, and the world afterwards.
+
+    tools/bot/replay/run.sh [FOLDER] [options]     # on a rented machine; FOLDER holds bmc and its data files
+      --only scores,gaps3   these groups or scenes
+      --show 5              so many differences of each command
+      --at-once 7           so many servers side by side
+      --talk                what the setup says
+      --off                 leaves out every tenth command: each scene has to notice, or the comparison is blind
+
+Each scene has a server of its own, a flat world with nothing in it but what the recording had, the same functions, and
+four players with the recorded levels. Time stands still, as in the recording, unless a command changes that.
+
+At its end every scene asks for everything it can have changed: scores, teams, boss bars, storages, rules, the data of
+all entities, the inventories, effects and attributes of the players, block entities; and tests the changed blocks.
+
+What is not the same thing by nature is brought together first, and nothing else is: ids drawn at random must mean the
+same one throughout a scene, and the game time counts from another start. `unlike.mjs` names every command that is not
+compared, with its reason; the run prints how many there were.
+
+## The recordings
+They hold Mojang's texts and stay out of this repository, in `~/.cache/bmc-ref/fixtures/mcexec/live.json.gz`. Making them:
+
+    cd pkg/mcexec/fixtures
+    LIVE=1 SCENES=12 ONLY="scores teams data execute functions players blocks server chat show area gear items gaps" python3 gen_scenes.py SCENES 5
+    ./run.sh CommandOps LOGS SCENES/*.txt
+    node tools/bot/replay/prepare.mjs SCENES LOGS blocks.json OUT.json.gz     # blocks.json: vanilla's report
+
+Not in them, since a server cannot be told to do it: other permission levels for the console, commands by command
+blocks, blocks and rules set behind the game's back, the clock of `/schedule`, and game tests. `pkg/mcexec` compares those.

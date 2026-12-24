@@ -1,0 +1,75 @@
+// The port while the world loads. The net loop starts on a thread of its own before anything is loaded and answers the
+// server list; who wants to play waits. Once everything is there, the thread that loaded it goes on with the same loop.
+namespace bmc
+
+/// Lends the net loop to the thread that keeps the port open, and gets it back.
+pub struct Door {
+    /// The loop on its way there and back, one place each.
+    lent: std.sync.Channel<Net>
+    back: std.sync.Channel<Net>
+    /// Says that the thread runs. Without that, whoever loads could be handed its job while waiting for another one,
+    /// and would wait for itself.
+    begun: std.sync.Channel<bool>
+    loaded: std.sync.Atomic<bool>
+    waker: std.sys.Waker
+}
+
+/// Opens the port for `settings`. Its loop has a `Host` without configuration packets.
+priv fn open_net(settings: ServerSettings) -> Net needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed, std.sys.IoError } {
+    let host = build_host(settings)?
+    let factory = mccrypt.ServerSideFactory.new(settings.props.key_rotation_period_seconds.to_i64() * 1000) catch {
+        _ => fail SetupFailed { message: "the system has no random numbers" },
+    }
+    let address = listen_address(settings.props)?
+    // Without server-ip: IPv6 and IPv4 on one socket, or only IPv4 where the system has no IPv6.
+    let listener = if settings.props.server_ip.is_empty() {
+        open_listener(std.sys.SocketAddr.unspecified_v6(address.port())) catch { SetupFailed { .. } => open_listener(address)? }
+    } else {
+        open_listener(address)?
+    }
+    Net.new(Ctx.waiting(host, factory), std.sys.Poll.open()?, listener, Remote.open(settings.props)?)?
+}
+
+pub fn Door.new(move net: Net) -> Door fails { std.sys.IoError } {
+    let waker = net.poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
+    let d = Door { lent: std.sync.Channel.new(1), back: std.sync.Channel.new(1), begun: std.sync.Channel.new(1), loaded: std.sync.Atomic.new(false), waker }
+    let _ = d.lent.try_send(net)
+    d
+}
+
+/// The job of the thread at the door: serves until `Door.take`.
+fn Door.keep(d: Door) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, mccrypt.AesNative } {
+    let _ = d.begun.try_send(true)
+    let .Ok(net) = d.lent.try_recv() else { return }
+    // Nobody is at the other end of these: before the world is there no connection has anything to tell the tick.
+    let wires = Wires.new(d.waker.share(), 0)
+    let went: Result<(), std.sys.IoError> = try net.serve_door(wires, d.loaded)
+    // Whatever is wrong with the queue is seen again by the loop that goes on with it.
+    if went is .Err(e) { log_at("WARN", "The port has to wait for the world: ${e.kind}") }
+    while wires.lines.try_recv() is .Ok(line) { print_line(line) }
+    wires.release()
+    let _ = d.back.try_send(net)
+}
+
+/// Waits until `Door.keep` runs.
+fn Door.wait(d: Door) { let _ = try d.begun.recv() }
+
+/// The loop back, for the thread that loaded the world. None if it was taken before.
+fn Door.take(d: Door) -> Option<Net> {
+    if d.loaded.swap(true, std.sync.Ordering.AcqRel) { return .None }
+    d.waker.wake()
+    (try d.back.recv()).ok()
+}
+
+/// Closes the port if nobody took the loop: nothing could be loaded.
+fn Door.shut(d: Door) needs { std.sys.Net, std.sys.Poll } {
+    if d.take() is .Some(net) { net.abandon() }
+}
+
+fn Door.release(move d: Door) {
+    let Door { lent, back, begun, loaded: _, waker } = move d
+    std.sync.Channel.release(move lent)
+    std.sync.Channel.release(move back)
+    std.sync.Channel.release(move begun)
+    waker.release()
+}

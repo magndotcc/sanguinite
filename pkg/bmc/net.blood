@@ -31,6 +31,18 @@ const FIRST_CONNECTION: u64 = 16
 const WATCH_READ: u8 = 1
 const WATCH_WRITE: u8 = 2
 
+/// A login that waits for a worker.
+struct Lookup {
+    from: str
+    job: AuthJob
+}
+
+/// A login a worker is asking about.
+struct Asking {
+    conn: u64
+    from: str
+}
+
 /// Everything the net thread owns.
 pub struct Net {
     pub ctx: Ctx
@@ -56,8 +68,19 @@ pub struct Net {
     sweep_ms: u64
     /// When to listen again after the system refused another socket; 0 while listening.
     relisten_ms: u64
+    /// Logins to be looked up, oldest first, and those a worker has.
+    lookups: Vec<Lookup>
+    asking: Vec<Asking>
+    /// Where sessions are asked about; "" while nobody knows.
+    pub verify: str
+    /// Whether logins may be looked up. As in authlib, they wait until the discovery document was asked for once, got or not.
+    pub asks: bool
     any_stalled: bool
     stopping: bool
+    /// The poll queue has a signal to read.
+    signalled: bool
+    /// The listener is in the poll queue.
+    at_door: bool
 }
 
 pub fn Net.new(move ctx: Ctx, move poll: std.sys.Poller, listener: i32, move remote: Remote) -> Net needs { std.sys.Random } fails { std.sys.IoError } {
@@ -79,15 +102,21 @@ pub fn Net.new(move ctx: Ctx, move poll: std.sys.Poller, listener: i32, move rem
         console: mcconf.ConsoleLineReader.new(),
         sweep_ms: 0,
         relisten_ms: 0,
+        lookups: [],
+        asking: [],
+        verify: "",
+        asks: true,
         any_stalled: false,
         stopping: false,
+        signalled: false,
+        at_door: false,
     }
 }
 
 /// Serves until the command `stop`, SIGINT or SIGTERM, then disconnects everybody.
 pub fn Net.run(mut n: Net, w: Wires, signals: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    n.watch_door()?
     let readable = std.sys.Interest.of(.Readable)
-    std.sys.Poll.register(mut n.poll, n.listener, std.sys.Token { raw: TOKEN_LISTENER }, readable)?
     n.remote.watch(mut n.poll)?
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut n.poll, fd, std.sys.Token { raw: TOKEN_SIGNAL }, readable)?
@@ -99,8 +128,31 @@ pub fn Net.run(mut n: Net, w: Wires, signals: std.sys.SignalWatcher) needs { std
     }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     n.tell_time()
-    while !n.stopping { n.pass(w, signals, mut ready)? }
+    while !n.stopping { n.turn(w, signals, mut ready)? }
     n.shut_down(w, signals, mut ready)?
+}
+
+/// Serves the server list until `loaded` is set. Signals, the console, RCON and queries wait for `Net.run`.
+pub fn Net.serve_door(mut n: Net, w: Wires, loaded: std.sync.Atomic<bool>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    n.watch_door()?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    n.tell_time()
+    while !loaded.load(std.sync.Ordering.Acquire) { n.pass(w, mut ready)? }
+}
+
+/// Waits for connections, from the first call on.
+priv fn Net.watch_door(mut n: Net) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if n.at_door { return }
+    std.sys.Poll.register(mut n.poll, n.listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+    n.at_door = true
+}
+
+/// Lets go of every socket without a word to anybody: the server does not start.
+pub fn Net.abandon(move n: Net) needs { std.sys.Net, std.sys.Poll } {
+    for c in n.conns { sock_close(c.fd) }
+    sock_close(n.listener)
+    n.remote.abandon()
+    std.sys.Poll.close(mut n.poll) catch { std.sys.IoError { .. } => {} }
 }
 
 priv fn Net.tell_time(mut n: Net) needs { std.sys.Clock } {
@@ -108,8 +160,16 @@ priv fn Net.tell_time(mut n: Net) needs { std.sys.Clock } {
     n.ctx.wall_ms = std.sys.Clock.wall().ns / 1_000_000
 }
 
-/// One turn: wait, read, take the other threads' messages, then flush what changed.
-priv fn Net.pass(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+/// `pass`, then the signals: one stops the server.
+priv fn Net.turn(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    n.pass(w, mut ready)?
+    if !n.signalled { return }
+    n.signalled = false
+    if std.sys.Signals.try_recv(signals)? is .Some(_) { n.stopping = true }
+}
+
+/// Wait, read, take the other threads' messages, then flush what changed.
+priv fn Net.pass(mut n: Net, w: Wires, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
     std.sys.Poll.wait(mut n.poll, mut ready, n.patience())?
     n.tell_time()
     n.count_room(w)
@@ -119,7 +179,7 @@ priv fn Net.pass(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready
             TOKEN_WAKER => {},
             TOKEN_LISTENER => n.accept_some(),
             TOKEN_STDIN => if !n.read_console(w) { std.sys.Poll.deregister(mut n.poll, 0)? },
-            TOKEN_SIGNAL => if std.sys.Signals.try_recv(signals)? is .Some(_) { n.stopping = true },
+            TOKEN_SIGNAL => n.signalled = true,
             TOKEN_RCON => n.remote.accept(w, mut n.poll),
             TOKEN_QUERY => n.answer_queries(),
             id => if id >= FIRST_RCON { n.on_rcon(w, id, e) } else { n.on_ready(w, id, e) },
@@ -246,8 +306,9 @@ priv fn Net.take_events(mut n: Net, w: Wires, i: u64) needs { mccrypt.AesNative 
         match move ev {
             .Packet(p) => n.tell_tick(w, .Packet(p)),
             .Joined(info) => n.tell_tick(w, .Joined(info)),
-            .Auth(job) => if w.auth.try_send(move job).is_err() {
-                n.conns[i].on_auth(mut n.ctx, .Unavailable)
+            .Auth(job) => {
+                n.lookups.push(Lookup { from: n.conns[i].ip.clone(), job })
+                n.start_lookups(w)
             },
             .KickDuplicate { id } => {
                 while n.ctx.playing(id) is .Some(other) {
@@ -261,6 +322,27 @@ priv fn Net.take_events(mut n: Net, w: Wires, i: u64) needs { mccrypt.AesNative 
                 n.conns[i].finish_login(mut n.ctx)
             },
         }
+    }
+}
+
+/// Gives waiting logins to idle workers, the oldest first, but only some of each address at once.
+priv fn Net.start_lookups(mut n: Net, w: Wires) {
+    while n.asks && n.asking.len() < AUTH_WORKERS {
+        let next: Option<u64> = .None
+        for k in 0..n.lookups.len() {
+            let same: u64 = 0
+            for a in n.asking { if a.from == n.lookups[k].from { same += 1 } }
+            if same < AUTH_PER_ADDRESS {
+                next = .Some(k)
+                break
+            }
+        }
+        let .Some(k) = next else { return }
+        let Lookup { from, job } = n.lookups.remove(k) catch { std.NotFound => return }
+        let conn = job.conn
+        job.verify = n.verify.clone()
+        if w.auth.try_send(move job).is_err() { return }
+        n.asking.push(Asking { conn, from })
     }
 }
 
@@ -295,6 +377,11 @@ priv fn Net.take_commands(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Pol
             .SecureChat { enforced } => {
                 n.ctx.host.enforce_secure_profile = enforced
                 n.ctx.status_json.clear()
+            },
+            .Sessions { verify } => {
+                if !verify.is_empty() { n.verify = verify }
+                n.asks = true
+                n.start_lookups(w)
             },
             .Access { lists, whitelist_on } => {
                 n.ctx.host.access = lists
@@ -348,14 +435,22 @@ priv fn Net.send_shared(mut n: Net, targets: [u64], frame: std.bytes.Bytes) need
 }
 
 priv fn Net.take_answers(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sys.Stdio, std.sys.Clock } {
+    let any: bool = false
     while w.answers.try_recv() is .Ok(done) {
-        let .Some(i) = n.find(done.conn) else { continue }
+        any = true
+        let conn = done.conn
+        n.asking.retain({ a => a.conn != conn })
+        let .Some(i) = n.find(conn) else { continue }
+        if n.conns[i].closing { continue }
+        if done.outcome is .NotJoined { w.log_as("ERROR", "Username '${n.conns[i].profile.name}' tried to join with an invalid session") }
+        if done.outcome is .Unavailable { w.log_as("ERROR", "Couldn't verify username because servers are unavailable") }
         n.conns[i].on_auth(mut n.ctx, done.outcome)
         if n.conns[i].state is .ApplyingEncryption {
             w.log("UUID of player ${n.conns[i].profile.name} is ${n.conns[i].uuid().text()}")
         }
         n.touch(i)
     }
+    if any { n.start_lookups(w) }
 }
 
 /// Goes on with the packets of players the tick had no room for.
@@ -455,6 +550,7 @@ priv fn Net.drop_conn(mut n: Net, i: u64, id: u64) needs { std.sys.Net, std.sys.
         let _ = n.per_ip.remove(n.conns[i].ip)
     }
     let _ = n.index.remove(id)
+    if n.lookups.len() > 0 { n.lookups.retain({ l => l.job.conn != id }) }
     let _ = n.conns.swap_remove(i) catch { std.NotFound => return }
     if i < n.conns.len() { n.index.insert(n.conns[i].id, i) }
 }
@@ -485,7 +581,7 @@ priv fn Net.shut_down(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut 
     }
     n.settle_all(w)
     let until = n.ctx.now_ms + SHUTDOWN_MS
-    while n.conns.len() > 0 && n.ctx.now_ms < until { n.pass(w, signals, mut ready)? }
+    while n.conns.len() > 0 && n.ctx.now_ms < until { n.turn(w, signals, mut ready)? }
     while n.conns.len() > 0 {
         n.conns[0].dead = true
         n.settle(w, 0, n.conns[0].id)

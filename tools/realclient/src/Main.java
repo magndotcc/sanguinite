@@ -37,6 +37,14 @@ public final class Main {
         case "--build" -> build = Path.of(args[++i]);
         case "--only" -> only.addAll(List.of(args[++i].split(",")));
         case "--parts" -> Life.only.addAll(List.of(args[++i].split(",")));
+        case "--recordings" -> {
+          Game.start();
+          listen();
+          Menus.start();
+          int wrong = Recorded.run(Path.of(args[++i]), out);
+          out.flush();
+          Runtime.getRuntime().exit(wrong > 0 ? 1 : 0);
+        }
         case "--list" -> {
           ALL.keySet().forEach(out::println);
           return;

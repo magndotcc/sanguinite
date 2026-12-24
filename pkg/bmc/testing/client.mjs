@@ -1,6 +1,7 @@
 // Players for the end-to-end tests: tools/bot's client, up to the play state or the refusal.
 import assert from 'assert/strict'
 import crypto from 'crypto'
+import net from 'net'
 import { Bot } from '../../../tools/bot/bot.mjs'
 import * as P from '../../../tools/bot/lib/packets.mjs'
 import { Connection } from '../../../tools/bot/lib/connection.mjs'
@@ -8,10 +9,13 @@ import { sleep } from './server.mjs'
 
 export const bots = []
 
-/** Connects and logs in; resolves in the world or once the server ended it. */
-export async function join (port, name, { online = false, protocol = P.PROTOCOL, intent = 2, host = '127.0.0.1', until = b => b.state === 'play' && b.packets.some(p => p.name === 'login') } = {}) {
+/** `from`: the loopback address the player comes from; `tweak` may change the client before it speaks.
+ *  Connects and logs in; resolves in the world or once the server ended it. */
+export async function join (port, name, { online = false, protocol = P.PROTOCOL, intent = 2, host = '127.0.0.1', from = null, tweak = () => {}, until = b => b.state === 'play' && b.packets.some(p => p.name === 'login') } = {}) {
   const b = new Bot({ host, port, name, autoEncrypt: online })
   bots.push(b)
+  if (from) b.conn.adoptedSocket = net.connect({ host, port, localAddress: from })
+  tweak(b)
   await b.conn.connect()
   b.start()
   b._send('handshake', 'intention', P.handshake(protocol, '127.0.0.1', port, intent))

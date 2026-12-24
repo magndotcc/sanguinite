@@ -344,6 +344,12 @@ GAPS = [
   "stopwatch create a:w", "stopwatch create a:w", "stopwatch query a:w", "stopwatch restart a:w", "stopwatch remove a:w", "stopwatch remove a:w", "stopwatch query a:w", "random reset *", "random reset a:q", "random value 1..1", "random value 5..1", "random value 1..2147483647", "random roll 1..6", "version", "seed", "list uuids", "help nope", "setidletimeout 5"],
  ["test create a:new 4 3 2", "tp Alice 3 0 5 0 60", "test pos", "test pos here", "tp Alice 0 -63 0 0 40", "test pos", "test pos it", "test runclosest", "test resetclosest", "test locate *:*", "test create gt:pass 3", "execute as Alice at @s run test runclosest", "!testticks 9", "!hit accept", "!testticks 5", "execute as Alice at @s run test runthat", "!testticks 3", "!hit fail", "!testticks 9", "execute as Alice at @s run test resetthat", "execute as Alice at @s run test clearthat", "test clearall 3", "test resetthese", "test resetclosest", "test runthese", "test clearall"],
  ["setblock 3 -64 3 bedrock", "tp Alice 3.5 -63 1.5 0 55", "test create gt:pass 3 3 3", "tp Alice 4.5 -63 3.5 0 30", "test pos", "test pos spot", "tp Alice 4.5 -61 4.5 0 90", "test pos", "test run gt:fail", "!testticks 4", "data remove block 4 -63 5 mode", "setblock 4 -63 5 air", "!testticks 5", "test run gt:pass", "!testticks 2", "setblock 5 -63 5 air", "!testticks 3", "test run gt:pass 0 true", "!testticks 5", "!hit accept", "!testticks 5", "!testticks 9", "test stop"],
+ ["team add red", "team modify red color red", "team modify red prefix \"p\"", "team join red @e[type=!player]", "scoreboard objectives add x dummy", "scoreboard players set @e x 4", "team list red", "damage @e[type=marker,limit=1] 5", "damage @e[type=armor_stand,limit=1] 1", "summon item 1 0 1 {UUID:[I;1,2,3,4],Item:{id:stone}}", "summon minecart 2 0 1 {UUID:[I;1,2,3,5]}", "team join red @e[type=item]", "team join red @e[type=minecart]", "scoreboard players set @e[type=item] x 3", "damage @e[type=item,limit=1] 50", "damage @e[type=minecart,limit=1] 50",
+  "team list red", "kill @e[type=marker]", "team list red", "scoreboard players get @e[type=zombie,limit=1] x", "kill @e[type=zombie,limit=1]", "team list red", "kill @e[type=armor_stand]", "summon item 1 0 1 {UUID:[I;1,2,3,6],Item:{id:stone}}", "team join red @e[type=item]", "execute in the_nether run tp @e[type=item] 0 5 0 facing entity @e[type=item,limit=1]", "execute in the_end run tp @e[type=pig] 1 2 3 facing entity @e[type=pig,limit=1] eyes", "kill @e[type=item]", "kill @e[type=pig]", "kill Alice", "team list red", "scoreboard players list"],
+ ["place feature {type:\"minecraft:simple_block\",to_place:{type:\"minecraft:simple_state_provider\",state:{Name:\"minecraft:stone\"}}} 2 0 2",
+  "place feature {type:\"minecraft:simple_block\",config:{to_place:{type:\"minecraft:simple_state_provider\",state:{Name:\"minecraft:stone\"}}}} 2 0 2",
+  "place feature {type:\"minecraft:no_op\"} 2 0 2", "place feature {type:\"minecraft:no_op\",config:{}} 2 0 2", "place feature {} 2 0 2",
+  "dialog show @a {type:\"minecraft:notice\",title:\"T\"}", "dialog show Alice {type:\"minecraft:notice\",title:{text:\"x\",bold:true}}", "dialog show @a {type:\"minecraft:notice\"}", "dialog clear @a"],
 ]
 def gap(i):
     story, who = GAPS[i // 3], ["server", "0", None][i % 3]
@@ -355,11 +361,28 @@ def gap(i):
     return out
 GROUPS["gaps"] = [lambda: "list"]
 
+# Scenes for the running server (LIVE=1, tools/bot/replay): only what one can bring about there. Everyone keeps their own
+# level, no command block speaks, time stands still, and at the end the scene asks for all it changed.
+ASK = ["scoreboard objectives list", "scoreboard players list", "execute as @e run scoreboard players list @s", "scoreboard players list #fake", "scoreboard players list some.one", "team list", "execute as @a run team list red", "team list blue", "team list t3", "bossbar list",
+       "data get storage a:s", "data get storage b", "data get storage a:t", "forceload query", "gamerule keep_inventory", "gamerule random_tick_speed", "worldborder get", "difficulty", "whitelist list", "banlist", "list", "stopwatch query a:w", "waypoint list"] + [
+       f"execute as @a run data get entity @s {x}" for x in ["Pos", "Rotation", "Dimension", "Inventory", "equipment", "playerGameType", "XpLevel", "XpTotal", "active_effects", "Tags", "Health", "respawn", "EnderItems", "RootVehicle", "attributes"]] + [
+       "execute as @e[type=!player] run data get entity @s", "execute as @a run posteffect list @s"] + [f"data get block {x} {y} {z}" for x, y, z in [(1, 0, 5), (3, 0, 5)]]
+LIVE = os.environ.get("LIVE") == "1"
+def live(lines):
+    rows = []
+    for l in lines:
+        if re.match("problem |time |testticks|hit |set (tests|world)|pack", l): continue
+        if l.startswith("as "):
+            _, who, level, c = l.split(" ", 3)
+            if who == "block": who = "rcon"
+            l = f"as {who} - {c}"
+        rows.append(l)
+    return rows + [f"as rcon - {c}" for c in ["gamerule send_command_feedback true"] + ASK]
 os.makedirs(out, exist_ok=True)
 count = int(os.environ.get("SCENES", "20"))
 for g in os.environ.get("ONLY", " ".join(GROUPS)).split():
     r.seed(f"{seed} {g}")
     lines = []
-    for i in range(3 * len(GAPS) if g == "gaps" else count): lines += gap(i) if g == "gaps" else scene(g, i)
+    for i in range(3 * len(GAPS) if g == "gaps" else count): lines += (live if LIVE else list)(gap(i) if g == "gaps" else scene(g, i))
     open(f"{out}/{g}.txt", "w").write("\n".join(lines) + "\n")
     print(g, sum(l.startswith("as ") for l in lines))

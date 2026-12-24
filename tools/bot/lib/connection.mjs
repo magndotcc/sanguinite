@@ -8,7 +8,7 @@ export const MAX_FRAME = 2097151
 export const MAX_UNCOMPRESSED = 8388608
 
 export class Connection {
-  constructor ({ host, port, signal, connectTimeout = 5000, socket = null }) {
+  constructor ({ host, port, signal, connectTimeout = 5000, localAddress, socket = null }) {
     this.host = host
     this.port = port
     this.socket = null
@@ -31,6 +31,7 @@ export class Connection {
     this.uncompressedFramesIn = 0
     this.uncompressedFramesOut = 0
     this.connectTimeout = connectTimeout
+    this.localAddress = localAddress
     if (signal) {
       if (signal.aborted) this.destroy(new Error('aborted'))
       else signal.addEventListener('abort', () => this.destroy(new Error('aborted')), { once: true })
@@ -58,7 +59,7 @@ export class Connection {
     return new Promise((resolve, reject) => {
       if (this.ended) return reject(this.error || new Error('closed'))
       let settled = false
-      const sock = net.createConnection({ host: this.host, port: this.port })
+      const sock = net.createConnection({ host: this.host, port: this.port, localAddress: this.localAddress })
       this.socket = sock
       const timer = setTimeout(() => {
         if (!settled) { settled = true; const e = new Error(`connect timeout to ${this.host}:${this.port}`); this.destroy(e); reject(e) }

@@ -32,32 +32,55 @@ priv fn url_encode(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// The `hasJoined` request for a login. `base` ends before `/hasJoined`.
-pub fn has_joined_url(base: str, name: str, digest: str, ip: Option<str>) -> str {
-    let end = if base.ends_with("/") { base.len() - 1 } else { base.len() }
-    let root = base[..end].clone()
-    let url = "${root}/hasJoined?username=${url_encode(name)}&serverId=${url_encode(digest)}"
+/// The question whether `name` joined, for the session service's `verify` address.
+pub fn has_joined_url(verify: str, name: str, digest: str, ip: Option<str>) -> str {
+    let url = "${verify}${if verify.contains("?") { "&" } else { "?" }}username=${url_encode(name)}&serverId=${url_encode(digest)}"
     if ip is .Some(address) { url.push("&ip=${url_encode(address)}") }
     url
 }
 
-/// A UUID with or without its dashes.
+/// `UndashedUuid.fromStringLenient`: 32 digits without dashes, or what `UUID.fromString` reads: five numbers,
+/// each cut to its size.
 pub fn parse_uuid_text(text: str) -> Option<std.Uuid> {
-    let hex = text.replace("-", "")
-    if hex.len() != 32 { return .None }
-    let bytes = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return .None }
-    .Some(std.Uuid { hi: std.bytes.load_u64_be(bytes, 0), lo: std.bytes.load_u64_be(bytes, 8) })
+    if text.len() == 32 && !text.contains("-") {
+        let bytes = std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => return .None }
+        return .Some(std.Uuid { hi: std.bytes.load_u64_be(bytes, 0), lo: std.bytes.load_u64_be(bytes, 8) })
+    }
+    let part = text.split("-")
+    if text.len() > 36 || part.len() != 5 { return .None }
+    let n: Vec<u64> = []
+    for p in part {
+        if p.is_empty() || p.len() > 16 { return .None }
+        let v: u64 = 0
+        for b in std.bytes.of_str(p) { v = (v << 4) | (hex_value(b)?).to_u64() }
+        n.push(v)
+    }
+    .Some(std.Uuid { hi: (n[0] & 0xFFFF_FFFF) << 32 | (n[1] & 0xFFFF) << 16 | (n[2] & 0xFFFF), lo: (n[3] & 0xFFFF) << 48 | (n[4] & 0xFFFF_FFFF_FFFF) })
+}
+
+/// The member `key` of an object, the last one of that name.
+priv fn member(v: mctext.Json, key: str) -> Option<view mctext.Json> {
+    let .Object(all) = v else { return .None }
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].key == key { return .Some(all[i].value) }
+    }
+    .None
 }
 
 /// Whether a failed answer means the services are down: a status from 500 on, unless its JSON
 /// names an error authlib knows or can't be read.
 priv fn is_unavailable(status: u16, body: [u8]) -> bool {
     if status < 500 { return false }
-    if body.len() == 0 { return true }
-    let v = std.json.Value.parse_bytes(body) catch { _ => return false }
+    let .Ok(v) = mcpack.parse_lenient_json(body) else { return false }
     if v is .Null { return true }
-    if !(v is .Object { .. }) { return false }
-    let error = match v.get_view("error") {
+    if !(v is .Object(_)) { return false }
+    for key in ["path", "errorMessage"] {
+        if member(v, key) is .Some(text) && (text is .Object(_) || text is .Array(_)) { return false }
+    }
+    if member(v, "details") is .Some(d) && !is_map(d) { return false }
+    let error = match member(v, "error") {
         .None | .Some(.Null) => return true,
         .Some(e) => match text_of(e) {
             .Some(t) => t.lower(),
@@ -67,11 +90,37 @@ priv fn is_unavailable(status: u16, body: [u8]) -> bool {
     !(error == "forbiddenoperationexception" || error == "multiplayer.access.banned" || error == "forced_username_change" || error == "insufficientprivilegesexception")
 }
 
+/// Whether Gson reads this as a map: an object, or pairs in arrays; no name may come twice.
+priv fn is_map(v: mctext.Json) -> bool {
+    let names: Vec<str> = []
+    match v {
+        .Null => true,
+        .Object(all) => {
+            for m in all {
+                if names.contains(m.key) { return false }
+                names.push(m.key.clone())
+            }
+            true
+        },
+        .Array(pairs) => {
+            for p in pairs {
+                let .Array(pair) = p else { return false }
+                if pair.len() != 2 { return false }
+                let .Some(name) = text_of(pair[0]) else { return false }
+                if names.contains(name) { return false }
+                names.push(name)
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 /// A JSON value as Gson's string adapter reads it: text, or a number's or boolean's own text.
-priv fn text_of(v: std.json.Value) -> Option<str> {
+priv fn text_of(v: mctext.Json) -> Option<str> {
     match v {
         .Str(s) => .Some(s.clone()),
-        .Number(n) => .Some(n.text.clone()),
+        .Number(n) => .Some(n.clone()),
         .Bool(b) => .Some(if b { "true" } else { "false" }),
         _ => .None,
     }
@@ -90,28 +139,29 @@ pub fn read_answer(status: u16, body: [u8], name: str) -> LookupOutcome {
 }
 
 priv fn read_profile(body: [u8], name: str) -> Option<mcproto.GameProfile> {
-    let v = std.json.Value.parse_bytes(body) catch { _ => return .None }
-    let id = parse_uuid_text(text_of(v.get_view("id")?)?)?
-    match v.get_view("profileActions") {
-        .None | .Some(.Null) | .Some(.List { .. }) => {},
+    let .Ok(v) = mcpack.parse_lenient_json(body) else { return .None }
+    let id = parse_uuid_text(text_of(member(v, "id")?)?)?
+    match member(v, "profileActions") {
+        .None | .Some(.Null) => {},
+        .Some(.Array(actions)) => for a in actions { if !(a is .Object(_)) { return .None } },
         _ => return .None,
     }
     let flat: Vec<mcproto.ProfileProperty> = []
-    match v.get_view("properties") {
-        .None | .Some(.Null) => {},
-        .Some(.List { items }) => for item in items.view_of() {
-            if !(item is .Object { .. }) { continue }
+    match member(v, "properties") {
+        .Some(.Array(items)) => for item in items {
+            if !(item is .Object(_)) { continue }
             let signature: Option<str> = .None
-            if item.get_view("signature") is .Some(s) { signature = .Some(text_of(s)?) }
-            flat.push(mcproto.ProfileProperty { name: text_of(item.get_view("name")?)?, value: text_of(item.get_view("value")?)?, signature })
+            if member(item, "signature") is .Some(s) { signature = .Some(text_of(s)?) }
+            flat.push(mcproto.ProfileProperty { name: text_of(member(item, "name")?)?, value: text_of(member(item, "value")?)?, signature })
         },
         // The older form: each name with its values.
-        .Some(.Object { keys, values }) => for i in 0..keys.len() {
-            if values[i] is .List { items } {
-                for item in items.view_of() { flat.push(mcproto.ProfileProperty { name: keys[i].clone(), value: text_of(item)?, signature: .None }) }
+        .Some(.Object(all)) => for m in all {
+            if m.value is .Array(items) {
+                for item in items { flat.push(mcproto.ProfileProperty { name: m.key.clone(), value: text_of(item)?, signature: .None }) }
             }
         },
-        _ => return .None,
+        // Anything else is no properties.
+        _ => {},
     }
     .Some(mcproto.GameProfile { id: mcwire.Uuid { high: id.hi, low: id.lo }, name: name.clone(), properties: grouped(flat) })
 }
@@ -136,34 +186,58 @@ priv fn grouped(all: [mcproto.ProfileProperty]) -> Vec<mcproto.ProfileProperty> 
 /// Asks the session server, blocking up to `timeout_ms`. It runs curl, whose TLS is audited and
 /// uses the system's certificates; Blood's own TLS is not meant for production yet. Nothing of
 /// the login goes through a shell.
-pub fn lookup_session(base: str, name: str, digest: str, ip: Option<str>, timeout_ms: u64) -> LookupOutcome needs { std.sys.Process } {
-    let .Some((status, body)) = http_get(has_joined_url(base, name, digest, ip), timeout_ms) else { return .Unavailable }
+pub fn lookup_session(verify: str, name: str, digest: str, ip: Option<str>, timeout_ms: u64) -> LookupOutcome needs { std.sys.Process } {
+    let .Some((status, body)) = http_get(has_joined_url(verify, name, digest, ip), timeout_ms) else { return .Unavailable }
     read_answer(status, body, name)
 }
 
-/// One GET: the status and the body, or nothing without an answer in time.
+/// How often one request may be sent elsewhere.
+const MOST_REDIRECTS: u64 = 5
+
+/// One GET: the status and the body, or nothing without an answer in time. Redirects are followed as Java's
+/// `HttpURLConnection` does: 300 to 307, and never from https to http or back.
 pub fn http_get(url: str, timeout_ms: u64) -> Option<(u16, Vec<u8>)> needs { std.sys.Process } {
+    let at = url.clone()
+    for _ in 0..=MOST_REDIRECTS {
+        let got = http_get_once(at, timeout_ms)?
+        let moved = got.status >= 300 && got.status <= 307 && got.status != 304 && got.status != 306
+        if !moved || got.redirect.is_empty() || got.redirect.starts_with("https:") != at.starts_with("https:") { return .Some((got.status, got.body)) }
+        at = got.redirect
+    }
+    .None
+}
+
+/// What curl got.
+struct Fetched {
+    status: u16
+    /// Where the answer points, or "".
+    redirect: str
+    body: Vec<u8>
+}
+
+priv fn http_get_once(url: str, timeout_ms: u64) -> Option<Fetched> needs { std.sys.Process } {
     let cmd = std.sys.command("curl")
     let seconds = "${timeout_ms / 1000}.${timeout_ms % 1000 / 100}"
     let limit = "${MAX_ANSWER}"
     // -q first: no curlrc. The status goes after the body, on a line of its own.
-    for a in ["-q", "-s", "--max-time", seconds, "--max-filesize", limit, "--proto", "=http,https", "-w", "\n%{http_code}", "--", url.clone()] {
+    for a in ["-q", "-s", "--max-time", seconds, "--max-filesize", limit, "--proto", "=http,https", "-w", "\n%{http_code} %{redirect_url}", "--", url.clone()] {
         std.sys.arg(mut cmd, a)
     }
     std.sys.timeout(mut cmd, (timeout_ms + 1000) * 1_000_000)
-    let out = std.sys.run_bytes(cmd, MAX_ANSWER + 16) catch { std.sys.IoError { .. } => return .None }
+    let out = std.sys.run_bytes(cmd, MAX_ANSWER + 4096) catch { std.sys.IoError { .. } => return .None }
     if out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
     read_curl(out.stdout)
 }
 
-/// Splits what curl printed into the body and the status.
-priv fn read_curl(printed: [u8]) -> Option<(u16, Vec<u8>)> {
-    if printed.len() < 4 { return .None }
-    let at = printed.len() - 4
-    let digits = std.bytes.to_str(printed[at + 1..]) catch { std.Malformed { .. } => return .None }
+/// Splits what curl printed into the body, the status and the redirect.
+priv fn read_curl(printed: [u8]) -> Option<Fetched> {
+    let at = printed.len()
+    while at > 0 && printed[at - 1] != '\n' { at -= 1 }
+    if at == 0 || printed.len() - at < 4 || printed[at + 3] != ' ' { return .None }
+    let digits = std.bytes.to_str(printed[at..at + 3]) catch { std.Malformed { .. } => return .None }
     let status = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    if printed[at] != '\n' || status < 100 { return .None }
-    .Some((status.to_u16(), printed[..at].to_vec()))
+    if status < 100 { return .None }
+    .Some(Fetched { status: status.to_u16(), redirect: std.text.from_utf8_lossy(printed[at + 4..]), body: printed[..at - 1].to_vec() })
 }
 
 priv fn said(status: u16, body: str) -> str {
@@ -179,8 +253,8 @@ priv fn said(status: u16, body: str) -> str {
 }
 
 test "the request names the player, the keys and the address" {
-    assert has_joined_url("https://s/x/", "Steve", "ABC", .Some("203.0.113.7")) == "https://s/x/hasJoined?username=Steve&serverId=ABC&ip=203.0.113.7"
-    assert has_joined_url("http://127.0.0.1:9", "a&b=é", "X", .None) == "http://127.0.0.1:9/hasJoined?username=a%26b%3D%C3%A9&serverId=X"
+    assert has_joined_url("https://s/x/hasJoined", "Steve", "ABC", .Some("203.0.113.7")) == "https://s/x/hasJoined?username=Steve&serverId=ABC&ip=203.0.113.7"
+    assert has_joined_url("http://127.0.0.1:9/v?a=1", "a&b=é", "X", .None) == "http://127.0.0.1:9/v?a=1&username=a%26b%3D%C3%A9&serverId=X"
 }
 
 test "profiles are read as authlib reads them" {
@@ -190,7 +264,7 @@ test "profiles are read as authlib reads them" {
     assert said(200, "{\"id\":\"${uuid}\"}") == "${uuid} Steve"
     assert said(200, "{${id},\"properties\":[{\"name\":\"a\",\"value\":\"1\",\"signature\":\"s\"},7,{\"name\":\"b\",\"value\":2}]}") == "${uuid} Steve a=1/s b=2/-"
     assert said(200, "{${id},\"properties\":{\"textures\":[\"x\",\"y\"],\"skip\":5}}") == "${uuid} Steve textures=x/- textures=y/-"
-    assert said(200, "{${id},\"properties\":null,\"profileActions\":[\"FORCED_NAME_CHANGE\"]}") == "${uuid} Steve"
+    assert said(200, "{${id},\"properties\":null,\"profileActions\":[{\"type\":\"FORCED_NAME_CHANGE\"}]}") == "${uuid} Steve"
     assert said(200, "{${id},\"properties\":[{\"name\":\"b\",\"value\":\"1\"},{\"name\":\"a\",\"value\":\"2\"},{\"name\":\"b\",\"value\":\"3\"}]}") == "${uuid} Steve b=1/- b=3/- a=2/-"
 }
 
@@ -213,12 +287,10 @@ test "errors tell a refusal from an outage" {
     }
 }
 
-test "curl's output splits into body and status" {
-    let .Some((empty, nothing)) = read_curl(b"\n204") else { fail std.NotFound {} }
-    assert empty == 204 && nothing.is_empty()
-    let .Some((status, body)) = read_curl(b"{}\n503") else { fail std.NotFound {} }
-    assert status == 503 && body.view_of() == b"{}"
-    assert read_curl(b"\n000") is .None && read_curl(b"503") is .None
-    let .Some((ok, profile)) = read_curl(b"{\"id\":\"069a79f444e94726a5befca90e38aaf5\"}\n200") else { fail std.NotFound {} }
-    assert read_answer(ok, profile, "x") is .Joined { .. } && read_answer(empty, nothing, "x") is .NotJoined && read_answer(status, body, "x") is .Unavailable
+test "curl's output splits into body, status and redirect" {
+    let .Some(empty) = read_curl(b"\n204 ") else { fail std.NotFound {} }
+    assert empty.status == 204 && empty.body.is_empty() && empty.redirect == ""
+    let .Some(moved) = read_curl(b"a\nb\n302 http://x/y") else { fail std.NotFound {} }
+    assert moved.status == 302 && moved.body.view_of() == b"a\nb" && moved.redirect == "http://x/y"
+    assert read_curl(b"\n000 ") is .None && read_curl(b"503 ") is .None && read_curl(b"") is .None && read_curl(b"{}\n") is .None
 }

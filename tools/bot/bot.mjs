@@ -17,7 +17,7 @@ export class Bot {
     this.minimal = opts.minimal === true
     this.autoAckLogin = opts.autoAckLogin !== false
     this.autoEncrypt = opts.autoEncrypt === true
-    this.conn = new Connection({ host: this.host, port: this.port, signal: this.signal, connectTimeout: opts.connectTimeout || 5000 })
+    this.conn = new Connection({ host: this.host, port: this.port, localAddress: opts.localAddress, signal: this.signal, connectTimeout: opts.connectTimeout || 5000 })
     this.state = 'handshake'
     this.packets = []
     this.waiters = []
@@ -114,7 +114,7 @@ export class Bot {
 
   mark () { return this.packets.length }
 
-  waitFor (predicate, timeout = 5000, after = 0) {
+  waitFor (predicate, timeout = this.patience ?? 5000, after = 0) {
     for (let j = after; j < this.packets.length; j++) {
       if (predicate(this.packets[j])) return Promise.resolve(this.packets[j])
     }
@@ -130,11 +130,11 @@ export class Bot {
     })
   }
 
-  waitForName (state, name, timeout = 5000, after = 0) {
+  waitForName (state, name, timeout = this.patience ?? 5000, after = 0) {
     return this.waitFor(p => p.state === state && p.name === name, timeout, after)
   }
 
-  async waitJoined (timeout = 6000) {
+  async waitJoined (timeout = this.patience ?? 6000) {
     if (this.joined) return
     await this.waitFor(() => this.joined, timeout)
   }

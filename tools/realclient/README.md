@@ -35,6 +35,10 @@ only the server knows (a coordinate, a time, a text) can't be noticed; the table
 light values themselves: only their masks and sizes are checked here, the values are covered by `mcworld`'s recorded cases.
 `changed-stream` changes single bytes of the TCP stream itself while a player joins.
 
+## Recordings of other clients
+`run --recordings DIR` starts nothing: it reads what `tools/playtest` recorded, `SCENARIO.PLAYER.rec.gz`, with the same checks.
+Its own test of whether it can fail is in `Recorded.spoil`; `RECORDED_WHY=1` prints why each wrong packet was refused.
+
 ## Sessions
 `known`, `unknown` (joins, vanilla pack known or not) · `changed-bytes` (needs those two) · `changed-stream` · `extras` (server list ping, code of
 conduct, resource pack, server links) · `online` (encryption, a made-up session
@@ -48,4 +52,5 @@ service on this machine, signed chat) · `life` (generated world, compressed) ·
 | `Keys` | The made-up session service and its keys |
 | `Life`, `Online`, `Sessions`, `Status` | What the players do |
 | `Mutate` | The changed bytes |
+| `Recorded` | Recordings of `tools/playtest` |
 | `Report`, `Server`, `Main` | Findings, a server process, the program |

@@ -127,6 +127,9 @@ public final class Watch {
     static boolean late;
     static boolean sprints() { return on && line != null && (line.startsWith("tick.stopSprinting") || line.startsWith("test.reset")); }
     static final List<String> held = new ArrayList<>();
+    static final List<Entity> ended = new ArrayList<>();
+    /** An entity is out of the world for good. */
+    static void end(Entity e) { if (on && depth > 0 && line != null) ended.add(e); else rig.server.getScoreboard().entityRemoved(e); }
     public static <T, K> java.util.stream.Collector<T, ?, Map<K, List<T>>> grouping(java.util.function.Function<? super T, ? extends K> by) {
         return java.util.stream.Collectors.groupingBy(by, LinkedHashMap::new, java.util.stream.Collectors.toList());
     }
@@ -181,6 +184,10 @@ public final class Watch {
         if (!late) changes(':');
         held.forEach(out::println);
         held.clear();
+        // What is gone leaves its team now, so that the packets about it come after this act.
+        List<Entity> left = List.copyOf(ended);
+        ended.clear();
+        for (Entity e : left) rig.server.getScoreboard().entityRemoved(e);
     }
 
     /** A number provider's arithmetic failed. */

@@ -118,6 +118,21 @@ public final class BrainRig {
                 var came = net.minecraft.util.SpawnUtil.trySpawnMob(EntityTypes.WARDEN, EntitySpawnReason.TRIGGERED, level, new BlockPos(Rig.n(w[1]), Rig.n(w[2]), Rig.n(w[3])), 20, 5, 6, net.minecraft.util.SpawnUtil.Strategy.ON_TOP_OF_COLLIDER, false);
                 Rig.out.println(line + " = " + (came.isPresent() ? cell(came.get().blockPosition()) : "-"));
             }
+            // `broken X Y Z`: a blow breaks the heart there.
+            case "broken" -> { ((net.minecraft.world.level.block.entity.CreakingHeartBlockEntity) level.getBlockEntity(new BlockPos(Rig.n(w[1]), Rig.n(w[2]), Rig.n(w[3])))).removeProtector(level.damageSources().generic()); Rig.out.println(line); }
+            // `creaking X Y Z`: what a heart there does when somebody is near at night.
+            case "creaking" -> {
+                net.minecraft.world.entity.monster.creaking.Creaking came = null;
+                try {
+                    var m = net.minecraft.world.level.block.entity.CreakingHeartBlockEntity.class.getDeclaredMethod("spawnProtector", net.minecraft.server.level.ServerLevel.class, net.minecraft.world.level.block.entity.CreakingHeartBlockEntity.class);
+                    m.setAccessible(true);
+                    var heart = (net.minecraft.world.level.block.entity.CreakingHeartBlockEntity) level.getBlockEntity(new BlockPos(Rig.n(w[1]), Rig.n(w[2]), Rig.n(w[3])));
+                    came = (net.minecraft.world.entity.monster.creaking.Creaking) m.invoke(null, level, heart);
+                    if (came != null) heart.setCreakingInfo(came);
+                } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+                if (came != null) { came.makeSound(net.minecraft.sounds.SoundEvents.CREAKING_SPAWN); }
+                Rig.out.println(line + " = " + (came != null ? cell(came.blockPosition()) : "-"));
+            }
             case "points" -> Lookups.points(level.points, Rig.n(w[1]), Rig.n(w[2]));
             case "converts" -> Lookups.converts(Rig.n(w[1]), Rig.n(w[2]));
             case "gossips" -> Lookups.gossips(Rig.n(w[1]), Rig.n(w[2]));

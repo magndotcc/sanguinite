@@ -63,7 +63,14 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | loot named or written out in commands, in every context (our own recording, in fixtures/mcload) | 8,550 | mcload | All pass |
 | management server: calls, connections, addresses, settings (our own recordings, in fixtures/mcmanage) | 2,156, 7,209, 6,000, 4,013 | mcmanage | All pass |
 | keystores as Java reads them (our own recording, in fixtures/mctls) | 25 | mctls | All pass; RC2, AES-192 and keyless ones are refused, see the package's docs |
+| damaged and hostile frames in every protocol state, with the text a kicked client reads (our own recording, in fixtures/bmc) | 4,009 | bmc, with mcwire and mcproto | All pass; zlib's inner reason and the name of Netty's buffer class are not compared |
+| what authlib makes of a session service's answers, and what it asks (our own recordings, in fixtures/bmc) | 1,794, 32 | bmc | All pass; where an answer makes authlib throw, vanilla leaves the player waiting for 30 s, and bmc refuses them at once |
 | locator bar steps, resource pack and bug link settings, dialogs (our own recordings, in fixtures/mcsocial) | 39,285, 12,000, 6,000 | mcsocial | All pass |
+| mobs with brains tick by tick beside vanilla, with their sounds (our own recordings, in fixtures/mcbrain, as the next four) | 38 scenes, 132,170 ticks | mcbrain | All pass |
+| such mobs saved and loaded | 840 | mcbrain | All pass |
+| points of interest and gossip | 11,916, 3,000 | mcbrain | All pass |
+| players using items on such mobs | 1,500, 1,000 | mcbrain | All pass |
+| gossip and prices after a cure | 1,600 | mcbrain | 1,508 pass, 92 wait for mccoll (`HashMap.computeIfAbsent`) |
 | block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
 | changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
 | vehicles: boats, old and new minecarts on and off rails, blows, hoppers, getting off, saved data (our own recordings, in fixtures/mcobject) | 3,780 | mcobject | All pass |

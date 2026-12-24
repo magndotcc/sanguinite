@@ -22,7 +22,7 @@ export class Server {
     proc.on('error', e => { this.ended = { code: null, signal: e.message } })
     proc.stdin.on('error', () => {})
     this.exited = new Promise(resolve => proc.on('exit', (code, signal) => { this.ended = { code, signal }; resolve(this.ended) }))
-    for (const s of [proc.stdout, proc.stderr]) s.on('data', d => { this.log += d; fs.appendFileSync(path.join(this.dir, 'out.log'), d) })
+    for (const s of [proc.stdout, proc.stderr]) s.on('data', d => { this.log += d; try { fs.appendFileSync(path.join(this.dir, 'out.log'), d) } catch (e) { if (e.code !== 'ENOENT') throw e } })
     const end = Date.now() + 60000
     while (!/started in|Done \(/.test(this.log)) {
       if (this.ended || Date.now() > end) throw new Error(`the server did not start: ${this.log.slice(-600)}`)

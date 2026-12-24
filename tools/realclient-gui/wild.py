@@ -196,17 +196,18 @@ def roam(seconds=60):
 
 
 def herd():
-    """The same animals and villagers, by their UUIDs, are there after a restart."""
+    """The same animals and villagers, by their UUIDs, are there after two restarts."""
     watch(VILLAGE)
     time.sleep(4)
     kinds = ANIMALS + ["villager", "iron_golem"]
     before = {m["uuid"]: m for m in mobs(kinds)}
     t.need("there are some to keep", len(before) >= 5, len(before))
-    t.bounce()
-    time.sleep(8)
+    for _ in range(2):
+        t.bounce()
+        time.sleep(8)
     after = {m["uuid"]: m for m in mobs(kinds)}
     lost = [m["type"] for u, m in before.items() if u not in after]
-    t.check("they are still there after a restart", len(lost) <= len(before) // 10, f"{len(lost)} of {len(before)} gone: {collections.Counter(lost)}")
+    t.check("they are still there after two restarts", len(lost) <= len(before) // 10, f"{len(lost)} of {len(before)} gone: {collections.Counter(lost)}")
     t.check("none came twice", len(after) <= len(before) + 3, f"{len(before)} before, {len(after)} after")
     far = [m["type"] for u, m in before.items() if u in after and math.dist((m["x"], m["z"]), (after[u]["x"], after[u]["z"])) > 25]
     t.check("near where they were", not far, far)

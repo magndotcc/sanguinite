@@ -14,7 +14,7 @@ import json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, f3read, hands, wild
+import battle, f3read, hands, realms, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -699,6 +699,8 @@ def sleep():
     morning = wait(mark, "time", 12, lambda f: any(c[0] == clock and c[1] % 24000 < 1000 for c in f["clocks"]))
     check("two sleepers end the night", morning, f"time {now():.0f}")
     check("the player gets up", wait(mark, "pose", 3, lambda f: f["pose"] != SLEEPING))
+    check("and is told to wake up", wait(mark, "animate", 1, action=0, type="player"), f"animate: {since(mark, 'animate')}")
+    play("shot 28-morning")
     told("the server's player is at the bed", f"entity @a[name={N},x=3.5,y=151,z=12.5,distance=..3]")
     mark = poll()
     con(f"kill {N}")
@@ -864,8 +866,9 @@ MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
 MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, wild.reload]
 MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.tab, battle.summons, battle.zoo]
 MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
+MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-wild.t = battle.t = hands.t = sys.modules[__name__]
+wild.t = battle.t = hands.t = realms.t = sys.modules[__name__]
 
 
 def ending():

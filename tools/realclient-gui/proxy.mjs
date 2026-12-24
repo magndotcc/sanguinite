@@ -139,6 +139,8 @@ class Session {
       case 'remove_mob_effect': return fact('uneffect', { id: r.varint(), effect: named('mob_effect', r.varint()) })
       case 'set_entity_motion': return fact('push', { id: r.varint() })
       case 'set_entity_link': return fact('leash', { id: r.i32(), to: r.i32() })
+      case 'set_camera': return fact('camera', { id: r.varint() })
+      case 'update_advancements': return fact('awards', { bytes: p.length, reset: r.bool(), names: [...new Set(p.toString('latin1').match(/(?:story|adventure|nether|end|husbandry)\/[a-z_]+/g) ?? [])] })
       case 'cooldown': return fact('cooldown', { group: r.string(), ticks: r.varint() })
       case 'merchant_offers': {
         const f = { menu: r.varint(), offers: [] }

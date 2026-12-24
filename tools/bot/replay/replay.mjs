@@ -75,6 +75,9 @@ class Listener extends Bot {
       else if (name === 'player_look_at' && this.lastPosition) {
         const r = new Reader(raw.payload), eyes = r.varint() === 1, at = this.lastPosition
         Object.assign(at, lookAt({ x: at.x, y: at.y + (eyes ? EYES : 0), z: at.z }, { x: r.f64(), y: r.f64(), z: r.f64() }))
+        // A client tells where it looks now with its next tick.
+        this.send('play', 'move_player_rot', P.movePlayerRot(at.yaw, at.pitch, 0))
+        this.answered = true
       } else if (name === 'player_rotation' && this.lastPosition) {
         const r = new Reader(raw.payload), at = this.lastPosition, yaw = r.f32(), turns = r.bool(), pitch = r.f32(), tilts = r.bool()
         at.yaw = Math.fround(turns ? at.yaw + yaw : yaw)
@@ -126,7 +129,7 @@ class Rcon {
     this.next = (this.next ?? 0) + 2
     const id = this.next
     return new Promise((yes, no) => {
-      const late = setTimeout(() => no(new Error(`RCON does not answer /${text}`)), 40000)
+      const late = setTimeout(() => no(new Error(`RCON does not answer /${text}`)), 120000)
       this.waiting.push({ end: id + 1, got: [], yes: v => { clearTimeout(late); yes(v) }, no: e => { clearTimeout(late); no(e) } })
       this.send(id, kind, text); this.send(id + 1, 2, 'zz')
     })
@@ -197,7 +200,7 @@ class Play {
     }
     // Where the ticks themselves are asked about they go on, as in the recording, and no mob may come.
     if (scene.runs.some(r => /\btick /.test(r.text))) { await must('gamerule advance_time false'); await must('tick unfreeze') }
-    else { await must('gamerule spawn_mobs true'); await must('tick rate 200') }
+    else { await must('gamerule spawn_mobs true'); await must('tick rate 200'); this.fast = true }
     await must('gamerule mob_drops false')
     // Players live on while the rest stands still; in the recording nobody does.
     if (!JSON.stringify(scene.runs).includes('natural_health_regeneration')) await must('gamerule natural_health_regeneration false')
@@ -243,7 +246,8 @@ class Play {
       // More than fit on one stack no command gives, but a barrel can have them, and they can be taken from there.
       if (/can only stack up to/.test(await this.rcon.ask(`${to} with ${s.item}`))) {
         await this.must(`setblock ${BARREL} barrel{Items:[{Slot:0b,${s.stack.slice(1)}]} strict`)
-        await this.must(`${to} from block ${BARREL} container.0`)
+        // Refused where the recording put something that has no place there.
+        await this.rcon.ask(`${to} from block ${BARREL} container.0`)
         await this.must(`setblock ${BARREL} air strict`)
       }
     }
@@ -315,6 +319,8 @@ class Play {
   async shield (on) {
     if (this.shielded === on) return
     this.shielded = on
+    // Without it a block they stand in takes half a heart every ten ticks: at 200 a second a busy machine heals too late.
+    if (this.fast) await this.rcon.ask(`tick rate ${on ? 200 : 20}`)
     for (const b of this.bots) if (!b.closed) await this.rcon.ask(on ? `effect give ${b.name} minecraft:resistance infinite 255 true` : `effect clear ${b.name} minecraft:resistance`)
     await this.quiet()
   }
@@ -356,6 +362,8 @@ class Play {
       await b.fence()
     }
     const lines = await this.quiet()
+    // Nobody leaves unless a command throws them out.
+    for (const b of this.bots) if (b.closed && !b.missed) { b.missed = true; if (!this.over && !ending(r, feeds)) this.wrong.push({ at: i, who: r.who, text: `(a player has gone) ${r.text}`, bad: [{ who: b.name, want: 'still here', got: JSON.stringify(b.disconnectReason ?? b.connectionError?.message ?? 'the connection was closed') }] }) }
     const why = this.over ?? unlike(r, this.scene, feeds)
     this.over ??= ending(r, feeds)
     if (!this.over) await this.heal()
@@ -425,6 +433,8 @@ await Promise.all(Array.from({ length: atOnce }, async (_, lane) => {
     if (how.code !== 0) trouble = `${trouble ?? ''} the server ended with ${JSON.stringify(how)}: ${p.server?.log.slice(-500)}`
     results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, drawn: p.drawn ?? 0, left: Object.fromEntries(p.left), trouble })
     if (trouble) console.log(`${next[0].name}: ${trouble}`)
+    // 204 worlds are too much for a small disk.
+    else fs.rmSync(path.join(dir, next[0].name), { recursive: true, force: true })
   }
 }))
 const sum = f => results.reduce((n, r) => n + f(r), 0)

@@ -76,6 +76,25 @@ final class Treads {
         }
     }
 
+    /** What blocks in sulfur cubes do where the cube stands. */
+    static void cubes() {
+        String[] blocks = {"blue_ice", "ice", "packed_ice", "snow_block", "stone", "magma_block", "tnt", "slime_block"};
+        for (String block : blocks) for (String floor : new String[] {"water", "stone", "water[level=3]", "soul_sand", "lava"}) for (String then : new String[] {"air", "stone", "packed_ice", "blue_ice"}) for (boolean magic : new boolean[] {false, true}) {
+            ServerPlayer p = Hands.one("cube " + block + "/" + floor + "/" + then + "/" + magic, GameType.SURVIVAL, "", "");
+            ground(floor);
+            Play.settle(p);
+            LivingEntity e = (LivingEntity) Play.spawn("sulfur_cube", 0.5, 64.0, 0.5);
+            if (magic) Play.tune(e, "wear=2:minecraft:iron_boots[enchantments={frost_walker:1}]");
+            for (int n = 0; n < 2; n++) walk(e, 0.5 + n, 64.0, 0.5, true);
+            Play.tune(e, "wear=6:minecraft:" + block);
+            gear(e);
+            for (int n = 0; n < 3; n++) walk(e, 0.5 - n, 64.0, 0.5 + n, n != 1);
+            Play.tune(e, "wear=6:minecraft:" + then);
+            gear(e);
+            for (int n = 0; n < 2; n++) walk(e, -3.5 + n, 64.0, -3.5, true);
+        }
+    }
+
     static void bursts() {
         for (GameType mode : Hands.MODES) for (int level = 1; level < 5; level++) for (String way : new String[] {"", "ground=0 fall=1.4", "ground=0 fall=1.6", "ground=0 fall=9.0", "ground=0 fall=3.0 glide=1"}) for (String with : new String[] {"", ",density:3", ",breach:2"}) {
             ServerPlayer p = Hands.one("burst " + level + with + "/" + way, mode, "mace[enchantments={wind_burst:" + level + with + "}]", "");

@@ -58,6 +58,8 @@ public final class Play {
     static void begin(String name, long seed) {
         cases++;
         level.clear(seed);
+        level.getWorldBorder().setCenter(0.0, 0.0);
+        level.getWorldBorder().setSize(net.minecraft.world.level.border.WorldBorder.MAX_SIZE);
         Clicks.deep = false;
         Things.mobs = false;
         Rig.made = new ArrayList<>();
@@ -200,10 +202,6 @@ public final class Play {
                 level.gameTime++;
                 for (Entity e : new ArrayList<>(level.entities)) if (!e.isRemoved() && (e instanceof net.minecraft.world.entity.projectile.FishingHook || e instanceof net.minecraft.world.entity.projectile.FireworkRocketEntity)) { e.commonTick(); e.tick(); }
             }
-            // How moving, falling and bouncing off sound is `mcentity`'s to tell: marked, so that the replay knows.
-            String all = level.events.toString().replaceAll("(?m)^(?=[NO] minecraft:(block\\.|entity\\.generic\\.splash|entity\\.breeze\\.deflect)|Q (hit_ground|bounce|splash|step|swim) )", "- ");
-            level.events.setLength(0);
-            level.events.append(all);
         });
     }
     static void release(ServerPlayer p) { step("release " + p.getId(), p::releaseUsingItem); }
@@ -331,6 +329,11 @@ public final class Play {
                 case "deep" -> Clicks.deep = true;
                 case "rain" -> level.raining = kv[1].equals("1");
                 case "thunder" -> level.thunder = kv[1].equals("1");
+                case "border" -> {
+                    String[] c = kv[1].split(",");
+                    level.getWorldBorder().setCenter(Double.parseDouble(c[0]), Double.parseDouble(c[1]));
+                    level.getWorldBorder().setSize(Double.parseDouble(c[2]));
+                }
                 case "time" -> level.gameTime = Long.parseLong(kv[1]);
                 case "stronghold" -> { String[] c = kv[1].split(","); level.stronghold = new BlockPos(Integer.parseInt(c[0]), Integer.parseInt(c[1]), Integer.parseInt(c[2])); }
                 case "shielded" -> { String[] c = kv[1].split(","); level.shielded = new BlockPos(Integer.parseInt(c[0]), Integer.parseInt(c[1]), Integer.parseInt(c[2])); }

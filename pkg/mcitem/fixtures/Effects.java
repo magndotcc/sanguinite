@@ -49,6 +49,8 @@ public class Effects extends Loot {
   static Entity self, attacker, direct;
   static List<Holder.Reference<Enchantment>> all;
   static Arena arena;
+  /** Another program's kind of entity. */
+  static java.util.function.Supplier<Entity> other;
 
   static String b(float f) { return Integer.toString(Float.floatToRawIntBits(f)); }
   static String b(double f) { return Long.toString(Double.doubleToRawLongBits(f)); }
@@ -221,7 +223,7 @@ public class Effects extends Loot {
   /** Puts an entity somewhere, with random features; describes it as loot.tsv does. */
   static Entity thing(String who, StringBuilder o, int kind, int place) throws Exception {
     Entity e = switch (kind) { case 0 -> new Z(); case 1 -> new S(); case 2 -> new Q(); case 3 -> P.of();
-      case 4 -> EntityTypes.ARROW.create(arena, EntitySpawnReason.LOAD); default -> EntityTypes.TRIDENT.create(arena, EntitySpawnReason.LOAD); };
+      case 4 -> EntityTypes.ARROW.create(arena, EntitySpawnReason.LOAD); case 6 -> other.get(); default -> EntityTypes.TRIDENT.create(arena, EntitySpawnReason.LOAD); };
     double x = AT.getX() + r.nextDouble(), y = AT.getY() + place * 10, z = AT.getZ() + r.nextDouble();
     if (e instanceof P p) { Vanilla.set(p, "position", new Vec3(x, y, z)); Vanilla.set(p, "blockPosition", BlockPos.containing(x, y, z)); }
     else e.setPos(x, y, z);

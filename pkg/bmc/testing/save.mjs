@@ -162,6 +162,46 @@ const tests = {
     assert.equal(await count(t, '@e[tag=stand]'), 0); tags.splice(tags.indexOf('stand'), 1); await all(t); assert.equal((await t.stop()).code, 0)
   },
 
+  async nobody_takes_the_place_of_a_saved_mob () {
+    // New mobs of another start of the server must have other UUIDs: of two with the same one only the first stays.
+    let s = await open('save-uuids'); await s.say('gamerule spawn_mobs false')
+    const ids = async (t, tag) => {
+      const all = []
+      for (let i = 0; i < 12; i++) all.push(/\[I; [-\d, ]+\]/.exec(await t.say(`data get entity @e[tag=${tag}${i},limit=1] UUID`))?.[0])
+      return all
+    }
+    const herd = async (t, tag, x) => { for (let i = 0; i < 12; i++) assert.match(await t.say(`summon cow ${x + i}.5 -60 4.5 {Tags:["${tag}${i}"],NoAI:1b}`), /Summoned/) }
+    await s.say('forceload add 200 0 216 0'); await until_(async () => /passed/.test(await s.say('execute if loaded 212 0 4')), 9000, 'the chunk'); await sleep(200)
+    await herd(s, 'old', 200); const old = await ids(s, 'old'); assert.equal(new Set(old).size, 12)
+    await s.say('forceload remove all'); assert.equal((await s.stop()).code, 0)
+    for (let round = 1; round < 3; round++) {
+      s = await again(s); await s.say('forceload add 0 0 16 0'); await until_(async () => /passed/.test(await s.say('execute if loaded 12 0 4')), 9000, 'the chunk'); await sleep(200)
+      await herd(s, 'new' + round + '_', 0)
+      await s.say('forceload add 200 0 216 0'); await until_(async () => await ids(s, 'old').then(l => l.some(Boolean)), 9000, 'the old herd'); await sleep(300)
+      assert.deepEqual(await ids(s, 'old'), old); const fresh = await ids(s, 'new' + round + '_')
+      assert.equal(new Set([...fresh, ...old]).size, 24)
+      await s.say('forceload remove all'); assert.equal((await s.stop()).code, 0)
+    }
+  },
+  async a_chunk_that_cannot_be_read_leaves_a_report () {
+    const s = await open('save-report'); await s.say('forceload add 0 0'); await s.say('setblock 1 -50 1 gold_block')
+    assert.equal((await s.stop()).code, 0)
+    assert.ok(!fs.existsSync(path.join(s.dir, 'debug')), 'there is a report though nothing happened')
+    // The chunk's bytes are made nonsense, its length and its place stay.
+    const file = path.join(s.dir, 'world/dimensions/minecraft/overworld/region/r.0.0.mca'), bytes = fs.readFileSync(file)
+    const at = (bytes.readUInt32BE(0) >> 8) * 4096
+    assert.ok(at >= 8192, 'chunk 0 0 is not saved')
+    bytes.fill(0x55, at + 5, at + 5 + 64); fs.writeFileSync(file, bytes)
+    const t = await again(s)
+    await t.say('forceload add 0 0')
+    const reports = () => fs.existsSync(path.join(s.dir, 'debug')) ? fs.readdirSync(path.join(s.dir, 'debug')) : []
+    await until_(() => reports().length > 0, 9000, 'the report')
+    await until_(() => /Saved details to debug\/chunk-world-/.test(t.log), 3000, 'the line about it')
+    assert.match(reports()[0], /^chunk-world-\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d-server\.txt$/)
+    const text = fs.readFileSync(path.join(s.dir, 'debug', reports()[0]), 'utf8')
+    for (const part of ['---- Minecraft Chunk IO Error Report ----', 'Description: Chunk load failure', 'Level: world', 'Dimension: minecraft:overworld', 'Storage: chunk', 'Position: [0, 0]']) assert.ok(text.includes(part), part + ' is not in ' + text)
+    assert.equal((await t.stop()).code, 0)
+  },
   async an_unfinished_conversion_is_refused () {
     const s = await open('save-marker'); assert.equal((await s.stop()).code, 0)
     const mark = path.join(s.dir, 'world', 'mcstore-converting'); fs.writeFileSync(mark, '')

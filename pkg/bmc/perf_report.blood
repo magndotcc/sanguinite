@@ -1,0 +1,137 @@
+// `/perf`: ticks are timed until it is stopped or ten seconds have passed, and what was found is written to a zip in
+// `debug/profiling` (`ActiveMetricsRecorder`, `MetricsPersister`). bmc has no profiler inside a tick: the report has the
+// time of every tick and the whole of them, not the parts.
+namespace bmc
+
+const LONGEST_RECORDING_NS: u64 = 10_000_000_000
+/// Ticks whose time is kept; in a sprint there can be very many.
+const RECORDED_TICKS: u64 = 20_000
+
+pub struct Recording {
+    /// Who began one that starts with the next tick.
+    starts: Option<mcexec.Source> = .None
+    runs: Option<RunningRecording> = .None
+}
+
+struct RunningRecording {
+    by: mcexec.Source
+    since: u64
+    /// When the tick that runs began.
+    tick_began: u64
+    ticks: i32 = 0
+    times: Vec<u64> = []
+    ends: bool = false
+}
+
+fn Game.begin_recording(mut g: Game, src: mcexec.Source) -> bool {
+    if g.recording.runs is .Some(_) { return false }
+    g.recording.starts = .Some(src)
+    true
+}
+
+fn Game.end_recording(mut g: Game) -> bool {
+    let .Some(r) = std.mem.replace(mut g.recording.runs, .None) else { return false }
+    r.ends = true
+    g.recording.runs = .Some(r)
+    true
+}
+
+/// `startMetricsRecordingTick`.
+fn Game.recording_tick(mut g: Game) needs { std.sys.Clock } {
+    if g.recording.starts is .None && g.recording.runs is .None { return }
+    let now = std.sys.Clock.now()
+    if std.mem.replace(mut g.recording.starts, .None) is .Some(by) { g.recording.runs = .Some(RunningRecording { by, since: now, tick_began: now }) }
+    let .Some(r) = std.mem.replace(mut g.recording.runs, .None) else { return }
+    r.ticks += 1
+    r.tick_began = now
+    g.recording.runs = .Some(r)
+}
+
+/// `endMetricsRecordingTick`.
+fn Game.recording_ticked(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let .Some(r) = std.mem.replace(mut g.recording.runs, .None) else { return }
+    let now = std.sys.Clock.now()
+    if r.times.len() < RECORDED_TICKS { r.times.push(now - r.tick_began) }
+    if !r.ends && now <= r.since + LONGEST_RECORDING_NS {
+        g.recording.runs = .Some(r)
+        return
+    }
+    let src = r.by
+    let m = mcexec.Measured { nanos: (now - r.since).to_i64(), ticks: r.ticks }
+    g.with_engine(w, { mut c, mut g => mcexec.perf_stopped(mut g, c.state.scores, src, m) })
+    let number = g.errands.add(src, .None)
+    g.errands.unsent.push(.Report { number, name: "${g.file_time()}-${file_part(g.about.name)}-26.4.1", files: g.report_files(m, r.times) })
+}
+
+/// `FileUtil.sanitizeName`, for the world's name.
+priv fn file_part(name: str) -> str {
+    let bytes: Vec<u8> = []
+    for b in std.bytes.of_str(name) { if std.bytes.of_str("\n\r\t\0\u{C}`?*\\<>|\":./").contains(b) { bytes.push(95) } else { bytes.push(b) } }
+    std.text.from_utf8(bytes) ?? "world"
+}
+
+priv fn milliseconds(nanos: u64) -> str { std.text.fmt_f64_fixed(nanos.to_f64() / 1_000_000.0, 6) }
+
+priv fn Game.report_files(g: Game, m: mcexec.Measured, times: [u64]) -> Vec<(str, str)> {
+    let system = "---- System Report ----\nMinecraft Version: 26.4.1\nMinecraft Version ID: 26.4.1\nServer Software: bmc\nPlayer Count: ${g.players.len()}\nTicks: ${g.ticks}\n"
+    let table = "@tick,ticktime\n"
+    for i in 0..times.len() { table.push("${i + 1},${times[i]}\n") }
+    let all: u64 = 0
+    let longest: u64 = 0
+    for t in times {
+        all += t
+        if t > longest { longest = t }
+    }
+    let seconds = m.nanos.to_f64() / 1_000_000_000.0
+    let mean = if times.is_empty() { 0u64 } else { all / times.len() }
+    let profile = "---- Minecraft Profiler Results ----\n\nVersion: 26.4.1\nTime span: ${m.nanos / 1_000_000} ms\nTick span: ${m.ticks} ticks\n// This is approximately ${std.text.fmt_f64_fixed(if seconds > 0.0 { m.ticks.to_f64() / seconds } else { 0.0 }, 2)} ticks per second. It should be ${std.text.fmt_f64_fixed(g.rate.rate.to_f64(), 2)} ticks per second\n\nA tick took ${milliseconds(mean)} ms on average and ${milliseconds(longest)} ms at most.\n"
+    [("system.txt", system), ("server/metrics/ticking.csv", table), ("server/profiling.txt", profile)]
+}
+
+/// Writes the zip into `folder` under the first name that is free, and gives that name.
+fn save_report(folder: str, name: str, files: [(str, str)]) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for n in 0..1000 {
+        let file = if n == 0 { "$name.zip" } else { "$name ($n).zip" }
+        if std.sys.Fs.exists("$folder/$file")? { continue }
+        std.sys.Fs.write_atomic("$folder/$file", zipped(files))?
+        return .Some(file)
+    }
+    .None
+}
+
+/// A zip archive with the texts as they are, not compressed.
+fn zipped(files: [(str, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let index: Vec<u8> = []
+    for (name, text) in files {
+        let data = std.bytes.of_str(text)
+        let at = out.len()
+        little(mut out, 0x04034b50, 4)
+        let head: Vec<u8> = []
+        // Version 2.0, names in UTF-8, stored, the first day zip knows.
+        for (v, n) in [(20u64, 2u64), (0x800, 2), (0, 2), (0, 2), (0x21, 2), (std.hash.crc32(data).to_u64(), 4), (data.len(), 4), (data.len(), 4), (name.len(), 2), (0, 2)] { little(mut head, v, n) }
+        for b in head { out.push(b) }
+        for b in std.bytes.of_str(name) { out.push(b) }
+        for b in data { out.push(b) }
+        little(mut index, 0x02014b50, 4)
+        little(mut index, 20, 2)
+        for b in head { index.push(b) }
+        little(mut index, 0, 10)
+        little(mut index, at, 4)
+        for b in std.bytes.of_str(name) { index.push(b) }
+    }
+    let start = out.len()
+    for b in index { out.push(b) }
+    little(mut out, 0x06054b50, 4)
+    little(mut out, 0, 4)
+    little(mut out, files.len(), 2)
+    little(mut out, files.len(), 2)
+    little(mut out, index.len(), 4)
+    little(mut out, start, 4)
+    little(mut out, 0, 2)
+    out
+}
+
+/// The lowest `bytes` bytes of `v`, the lowest first.
+priv fn little(mut out: Vec<u8>, v: u64, bytes: u64) { for i in 0..bytes { out.push(if i < 8 { (v >> (8 * i) & 255).to_u8() } else { 0 }) } }

@@ -21,8 +21,8 @@ net.createServer(client => {
       let body = buf.subarray(head[1], head[1] + head[0]); buf = buf.subarray(head[1] + head[0])
       if (packed) { const [n, o] = varint(body, 0); body = n ? zlib.inflateSync(body.subarray(o)) : body.subarray(o) }
       const [id, at] = varint(body, 0)
-      if (!packed && id === 3) { packed = true; continue }
-      if (!packed || id !== Number(chunkId)) continue
+      if (!packed) { if (id === 2) packed = true; continue } // login_finished switches compression on
+      if (id !== Number(chunkId)) continue
       let c; try { c = decodeLevelChunk(body.subarray(at)) } catch { continue }
       chunks++
       if (c.heightmaps.every(h => h.data.every(v => BigInt(v) === 0n))) zero++

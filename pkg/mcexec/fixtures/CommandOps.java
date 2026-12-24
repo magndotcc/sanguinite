@@ -77,17 +77,10 @@ public final class CommandOps {
                     catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { w.println("unfit\t" + k + " " + of.identifier() + "\t" + h.key().identifier()); }
             for (var h : rig.recipes.getRecipes()) if (h.value().isSpecial()) w.println("special\t" + h.id().identifier());
             var english = net.minecraft.locale.Language.getInstance();
-            for (var r : List.of(BuiltInRegistries.ITEM, BuiltInRegistries.BLOCK, BuiltInRegistries.ENTITY_TYPE)) for (Object o : r) {
-                String key = o instanceof net.minecraft.world.item.Item i ? i.getDescriptionId() : o instanceof net.minecraft.world.level.block.Block b ? b.getDescriptionId() : ((net.minecraft.world.entity.EntityType<?>) o).getDescriptionId();
-                w.println("text\t" + key + "\t" + Watch.esc(english.getOrDefault(key)));
+            // Every text of the server's language, for what is written down as plain text.
+            try (var in = new java.io.InputStreamReader(net.minecraft.locale.Language.class.getResourceAsStream("/assets/minecraft/lang/en_us.json"), java.nio.charset.StandardCharsets.UTF_8)) {
+                for (String key : com.google.gson.JsonParser.parseReader(in).getAsJsonObject().keySet()) w.println("text\t" + key + "\t" + Watch.esc(english.getOrDefault(key)));
             }
-            List<String> more = new ArrayList<>(List.of("item.minecraft.lodestone_compass", "block.minecraft.player_head.named"));
-            for (String item : List.of("potion", "splash_potion", "lingering_potion", "tipped_arrow")) {
-                more.add("item.minecraft." + item + ".effect.empty");
-                for (var o : BuiltInRegistries.POTION) more.add("item.minecraft." + item + ".effect." + o.name());
-            }
-            for (var c : net.minecraft.world.item.DyeColor.values()) more.add("item.minecraft.shield." + c.getName());
-            for (String key : more) if (english.has(key)) w.println("text\t" + key + "\t" + Watch.esc(english.getOrDefault(key)));
             for (var t : rig.access.lookupOrThrow(Registries.TIMELINE).listElements().toList())
                 w.println("timeline\t" + rig.access.lookupOrThrow(Registries.TIMELINE).getId(t.value()) + "\t" + rig.clock(t.value().clock()) + "\t" + t.value().periodTicks().orElse(0));
         }
@@ -204,7 +197,9 @@ public final class CommandOps {
                 s = s.withCallback((ok, v) -> got[0] = (ok ? "" : "!") + v);
                 out.println("run\t" + w[1] + "\t" + level + "\t" + Watch.esc(text));
                 Watch.start();
+                WorldRig.running = true;
                 rig.commands.performPrefixedCommand(s, text);
+                WorldRig.running = false;
                 Watch.stop();
                 out.println("end\t" + got[0]);
                 return true;

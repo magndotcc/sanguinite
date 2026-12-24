@@ -18,6 +18,7 @@ public final class Uses {
     interface Group { void run() throws Exception; }
     static final Map<String, Group> GROUPS = new LinkedHashMap<>();
     static {
+        // The place in this list makes the seeds: new groups go to the end.
         GROUPS.put("throwing", Uses::throwing);
         GROUPS.put("eating", Uses::eating);
         GROUPS.put("ranged", Uses::ranged);
@@ -35,11 +36,13 @@ public final class Uses {
         GROUPS.put("digging", Digs::digging);
         GROUPS.put("frames", Clicks::frames);
         GROUPS.put("hands", Hands::hands);
-        GROUPS.put("sticks", Hands::sticks);
-        GROUPS.put("wearing", Hands::wearing);
         GROUPS.put("picking", Hands::picking);
         GROUPS.put("claims", Hands::claims);
         GROUPS.put("handticks", Hands::handticks);
+        GROUPS.put("sticks", Hands::sticks);
+        GROUPS.put("wearing", Hands::wearing);
+        GROUPS.put("fishing", Flights::fishing);
+        GROUPS.put("rockets", Flights::rockets);
     }
 
     public static void main(String[] a) throws Exception {

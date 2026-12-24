@@ -192,6 +192,19 @@ public final class Play {
             for (int i = 0; i < ticks; i++) { level.gameTime++; p.gameMode.tick(); }
         });
     }
+    /** Bobbers and rockets fly for some ticks. */
+    static void fly(ServerPlayer p, int ticks) {
+        step("fly " + p.getId() + " " + ticks, () -> {
+            for (int i = 0; i < ticks; i++) {
+                level.gameTime++;
+                for (Entity e : new ArrayList<>(level.entities)) if (!e.isRemoved() && (e instanceof net.minecraft.world.entity.projectile.FishingHook || e instanceof net.minecraft.world.entity.projectile.FireworkRocketEntity)) { e.commonTick(); e.tick(); }
+            }
+            // How moving, falling and bouncing off sound is `mcentity`'s to tell: marked, so that the replay knows.
+            String all = level.events.toString().replaceAll("(?m)^(?=[NO] minecraft:(block\\.|entity\\.generic\\.splash|entity\\.breeze\\.deflect)|Q (hit_ground|bounce|splash|step|swim) )", "- ");
+            level.events.setLength(0);
+            level.events.append(all);
+        });
+    }
     static void release(ServerPlayer p) { step("release " + p.getId(), p::releaseUsingItem); }
     static void cancel(ServerPlayer p) { step("cancel " + p.getId(), p::cancelUsingItem); }
     /** Runs a player's use of an item for some ticks: what `LivingEntity.tick` and `Player.tick` do about it. */
@@ -336,6 +349,15 @@ public final class Play {
             if (a instanceof net.minecraft.world.entity.projectile.arrow.Arrow x) last = "" + x.getColor();
             if (a instanceof net.minecraft.world.entity.projectile.arrow.ThrownTrident x) last = "" + loyalty(x) + (x.isFoil() ? "f" : "");
             out.println("A " + e.getId() + " " + a.pickup.ordinal() + " " + (a.isCritArrow() ? 1 : 0) + " " + a.getPierceLevel() + " " + hex(a.getPickupItemStackOrigin()) + " " + (w == null ? "00" : hex(w)) + " " + last);
+        }
+        if (e instanceof net.minecraft.world.entity.projectile.FishingHook h) {
+            var c = net.minecraft.world.entity.projectile.FishingHook.class;
+            @SuppressWarnings("unchecked") var holds = (net.minecraft.network.syncher.EntityDataAccessor<Integer>) RigLevel.get(c, "DATA_HOOKED_ENTITY", null);
+            StringBuilder s = new StringBuilder("B " + e.getId());
+            for (String f : new String[] {"life", "nibble", "timeUntilLured", "timeUntilHooked"}) s.append(' ').append(RigLevel.get(c, f, h));
+            s.append(' ').append(Rig.f((float) RigLevel.get(c, "fishAngle", h))).append(' ').append(((Enum<?>) RigLevel.get(c, "currentState", h)).ordinal()).append(' ').append(h.getEntityData().get(holds));
+            for (String f : new String[] {"openWater", "outOfWaterTime", "biting", "luck", "lureSpeed"}) s.append(' ').append(RigLevel.get(c, f, h));
+            out.println(s);
         }
         if (e instanceof net.minecraft.world.entity.projectile.FireworkRocketEntity r) {
             var c = net.minecraft.world.entity.projectile.FireworkRocketEntity.class;

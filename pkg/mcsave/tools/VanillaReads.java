@@ -5,8 +5,11 @@ import java.io.DataInputStream;
 import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.*;
 import net.minecraft.resources.*;
+import net.minecraft.util.datafix.*;
+import net.minecraft.world.entity.ai.village.poi.*;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.storage.*;
@@ -54,6 +57,64 @@ final class VanillaReads {
 
     static String cut(Tag t) { String s = String.valueOf(t); return s.length() > 300 ? s.substring(0, 300) : s; }
 
+    /** The points of interest as the game's own storage reads them from this folder, then writes them to its own. */
+    static final class Poi implements AutoCloseable {
+        final Path to = Files.createTempDirectory(Path.of(System.getProperty("user.home"), ".cache/bmc-ws/mcsave-reads"), "poi");
+        final SimpleRegionStorage ours, theirs;
+        final SectionStorage<PoiSection, PoiSection.Packed> in, out;
+        final RegistryAccess access;
+        final LevelHeightAccessor height;
+
+        Poi(Path folder, RegistryAccess access, LevelHeightAccessor height) throws Exception {
+            this.access = access;
+            this.height = height;
+            var info = new RegionStorageInfo("w", Level.OVERWORLD, "poi");
+            ours = new SimpleRegionStorage(info, folder, DataFixers.getDataFixer(), false, DataFixTypes.POI_CHUNK);
+            theirs = new SimpleRegionStorage(info, to, DataFixers.getDataFixer(), false, DataFixTypes.POI_CHUNK);
+            in = storage(ours);
+            out = storage(theirs);
+        }
+
+        SectionStorage<PoiSection, PoiSection.Packed> storage(SimpleRegionStorage regions) {
+            return new SectionStorage<>(regions, PoiSection.Packed.CODEC, PoiSection::pack, PoiSection.Packed::unpack, PoiSection::new, access, ERRORS, height);
+        }
+
+        static Object call(Object on, String name, Class<?>[] types, Object... args) throws Exception {
+            var m = SectionStorage.class.getDeclaredMethod(name, types);
+            m.setAccessible(true);
+            return m.invoke(on, args);
+        }
+
+        /** Vanilla's storage loads our chunk by itself, and what it would write is what we wrote. Gives how many places it has. */
+        int same(String at, int x, int z, CompoundTag tag) throws Exception {
+            ChunkPos pos = new ChunkPos(x, z);
+            int records = 0;
+            for (int y = height.getMinSectionY(); y <= height.getMaxSectionY(); y++) {
+                var section = (Optional<?>) call(in, "getOrLoad", new Class<?>[] {long.class}, SectionPos.of(pos, y).asLong());
+                if (section.isPresent()) records += (int) ((PoiSection) section.get()).getRecords(t -> true, PoiManager.Occupancy.ANY).count();
+            }
+            var ops = access.createSerializationContext(NbtOps.INSTANCE);
+            Tag back = (Tag) ((com.mojang.serialization.Dynamic<?>) call(in, "writeChunk", new Class<?>[] {ChunkPos.class, com.mojang.serialization.DynamicOps.class}, pos, ops)).getValue();
+            if (!back.equals(tag)) bad(at + " " + x + " " + z + ": POI read and written by vanilla: " + first(tag, (CompoundTag) back));
+            // Through a region file of vanilla's own, too.
+            theirs.write(pos, (CompoundTag) back).join();
+            if (!theirs.read(pos).join().map(tag::equals).orElse(false)) bad(at + " " + x + " " + z + ": POI from vanilla's own file");
+            return records;
+        }
+
+        public void close() throws Exception {
+            in.close();
+            out.close();
+            try (var all = Files.walk(to)) { for (Path p : all.sorted(Comparator.reverseOrder()).toList()) Files.delete(p); }
+        }
+    }
+
+    static final ChunkIOErrorReporter ERRORS = new ChunkIOErrorReporter() {
+        public void reportChunkLoadFailure(Throwable t, RegionStorageInfo info, ChunkPos pos) { bad("load of " + pos + ": " + t); }
+        public void reportChunkSaveFailure(Throwable t, RegionStorageInfo info, ChunkPos pos) { bad("save of " + pos + ": " + t); }
+        public void reportMisplacedChunk(ChunkPos a, ChunkPos b, RegionStorageInfo info) { bad("misplaced " + a + " " + b); }
+    };
+
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
@@ -61,7 +122,7 @@ final class VanillaReads {
         NOW = net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version();
         PalettedContainerFactory containers = PalettedContainerFactory.create(access);
         Path keep = Path.of(args[0]);
-        int same = 0, parsed = 0, entities = 0, nbt = 0;
+        int same = 0, parsed = 0, entities = 0, poi = 0, places = 0, nbt = 0;
         Map<String, Integer> statuses = new TreeMap<>();
         for (Path file : files(keep, ".mca")) {
             String at = keep.relativize(file).toString();
@@ -70,11 +131,17 @@ final class VanillaReads {
             String[] n = file.getFileName().toString().split("\\.");
             int rx = Integer.parseInt(n[1]), rz = Integer.parseInt(n[2]);
             Path from = at.startsWith("round-") ? keep.resolve(at.replaceFirst("/b/", "/a/")) : null;
-            try (RegionFile ours = open(file); RegionFile theirs = from == null ? null : open(from)) {
+            boolean points = file.getParent().endsWith("poi");
+            try (RegionFile ours = open(file); RegionFile theirs = from == null ? null : open(from); Poi storage = points ? new Poi(file.getParent(), access, heights(file)) : null) {
                 for (int z = rz * 32; z < rz * 32 + 32; z++) for (int x = rx * 32; x < rx * 32 + 32; x++) {
                     CompoundTag tag = read(ours, x, z);
                     if (tag == null) continue;
                     if (tag.getIntOr("DataVersion", 0) != NOW) bad(at + " " + x + " " + z + ": another version");
+                    if (points) {
+                        places += storage.same(at, x, z, tag);
+                        poi++;
+                        continue;
+                    }
                     if (!chunks) {
                         if (at.contains("/entities/")) {
                             ChunkPos pos = tag.read("Position", ChunkPos.CODEC).orElseThrow();
@@ -102,8 +169,8 @@ final class VanillaReads {
             if (tag.isEmpty()) bad(file + " is empty");
             nbt++;
         }
-        String line = same + " chunks are vanilla's own again, " + parsed + " are the same after vanilla read and wrote them " + statuses + ", " + entities + " chunks of entities or POI, " + nbt + " other files, " + bad + " bad";
+        String line = same + " chunks are vanilla's own again, " + parsed + " are the same after vanilla read and wrote them " + statuses + ", " + entities + " chunks of entities, " + poi + " chunks of POI with " + places + " places, " + nbt + " other files, " + bad + " bad";
         Files.writeString(Path.of(args[1]), line + "\n");
-        System.exit(bad == 0 && parsed > 0 ? 0 : 1);
+        System.exit(bad == 0 && parsed > 0 && entities > 0 && places > 0 ? 0 : 1);
     }
 }

@@ -81,6 +81,8 @@ public class UseLevel extends RigLevel {
         @Override public net.minecraft.world.level.storage.loot.LootTable getLootTable(net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable> id) {
             log("X " + id.identifier().getPath());
             var table = net.minecraft.world.level.storage.loot.LootTable.lootTable();
+            // A fish and something that is none, and what the bobber says about the water and its luck.
+            if (id.identifier().getPath().equals("gameplay/fishing")) return new net.minecraft.world.level.storage.loot.LootTable.Builder().withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(net.minecraft.world.item.Items.COD))).withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(net.minecraft.world.item.Items.BRICK))).build();
             // What blocks drop is their own package's: only that they do is written down.
             for (int n = 0; n < (id.identifier().getPath().startsWith("blocks/") ? 0 : 2); n++) table.withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(net.minecraft.world.item.Items.BRICK)));
             return table.build();

@@ -10,6 +10,9 @@ which may come from another build.
 """
 import argparse, bisect, collections, re, subprocess
 
+# Kept fast as a whole: making terrain spreads over so many small functions that building the rest of these packages small cost it 2 %.
+WHOLE = "mcchunk mcfeat mcgen mcphys mcticket mcwire mcworld".split()
+
 p = argparse.ArgumentParser()
 p.add_argument("program"); p.add_argument("samples", nargs="+"); p.add_argument("--share", type=float, default=99); p.add_argument("--with", dest="old")
 p.add_argument("--check"); p.add_argument("--slack", type=float, default=2)
@@ -46,7 +49,7 @@ if a.check:
     known, bad = {l.partition("#")[0].strip() for l in open(a.check)}, False
     for i, took in enumerate(runs + ([brief] if brief else [])):
         all_ = sum(took.values())
-        out = [(100 * n / all_, name) for name, n in took.most_common() if name and name not in known]
+        out = [(100 * n / all_, name) for name, n in took.most_common() if name and name not in known and name.split(".")[0] + ".*" not in known]
         share = sum(n for n, _ in out); bad |= share > a.slack
         print("run %d: %.1f %% outside the list%s" % (i + 1, share, "".join("\n  %5.2f  %s" % x for x in out[:8]) if share > a.slack else ""))
     raise SystemExit("hot.txt is out of date: run tools/size/profile" if bad else 0)
@@ -66,3 +69,5 @@ print("# The functions a running server spends its time in, made by tools/size/h
 print("# Together 99 % of it (more made nothing faster). After each: the largest share of the time it took in one of the measured runs, in per cent.")
 for name in sorted(hot):
     print("%s # %.2f" % (name, hot[name]))
+for name in WHOLE:
+    print("%s.*" % name)

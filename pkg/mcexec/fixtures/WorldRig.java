@@ -27,6 +27,9 @@ public final class WorldRig {
     static BoundingBox box;
     static boolean pieces;
     static int traces;
+    // Whether a command is still running: its trace is written to the file only when it ends.
+    static boolean running;
+    static final java.util.Set<String> ended = new java.util.HashSet<>();
 
     static int near(int n) { return draw.nextInt(2 * n + 1) - n; }
     static String name(Holder<?> h) { return h.unwrapKey().map(k -> k.identifier().toString()).orElse("-"); }
@@ -134,6 +137,7 @@ public final class WorldRig {
         repository = new PackRepository(put -> packs.forEach(put));
         profiling = metrics = false;
         traces = 0;
+        ended.clear();
     }
     static void state(java.util.function.BiConsumer<String, String> put) {
         if (!open) return;
@@ -150,7 +154,9 @@ public final class WorldRig {
         }
         var traced = rig.files.resolve("debug").toFile().listFiles();
         if (traced != null) for (var f : traced) {
-            try { if (f.length() > 0) put.accept("t\t" + f.getName(), Watch.esc(java.nio.file.Files.readString(f.toPath()))); }
+            if (!running) ended.add(f.getName());
+            if (!ended.contains(f.getName())) continue;
+            try { put.accept("t\t" + f.getName(), Watch.esc(java.nio.file.Files.readString(f.toPath()))); }
             catch (java.io.IOException e) { throw new IllegalStateException(e); }
         }
         for (var e : rig.all) if (e instanceof net.minecraft.world.entity.Avatar a)

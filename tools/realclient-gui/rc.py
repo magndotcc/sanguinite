@@ -125,7 +125,7 @@ def client():
         with open(opts, "w") as f:
             f.write("renderDistance:8\nsimulationDistance:6\nmaxFps:30\nenableVsync:false\nonboardAccessibility:false\n"
                     "skipMultiplayerWarning:true\njoinedFirstServer:true\ntutorialStep:none\npauseOnLostFocus:false\n"
-                    "narrator:0\nguiScale:2\nsoundCategory_master:0.0\nallowServerListing:false\nrealmsNotifications:false\n")
+                    "narrator:0\nguiScale:2\nsoundCategory_master:0.0\nallowServerListing:true\nrealmsNotifications:false\n")
     L = json.load(open(f"{MC}/launch.json"))
     nat = f"{D}/natives"
     for d in ("java", "jna", "lwjgl", "netty"):

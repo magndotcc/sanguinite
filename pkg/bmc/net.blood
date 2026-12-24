@@ -8,6 +8,10 @@ pub const MAX_CONNECTIONS: u64 = 4096
 /// Connections one address may hold.
 pub const MAX_CONNECTIONS_PER_IP: u64 = 1024
 
+/// Received bytes that all connections together may hold undecoded, and unsent ones. Beyond that whoever holds most goes.
+const MAX_HELD_IN: u64 = 134_217_728
+const MAX_HELD_OUT: u64 = 536_870_912
+
 const READ_CHUNK: u64 = 65_536
 const ACCEPTS_PER_PASS: u64 = 64
 /// How often timeouts and keep-alives are looked at.
@@ -75,6 +79,10 @@ pub struct Net {
     pub verify: str
     /// Whether logins may be looked up. As in authlib, they wait until the discovery document was asked for once, got or not.
     pub asks: bool
+    held_in: u64
+    held_out: u64
+    /// Where `resume_stalled` starts, so that everybody is first at times.
+    turn: u64
     any_stalled: bool
     stopping: bool
     /// The poll queue has a signal to read.
@@ -106,6 +114,9 @@ pub fn Net.new(move ctx: Ctx, move poll: std.sys.Poller, listener: i32, move rem
         asking: [],
         verify: "",
         asks: true,
+        held_in: 0,
+        held_out: 0,
+        turn: 0,
         any_stalled: false,
         stopping: false,
         signalled: false,
@@ -205,6 +216,7 @@ priv fn Net.count_room(mut n: Net, w: Wires) {
         let late = std.mem.take(mut n.late_events)
         for ev in move late { n.tell_tick(w, move ev) }
     }
+    n.ctx.unpack_room = UNPACK_PER_PASS
     let used = w.events.len()
     n.ctx.play_room = if n.late_events.is_empty() && used < EVENT_QUEUE { EVENT_QUEUE - used } else { 0 }
 }
@@ -240,7 +252,9 @@ priv fn Net.accept_some(mut n: Net) needs { std.sys.Net, std.sys.Poll, std.os.Li
     }
 }
 
-priv fn Net.admit(mut n: Net, raw: i32, ip: str) needs { std.sys.Net } {
+priv fn Net.admit(mut n: Net, raw: i32, ip: str) needs { std.sys.Net, std.sys.Poll } {
+    // Full of connections that say nothing, the server still lets players in: the oldest that never logged in makes room.
+    if n.conns.len() >= MAX_CONNECTIONS { n.drop_idler() }
     let held = n.per_ip.get_cloned_str(ip) ?? 0
     if n.conns.len() >= MAX_CONNECTIONS || held >= MAX_CONNECTIONS_PER_IP {
         sock_close(raw)
@@ -252,6 +266,45 @@ priv fn Net.admit(mut n: Net, raw: i32, ip: str) needs { std.sys.Net } {
     n.index.insert(id, n.conns.len())
     n.conns.push(Conn.new(id, raw, ip, n.ctx.now_ms))
     n.touch(n.conns.len() - 1)
+}
+
+/// Drops the connection that has been in the handshake or the status exchange longest, if there is one.
+priv fn Net.drop_idler(mut n: Net) needs { std.sys.Net, std.sys.Poll } {
+    let oldest: Option<u64> = .None
+    let id = u64.MAX
+    for i in 0..n.conns.len() {
+        if n.conns[i].state is .Handshake | .Status && n.conns[i].id < id {
+            id = n.conns[i].id
+            oldest = .Some(i)
+        }
+    }
+    if oldest is .Some(i) { n.drop_conn(i, id) }
+}
+
+/// Counts what connection `i` holds, and when all hold too much, loses the one that holds most.
+priv fn Net.count_held(mut n: Net, i: u64) {
+    let (got, unsent) = (n.conns[i].dec.buffered(), n.conns[i].out.len())
+    n.held_in = n.held_in - n.conns[i].held_in + got
+    n.held_out = n.held_out - n.conns[i].held_out + unsent
+    n.conns[i].held_in = got
+    n.conns[i].held_out = unsent
+    let (much_in, much_out) = (n.held_in > MAX_HELD_IN, n.held_out > MAX_HELD_OUT)
+    if !much_in && !much_out { return }
+    let (worst, most) = (i, 0u64)
+    for k in 0..n.conns.len() {
+        let has = if much_in { n.conns[k].held_in } else { n.conns[k].held_out }
+        if has > most {
+            worst = k
+            most = has
+        }
+    }
+    n.held_in -= n.conns[worst].held_in
+    n.held_out -= n.conns[worst].held_out
+    n.conns[worst].held_in = 0
+    n.conns[worst].held_out = 0
+    n.conns[worst].dec.forget()
+    n.conns[worst].lose("disconnect.overflow")
+    n.touch(worst)
 }
 
 /// Lists a connection to be flushed when the pass ends.
@@ -360,11 +413,8 @@ priv fn Net.take_commands(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Pol
         let .Ok(boxed) = w.commands.try_recv() else { return }
         let cmd = boxed.take()
         match move cmd {
-            .Batch { conn, packets } => if n.find(conn) is .Some(i) {
-                n.send_batch(i, packets)
-                n.touch(i)
-                w.give_buffer(packets)
-            },
+            .Batch { conn, packets } => n.take_batch(w, conn, packets),
+            .Batches { all } => { for (conn, packets) in move all { n.take_batch(w, conn, packets) } },
             .Broadcast { targets, id, body } => {
                 n.frame_shared(id, body)
                 let frame = std.mem.take(mut n.scratch)
@@ -392,13 +442,25 @@ priv fn Net.take_commands(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Pol
                 n.ctx.ready = true
             },
             .Stop => n.stopping = true,
-            .RconReply { client, request, text } => n.remote.reply(w, mut n.poll, client, request, text),
+            .RconReply { client, request, text } => {
+                let asked = n.remote.reply(w, mut n.poll, client, request, text)
+                for ev in move asked { n.tell_tick(w, ev) }
+            },
             .Kick { conn, message } => if n.find(conn) is .Some(i) {
                 n.conns[i].disconnect(mut n.ctx.enc, message)
                 n.touch(i)
             },
         }
     }
+}
+
+/// Sends what the tick has for one connection, if it is still there, and gives the buffer back.
+priv fn Net.take_batch(mut n: Net, w: Wires, conn: u64, move packets: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mccrypt.AesNative } {
+    if n.find(conn) is .Some(i) {
+        n.send_batch(i, packets)
+        n.touch(i)
+    }
+    w.give_buffer(packets)
 }
 
 priv fn Net.send_batch(mut n: Net, i: u64, packets: std.bytes.Bytes) needs { mccrypt.AesNative } {
@@ -456,7 +518,10 @@ priv fn Net.take_answers(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sy
 /// Goes on with the packets of players the tick had no room for.
 priv fn Net.resume_stalled(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sys.Random, std.sys.Clock } {
     n.any_stalled = false
-    for i in 0..n.conns.len() {
+    n.turn += 1
+    let all = n.conns.len()
+    for k in 0..all {
+        let i = (n.turn + k) % all
         if !n.conns[i].stalled { continue }
         n.conns[i].read_ms = n.ctx.now_ms
         n.conns[i].pump(mut n.ctx)
@@ -489,6 +554,8 @@ priv fn Net.settle_all(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Poll, 
 priv fn Net.settle(mut n: Net, w: Wires, i: u64, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     n.conns[i].dirty = false
     n.conns[i].flush()
+    if n.conns[i].closing { n.conns[i].dec.forget() }
+    n.count_held(i)
     if n.conns[i].closing {
         if n.conns[i].drop_ms == 0 {
             n.conns[i].drop_ms = n.ctx.now_ms + DRAIN_MS
@@ -549,6 +616,8 @@ priv fn Net.drop_conn(mut n: Net, i: u64, id: u64) needs { std.sys.Net, std.sys.
     } else {
         let _ = n.per_ip.remove(n.conns[i].ip)
     }
+    n.held_in -= n.conns[i].held_in
+    n.held_out -= n.conns[i].held_out
     let _ = n.index.remove(id)
     if n.lookups.len() > 0 { n.lookups.retain({ l => l.job.conn != id }) }
     let _ = n.conns.swap_remove(i) catch { std.NotFound => return }

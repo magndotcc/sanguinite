@@ -118,7 +118,7 @@ def melee(wanted=12):
     t.clean("creative")
     for a in ("-40 150 -40 0 150 59", "1 150 -40 59 150 59"):
         t.con(f"fill {a} grass_block", 0.05)
-    for c in ("difficulty hard", "gamerule spawn_monsters true", "gamerule immediate_respawn true", "gamerule respawn_radius 0", "setworldspawn 8 151 8", "time set 14000"):
+    for c in ("difficulty hard", "gamerule spawn_monsters true", "gamerule mob_griefing false", "gamerule immediate_respawn true", "gamerule respawn_radius 0", "setworldspawn 8 151 8", "time set 14000"):
         t.con(c, 0.05)
     t.give("iron_sword")
     for _ in range(6):
@@ -132,7 +132,9 @@ def melee(wanted=12):
     begin = t.poll()
     t.con(f"gamemode survival {t.N}")
     end, shots = time.time() + 70, 0
-    hits = lambda: [f for f in t.since(begin, "hurt") if f["id"] == t.me() and f.get("by") == "mob_attack"]
+    # The server may give the player a new number at a respawn; every life that ended tells its own.
+    mine = lambda: {t.me()} | {f["who"] for f in t.since(0, "died")}
+    hits = lambda: [f for f in t.since(begin, "hurt") if f["id"] in mine() and f.get("by") == "mob_attack"]
     swings = lambda: [f for f in t.since(begin, "swing") if f.get("type") != "player"]
     deaths = lambda: len(t.since(begin, "died"))
     while time.time() < end and not t.since(begin, "left") and not (len(hits()) >= wanted and deaths() >= 2 and any(f.get("holds") for f in swings())):
@@ -150,7 +152,10 @@ def melee(wanted=12):
     wrong = [f for f in t.since(begin, "animate") if f["action"] == 0 and f.get("type") != "player"]
     t.check("no mob is told to wake up", not wrong, wrong[:2])
     print(f"        {len(hits())} hits, {lives} deaths, swings {dict(kinds)}, packets {sorted({f['rest'] for f in swings()})}")
-    for c in ("gamerule spawn_monsters false", "gamerule immediate_respawn false", "difficulty normal", "time set noon"):
+    for c in ("gamerule spawn_monsters false", "gamerule mob_griefing true", "difficulty peaceful", "time set noon"):
+        t.con(c, 0.05)
+    time.sleep(2)  # the monsters go, and who is dead comes back
+    for c in ("gamerule immediate_respawn false", "difficulty normal"):
         t.con(c, 0.05)
 
 
@@ -160,7 +165,7 @@ def roam(seconds=60):
     t.con(f"gamemode creative {t.N}")
     t.tp(*MEADOW, 180, 0, settle=6)
     t.play("shot 45-roam-begin")
-    begin, end, yaw = t.poll(), time.time() + seconds, 180
+    begin, end, yaw, lifted = t.poll(), time.time() + seconds, 180, 0
     path, lost, late = [(MEADOW[0], MEADOW[2])], 0, []
     while time.time() < end and not t.since(begin, "left"):
         t.play("down w; wait 0.1; down ctrl space; wait 2.5; up w ctrl space")
@@ -175,15 +180,18 @@ def roam(seconds=60):
         if math.dist(path[-1], (p["x"], p["z"])) < 4:  # a tree or a wall: turn
             yaw, lost = (yaw + 65) % 360, lost + 1
             t.play("look 65 0")
+            if lost % 3 == 0:  # in a cave or a pit: up to the surface
+                t.con(f"execute at {t.N} positioned over motion_blocking run tp {t.N} ~ ~2 ~", 0.05)
+                lifted += 1
         path.append((p["x"], p["z"]))
     t.play("wait 1; shot 46-roam-end")
     way = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
     seen = {(int(x) >> 4, int(z) >> 4) for x, z in path}
-    pulled = len(t.since(begin, "put"))
+    pulled = len(t.since(begin, "put")) - lifted
     t.check("the client stays connected", not t.since(begin, "left"))
     t.check("got far", way > 150, f"{way:.0f} blocks in {seconds} s, turned {lost} times")
     t.check("chunks ahead are there in time", not late, f"{len(late)} times not: {late[:4]}")
-    t.check("never pulled back", not pulled, f"{pulled} times")
+    t.check("never pulled back", pulled <= 0, f"{pulled} times")
     p = t.last("at")
     t.told("server agrees where", f"entity @a[name={t.N},x={p['x']},y={p['y']},z={p['z']},distance=..0.5]")
     print(f"        {way:.0f} blocks through {len(seen)}+ chunks, turned {lost} times")

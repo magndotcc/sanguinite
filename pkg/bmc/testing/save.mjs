@@ -1,8 +1,12 @@
 // The world's folder: what a restart, a kill and a full stop leave of it, and which folders are refused.
 import assert from 'assert/strict'
-import { execFileSync } from 'child_process'
+import { execFile, execFileSync } from 'child_process'
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
+import { fileURLToPath } from 'url'
+import { promisify } from 'util'
+import * as P from '../../../tools/bot/lib/packets.mjs'
 import { ROOT, Server, freePort, sleep } from './server.mjs'
 import { join, reason, runTests, until_ } from './client.mjs'
 import { Rcon } from './rcon.mjs'
@@ -48,6 +52,25 @@ const stands = async (s, name, x, z) => {
   const at = /\[(-?[\d.]+)d, (-?[\d.]+)d, (-?[\d.]+)d\]/.exec(await s.say(`data get entity ${name} Pos`))
   if (at) { assert.ok(Math.abs(at[1] - x) < 1 && Math.abs(at[3] - z) < 1, `${name} is at ${at[0]}`); return }
   await is(s, 0, -61, 0, 'grass_block')
+}
+
+/** The id an offline server gives a name. */
+function offlineId (name) {
+  const h = crypto.createHash('md5').update('OfflinePlayer:' + name).digest(); h[6] = h[6] & 15 | 48; h[8] = h[8] & 63 | 128
+  return h.toString('hex').replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')
+}
+/** Who of an admin (3), a game master (2) and a guest is warned when everything is saved, and how often the log says it. */
+async function warned (name) {
+  const ops = [['Ada', 3], ['Gus', 2]].map(([name, level]) => ({ uuid: offlineId(name), name, level, bypassesPlayerLimit: false }))
+  const s = await open(name, { files: { 'ops.json': JSON.stringify(ops) } })
+  const all = []; for (const n of ['Ada', 'Gus', 'Zoe']) all.push(await player(s, n))
+  const count = () => all.map(b => b.packets.filter(p => p.state === 'play' && p.name === 'low_disk_space_warning').length).join(' ')
+  const before = count()
+  await s.say('save-all'); await sleep(700); const one = count()
+  await s.say('save-all flush'); await sleep(700); const two = count()
+  const said = s.log.match(/WARN\]: Low disk space! Might not be able to save the world\./g)?.length ?? 0
+  await s.stop()
+  return [before, one, two, said]
 }
 
 const tests = {
@@ -151,6 +174,40 @@ const tests = {
     assert.equal(s.code, undefined); assert.equal((await s.stop()).code, 0)
   },
 
+  async an_ender_chest_is_saved_with_its_player () {
+    for (const [name, end] of [['save-ender', 'stop'], ['save-ender-kill', 'kill']]) {
+      const s = await open(name, { props: { gamemode: 'creative' } })
+      const b = await player(s, 'Rita')
+      await s.say('forceload add 0 0'); await s.say('tp Rita 8.5 -60 8.5'); await s.say('setblock 8 -60 10 ender_chest'); await s.say('clear Rita')
+      await s.say('give Rita diamond 7'); await s.say('give Rita emerald 9'); await sleep(300)
+      const click = (slot, how) => { b.send('play', 'container_click', P.containerClick(menu.payload[0], 0, slot, 0, how)); b.send('play', 'client_tick_end') }
+      const mark = b.mark()
+      b.send('play', 'use_item_on', P.useItemOn(0, { x: 8, y: -60, z: 10 }, 1, 0.5, 0.5, 0.5, false, false, b.nextSequence()))
+      const menu = await b.waitFor(p => p.name === 'open_screen', 3000, mark)
+      // The diamonds go from the hotbar into its first free cell, the emeralds are carried to the sixth.
+      click(54, 1); click(55, 0); click(5, 0)
+      await until_(async () => /diamond[^]*emerald|emerald[^]*diamond/.test(await s.say('data get entity Rita EnderItems')), 3000, 'both in the ender chest')
+      const items = await s.say('data get entity Rita EnderItems'); assert.match(items, /Slot: 0b/); assert.match(items, /Slot: 5b/)
+      if (end === 'stop') assert.equal((await s.stop()).code, 0); else { await s.say('save-all flush'); await s.stop('SIGKILL') }
+      const t = await again(s); const c = await player(t, 'Rita')
+      assert.equal(await t.say('data get entity Rita EnderItems'), items)
+      assert.doesNotMatch(await t.say('data get entity Rita Inventory'), /diamond|emerald/)
+      const from = c.mark()
+      c.send('play', 'use_item_on', P.useItemOn(0, { x: 8, y: -60, z: 10 }, 1, 0.5, 0.5, 0.5, false, false, c.nextSequence()))
+      const seen = (await c.waitFor(p => p.name === 'container_set_content' && p.decoded?.containerId > 0, 3000, from)).decoded.slots
+      assert.deepEqual([seen[0].count, seen[5].count, seen.filter(x => x.count > 0).length], [7, 9, 2])
+      assert.equal((await t.stop()).code, 0)
+    }
+  },
+
+  async admins_are_told_of_a_full_disk () {
+    // With room there's nothing to say. A disk of 60 MB has never enough: a memory disk in a namespace of its own.
+    assert.deepEqual(await warned('save-room'), ['0 0 0', '0 0 0', '0 0 0', 0])
+    const dir = path.join(path.dirname(new Server('save-full').dir), 'save-full-disk'); fs.mkdirSync(dir, { recursive: true })
+    const { stdout } = await promisify(execFile)('unshare', ['-rm', 'sh', '-c', 'mount -t tmpfs -o size=60m none "$0" && BMC_SCRATCH="$0" BMC_WARNED=1 exec node "$1"', dir, fileURLToPath(import.meta.url)])
+    assert.deepEqual(JSON.parse(stdout), ['0 0 0', '1 0 0', '2 0 0', 2])
+  },
+
   async save_off_keeps_the_disk_still () {
     const s = await open('save-off'); await s.say('forceload add 0 0')
     assert.match(await s.say('save-off'), /disabled/i); assert.match(await s.say('save-off'), /already/)
@@ -160,4 +217,5 @@ const tests = {
     const t = await again(s); await t.say('forceload add 0 0'); await sleep(300); await is(t, 1, -50, 1, 'gold_block'); assert.equal((await t.stop()).code, 0)
   }
 }
+if (process.env.BMC_WARNED) { console.log(JSON.stringify(await warned('save-full'))); process.exit(0) }
 await runTests(tests, { limit: 60000 })

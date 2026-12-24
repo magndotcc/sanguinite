@@ -5,6 +5,7 @@
 # Runs on one of the rented machines in ~/.cache/bmc-ws/hosts, never here by itself.
 #   BMC_HOST=local     run here; or test-1, kept quiet for measurements (always the same one for timings you compare)
 #   BMC_TIMEOUT=SECS   limit per blood command (default 60)
+#   BMC_PUBLISH=no     never publish what passes; for deliberately broken copies that show a test can fail
 # Dependencies come from their last version that passed `check`, not from files somebody is editing.
 #   BMC_LIVE="a b"     take these dependencies as they are now
 # $BMC_FIXTURES and $BMC_GOLDENS are set to ~/.cache/bmc-ref/{fixtures,goldens} unless you set them.
@@ -56,6 +57,7 @@ fi
 # Keep this version for the packages that depend on it.
 # Of bmc, where everybody works in a copy, only what is in the real pkg/bmc.
 keep() {
+  [ "${BMC_PUBLISH:-}" != no ] || { echo "(not published: BMC_PUBLISH=no)" >&2; return 0; }
   if [ "$name" = bmc ] && ! diff -rq -x .blood "$ws/pkg/bmc" "$HOME/.t3/projects/bmc/pkg/bmc" > /dev/null; then
     echo "(not published: this is not what pkg/bmc holds)" >&2; return 0
   fi
@@ -78,7 +80,7 @@ hosts=$HOME/.cache/bmc-ws/hosts
 use_host() { # NAME ADDRESS USER ALIAS KIND: sets host, addr, ssh_cmd, kind
   host=$1; kind=$5; addr=$2
   if [ "$2" = "@$1" ]; then addr=$(tailscale ip -4 "$1" 2>/dev/null | head -1); [ -n "$addr" ] || return 1; fi
-  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=15 -o HostKeyAlias=$4 -o ServerAliveInterval=5 -o ServerAliveCountMax=6 -o ControlPath=none"
+  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=15 -o HostKeyAlias=$4 -o ServerAliveInterval=10 -o ServerAliveCountMax=15 -o ControlPath=none"
   case "$kind $4" in
     "vm vm-"*) ssh_cmd="$ssh_cmd -i $HOME/.config/vm/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/vm/known_hosts";;
     vm*) ssh_cmd="$ssh_cmd -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes";;
@@ -87,6 +89,12 @@ use_host() { # NAME ADDRESS USER ALIAS KIND: sets host, addr, ssh_cmd, kind
   copy_cmd=$ssh_cmd
   addr="$3@$addr"
 }
+# Started under the merge lock? Then others wait for this run: it gets a place at once (see tools/slot).
+unset BMC_MERGING; up=$PPID; calm=19
+while [ "${up:-0}" -gt 1 ]; do
+  if ls -l "/proc/$up/fd" 2>/dev/null | grep -q '/bmc-merge\.lock$'; then export BMC_MERGING=1; calm=5; break; fi
+  up=$(awk '/^PPid:/{print $2}' "/proc/$up/status" 2>/dev/null || true)
+done
 pick_host() {
   [ -f "$hosts" ] || return 1
   # features.jsonl is not copied to the VMs, so a test that reads it must not run there.
@@ -96,7 +104,11 @@ pick_host() {
     case "$h_name" in ''|'#'*) continue;; esac
     if [ "${BMC_HOST:-auto}" != auto ] && [ "$BMC_HOST" != "$h_name" ]; then continue; fi
     # Set aside for measurements (named) or for tools/build (build): used only when BMC_HOST names it.
-    if [ -n "$h_only" ] && [ "${BMC_HOST:-auto}" != "$h_name" ]; then continue; fi
+    if [ -n "$h_only" ] && [ "${BMC_HOST:-auto}" != "$h_name" ]; then
+      # The quiet machine takes one test of the whole server at a time while nobody measures: it holds the measuring lock itself.
+      [ "$h_only" = quiet ] && [ "$name ${verb:-}" = "bmc test" ] && [ -z "${BENCH_LOCKED:-}" ] || continue
+      exec 6>> "$HOME/.cache/bmc-ws/bench.lock"; flock -n 6 || { exec 6>&-; continue; }
+    fi
     if [ "$h_kind" = vm ] && [ $novm = 1 ]; then continue; fi
     case " ${avoid:-} " in *" $h_name "*) continue;; esac # its test data is still on the way
     if ! use_host "$h_name" "$h_addr" "$h_user" "$h_alias" "$h_kind" ||
@@ -105,8 +117,12 @@ pick_host() {
     fi
     busy=$(cat "$ws/.busy")
     score=$(echo "$busy" | awk -v w="$([ "$h_name" = "$last" ] && echo 30 || echo 0)" '{ printf "%d", 100 * $1 / $2 - w + r + ($3 < 4000 ? 1000 : 0) + ($4 < 3000 ? 2000 : 0) }' r="$((RANDOM % 25))")
+    # Only the large machine has places to spare for merges.
+    if [ -n "${BMC_MERGING:-}" ] && [ "$h_name" = test-big ]; then score=$((score - 500)); fi
     if [ "$score" -lt "$best_score" ]; then best_score=$score; best="$h_name $h_addr $h_user $h_alias $h_kind"; fi
   done < "$hosts"
+  # A lock taken for a machine that was not chosen goes back.
+  case "$best" in test-1\ *) ;; *) exec 6>&-;; esac
   [ -n "$best" ] || return 1
   use_host $best
 }
@@ -140,7 +156,7 @@ remote() {
       ( flock -n 9 || exit 0
         for d in $fix ${BMC_GOLDENS:-}; do
           [ ! -d "$d" ] || { $ssh_cmd -n "$addr" "mkdir -p '$d'"; timeout 1500 rsync -az --partial --bwlimit=1500 --exclude features.jsonl -e "$copy_cmd" "$d/" "$addr:$d/"; }
-        done ) 9> "$HOME/.cache/bmc-ws/.upload-$host" > /dev/null 2>&1 < /dev/null &
+        done ) 6>&- 9> "$HOME/.cache/bmc-ws/.upload-$host" > /dev/null 2>&1 < /dev/null &
       echo "($host gets the test data first, taking another machine)" >&2; avoid="${avoid:-} $host"
       return 1
     fi
@@ -169,12 +185,6 @@ if [ "${BMC_HOST:-auto}" != local ] && [ -f "$hosts" ]; then
   [ $reached = 1 ] || { echo "pkgtest: the test machine cannot be reached; nothing was tested. Try again in a minute." >&2; exit 3; }
 fi
 if [ $reached = 1 ]; then
-  # Started under the merge lock? Then others wait for this run: it gets a place at once (see tools/slot).
-  unset BMC_MERGING; up=$PPID; calm=19
-  while [ "${up:-0}" -gt 1 ]; do
-    if ls -l "/proc/$up/fd" 2>/dev/null | grep -q '/bmc-merge\.lock$'; then export BMC_MERGING=1; calm=5; break; fi
-    up=$(awk '/^PPid:/{print $2}' "/proc/$up/status" 2>/dev/null || true)
-  done
   vars=""
   for v in $(env | sed -n 's/^\(\(BMC\|MC[A-Z]*\|BLOOD\)_[A-Z_]*\)=.*/\1/p'); do
     [ "$v" = BLOOD_JOBS ] || vars="$vars export $v=$(printf %q "${!v}");"

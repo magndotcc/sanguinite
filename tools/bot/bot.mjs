@@ -237,6 +237,14 @@ export class Bot {
     return this.conn.send(id, w === undefined ? new Writer() : w)
   }
 
+  /// What is relative in a teleport counts from where this client is.
+  _whereFrom (to) {
+    const from = this.lastPosition ?? { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 }
+    for (const [bit, k] of [[1, 'x'], [2, 'y'], [4, 'z'], [8, 'yaw'], [16, 'pitch']]) if (to.relatives & bit) to[k] += from[k]
+    to.pitch = Math.max(-90, Math.min(90, to.pitch))
+    to.relatives = 0
+  }
+
   _handle (state, name, decoded, entry, raw) {
     if (state === 'login') {
       if (name === 'setup_compression') {
@@ -322,6 +330,7 @@ export class Bot {
         this._checkJoined()
       } else if (name === 'player_position') {
         if (decoded) {
+          this._whereFrom(decoded)
           this.lastPosition = { x: decoded.x, y: decoded.y, z: decoded.z, yaw: decoded.yaw, pitch: decoded.pitch }
           this._send('play', 'accept_teleportation', P.acceptTeleportation(decoded.teleportId, decoded.x, decoded.y, decoded.z, decoded.yaw, decoded.pitch))
           if (!this.sentPlayerLoaded) {

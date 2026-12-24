@@ -1,5 +1,5 @@
 #!/bin/bash
-# Records vanilla's answers for mcspawn: run.sh [rules|finalize|natural|saved|shots ...] (default: all). Never starts a server.
+# Records vanilla's answers for mcspawn: run.sh [rules|finalize|natural|special|saved|shots ...] (default: all). Never starts a server.
 # It stands on mcentity's level for recordings, which is copied once and told which class of level to make; remove
 # the work folder's src to take the newest.
 set -eu
@@ -26,6 +26,6 @@ if [ ! -e "$cls/built" ] || [ -n "$(find "$here" -name '*.java' -newer "$cls/bui
   "$java" -Xmx256m -m jdk.jartool/sun.tools.jar.Main cfm "$work/day.jar" "$work/m.txt" -C "$cls" mcspawnfixtures/DayAgent.class
   touch "$cls/built"
 fi
-[ $# -gt 0 ] || set -- rules finalize natural saved shots
+[ $# -gt 0 ] || set -- rules finalize natural special saved shots
 cd "$cls"
 "$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xlog:disable --sun-misc-unsafe-memory-access=allow -javaagent:"$work/agent.jar" -javaagent:"$work/day.jar" -cp "$cls:$cp" mcspawnfixtures.SpawnRig "$out" "$@" 2>&1 | grep -vE "INFO|^WARNING" | cut -c1-300 | head -60

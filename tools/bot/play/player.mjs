@@ -169,6 +169,7 @@ export class Player extends Bot {
         if (r & 4) decoded.z += from.z
         if (r & 8) decoded.yaw += this.yaw
         if (r & 16) decoded.pitch += this.pitch
+        decoded.relatives = 0
         this.at = { x: decoded.x, y: decoded.y, z: decoded.z }
         this.yaw = decoded.yaw; this.pitch = decoded.pitch; this.speed = 0; this.ground = false; this.moves = (this.moves ?? 0) + 1
       }

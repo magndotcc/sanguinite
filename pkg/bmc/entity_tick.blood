@@ -9,6 +9,7 @@ pub fn Game.lend(mut g: Game) -> Bodies {
     let env = std.mem.replace(mut g.level.w.life.env, Option.None) ?? g.new_env()
     // `Level.random` is one source for blocks and entities.
     env.random.seed = g.level.w.seed
+    g.level.w.life.tell_paths(mut es)
     g.level.w.life.lent = true
     Bodies { es, env }
 }
@@ -27,6 +28,7 @@ pub fn Game.give_back(mut g: Game, move b: Bodies) {
     g.level.w.life.env = .Some(env)
     g.level.w.life.lent = false
     g.carry_out()
+    g.hear_objects()
     if !g.trade_news.is_empty() { g.carry_out_trades() }
 }
 
@@ -42,12 +44,17 @@ pub fn Game.tick_entities(mut g: Game) {
         let .Some(i) = b.es.slot(h) else { continue }
         let kind = b.es.hot[i].type_id
         if kind == mcentity.PLAYER_TYPE_ID {
-            if mcentity.is_passenger(b.es, i) { continue }
+            if mcentity.is_passenger(b.es, i) {
+                // Its vehicle ticks it (`rideTick`), all but this.
+                if b.es.cold[i].living.damage_cooldown > 0 { b.es.cold[i].living.damage_cooldown -= 1 }
+                continue
+            }
             g.give_back(b)
             if g.player_with(h) is .Some(p) { g.player_entity_tick(p) }
             b = g.lend()
             continue
         }
+        if !g.rate.runs && !carries_player(b.es, i) { continue }
         if mcentity.is_mob(kind) { if mcentity.check_despawn(mut b.es, g, i) { continue } }
         if !mcentity.World.entity_ticking(g, mcphys.floor(b.es.hot[i].x), mcphys.floor(b.es.hot[i].z)) { continue }
         if mcentity.vehicle_of(b.es, i) is .Some(v) {
@@ -55,14 +62,23 @@ pub fn Game.tick_entities(mut g: Game) {
             mcentity.unride(mut b.es, i)
         }
         mcentity.tick_entity(mut b.es, mut g, mut b.env, h)
-        if !g.level.w.life.happened.is_empty() {
+        if !g.level.w.life.moved_walls.is_empty() { g.level.w.life.tell_paths(mut b.es) }
+        if !g.level.w.life.happened.is_empty() || !g.level.w.life.told.is_empty() {
             g.give_back(b)
             b = g.lend()
         }
     }
     g.give_back(b)
+    g.follow_seats()
     // Villages are as they are now until the end of the next tick.
     g.level.w.points.pois.settle()
+}
+
+/// `Raids.tick`.
+fn Game.tick_raids(mut g: Game) {
+    let b = g.lend()
+    mcentity.tick_raids(mut b.es, mut g, mut b.env)
+    g.give_back(b)
 }
 
 /// Who has this body.
@@ -114,13 +130,15 @@ fn event_entity(e: mcentity.WorldEvent) -> Option<i32> {
 
 /// Events nobody here knows yet are lost: they belong to parts of the game that are still to come.
 priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
-    if g.on_block_event(e) || g.on_drop_event(e) { return }
+    if g.on_block_event(e) || g.on_drop_event(e) || g.on_sound_event(e) || g.on_news_event(e) { return }
     g.count_deed(e)
     match e {
         .Sound { sound, x, y, z, volume, pitch, source } => {
             let seed = mcblock.next_long(mut g.level.w)
             g.level.w.effects.push(.Voice { x, y, z, source: source.to_i32(), sound, volume, pitch, except: 0, seed })
         },
+        // What the sun does to a helmet; blows on armour never come here for a mob (`World.hurt_armor`).
+        .HurtArmor { entity, slots, damage, kind: -1 } => g.sun_wears(entity, slots, damage.to_i32_sat()),
         .LevelEvent { event, x, y, z, data } => g.level.w.effects.push(.Event { kind: event, pos: mcblock.Pos { x, y, z }, data, except: 0 }),
         .EntityEvent { entity, event } => {
             let b = std.bytes.Bytes.new()
@@ -133,12 +151,14 @@ priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
             g.tell_about(entity, true, mcplay.ID_DAMAGE_EVENT, b)
         },
         .Animate { entity, animation } => {
-            // 0 and 3 are how `mcentity` calls a swing of the main and the other arm. Clients know the packet's 0 as a player who
-            // wakes up, and disconnect when it is about a mob.
-            if animation == 0 || animation == 3 { g.show_swing(entity, animation == 3); return }
             let b = std.bytes.Bytes.new()
             mcplay.encode_animate(mut b, entity, animation)
-            g.tell_about(entity, animation > 3, mcplay.ID_ANIMATE, b)
+            g.tell_about(entity, true, mcplay.ID_ANIMATE, b)
+        },
+        .Swing { entity, hand, kind, duration } => {
+            let b = std.bytes.Bytes.new()
+            mcplay.encode_swing_animation(mut b, entity, hand.to_i32(), kind, duration)
+            g.tell_about(entity, false, mcplay.ID_SWING_ANIMATION, b)
         },
         .Pickup { entity, collector, count } => {
             let b = std.bytes.Bytes.new()
@@ -154,14 +174,4 @@ priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
         .DropItem { x, y, z, item, count } => { let _ = g.level.w.life.drop(x, y, z, mcslot.ItemStack.new(item.to_i32(), count)) },
         _ => {},
     }
-}
-
-/// `LivingEntity.swing` for those who see it: an arm moves as what it holds has it move.
-priv fn Game.show_swing(mut g: Game, entity: i32, off_hand: bool) {
-    let .Some(i) = g.slot_numbered(entity) else { return }
-    let held = g.level.w.life.es.cold[i].living.equipment[if off_hand { mcentity.SLOT_OFFHAND } else { mcentity.SLOT_MAINHAND }]
-    let (kind, ticks) = if held.empty() { (1i32, 6i32) } else { animation_of(g.level.w.life.stack(held), ATTACK_ANIMATION) }
-    let b = std.bytes.Bytes.new()
-    mcplay.encode_swing_animation(mut b, entity, if off_hand { 1 } else { 0 }, kind, ticks)
-    g.tell_about(entity, false, mcplay.ID_SWING_ANIMATION, b)
 }

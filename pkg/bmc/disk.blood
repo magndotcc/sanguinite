@@ -87,7 +87,7 @@ fn save_format(compact: bool) -> mcsave.Format { if compact { .Compact } else { 
 
 /// Opens the world in `universe` with vanilla's data `d`. The store must be closed with `close_stores`.
 fn open_disk(p: mcconf.ServerProperties, compact: bool, universe: str, d: mcdata.Dataset, facts: BlockFacts) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
-    open_stores(open_folder(p, compact, universe)?, p, compact, d, facts)?
+    open_stores(open_folder(p, compact, universe)?, p, compact, mcanvil.CHUNK_LEVEL, d, facts)?
 }
 
 /// What reading and writing the world needs of its data, before the folder is handed on.
@@ -108,7 +108,7 @@ fn DiskNeeds.of(p: mcconf.ServerProperties, compact: bool, d: mcdata.Dataset) ->
 }
 
 /// Opens the stores of a folder; `d` is what its data packs define. They must be closed with `close_stores`.
-fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, d: mcdata.Dataset, facts: BlockFacts) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
+fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, level: u8, d: mcdata.Dataset, facts: BlockFacts) -> (Vec<mcsave.Store>, OpenedWorld) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SetupFailed } {
     let made: Result<DiskNeeds, SetupFailed> = try DiskNeeds.of(p, compact, d)
     let DiskNeeds { specs, names, kinds, key } = match move made {
         .Ok(n) => n,
@@ -118,7 +118,7 @@ fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, 
         },
     }
     let format = save_format(compact)
-    let options = mcsave.StoreOptions { format, compression: mcanvil.Compression.from_name(p.region_file_compression) ?? .Deflate, sync: p.sync_chunk_writes }
+    let options = mcsave.StoreOptions { format, compression: mcanvil.Compression.from_name(p.region_file_compression) ?? .Deflate, level, sync: p.sync_chunk_writes }
     let lines: Vec<mcanvil.LogLine> = []
     let OpenedFolder { world, level, fresh } = move o
     let w = move world
@@ -130,6 +130,9 @@ fn open_stores(move o: OpenedFolder, p: mcconf.ServerProperties, compact: bool, 
     match move mcsave.Store.new(move folder, move names, options, specs, std.crypto.SipKey.from_bytes(whole)) {
         .Err(why) => fail SetupFailed { message: why.clone() },
         .Ok(store) => {
+            let store = move store
+            // Where vanilla puts its reports, beside the world's folder.
+            store.set_reports("debug")
             let saved: Option<mcanvil.WorldGenSettingsData> = store.load_kind(0, kinds, mut lines)
             print_lines(mut lines)
             let stores: Vec<mcsave.Store> = Vec.new_linear()
@@ -217,10 +220,28 @@ fn library_of(m: mcchunk.Maker) -> Option<view mcstruct.Library> from { m } { he
 /// Whether this server saves.
 pub fn Wires.saves(w: Wires) -> bool { !w.stores.is_empty_linear() }
 
+/// What a thread that reads chunks keeps: the biomes of those an older version saved are made again.
+pub struct Reader { own: mcsave.Worker, biomes: mcchunk.BiomeDesk, desk: std.sync.Mutex<mcsave.Desk> }
+
+pub fn Reader.new() -> Reader { Reader { own: mcsave.Worker.new(), biomes: mcchunk.BiomeDesk.new(), desk: std.sync.Mutex.new(mcsave.Desk.new()) } }
+
+/// Lets go of it.
+pub fn Reader.end(move r: Reader) {
+    let Reader { own: _, biomes: _, desk } = move r
+    let _ = std.sync.Mutex.into_inner(move desk)
+}
+
+fn Wires.load_from(w: Wires, mut r: Reader, maker: Option<view mcchunk.Maker>, library: Option<view mcstruct.Library>, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> mcsave.ChunkLoad needs { std.sys.Fs, std.sys.Clock } {
+    let f: view Formats = w.formats[0]
+    if maker is .Some(m) && library is .Some(l) && !f.structures.is_empty() { return w.stores[0].load_whole(m, l, f.structures[0], mut r.biomes, r.desk, f.data, dim, x, z, mut lines) }
+    w.stores[0].load_chunk(mut r.own, f.data, f.facts.tables(), dim, x, z, mut lines)
+}
+
 /// Reads a chunk for the tick; it comes through `Wires.came`.
-fn Wires.read_chunk(w: Wires, mut own: mcsave.Worker, own_one: Option<view mcstruct.Library>, dim: u8, x: i32, z: i32) needs { std.sys.Fs, std.sys.Clock } {
+fn Wires.read_chunk(w: Wires, mut r: Reader, maker: Option<view mcchunk.Maker>, dim: u8, x: i32, z: i32) needs { std.sys.Fs, std.sys.Clock } {
+    let library: Option<view mcstruct.Library> = if maker is .Some(m) && library_of(m) is .Some(l) { .Some(l) } else if !w.formats[0].library.is_empty() { .Some(w.formats[0].library[0]) } else { .None }
     let lines: Vec<mcanvil.LogLine> = []
-    let what: Result<Option<mcsave.LoadedChunk>, str> = match move w.stores[0].load_chunk(mut own, w.formats[0].data, w.formats[0].facts.tables(), dim, x, z, mut lines) {
+    let what: Result<Option<mcsave.LoadedChunk>, str> = match move w.load_from(mut r, maker, library, dim, x, z, mut lines) {
         .Found(c) => match move w.stores[0].load_entities(dim, x, z, mut lines) {
             .Ok(there) => {
                 for e in there { c.rest.entities.push(.Compound(e.clone())) }
@@ -237,7 +258,7 @@ fn Wires.read_chunk(w: Wires, mut own: mcsave.Worker, own_one: Option<view mcstr
     w.log_lines(mut lines)
     let built = Built { starts: [], reach: [] }
     if what is .Ok(.Some(c)) && c.rest.structures.len() > 0 {
-        if own_one is .Some(l) { built = w.built_in(l, c.rest.structures, x, z) } else if !w.formats[0].library.is_empty() { built = w.built_in(w.formats[0].library[0], c.rest.structures, x, z) }
+        if library is .Some(l) { built = w.built_in(l, c.rest.structures, x, z) }
     }
     let _ = w.came.send(Box.new(Came { dim, x, z, what, built, new: false, points: .Some(points) }))
 }
@@ -267,19 +288,19 @@ priv fn Wires.finish_with(w: Wires, l: mcstruct.Library, move made: mcchunk.Made
     }
 }
 
-/// Writes what waits in the store, whenever the tick says that something does.
-pub fn save_worker(w: Wires) needs { std.sys.Fs, std.sys.Clock } {
+/// Writes what waits in the store, whenever the tick says that something does, and looks whether the disk has room for more.
+pub fn save_worker(w: Wires) needs { std.sys.Fs, std.sys.Clock, mcsave.DiskSpace } {
     let own = mcsave.Worker.new()
     let lines: Vec<mcanvil.LogLine> = []
     while (try w.unsaved.recv()).ok() is .Some(some) {
-        if !some {
-            let whole = w.stores[0].flush(mut own, mut lines)
-            w.log_lines(mut lines)
-            if w.flushed.send(whole).is_err() { return }
-            continue
+        if some {
+            while w.stores[0].write_some(mut own, mut lines) { w.log_lines(mut lines) }
         }
-        while w.stores[0].write_some(mut own, mut lines) { w.log_lines(mut lines) }
+        let whole = some || w.stores[0].flush(mut own, mut lines)
+        let low = w.stores[0].warn_low_space(mut lines)
         w.log_lines(mut lines)
+        if low > 0 { let _ = w.events.try_send(.LowSpace(low)) }
+        if !some && w.flushed.send(whole).is_err() { return }
     }
 }
 

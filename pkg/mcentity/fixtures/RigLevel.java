@@ -88,7 +88,7 @@ public class RigLevel extends FakeLevel {
     public StringBuilder events;
     public long seq, gameTime, dayTime;
     public Difficulty difficulty;
-    public boolean burn, raining, thunder;
+    public boolean raidless, burn, raining, thunder, stats;
     public int blockLight, dark;
     public GameRules rules;
     public EnvironmentAttributeSystem env;
@@ -131,7 +131,13 @@ public class RigLevel extends FakeLevel {
         private Stats() { super(null, null); }
         @Override public void setValue(Player player, net.minecraft.stats.Stat<?> stat, int count) {}
         @Override public int getValue(net.minecraft.stats.Stat<?> stat) { return 0; }
-        @Override public void increment(Player player, net.minecraft.stats.Stat<?> stat, int count) {}
+        // With `world stats=1`: the three that only an event tells the server of.
+        @Override public void increment(Player player, net.minecraft.stats.Stat<?> stat, int count) {
+            if (Server.LEVEL == null || !Server.LEVEL.stats) return;
+            String what = String.valueOf(stat.getValue());
+            if (what.endsWith("damage_resisted") || what.endsWith("damage_dealt_resisted") || what.endsWith("fall_one_cm"))
+                Server.LEVEL.events.append("C ").append(player.getId()).append(' ').append(what.substring(what.indexOf(':') + 1)).append(' ').append(count).append('\n');
+        }
     }
     static final net.minecraft.server.dedicated.DedicatedPlayerList LIST = (net.minecraft.server.dedicated.DedicatedPlayerList) allocate2(Players.class);
 
@@ -192,7 +198,7 @@ public class RigLevel extends FakeLevel {
         seats = new LinkedHashMap<>();
         playerList = new ArrayList<>();
         events = new StringBuilder();
-        seq = 0; gameTime = 0; dayTime = 6000; difficulty = Difficulty.NORMAL; burn = false; raining = false; thunder = false; blockLight = 0; dark = 0;
+        seq = 0; gameTime = 0; dayTime = 6000; difficulty = Difficulty.NORMAL; raidless = false; burn = false; raining = false; thunder = false; stats = false; blockLight = 0; dark = 0;
         nextEntityId = 1;
         Seeds.next = seed;
         put(Level.class, "random", this, new LegacyRandomSource(seed ^ 0x5DEECE66DL));
@@ -201,6 +207,8 @@ public class RigLevel extends FakeLevel {
         rules.set(GameRules.MOB_DROPS, false, null);
         env = null;
         village = -1;
+        border.setCenter(0, 0);
+        border.setSize(5.9999968E7);
         sync = false;
         homes = new ArrayList<>();
         hives = new LinkedHashMap<>();
@@ -216,6 +224,8 @@ public class RigLevel extends FakeLevel {
         if (now != s.section || s.seq == 0) { s.section = now; s.seq = ++seq; }
     }
     @Override public boolean addFreshEntity(Entity e) {
+        // The bolt of a skeleton horse's trap: mcobject's, and only to be seen. It takes an id and a seed all the same.
+        if (e instanceof net.minecraft.world.entity.LightningBolt) return true;
         Seat s = new Seat();
         s.e = e;
         e.setLevelCallback(new EntityInLevelCallback() {
@@ -272,7 +282,7 @@ public class RigLevel extends FakeLevel {
     @Override public DifficultyInstance getCurrentDifficultyAt(BlockPos pos) { return new DifficultyInstance(difficulty, dayTime, 0, 0.0f); }
     @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
     @Override public EnvironmentAttributeSystem environmentAttributes() {
-        if (env == null) env = EnvironmentAttributeSystem.builder().addConstantLayer(EnvironmentAttributes.MONSTERS_BURN, base -> burn).addConstantLayer(EnvironmentAttributes.BEES_STAY_IN_HIVE, base -> bees).build();
+        if (env == null) env = EnvironmentAttributeSystem.builder().addConstantLayer(EnvironmentAttributes.MONSTERS_BURN, base -> burn).addConstantLayer(EnvironmentAttributes.CAN_START_RAID, base -> !raidless).addConstantLayer(EnvironmentAttributes.BEES_STAY_IN_HIVE, base -> bees).build();
         return env;
     }
     @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types type, int x, int z) {

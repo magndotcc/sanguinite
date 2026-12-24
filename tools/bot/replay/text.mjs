@@ -12,7 +12,7 @@ export function plain (t) {
   else if (get(m, 'translate')) {
     const key = get(m, 'translate')[1], given = (get(m, 'with')?.[1] ?? []).map(plain)
     s = filled(words[key] ?? get(m, 'fallback')?.[1] ?? key, given)
-  } else if (get(m, 'keybind')) s = words[get(m, 'keybind')[1]] ?? get(m, 'keybind')[1]
+  } else if (get(m, 'keybind')) s = get(m, 'keybind')[1] // `KeybindResolver`: only a client knows the keys
   else if (get(m, 'selector')) s = get(m, 'selector')[1]
   for (const x of get(m, 'extra')?.[1] ?? []) s += plain(x)
   return s

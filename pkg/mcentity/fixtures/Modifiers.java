@@ -32,6 +32,20 @@ public final class Modifiers {
                     }
                     out.println(line + "= " + Long.toHexString(Double.doubleToRawLongBits(at.getValue())));
                 }
+                // Crowds, up to more than a thousand at once.
+                for (int c = 0; c < 40; c++) {
+                    AttributeInstance at = new AttributeInstance(Attributes.ATTACK_DAMAGE, x -> {});
+                    at.setBaseValue(2.0);
+                    StringBuilder line = new StringBuilder();
+                    int many = c < 30 ? 20 + r.nextInt(180) : 200 + r.nextInt(1300);
+                    for (int k = 0; k < many; k++) {
+                        int op = c % 3;
+                        double amount = op == 0 ? r.nextInt(100) / 100.0 : r.nextInt(100) / 3000.0 - 0.01;
+                        at.addPermanentModifier(new AttributeModifier(Identifier.parse("bmc:c" + k), amount, AttributeModifier.Operation.values()[op]));
+                        line.append("bmc:c" + k).append(',').append(op).append(',').append(Long.toHexString(Double.doubleToRawLongBits(amount))).append(' ');
+                    }
+                    out.println(line + "= " + Long.toHexString(Double.doubleToRawLongBits(at.getValue())));
+                }
             }
         } catch (Throwable t) { t.printStackTrace(System.err); }
         System.exit(0);

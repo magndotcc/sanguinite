@@ -1,0 +1,152 @@
+// How often a player has woken the sculk, the wardens that come of it, and what mobs with ears hear.
+namespace bmc
+
+/// `WardenSpawnTracker`, one for each player.
+@derive(Copy, Eq)
+pub struct Warnings {
+    /// Ticks since the last one: after 12000 the level goes down by one.
+    since: i32 = 0
+    level: i32 = 0
+    /// Ticks until the next can come.
+    rest: i32 = 0
+}
+
+const WARNING_FADES: i32 = 12_000
+const WARNING_REST: i32 = 200
+const MOST_WARNINGS: i32 = 4
+
+fn Warnings.tick(mut w: Warnings) {
+    if w.since >= WARNING_FADES {
+        w.level = std.num.clamp(w.level - 1, 0, MOST_WARNINGS)
+        w.since = 0
+    } else {
+        w.since += 1
+    }
+    if w.rest > 0 { w.rest -= 1 }
+}
+
+/// From a player's file; numbers below 0 make all of it bad, as in vanilla.
+fn Warnings.read(c: mcnbt.Compound) -> Warnings {
+    let .Some(t) = c.get_compound("warden_spawn_tracker") else { return Warnings {} }
+    let w = Warnings { since: t.get_int("ticks_since_last_warning") ?? 0, level: t.get_int("warning_level") ?? 0, rest: t.get_int("cooldown_ticks") ?? 0 }
+    if w.since < 0 || w.level < 0 || w.rest < 0 { Warnings {} } else { w }
+}
+
+fn Warnings.write(w: Warnings, mut c: mcnbt.Compound) {
+    let t = mcnbt.Compound.new()
+    t.put_int("ticks_since_last_warning", w.since)
+    t.put_int("warning_level", w.level)
+    t.put_int("cooldown_ticks", w.rest)
+    c.put_compound("warden_spawn_tracker", t)
+}
+
+/// `WardenSpawnTracker.tryWarn` for the player `who`, who set off the shrieker at `p`: the level of warning now.
+fn LiveWorld.warn(mut w: LiveWorld, p: mctile.Pos, who: mctile.Uid) -> Option<i32> {
+    let m = p.middle()
+    let near: Vec<mcentity.Handle> = []
+    let box = mcphys.Aabb.of(m.x - 24.0, m.y - 24.0, m.z - 24.0, m.x + 24.0, m.y + 24.0, m.z + 24.0)
+    w.life.es.in_box(box, mut near)
+    for h in near { if w.life.es.slot(h) is .Some(i) { if w.life.es.hot[i].type_id == mcentity.TYPE_WARDEN { return .None } } }
+    let warned: Vec<u64> = []
+    let highest = -1i32
+    for k in 0..w.work.guests.len() {
+        let g = w.work.guests[k]
+        let (dx, dy, dz) = (g.at.x - m.x, g.at.y - m.y, g.at.z - m.z)
+        let close = !g.spectator && g.alive && dx * dx + dy * dy + dz * dz < 256.0
+        if !close && g.uid != who { continue }
+        if g.warnings.rest > 0 { return .None }
+        warned.push(k)
+        highest = std.num.max(highest, g.warnings.level)
+    }
+    if warned.is_empty() { return .None }
+    let now = Warnings { since: 0, level: std.num.min(highest + 1, MOST_WARNINGS), rest: WARNING_REST }
+    for k in warned {
+        w.work.guests[k].warnings = now
+        w.work.guests[k].warned = true
+    }
+    .Some(now.level)
+}
+
+/// Gives players the warnings they got since the last call.
+fn Game.take_warnings(mut g: Game) {
+    for k in 0..g.level.w.work.guests.len() {
+        let v = g.level.w.work.guests[k]
+        if !v.warned { continue }
+        g.level.w.work.guests[k].warned = false
+        for p in mut g.players { if p.conn == v.conn { p.warnings = v.warnings } }
+    }
+}
+
+/// A shrieker calls a warden: it digs itself out nearby, or answers from far away.
+fn Game.call_warden(mut g: Game, mut b: Bodies, p: mctile.Pos) {
+    if mcbrain.summon_warden(mut b.es, mut g, mut b.env, (p.x, p.y, p.z)) is .Some(_) { return }
+    let x = p.x + b.env.random.below(21) - 10
+    let y = p.y + b.env.random.below(21) - 10
+    let z = p.z + b.env.random.below(21) - 10
+    let seed = g.level.w.next_sound_seed()
+    g.level.w.effects.push(.Sound { x: x.to_f64(), y: y.to_f64(), z: z.to_f64(), source: 5, name: "minecraft:entity.warden.listening_angry", volume: 5.0f32, pitch: 1.0f32, except: 0, seed })
+}
+
+/// `SculkShriekerBlockEntity.tryGetPlayer`: the player behind an entity.
+fn LiveWorld.player_behind(w: LiveWorld, source: mctile.Uid) -> Option<mctile.Uid> {
+    for g in w.work.guests { if g.uid == source { return .Some(source) } }
+    if w.life.lent { return .None }
+    let es: view mcentity.Entities = w.life.es
+    for h in es.order {
+        let .Some(i) = es.slot(h) else { continue }
+        if es.hot[i].uuid_hi != source.most || es.hot[i].uuid_lo != source.least { continue }
+        // Who steers it, or who shot or threw it.
+        let j = mcentity.controlling_player(es, i) ?? es.slot(es.cold[i].simple.owner) ?? return .None
+        return if es.hot[j].type_id == mcentity.PLAYER_TYPE_ID { .Some(mctile.Uid { most: es.hot[j].uuid_hi, least: es.hot[j].uuid_lo }) } else { .None }
+    }
+    .None
+}
+
+// ---- mobs with ears ----
+
+/// How far any of them hears.
+const EARS_REACH: f64 = 17.0
+
+/// What `mcbrain` calls each game event, by its registry number.
+fn heard_as(d: mcdata.Dataset) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(r) = mcdata.registry_find(d, "minecraft:game_event") else { return out }
+    for k in 0..mcdata.registry_entry_count(d, r) {
+        let name: str = mcdata.registry_entry_name(d, r, k).to_owned()
+        out.push(mcbrain.heard_event(name.replace("minecraft:", "")))
+    }
+    out
+}
+
+fn is_near(a: mctile.Vec3, x: f64, y: f64, z: f64) -> bool { (a.x - x).abs() < EARS_REACH && (a.y - y).abs() < EARS_REACH && (a.z - z).abs() < EARS_REACH }
+
+/// Finds out who made the sounds since the last tick that anybody could hear, and tells the mobs with ears. The sculk
+/// hears them next.
+fn Game.tell_mobs(mut g: Game) {
+    if g.level.w.work.whispers.is_empty() { return }
+    let ears: Vec<mcentity.Handle> = []
+    for h in g.level.w.work.mob_ears { if g.level.w.life.es.is_alive(h) { ears.push(h) } }
+    let b = g.lend()
+    for k in 0..g.level.w.work.whispers.len() {
+        let v = g.level.w.work.whispers[k]
+        let near: Vec<u64> = []
+        for h in ears { if b.es.slot(h) is .Some(i) { if is_near(v.at, b.es.hot[i].x, b.es.hot[i].y, b.es.hot[i].z) { near.push(i) } } }
+        let sculk = false
+        if near.is_empty() && v.by != 0 && v.source is .None { for p in g.level.w.work.ears { if is_near(v.at, p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) { sculk = true } } }
+        if near.is_empty() && !sculk { continue }
+        let by = if v.by == 0 { mcentity.NO_HANDLE } else { b.es.by_entity_id(v.by) ?? mcentity.NO_HANDLE }
+        if b.es.slot(by) is .Some(j) {
+            // `Entity.dampensVibrations`.
+            g.level.w.work.whispers[k].damped = b.es.hot[j].type_id == mcentity.TYPE_WARDEN || b.es.hot[j].type_id == mcentity.TYPE_ITEM && mcbrain.is_of(g, b.es.cold[j].simple.stack, mcbrain.I_DAMPENS)
+            if v.source is .None { g.level.w.work.whispers[k].source = .Some(mctile.Uid { most: b.es.hot[j].uuid_hi, least: b.es.hot[j].uuid_lo }) }
+        }
+        let event = if v.event.to_u64() < g.nature.heard.len() { g.nature.heard[v.event.to_u64()] } else { 255 }
+        let soft = v.state is .Some(s) && g.level.b.tag(g.level.b.known(s), mcblock.T_DAMPENS_VIBRATIONS)
+        for i in near { let _ = mcbrain.mob_hears(mut b.es, mut g, mut b.env, i, event, v.at.x, v.at.y, v.at.z, by, soft) }
+    }
+    g.give_back(b)
+    g.level.w.work.mob_ears = ears
+}
+
+/// A warden or allay came into the world: it hears from now on.
+fn LiveWorld.lend_ear(mut w: LiveWorld, h: mcentity.Handle) { if !w.work.mob_ears.contains(h) { w.work.mob_ears.push(h) } }

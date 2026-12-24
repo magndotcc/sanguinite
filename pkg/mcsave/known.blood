@@ -1,0 +1,212 @@
+// What is known of a dimension's chunks without reading them again, and which regions have old ones.
+namespace mcsave
+
+struct Known {
+    /// How far each chunk is saved, or waits to be, `level_of` and one more, 1 if there's none or it's broken;
+    /// or `REFUSED` or `STOPPED`.
+    chunks: mcticket.LongMap<u8>
+    /// How often each chunk was put, so that nothing read before counts afterwards.
+    puts: mcticket.LongMap<u32>
+    /// What old chunks say of themselves.
+    facts: std.Map<i64, OldFacts>
+    /// The `starts` of chunks some of whose structures changed since they were made, by vanilla's names.
+    starts: std.Map<i64, mcnbt.Compound>
+    /// Chunks without saved entities.
+    no_entities: mcticket.LongMap<u8>
+}
+
+/// What `Known.chunks` says of a chunk that couldn't be read but may be whole.
+const REFUSED: u8 = 200
+/// And of one that is stopped, `unfinished.blood`.
+const STOPPED: u8 = 201
+
+fn Known.new() -> Known {
+    Known { chunks: mcticket.LongMap.new(1024), puts: mcticket.LongMap.new(1024), facts: std.Map.new(), starts: std.Map.new(), no_entities: mcticket.LongMap.new(1024) }
+}
+
+fn Known.put_count(k: Known, at: i64) -> u32 { k.puts.get_cloned(at) ?? 0 }
+
+fn Known.is_full(k: Known, at: i64) -> bool { if k.chunks.get_cloned(at) is .Some(what) { what < REFUSED && (what - 1) & ~mcchunk.SAVED_AGAIN == mcchunk.SAVED_FULL } else { false } }
+
+fn Known.note(mut k: Known, at: i64, level: u8, facts: OldFacts) {
+    k.chunks.insert(at, level + 1)
+    if facts.again.is_some() || facts.old.is_some() { k.facts.insert(at, facts.clone()) } else if !k.facts.is_empty() { let _ = k.facts.remove(at) }
+}
+
+/// The structures of a chunk with what was told of them since: their pieces only, as the rest is the world's to know.
+fn Known.with_new_pieces(k: Known, at: i64, mut structures: mcnbt.Compound) {
+    if k.starts.is_empty() { return }
+    let .Some(new) = k.starts.get_view(at) else { return }
+    let starts = if structures.remove("starts") is .Some(.Compound(s)) { s.clone() } else { mcnbt.Compound.new() }
+    for e in new.entries() {
+        let told = e.value.clone()
+        let .Compound(all) = told else { continue }
+        let one = if starts.remove(e.key) is .Some(.Compound(s)) { s.clone() } else { all.clone() }
+        if all.get("Children") is .Some(pieces) { one.put("Children", pieces.to_owned()) }
+        starts.put_compound(e.key, move one)
+    }
+    structures.put_compound("starts", move starts)
+}
+
+/// Saves a chunk. The last state put is the one a load gives from now on. Half a chunk never takes the place of a
+/// whole one, as in `ChunkMap.save`.
+pub fn Store.put_chunk(s: Store, dim: u8, move save: ChunkSave) { let _ = s.put_state(dim, move save, .None) }
+
+/// The same, but only if the chunk was put `expected` times so far. Whether it was.
+fn Store.put_state(s: Store, dim: u8, move save: ChunkSave, expected: Option<u32>) -> bool {
+    let facts = OldFacts.of(save.rest)
+    let level = mcchunk.saved_level(save.rest.status.to_u8(), facts.again)
+    let full = level & ~mcchunk.SAVED_AGAIN == mcchunk.SAVED_FULL
+    let x = save.rest.x
+    let z = save.rest.z
+    let at = mcticket.pack_chunk(x, z)
+    let given = Option.Some(move save)
+    let done = s.levels[dim.to_u64()].known.with({ mut k =>
+        let count = k.put_count(at)
+        if expected is .Some(n) && n != count { return false }
+        if !full && k.is_full(at) { return true }
+        let .Some(save) = std.mem.replace(mut given, .None) else { return false }
+        let save = save
+        k.with_new_pieces(at, mut save.rest.structures)
+        // Heights noted for it go along.
+        let facts = facts
+        if facts.old is .Some(o) && o.heights.is_empty() && k.facts.get_view(at) is .Some(before) && before.old is .Some(b) && !b.heights.is_empty() {
+            note_heights(mut save.rest, b.heights)
+            let o = o.clone()
+            o.heights = b.heights.clone()
+            facts.old = .Some(o)
+        }
+        k.puts.insert(at, count + 1)
+        match k.chunks.get_cloned(at) {
+            // Nobody has read it yet: `may_write` does.
+            .None => if full { k.note(at, level, facts) },
+            .Some(STOPPED) => {},
+            .Some(what) => if what != REFUSED || full { k.note(at, level, facts) },
+        }
+        s.put(Key { kind: .Chunk, dim, a: x.to_i64(), b: z.to_i64() }, .Chunk(move save))
+        true
+    })
+    s.levels[dim.to_u64()].recent.with({ mut r => r.forget(x, z) })
+    done
+}
+
+// ----- old chunks around -----
+
+/// The chunks of a region that `IOWorker.isOldChunk` says yes to, 32 rows of 32.
+struct OldRegion { rows: [u32; 32], any: bool }
+
+/// Chunks of versions before this one count as old, whatever they say.
+const NEW_GENERATION: i32 = 5122
+/// `HEIGHT_BLENDING_RANGE_CHUNKS`.
+const OLD_REACH: i32 = 7
+
+/// `isOldChunkAround`. The first question about a region reads all its chunks, as vanilla does.
+fn Store.old_near(s: Store, dim: u8, x: i32, z: i32) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for rx in (x - OLD_REACH) >> 5..=(x + OLD_REACH) >> 5 {
+        for rz in (z - OLD_REACH) >> 5..=(z + OLD_REACH) >> 5 {
+            let here = s.old_region(dim, rx, rz)
+            if !here.any { continue }
+            let left = std.num.max(x - OLD_REACH - rx * 32, 0)
+            let right = std.num.min(x + OLD_REACH - rx * 32, 31)
+            for row in std.num.max(z - OLD_REACH - rz * 32, 0)..=std.num.min(z + OLD_REACH - rz * 32, 31) {
+                for column in left..=right { if here.rows[row.to_u64()] >> column.to_u32() & 1 != 0 { return true } }
+            }
+        }
+    }
+    false
+}
+
+fn Store.old_region(s: Store, dim: u8, rx: i32, rz: i32) -> OldRegion needs { std.sys.Fs, std.sys.Clock } {
+    let level: view Level = s.levels[dim.to_u64()]
+    let at = mcticket.pack_chunk(rx, rz)
+    loop {
+        // None: another thread is reading it, and the answer is worth waiting for.
+        let there: Option<Option<OldRegion>> = level.olds.with({ mut o =>
+            let there = o.get_cloned(at)
+            if there.is_none() { o.insert(at, .None) }
+            there
+        })
+        match there {
+            .Some(.Some(r)) => return r.clone(),
+            .Some(.None) => std.sys.Clock.sleep(std.time.millis(1)),
+            .None => break,
+        }
+    }
+    let found = s.scan_region(level, rx, rz)
+    level.olds.with({ mut o => o.insert(at, .Some(found.clone())) })
+    found
+}
+
+fn Store.scan_region(s: Store, level: Level, rx: i32, rz: i32) -> OldRegion needs { std.sys.Fs } {
+    let out = OldRegion { rows: [0; 32], any: false }
+    // What is wrong with a chunk is said when it's loaded.
+    let quiet: Vec<mcanvil.LogLine> = []
+    for row in 0..32i32 {
+        for column in 0..32i32 {
+            let x = rx * 32 + column
+            let z = rz * 32 + row
+            let old = match s.options.format {
+                .Vanilla => {
+                    let stored = level.chunks.with({ mut f => (try f.vanilla.read_stored(x, z, mut quiet)) })
+                    match move stored {
+                        .Ok(.Some(found)) => match uncompressed(move found, x, z, mut quiet).nbt { .Ok(nbt) => says_old(nbt), .Err(_) => false },
+                        _ => false,
+                    }
+                },
+                .Compact => match move level.chunks.with({ mut f => (try f.compact.payload(x, z)) }) { .Ok(.Some(bytes)) => payload_says_old(bytes), _ => false },
+            }
+            quiet.clear()
+            if old {
+                out.rows[row.to_u64()] |= 1u32 << column.to_u32()
+                out.any = true
+            }
+        }
+    }
+    out
+}
+
+fn CompactFolder.payload(mut c: CompactFolder, x: i32, z: i32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { mcstore.StoreError } {
+    let i = c.file(x, z, false)? ?? return .None
+    if !c.open[i].file.has_chunk(x, z) { return .None }
+    c.open[i].file.read_payload(x, z)?
+}
+
+/// Whether NBT has `blending_data` or an old `DataVersion`. It's looked for in the bytes: such a name somewhere else in a
+/// chunk only means that more is asked than needed.
+fn says_old(nbt: [u8]) -> bool {
+    if find_bytes(nbt, b"\x0a\x00\x0dblending_data").is_some() { return true }
+    let i = find_bytes(nbt, b"\x03\x00\x0bDataVersion") ?? return true
+    i + 18 > nbt.len() || std.bytes.load_u32_be(nbt, i + 14).cast_signed() < NEW_GENERATION
+}
+
+/// The same of a chunk in the compact format: its header has the version, and `extra` is NBT.
+fn payload_says_old(bytes: [u8]) -> bool {
+    if find_bytes(bytes, b"\x0a\x00\x0dblending_data").is_some() { return true }
+    // The version is the fifth number after three bytes.
+    let i: u64 = 3
+    for _ in 0..4 {
+        while i < bytes.len() && bytes[i] >= 128 { i += 1 }
+        i += 1
+    }
+    let v: u64 = 0
+    let shift: u32 = 0
+    while i < bytes.len() && shift < 35 {
+        v |= (bytes[i] & 127).to_u64() << shift
+        if bytes[i] < 128 { break }
+        i += 1
+        shift += 7
+    }
+    (v >> 1).cast_signed() < NEW_GENERATION.to_i64()
+}
+
+fn find_bytes(all: [u8], what: [u8]) -> Option<u64> {
+    if all.len() < what.len() { return .None }
+    let first = what[1]
+    let last = all.len() - what.len()
+    for i in 0..=last {
+        // The second byte is always 0, the first often too, so it's the third that tells.
+        if all[i + 2] != what[2] || all[i + 1] != first || all[i] != what[0] { continue }
+        if all[i..i + what.len()] == what { return .Some(i) }
+    }
+    .None
+}

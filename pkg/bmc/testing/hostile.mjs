@@ -20,6 +20,9 @@ const before = await settled()
 
 let connectMs = 0
 async function status () {
+  try { return await ask() } catch (e) { throw new Error(`a status request failed: ${e.message}; ${s.fds()} descriptors open, exit code ${s.code}; the log ends with ${s.log.slice(-400)}`) }
+}
+async function ask () {
   const t = performance.now()
   const c = new Connection({ host: '127.0.0.1', port: s.port })
   await c.connect()

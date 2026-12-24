@@ -26,6 +26,7 @@ public final class Uses {
         GROUPS.put("buckets", Uses::buckets);
         GROUPS.put("attacks", Uses::attacks);
         GROUPS.put("blocking", Uses::blocking);
+        GROUPS.put("rams", Uses::rams);
         GROUPS.put("saving", Uses::saving);
         GROUPS.put("spears", Uses::spears);
         GROUPS.put("placing", Uses::placing);
@@ -43,6 +44,9 @@ public final class Uses {
         GROUPS.put("wearing", Hands::wearing);
         GROUPS.put("treading", Treads::treading);
         GROUPS.put("bursts", Treads::bursts);
+        GROUPS.put("spins", Treads::spins);
+        GROUPS.put("masters", Things::masters);
+        GROUPS.put("dragonparts", Treads::dragonparts);
         GROUPS.put("leashticks", Pulls::leashticks);
         GROUPS.put("mending", Mouths::mending);
         GROUPS.put("mouths", Mouths::mouths);
@@ -281,6 +285,21 @@ public final class Uses {
     }
 
     /** Shields held up, by players and mobs, against blows from every side and of every sort. */
+    /** What a blow into a shield does to those who strike hard themselves. How hoglins toss somebody is mcbrain's. */
+    static void rams() {
+        for (String kind : new String[] {"ravager", "vindicator", "zombie", "iron_golem", "warden", "goat"}) for (InteractionHand h : InteractionHand.values()) for (float amount : new float[] {0.0f, 2.0f, 12.0f}) for (int way = 0; way < 4; way++) {
+            ServerPlayer p = holder("ram " + kind + "/" + amount + "/" + way, GameType.SURVIVAL, h, "minecraft:shield", way == 1 ? 60.0f : 0.0f, 10.0f);
+            var by = Play.spawn("minecraft:" + kind, way == 2 ? 1.5 : 0.5, 64.0, 2.5);
+            Play.settle(p);
+            Play.set(p, "effect=health_boost,9999,19", "health=90");
+            Play.use(p, h);
+            Play.hold(p, way == 3 ? 2 : 6);
+            for (int n = 0; n < 4; n++) {
+                Play.hurt(p, "mob_attack", amount, by, by, null);
+                Play.set(p, "rest=1");
+            }
+        }
+    }
     static void blocking() {
         String shield = "minecraft:shield[enchantments={unbreaking:1}]";
         for (InteractionHand h : InteractionHand.values()) for (float yaw : new float[] {0, 45, 89, 91, 135, 180, 270}) for (int held : new int[] {3, 5, 40}) {

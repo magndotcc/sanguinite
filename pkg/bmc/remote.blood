@@ -20,7 +20,12 @@ struct RconClient {
     session: mcconf.RconSession
     out: std.bytes.Bytes
     sent: u64
-    writing: bool
+    /// What came in and is not worked on yet.
+    rx: std.bytes.Bytes
+    /// The tick runs a command of theirs. Until its answer is here nothing after it is read, as vanilla does one packet
+    /// after the other: clients mark the end of a long answer by asking for nonsense right behind the command.
+    busy: bool
+    watched: u8
     ended: bool
 }
 
@@ -145,7 +150,7 @@ fn Remote.accept(mut r: Remote, w: Wires, mut poll: std.sys.Poller) needs { std.
             continue
         }
         w.log("Thread RCON Client /${ip} started")
-        r.clients.push(RconClient { id, fd: raw, ip, session: mcconf.RconSession.new(r.password), out: std.bytes.Bytes.new(), sent: 0, writing: false, ended: false })
+        r.clients.push(RconClient { id, fd: raw, ip, session: mcconf.RconSession.new(r.password), out: std.bytes.Bytes.new(), sent: 0, rx: std.bytes.Bytes.new(), busy: false, watched: WATCH_READ, ended: false })
     }
 }
 
@@ -157,10 +162,8 @@ fn Remote.on_ready(mut r: Remote, w: Wires, mut poll: std.sys.Poller, id: u64, m
         rx.clear()
         match sock_recv(r.clients[i].fd, mut rx, 65_536) {
             .Moved(_) => {
-                let got = r.clients[i].session.feed(rx.view_of())
-                r.clients[i].out.push_bytes(got.bytes.view_of())
-                for ev in got.events { if ev is .Command { id: request, command } { asked.push(.Rcon { client: id, request, line: command.clone() }) } }
-                if got.closed { r.clients[i].ended = true }
+                r.clients[i].rx.push_bytes(rx.view_of())
+                r.clients[i].go_on(mut asked)
             },
             .Blocked => {},
             .Ended => r.clients[i].ended = true,
@@ -170,11 +173,35 @@ fn Remote.on_ready(mut r: Remote, w: Wires, mut poll: std.sys.Poller, id: u64, m
     asked
 }
 
-/// The answer to a command.
-fn Remote.reply(mut r: Remote, w: Wires, mut poll: std.sys.Poller, client: u64, request: i32, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(i) = r.clients.find_index({ c => c.id == client }) else { return }
+/// Works on the packets that are here whole, up to a command, which the tick answers first.
+priv fn RconClient.go_on(mut c: RconClient, mut asked: Vec<NetEvent>) {
+    while !c.busy && !c.ended && c.rx.len() >= 4 {
+        let size = mcconf.rcon_read_i32_le(c.rx.view_of(), 0).cast_unsigned().to_u64() + 4
+        // The session closes the connection for a size no packet has, before the rest of it is here.
+        if size <= mcconf.RCON_MAX_PACKET_SIZE && c.rx.len() < size { return }
+        let whole = std.num.min(size, c.rx.len())
+        let got = c.session.feed(c.rx.view_of()[..whole])
+        c.rx.consume(whole)
+        c.out.push_bytes(got.bytes.view_of())
+        for ev in got.events {
+            if ev is .Command { id: request, command } {
+                asked.push(.Rcon { client: c.id, request, line: command.clone() })
+                c.busy = true
+            }
+        }
+        if got.closed { c.ended = true }
+    }
+}
+
+/// The answer to a command. What the client asked for behind it comes back.
+fn Remote.reply(mut r: Remote, w: Wires, mut poll: std.sys.Poller, client: u64, request: i32, text: str) -> Vec<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked: Vec<NetEvent> = []
+    let .Some(i) = r.clients.find_index({ c => c.id == client }) else { return asked }
     r.clients[i].out.push_bytes(mcconf.rcon_reply_packets(request, text).view_of())
+    r.clients[i].busy = false
+    r.clients[i].go_on(mut asked)
     r.flush(w, mut poll, i)
+    asked
 }
 
 priv fn Remote.flush(mut r: Remote, w: Wires, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -191,18 +218,23 @@ priv fn Remote.flush(mut r: Remote, w: Wires, mut poll: std.sys.Poller, i: u64) 
         r.clients[i].sent = 0
     }
     if left > MAX_RCON_BACKLOG { r.clients[i].ended = true }
-    if !r.clients[i].ended && r.clients[i].writing != (left > 0) {
-        r.clients[i].writing = left > 0
-        let interest = std.sys.Interest.of(.Readable)
-        if left > 0 { interest = interest.with(.Writable) }
-        let done: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut poll, r.clients[i].fd, std.sys.Token { raw: r.clients[i].id }, interest)
+    let want = (if r.clients[i].busy { 0u8 } else { WATCH_READ }) | (if left > 0 { WATCH_WRITE } else { 0u8 })
+    if !r.clients[i].ended && r.clients[i].watched != want {
+        let interest = std.sys.Interest.empty()
+        if (want & WATCH_READ) != 0 { interest = interest.with(.Readable) }
+        if (want & WATCH_WRITE) != 0 { interest = interest.with(.Writable) }
+        let (fd, token) = (r.clients[i].fd, std.sys.Token { raw: r.clients[i].id })
+        let done: Result<(), std.sys.IoError> = try {
+            if want == 0 { std.sys.Poll.deregister(mut poll, fd)? } else if r.clients[i].watched == 0 { std.sys.Poll.register(mut poll, fd, token, interest)? } else { std.sys.Poll.modify(mut poll, fd, token, interest)? }
+        }
+        r.clients[i].watched = want
         if done.is_err() { r.clients[i].ended = true }
     }
     if r.clients[i].ended { r.drop(w, mut poll, i) }
 }
 
 priv fn Remote.drop(mut r: Remote, w: Wires, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poll, r.clients[i].fd)
+    if r.clients[i].watched != 0 { let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poll, r.clients[i].fd) }
     sock_close(r.clients[i].fd)
     w.log("Thread RCON Client /${r.clients[i].ip} shutting down")
     let _ = r.clients.swap_remove(i) catch { std.NotFound => return }

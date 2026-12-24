@@ -186,6 +186,7 @@ final class VanillaReads {
         }
         String line = same + " chunks are vanilla's own again, " + parsed + " are the same after vanilla read and wrote them " + statuses + ", " + entities + " chunks of entities, " + poi + " chunks of POI with " + places + " places, " + nbt + " other files, " + bad + " bad";
         Files.writeString(Path.of(args[1]), line + "\n");
-        System.exit(bad == 0 && parsed > 0 && entities > 0 && places > 0 ? 0 : 1);
+        // A world from live_kills.sh needs no entities or points of interest: its players only build.
+        System.exit(bad == 0 && parsed > 0 && (args.length > 2 || entities > 0 && places > 0) ? 0 : 1);
     }
 }

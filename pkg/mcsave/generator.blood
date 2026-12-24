@@ -35,6 +35,19 @@ pub layer GeneratorSaves(store: view Store, library: view mcstruct.Library, stru
     fn load(dim: u8, x: i32, z: i32) -> Option<mcchunk.SavedChunk> { store.desk_load(library, structures, desk, dim, x, z) }
     fn starts(dim: u8, x: i32, z: i32) -> Option<Vec<mcstruct.Start>> { store.desk_starts(library, structures, desk, dim, x, z) }
     fn save(dim: u8, move c: mcchunk.SavedChunk) { store.desk_save(library, structures, desk, dim, move c) }
+    fn again(dim: u8, x: i32, z: i32) -> Option<mcchunk.Again> { store.desk_facts(desk, dim, x, z).again }
+    fn old_near(dim: u8, x: i32, z: i32) -> bool { store.old_near(dim, x, z) }
+    fn old(dim: u8, x: i32, z: i32) -> Option<mcgen.OldFacts> { store.desk_facts(desk, dim, x, z).old }
+    fn note_heights(dim: u8, x: i32, z: i32, move heights: Vec<f32>) { store.keep_heights(dim, x, z, heights) }
+    fn starts_changed(dim: u8, x: i32, z: i32, move starts: Vec<mcstruct.Start>) { store.desk_starts_changed(library, structures, desk, dim, x, z, starts) }
+}
+
+fn Store.desk_facts(s: Store, desk: std.sync.Mutex<Desk>, dim: u8, x: i32, z: i32) -> OldFacts needs { std.sys.Fs, std.sys.Clock } {
+    desk.with({ mut k => s.facts(mut k.worker, dim, x, z, mut k.lines) })
+}
+
+fn Store.desk_starts_changed(s: Store, library: mcstruct.Library, st: Structures, desk: std.sync.Mutex<Desk>, dim: u8, x: i32, z: i32, starts: Vec<mcstruct.Start>) needs { std.sys.Fs, std.sys.Clock } {
+    desk.with({ mut k => s.change_starts(library, st, mut k.worker, dim, x, z, starts, mut k.lines) })
 }
 
 fn Store.desk_status(s: Store, desk: std.sync.Mutex<Desk>, dim: u8, x: i32, z: i32) -> u8 needs { std.sys.Fs, std.sys.Clock } {
@@ -54,28 +67,91 @@ fn Store.desk_save(s: Store, library: mcstruct.Library, st: Structures, desk: st
 }
 
 /// What a chunk that waits to be written says of itself.
-fn Store.waiting_status(s: Store, dim: u8, x: i32, z: i32) -> Option<u8> {
+fn Store.waiting_level(s: Store, dim: u8, x: i32, z: i32) -> Option<(u8, OldFacts)> {
     if s.waiting() == 0 { return .None }
     let held = (move s.queue.with({ mut q => q.peek(Key { kind: .Chunk, dim, a: x.to_i64(), b: z.to_i64() }) }))?
-    let status = held.with({ p => if p is .Chunk(c) { c.rest.status.to_u8() } else { 0 } })
+    let what = level_in(held)
     std.sync.Shared.release(move held)
-    .Some(status)
+    .Some(what)
 }
 
-/// The status a chunk is saved with: 0 for none, and full for one that can't be read now but must
+fn level_in(held: std.sync.Shared<Payload>) -> (u8, OldFacts) {
+    held.with({ p => if p is .Chunk(c) { (level_of(c.rest), OldFacts.of(c.rest)) } else { (0u8, OldFacts.none()) } })
+}
+
+/// How far a chunk is saved, as `mcchunk.saved_level` says: 0 for none, and full for one that can't be read now but must
 /// not be made anew.
 pub fn Store.saved_status(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> u8 needs { std.sys.Fs, std.sys.Clock } {
-    if s.waiting_status(dim, x, z) is .Some(status) { return status }
+    s.saved_level(mut w, dim, x, z, mut lines).0
+}
+
+/// What a chunk says of itself if it's old.
+fn Store.facts(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> OldFacts needs { std.sys.Fs, std.sys.Clock } {
+    s.saved_level(mut w, dim, x, z, mut lines).1
+}
+
+fn Store.saved_level(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> (u8, OldFacts) needs { std.sys.Fs, std.sys.Clock } {
     let level: view Level = s.levels[dim.to_u64()]
     let at = mcticket.pack_chunk(x, z)
-    if level.known.with({ mut k => k.chunks.get_cloned(at) }) is .Some(what) {
-        if what == STOPPED { return FULL.to_u8() }
-        if what != REFUSED { return what - 1 }
-    }
+    let known: Option<(u8, OldFacts)> = level.known.with({ mut k =>
+        match k.chunks.get_cloned(at) {
+            .Some(STOPPED) => .Some((mcchunk.SAVED_FULL, OldFacts.none())),
+            .Some(REFUSED) | .None => .None,
+            .Some(what) => .Some((what - 1, k.facts.get_cloned(at) ?? OldFacts.none())),
+        }
+    })
+    if known is .Some(k) { return k.clone() }
+    if s.waiting_level(dim, x, z) is .Some(k) { return k.clone() }
     match s.read_and_keep(mut w, dim, x, z, mut lines) {
-        .Found(c) => c.rest.status.to_u8(),
-        .Missing | .Damaged { .. } => 0,
-        .Refused { .. } | .Stopped { .. } => FULL.to_u8(),
+        .Found(c) => (level_of(c.rest), OldFacts.of(c.rest)),
+        .Missing | .Damaged { .. } => (0, OldFacts.none()),
+        .Refused { .. } | .Stopped { .. } => (mcchunk.SAVED_FULL, OldFacts.none()),
+    }
+}
+
+/// Keeps the heights worked out for an old chunk; they go into its `blending_data` when it's saved next.
+fn Store.keep_heights(s: Store, dim: u8, x: i32, z: i32, heights: Vec<f32>) {
+    let at = mcticket.pack_chunk(x, z)
+    s.levels[dim.to_u64()].known.with({ mut k =>
+        let .Some(facts) = k.facts.get_cloned(at) else { return }
+        let facts = facts
+        let .Some(old) = facts.old.take() else { return }
+        let old = old
+        old.heights = heights.clone()
+        facts.old = .Some(old)
+        k.facts.insert(at, facts)
+    })
+}
+
+/// Notes what the structures that start in a chunk are from now on, and puts it into what is saved of the chunk.
+fn Store.change_starts(s: Store, library: mcstruct.Library, st: Structures, mut w: Worker, dim: u8, x: i32, z: i32, starts: Vec<mcstruct.Start>, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
+    let level: view Level = s.levels[dim.to_u64()]
+    let at = mcticket.pack_chunk(x, z)
+    let tag = mcstruct.structures_tag(library, starts, [], x, z) catch { e => return say(mut lines, "Failed to save chunk $x,$z: ${mcanvil.nbt_error_string(e)}") }
+    let .Some(told) = tag.get_compound("starts") else { return }
+    level.known.with({ mut k =>
+        let all = k.starts.remove(at) ?? mcnbt.Compound.new()
+        for e in told.entries() { all.put(e.key, e.value.clone()) }
+        k.starts.insert(at, all)
+    })
+    // The world may save the chunk while this is read; then that has the news already.
+    let puts = level.known.with({ mut k => k.put_count(at) })
+    match move s.load_saved(mut w, dim, x, z, mut lines) {
+        .Found(c) => {
+            let c = move c
+            c.finish(st.facts.tables())
+            let _ = s.put_state(dim, ChunkSave { chunk: c.chunk, rest: c.rest }, .Some(puts))
+        },
+        .Missing | .Damaged { .. } => {
+            let spec: view LevelSpec = level.spec
+            let chunk = mcworld.Chunk.new_sized(x, z, spec.min_section * 16, spec.sections * 16, spec.dimension)
+            let rest = new_rest(chunk, mcchunk.SAVED_STARTS.to_u32(), tag, [])
+            for kind in 0..6u64 { rest.heightmaps[kind] = .None }
+            rest.light_correct = false
+            rest.last_update = s.time.load(.Relaxed)
+            let _ = s.put_state(dim, ChunkSave { chunk, rest }, .Some(puts))
+        },
+        .Refused { .. } | .Stopped { .. } => {},
     }
 }
 
@@ -135,15 +211,20 @@ fn Store.load_starts(s: Store, library: mcstruct.Library, st: Structures, mut w:
         .Found(c) => c.rest.structures.clone(),
         _ => return .None,
     }
+    level.known.with({ mut k => k.with_new_pieces(mcticket.pack_chunk(x, z), mut structures) })
     .Some(mcstruct.load_starts(library, st.names, structures, st.seed))
 }
 
 fn Store.load_half(s: Store, library: mcstruct.Library, st: Structures, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Option<mcchunk.SavedChunk> needs { std.sys.Fs, std.sys.Clock } {
     let c = s.find(mut w, dim, x, z, mut lines)?
-    if !c.rest.opaque.is_empty() || c.rest.inhabited_time != 0 {
+    let c = move c
+    let at = mcticket.pack_chunk(x, z)
+    // Only those that will be saved by the generator again.
+    if level_of(c.rest) & ~mcchunk.SAVED_AGAIN != mcchunk.SAVED_FULL && (!c.rest.opaque.is_empty() || c.rest.inhabited_time != 0) {
         let kept = Kept { opaque: c.rest.opaque.clone(), inhabited_time: c.rest.inhabited_time }
-        s.levels[dim.to_u64()].kept.with({ mut k => k.insert(mcstruct.pack_chunk(x, z), move kept) })
+        s.levels[dim.to_u64()].kept.with({ mut k => k.insert(at, move kept) })
     }
+    s.levels[dim.to_u64()].known.with({ mut k => k.with_new_pieces(at, mut c.rest.structures) })
     .Some(half_of(library, st, move c))
 }
 
@@ -178,10 +259,11 @@ fn half_of(library: mcstruct.Library, st: Structures, move c: mcanvil.SavedChunk
     let references = mcstruct.load_references(st.names, rest.structures, x, z)
     let noise = noise_of(rest)
     let status = rest.status.to_u8()
+    let OldFacts { again, old } = OldFacts.of(rest)
     let chunk = move chunk
     chunk.block_ticks.clear()
     chunk.fluid_ticks.clear()
-    mcchunk.SavedChunk { status, chunk, worldgen_heights: heights, noise_biomes: noise, rest: mcchunk.Rest { extras, starts, references } }
+    mcchunk.SavedChunk { status, chunk, worldgen_heights: heights, noise_biomes: noise, rest: mcchunk.Rest { extras, starts, references }, again, old }
 }
 
 const DUMMY: str = "DUMMY"
@@ -217,7 +299,7 @@ fn Store.save_half(s: Store, library: mcstruct.Library, st: Structures, mut w: W
     let x = c.chunk.x
     let z = c.chunk.z
     // A full one that is saved has been in the world since, and may have changed.
-    if s.saved_status(mut w, dim, x, z, mut lines) == FULL.to_u8() { return }
+    if s.saved_status(mut w, dim, x, z, mut lines) & ~mcchunk.SAVED_AGAIN == mcchunk.SAVED_FULL { return }
     match move s.save_of(library, st, dim, move c) {
         .Ok(save) => s.put_chunk(dim, move save),
         .Err(why) => say(mut lines, "Failed to save chunk $x,$z: $why"),
@@ -226,7 +308,7 @@ fn Store.save_half(s: Store, library: mcstruct.Library, st: Structures, mut w: W
 
 /// A chunk of the generator's, as it is saved.
 fn Store.save_of(s: Store, library: mcstruct.Library, st: Structures, dim: u8, move c: mcchunk.SavedChunk) -> Result<ChunkSave, str> {
-    let mcchunk.SavedChunk { status, chunk, worldgen_heights, noise_biomes, rest: more } = move c
+    let mcchunk.SavedChunk { status, chunk, worldgen_heights, noise_biomes, rest: more, again, old } = move c
     let mcchunk.Rest { extras, starts, references } = move more
     let status = status.to_u32()
     let chunk = move chunk
@@ -234,11 +316,14 @@ fn Store.save_of(s: Store, library: mcstruct.Library, st: Structures, dim: u8, m
     let rest = new_rest(chunk, status, move structures, extras.marks)
     rest.light_correct = status == FULL
     rest.last_update = s.time.load(.Relaxed)
-    if s.levels[dim.to_u64()].kept.with({ mut k => k.remove(mcstruct.pack_chunk(chunk.x, chunk.z)) }) is .Some(k) {
+    let at = mcticket.pack_chunk(chunk.x, chunk.z)
+    let kept = s.levels[dim.to_u64()].kept.with({ mut k => if status == FULL { k.remove(at) } else { k.get_cloned(at) } })
+    if kept is .Some(k) {
         rest.opaque = k.opaque.clone()
         rest.inhabited_time = k.inhabited_time
-    }
-    if status < TERRAIN { for kind in 0..6u64 { rest.heightmaps[kind] = .None } }
+    } else if again.is_some() || old.is_some() { rest.opaque = packed_kept(tags_of(again, old)) ?? [] }
+    if again.is_none() { let _ = drop_retrogen(mut rest) }
+    if status < TERRAIN && again.is_none() { for kind in 0..6u64 { rest.heightmaps[kind] = .None } }
     if worldgen_heights.len() == 512 && status != FULL {
         for (from, kind) in [(0u64, 2i32), (256, 0)] {
             let map = chunk.heightmaps.by_id(kind)
@@ -247,13 +332,7 @@ fn Store.save_of(s: Store, library: mcstruct.Library, st: Structures, dim: u8, m
             rest.heightmaps[kind.to_u64()] = .Some([])
         }
     }
-    if status != FULL && noise_biomes.len() == chunk.section_count() * 64 {
-        for i in 0..chunk.section_count() {
-            let p = mcworld.PalettedContainer.new(noise_biomes[i * 64].to_u32(), .NoiseBiomes, biome_count(s.names))
-            for k in 1..64u64 { p.set_at(k.to_u32(), noise_biomes[i * 64 + k].to_u32()) }
-            rest.sections.push(mcanvil.ChunkSectionData.noise((chunk.min_y() >> 4) + i.to_i32(), .Some(p)))
-        }
-    }
+    if status != FULL { add_quarts(mut rest, noise_biomes, biome_count(s.names)) }
     for b in extras.block_entities { rest.block_entities.push(.Compound(s.entity_tag(b, chunk, status == FULL))) }
     if status != FULL { for e in extras.entities { rest.entities.push(.Compound(e.clone())) } }
     chunk.block_ticks.clear()
@@ -261,6 +340,16 @@ fn Store.save_of(s: Store, library: mcstruct.Library, st: Structures, dim: u8, m
     for t in extras.block_ticks { chunk.block_ticks.push(local(first_tick(t))) }
     for t in extras.fluid_ticks { chunk.fluid_ticks.push(local(first_tick(t))) }
     .Ok(ChunkSave { chunk, rest })
+}
+
+/// The biomes by quarter blocks, if there are any, as sections have them. `biomes` is how many the registry has.
+fn add_quarts(mut rest: mcanvil.ChunkNbt, quarts: Vec<u16>, biomes: u32) {
+    if quarts.len() != rest.section_count.to_u64() * 64 { return }
+    for i in 0..rest.section_count.to_u64() {
+        let p = mcworld.PalettedContainer.new(quarts[i * 64].to_u32(), .NoiseBiomes, biomes)
+        for k in 1..64u64 { p.set_at(k.to_u32(), quarts[i * 64 + k].to_u32()) }
+        rest.sections.push(mcanvil.ChunkSectionData.noise((rest.min_y >> 4) + i.to_i32(), .Some(p)))
+    }
 }
 
 fn first_tick(t: mcfeat.GenTick) -> mcticket.SavedTick {
@@ -292,7 +381,92 @@ pub fn Store.made_chunk(s: Store, library: mcstruct.Library, st: Structures, d: 
     let save = s.save_of(library, st, dim, mcchunk.SavedChunk { status: FULL.to_u8(), chunk, worldgen_heights: [], noise_biomes: [], rest })?
     let c = LoadedChunk.of(mcanvil.SavedChunk { chunk: save.chunk, rest: save.rest, to_prime: [] }, d, tables, mut lines)
     c.rest.entities = entities
+    c.changed = true
     .Ok(c)
+}
+
+/// As `load_chunk`, but it makes the biomes of upgraded chunks again as well, for which it needs the generator and reads the
+/// chunks around. Each thread has its own `biomes`.
+pub fn Store.load_whole(s: Store, m: mcchunk.Maker, library: mcstruct.Library, st: Structures, mut biomes: mcchunk.BiomeDesk, desk: std.sync.Mutex<Desk>, d: mcdata.Dataset, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> ChunkLoad needs { std.sys.Fs, std.sys.Clock } {
+    let tables: view mcworld.BlockTables = st.facts.tables()
+    let got = desk.with({ mut k =>
+        let got = s.load_saved(mut k.worker, dim, x, z, mut k.lines)
+        take_lines(mut k.lines, mut lines)
+        move got
+    })
+    let c = match move got {
+        .Missing => return .Missing,
+        .Found(c) => c,
+        .Damaged { why } => return .Damaged { why },
+        .Refused { why } | .Stopped { why, .. } => return .Refused { why },
+    }
+    if level_of(c.rest) != NEEDS_BIOMES { return .Found(LoadedChunk.of(move c, d, tables, mut lines)) }
+    let c = move c
+    if c.rest.status < mcchunk.SAVED_BIOMES.to_u32() {
+        let quarts = noise_of(c.rest)
+        let made: Result<(), mcgen.Thrown> = provide { GeneratorSaves(s, library, st, desk) } { (try mcchunk.finish_biomes(m, mut biomes, dim, mut c.chunk, quarts)) }
+        desk.with({ mut k => take_lines(mut k.lines, mut lines) })
+        if made is .Err(e) {
+            failed_load(mut lines, x, z, "${e.exception}: ${e.message}")
+            return .Refused { why: e.message.clone() }
+        }
+    }
+    // `new LevelChunk(level, protoChunk, ..)`: it's finished now, and not saved so.
+    c.rest.status = FULL
+    let _ = drop_retrogen(mut c.rest)
+    c.rest.sections.clear()
+    for kind in [0u64, 2] { c.rest.heightmaps[kind] = .None }
+    for kind in [1u64, 3, 4, 5] {
+        if c.rest.heightmaps[kind].is_some() { continue }
+        c.rest.heightmaps[kind] = .Some([])
+        c.to_prime.push(kind.to_i32())
+    }
+    // Its block entities wait as they are until the chunk ticks.
+    let waiting: Vec<mcnbt.Tag> = []
+    for t in std.mem.take(mut c.rest.block_entities) {
+        let .Compound(b) = t.clone() else { continue }
+        let b = b
+        b.put_bool("keepPacked", true)
+        waiting.push(.Compound(move b))
+    }
+    c.rest.block_entities = waiting
+    let done = LoadedChunk.of(move c, d, tables, mut lines)
+    done.changed = true
+    .Found(done)
+}
+
+fn take_lines(mut from: Vec<mcanvil.LogLine>, mut to: Vec<mcanvil.LogLine>) {
+    let all = std.mem.take(mut from)
+    for l in move all { to.push(move l) }
+}
+
+fn tags_of(again: Option<mcchunk.Again>, old: Option<mcgen.OldFacts>) -> mcnbt.Compound {
+    let out = mcnbt.Compound.new()
+    if old is .Some(o) {
+        let b = mcnbt.Compound.new()
+        b.put_int("min_section", o.min_section)
+        b.put_int("max_section", o.max_section)
+        if o.heights.len() == 16 {
+            let list: Vec<mcnbt.Tag> = []
+            for h in o.heights { list.push(.Float(h)) }
+            b.put_list("heights", move list)
+        }
+        out.put_compound(BLENDING, move b)
+    }
+    if again is .Some(a) {
+        let r = mcnbt.Compound.new()
+        r.put_string("target_status", STATUSES[a.target.to_u64()])
+        let steps: Vec<mcnbt.Tag> = []
+        for i in 1..STATUSES.len() { if a.steps >> i.to_u16() & 1 != 0 { steps.push(.String(STATUSES[i].clone())) } }
+        r.put_list("statuses_to_rerun", move steps)
+        if a.missing_bedrock != [0, 0, 0, 0] {
+            let words: Vec<i64> = []
+            for w in a.missing_bedrock { words.push(w.cast_signed()) }
+            r.put_long_array("missing_bedrock", words)
+        }
+        out.put_compound(RETROGEN, move r)
+    }
+    out
 }
 
 /// The block entities that were kept as tags until somebody needs them, made now, as `LevelChunk`'s

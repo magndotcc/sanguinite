@@ -11,8 +11,6 @@ pub struct Kit {
     loot: mcitem.LootBook
     fuel: mcitem.FuelBook
     scratch: mcitem.LootScratch
-    /// `RandomSequences`: loot tables' own random numbers, the same for all levels.
-    pub sequences: Map<str, mcitem.Rand>
 }
 
 /// A player as block entities see them.
@@ -32,12 +30,19 @@ pub struct Guest {
     /// The container they look into, and its other half.
     pub looks: Option<mctile.Pos>
     pub looks_too: Option<mctile.Pos>
+    pub alive: bool
+    /// How often they woke the sculk, and whether that is news for `Game.take_warnings`.
+    pub warnings: Warnings
+    pub warned: bool
 }
 
 /// A game event on its way to the sculk near it.
 @derive(Copy)
 struct Whisper {
     event: u8
+    /// The network id of who made it, 0 for nobody, and whether it dampens what it does.
+    by: i32
+    damped: bool
     at: mctile.Vec3
     source: Option<mctile.Uid>
     state: Option<u32>
@@ -55,6 +60,8 @@ pub struct TileWork {
     /// The game data. It and `kit` belong to the level at hand; the others have none.
     pub data: Option<Box<mcdata.Dataset>>
     pub kit: Option<Box<Kit>>
+    /// `RandomSequences`, the server's: what loot tables and `/random` draw from. At the level at hand as well.
+    pub sequences: Option<mcexec.Sequences>
     /// Empty stores for `mctile` to work with.
     spares: Vec<mctile.Tiles>
     /// The adapters that take the level in; one is away while it works.
@@ -64,6 +71,10 @@ pub struct TileWork {
     /// Where sculk listens.
     ears: Vec<mctile.Pos>
     whispers: Vec<Whisper>
+    /// Wardens and allays: they hear, too.
+    mob_ears: Vec<mcentity.Handle>
+    /// A creaking that was hit, for its heart, while entities are lent out.
+    struck: Option<(mctile.Uid, mctile.CreakingView)>
     /// Experience that is to come into the world, see `Game.pay_out`.
     orbs: Vec<(mctile.Vec3, i32)>
     /// Block entities that went, for the menus open on them.
@@ -107,7 +118,7 @@ pub struct TileWork {
 
 fn TileWork.new(seed: i64) -> TileWork {
     TileWork {
-        data: .None, kit: .None, spares: [], side: [], guests: [], ears: [], whispers: [], orbs: [], lost: [], simulated: mcticket.LongMap.new(16),
+        data: .None, kit: .None, sequences: .None, spares: [], side: [], guests: [], ears: [], whispers: [], mob_ears: [], struck: .None, orbs: [], lost: [], simulated: mcticket.LongMap.new(16),
         sound_seed: seed.wrapping_mul(31).wrapping_add(17) & LCG_MASK, world_seed: 0, placing: .None, placer_is_operator: false,
         loot_at: mcblock.Pos { x: 0, y: 0, z: 0 }, shoves: [], deeds: [], growths: [], fertile: false, noclip: 255, miner: .None, remains: .None, boom: .None, blows: [], blast: .None,
         placer: "", asks: [],
@@ -127,9 +138,7 @@ fn tool_up(mut l: mcblock.Level<LiveWorld>, d: mcdata.Dataset, move t: ItemTable
     l.w.work.spares.clear()
     l.w.work.side.clear()
     let ItemTables { rules, loot, fuel } = move t
-    let sequences: Map<str, mcitem.Rand> = Map.new()
-    if std.mem.replace(mut l.w.work.kit, .None) is .Some(old) { sequences = old.view().sequences.clone() }
-    l.w.work.kit = .Some(Box.new(Kit { rules, loot, fuel, scratch: mcitem.LootScratch.new(), sequences }))
+    l.w.work.kit = .Some(Box.new(Kit { rules, loot, fuel, scratch: mcitem.LootScratch.new() }))
     l.w.work.boom = .Some(Box.new(Boom.new(d)))
     for _ in 0..4 { l.w.work.spares.push(mctile.Tiles.new(d, still_key())) }
     // One for a call from outside, and one for what that calls through block behaviour.
@@ -143,6 +152,7 @@ fn tool_up(mut l: mcblock.Level<LiveWorld>, d: mcdata.Dataset, move t: ItemTable
 pub fn TileWork.trade_tools(mut a: TileWork, mut b: TileWork) {
     std.mem.swap(mut a.data, mut b.data)
     std.mem.swap(mut a.kit, mut b.kit)
+    std.mem.swap(mut a.sequences, mut b.sequences)
     std.mem.swap(mut a.side, mut b.side)
     std.mem.swap(mut a.spares, mut b.spares)
     std.mem.swap(mut a.boom, mut b.boom)
@@ -261,9 +271,15 @@ fn LiveWorld.next_sound_seed(mut w: LiveWorld) -> i64 {
 
 /// A game event for the sculk near; `source` is the player who made it.
 pub fn LiveWorld.whisper(mut w: LiveWorld, at: mctile.Vec3, name: str, source: u64, state: Option<u32>) {
-    if w.work.ears.is_empty() || w.work.whispers.len() >= MOST_WHISPERS { return }
+    if w.work.ears.is_empty() && w.work.mob_ears.is_empty() { return }
     let .Some(event) = mctile.event_id(if name.starts_with("minecraft:") { name.clone() } else { "minecraft:${name}" }) else { return }
-    let h = Whisper { event, at, source: .None, state, spectator: false, careful: false }
+    w.whisper_id(at, event, source, state)
+}
+
+/// The same by the game event's registry id.
+fn LiveWorld.whisper_id(mut w: LiveWorld, at: mctile.Vec3, event: u8, source: u64, state: Option<u32>) {
+    if (w.work.ears.is_empty() && w.work.mob_ears.is_empty()) || w.work.whispers.len() >= MOST_WHISPERS { return }
+    let h = Whisper { event, by: (source & 0xFFFF_FFFF).to_u32().cast_signed(), damped: false, at, source: .None, state, spectator: false, careful: false }
     for g in w.work.guests {
         if source != 0 && g.id == source {
             h.source = .Some(g.uid)
@@ -405,4 +421,26 @@ fn LiveWorld.compost_with(mut w: LiveWorld, state: u32, stack: mcslot.ItemStack)
     let layers = k.view().fuel.compost(d.view(), k.view().rules, stack, state.to_i32(), mut r)
     w.seed = r.a
     layers
+}
+
+/// What upgrading old chunks needs beside block behaviour.
+impl mcchunk.UpgradedWorld for LiveWorld {
+    fn swap_chest_items(mut w: LiveWorld, a: mcblock.Pos, b: mcblock.Pos) {
+        let (first, second) = (tile_pos(a), tile_pos(b))
+        let .Some(one) = chest_items(w.tiles.get(first)) else { return }
+        let .Some(other) = chest_items(w.tiles.get(second)) else { return }
+        let _ = w.tiles.edit(first, { mut e => e.items = other.clone() })
+        let _ = w.tiles.edit(second, { mut e => e.items = one.clone() })
+    }
+    fn schedule_kept_fluid(mut w: LiveWorld, p: mcblock.Pos, fluid: u8, delay: i32, priority: i32) {
+        if fluid == 0 { return }
+        w.tick_order += 1
+        let _ = w.fluid_ticks.schedule(mcticket.ScheduledTick { kind: fluid.to_u32(), x: p.x, y: p.y, z: p.z, trigger: w.time + delay.to_i64(), priority: mcticket.clamp_priority(priority), sub: w.tick_order })
+    }
+}
+
+/// What is in a chest, or none for anything else.
+priv fn chest_items(e: Option<view mctile.BlockEntity>) -> Option<Vec<mcslot.ItemStack>> {
+    let .Some(x) = e else { return .None }
+    if x.kind == .Chest || x.kind == .TrappedChest { .Some(x.items.clone()) } else { .None }
 }

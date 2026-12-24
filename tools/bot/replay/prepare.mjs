@@ -13,7 +13,12 @@ for (const [name, b] of Object.entries(JSON.parse(fs.readFileSync(blocksFile, 'u
 }
 const unescape = s => s.replace(/\\([\\tnr])/g, (_, c) => ({ '\\': '\\', t: '\t', n: '\n', r: '\r' })[c])
 const words = {}
-for (const l of fs.readFileSync(path.join(logsDir, 'names.tsv'), 'utf8').split('\n')) if (l.startsWith('text\t')) { const f = l.split('\t'); words[f[1]] = unescape(f[2] ?? '') }
+const tests = []
+for (const l of fs.readFileSync(path.join(logsDir, 'names.tsv'), 'utf8').split('\n')) {
+  const f = l.split('\t')
+  if (f[0] === 'text') words[f[1]] = unescape(f[2] ?? '')
+  if (f[0] === 'gametest' || f[0] === 'environment') tests.push([f[0], f[1], unescape(f[2])])
+}
 
 /// `Inventory` and `getSlot` numbers as /item calls them.
 function slotName (n) {
@@ -76,5 +81,5 @@ for (const file of new Set(scenes.map(s => s.group))) {
     else if (/^(entity|block|floor|slot|put) /.test(l)) scene.setup[steps++].before = runs
   }
 }
-fs.writeFileSync(out, zlib.gzipSync(JSON.stringify({ words, scenes })))
+fs.writeFileSync(out, zlib.gzipSync(JSON.stringify({ words, tests, scenes })))
 console.log(`${scenes.length} scenes, ${scenes.reduce((n, s) => n + s.runs.length, 0)} commands -> ${out}`)

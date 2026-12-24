@@ -117,6 +117,11 @@ pub struct Game {
     pub service_keys: Vec<mccrypt.RsaPublicKey>
     /// What grows trees, and the level it did so in last.
     gardener: Option<(u8, Box<mcfeat.Decorator>)>
+    /// The dragon's fight, see live_fight.blood.
+    end_builder: Option<Box<EndBuilder>>
+    dragon_bar: DragonBar
+    end_pillars: Vec<mcobject.Spike>
+    wither_bars: Vec<WitherBar>
     /// What `locate` and `place` ask, and the files it is made from: command_places.blood.
     finder: Option<Box<Finder>>
     pub place_files: Option<PlaceFiles>
@@ -182,6 +187,15 @@ pub struct Game {
     pub sky: Sky
     /// What stands in the store while an entity ticks, see `Game.lend`.
     spare: Option<mcentity.Entities>
+    /// Tables that take the place of an entity's own while it goes through a portal, see entity_travel.blood.
+    spare_env: Option<mcentity.Env>
+    /// The falling block that just went through a portal goes on here too, to or from the End.
+    portal_double: bool
+    /// Who waits for chunks on the other side of a portal, for the rest of its tick.
+    held: Option<Held>
+    /// Holds the level while block entities bring mobs, and tables for them when no worker has any, see `Game.with_mobs`.
+    apart: Vec<TileSide>
+    own_tables: Option<Box<mcdata.Dataset>>
     /// What traders did while entities were lent out, see trading.blood.
     trade_news: Vec<TradeNews>
     pub nature: Nature
@@ -200,6 +214,9 @@ pub struct Game {
     roused: Vec<mcentity.Handle>
     /// level.dat, and when everything is saved next.
     about: mcanvil.LevelData
+    /// What players saved with structure blocks, and the world's folder, empty while nothing is saved.
+    templates: TemplateStore
+    world_folder: str
     autosaves: mcsave.Autosave
     /// Chunks the workers are bringing into the form saved ones have.
     finishing: u64
@@ -215,8 +232,13 @@ pub struct Game {
 }
 
 pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, move effects: mcitem.EffectBook, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game fails { SetupFailed } {
-    let nature = Nature.new(data, level.w.life.seeds.next_long())
+    let seed = level.w.life.seeds.next_long()
     let places = mcitem.Rand.legacy(level.w.life.seeds.next_long())
+    // Made now, so that the first tick needs not, and its block table is there for what spawns.
+    let env = entity_env(data, level.b, seed ^ 0xe471)
+    let nature = Nature.new(data, seed, env.table)
+    env.items = nature.gear.clone()
+    level.w.life.env = .Some(env)
     level.w.life.learn(data, nature.lore)
     let goals = Goals.load(data)?
     let stat_types = mcstats.StatTypes.new(data) catch { std.NotFound { .. } => fail SetupFailed { message: "the data file lacks statistics" } }
@@ -238,6 +260,10 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         access: access.clone(),
         service_keys: [],
         gardener: .None,
+        end_builder: .None,
+        dragon_bar: DragonBar.new(),
+        end_pillars: [],
+        wither_bars: [],
         finder: .None,
         place_files: .None,
         chunks: ChunkService.new(rules.view_distance, rules.simulation_distance, source),
@@ -282,6 +308,11 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         errands: Errands {},
         sky: sky.clone(),
         spare: .None,
+        spare_env: .None,
+        portal_double: false,
+        held: .None,
+        apart: [],
+        own_tables: .None,
         trade_news: [],
         nature,
         track_kinds: TrackKinds.load(data),
@@ -292,6 +323,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         bed_now: mcenv.BedRule { can_sleep: .Never, can_set_spawn: .Never },
         owed_scores: [],
         roused: [],
+        templates: TemplateStore.new(), world_folder: "",
         about: mcsave.NewWorld { name: "world", game_type: saved_mode(rules.game_mode), difficulty: saved_level(rules.difficulty), hardcore: rules.hardcore }.level(),
         autosaves: mcsave.Autosave.new(),
         finishing: 0,
@@ -360,6 +392,7 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
         .ContainerSlotStateChanged(s) => g.take_slot_state(i, s),
         .EditBook(b) => g.take_book(i, b),
         .BundleItemSelected(b) => g.take_bundle_choice(i, b.slot_id, b.selected_item_index),
+        .EntityTagQuery(q) => g.take_entity_query(i, q),
         .BlockEntityTagQuery(q) => g.take_tile_query(i, q),
         .SignUpdate(u) => g.take_sign_text(i, u),
         .PlaceRecipe(p) => g.take_place_recipe(i, p),
@@ -372,7 +405,7 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
             if g.players[i].is_loaded() { g.players[i].sneaking = (p.flags & 32) != 0 }
         },
         .SeenAdvancements(p) => g.see_advancements(i, p.tab),
-        .PlayerCommand(c) => g.take_player_command(i, c.action),
+        .PlayerCommand(c) => g.take_player_command(i, c.action, c.data),
         .PlayerAbilities(a) => g.players[i].flying = (a.flags & mcplay.ABILITY_FLYING) != 0 && (g.players[i].is_creative() || g.players[i].is_spectator()),
         .PlayerLoaded(_) => g.players[i].motion.load_timer = 0,
         .ChunkBatchReceived(b) => g.players[i].sender.acknowledge_batch(b.desired_chunks_per_tick),
@@ -389,6 +422,15 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
             mcwire.write_i64(mut g.players[i].out.bytes, p.time)
             g.players[i].out.finish()
         },
+        .ChangeDifficulty(c) => g.take_difficulty(w, i, c.difficulty),
+        .LockDifficulty(l) => g.take_difficulty_lock(i, l.locked),
+        .ChangeGameMode(c) => g.take_game_mode(w, i, c.mode),
+        .SetGameRule(s) => g.take_game_rules(w, i, s.entries),
+        .ResourcePack(r) => g.take_pack_answer(w, i, r),
+        // Nobody asked: bmc sends no cookie requests in play.
+        .CookieResponse(_) => g.drop_player(w, i, "multiplayer.disconnect.unexpected_query_response"),
+        // Vanilla does nothing with these; keep-alives never come here.
+        .Pong(_) | .CustomPayload(_) | .CustomClickAction(_) | .KeepAlive(_) => {},
         _ => {},
     }
     let at = g.players[i].at
@@ -461,6 +503,7 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         g.send_chunks()
         for i in 0..g.players.len() { if g.players[i].dim == dim { g.tick_hands(i) } }
         g.track_entities()
+        g.show_wither_bars()
         g.save_chunks(w)
     }
     g.travel()
@@ -487,6 +530,7 @@ priv fn Game.tick_level(mut g: Game, w: Wires) needs { std.sys.Clock } {
     if runs { let _ = g.level.w.border.tick() }
     g.level.w.darken = g.sky.darken
     g.level.w.raining = g.sky.weather.is_raining()
+    g.level.w.thundering = g.sky.weather.is_thundering()
     g.level.w.difficulty = g.rules.difficulty
     g.level.w.climate.begin(g.sky.clocks, g.sky.weather)
     g.level.w.people.clear()
@@ -517,13 +561,17 @@ priv fn Game.tick_level(mut g: Game, w: Wires) needs { std.sys.Clock } {
     if g.goes_on() {
         // `entityTickList.forEach`; players tick with their connections.
         g.do_deeds()
-        g.tick_entities()
+        if runs { g.tick_dragon_fight(w) }
+        g.tick_entities(w)
+        g.show_dragon_bar()
         g.tell_mobs()
-        if runs { run_tiles(mut g.level, g.data, mut g.chunks.simulated) }
+        if runs { g.tick_tiles(w) }
         g.take_warnings()
         g.shove_all()
+        g.tend_hives(w)
         g.do_deeds()
     }
+    g.answer_tiles(w)
     g.blow_up()
     g.pay_out()
     g.send_effects()

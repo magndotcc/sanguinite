@@ -34,7 +34,8 @@ export class Server {
   run (command) {
     const work = this.asked.then(async () => {
       const from = this.log.length
-      this.proc.stdin.write(`${command}\ntime query gametime\n`)
+      // Asked for the time itself, one answer is all: a second would be taken for that to the next command.
+      this.proc.stdin.write(command === 'time query gametime' ? `${command}\n` : `${command}\ntime query gametime\n`)
       const end = Date.now() + 10000
       for (;;) {
         const m = /The game time is (\d+)/.exec(this.log.slice(from))

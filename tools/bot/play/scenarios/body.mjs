@@ -131,7 +131,7 @@ async function die (s, p, o) {
 }
 
 async function dying (s) {
-  const p = await s.join(), q = await s.join(), o = await s.floor(8, 8)
+  const p = await s.join(), q = await s.join(), o = await s.floor(40, 8) // far from the spawn, or whoever comes back stands in their own orbs
   await s.bring(q, plus(o, 4, 0, 4)); await s.bring(p, o)
   // Some things roll as far as the onlooker, who must not pick them up.
   await s.must(`gamemode spectator ${q.name}`)
@@ -163,7 +163,13 @@ async function dying (s) {
   await until(() => p.block(p.feet()) !== undefined, 8000, 'no chunks after the respawn'); await p.settle()
   // Back for the things.
   await s.bring(p, plus(o, 0, 0, -5))
-  for (const name of ['diamond', 'stone_sword', 'oak_planks']) for (const e of p.lying(name, 16, o)) if (p.entities.has(e.id)) await p.walk(e.x, e.z, { within: 0.4 })
+  // They still roll while one walks, and nobody can pick them up in the first 40 ticks: to where they are now, until they are taken.
+  for (const name of ['diamond', 'stone_sword', 'oak_planks']) {
+    for (const end = Date.now() + 8000; !p.count(name) && Date.now() < end; await sleep(100)) {
+      const e = p.lying(name, 16, o)[0]
+      if (e) await p.walk(e.x, e.z, { within: 0.4 })
+    }
+  }
   await p.has('diamond', 3); await p.has('stone_sword', 1); await p.has('oak_planks', 64)
   return 'dead, buried and dug up again'
 }

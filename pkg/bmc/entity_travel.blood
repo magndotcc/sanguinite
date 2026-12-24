@@ -1,0 +1,456 @@
+// What is no player on its way from level to level: mobs, items, projectiles, boats and carts with who sits in them.
+// `mctravel` knows the rules and the order; here is what it needs of the entity stores. An entity's number there is
+// `entity_bits`, a player's that of their connection.
+namespace bmc
+
+/// Which portal a block is.
+fn portal_kind(b: mcblock.Blocks, state: u32) -> Option<mctravel.Portal> {
+    let block = b.block(b.known(state))
+    if block == mcblock.B_NETHER_PORTAL { .Some(.Nether) } else if block == mcblock.B_END_PORTAL { .Some(.End) } else if block == mcblock.B_END_GATEWAY { .Some(.Gateway) } else { .None }
+}
+
+// ---- who is in a portal ----
+
+fn EntityStore.contact_of(s: EntityStore, h: mcentity.Handle) -> Option<mctravel.Contact> {
+    for p in s.portals { if p.0 == h { return .Some(p.1) } }
+    .None
+}
+
+fn EntityStore.set_contact(mut s: EntityStore, h: mcentity.Handle, c: Option<mctravel.Contact>) {
+    for k in 0..s.portals.len() {
+        if s.portals[k].0 != h { continue }
+        if c is .Some(new) { s.portals[k] = (h, new) } else { let _ = s.portals.try_remove(k) }
+        return
+    }
+    if c is .Some(new) { s.portals.push((h, new)) }
+}
+
+/// It would have gone already if the other side were there: vanilla stops the whole server for that long, here only it stands still.
+fn EntityStore.waits_to_go(s: EntityStore, h: mcentity.Handle) -> bool {
+    if s.portals.is_empty() { return false }
+    if s.contact_of(h) is .Some(c) { c.waiting } else { false }
+}
+
+/// Forgets those who are gone. Not while the store is lent out.
+fn EntityStore.tidy_portals(mut s: EntityStore) {
+    let k: u64 = 0
+    while k < s.portals.len() {
+        if s.es.is_alive(s.portals[k].0) { k += 1 } else { let _ = s.portals.try_remove(k) }
+    }
+    k = 0
+    while k < s.pearls.len() {
+        if s.es.is_alive(s.pearls[k].0) { k += 1 } else { let _ = s.pearls.try_remove(k) }
+    }
+    k = 0
+    while k < s.used_portal.len() {
+        if s.es.by_entity_id(s.used_portal[k]) is .Some(_) { k += 1 } else { let _ = s.used_portal.try_remove(k) }
+    }
+}
+
+/// The portal blocks an entity came into during its tick so far, taken out of what is still to be carried out.
+priv fn Game.take_felt(mut g: Game, entity: i32, mut out: Vec<(mctravel.Portal, mcblock.Pos)>) {
+    let k: u64 = 0
+    while k < g.level.w.life.happened.len() {
+        let e = g.level.w.life.happened[k]
+        if e is .InsideBlock { entity: who, x, y, z, state } {
+            if who == entity {
+                if portal_kind(g.level.b, state) is .Some(portal) {
+                    out.push((portal, mcblock.Pos { x, y, z }))
+                    let _ = g.level.w.life.happened.try_remove(k)
+                    continue
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+/// `handlePortal` within an entity's tick, see `mcentity.World.tick_portal`.
+fn Game.entity_portal(mut g: Game, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, in_flight: bool) {
+    if es.hot[i].type_id == mcentity.PLAYER_TYPE_ID { return }
+    let h = es.at(i)
+    let felt: Vec<(mctravel.Portal, mcblock.Pos)> = []
+    if !g.level.w.life.happened.is_empty() { g.take_felt(es.hot[i].entity_id, mut felt) }
+    let there = g.level.w.life.contact_of(h)
+    if felt.is_empty() {
+        if there is .None {
+            if !in_flight && es.hot[i].portal_cooldown > 0 { es.hot[i].portal_cooldown -= 1 }
+            return
+        }
+        if in_flight { if there is .Some(c) { if !c.inside { return } } }
+    }
+    let here = g.dim
+    g.portal_double = false
+    g.come_home(mut es, mut env)
+    let e = entity_bits(here, h)
+    for (portal, p) in felt { mctravel.touch(mut g, e, portal, p) }
+    let inside = if g.level.w.life.contact_of(h) is .Some(c) { c.inside } else { false }
+    if !in_flight || inside { mctravel.tick_portal(mut g, e) }
+    g.go_back_out(here, mut es, mut env)
+    // It would be gone now if the other side were there: the rest of its tick must not happen, see `Game.end_hold`.
+    if es.is_alive(h) && g.level.w.life.waits_to_go(h) {
+        // Its riders are put aside: from a vehicle that is gone they would get off.
+        g.held = .Some(Held { who: h, hot: es.hot[i].clone(), riders: std.mem.take(mut es.cold[i].passengers) })
+        es.hot[i].alive = false
+    }
+}
+
+/// Somebody who waits for chunks on the other side of a portal, as they were when they should have gone.
+struct Held {
+    who: mcentity.Handle
+    hot: mcentity.Hot
+    riders: Vec<mcentity.Handle>
+}
+
+/// After the tick of an entity that waits for the other side of a portal: it is there again.
+fn Game.end_hold(mut g: Game, mut es: mcentity.Entities) {
+    let held = std.mem.replace(mut g.held, Option.None)
+    if move held is .Some(it) {
+        let Held { who, hot, riders } = move it
+        let i = who.slot.to_u64()
+        es.hot[i] = hot
+        es.cold[i].passengers = riders
+    }
+}
+
+/// Within an entity's tick: its level's entities and their tables come home for a journey, which goes on in another
+/// level. Nothing that happened is carried out before the entity's tick is over.
+priv fn Game.come_home(mut g: Game, mut es: mcentity.Entities, mut env: mcentity.Env) {
+    let spare = std.mem.replace(mut g.spare_env, Option.None) ?? g.new_env()
+    g.level.w.seed = env.random.seed
+    std.mem.swap(mut env, mut spare)
+    g.level.w.life.env = .Some(spare)
+    std.mem.swap(mut es, mut g.level.w.life.es)
+    g.level.w.life.lent = false
+}
+
+/// The end of `come_home`: all is as the entity's tick left it.
+priv fn Game.go_back_out(mut g: Game, here: u8, mut es: mcentity.Entities, mut env: mcentity.Env) {
+    let _ = g.visit(here)
+    std.mem.swap(mut es, mut g.level.w.life.es)
+    g.level.w.life.lent = true
+    let tables = std.mem.replace(mut g.level.w.life.env, Option.None)
+    if move tables is .Some(t) {
+        std.mem.swap(mut env, mut t)
+        g.spare_env = .Some(t)
+    }
+    env.random.seed = g.level.w.seed
+}
+
+/// An entity came into a portal block after its last look at portals: that counts from its next tick on. False for other blocks.
+fn Game.portal_touched(mut g: Game, entity: i32, p: mcblock.Pos, state: u32) -> bool {
+    let .Some(portal) = portal_kind(g.level.b, state) else { return false }
+    let .Some(h) = g.level.w.life.es.by_entity_id(entity) else { return true }
+    let .Some(k) = g.level.w.life.es.slot(h) else { return true }
+    if g.level.w.life.es.hot[k].type_id != mcentity.PLAYER_TYPE_ID { mctravel.touch(mut g, entity_bits(g.dim, h), portal, p) }
+    true
+}
+
+// ---- who is who ----
+
+/// The number of whoever has this handle in a level.
+fn Game.traveller_number(g: Game, dim: u8, h: mcentity.Handle) -> Option<u64> {
+    let life: view EntityStore = g.world_of(dim).life
+    let .Some(i) = life.es.slot(h) else { return .None }
+    if life.es.hot[i].type_id != mcentity.PLAYER_TYPE_ID { return .Some(entity_bits(dim, h)) }
+    for p in 0..g.players.len() { if g.players[p].is_in(dim) && g.players[p].body == h { return .Some(g.players[p].conn) } }
+    .None
+}
+
+/// The level and slot of a number: an entity, or a player's body.
+fn Game.slot_of_number(g: Game, e: u64) -> Option<(u8, u64)> {
+    if g.find(e) is .Some(p) {
+        if g.players[p].trip.away { return .None }
+        let dim = g.players[p].dim
+        let .Some(i) = g.world_of(dim).life.es.slot(g.players[p].body) else { return .None }
+        return .Some((dim, i))
+    }
+    let .Some((dim, h)) = g.entity_of(e) else { return .None }
+    let .Some(i) = g.world_of(dim).life.es.slot(h) else { return .None }
+    .Some((dim, i))
+}
+
+fn Game.entity_who(g: Game, e: u64) -> mctravel.Who {
+    let gone = mctravel.Who { kind: mcentity.TYPE_MARKER, dim: OVERWORLD, at: NOWHERE_AT, alive: false, removed: true }
+    let .Some((dim, h)) = g.entity_of(e) else { return gone }
+    let es: view mcentity.Entities = g.world_of(dim).life.es
+    let .Some(i) = es.slot(h) else { return gone }
+    let t = es.hot[i].type_id
+    mctravel.Who {
+        kind: t, dim, at: spot_of(es, i), speed: mcentity.known_movement(es, i), yaw: es.hot[i].y_rot, pitch: es.hot[i].x_rot, width: es.hot[i].width, height: es.hot[i].height,
+        on_ground: es.hot[i].on_ground, alive: mcentity.still_alive(es, i), removed: es.hot[i].removed != mcentity.REMOVED_NOT,
+        sleeping: mcentity.is_living(es, i) && es.hot[i].pose == mcentity.POSE_SLEEPING, cooldown: es.hot[i].portal_cooldown,
+        bound: t == mcentity.TYPE_CREAKING && es.cold[i].data.block_pos(mcbrain.FIELD_HEART) is .Some(_), silent: es.hot[i].silent,
+    }
+}
+
+// ---- riding ----
+
+fn Game.vehicle_number(g: Game, e: u64) -> Option<u64> {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return .None }
+    let v = g.world_of(dim).life.es.hot[i].vehicle
+    g.traveller_number(dim, v)
+}
+
+fn Game.rider_numbers(g: Game, e: u64, mut out: Vec<u64>) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    for h in g.world_of(dim).life.es.cold[i].passengers { if g.traveller_number(dim, h) is .Some(n) { out.push(n) } }
+}
+
+/// A player is where their body was put.
+priv fn Game.at_body(mut g: Game, e: u64) {
+    let .Some(p) = g.find(e) else { return }
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let at = spot_of(g.world_of(dim).life.es, i)
+    g.players[p].at.x = at.x
+    g.players[p].at.y = at.y
+    g.players[p].at.z = at.z
+}
+
+/// Off what it rides: `beside` it where there is room, or where it is.
+fn Game.get_off_vehicle(mut g: Game, e: u64, beside: bool) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    if !mcentity.is_passenger(g.world_of(dim).life.es, i) { return }
+    let old = g.visit(dim)
+    if beside {
+        let b = g.lend()
+        mcentity.get_off(mut b.es, g, mut b.env, i)
+        g.put_back(b)
+    } else { mcentity.unride(mut g.level.w.life.es, i) }
+    let _ = g.visit(old)
+    g.at_body(e)
+}
+
+fn Game.get_on_vehicle(mut g: Game, e: u64, vehicle: u64) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let .Some((other, v)) = g.slot_of_number(vehicle) else { return }
+    if dim != other { return }
+    let old = g.visit(dim)
+    let b = g.lend()
+    if mcentity.ride(mut b.es, i, v) { mcentity.seat_rider(mut b.es, b.env, v, i) }
+    g.put_back(b)
+    let _ = g.visit(old)
+    g.at_body(e)
+}
+
+// ---- moving ----
+
+fn Game.place_entity(mut g: Game, e: u64, to: mctravel.Move) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let old = g.visit(dim)
+    mcentity.move_to(mut g.level.w.life.es, i, to.at.x, to.at.y, to.at.z)
+    let (yaw, pitch) = (to.yaw % 360.0f32, std.num.clamp(to.pitch, -90.0f32, 90.0f32) % 360.0f32)
+    let living = mcentity.is_living(g.level.w.life.es, i)
+    g.level.w.life.es.hot[i].y_rot = yaw
+    g.level.w.life.es.hot[i].x_rot = pitch
+    g.level.w.life.es.hot[i].xo = g.level.w.life.es.hot[i].x
+    g.level.w.life.es.hot[i].yo = g.level.w.life.es.hot[i].y
+    g.level.w.life.es.hot[i].zo = g.level.w.life.es.hot[i].z
+    g.level.w.life.es.hot[i].x_rot_o = pitch
+    g.level.w.life.es.hot[i].vx = to.speed.x
+    g.level.w.life.es.hot[i].vy = to.speed.y
+    g.level.w.life.es.hot[i].vz = to.speed.z
+    g.level.w.life.es.hot[i].teleported = true
+    g.level.w.life.es.cold[i].steps.clear()
+    if living { g.level.w.life.es.cold[i].living.y_head = yaw }
+    let _ = g.visit(old)
+}
+
+/// Those who ride on it come along.
+priv fn seat_all(mut es: mcentity.Entities, env: mcentity.Env, v: u64, depth: i32) {
+    for h in es.cold[v].passengers.clone() {
+        let .Some(j) = es.slot(h) else { continue }
+        mcentity.seat_rider(mut es, env, v, j)
+        if depth < 64 { seat_all(mut es, env, j, depth + 1) }
+    }
+}
+
+fn Game.snap_entity(mut g: Game, e: u64, at: mcphys.Vec3) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let old = g.visit(dim)
+    let b = g.lend()
+    mcentity.move_to(mut b.es, i, at.x, at.y, at.z)
+    b.es.hot[i].xo = b.es.hot[i].x
+    b.es.hot[i].yo = b.es.hot[i].y
+    b.es.hot[i].zo = b.es.hot[i].z
+    b.es.hot[i].teleported = true
+    seat_all(mut b.es, b.env, i, 0)
+    g.put_back(b)
+    let _ = g.visit(old)
+}
+
+// ---- from one level into another ----
+
+/// `EntityType.create` and `restoreFrom`: a new one of its kind in `dim`, with all that is saved of the old one.
+fn Game.recreate_entity(mut g: Game, e: u64, dim: u8) -> Option<u64> {
+    let .Some((from, i)) = g.slot_of_number(e) else { return .None }
+    let old = g.visit(from)
+    let kind = g.level.w.life.es.hot[i].type_id
+    let cooldown = g.level.w.life.es.hot[i].portal_cooldown
+    let contact = g.level.w.life.contact_of(g.level.w.life.es.at(i))
+    let saved = mcnbt.Compound.new()
+    mcspawn.save_one(g.level.w.life.es, g, g.data, i, mut saved)
+    let _ = g.visit(dim)
+    let made: Option<mcentity.Handle> = .None
+    let data = std.mem.take(mut g.level.w.work.data)
+    if data is .Some(d) {
+        let b = g.lend()
+        made = mcspawn.load_one(mut b.es, mut g, mut b.env, d.view(), kind, saved, (0.0, 0.0, 0.0))
+        g.put_back(b)
+    }
+    g.level.w.work.data = data
+    if made is .Some(h) {
+        if g.level.w.life.es.slot(h) is .Some(k) { g.level.w.life.es.hot[k].portal_cooldown = cooldown }
+        g.level.w.life.set_contact(h, contact)
+    }
+    let _ = g.visit(old)
+    if made is .Some(h) { .Some(entity_bits(dim, h)) } else { .None }
+}
+
+/// `removeAfterChangingDimensions`: nothing it has is dropped.
+fn Game.remove_traveller(mut g: Game, e: u64) {
+    let .Some((dim, h)) = g.entity_of(e) else { return }
+    let .Some(i) = g.world_of(dim).life.es.slot(h) else { return }
+    let old = g.visit(dim)
+    mcspawn.somebody_goes(mut g.level.w.life.es, mut g.level.w.life.keeps, [h])
+    mcbrain.trade_dropped(mut g.level.w.life.es, mut g.level.w.life.shops, i)
+    let _ = g.level.w.life.keeps.take(h)
+    let _ = g.level.w.life.objects.take(h)
+    g.level.w.life.shops.close(h)
+    g.level.w.life.forget_offers(h, 0)
+    g.level.w.life.set_contact(h, .None)
+    g.level.w.life.es.hot[i].removed = mcentity.REMOVED_UNLOADED
+    g.take_away(h)
+    let _ = g.visit(old)
+}
+
+/// `addDuringTeleport`: it is in the world since `recreate_entity`; now it is where it belongs.
+fn Game.enter_entity(mut g: Game, e: u64) {
+    let .Some((dim, h)) = g.entity_of(e) else { return }
+    let .Some(i) = g.world_of(dim).life.es.slot(h) else { return }
+    let old = g.visit(dim)
+    // It has not moved yet.
+    g.level.w.life.es.hot[i].last_x = g.level.w.life.es.hot[i].x
+    g.level.w.life.es.hot[i].last_y = g.level.w.life.es.hot[i].y
+    g.level.w.life.es.hot[i].last_z = g.level.w.life.es.hot[i].z
+    mcspawn.somebody_came(mut g.level.w.life.es, mut g.level.w.life.keeps, h)
+    let _ = g.visit(old)
+}
+
+// ---- what single kinds do ----
+
+fn Game.end_trade_of(mut g: Game, e: u64) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let old = g.visit(dim)
+    let b = g.lend()
+    if b.es.hot[i].type_id == mcentity.TYPE_VILLAGER { mcbrain.stop_trading(mut b.es, mut g, mut b.env, i) } else { mcentity.trade_with(mut b.es, i, mcentity.NO_HANDLE) }
+    g.put_back(b)
+    let _ = g.visit(old)
+}
+
+/// `getOwner` of an ender pearl: whoever threw it, in any level, players also when they are dead.
+fn Game.maker_of(g: Game, e: u64) -> Option<u64> {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return .None }
+    let life: view EntityStore = g.world_of(dim).life
+    let .Some((hi, lo)) = mcspawn.meant_uuid(life.es, life.keeps, i, mcspawn.MEANS_MAKER) else { return .None }
+    for p in g.players { if !p.dropped && p.profile.id.high.cast_signed() == hi && p.profile.id.low.cast_signed() == lo { return .Some(p.conn) } }
+    for d in 0..g.level_count() {
+        let es: view mcentity.Entities = g.world_of(d).life.es
+        for h in es.order { if es.slot(h) is .Some(k) { if es.hot[k].uuid_hi == hi && es.hot[k].uuid_lo == lo { return .Some(entity_bits(d, h)) } } }
+    }
+    .None
+}
+
+// ---- ender pearls ----
+
+/// `ThrownEnderpearl.onHit` after its particles, see `mcentity.World.pearl_lands`.
+fn Game.pearl_lands_at(mut g: Game, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64) {
+    let e = entity_bits(g.dim, es.at(i))
+    let at = mcphys.Vec3 { x: es.hot[i].xo, y: es.hot[i].yo, z: es.hot[i].zo }
+    let here = g.dim
+    g.come_home(mut es, mut env)
+    let owner = g.maker_of(e)
+    let _ = mctravel.pearl_lands(mut g, e, owner, at, true)
+    g.go_back_out(here, mut es, mut env)
+}
+
+/// Before a pearl's tick: takes it away when its thrower has died. Not while the store is lent out.
+fn Game.pearl_goes(mut g: Game, h: mcentity.Handle) -> bool {
+    if !mctravel.pearl_vanishes(g, g.maker_of(entity_bits(g.dim, h))) { return false }
+    if g.level.w.life.es.slot(h) is .Some(i) { mcentity.discard(mut g.level.w.life.es, i, mcentity.REMOVED_DISCARDED) }
+    true
+}
+
+/// After a pearl's tick, which it began at `before`: the chunk it is in stays loaded for its thrower.
+fn Game.pearl_ticked(mut g: Game, h: mcentity.Handle, before: mcphys.Vec3) {
+    if g.level.w.life.es.slot(h) is .None { return }
+    let e = entity_bits(g.dim, h)
+    let owner = g.maker_of(e)
+    let n = g.level.w.life.pearls.len()
+    for k in 0..g.level.w.life.pearls.len() { if g.level.w.life.pearls[k].0 == h { n = k } }
+    if n == g.level.w.life.pearls.len() { g.level.w.life.pearls.push((h, mctravel.PearlTicket {})) }
+    let t = g.level.w.life.pearls[n].1
+    mctravel.pearl_ticked(mut g, e, mut t, before, owner)
+    g.level.w.life.pearls[n] = (h, t)
+}
+
+/// An endermite where `e` is, in the pearl's level.
+fn Game.endermite_at(mut g: Game, e: u64, dim: u8) {
+    if !g.level.w.rules.on(GR_SPAWN_MONSTERS) || g.rules.difficulty.to_u8() == 0 { return }
+    let w = mctravel.Game.who(g, e)
+    let old = g.visit(dim)
+    let b = g.lend()
+    let h = mcentity.spawn_mob(mut b.es, mut g, mut b.env, mcentity.TYPE_ENDERMITE, w.at.x, w.at.y, w.at.z)
+    if b.es.slot(h) is .Some(k) {
+        b.es.hot[k].y_rot = w.yaw
+        b.es.hot[k].x_rot = w.pitch
+    }
+    g.put_back(b)
+    let _ = g.visit(old)
+}
+
+fn Game.pearl_hurts(mut g: Game, e: u64, amount: f32) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let old = g.visit(dim)
+    let b = g.lend()
+    let _ = mcentity.hurt(mut b.es, mut g, mut b.env, i, mcentity.Damage.of(mcentity.DMG_ENDER_PEARL, amount))
+    g.put_back(b)
+    let _ = g.visit(old)
+}
+
+/// `teleport_entity` to all who see it and do not ride on it.
+fn Game.tell_teleport(mut g: Game, e: u64, to: mctravel.Move, relative: u16, on_ground: bool) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let old = g.visit(dim)
+    let id = g.level.w.life.es.hot[i].entity_id
+    let b = std.bytes.Bytes.new()
+    mcplay.encode_teleport_entity(mut b, id, to.at.x, to.at.y, to.at.z, to.speed.x, to.speed.y, to.speed.z, to.yaw, to.pitch, relative.to_i32(), on_ground)
+    for p in 0..g.players.len() {
+        if !g.players[p].is_in(dim) || !g.is_seen(id, g.players[p].conn) { continue }
+        let rides = false
+        if g.level.w.life.es.slot(g.players[p].body) is .Some(k) {
+            let at = k
+            for _ in 0..64 {
+                let .Some(v) = mcentity.vehicle_of(g.level.w.life.es, at) else { break }
+                if v == i { rides = true }
+                at = v
+            }
+        }
+        if !rides { g.players[p].out.put(mcplay.ID_TELEPORT_ENTITY, b) }
+    }
+    let _ = g.visit(old)
+}
+
+/// `PrimedTnt.setUsedPortal`, and `mergeWithNeighbours` of an item.
+fn Game.came_through(mut g: Game, e: u64) {
+    let .Some((dim, i)) = g.slot_of_number(e) else { return }
+    let old = g.visit(dim)
+    let (id, kind) = (g.level.w.life.es.hot[i].entity_id, g.level.w.life.es.hot[i].type_id)
+    if kind == mcentity.TYPE_TNT && !g.level.w.life.used_portal.contains(id) { g.level.w.life.used_portal.push(id) }
+    if kind == mcentity.TYPE_ITEM {
+        let b = g.lend()
+        mcentity.merge_items(mut b.es, g, mut b.env, i)
+        g.put_back(b)
+    }
+    let _ = g.visit(old)
+}

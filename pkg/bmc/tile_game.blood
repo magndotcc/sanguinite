@@ -1,0 +1,372 @@
+// Block entities that need the whole game while they tick, since they bring mobs into the world: spawners, trial
+// spawners, hives. The others see only the level (tile_side.blood).
+namespace bmc
+
+/// The kinds whose turn is apart.
+fn brings_mobs(k: mctile.Kind) -> bool { k is .MobSpawner | .TrialSpawner | .Beehive }
+
+/// Lets `work` do something with the block entities of the level at hand, as `with_tiles` does, but with the game itself as
+/// their `mctile.Level`: this way mobs can come. Not done, and `.None` comes back, while an entity ticks and inside itself.
+///
+/// The level is in `g.apart` meanwhile and a hollow one in its place; what needs the game fetches it back with `Game.at_home`.
+pub fn Game.with_mobs<R>(mut g: Game, w: Wires, work: |mut Game, mcdata.Dataset, mut mctile.Tiles| -> R) -> Option<R> {
+    if g.level.w.life.lent || !g.apart.is_empty() { return .None }
+    let side = g.level.w.work.side.pop() catch { std.NotFound => return .None }
+    let spare = g.level.w.take_spare()
+    if move spare is .Some(t) {
+        // The workers' tables are the same as the game's, which can't be lent out together with it. Without a disk there are none.
+        let own = std.mem.take(mut g.own_tables)
+        if w.formats.is_empty() && own is .None { own = .Some(Box.new(mcdata.copy_brief(g.data))) }
+        std.mem.swap(mut g.level, mut side.l)
+        g.apart.push(side)
+        let r = if own is .Some(d) { work(mut g, d.view(), mut t) } else { work(mut g, w.formats[0].data, mut t) }
+        g.own_tables = own
+        let back = g.apart.pop() catch { std.NotFound => return .Some(r) }
+        std.mem.swap(mut g.level, mut back.l)
+        g.level.w.work.side.push(back)
+        g.level.w.work.spares.push(t)
+        return .Some(r)
+    }
+    g.level.w.work.side.push(side)
+    .None
+}
+
+/// Lets `work` do something with the entities while the level is back in the game, inside `with_mobs`.
+fn Game.at_home<R>(mut g: Game, work: |mut Game, mut Bodies| -> R) -> R {
+    std.mem.swap(mut g.level, mut g.apart[0].l)
+    let b = g.lend()
+    let r = work(mut g, mut b)
+    g.give_back(b)
+    std.mem.swap(mut g.level, mut g.apart[0].l)
+    r
+}
+
+/// `Level.tickBlockEntities` for the chunks within the simulation distance; moving pistons are among them.
+fn Game.tick_tiles(mut g: Game, w: Wires) {
+    hear_whispers(mut g.level, g.data)
+    if g.level.w.tiles.len() == 0 { return }
+    g.level.w.wake_hoppers()
+    std.mem.swap(mut g.level.w.work.simulated, mut g.chunks.simulated)
+    let turn = mctile.TilesTurn {}
+    while with_tiles(mut g.level, g.data, { mut s, d, mut spare => mctile.tick_until(mut s, d, mut spare, mut turn) }) ?? false {
+        if g.with_mobs(w, { mut h, d, mut spare => mctile.tick_waiting(mut h, d, mut spare, mut turn) }) is .None { break }
+    }
+    std.mem.swap(mut g.level.w.work.simulated, mut g.chunks.simulated)
+}
+
+/// The slot of an entity by what block entities call it.
+fn called(es: mcentity.Entities, who: u64) -> Option<u64> { es.slot(es.by_entity_id((who & 0xFFFF_FFFF).to_u32().cast_signed())?) }
+
+/// An entity and all who ride on it.
+fn party_of(es: mcentity.Entities, h: mcentity.Handle, mut out: Vec<mcentity.Handle>) {
+    let .Some(i) = es.slot(h) else { return }
+    if out.contains(h) { return }
+    out.push(h)
+    for r in es.cold[i].passengers { party_of(es, r, mut out) }
+}
+
+/// Riders on riders deeper than this are left out.
+const MOST_DEEP: i32 = 32
+
+/// Sets the place, and with `spin` a chance direction, in the data of an entity to come and of all its riders. Those that can't
+/// come are left out; false when it is this one itself.
+fn Game.place_newborn(g: Game, d: mcdata.Dataset, mut r: mcentity.JavaRandom, mut c: mcnbt.Compound, why: mctile.Reason, at: Option<mctile.Vec3>, spin: bool, deep: i32) -> bool {
+    let name = if c.get_string("id") is .Some(n) { n.to_owned() } else { return false }
+    let t = mcdata.entity_type_id(d, mcdata.entity_find(d, name) ?? return false)
+    if deep > MOST_DEEP || g.rules.difficulty == 0 && why != .Shown && !g.nature.book.kind(t).peaceful { return false }
+    if at is .Some(p) { c.put_list("Pos", [.Double(p.x), .Double(p.y), .Double(p.z)]) }
+    if spin {
+        let pitch: mcnbt.Tag = if c.get_list("Rotation") is .Some(l) && l.len() == 2 { l[1].clone() } else { .Float(0.0f32) }
+        c.put_list("Rotation", [.Float(r.next_float() * 360.0f32), pitch])
+    }
+    let riders: Vec<mcnbt.Tag> = []
+    if c.get_list("Passengers") is .Some(l) {
+        for x in l {
+            let .Compound(old) = x else { continue }
+            let one = old.clone()
+            if g.place_newborn(d, mut r, mut one, why, at, spin, deep + 1) { riders.push(.Compound(one)) }
+        }
+    }
+    if c.contains("Passengers") { c.put_list("Passengers", riders) }
+    true
+}
+
+/// Out of everybody's way.
+const FAR_UP: f64 = 4096.0
+
+fn lift(mut es: mcentity.Entities, h: mcentity.Handle, by: f64) { if es.pos(h) is .Some((x, y, z)) { let _ = es.set_pos(h, x, y + by, z) } }
+
+/// Takes one that never came into the world, and its riders, away again.
+fn Game.let_go(mut g: Game, mut b: Bodies, i: u64) {
+    let all: Vec<mcentity.Handle> = []
+    party_of(b.es, b.es.at(i), mut all)
+    for h in all {
+        let _ = g.level.w.life.keeps.take(h)
+        let _ = g.level.w.life.objects.take(h)
+        g.level.w.life.shops.close(h)
+        g.level.w.life.forget_offers(h, 0)
+        let _ = b.es.remove(h)
+    }
+}
+
+/// Whether somebody with the UUID of one of `all` is in the world already.
+fn is_double(es: mcentity.Entities, all: [mcentity.Handle]) -> bool {
+    for h in all {
+        let .Some(i) = es.slot(h) else { continue }
+        let (hi, lo) = (es.hot[i].uuid_hi, es.hot[i].uuid_lo)
+        for o in es.order { if o != h && es.slot(o) is .Some(j) { if es.hot[j].uuid_hi == hi && es.hot[j].uuid_lo == lo { return true } } }
+    }
+    false
+}
+
+/// `mcspawn`'s number for a reason.
+fn reason_of(why: mctile.Reason) -> u8 { match why { .Load => mcspawn.LOAD, .Spawner => mcspawn.SPAWNER, .TrialSpawner | .Shown => mcspawn.TRIAL_SPAWNER } }
+
+fn Game.type_called(g: Game, kind: str) -> Option<u16> { .Some(mcdata.entity_type_id(g.data, mcdata.entity_find(g.data, kind)?)) }
+
+/// `EquipmentUser.equip`: what a spawner's loot table gives a mob, each slot once.
+fn Game.outfit(mut g: Game, mut b: Bodies, i: u64, e: mctile.Equipment) {
+    let (x, y, z) = mcentity.block_pos(b.es, i)
+    g.level.w.seed = b.env.random.seed
+    let things = g.level.w.roll_table(mctile.Pos { x, y, z }, e.table, .Own, .None)
+    b.env.random.seed = g.level.w.seed
+    let used: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for s in things {
+        if s.is_empty() { continue }
+        let one = s.clone()
+        let key = g.level.w.life.users.stacks.put(one)
+        let slot = mcentity.slot_for(g, b.env, key)
+        if slot >= 8 || used[slot] { continue }
+        if slot >= mcentity.SLOT_FEET { key.count = 1 }
+        used[slot] = true
+        mcentity.equip(mut b.es, mut g, mut b.env, i, slot, key)
+        if e.chances[slot] is .Some(chance) { mcentity.set_drop_chance(mut b.es, i, slot, chance) }
+    }
+}
+
+/// A new mob is what its kind is by chance (`finalizeSpawn`), and stands behind those who come with it.
+fn Game.settle_mob(mut g: Game, mut b: Bodies, i: u64, reason: u8) {
+    let me = b.es.at(i)
+    let from = b.es.order.len()
+    while from > 0 && b.es.order[from - 1] != me { from -= 1 }
+    if from == 0 { return }
+    let (x, y, z) = mcentity.block_pos(b.es, i)
+    let special = mcentity.World.special_difficulty(g, x, y, z)
+    let group = mcspawn.Group.new()
+    let added: Vec<mcentity.Handle> = []
+    mcspawn.finalize(mut b.es, mut g, mut b.env, i, reason, special, mut group, mut added)
+    mcspawn.settle_in(mut b.es, i, from - 1, mut added)
+}
+
+impl mctile.Level for Game {
+    /// It has them all here.
+    fn apart(g: Game, kind: mctile.Kind) -> bool { false }
+
+    fn make_entity(mut g: Game, data: mcnbt.Compound, why: mctile.Reason, at: Option<mctile.Vec3>, spin: bool) -> Option<mctile.Newborn> {
+        g.at_home({ mut h, mut b =>
+            // The data is lent out too, as the game itself is asked meanwhile.
+            let held = std.mem.take(mut h.level.w.work.data)
+            let new: Option<mctile.Newborn> = .None
+            if held is .Some(d) {
+                let c = data.clone()
+                if h.place_newborn(d.view(), mut b.env.random, mut c, why, at, spin, 0) {
+                    if mcspawn.load_entity(mut b.es, mut h, mut b.env, d.view(), c) is .Some(who) { if b.es.slot(who) is .Some(i) { new = .Some(newborn(b.es, i)) } }
+                }
+            }
+            h.level.w.work.data = held
+            new
+        })
+    }
+    fn turn_entity(mut g: Game, who: u64, yaw: f32) {
+        g.at_home({ mut h, mut b => if called(b.es, who) is .Some(i) {
+            b.es.hot[i].y_rot = yaw
+            b.es.hot[i].x_rot = 0.0f32
+        } })
+    }
+    fn may_spawn(mut g: Game, who: u64, rules: bool) -> bool {
+        g.at_home({ mut h, mut b =>
+            let .Some(i) = called(b.es, who) else { return false }
+            // Its riders aren't in the world yet, so they can't be in its way.
+            let all: Vec<mcentity.Handle> = []
+            party_of(b.es, b.es.at(i), mut all)
+            for r in all[1..] { lift(mut b.es, r, FAR_UP) }
+            let ok = if rules { mcspawn.mob_agrees(mut b.es, h, mut b.env, i) } else { mcspawn.has_room(mut b.es, h, mut b.env, i) }
+            for r in all[1..] { lift(mut b.es, r, 0.0 - FAR_UP) }
+            ok
+        })
+    }
+    fn ready_mob(mut g: Game, who: u64, finalize: bool, persistent: bool, equipment: Option<view mctile.Equipment>) {
+        let gear: Option<mctile.Equipment> = if equipment is .Some(e) { .Some(e.to_owned()) } else { .None }
+        g.at_home({ mut h, mut b =>
+            let .Some(i) = called(b.es, who) else { return }
+            if finalize { h.settle_mob(mut b, i, if persistent { mcspawn.TRIAL_SPAWNER } else { mcspawn.SPAWNER }) }
+            if persistent { b.es.cold[i].mob.persistent = true }
+            if gear is .Some(e) { h.outfit(mut b, i, e) }
+        })
+    }
+    fn age_bee(mut g: Game, who: u64, hive: mctile.Pos, ticks: i32) -> (f32, f32) {
+        g.at_home({ mut h, mut b =>
+            let .Some(i) = called(b.es, who) else { return (0.7f32, 0.6f32) }
+            mcentity.set_no_gravity(mut b.es, i, true)
+            if b.es.cold[i].mob.bee.is_empty() { return (b.es.hot[i].width, b.es.hot[i].height) }
+            b.es.cold[i].mob.bee[0].hive = .Some((hive.x, hive.y, hive.z))
+            // Locked in its age it stays as it is (`isAgeLocked`).
+            let age = b.es.cold[i].mob.age
+            if age != 0 && !b.es.cold[i].data.bool(17) { mcentity.set_age(mut b.es, i, if age < 0 { std.num.min(0, age.saturating_add(ticks)) } else { std.num.max(0, age.saturating_sub(ticks)) }) }
+            b.es.cold[i].mob.in_love = std.num.max(0, b.es.cold[i].mob.in_love.saturating_sub(ticks))
+            (b.es.hot[i].width, b.es.hot[i].height)
+        })
+    }
+    fn ready_bee(mut g: Game, who: u64, out: mctile.BeeOut) {
+        g.at_home({ mut h, mut b =>
+            let .Some(i) = called(b.es, who) else { return }
+            if out.flower is .Some(p) && !b.es.cold[i].mob.bee.is_empty() { b.es.cold[i].mob.bee[0].flower = .Some((p.x, p.y, p.z)) }
+            if out.honey { mcentity.bee_drops_nectar(mut b.es, i) }
+            mcentity.move_to(mut b.es, i, out.at.x, out.at.y, out.at.z)
+            b.es.hot[i].xo = out.at.x
+            b.es.hot[i].yo = out.at.y
+            b.es.hot[i].zo = out.at.z
+        })
+    }
+    fn add_entity(mut g: Game, who: u64) -> bool {
+        g.at_home({ mut h, mut b =>
+            let .Some(i) = called(b.es, who) else { return false }
+            let all: Vec<mcentity.Handle> = []
+            party_of(b.es, b.es.at(i), mut all)
+            if is_double(b.es, all) {
+                h.let_go(mut b, i)
+                return false
+            }
+            for one in all { mcspawn.somebody_came(mut b.es, mut h.level.w.life.keeps, one) }
+            true
+        })
+    }
+    fn forget_entity(mut g: Game, who: u64) { g.at_home({ mut h, mut b => if called(b.es, who) is .Some(i) { h.let_go(mut b, i) } }) }
+    fn animate_spawn(mut g: Game, who: u64) { g.at_home({ mut h, mut b => mcentity.World.emit(mut h, .EntityEvent { entity: (who & 0xFFFF_FFFF).to_u32().cast_signed(), event: 20 }) }) }
+    fn count_alike(mut g: Game, who: u64, low: mctile.Vec3, high: mctile.Vec3) -> i32 {
+        g.at_home({ mut h, mut b =>
+            let .Some(i) = called(b.es, who) else { return 0 }
+            let new: Vec<mcentity.Handle> = []
+            party_of(b.es, b.es.at(i), mut new)
+            let near: Vec<mcentity.Handle> = []
+            b.es.in_box(mcphys.Aabb { min_x: low.x, min_y: low.y, min_z: low.z, max_x: high.x, max_y: high.y, max_z: high.z }, mut near)
+            let n: i32 = 0
+            for o in near { if b.es.slot(o) is .Some(j) { if b.es.hot[j].type_id == b.es.hot[i].type_id && !new.contains(o) { n += 1 } } }
+            n
+        })
+    }
+    fn add_item_spawner(mut g: Game, stack: mcslot.ItemStack, at: mctile.Vec3, after: i32) {
+        g.at_home({ mut h, mut b =>
+            let c = mcnbt.Compound.new()
+            c.put_string("id", "minecraft:ominous_item_spawner")
+            c.put_list("Pos", [.Double(at.x), .Double(at.y), .Double(at.z)])
+            c.put_long("spawn_item_after_ticks", after.to_i64())
+            if stack.to_nbt() is .Ok(tag) { c.put("item", tag) }
+            let held = std.mem.take(mut h.level.w.work.data)
+            if held is .Some(d) { let _ = mcspawn.load_entity(mut b.es, mut h, mut b.env, d.view(), c) }
+            h.level.w.work.data = held
+        })
+    }
+    fn has_room(mut g: Game, kind: str, at: mctile.Vec3) -> bool {
+        let t = g.type_called(kind) ?? return false
+        g.at_home({ mut h, mut b => mcspawn.room_for(mut b.es, h, mut b.env, t, at.x, at.y, at.z, mcentity.NO_HANDLE) })
+    }
+    fn spawn_rules(mut g: Game, kind: str, why: mctile.Reason, p: mctile.Pos) -> bool {
+        let t = g.type_called(kind) ?? return false
+        g.at_home({ mut h, mut b => mcspawn.rules_allow(b.es, h, mut b.env.random, t, reason_of(why), p.x, p.y, p.z) })
+    }
+    fn friendly(g: Game, kind: str) -> bool { if g.type_called(kind) is .Some(t) { g.nature.book.kind(t).category != mcenv.MONSTER } else { false } }
+
+    // Everything else is the level's: the same functions as in tile_side.blood, each of them, as a missing one would do nothing.
+    fn swap_tiles(mut g: Game, mut t: mctile.Tiles) { mctile.Level.swap_tiles(mut g.apart[0], mut t) }
+    fn state(g: Game, p: mctile.Pos) -> u32 { mctile.Level.state(g.apart[0], p) }
+    fn ticking(g: Game, p: mctile.Pos) -> bool { mctile.Level.ticking(g.apart[0], p) }
+    fn time(g: Game) -> i64 { mctile.Level.time(g.apart[0]) }
+    fn random_bits(mut g: Game, bits: u32) -> i32 { mctile.Level.random_bits(mut g.apart[0], bits) }
+    fn send(mut g: Game, p: mctile.Pos) { mctile.Level.send(mut g.apart[0], p) }
+    fn schedule(mut g: Game, p: mctile.Pos, block: u32, delay: i32) { mctile.Level.schedule(mut g.apart[0], p, block, delay) }
+    fn block_event(mut g: Game, p: mctile.Pos, block: u32, a: i32, b: i32) { mctile.Level.block_event(mut g.apart[0], p, block, a, b) }
+    fn level_event(mut g: Game, kind: i32, p: mctile.Pos, data: i32) { mctile.Level.level_event(mut g.apart[0], kind, p, data) }
+    fn game_event(mut g: Game, p: mctile.Pos, name: str, state: u32) { mctile.Level.game_event(mut g.apart[0], p, name, state) }
+    fn entity_event(mut g: Game, who: u64, p: mctile.Pos, name: str, state: Option<u32>) { mctile.Level.entity_event(mut g.apart[0], who, p, name, state) }
+    fn sound(mut g: Game, at: mctile.Vec3, name: str, volume: f32, pitch: f32) { mctile.Level.sound(mut g.apart[0], at, name, volume, pitch) }
+    fn particles(mut g: Game, name: str, at: mctile.Vec3, count: i32, spread: mctile.Vec3, speed: f64) { mctile.Level.particles(mut g.apart[0], name, at, count, spread, speed) }
+    fn spawn_item(mut g: Game, stack: mcslot.ItemStack, at: mctile.Vec3, motion: mctile.Vec3) { mctile.Level.spawn_item(mut g.apart[0], stack, at, motion) }
+    fn pop_item(mut g: Game, stack: mcslot.ItemStack, at: mctile.Vec3) { mctile.Level.pop_item(mut g.apart[0], stack, at) }
+    fn drop_experience(mut g: Game, at: mctile.Vec3, amount: i32) { mctile.Level.drop_experience(mut g.apart[0], at, amount) }
+    fn recipe_experience(g: Game, recipe: str) -> Option<f32> { mctile.Level.recipe_experience(g.apart[0], recipe) }
+    fn viewers(mut g: Game, p: mctile.Pos, range: f64) -> (i32, f64) { mctile.Level.viewers(mut g.apart[0], p, range) }
+    fn cook(mut g: Game, station: mctile.Kind, input: mcslot.ItemStack) -> Option<mctile.Cooked> { mctile.Level.cook(mut g.apart[0], station, input) }
+    fn burn(mut g: Game, p: mctile.Pos, state: u32, fuel: mcslot.ItemStack) -> Option<(i32, f32)> { mctile.Level.burn(mut g.apart[0], p, state, fuel) }
+    fn brew_fuel(mut g: Game, p: mctile.Pos, state: u32, fuel: mcslot.ItemStack) -> Option<(i32, f32)> { mctile.Level.brew_fuel(mut g.apart[0], p, state, fuel) }
+    fn brew(mut g: Game, input: mcslot.ItemStack, reagent: mcslot.ItemStack) -> Option<mcslot.ItemStack> { mctile.Level.brew(mut g.apart[0], input, reagent) }
+    fn is_reagent(g: Game, stack: mcslot.ItemStack) -> bool { mctile.Level.is_reagent(g.apart[0], stack) }
+    fn is_brewable(g: Game, stack: mcslot.ItemStack) -> bool { mctile.Level.is_brewable(g.apart[0], stack) }
+    fn remainder(g: Game, item: i32) -> Option<mcslot.ItemStack> { mctile.Level.remainder(g.apart[0], item) }
+    fn item_is(g: Game, item: i32, tag: mctile.ItemTag) -> bool { mctile.Level.item_is(g.apart[0], item, tag) }
+    fn items_above(mut g: Game, p: mctile.Pos, mut out: Vec<u64>) { mctile.Level.items_above(mut g.apart[0], p, mut out) }
+    fn entity_stack(g: Game, entity: u64) -> mcslot.ItemStack { mctile.Level.entity_stack(g.apart[0], entity) }
+    fn set_entity_stack(mut g: Game, entity: u64, move stack: mcslot.ItemStack) { mctile.Level.set_entity_stack(mut g.apart[0], entity, move stack) }
+    fn compost(mut g: Game, p: mctile.Pos, state: u32, stack: mcslot.ItemStack) -> Option<i32> { mctile.Level.compost(mut g.apart[0], p, state, stack) }
+    fn roll_loot(mut g: Game, p: mctile.Pos, table: str, seed: i64, slots: u64, who: Option<u64>) -> Vec<mcslot.ItemStack> { mctile.Level.roll_loot(mut g.apart[0], p, table, seed, slots, who) }
+    fn tell(mut g: Game, who: u64, message: mctext.Component, overlay: bool) { mctile.Level.tell(mut g.apart[0], who, message, overlay) }
+    fn run_sign(mut g: Game, p: mctile.Pos, who: u64, command: str) { mctile.Level.run_sign(mut g.apart[0], p, who, command) }
+    fn test_status(mut g: Game, who: u64, about: mctext.Component, size: Option<mctile.Pos>) { mctile.Level.test_status(mut g.apart[0], who, about, size) }
+    fn commands_work(g: Game) -> bool { mctile.Level.commands_work(g.apart[0]) }
+    fn chain_limit(g: Game) -> i32 { mctile.Level.chain_limit(g.apart[0]) }
+    fn cargo_at(mut g: Game, p: mctile.Pos) -> Option<u64> { mctile.Level.cargo_at(mut g.apart[0], p) }
+    fn take_cargo(mut g: Game, entity: u64) -> Vec<mcslot.ItemStack> { mctile.Level.take_cargo(mut g.apart[0], entity) }
+    fn put_cargo(mut g: Game, entity: u64, move items: Vec<mcslot.ItemStack>, changed: bool) { mctile.Level.put_cargo(mut g.apart[0], entity, move items, changed) }
+    fn disturbs(g: Game) -> bool { mctile.Level.disturbs(g.apart[0]) }
+    fn full_block(g: Game, p: mctile.Pos, state: u32) -> bool { mctile.Level.full_block(g.apart[0], p, state) }
+    fn seed(g: Game) -> i64 { mctile.Level.seed(g.apart[0]) }
+    fn bounds(g: Game) -> (i32, i32) { mctile.Level.bounds(g.apart[0]) }
+    fn surface(g: Game, x: i32, z: i32) -> i32 { mctile.Level.surface(g.apart[0], x, z) }
+    fn asks(g: Game, p: mctile.Pos, what: mctile.Asked) -> bool { mctile.Level.asks(g.apart[0], p, what) }
+    fn light(g: Game, p: mctile.Pos, sky: bool) -> i32 { mctile.Level.light(g.apart[0], p, sky) }
+    fn passable(g: Game, p: mctile.Pos, state: u32) -> bool { mctile.Level.passable(g.apart[0], p, state) }
+    fn clip(g: Game, from: mctile.Vec3, to: mctile.Vec3, visual: bool) -> (mctile.Pos, bool) { mctile.Level.clip(g.apart[0], from, to, visual) }
+    fn neighbors_tick(g: Game, p: mctile.Pos) -> bool { mctile.Level.neighbors_tick(g.apart[0], p) }
+    fn trail(mut g: Game, at: mctile.Vec3, to: mctile.Vec3, ticks: i32, colour: Option<i32>) -> bool { mctile.Level.trail(mut g.apart[0], at, to, ticks, colour) }
+    fn find(mut g: Game, what: mctile.Sought, low: mctile.Vec3, high: mctile.Vec3, mut out: Vec<mctile.Body>) { mctile.Level.find(mut g.apart[0], what, low, high, mut out) }
+    fn body(mut g: Game, id: mctile.Uid) -> Option<mctile.Body> { mctile.Level.body(mut g.apart[0], id) }
+    fn give_effect(mut g: Game, who: u64, effect: str, ticks: i32, amplifier: i32, ambient: bool) { mctile.Level.give_effect(mut g.apart[0], who, effect, ticks, amplifier, ambient) }
+    fn effect_of(g: Game, who: u64, effect: str) -> Option<i32> { mctile.Level.effect_of(g.apart[0], who, effect) }
+    fn remove_effect(mut g: Game, who: u64, effect: str) { mctile.Level.remove_effect(mut g.apart[0], who, effect) }
+    fn hurt(mut g: Game, who: u64, amount: f32) { mctile.Level.hurt(mut g.apart[0], who, amount) }
+    fn discard_mob(mut g: Game, who: u64) { mctile.Level.discard_mob(mut g.apart[0], who) }
+    fn darken(mut g: Game, at: mctile.Vec3) { mctile.Level.darken(mut g.apart[0], at) }
+    fn launch(mut g: Game, p: mctile.Pos, high: i32, speed: f64) { mctile.Level.launch(mut g.apart[0], p, high, speed) }
+    fn lift_entities(mut g: Game, p: mctile.Pos, old: u32, new: u32) { mctile.Level.lift_entities(mut g.apart[0], p, old, new) }
+    fn push_by_lid(mut g: Game, p: mctile.Pos, dir: u8, from: f32, to: f32) { mctile.Level.push_by_lid(mut g.apart[0], p, dir, from, to) }
+    fn may_edit(g: Game, who: mctile.Uid, p: mctile.Pos) -> bool { mctile.Level.may_edit(g.apart[0], who, p) }
+    fn player_near(g: Game, at: mctile.Vec3, range: f64) -> bool { mctile.Level.player_near(g.apart[0], at, range) }
+    fn culprit(mut g: Game, source: mctile.Uid) -> Option<mctile.Uid> { mctile.Level.culprit(mut g.apart[0], source) }
+    fn set_state(mut g: Game, p: mctile.Pos, state: u32, flags: u32) -> bool { mctile.Level.set_state(mut g.apart[0], p, state, flags) }
+    fn changed(mut g: Game, p: mctile.Pos, state: u32) { mctile.Level.changed(mut g.apart[0], p, state) }
+    fn signal_changed(mut g: Game, p: mctile.Pos, state: u32) { mctile.Level.signal_changed(mut g.apart[0], p, state) }
+    fn update_neighbors(mut g: Game, p: mctile.Pos, block: u32) { mctile.Level.update_neighbors(mut g.apart[0], p, block) }
+    fn signal(g: Game, p: mctile.Pos, dir: u8) -> i32 { mctile.Level.signal(g.apart[0], p, dir) }
+    fn update_shapes(mut g: Game, p: mctile.Pos, state: u32) { mctile.Level.update_shapes(mut g.apart[0], p, state) }
+    fn loot(mut g: Game, table: str, at: Option<mctile.Pos>, player: Option<u64>, tool: Option<view mcslot.ItemStack>, from: mctile.Dice) -> Vec<mcslot.ItemStack> { mctile.Level.loot(mut g.apart[0], table, at, player, tool, from) }
+    fn tick_piston(mut g: Game, p: mctile.Pos) { mctile.Level.tick_piston(mut g.apart[0], p) }
+    fn tick_daylight(mut g: Game, p: mctile.Pos, state: u32) { mctile.Level.tick_daylight(mut g.apart[0], p, state) }
+    fn activate_sensor(mut g: Game, p: mctile.Pos, state: u32, power: i32, frequency: i32, source: Option<mctile.Uid>) { mctile.Level.activate_sensor(mut g.apart[0], p, state, power, frequency, source) }
+    fn creaking(mut g: Game, id: mctile.Uid) -> Option<mctile.CreakingView> { mctile.Level.creaking(mut g.apart[0], id) }
+    fn creaking_wanted(g: Game, at: mctile.Vec3) -> bool { mctile.Level.creaking_wanted(g.apart[0], at) }
+    fn creaking_stuck(mut g: Game, id: mctile.Uid) -> bool { mctile.Level.creaking_stuck(mut g.apart[0], id) }
+    fn spawn_creaking(mut g: Game, p: mctile.Pos) -> Option<mctile.Uid> { mctile.Level.spawn_creaking(mut g.apart[0], p) }
+    fn tear_down(mut g: Game, id: mctile.Uid) { mctile.Level.tear_down(mut g.apart[0], id) }
+    fn warn(mut g: Game, p: mctile.Pos, player: mctile.Uid) -> Option<i32> { mctile.Level.warn(mut g.apart[0], p, player) }
+    fn spawn_warden(mut g: Game, p: mctile.Pos) -> bool { mctile.Level.spawn_warden(mut g.apart[0], p) }
+    fn heard_bell(mut g: Game, who: u64) { mctile.Level.heard_bell(mut g.apart[0], who) }
+}
+
+fn newborn(es: mcentity.Entities, i: u64) -> mctile.Newborn {
+    let h: view mcentity.Hot = es.hot[i]
+    let bee = h.type_id == mcentity.TYPE_BEE
+    mctile.Newborn {
+        id: h.entity_id.cast_unsigned().to_u64(), uid: mctile.Uid { most: h.uuid_hi, least: h.uuid_lo }, width: h.width, height: h.height, mob: mcentity.is_mob(h.type_id),
+        bee, flower: bee && es.cold[i].mob.bee.len() > 0 && es.cold[i].mob.bee[0].flower is .Some(_), hive: mcentity.type_has_tag(h.type_id, mcentity.TAG_BEEHIVE_INHABITORS),
+    }
+}

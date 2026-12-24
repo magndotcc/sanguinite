@@ -11,7 +11,7 @@
   shot NAME                screenshot to DIR/shots/NAME.png
   fresh                    removes the world and the log of the last run
   status                   what runs, and the last log lines
-  stop [client|proxy|server]  ends what this script started, by its own process id
+  stop [client [NAME]|proxy|server]  ends what this script started, by its own process id
 
 DIR/mc comes from fetch.py. PORT (default 25871) and SESSION (default bmcgui) come from the environment.
 """
@@ -242,7 +242,10 @@ def play():
 
 def stop():
     what = ARGS[0] if ARGS else "all"
-    if what in ("all", "client"):
+    if what == "client" and len(ARGS) > 1:  # one client alone, with the hidden desktop of this SESSION
+        end(f"{RUN}/client-{ARGS[1]}.pid", f"client {ARGS[1]}")
+        oma("stop")
+    elif what in ("all", "client"):
         for f in os.listdir(RUN) if os.path.isdir(RUN) else []:
             if f.startswith("client-") and f.endswith(".pid"):
                 end(f"{RUN}/{f}", f[:-4])

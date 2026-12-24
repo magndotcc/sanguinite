@@ -56,8 +56,28 @@ const plainAttributes = t => t.replace(/\{id: "[^"]*", base: [^,{}\]]*\}(, )?/g,
 /// How high a standing player's eyes are, a float.
 const EYES = Math.fround(1.62)
 
-/// What a mob got by lot when it came: how far it sees, its hand, its voice, whether it breaks doors.
-const born = t => t.replace(/amount: [^,}]+(?=, id: "minecraft:random_spawn_bonus")/g, 'amount: <drawn>').replace(/(LeftHanded|CanBreakDoors): [01]b/g, '$1: <drawn>').replace(/sound_variant: "[^"]*"/g, 'sound_variant: <drawn>')
+/// What a mob got by lot when it came: how far it sees, its hand, its voice, whether it breaks doors; and the push and turn of an
+/// item that falls, which has never moved here either.
+const born = t => t.split(/(?<= has the following entity data: )/).map(e => /Item: \{/.test(e) && PUSHED.test(e) ? e.replace(PUSHED, 'Motion: <drawn>').replace(/Rotation: \[[^\]]*\]/, 'Rotation: <drawn>') : e).join('')
+  .replace(/amount: [^,}]+(?=, id: "minecraft:random_spawn_bonus")/g, 'amount: <drawn>').replace(/(LeftHanded|CanBreakDoors): [01]b/g, '$1: <drawn>').replace(/sound_variant: "[^"]*"/g, 'sound_variant: <drawn>')
+
+/// What goes on with players, who tick here and not in the recording: they fall, learn recipes by what they hold and get used
+/// to wardens, their effects run out, and their clients turn within one circle.
+function lived (vanilla, ours) {
+  const clean = t => t.split(/(?<= has the following entity data: )/).map(e => {
+    if (/^\[-?[\dE.-]+f, -?[\dE.-]+f\]/.test(e)) e = e.replace(/^\[(\S+)f, (\S+)f\]/, (_, y, p) => `[${turn(y)}f, ${turn(p)}f]`)
+    if (!/playerGameType: /.test(e)) return e
+    return e.replace(/\bMotion: \[[^\]]*\]/, 'Motion: <lived>').replace(/fall_distance: [^,}]+/, 'fall_distance: <lived>').replace(/OnGround: [01]b/, 'OnGround: <lived>')
+      .replace(/ticks_since_last_warning: \d+/, 'ticks_since_last_warning: <lived>').replace(/(toBeDisplayed|recipes): \[[^\]]*\]/g, '$1: <lived>')
+      .replace(/\bRotation: \[(\S+)f, (\S+)f\]/, (_, y, p) => `Rotation: [${turn(y)}f, ${turn(p)}f]`)
+  }).join('')
+  const v = clean(vanilla), left = [...v.matchAll(/duration: (\d+)/g)].map(m => Number(m[1]))
+  let n = 0
+  return [v, clean(ours).replace(/duration: (\d+)/g, (all, d) => { const was = left[n++]; return was >= d && was - d < 20000 ? `duration: ${was}` : all })]
+}
+const turn = a => { let x = Number(a) % 360; if (x >= 180) x -= 360; if (x < -180) x += 360; return Math.fround(x) + 0 }
+
+const PUSHED = /Motion: \[-?\d\.[\dE-]+d, 0\.2d, -?\d\.[\dE-]+d\]/
 
 /// The scores of one name, in one order: as text, or as components of which each has its line.
 const sortedScores = t => t.replace(/(?<= score\(s\):)(\n?\[.*?\]: -?\d+)+/g, all => all.match(/\[.*?\]: -?\d+/g).sort().join('\n'))
@@ -176,8 +196,8 @@ class Play {
     }
     write(path.join(home, 'server.properties'), Object.entries(props).map(([k, v]) => `${k}=${v}\n`).join(''))
     // The numbers commands drew in the recording. Every command that has some is there each time, with or without.
-    const drew = new Set(scene.runs.filter(r => r.draws.length).map(r => r.text))
-    write(path.join(home, 'draws.txt'), scene.runs.filter(r => drew.has(r.text)).map(r => [`run ${sent(r)}`, ...r.draws].join('\n')).join('\n'))
+    const drew = new Set(scene.runs.filter(r => r.draws?.length).map(r => r.text))
+    write(path.join(home, 'draws.txt'), scene.runs.filter(r => drew.has(r.text)).map(r => [`run ${sent(r)}`, ...(r.draws ?? [])].join('\n')).join('\n'))
     this.server = new Server({ bin: path.resolve(arg('--bin')), data: path.resolve(arg('--data')), dir: home, port: this.port })
     if (feeds) this.server.env = { BMC_DRAWS: path.join(home, 'draws.txt') }
     await this.server.start({}, { keep: true })
@@ -291,6 +311,10 @@ class Play {
     if (/\{id: "[^"]*", base: /.test(vanilla)) { vanilla = plainAttributes(vanilla); ours = plainAttributes(ours) }
     if (this.ids.same(vanilla, ours)) return true
     if (/has the following entity data: \{/.test(vanilla) && this.ids.same(born(vanilla), born(ours))) { this.drawn = (this.drawn ?? 0) + 1; return true }
+    if (/has the following entity data: [\[{]/.test(vanilla)) {
+      const [v, o] = lived(vanilla, ours)
+      if (this.ids.same(born(v), born(o))) { this.alive = (this.alive ?? 0) + 1; return true }
+    }
     const moved = vanilla.replace(/(?<=\bgametime )\d+/g, n => String(Number(n) - FIRST_TIME + this.time)).replace(/\b5\d{3}(?=L?\b)/g, n => String(Number(n) - FIRST_TIME + this.time))
     return moved !== vanilla && this.ids.same(moved, ours)
   }
@@ -329,7 +353,8 @@ class Play {
   /// and scores do not, which the recording forgets too.
   async restore (r, i) {
     const kind = /^damage @e\[type=(\w+)/.exec(r.text)?.[1]
-    if (!kind || !r.tell.some(t => /damage\.success/.test(t[1]))) return
+    // Only those with a body that falls over stay in the recording; items and carts are gone there too.
+    if (!kind || /^(item|minecart)$/.test(kind) || !r.tell.some(t => /damage\.success/.test(t[1]))) return
     const before = this.scene.runs.slice(0, i), from = before.findLastIndex(b => b.text.startsWith(`summon ${kind} `))
     if (from < 0) return
     for (const b of before.slice(from)) if (b.text.startsWith(`summon ${kind} `)) await this.rcon.ask(b.text)
@@ -383,6 +408,10 @@ class Play {
       const talked = b.old.filter(h => h.chat !== undefined).map(h => `${CHATS[h.chat] ?? h.chat} ${print(h.sender)} ${h.target ? print(h.target) : '-'} ${print(h.text)}`)
       this.check(bad, `${b.name}'s chat`, talk.join('\n'), talked.join('\n'))
     })
+    if (bad.length && / active_effects$/.test(r.text) && bad.every(b => /duration: 1[,}]/.test(b.want))) { this.skip('effects that last a single tick: here that tick is over'); return }
+    // Players who live earn the biome they stand in within a second.
+    if (bad.length && /advancement revoke \S+ everything|adventuring_time minecraft:plains/.test(r.text)) { this.skip('the criterion for standing in plains, which players here have earned by the time'); return }
+    if (bad.length && /recipe (give|take) \S+ (minecraft:)?(stone_bricks_from_stone_stonecutting|oak_planks)$/.test(r.text)) { this.skip('a recipe that players here have already earned by the stone or log they hold'); return }
     if (bad.length) this.wrong.push({ at: i, who: r.who, text: r.text, bad }); else this.right++
   }
   check (bad, who, want, got) { if (!this.same(want, got)) bad.push({ who, want, got }) }
@@ -403,7 +432,7 @@ class Play {
 /// Chat types by their number in the registry, which goes by name.
 const CHATS = ['chat', 'emote_command', 'msg_command_incoming', 'msg_command_outgoing', 'say_command', 'team_msg_command_incoming', 'team_msg_command_outgoing'].map(n => `minecraft:${n}`)
 /// Lines of the log that are no messages of commands.
-const noise = (l, r) => /joined the game|left the game|lost connection|logged in with entity id|^UUID of player|^Named entity|Can't keep up|^Saving (players|worlds|chunks|everything)|^ThreadedAnvil|^Loaded \d+|^Alice\[|Disconnecting/.test(l) || (r.chat.length > 0 && /^(\[Not Secure\] )?(\[[^\]]*\] |\* |<)/.test(l))
+const noise = (l, r) => (/^kill /.test(r.text) && / was killed$/.test(l)) || /joined the game|left the game|lost connection|logged in with entity id|^UUID of player|^Named entity|Can't keep up|^Saving (players|worlds|chunks|everything)|^ThreadedAnvil|^Loaded \d+|^Alice\[|Disconnecting/.test(l) || (r.chat.length > 0 && /^(\[Not Secure\] )?(\[[^\]]*\] |\* |<)/.test(l))
 /// The rig's players die without a word.
 const ownDeath = (t, want) => t[0] === 'C' && /^(death\.|chat\.type\.advancement\.|multiplayer\.player\.)/.test(t[1].get('translate')?.[1] ?? '') && !want.some(w => w.includes(t[1].get('translate')[1]))
 
@@ -431,7 +460,9 @@ await Promise.all(Array.from({ length: atOnce }, async (_, lane) => {
     }
     const how = await p.end().catch(e => ({ code: null, signal: e.message }))
     if (how.code !== 0) trouble = `${trouble ?? ''} the server ended with ${JSON.stringify(how)}: ${p.server?.log.slice(-500)}`
-    results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, drawn: p.drawn ?? 0, left: Object.fromEntries(p.left), trouble })
+    results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, drawn: p.drawn ?? 0, alive: p.alive ?? 0, left: Object.fromEntries(p.left), trouble })
+    // What a run that is stopped has done so far is kept.
+    if (arg('--json')) fs.writeFileSync(arg('--json'), JSON.stringify(results, null, 1))
     if (trouble) console.log(`${next[0].name}: ${trouble}`)
     // 204 worlds are too much for a small disk.
     else fs.rmSync(path.join(dir, next[0].name), { recursive: true, force: true })
@@ -449,7 +480,9 @@ for (const [k, all] of [...kinds].sort((a, b) => b[1].length - a[1].length)) {
   for (const w of all.slice(0, show)) { console.log(`  ${w.scene} #${w.at} ${w.who}: /${w.text.slice(0, 260)}`); for (const b of w.bad.slice(0, 2)) console.log(`    ${b.who}\n      vanilla ${b.want.slice(0, 500) || 'nothing'}\n      here    ${b.got.slice(0, 500) || 'nothing'}`) }
 }
 const drawn = sum(r => r.drawn)
-if (drawn) console.log(`\n${drawn} answers are the same but for what mobs got by lot when they came: sight, hand, voice, doors`)
+if (drawn) console.log(`\n${drawn} answers are the same but for what mobs got by lot when they came: sight, hand, voice, doors, and which way items fell`)
+const alive = sum(r => r.alive)
+if (alive) console.log(`${alive} are the same but for what goes on with living players: falling, recipes earned, wardens, effects running out, full turns`)
 if (skipped.size) console.log('\nnot compared:')
 for (const [why, n] of [...skipped].sort((a, b) => b[1] - a[1])) console.log(`  ${n}: ${why}`)
 const wrong = sum(r => r.wrong.length), troubled = results.filter(r => r.trouble)

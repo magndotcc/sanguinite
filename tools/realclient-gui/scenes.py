@@ -14,7 +14,7 @@ import json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, f3read, hands, realms, wild
+import battle, f3read, hands, journeys, realms, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -98,7 +98,7 @@ def ask(condition, context="", seconds=0.0):
     context = f"{context} ".lstrip()
     while True:
         asked += 1
-        said = con(f"execute {context}if {condition} run say YES{asked}", 0.1) + con(f"execute {context}unless {condition} run say NO{asked}", 0.1)
+        said = con(f"execute {context}if {condition} run say YES{asked}\nexecute {context}unless {condition} run say NO{asked}", 0.1)  # one of them is silent
         if f"] YES{asked}\n" in said:
             return True
         if f"] NO{asked}\n" not in said:
@@ -265,6 +265,8 @@ def start():
     free = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) // 1024
     if "server runs as" in (rc("status") if os.path.isdir(RUN) else ""):
         poll()
+        if since(0, "left") and since(0, "left")[-1]["t"] > last("join")["t"]:
+            raise SystemExit("the client has left the game that still runs: stop it first")
         can_count()
         return
     if free < 3000:
@@ -676,7 +678,7 @@ def sleep():
         con(f"setblock {x} 151 12 red_bed[part=foot,facing=south]")
     with_second()
     bot("stand")
-    tp(3.5, 151, 10.5, 0, 45)
+    tp(3.5, 151, 10.5, 0, 38)
     con("tp Second 6.5 151 10.5")
     con("time set noon")
     mark = poll()
@@ -866,9 +868,10 @@ MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
 MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, wild.reload]
 MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.tab, battle.summons, battle.zoo]
 MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
-MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end]
+MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end, realms.taken]
+MORE += [journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.pair]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-wild.t = battle.t = hands.t = realms.t = sys.modules[__name__]
+wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 
 
 def ending():

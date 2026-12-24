@@ -8,10 +8,10 @@ Measured 2026-12-23 21:01 UTC on AMD EPYC, server on 4 processors, 16 GB, Linux 
 
 | Server | Version | Files, MB |
 |---|---|---|
-| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
+| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64-v3 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
 | pumpkin | nightly of 2026-12-23, commit 782b55b, x86-64-v3 (says 26.4.1, protocol 779) | server 227 |
 | calcite | nightly of 2026-12-23, commit 1675d8b, x86-64-v3 (says 26.4.1, protocol 779) | calcite 92.9, libwasmtime.so 29.9, boot.bin 3.30, vanilla-26.4.1.data 5.41 |
-| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
+| bmc | build of 2026-12-23 20:38, sha256 24a3aa2c9c1c, x86-64-v3 (says 26.4.1, protocol 779) | bmc 8.39, bmc.dat 1.43, en_us.dat 0.10, mcgen.dat 0.10, structures.dat 0.31, vanilla.pack 2.94 |
 | pumpkin | nightly of 2026-12-23, commit 782b55b, x86-64-v3 (says 26.4.1, protocol 779) | server 227 |
 | calcite | nightly of 2026-12-23, commit 1675d8b, x86-64-v3 (says 26.4.1, protocol 779) | calcite 92.9, libwasmtime.so 29.9, boot.bin 3.30, vanilla-26.4.1.data 5.41 |
 
@@ -289,7 +289,9 @@ state of 07:05 with the allocator setting published at 07:41; median (lowest-hig
 
 The goals of 30 MB idle and 120 MB with one player are missed. The server did less at 01:48. In a profile of the tick
 (45 s of walking, `--symbols` build) natural spawning is 25% and living mobs 14%, both new; random block ticks are 28%.
-The rest of the difference per chunk at view 32 is not explained.
+The difference per chunk at view 32 is saving: at 01:48 chunks were not saved while they were made. The same build (07:04,
+zlib level 6, three rounds in turns) takes 7.97 ms (7.88-7.97) with saving, 41 MB of region files, and 7.15 ms (7.10-7.16)
+after `save-off`. A build of 00:30, before saving, took 7.37 and 7.40 ms on the same morning, so making terrain has not become slower.
 
 Flat world, view 10, 200 mobs of 20 kinds within 20 blocks of the player, three rounds:
 
@@ -346,8 +348,8 @@ What the heap holds with nobody online, 49.6 MB, from samples of the 04:54 state
   which leaves out time spent waiting, and no winner is named. Since 2026-12-24 it answers `tick query` too, and `tools/bench` asks it. "CPU of all threads per tick" is measured from outside, the same for all.
 - **A server that does not keep up looks cheaper than it is.** Traffic and use per tick are left out below 19 ticks a second.
 - **Whether the generated terrain is right was not checked here**, only how fast it comes.
-- Pumpkin and Calcite are their projects' own nightly builds for x86-64-v3 processors (AVX2); bmc is built for any
-  x86-64.
+- All three are built for x86-64-v3 processors (AVX2): Pumpkin and Calcite are their projects' own nightly builds, and
+  Blood compiles for x86-64-v3 unless told otherwise. (Until 24 December this page said that bmc ran on any x86-64: wrong.)
 - Pumpkin's build needs glibc 2.43, newer than the machine's 2.41. It runs with Debian's `libc6` 2.43-9, unpacked in its
   own folder. Its flat world is a world of its own whose saved generator settings were changed to flat, as it has no
   setting for that; its start therefore opens an existing world, while bmc and Calcite make theirs.

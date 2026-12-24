@@ -12,6 +12,7 @@ MADE = {
     ('RuleBook', 'names'): 'names',
     ('RuleBook', 'waves'): 'if s.bool() { .Some(mcphys.SinTable.new()) } else { .None }',
     ('RuleBook', 'depth'): '0',
+    ('RuleBook', 'seen'): 'Option<Map<Vec<u8>, i32>>.None',
 }
 PUT_MADE = {('RuleBook', 'waves'): 's.bool(v.waves is .Some(_))'}
 # Values with a form of their own: writer in store.blood, reader in restore.blood.

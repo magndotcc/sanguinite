@@ -1,5 +1,5 @@
 /* Catches Blood's traps. A trap prints its message with `dprintf` and ends the process with `_exit(101)`. The program
-   finds both functions here before libc's, so a thread that set a mark can go on from there instead.
+   finds these functions here before libc's, so a thread that set a mark can go on from there instead.
    Until `mctrap_on` nothing is different from libc. x86-64 on Linux; elsewhere a trap ends the process as always. */
 #include <stddef.h>
 #include <stdint.h>
@@ -11,7 +11,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-enum { TRAPPED = 101, DEEPEST = 8, TEXT = 1024 };
+enum { TRAPPED = 101, DEEPEST = 16, TEXT = 4096 };
 
 /* rbx, rbp, r12 to r15, the stack pointer after the return, the return address. */
 typedef struct { uint64_t r[8]; } Mark;
@@ -21,6 +21,8 @@ static __thread int depth;
 /* Whether this thread ever set a mark: one that did is needed, so it is never parked. */
 static __thread int needed;
 static int on, others, said;
+/* Whether this thread's message is the one that is kept: the first trap's, with its backtrace. */
+static __thread int telling;
 static char text[TEXT];
 static int text_len;
 
@@ -53,7 +55,7 @@ void mctrap_on(void) { __atomic_store_n(&on, 1, __ATOMIC_RELEASE); }
 /* How many threads trapped without a mark and stand still since. */
 int mctrap_others(void) { return __atomic_load_n(&others, __ATOMIC_ACQUIRE); }
 
-/* The first trap's message; its length. */
+/* The first trap's message with its backtrace; its length. */
 size_t mctrap_text(uint8_t *out, size_t room) {
     size_t n = (size_t)__atomic_load_n(&text_len, __ATOMIC_ACQUIRE);
     if (n > room) n = room;
@@ -66,6 +68,7 @@ __attribute__((noreturn)) static void leave(int code) {
 }
 
 __attribute__((noreturn)) static void trapped(void) {
+    telling = 0;
     if (depth > DEEPEST) depth = DEEPEST;
     if (depth > 0) go_back(&marks[--depth]);
     if (needed) leave(TRAPPED);
@@ -81,8 +84,17 @@ __attribute__((noreturn)) void _exit(int code) {
     leave(code);
 }
 
+/* The backtrace comes this way. Costs every other write one look at a flag. */
+ssize_t write(int fd, const void *from, size_t len) {
+    if (telling && fd == 2 && text_len + len <= sizeof text) {
+        memcpy(text + text_len, from, len);
+        __atomic_store_n(&text_len, text_len + (int)len, __ATOMIC_RELEASE);
+    }
+    return syscall(SYS_write, fd, from, len);
+}
+
 int dprintf(int fd, const char *format, ...) {
-    char line[TEXT];
+    char line[1024];
     va_list args;
     va_start(args, format);
     int n = vsnprintf(line, sizeof line, format, args);
@@ -90,8 +102,10 @@ int dprintf(int fd, const char *format, ...) {
     if (n < 0) return n;
     size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
     if (len > 11 && memcmp(line, "blood trap:", 11) == 0 && !__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL)) {
-        memcpy(text, line, len);
-        __atomic_store_n(&text_len, (int)len, __ATOMIC_RELEASE);
+        telling = 1;
+        /* The backtrace has bare addresses: with this they can be looked up in the program. */
+        extern const char __ehdr_start[];
+        text_len = snprintf(text, sizeof text, "(the program is loaded at %p)\n", (const void *)__ehdr_start);
     }
     for (size_t at = 0; at < len;) {
         ssize_t wrote = write(fd, line + at, len - at);
@@ -107,4 +121,5 @@ void mctrap_on(void) {}
 int mctrap_others(void) { return 0; }
 size_t mctrap_text(uint8_t *out, size_t room) { (void)out, (void)room; return 0; }
 void mctrap_again(void) {}
+
 #endif

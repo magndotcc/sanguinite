@@ -16,7 +16,7 @@ const ENDINGS = [
 export function unlike (run, scene, feeds) {
   if (run.refused) return 'place feature: the recording says at random whether there was room'
   for (const [test, why] of RULES) if (test.test(run.text)) return why
-  if (!feeds && (DRAWS.test(run.text) || run.draws.length)) return 'a random choice, by a server that cannot be told its numbers'
+  if (!feeds && (DRAWS.test(run.text) || run.draws?.length)) return 'a random choice, by a server that cannot be told its numbers'
   // Where the ticks themselves are asked about they go on.
   if (scene.runs.some(r => /\btick /.test(r.text))) {
     if (/run data get entity @[es]|^execute as @e/.test(run.text)) return 'entities in scenes with /tick: they fall, in the recording they do not move'

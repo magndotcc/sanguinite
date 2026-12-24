@@ -3,6 +3,7 @@
 // character 48 further on (`~` for a backslash), and 32 more on every digit but the last.
 import java.lang.Character.*;
 import java.nio.file.*;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.function.*;
 
@@ -70,6 +71,53 @@ public class UnicodeTables {
         var f = k.getDeclaredField(field);
         f.setAccessible(true);
         return f.get(null);
+    }
+
+    static String nfd(int c) { return Normalizer.normalize(Character.toString(c), Normalizer.Form.NFD); }
+    static String nfc(String s) { return Normalizer.normalize(s, Normalizer.Form.NFC); }
+
+    // What composed characters are made of, without the Hangul syllables, which are reckoned, and
+    // without those whose parts make up no other character.
+    static void composing() throws Exception {
+        var useful = new TreeSet<Integer>();
+        var after = new TreeSet<Integer>();
+        var all = new TreeMap<Integer, int[]>();
+        for (int c = 0; c < END; c++) {
+            if (c >= 0xac00 && c <= 0xd7a3 || c >= 0xd800 && c <= 0xdfff) continue;
+            var d = nfd(c);
+            if (d.equals(Character.toString(c))) continue;
+            int[] parts = d.codePoints().toArray();
+            if (!nfc(d).equals(Character.toString(c))) { all.put(c, parts); continue; }
+            if (parts.length < 2 || parts.length > 4) throw new IllegalStateException("composed of " + parts.length);
+            all.put(c, parts);
+            useful.add(parts[0]);
+            for (int i = 1; i < parts.length; i++) { useful.add(parts[i]); after.add(parts[i]); }
+        }
+        var s = new StringBuilder();
+        int last = 0;
+        for (var e : all.entrySet()) {
+            int c = e.getKey();
+            int[] parts = e.getValue();
+            if (!Arrays.stream(parts).allMatch(useful::contains)) continue;
+            int b = parts.length == 1 ? 0 : parts[parts.length - 1];
+            var rest = nfc(new String(parts, 0, Math.max(1, parts.length - 1)));
+            if (rest.codePointCount(0, rest.length()) != 1) throw new IllegalStateException("made of three");
+            put(s, (c - last) * 2 + (nfc(Character.toString(c)).equals(Character.toString(c)) ? 1 : 0));
+            put(s, rest.codePointAt(0));
+            put(s, b);
+            last = c;
+        }
+        table("COMPOSED_CHARS", "Composed characters: how far on, twice, with a low bit if its parts become it again; what it is made of but for the last part; and that part, or 0.", s);
+        var kind = Class.forName("jdk.internal.icu.lang.UCharacter").getDeclaredMethod("getCombiningClass", int.class);
+        kind.setAccessible(true);
+        s = new StringBuilder();
+        last = 0;
+        for (int c : after) {
+            put(s, c - last);
+            put(s, (int) kind.invoke(null, c));
+            last = c;
+        }
+        table("COMBINING_CLASSES", "The combining classes of the parts that come after a first: how far on, and the class.", s);
     }
 
     @SuppressWarnings("unchecked")
@@ -186,6 +234,7 @@ public class UnicodeTables {
             m.setAccessible(true);
             property("INDIC_" + k.toUpperCase(Locale.ROOT) + "_RUNS", 0, c -> { try { return (boolean) m.invoke(null, c); } catch (ReflectiveOperationException e) { throw new RuntimeException(e); } });
         }
+        composing();
         Files.writeString(Path.of(a[0]), OUT.toString().stripTrailing() + "\n");
     }
 }

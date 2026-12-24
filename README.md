@@ -27,16 +27,17 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 | In the running server | Written and tested, being connected | Still being written |
 |---|---|---|
-| Joining, chat, most commands (`/summon`, `/execute`, `/scoreboard`, ...) | Placing structures by command | The last advancement triggers |
-| Vanilla's terrain, biomes, caves, structures | Flat and other world types, filling in maps | |
-| The Nether and the End, portals for players | Portals for mobs, items and vehicles | |
+| Joining, chat, most commands (`/summon`, `/execute`, `/scoreboard`, ...) | Placing structures by command | |
+| Vanilla's terrain, biomes, caves, structures; flat and other world types | Filling in maps | |
+| The Nether and the End; portals for players, mobs, items and vehicles | | |
 | Health, hunger, eating, sleeping, death, respawn, spectating | | |
-| Digging, placing, crafting, smelting, enchanting, brewing | Windows of horses, chest boats and chest minecarts | |
+| Digging, placing, crafting, smelting, enchanting, brewing | Eyes of ender | |
 | Fighting, armour, bows, shields, potions, fishing, breeding, taming | Critical hits' sparks | |
 | Animals and monsters that spawn, fight, wear armour and drop loot; villagers, trading, wardens | Raids, phantoms, cats, sieges | |
-| Boats, minecarts, armour stands, item frames | The ender dragon's fight, the wither | |
-| Advancements, statistics | Dialogs, the locator bar | |
-| Redstone, pistons, fluids, TNT, dropped items | Spawners, bee hives, hopper minecarts | |
+| Boats, minecarts, horses and donkeys with their windows, armour stands, item frames | | |
+| The ender dragon's fight, the wither | | |
+| Advancements | The last advancement triggers, statistics, the locator bar | |
+| Redstone, pistons, fluids, TNT, dropped items, spawners, bee hives, hopper minecarts, structure blocks | | |
 | Data packs and `/reload` | Data packs' structures | |
 | Rain, snow, day and night | Vanilla's management server | |
 | Saving, in vanilla's format or a compact one of its own; worlds of older versions | | |
@@ -63,7 +64,7 @@ How it was measured, and everything where Sanguinite is behind: [docs/BENCHMARKS
 
 ## Building
 
-There are no downloads yet. You need Linux on x86-64, Blood 0.0.19, Node.js, Java 25 and Mojang's 26.4.1 `server.jar`.
+There are no downloads yet. You need Linux on x86-64 with AVX2 (most processors since about 2015), Blood 0.0.19, Node.js, Java 25 and Mojang's 26.4.1 `server.jar`.
 The game's data is made from that file on your own machine and is not part of this repository.
 
 1. Put `server.jar` in a folder, and beside it, in `generated/`, what vanilla's data generator writes

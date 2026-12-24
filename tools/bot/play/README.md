@@ -6,6 +6,7 @@ Plays survival on the running server as a person would, over the network, and sa
 tools/playtest                          # the lead's newest build
 tools/playtest FOLDER                   # another one: FOLDER has bmc and its data files
 tools/playtest --only farm,portal       # some of them
+tools/playtest --long                     # the ten minutes of long_stay as well
 tools/playtest --off                    # each without the packets it checks: every one must notice
 ```
 
@@ -40,7 +41,7 @@ Once a scenario passes, add it to `landed.json`: from then on it fails where it 
 | `server.mjs` | Starts, stops and asks the server; `run` types at its console |
 | `saved.mjs` | Writes the mobs a scenario's `saved` list names into the world before the server starts |
 | `ids.mjs`, `ids-26.4.1.json` | Names and numbers, from vanilla's reports by `gen-ids.mjs` |
-| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping` |
+| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `long` (ten minutes, only when named or with `--long`) |
 
 ## Writing one
 

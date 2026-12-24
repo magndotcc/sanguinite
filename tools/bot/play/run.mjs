@@ -16,7 +16,8 @@ if (has('--list')) { for (const s of scenarios) console.log(`${s.name}: ${s.abou
 const only = arg('--only', '').split(',').filter(Boolean)
 const strange = only.filter(n => !scenarios.some(s => s.name === n))
 if (strange.length || !arg('--bin')) { console.error(strange.length ? `no scenario ${strange.join(', ')}` : 'usage: run.mjs --bin PROGRAM --data bmc.dat --dir DIR'); process.exit(2) }
-const chosen = scenarios.filter(s => !only.length || only.includes(s.name))
+// Long ones play only when they are named, or with --long.
+const chosen = scenarios.filter(s => only.length ? only.includes(s.name) : !s.long || has('--long'))
 const deaf = has('--off')
 const firstPort = Number(arg('--ports', 28000)), atOnce = Number(arg('--at-once', 6))
 const dir = path.resolve(arg('--dir', 'playtest'))

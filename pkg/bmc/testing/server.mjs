@@ -27,7 +27,7 @@ export async function freePort () {
 export class Server {
   constructor (name) { this.dir = path.join(BASE, name); this.log = '' }
 
-  /** props: server.properties lines; files: other files; args: command line. */
+  /** props: server.properties lines, without them a flat world with nothing on it; files: other files; args: command line. */
   async start ({ props = {}, files = {}, args = [], keep = false } = {}) {
     if (!keep) fs.rmSync(this.dir, { recursive: true, force: true })
     fs.mkdirSync(this.dir, { recursive: true })
@@ -35,7 +35,7 @@ export class Server {
     const kept = path.join(this.dir, 'server.properties')
     const old = keep && fs.existsSync(kept) && /^server-port=(\d+)/m.exec(fs.readFileSync(kept, 'utf8'))?.[1]
     this.port = Number(old || props['server-port'] || await freePort())
-    const all = { 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': 'minecraft:flat', ...props, 'server-port': this.port }
+    const all = { 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': 'minecraft:flat', ...(props['level-type'] ? {} : { 'generate-structures': 'false' }), ...props, 'server-port': this.port }
     if (!keep) fs.writeFileSync(path.join(this.dir, 'server.properties'), Object.entries(all).map(([k, v]) => `${k}=${v}\n`).join(''))
     for (const [k, v] of Object.entries(files)) fs.writeFileSync(path.join(this.dir, k), v)
     this.log = ''; this.code = undefined; this.signal = undefined

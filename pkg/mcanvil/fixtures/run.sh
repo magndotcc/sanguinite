@@ -13,4 +13,5 @@ if [ "${1:-}" = patterns ]; then shift; main=PatternFixtures; fi
 if [ "${1:-}" = tables ]; then shift; main=UnicodeTables; out=$here/../unicode_tables.blood; fi
 BMC_JAVA_TIMEOUT=300 exec "$here/../../../tools/java" -Xmx1g --enable-native-access=ALL-UNNAMED \
   --add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/jdk.internal.util.regex=ALL-UNNAMED \
+  --add-opens java.base/jdk.internal.icu.lang=ALL-UNNAMED \
   -cp "$(cat /tmp/mc-oracle/classpath.txt)" "$here/$main.java" "$out" "$@"

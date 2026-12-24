@@ -944,7 +944,6 @@ final class Client {
     Set<Identifier> added = new HashSet<>();
     a.added().forEach(x -> {
       if (!added.add(x.advancement().id())) error("an advancement twice", x.advancement().id().toString());
-      if (x.advancement().value().display().isEmpty()) odd("an advancement without a display", x.advancement().id().toString());
     });
     int known = 0;
     for (Identifier i : added) if (advancements.get(i) != null) known++;

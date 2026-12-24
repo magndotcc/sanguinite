@@ -203,6 +203,12 @@ public class UseLevel extends RigLevel {
     }
     @Override public void destroyBlockProgress(int id, BlockPos p, int progress) { log("K " + id + " " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + progress); }
     @Override public void globalLevelEvent(int type, BlockPos p, int data) { log("G " + type + " " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + data); }
+    /** Lightning that came down since the last step was written: it gets its place and its cause only after it is added. */
+    static final java.util.List<net.minecraft.world.entity.LightningBolt> bolts = new java.util.ArrayList<>();
+    @Override public boolean addFreshEntity(Entity e) {
+        if (e instanceof net.minecraft.world.entity.LightningBolt b) bolts.add(b);
+        return super.addFreshEntity(e);
+    }
     @Override public boolean mayInteract(Entity e, BlockPos p) { return !p.equals(shielded); }
     @Override public BlockPos findNearestMapStructure(net.minecraft.tags.TagKey<net.minecraft.world.level.levelgen.structure.Structure> tag, BlockPos origin, int radius, boolean skip) { return stronghold; }
     @Override public Entity getEntity(int id) { for (Entity e : entities) if (e.getId() == id) return e; return null; }

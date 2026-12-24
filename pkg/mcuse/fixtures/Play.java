@@ -204,6 +204,18 @@ public final class Play {
             }
         });
     }
+    /** What the weapon of an arrow or trident does to the block it meets. */
+    static void meets(Entity e, int x, int y, int z, double hx, double hy, double hz) {
+        step("meets " + e.getId() + " " + x + " " + y + " " + z + " " + Rig.d(hx) + " " + Rig.d(hy) + " " + Rig.d(hz), () -> {
+            var a = (net.minecraft.world.entity.projectile.arrow.AbstractArrow) e;
+            ItemStack weapon = a.getWeaponItem();
+            if (weapon == null) return;
+            Class<?> c = e instanceof net.minecraft.world.entity.projectile.arrow.ThrownTrident ? e.getClass() : net.minecraft.world.entity.projectile.arrow.AbstractArrow.class;
+            var m = c.getDeclaredMethod("hitBlockEnchantmentEffects", net.minecraft.server.level.ServerLevel.class, BlockHitResult.class, ItemStack.class);
+            m.setAccessible(true);
+            m.invoke(e, level, new BlockHitResult(new Vec3(hx, hy, hz), Direction.UP, new BlockPos(x, y, z), false), weapon);
+        });
+    }
     static void release(ServerPlayer p) { step("release " + p.getId(), p::releaseUsingItem); }
     static void cancel(ServerPlayer p) { step("cancel " + p.getId(), p::cancelUsingItem); }
     /** Runs a player's use of an item for some ticks: what `LivingEntity.tick` and `Player.tick` do about it. */
@@ -381,6 +393,8 @@ public final class Play {
 
     /** Everything after a step: events, the level's random source, players, changed cells and entities. */
     static void dump() {
+        for (var b : UseLevel.bolts) UseLevel.log("V " + Rig.d(b.getX()) + " " + Rig.d(b.getY()) + " " + Rig.d(b.getZ()) + " " + UseLevel.id(b.getCause()));
+        UseLevel.bolts.clear();
         out.print(level.events);
         out.println("T " + Long.toHexString(Rig.seed(level.getRandom())));
         for (Entity e : level.entities) {

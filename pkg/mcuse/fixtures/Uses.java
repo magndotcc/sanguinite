@@ -38,6 +38,7 @@ public final class Uses {
         GROUPS.put("frames", Clicks::frames);
         GROUPS.put("hands", Hands::hands);
         GROUPS.put("picking", Hands::picking);
+        GROUPS.put("clones", Hands::clones);
         GROUPS.put("claims", Hands::claims);
         GROUPS.put("handticks", Hands::handticks);
         GROUPS.put("sticks", Hands::sticks);
@@ -54,6 +55,7 @@ public final class Uses {
         GROUPS.put("fishing", Flights::fishing);
         GROUPS.put("rockets", Flights::rockets);
         GROUPS.put("edges", Flights::edges);
+        GROUPS.put("rods", Flights::rods);
         GROUPS.put("barding", Hands::barding);
         GROUPS.put("hanging", Things::hanging);
         GROUPS.put("cushions", Things::cushions);

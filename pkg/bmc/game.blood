@@ -56,6 +56,8 @@ pub struct Player {
     looked_from: (f64, f64, i32)
     /// Chunks came or went since.
     look_again: bool
+    /// What was read of them when they came; `Player.save` changes what bmc knows of it.
+    saved: mcnbt.Compound
     /// Subscribed to `dedicated_server_tick_time`.
     wants_tick_times: bool
 }
@@ -124,6 +126,14 @@ pub struct Game {
     /// What stands in the store while an entity ticks, see `Game.lend`.
     spare: Option<mcentity.Entities>
     track_kinds: TrackKinds
+    /// level.dat, and when everything is saved next.
+    about: mcanvil.LevelData
+    autosaves: mcsave.Autosave
+    /// Chunks the workers are bringing into the form saved ones have.
+    finishing: u64
+    /// Whether the generator was asked to save what is half-made, and did.
+    asked_flush: bool
+    flushed: bool
     scratch: std.bytes.Bytes
     /// What is new about one entity, and a list to use again (`track_entities`).
     news: Outbox
@@ -182,6 +192,11 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         sky: sky.clone(),
         spare: .None,
         track_kinds: TrackKinds.load(data),
+        about: mcsave.NewWorld { name: "world", game_type: saved_mode(rules.game_mode), difficulty: saved_level(rules.difficulty), hardcore: rules.hardcore }.level(),
+        autosaves: mcsave.Autosave.new(),
+        finishing: 0,
+        asked_flush: false,
+        flushed: false,
         scratch: std.bytes.Bytes.new(),
         news: Outbox.new(),
         spare_viewers: [],
@@ -270,6 +285,8 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         g.take(w, ev)
     }
     if g.is_paused(w) {
+        // Chunks go on being saved, which the last autosave asked for.
+        for dim in 0u8..g.level_count() { let _ = g.visit(dim); g.save_chunks(w) }
         g.flush(w)
         return
     }
@@ -301,8 +318,10 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         g.send_chunks()
         for i in 0..g.players.len() { if g.players[i].dim == dim { g.tick_hands(i) } }
         g.track_entities()
+        g.save_chunks(w)
     }
     g.travel()
+    g.autosave(w)
     for i in 0..g.players.len() { g.tick_movement(w, i) }
     for i in 0..g.players.len() { g.keep_alive(w, i) }
     if g.ticks % INFO_INTERVAL == 0 { g.send_latencies() }
@@ -346,6 +365,7 @@ priv fn Game.tick_level(mut g: Game, w: Wires) {
         g.tick_entities()
         run_tiles(mut g.level, g.data, mut g.chunks.simulated)
         g.shove_all()
+        g.do_deeds()
     }
     g.blow_up()
     g.pay_out()
@@ -384,12 +404,18 @@ priv fn Game.is_paused(mut g: Game, w: Wires) -> bool needs { std.sys.Clock } {
         return false
     }
     g.empty_ticks += 1
-    if g.empty_ticks == g.rules.pause_ticks { w.log("Server empty for ${g.rules.pause_ticks / 20} seconds, pausing") }
+    if g.empty_ticks == g.rules.pause_ticks {
+        w.log("Server empty for ${g.rules.pause_ticks / 20} seconds, pausing")
+        g.save_everything(w)
+    }
     g.empty_ticks >= g.rules.pause_ticks
 }
 
 /// Puts a player into the world at `at`.
-pub fn Game.enter(mut g: Game, w: Wires, move info: JoinInfo, at: Place) needs { std.sys.Clock } {
+pub fn Game.enter(mut g: Game, w: Wires, move info: JoinInfo, at: Place) needs { std.sys.Clock } { g.enter_as(w, info, at, mcnbt.Compound.new()) }
+
+/// The same for somebody who was here before; `saved` is empty for somebody new.
+fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move saved: mcnbt.Compound) needs { std.sys.Clock } {
     let i = g.players.len()
     g.index.insert(info.conn, i)
     let body = g.level.w.life.join(info.profile.id, at, .None)
@@ -431,14 +457,22 @@ pub fn Game.enter(mut g: Game, w: Wires, move info: JoinInfo, at: Place) needs {
         asked: .None,
         looked_from: (at.x, at.z, -1),
         look_again: true,
+        saved,
         wants_tick_times: false,
     })
+    if g.players[i].saved.len() > 0 {
+        let wrong: Vec<str> = []
+        let c = std.mem.replace(mut g.players[i].saved, mcnbt.Compound.new())
+        g.players[i].load(c, if g.rules.force_mode { .Some(g.rules.game_mode) } else { .None }, g.item_rules.recipes, mut wrong)
+        g.players[i].saved = c
+        for e in wrong { w.log_as("WARN", "Player data of ${g.players[i].profile.name}: ${e}") }
+    }
     g.on_join(w, i)
 }
 
 fn Game.take(mut g: Game, w: Wires, move ev: NetEvent) needs { std.sys.Clock } {
     match move ev {
-        .Joined(info) => g.arrive(info),
+        .Joined(info) => g.arrive(w, info),
         .Packet(d) => {
             let .Some(i) = g.find(d.conn) else {
                 g.take_early(w, d)
@@ -471,6 +505,7 @@ fn Game.take(mut g: Game, w: Wires, move ev: NetEvent) needs { std.sys.Clock } {
             let _ = g.visit(OVERWORLD)
             g.rcon_command(w, client, request, line)
         },
+        .PlayerRead { conn, what } => g.take_player(w, conn, what),
         .WhitelistRead(list) => g.take_whitelist(w, list),
     }
 }

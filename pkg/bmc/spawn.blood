@@ -17,6 +17,13 @@ pub struct Arrival {
     held: Option<i64>
     /// What they sent meanwhile: for them the game began already.
     early: Vec<PlayDelivery>
+    /// Whether what was saved of them is still to be read, and whether a worker was asked to.
+    unread: bool
+    asked: bool
+    saved: mcnbt.Compound
+    /// The level they appear in, and their place there when it is known already.
+    dim: u8
+    place: Option<Place>
 }
 
 /// Packets kept for somebody who has no place yet. Clients send a handful.
@@ -94,6 +101,24 @@ pub fn Game.find_world_spawn(mut g: Game, w: Wires) needs { std.sys.Clock } {
     }
 }
 
+/// `prepareLevels`: waits for the chunks that saved tickets ask for, before the first tick and the first command.
+pub fn Game.prepare_levels(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    while !w.stopping() {
+        g.sort_answers(w)
+        let waits = false
+        let old = g.dim
+        for dim in 0u8..g.level_count() {
+            let _ = g.visit(dim)
+            g.chunks.go_on(w, mut g.level)
+            if g.chunks.waits(g.level.w) { waits = true }
+            g.log_faults(w)
+        }
+        let _ = g.visit(old)
+        if !waits { return }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
 /// Waits for one chunk. None when the server stops or the chunk cannot be made.
 priv fn Game.fetch(mut g: Game, w: Wires, chunk: i64) -> Option<Arrived> needs { std.sys.Clock } {
     g.chunks.source.want(w, chunk, 0)
@@ -109,14 +134,16 @@ priv fn Game.fetch(mut g: Game, w: Wires, chunk: i64) -> Option<Arrived> needs {
 
 /// Chunks that could not be made; vanilla would stop with this error.
 pub fn Game.log_faults(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if !g.level.w.lines.is_empty() { w.log_lines(mut g.level.w.lines) }
+    if g.time % 100 == 0 { g.chunks.source.retry(w) }
     if g.chunks.source.faults.is_empty() { return }
     for f in std.mem.take(mut g.chunks.source.faults) { w.log_as("ERROR", f) }
 }
 
-/// A player finished configuration: the search for a place begins.
-pub fn Game.arrive(mut g: Game, move info: JoinInfo) {
+/// A player finished configuration: what was saved of them is read, then the search for a place begins.
+pub fn Game.arrive(mut g: Game, w: Wires, move info: JoinInfo) {
     let offset = g.places.below(candidates(g.spawn_radius))
-    g.arrivals.push(Arrival { info, offset, next: 0, held: .None, early: [] })
+    g.arrivals.push(Arrival { info, offset, next: 0, held: .None, early: [], unread: w.saves(), asked: false, saved: mcnbt.Compound.new(), dim: g.spawn_dim, place: .None })
 }
 
 /// A packet of somebody who is not in the world: kept for one who is about to be, else dropped.
@@ -128,13 +155,46 @@ fn Game.take_early(mut g: Game, w: Wires, move d: PlayDelivery) {
     }
 }
 
+/// A worker has read what was saved of somebody who is about to come in.
+fn Game.take_player(mut g: Game, w: Wires, conn: u64, move what: Result<Option<mcnbt.Compound>, str>) needs { std.sys.Clock } {
+    // They may be gone again.
+    let .Some(i) = g.arrivals.find_index({ a => a.info.conn == conn }) else { return }
+    match move what {
+        .Ok(found) => {
+            g.arrivals[i].unread = false
+            if move found is .Some(c) {
+                let (dim, place) = saved_place(c)
+                if dim is .Some(d) { if d < g.level_count() { g.arrivals[i].dim = d } }
+                g.arrivals[i].place = place
+                g.arrivals[i].saved = c
+            }
+        },
+        .Err(why) => {
+            // Letting them in would replace what they had with nothing.
+            w.log_as("ERROR", "The data of ${g.arrivals[i].info.profile.name} cannot be read: ${why}")
+            let _ = w.tell_net(.Kick { conn, message: mctext.Component.translatable("multiplayer.disconnect.invalid_player_data", []) })
+        },
+    }
+}
+
 fn candidates(radius: i32) -> i32 { std.num.min(1024, (radius * 2 + 1) * (radius * 2 + 1)) }
 
 /// Goes on with every search as far as chunks are loaded; who has a place enters the world.
 pub fn Game.let_in(mut g: Game, w: Wires) needs { std.sys.Clock } {
     let i: u64 = 0
+    let home = g.dim
     while i < g.arrivals.len() {
-        let look = g.look(g.arrivals[i].offset, g.arrivals[i].next)
+        if g.arrivals[i].unread {
+            // Only this thread gives the workers something to do, so room seen now is room.
+            if !g.arrivals[i].asked && w.jobs.len() < JOB_QUEUE {
+                g.arrivals[i].asked = true
+                let _ = w.jobs.try_send(.Player { conn: g.arrivals[i].info.conn, id: g.arrivals[i].info.profile.id, name: g.arrivals[i].info.profile.name.clone() })
+            }
+            i += 1
+            continue
+        }
+        let _ = g.visit(g.arrivals[i].dim)
+        let look = if g.arrivals[i].place is .Some(p) { g.look_there(p) } else { g.look(g.arrivals[i].offset, g.arrivals[i].next) }
         match look {
             .Unfit => g.arrivals[i].next += 1,
             .Waiting(chunk) => {
@@ -148,12 +208,19 @@ pub fn Game.let_in(mut g: Game, w: Wires) needs { std.sys.Clock } {
                 // `PrepareSpawnTask`: the place stays loaded until the player's own tickets hold it, which may take some ticks.
                 g.chunks.ticket(mcticket.pack_chunk(block_chunk(x), block_chunk(z)), mcticket.Ticket.with_radius(.PlayerSpawn, SPAWN_RADIUS), g.level.w.time)
                 g.release(i)
-                let Arrival { info, early, .. } = g.arrivals.remove(i) catch { std.NotFound => return }
-                g.enter(w, info, Place { x, y, z, yaw: 0.0, pitch: 0.0, on_ground: false })
+                let Arrival { info, early, saved, place, .. } = g.arrivals.remove(i) catch { std.NotFound => return }
+                g.enter_as(w, info, place ?? Place { x, y, z, yaw: g.spawn_look.0, pitch: g.spawn_look.1, on_ground: false }, saved)
                 for d in move early { g.take(w, .Packet(d)) }
             },
         }
     }
+    let _ = g.visit(home)
+}
+
+/// Whether the chunk of a place that is known already is there.
+priv fn Game.look_there(g: Game, p: Place) -> Look {
+    if g.level.w.cells.find(p.chunk()) is .None { return .Waiting(p.chunk()) }
+    .Fit(p.x, p.y, p.z)
 }
 
 /// The spawn point moves: whoever looks for a place starts anew. Their chunks are let go in the old level.
@@ -175,8 +242,10 @@ pub fn Game.give_up_arrival(mut g: Game, conn: u64) -> bool {
 }
 
 priv fn Game.release(mut g: Game, i: u64) {
+    let home = g.visit(g.arrivals[i].dim)
     if g.arrivals[i].held is .Some(chunk) { let _ = g.chunks.tickets.remove_ticket(chunk, search_ticket()) }
     g.arrivals[i].held = .None
+    let _ = g.visit(home)
 }
 
 /// How far around the place of a new player chunks are loaded with it.

@@ -4,20 +4,47 @@ namespace bmc
 /// A chunk with what it brings along besides blocks and light.
 pub struct Arrived {
     pub chunk: mcworld.Chunk
-    /// What only generation and saving know: kept as it came.
-    pub rest: Option<mcchunk.Rest>
+    /// What only saving and settling know: marked blocks, structures, block entities nobody needed yet.
+    pub rest: mcanvil.ChunkNbt
     pub block_ticks: Vec<mcticket.SavedTick>
     pub fluid_ticks: Vec<mcticket.SavedTick>
-    /// Its block entities; one without data is a new one of its block.
-    pub tiles: Vec<mcfeat.BlockEntity>
-    /// It was in the world before: the blocks at its edges have met their neighbours, and it differs from
-    /// what would be made again.
+    pub tiles: Vec<mctile.BlockEntity>
+    /// The blocks at its edges have met their neighbours, and its ticks run.
     pub settled: bool
+    /// It differs from what is saved, or from what would be made again.
     pub changed: bool
+    /// The generator made it since the start, beside neighbours nobody had touched; else it was read.
+    pub made: bool
+}
+
+fn Arrived.from(move c: mcsave.LoadedChunk, made: bool) -> Arrived {
+    let mcsave.LoadedChunk { chunk, rest, block_entities, block_ticks, fluid_ticks } = move c
+    Arrived { chunk, rest, block_ticks, fluid_ticks, tiles: block_entities, settled: false, changed: made, made }
+}
+
+/// The chunk as it is saved; `time` is the world's age.
+fn Arrived.save(move a: Arrived, d: mcdata.Dataset, time: i64) -> mcsave.ChunkSave {
+    let tags: Vec<mcnbt.Compound> = []
+    for e in a.tiles { tags.push(e.save(d)) }
+    let light = a.rest.light_correct
+    let inhabited = a.rest.inhabited_time
+    chunk_save(a.chunk, a.rest, mcsave.ChunkState { game_time: time, inhabited_time: inhabited, light_correct: light, block_entities: tags, block_ticks: a.block_ticks, fluid_ticks: a.fluid_ticks })
+}
+
+/// `ChunkSave.of` for a chunk nobody else needs, which is then not copied once more.
+fn chunk_save(move chunk: mcworld.Chunk, rest: mcanvil.ChunkNbt, move state: mcsave.ChunkState) -> mcsave.ChunkSave {
+    let small = mcworld.Chunk.new_sized(chunk.x, chunk.z, chunk.min_y(), 0, chunk.dimension)
+    let save = mcsave.ChunkSave.of(small, rest, state)
+    let c = move chunk
+    c.block_ticks = std.mem.take(mut save.chunk.block_ticks)
+    c.fluid_ticks = std.mem.take(mut save.chunk.fluid_ticks)
+    c.block_entities.clear()
+    save.chunk = c
+    save
 }
 
 /// PLUG POINT: `want` asks for a chunk, `take` gives the finished ones, `put_back` takes one that left
-/// the world. Saved chunks go behind these.
+/// the world when nothing is saved. On a server that saves, chunks come from the disk first.
 pub struct ChunkSource {
     /// The level's number, which is its number for the threads too.
     pub dim: u8
@@ -28,22 +55,28 @@ pub struct ChunkSource {
     coming: mcticket.LongMap<u32>
     /// Asked for while the threads had no room to listen.
     unheard: std.VecDeque<i64>
-    /// Changed chunks nobody needs at the moment, until they can be saved.
+    /// Chunks nobody needs at the moment that must not be lost: looked at for the spawn point, or changed
+    /// while nothing is saved.
     kept: mcticket.LongMap<Arrived>
     /// What the threads finished for this level, see `Game.sort_answers`.
-    pub finished: std.VecDeque<mcchunk.Made>
+    pub finished: std.VecDeque<Came>
+    /// Chunks the disk could not give, to be asked for again.
+    refused: Vec<i64>
+    /// Chunks a worker is reading. Never two at once for one chunk: the slower could bring what was there before
+    /// the chunk was changed.
+    reading: mcticket.LongMap<u8>
     /// Why chunks could not be made, to be logged.
     pub faults: Vec<str>
 }
 
 /// `flat` is every chunk of a flat world; without it the threads of `Wires.making` make them.
 pub fn ChunkSource.new(move flat: Option<mcworld.Chunk>) -> ChunkSource {
-    ChunkSource { dim: OVERWORLD, flat, at_hand: std.VecDeque.new(), coming: mcticket.LongMap.new(256), unheard: std.VecDeque.new(), kept: mcticket.LongMap.new(16), finished: std.VecDeque.new(), faults: [] }
+    ChunkSource { dim: OVERWORLD, flat, at_hand: std.VecDeque.new(), coming: mcticket.LongMap.new(256), unheard: std.VecDeque.new(), kept: mcticket.LongMap.new(16), finished: std.VecDeque.new(), refused: [], reading: mcticket.LongMap.new(16), faults: [] }
 }
 
 /// Asks for a chunk; a smaller priority comes first.
 pub fn ChunkSource.want(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32) {
-    if s.flat is .Some(_) || s.kept.contains(chunk) {
+    if s.kept.contains(chunk) || (s.flat is .Some(_) && !w.saves()) {
         s.at_hand.push_back(chunk)
         return
     }
@@ -57,11 +90,25 @@ pub fn ChunkSource.hurry(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32
 
 pub fn ChunkSource.unwant(mut s: ChunkSource, w: Wires, chunk: i64) {
     // What is made all the same is dropped by `take`, or by who took it.
-    if s.coming.remove(chunk) { let _ = w.making.unwant(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk)) }
+    if s.coming.remove(chunk) && s.flat is .None { let _ = w.making.unwant(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk)) }
 }
 
 priv fn ChunkSource.ask(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32) {
+    if s.flat is .Some(_) {
+        if !s.read(w, chunk) { s.unheard.push_back(chunk) }
+        return
+    }
     if !w.making.want(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk), .Full, priority) { s.unheard.push_back(chunk) }
+}
+
+/// Has a worker read a chunk, unless one does already; false when there is no room.
+fn ChunkSource.read(mut s: ChunkSource, w: Wires, chunk: i64) -> bool {
+    if s.reading.contains(chunk) { return true }
+    // Only this thread puts jobs in, so room seen now is room.
+    if w.jobs.len() >= JOB_QUEUE { return false }
+    let _ = w.jobs.try_send(.Read { dim: s.dim, x: mcticket.unpack_chunk_x(chunk), z: mcticket.unpack_chunk_z(chunk) })
+    s.reading.insert(chunk, 1)
+    true
 }
 
 /// Whether a chunk is still to come.
@@ -78,12 +125,7 @@ pub fn ChunkSource.take(mut s: ChunkSource, w: Wires) -> Option<Arrived> {
             let _ = s.kept.remove(chunk)
             return .Some(old)
         }
-        if s.flat is .Some(all) {
-            let c = all.clone()
-            c.x = mcticket.unpack_chunk_x(chunk)
-            c.z = mcticket.unpack_chunk_z(chunk)
-            return .Some(Arrived { chunk: c, rest: .None, block_ticks: [], fluid_ticks: [], tiles: [], settled: true, changed: false })
-        }
+        if s.new_flat(chunk) is .Some(c) { return .Some(c) }
     }
     for _ in 0..s.unheard.len() {
         let .Some(chunk) = s.unheard.pop_front() else { break }
@@ -92,30 +134,49 @@ pub fn ChunkSource.take(mut s: ChunkSource, w: Wires) -> Option<Arrived> {
         s.ask(w, chunk, priority)
         if s.unheard.len() > waiting { break }
     }
-    while s.finished.pop_front() is .Some(made) {
-        let mcchunk.Made { x, z, outcome, .. } = move made
-        let known = s.coming.remove(mcticket.pack_chunk(x, z))
-        match move outcome {
-            .Full { chunk, rest } => {
-                if !known { continue }
-                let mcchunk.Rest { extras, starts, references } = move rest
-                let block_ticks = saved_ticks(extras.block_ticks)
-                let fluid_ticks = saved_ticks(extras.fluid_ticks)
-                let tiles = std.mem.take(mut extras.block_entities)
-                return .Some(Arrived { chunk, rest: .Some(mcchunk.Rest { extras, starts, references }), block_ticks, fluid_ticks, tiles, settled: false, changed: false })
+    while s.finished.pop_front() is .Some(came) {
+        let Came { dim: _, x, z, what, new } = move came
+        let chunk = mcticket.pack_chunk(x, z)
+        if !new { let _ = s.reading.remove(chunk) }
+        if !new && !s.coming.contains(chunk) { continue }
+        match move what {
+            .Ok(found) => {
+                let _ = s.coming.remove(chunk)
+                // A new one nobody wants any more is saved all the same.
+                if move found is .Some(c) { return .Some(Arrived.from(c, new)) }
+                if s.new_flat(chunk) is .Some(c) { return .Some(c) }
+                s.want(w, chunk, 0)
             },
-            .Failed { why } => s.faults.push("Chunk ${x}, ${z} cannot be made: ${why}"),
-            _ => {},
+            .Err(why) => {
+                s.faults.push("Chunk ${x}, ${z}: ${why}")
+                if new { let _ = s.coming.remove(chunk) } else { s.refused.push(chunk) }
+            },
         }
     }
     .None
 }
 
-/// Generation gives its ticks no delay.
-priv fn saved_ticks(made: [mcfeat.GenTick]) -> Vec<mcticket.SavedTick> {
-    let out: Vec<mcticket.SavedTick> = Vec.with_capacity(made.len())
-    for t in made { out.push(mcticket.SavedTick { kind: t.kind, x: t.pos.x, y: t.pos.y, z: t.pos.z, delay: 0, priority: t.priority }) }
-    out
+/// A chunk of a flat world as it is made.
+fn ChunkSource.new_flat(s: ChunkSource, chunk: i64) -> Option<Arrived> {
+    let .Some(all) = s.flat else { return .None }
+    let c = all.clone()
+    c.x = mcticket.unpack_chunk_x(chunk)
+    c.z = mcticket.unpack_chunk_z(chunk)
+    let rest = mcanvil.ChunkNbt.beside(c, mcsave.FULL)
+    .Some(Arrived { chunk: c, rest, block_ticks: [], fluid_ticks: [], tiles: [], settled: true, changed: false, made: true })
+}
+
+/// Asks again for what the disk refused; now and then.
+pub fn ChunkSource.retry(mut s: ChunkSource, w: Wires) {
+    for chunk in std.mem.take(mut s.refused) { if s.coming.contains(chunk) { s.ask(w, chunk, 0) } }
+}
+
+/// Puts a chunk that is kept into the store, if it is one.
+fn ChunkSource.save_kept(mut s: ChunkSource, w: Wires, chunk: i64, d: mcdata.Dataset, time: i64) {
+    let .Some(k) = s.kept.get_view(chunk) else { return }
+    let old: Arrived = k.to_owned()
+    if !old.changed { return }
+    w.put_chunk(s.dim, old.save(d, time))
 }
 
 /// Gives back a chunk that changed.

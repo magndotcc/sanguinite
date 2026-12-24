@@ -24,7 +24,7 @@ pub const TAKEN: u8 = 1
 pub const ANY: u8 = 2
 
 /// How far away a village can be noticed, in sections; one more means there is none.
-pub const VILLAGE_FAR: i32 = 6
+pub const VILLAGE_FAR: i32 = 5
 
 @derive(Copy)
 pub struct Poi {
@@ -64,6 +64,12 @@ priv struct Center {
     y: i32
     z: i32
     taken: i32
+    /// The change that claimed it, and whether a distance was asked for since: from then on
+    /// vanilla remembers for good that a village was here.
+    since: u32
+    seen: bool
+    /// In a chunk that was unloaded; its village stays, as vanilla never forgets points.
+    away: bool
 }
 
 /// All points of a dimension's loaded chunks.
@@ -74,11 +80,14 @@ pub struct Pois {
     /// Sections with claimed village points, by squares of 16 by 16 sections.
     centers: std.Map<u64, Vec<Center>>
     next: u32 = 1
+    /// Changes of claimed sections, and how many of them the last question about a distance saw.
+    changes: u32 = 0
+    asked: std.sync.Atomic<u32>
     /// Reused by searches.
     pub found: Vec<Poi>
 }
 
-pub fn Pois.new() -> Pois { return Pois { index: std.Map.new(), columns: Vec.new(), spare: Vec.new(), centers: std.Map.new(), found: Vec.new() } }
+pub fn Pois.new() -> Pois { return Pois { index: std.Map.new(), columns: Vec.new(), spare: Vec.new(), centers: std.Map.new(), asked: std.sync.Atomic.new(0u32), found: Vec.new() } }
 
 priv fn key2(x: i32, z: i32) -> u64 { return x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
 
@@ -184,7 +193,7 @@ pub fn Pois.unload(mut p: Pois, cx: i32, cz: i32, mut out: Vec<Poi>) {
     for k in 0..p.columns[c].list.len() {
         let q = p.columns[c].list[k]
         out.push(q)
-        if village_kind(q.kind) && q.free != POI_TICKETS[q.kind.to_u64()] { p.claimed(q.x >> 4, q.y >> 4, q.z >> 4, -1) }
+        if village_kind(q.kind) && q.free != POI_TICKETS[q.kind.to_u64()] { p.left(q.x >> 4, q.y >> 4, q.z >> 4) }
     }
     p.columns[c].list.clear()
     p.columns[c].groups.clear()
@@ -233,21 +242,43 @@ fn Pois.claimed(mut p: Pois, sx: i32, sy: i32, sz: i32, more: i32) {
     let list = p.centers.remove(key) ?? Vec.new<Center>()
     let at = list.len()
     for k in 0..list.len() { if list[k].x == sx && list[k].y == sy && list[k].z == sz { at = k } }
-    if at == list.len() { list.push(Center { x: sx, y: sy, z: sz, taken: 0 }) }
-    list[at].taken += more
-    if list[at].taken <= 0 { let _ = list.remove(at) ?? return }
+    p.changes = p.changes.wrapping_add(1)
+    if at == list.len() { list.push(Center { x: sx, y: sy, z: sz, taken: 0, since: p.changes, seen: false, away: false }) }
+    // Claimed and asked about: the newest question came after the claim.
+    if (p.asked.load(.Relaxed).wrapping_sub(list[at].since)).cast_signed() >= 0 { list[at].seen = true }
+    if list[at].taken == 0 && !list[at].seen { list[at].since = p.changes }
+    list[at].taken = std.num.max(list[at].taken + more, 0)
+    list[at].away = false
+    if list[at].taken == 0 && !list[at].seen { let _ = list.remove(at) ?? return }
     p.centers.insert(key, move list)
 }
 
-/// `sectionsToVillage`: steps from a section to the nearest with a claimed village point, or 7.
+/// A claimed village point's chunk is unloaded.
+fn Pois.left(mut p: Pois, sx: i32, sy: i32, sz: i32) {
+    let key = key2(sx >> 4, sz >> 4)
+    let list = p.centers.remove(key) ?? return
+    for k in 0..list.len() { if list[k].x == sx && list[k].y == sy && list[k].z == sz {
+        list[k].taken = 0
+        list[k].away = true
+    } }
+    p.centers.insert(key, move list)
+}
+
+/// Takes notice of claims, as vanilla does at the end of every tick and whenever a distance is asked for.
+pub fn Pois.settle(p: Pois) { if p.asked.load(.Relaxed) != p.changes { p.asked.store(p.changes, .Relaxed) } }
+
+/// `sectionsToVillage`: steps from a section to the nearest with a claimed village point, up to 5.
+/// Farther away vanilla says 7, but 6 where a village was within 5 steps at some time.
 pub fn Pois.village_distance(p: Pois, sx: i32, sy: i32, sz: i32) -> i32 {
-    let best = VILLAGE_FAR + 1
+    p.settle()
+    let best = VILLAGE_FAR + 2
     if p.centers.is_empty() { return best }
     for bx in (sx - VILLAGE_FAR >> 4)..=(sx + VILLAGE_FAR >> 4) { for bz in (sz - VILLAGE_FAR >> 4)..=(sz + VILLAGE_FAR >> 4) {
         let .Some(list) = p.centers.get_view(key2(bx, bz)) else { continue }
         for k in 0..list.len() {
             let far = std.num.max((list[k].x - sx).abs(), std.num.max((list[k].y - sy).abs(), (list[k].z - sz).abs()))
-            if far < best { best = far }
+            if far > VILLAGE_FAR { continue }
+            best = std.num.min(best, if list[k].taken > 0 || list[k].away { far } else { VILLAGE_FAR + 1 })
         }
     } }
     return best
@@ -271,6 +302,27 @@ pub fn Pois.search(p: Pois, mut out: Vec<Poi>, kinds: u32, at: (i32, i32, i32), 
             out.push(q)
         }
     } }
+}
+
+/// `getInSquare` with any occupancy: at most `r` away along x and z, at any height, in the order of `search`.
+pub fn Pois.in_square(p: Pois, mut out: Vec<Poi>, kinds: u32, at: (i32, i32, i32), r: i32) {
+    out.clear()
+    let steps = (r >> 4) + 1
+    for cz in (at.2 >> 4) - steps..=(at.2 >> 4) + steps { for cx in (at.0 >> 4) - steps..=(at.0 >> 4) + steps {
+        let .Some(c) = p.column(cx << 4, cz << 4) else { continue }
+        if p.columns[c].kinds & kinds == 0 { continue }
+        for k in 0..p.columns[c].list.len() {
+            let q = p.columns[c].list[k]
+            if kinds >> q.kind.to_u32() & 1 != 0 && (q.x - at.0).abs() <= r && (q.z - at.2).abs() <= r { out.push(q) }
+        }
+    } }
+}
+
+/// A chunk's points in the order they are walked; they stay.
+pub fn Pois.in_chunk(p: Pois, cx: i32, cz: i32, mut out: Vec<Poi>) {
+    out.clear()
+    let .Some(c) = p.column(cx << 4, cz << 4) else { return }
+    for k in 0..p.columns[c].list.len() { out.push(p.columns[c].list[k]) }
 }
 
 /// The squared distance from a block.
@@ -347,7 +399,8 @@ pub fn release_point<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, at
 /// Block names of each kind in registry order; beds are a point at their head, by the wool-coloured ones' tag.
 const POI_BLOCKS: [(str, u8); 22] = [("blast_furnace", 0), ("smoker", 1), ("cartography_table", 2), ("brewing_stand", 3), ("composter", 4), ("barrel", 5), ("fletching_table", 6), ("cauldron", 7), ("water_cauldron", 7), ("lava_cauldron", 7), ("powder_snow_cauldron", 7), ("lectern", 8), ("stonecutter", 9), ("loom", 10), ("smithing_table", 11), ("grindstone", 12), ("bell", 14), ("beehive", 15), ("bee_nest", 16), ("nether_portal", 17), ("lodestone", 18), ("test_instance_block", 20)]
 
-priv fn poi_of_state(d: mcdata.Dataset, st: u32) -> u8 {
+/// The kind of point a block state is, or `POI_NONE`. It compares names: keep the answers, as `Lore` does.
+pub fn poi_of_state(d: mcdata.Dataset, st: u32) -> u8 {
     let b = mcdata.state_block_id(d, st)
     if mcdata.block_tag_contains(d, "minecraft:beds", b.to_u16()) { return if (mcdata.state_property_by_name(d, st, "part") ?? "") == "head" { POI_HOME } else { POI_NONE } }
     if mcdata.block_tag_contains(d, "minecraft:lightning_rods", b.to_u16()) { return 19 }

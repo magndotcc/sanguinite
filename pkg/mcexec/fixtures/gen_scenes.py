@@ -1,10 +1,9 @@
-import re
 #!/usr/bin/env python3
 """Writes scenes of random commands for CommandOps.java: gen_scenes.py OUT_DIR [SEED]. The same seed gives the same scenes.
 
 Each group has templates; a word in <angle brackets> is made anew each time. Most commands make sense, some have limits
 crossed, targets that are not there, or a sender without the right level."""
-import random, sys, os
+import random, re, sys, os
 
 out, seed = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1
 r = random.Random(seed)
@@ -301,7 +300,7 @@ def scene(group, i):
         if r.random() < 0.06: c = "gamerule " + pick(["send_command_feedback", "log_admin_commands"]) + " " + pick(["true", "false"])
         if c == "!time" or r.random() < 0.04: out.append(f"time {pick('1159')} {pick(['50', '1234', '3000'])}"); continue
         if c.startswith("!slot") or c.startswith("!put"): out.append(c[1:]); continue
-        who = pick(["server"] * 6 + ["0"] * 6 + ["1", "1", "2", "rcon"])
+        who = pick(["server"] * 6 + ["0"] * 6 + ["1", "1", "2", "rcon"] + (["block"] * 4 if seed > 1 else []))
         level = "-" if r.random() < 0.85 else pick("0234")
         out.append(f"as {who} {level} {c}")
     return out

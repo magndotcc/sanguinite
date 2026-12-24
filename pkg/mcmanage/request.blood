@@ -1,0 +1,449 @@
+// Reading HTTP requests as Netty 4.2.19's `HttpRequestDecoder` does, with the limits vanilla leaves it: 4096 bytes for
+// a line, 8192 for all headers. What it calls broken isn't refused here: what was read up to there still counts, and
+// the rest of the connection's bytes are dropped.
+namespace mcmanage
+
+const MOST_LINE: u64 = 4096
+const MOST_HEADERS: u64 = 8192
+
+struct Header {
+    name: str
+    // The characters are Latin-1, as many as bytes.
+    value: Vec<u8>
+}
+
+/// A request without its body.
+struct Head {
+    method: str
+    path: Vec<u8>
+    // HTTP/1.1 written just so: Netty takes "http/1.1" for another version in one place.
+    plain: bool
+    major: u8
+    minor: u8
+    // HTTP/1.0 is the only version whose connections end after a request.
+    lasting: bool
+    headers: Vec<Header>
+    // Whether something was wrong with it.
+    broken: bool
+}
+
+fn Head.none() -> Head { Head { method: "GET", path: std.bytes.of_str("/bad-request"), plain: false, major: 1, minor: 0, lasting: false, headers: [], broken: true } }
+
+fn Head.has(h: Head, name: str) -> bool {
+    for x in h.headers { if std.text.eq_ignore_ascii_case(x.name, name) { return true } }
+    false
+}
+
+// The first header of the name.
+fn Head.get(h: Head, name: str) -> Option<Vec<u8>> {
+    for x in h.headers { if std.text.eq_ignore_ascii_case(x.name, name) { return .Some(x.value.clone()) } }
+    .None
+}
+
+// Whether one of the values, between commas, is `word`.
+fn Head.lists(h: Head, name: str, word: str) -> bool {
+    for x in h.headers {
+        if !std.text.eq_ignore_ascii_case(x.name, name) { continue }
+        let from: u64 = 0
+        loop {
+            let comma = std.bytes.find_byte(x.value, from, x.value.len(), ',')
+            if is_word(trimmed(x.value[from..comma]), word) { return true }
+            if comma >= x.value.len() { break }
+            from = comma + 1
+        }
+    }
+    false
+}
+
+fn Head.whole(h: Head, name: str, word: str) -> bool {
+    for x in h.headers { if std.text.eq_ignore_ascii_case(x.name, name) && is_word(x.value, word) { return true } }
+    false
+}
+
+fn Head.drop(mut h: Head, name: str) { h.headers.retain({ x => !std.text.eq_ignore_ascii_case(x.name, name) }) }
+
+fn is_word(bytes: [u8], word: str) -> bool { std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len(), word) }
+
+// Java's `String.trim`.
+fn trimmed(b: [u8]) -> [u8] from { b } {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && b[from] <= ' ' { from += 1 }
+    while to > from && b[to - 1] <= ' ' { to -= 1 }
+    b[from..to]
+}
+
+// Java's `Long.parseLong`.
+fn java_long(b: [u8]) -> Option<i64> {
+    if b.is_empty() { return .None }
+    let minus = b[0] == '-'
+    let from: u64 = if minus || b[0] == '+' { 1 } else { 0 }
+    if from == b.len() { return .None }
+    let out: i64 = 0
+    for i in from..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        let digit = (b[i] - '0').to_i64()
+        out = out.checked_mul(10) ?? return .None
+        out = out.checked_add(if minus { -digit } else { digit }) ?? return .None
+    }
+    .Some(out)
+}
+
+/// The length the body is to have, or -1. The oldest protocol has 8 bytes after its headers that no header speaks of.
+fn Head.length(h: Head) -> i64 {
+    if h.get("content-length") is .Some(v) { return java_long(v) ?? -1 }
+    if h.method == "GET" && h.has("sec-websocket-key1") && h.has("sec-websocket-key2") { 8 } else { -1 }
+}
+
+fn Head.keeps_alive(h: Head) -> bool { !h.lists("connection", "close") && (h.lasting || h.lists("connection", "keep-alive")) }
+
+@derive(Copy, Eq)
+enum Reading { Before, Line, Headers, Sized, ChunkSize, Chunk, ChunkEnd, Trailers, Broken }
+
+/// One thing found in the bytes.
+enum Piece {
+    Head(Head)
+    /// The next `len` bytes from `at` are of the body.
+    Body { at: u64, len: u64 }
+    /// The body is over, or broken, which here comes to the same.
+    End
+}
+
+struct Requests {
+    state: Reading
+    head: Head
+    // The header a folded line may go on with.
+    pending: Option<Header>
+    used: u64
+    left: u64
+}
+
+fn Requests.new() -> Requests { Requests { state: .Before, head: Head.none(), pending: .None, used: 0, left: 0 } }
+
+fn Requests.reset(mut r: Requests) {
+    r.state = .Before
+    r.pending = .None
+    r.used = 0
+}
+
+// `Character.isWhitespace` and `isISOControl` for bytes below 128.
+fn is_white(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) || (b >= 28 && b <= 31) }
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == 9 }
+
+fn is_gap(b: u8) -> bool { b == ' ' || b == 9 || (b >= 11 && b <= 13) }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if is_digit(b) { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+fn is_token(b: u8) -> bool {
+    if is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+// The next line from `at` on, if it is whole. `.Err` is a line too long or without a carriage return.
+fn line_at(data: [u8], mut at: u64, most: u64) -> Result<Option<(u64, u64)>, ()> {
+    let there = data.len() - at
+    let to = at + std.num.min(most + 2, there)
+    let end = std.bytes.find_byte(data, at, to, '\n')
+    if end == to { return if there > most { .Err(()) } else { .Ok(.None) } }
+    if end == at || data[end - 1] != '\r' { return .Err(()) }
+    let found = (at, end - 1)
+    if found.1 - found.0 > most { return .Err(()) }
+    at = end + 1
+    .Ok(.Some(found))
+}
+
+fn Requests.header_line(mut r: Requests, data: [u8], mut at: u64) -> Result<Option<(u64, u64)>, ()> {
+    let found = line_at(data, mut at, MOST_HEADERS - r.used)
+    if found is .Ok(.Some(l)) { r.used += l.1 - l.0 }
+    found
+}
+
+/// The next thing in `data` from `at` on, which moves past it. `.None` waits for more.
+fn Requests.next(mut r: Requests, data: [u8], mut at: u64) -> Option<Piece> {
+    while at < data.len() {
+        match r.state {
+            .Broken => {
+                at = data.len()
+                return .None
+            },
+            .Before => {
+                let from = at
+                while at < data.len() && at - from < MOST_LINE && (data[at] == '\r' || data[at] == '\n') { at += 1 }
+                if at - from == MOST_LINE && at < data.len() { return r.broken_head(Head.none(), data, mut at) }
+                if at == data.len() { return .None }
+                // `Character.isISOControl`, for Latin-1.
+                if data[at] < ' ' || (data[at] >= 127 && data[at] < 160) { return r.broken_head(Head.none(), data, mut at) }
+                r.state = .Line
+            },
+            .Line => match line_at(data, mut at, MOST_LINE) {
+                .Ok(.None) => return .None,
+                .Err(_) => return r.broken_head(Head.none(), data, mut at),
+                .Ok(.Some(l)) => match request_line(data[l.0..l.1]) {
+                    .None => return r.broken_head(Head.none(), data, mut at),
+                    .Some(h) => {
+                        r.head = h
+                        r.state = .Headers
+                    },
+                },
+            },
+            .Headers => {
+                let l = match r.header_line(data, mut at) {
+                    .Ok(.None) => return .None,
+                    .Err(_) => return r.broken_now(data, mut at),
+                    .Ok(.Some(l)) => l,
+                }
+                if l.0 < l.1 {
+                    if !r.header(data[l.0..l.1], false) { return r.broken_now(data, mut at) }
+                    continue
+                }
+                if !r.settle(false) { return r.broken_now(data, mut at) }
+                let after = r.body_after() ?? return r.broken_now(data, mut at)
+                r.state = after
+                return .Some(.Head(std.mem.replace(mut r.head, Head.none())))
+            },
+            .Sized => {
+                let here = std.num.min(data.len() - at, r.left)
+                let from = at
+                at += here
+                r.left -= here
+                if here == 0 {
+                    r.reset()
+                    return .Some(.End)
+                }
+                return .Some(.Body { at: from, len: here })
+            },
+            .ChunkSize => match line_at(data, mut at, MOST_LINE) {
+                .Ok(.None) => return .None,
+                .Err(_) => return r.broken_body(data, mut at),
+                .Ok(.Some(l)) => match chunk_size(data[l.0..l.1]) {
+                    .None => return r.broken_body(data, mut at),
+                    .Some(0) => r.state = .Trailers,
+                    .Some(n) => {
+                        r.left = n
+                        r.state = .Chunk
+                    },
+                },
+            },
+            .Chunk => {
+                let here = std.num.min(data.len() - at, r.left)
+                let from = at
+                at += here
+                r.left -= here
+                if r.left == 0 { r.state = .ChunkEnd }
+                return .Some(.Body { at: from, len: here })
+            },
+            .ChunkEnd => {
+                if data.len() - at < 2 { return .None }
+                if data[at] != '\r' || data[at + 1] != '\n' { return r.broken_body(data, mut at) }
+                at += 2
+                r.state = .ChunkSize
+            },
+            .Trailers => {
+                let l = match r.header_line(data, mut at) {
+                    .Ok(.None) => return .None,
+                    .Err(_) => return r.broken_body(data, mut at),
+                    .Ok(.Some(l)) => l,
+                }
+                if l.0 < l.1 {
+                    if !r.header(data[l.0..l.1], true) { return r.broken_body(data, mut at) }
+                    continue
+                }
+                if !r.settle(true) { return r.broken_body(data, mut at) }
+                r.reset()
+                return .Some(.End)
+            },
+        }
+    }
+    // A body of no bytes is over at once.
+    if r.state == .Sized && r.left == 0 {
+        r.reset()
+        return .Some(.End)
+    }
+    .None
+}
+
+fn Requests.broken_head(mut r: Requests, move h: Head, data: [u8], mut at: u64) -> Option<Piece> {
+    r.state = .Broken
+    at = data.len()
+    h.broken = true
+    .Some(.Head(h))
+}
+
+fn Requests.broken_now(mut r: Requests, data: [u8], mut at: u64) -> Option<Piece> {
+    let h = std.mem.replace(mut r.head, Head.none())
+    r.broken_head(h, data, mut at)
+}
+
+fn Requests.broken_body(mut r: Requests, data: [u8], mut at: u64) -> Option<Piece> {
+    r.state = .Broken
+    at = data.len()
+    .Some(.End)
+}
+
+/// The connection ended: a request whose headers it cut short.
+fn Requests.cut_short(mut r: Requests) -> Option<Head> {
+    if r.state != .Headers { return .None }
+    r.state = .Broken
+    let h = std.mem.replace(mut r.head, Head.none())
+    h.broken = true
+    .Some(h)
+}
+
+fn request_line(l: [u8]) -> Option<Head> {
+    if l.is_empty() || l[l.len() - 1] <= ' ' { return .None }
+    let a = word_from(l, 0)?
+    let a_end = gap_from(l, a)
+    let b = word_from(l, a_end)?
+    let b_end = gap_from(l, b)
+    let c = word_from(l, b_end)?
+    let version = l[c..]
+    if version.len() != 8 || !is_word(version[..5], "HTTP/") || version[6] != '.' { return .None }
+    let (major, minor) = (version[5], version[7])
+    if major < '0' || major > '9' || minor < '0' || minor > '9' { return .None }
+    for x in l[a..a_end] { if !is_token(x) { return .None } }
+    let method = std.text.from_utf8_lossy(l[a..a_end])
+    Option.Some(Head {
+        method, path: l[b..b_end].to_vec(), plain: std.bytes.eq(version, b"HTTP/1.1"), major: major - '0', minor: minor - '0',
+        lasting: !std.bytes.eq(version, b"HTTP/1.0"), headers: [], broken: false,
+    })
+}
+
+fn gap_from(l: [u8], from: u64) -> u64 {
+    let i = from
+    while i < l.len() && !is_gap(l[i]) { i += 1 }
+    i
+}
+
+// Where the next word starts. White space of another kind before it is an error.
+fn word_from(l: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < l.len() && is_gap(l[i]) { i += 1 }
+    if i < l.len() && is_white(l[i]) { .None } else { .Some(i) }
+}
+
+// Takes a line of a header. One that starts with a blank goes on with the header before it.
+fn Requests.header(mut r: Requests, l: [u8], trailer: bool) -> bool {
+    if r.pending is .Some(_) && is_blank(l[0]) {
+        let .Some(p) = std.mem.replace(mut r.pending, Option.None) else { return false }
+        p.value.push(' ')
+        for b in trimmed(l) { p.value.push(b) }
+        r.pending = .Some(p)
+        return true
+    }
+    if !r.settle(trailer) { return false }
+    let colon = std.bytes.find_byte(l, 0, l.len(), ':')
+    if colon == l.len() { return false }
+    let from = colon + 1
+    while from < l.len() && is_white(l[from]) {
+        if !is_blank(l[from]) { return false }
+        from += 1
+    }
+    let to = l.len()
+    while to > from && is_blank(l[to - 1]) { to -= 1 }
+    let name = ""
+    for b in l[..colon] { name.push_scalar(b.to_u32()) }
+    r.pending = .Some(Header { name, value: l[from..to].to_vec() })
+    true
+}
+
+// Keeps the header that is waiting, if it is a good one.
+fn Requests.settle(mut r: Requests, trailer: bool) -> bool {
+    let .Some(h) = std.mem.replace(mut r.pending, Option.None) else { return true }
+    if trailer { for no in ["content-length", "transfer-encoding", "trailer"] { if std.text.eq_ignore_ascii_case(h.name, no) { return true } } }
+    if h.name.is_empty() { return false }
+    for c in h.name.chars() { if c > 127 || !is_token(c.to_u8()) { return false } }
+    for i in 0..h.value.len() {
+        let b = h.value[i]
+        if b == 127 || (b < ' ' && b != 9) || (i == 0 && b <= ' ') { return false }
+    }
+    if !trailer { r.head.headers.push(h) }
+    true
+}
+
+// How the body comes, by the headers. `.None` for headers that contradict each other.
+fn Requests.body_after(mut r: Requests) -> Option<Reading> {
+    let lengths: u64 = 0
+    let codings: u64 = 0
+    for h in r.head.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "content-length") {
+            lengths += 1
+            if h.value.is_empty() || h.value[0] < '0' || h.value[0] > '9' || java_long(h.value) is .None { return .None }
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "transfer-encoding") { codings += 1 }
+    }
+    if lengths > 1 { return .None }
+    if codings > 0 {
+        if !r.head.plain || !r.head.lists("transfer-encoding", "chunked") || !r.head.chunked_last() || lengths > 0 { return .None }
+        return .Some(.ChunkSize)
+    }
+    let n = r.head.length()
+    r.left = if n > 0 { n.to_u64() } else { 0 }
+    .Some(.Sized)
+}
+
+// Whether the last coding of the body is "chunked" and none before it.
+fn Head.chunked_last(h: Head) -> bool {
+    let (seen, last) = (false, false)
+    for x in h.headers {
+        if !std.text.eq_ignore_ascii_case(x.name, "transfer-encoding") { continue }
+        let from: u64 = 0
+        loop {
+            let comma = std.bytes.find_byte(x.value, from, x.value.len(), ',')
+            let word = std.bytes.trim_ascii(x.value[from..comma])
+            if !word.is_empty() {
+                last = is_word(word, "chunked")
+                if last && seen { return false }
+                seen = seen || last
+            }
+            if comma >= x.value.len() { break }
+            from = comma + 1
+        }
+    }
+    last
+}
+
+// The size a chunk's line names, with what may follow it: names and values after semicolons, which mean nothing.
+fn chunk_size(l: [u8]) -> Option<u64> {
+    if std.bytes.find_byte(l, 0, l.len(), ';') < l.len() && !good_extensions(l) { return .None }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < l.len() {
+        let .Some(digit) = hex_digit(l[i]) else { break }
+        out = out * 16 + digit.to_u64()
+        if out > 2147483647 { return .None }
+        i += 1
+    }
+    if i == 0 { return .None }
+    if i == l.len() { return .Some(out) }
+    while i < l.len() && is_blank(l[i]) { i += 1 }
+    if i < l.len() && l[i] == ';' { .Some(out) } else { .None }
+}
+
+@derive(Copy, Eq)
+enum Extension { Size, Name, Start, Quoted, Escape, Closed, Token }
+
+fn good_extensions(l: [u8]) -> bool {
+    let s: Extension = .Size
+    for b in l {
+        let seen = b > ' ' && b < 127
+        let odd = match b { '(' | ')' | ',' | '/' | ':' | '<' | '=' | '>' | '?' | '@' | '[' | '\\' | ']' | '{' | '}' => true, _ => false }
+        s = match s {
+            .Size => if b == ';' { .Name } else if hex_digit(b) is .Some(_) || is_blank(b) { .Size } else { return false },
+            .Name => if b == '=' { .Start } else if is_blank(b) || (seen && !odd) { .Name } else { return false },
+            .Start => if is_blank(b) { .Start } else if b == '"' { .Quoted } else if seen && !odd { .Token } else { return false },
+            .Quoted => if b == '\\' { .Escape } else if b == '"' { .Closed } else if b == 9 || (b >= ' ' && b != 127) { .Quoted } else { return false },
+            .Escape => if b == 9 || (b >= ' ' && b != 127) { .Quoted } else { return false },
+            .Closed => if is_blank(b) { .Closed } else if b == ';' { .Name } else { return false },
+            .Token => if b == ';' { .Name } else if seen && !odd { .Token } else { return false },
+        }
+    }
+    s != .Start && s != .Quoted && s != .Escape
+}

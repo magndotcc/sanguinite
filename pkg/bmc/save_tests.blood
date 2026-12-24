@@ -1,0 +1,158 @@
+// The world's folder in one process: what goes out of a running game comes back in the next one.
+namespace bmc
+
+/// One tick, and all the threads' work after it on this one.
+fn Stage.step_saving(mut s: Stage, w: Wires, mut own: mcsave.Worker) needs { std.sys.Fs, std.sys.Clock } {
+    s.now += 50
+    s.g.tick(w, s.now)
+    s.work_off(w, mut own)
+}
+
+fn Stage.work_off(mut s: Stage, w: Wires, mut own: mcsave.Worker) needs { std.sys.Fs, std.sys.Clock } {
+    while w.jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Frame { key, .. } => { let _ = w.done.send(.Framed { key }) },
+            .Read { dim, x, z } => w.read_chunk(mut own, dim, x, z),
+            .Player { conn, id, name } => w.read_player(conn, id, name),
+            .Finish(_) => {},
+        }
+    }
+    let lines: Vec<mcanvil.LogLine> = []
+    while w.stores[0].write_some(mut own, mut lines) {}
+    w.log_lines(mut lines)
+    s.listen(w)
+}
+
+/// Runs `play` on the game saved in `folder`, new or not, and shuts it down as the server does.
+fn on_saved_stage(folder: str, compact: bool, play: |mut Stage, Wires, mut mcsave.Worker| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio } fails { SetupFailed, std.sys.IoError } {
+    let s = Stage.new(.Creative, 3)?
+    let props = mcconf.ServerProperties.defaults()
+    props.level_type = "minecraft:flat"
+    props.gamemode = .Creative
+    let (stores, opened) = open_disk(props, compact, folder, s.g.data, s.g.level.w.facts)?
+    let OpenedWorld { level, seed: _, fresh, formats } = move opened
+    // A new world would look for its spawn point; the stage has one.
+    if fresh {
+        level.initialized = true
+        level.spawn = mcanvil.Spawn { dimension: "minecraft:overworld", x: 0, y: -60, z: 0, yaw: 0.0f32, pitch: 0.0f32 }
+    }
+    let lines: Vec<mcanvil.LogLine> = []
+    s.g.restore(stores[0], "${folder}/${props.level_name}", formats.kinds, level, mut lines)
+    s.g.spawn_radius = 0
+    let poll = std.sys.Poll.open() catch { _ => { close_stores(move stores); fail SetupFailed { message: "no poll" } } }
+    let waker = poll.waker(std.sys.Token { raw: 1 }) catch { _ => { close_stores(move stores); fail SetupFailed { message: "no waker" } } }
+    let w = Wires.with_disk(waker, 1, move stores, [formats])
+    let own = mcsave.Worker.new()
+    play(mut s, w, mut own)
+    s.g.close_world(w)
+    s.work_off(w, mut own)
+    finish_stores(w.take_apart())
+    std.sys.Poll.close(mut poll)?
+}
+
+/// A player in play on a stage that saves.
+fn Stage.enter_saving(mut s: Stage, w: Wires, mut own: mcsave.Worker, conn: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let info = mcproto.ClientInformation {
+        language: "en_us", view_distance: 10, chat_visibility: .Full, chat_colors: true, model_customisation: 0, main_hand: .Right,
+        text_filtering_enabled: false, allows_listing: true, particle_status: .All,
+    }
+    let profile = mcproto.GameProfile { id: mcwire.Uuid { high: 5, low: conn }, name: "Player${conn}", properties: [] }
+    let _ = w.events.send(.Joined(JoinInfo { conn, profile, info, latency_ms: 0, transferred: false, ip: "" }))
+    for _ in 0..12 { s.step_saving(w, mut own) }
+    let i = s.at(conn)
+    s.g.players[i].motion.load_timer = 0
+    s.g.players[i].motion.awaiting = .None
+}
+
+fn chest_in(s: Stage, x: i32, y: i32, z: i32) -> str {
+    if s.g.level.w.tiles.get(mctile.Pos { x, y, z }) is .Some(e) { mcnbt.Tag.Compound(e.save(s.g.data)).to_snbt() } else { "nothing" }
+}
+
+test "blocks, chests, ticks, light and players are there again after a restart, in both formats" {
+    provide { std.sys.Host } {
+        for compact in [false, true] {
+            std.r#test.with_temp_dir("bmc-again", { folder =>
+                on_saved_stage(folder, compact, { mut s, w, mut own =>
+                    s.enter_saving(w, mut own, 1)
+                    let i = s.at(1)
+                    assert s.g.players.len() == 1
+                    s.g.console_command(w, "setblock 5 -50 5 minecraft:glowstone")
+                    s.g.console_command(w, "setblock 7 -60 5 minecraft:chest")
+                    s.g.console_command(w, "data merge block 7 -60 5 {Items:[{Slot:3b,id:\"minecraft:diamond\",count:7}]}")
+                    s.g.console_command(w, "setblock 9 -60 5 minecraft:lightning_rod")
+                    s.g.console_command(w, "time set 5000")
+                    s.g.console_command(w, "gamerule keep_inventory true")
+                    s.g.console_command(w, "scoreboard objectives add kills dummy")
+                    s.g.console_command(w, "data merge storage my:box {a:5}")
+                    s.hold(1, 2, "minecraft:emerald", 9)
+                    s.g.players[i].at = Place { x: 3.5, y: -55.0, z: 20.25, yaw: 90.0, pitch: 12.5, on_ground: false }
+                    s.g.players[i].flying = true
+                    for _ in 0..3 { s.step_saving(w, mut own) }
+                })?
+                on_saved_stage(folder, compact, { mut s, w, mut own =>
+                    assert s.g.time > 0
+                    s.enter_saving(w, mut own, 1)
+                    let i = s.at(1)
+                    let at = s.g.players[i].at
+                    assert at.x == 3.5 && at.y == -55.0 && at.z == 20.25 && at.yaw == 90.0
+                    assert s.g.players[i].flying && s.g.players[i].mode == 1
+                    assert s.g.players[i].items.cells[2].count == 9
+                    std.test.assert_eq("block", s.block(5, -50, 5), "minecraft:glowstone")
+                    assert s.g.level.w.light.level(false, 5, -49, 5) == 14
+                    assert chest_in(s, 7, -60, 5).contains("minecraft:diamond")
+                    let rods: Vec<mcblock.Pos> = []
+                    s.g.level.w.rods.near(mcblock.Pos { x: 9, y: -60, z: 5 }, 1, mut rods)
+                    assert rods.len() == 1
+                    assert s.g.level.w.rules.on(GR_KEEP_INVENTORY)
+                    assert s.g.sky.clocks.all[0].total_ticks >= 5000 && s.g.sky.clocks.all[0].total_ticks < 5100
+                    if s.g.engine is .Some(c) { assert c.state.scores.store().objectives.len() == 1 && c.state.storage.namespaces().len() == 1 }
+                })?
+            })?
+        }
+    }
+}
+
+test "a chunk that left the world comes back from the disk, also with saving off" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-leave", { folder =>
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                let far = mcticket.pack_chunk(40, 0)
+                for off in [false, true] {
+                    let y: i32 = if off { -40 } else { -50 }
+                    let _ = s.g.set_saving(!off)
+                    s.g.console_command(w, "forceload add 640 0")
+                    for _ in 0..12 { s.step_saving(w, mut own) }
+                    s.g.console_command(w, "setblock 645 ${y} 5 minecraft:gold_block")
+                    s.g.console_command(w, "forceload remove all")
+                    for _ in 0..12 { s.step_saving(w, mut own) }
+                    assert s.g.level.w.cells.find(far) is .None
+                    s.g.console_command(w, "forceload add 640 0")
+                    for _ in 0..12 { s.step_saving(w, mut own) }
+                    std.test.assert_eq("block", s.block(645, y, 5), "minecraft:gold_block")
+                    s.g.console_command(w, "forceload remove all")
+                    for _ in 0..12 { s.step_saving(w, mut own) }
+                }
+            })?
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                s.g.console_command(w, "forceload add 640 0")
+                for _ in 0..12 { s.step_saving(w, mut own) }
+                std.test.assert_eq("saved", s.block(645, -50, 5), "minecraft:gold_block")
+                std.test.assert_eq("kept, then saved at the stop", s.block(645, -40, 5), "minecraft:gold_block")
+            })?
+        })?
+    }
+}
+
+test "a folder that a conversion left unfinished is refused and not touched" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-marker", { folder =>
+            on_saved_stage(folder, false, { mut s, w, mut own => s.step_saving(w, mut own) })?
+            std.sys.Fs.write("${folder}/world/${mcstore.CONVERT_MARKER}", [])?
+            let told = ""
+            on_saved_stage(folder, false, { mut s, w, mut own => {} }) catch { SetupFailed { message } => told = message.clone(), _ => ? }
+            assert told.contains("unfinished result of a conversion")
+            std.sys.Fs.remove("${folder}/world/${mcstore.CONVERT_MARKER}")?
+            on_saved_stage(folder, false, { mut s, w, mut own => s.step_saving(w, mut own) })?
+        })?
+    }
+}

@@ -55,7 +55,7 @@ public class BrainLevel extends RigLevel {
         });
         put(Level.class, "levelData", l, data);
         put(ServerLevel.class, "serverLevelData", l, data);
-        l.allRaids = (BrainRaids) allocate2(BrainRaids.class);
+        l.allRaids = new BrainRaids();
         put(ServerLevel.class, "raids", l, l.allRaids);
         put(ServerLevel.class, "entityTickList", l, new net.minecraft.world.level.entity.EntityTickList() { @Override public boolean contains(net.minecraft.world.entity.Entity e) { return l.entities.contains(e); } });
         Object settings = allocate2(net.minecraft.world.level.levelgen.WorldGenSettings.class);
@@ -142,6 +142,8 @@ public class BrainLevel extends RigLevel {
         waiting = new TreeMap<>();
         clock = true;
         allRaids.now = null;
+        // The base makes a raid table of its own for each case.
+        put(ServerLevel.class, "raids", this, allRaids);
         put(MinecraftServer.class, "randomSequences", FakeLevel.SERVER, new net.minecraft.world.RandomSequences());
         try {
             Path none = Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "poi");

@@ -319,7 +319,7 @@ public final class Watch {
             if (!(a[1] instanceof net.minecraft.advancements.AdvancementHolder h)) return null;
             return "advancement\t" + who((Entity) a[0]) + "\t" + h.id() + "\t" + (k.ordinal() == 0) + "\t" + (a.length > 2 ? esc((String) a[2]) : "-");
         }
-        if (self instanceof Inventory i) { ItemStack s = (ItemStack) a[0]; return "give\t" + who(i.player) + "\t" + stack(s); }
+        if (self instanceof Inventory i) { ItemStack s = (ItemStack) a[0]; if (s.isEmpty()) return null; return "give\t" + who(i.player) + "\t" + stack(s); }
         if (self instanceof net.minecraft.world.level.border.WorldBorder b) {
             StringBuilder s = new StringBuilder("border." + name + "\t" + rig.dimOf(b));
             for (int i = 0; i < a.length - (name.equals("lerpSizeBetween") ? 1 : 0); i++) s.append('\t').append(a[i] instanceof Double v ? d(v) : a[i]);
@@ -330,6 +330,7 @@ public final class Watch {
             return s + "\t" + (a[1] instanceof Float v ? f(v) : a[1] instanceof ResourceKey<?> k ? k.identifier() : a[1]);
         }
         if (self instanceof net.minecraft.server.rcon.RconConsoleSource) return "tell\trcon\t" + text((Component) a[0]);
+        if (self.getClass().getName().endsWith("$CloseableCommandBlockSource")) return "tell\tblock\t" + text((Component) a[0]);
         if (self instanceof StoredUserList<?, ?> l) {
             String list = l instanceof UserBanList ? "bans" : l instanceof IpBanList ? "ipbans" : l instanceof UserWhiteList ? "whitelist" : "ops";
             Object entry = a[0], user = entry instanceof StoredUserEntry<?> e ? user(e) : entry;

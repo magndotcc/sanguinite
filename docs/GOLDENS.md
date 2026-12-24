@@ -37,7 +37,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | world_folder | 258 | mcanvil (229), mcfix (29 `player-upgrade-*`) | 257; `player-upgrade-named-chicken-5022` waits for one line in mcanvil |
 | saved_data: all 17 saved data types, and their defaults (our own recording) | 16,268 + 16 | mcanvil | All pass |
 | levels, distance, tickets, ticks | 270, 102, 274, 193 | mcticket | All pass |
-| spawn | 21 | mcentity | In progress |
+| spawn | 21 | mcentity | All pass |
 | block_entity | 348 | mctile | All pass |
 | block entities: saving and components, machines, other types, done by hand (our own recordings, in fixtures/mctile) | 5,017 cases; 224, 239 and 202 worlds | mctile | All pass |
 | loot tables, menus (1,240 sessions), recipes and grids, enchanting, anvil, trades, fuel, brewing, item facts (our own recordings, in fixtures/mcitem) | 24,672; 95,496 steps; 58,000 and more | mcitem | All pass |

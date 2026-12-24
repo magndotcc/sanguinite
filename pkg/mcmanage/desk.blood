@@ -1,0 +1,471 @@
+// Reading what clients send: JSON, the frame of JSON-RPC and each method's parameter, with vanilla's words for what is
+// wrong. Nothing here needs the running server, so it is done on the connections' thread.
+namespace mcmanage
+
+/// A player as a client named them.
+pub struct Who {
+    pub id: Option<std.Uuid>
+    pub name: Option<str>
+}
+
+// `BanlistService.UserBanDto`, `IpBanlistService.IpBanDto` and `IncomingIpBanDto`.
+struct NewBan {
+    // The player's place in `Work.asks`, for bans of players.
+    ask: u64
+    who: Option<Who>
+    ip: Option<str>
+    reason: Option<str>
+    source: str
+    expires: Option<mcpack.Instant>
+}
+
+struct NewOperator {
+    ask: u64
+    level: Option<i32>
+    bypasses: Option<bool>
+}
+
+struct Kick {
+    who: Who
+    why: Option<mctext.Component>
+}
+
+@derive(Copy, Eq)
+enum How { Set, Add, Remove }
+
+enum Call {
+    Discover
+    Show(Roll)
+    Clear(Roll)
+    Allow { how: How, asks: Vec<u64> }
+    Ban { how: How, bans: Vec<NewBan> }
+    Pardon(Vec<u64>)
+    BanIp { how: How, bans: Vec<NewBan> }
+    PardonIp(Vec<str>)
+    Op { how: How, operators: Vec<NewOperator> }
+    Deop(Vec<u64>)
+    Players
+    Kick(Vec<Kick>)
+    Status
+    Save(bool)
+    Stop
+    Say { message: Option<mctext.Component>, overlay: bool, to: Option<Vec<Who>> }
+    Read(Setting)
+    Change(Setting, Value)
+    Rules
+    ChangeRule(u64, mcanvil.RuleValue)
+}
+
+// Why a call isn't made.
+enum Refusal {
+    Request(str)
+    NoMethod(str)
+    Params(str)
+    // Vanilla throws: the exception.
+    Thrown(str)
+}
+
+enum Step {
+    // Answered, or not, without the server.
+    Settled { reply: Option<str>, log: Option<mcanvil.LogLine> }
+    // The ID to answer to, as JSON.
+    Ask { id: Option<str>, name: str, early: bool, call: Result<Call, Refusal> }
+    // Vanilla drops the connection.
+    Fatal(str)
+}
+
+/// A message of a client, read and ready to be worked on by `Management.run`.
+pub struct Work {
+    steps: Vec<Step>
+    batch: bool
+    // Players vanilla looks up by ID or name, online or not.
+    asks: Vec<Who>
+}
+
+/// The players the message names whom vanilla looks up beyond those online: by ID in the user cache, then at Mojang's
+/// session service; without an ID by name in the cache, which asks Mojang when it has to. That can take long, so do
+/// it before `Management.run`, off the tick, and give what was found for each in the same order.
+pub fn Work.wanted(w: Work) -> [Who] { w.asks }
+
+const SHAPES: str = """
+player = {id?: string & java_uuid, name?: string}
+boolean = bool
+integer = int
+strings = [string]
+players = [player]
+difficulty = <peaceful easy normal hard>
+game_type = <survival creative adventure spectator>
+message = {literal?: string, translatable?: string, translatableParams~: [string]}
+system_message = {message: message, overlay: bool, receivingPlayers~: [player]}
+kicks = [{player: player, message?: message}]
+operators = [{player: player, permissionLevel?: int, bypassesPlayerLimit?: bool}]
+incoming_ip_bans = [{player?: player, ip?: string, reason?: string, source?: string, expires?: string & instant}]
+ip_bans = [{ip: string, reason?: string, source?: string, expires?: string & instant}]
+user_bans = [{player: player, reason?: string, source?: string, expires?: string & instant}]
+"""
+
+/// Reads the messages of clients. Each thread that does has its own.
+pub struct Desk {
+    reader: mcpack.Reader
+    methods: Vec<Method>
+    rules: Vec<mcanvil.GameRule>
+}
+
+fn shapes(rules: [mcanvil.GameRule]) -> str {
+    let kinds = ""
+    for r in rules {
+        let value = if r.normal is .Flag(_) { "bool" } else { "int(bounds, ${r.least}, ${r.most})" }
+        kinds.push("    ${r.name}: {value: $value}\n")
+    }
+    "$SHAPES\nuntyped_game_rule = by(game_rule, key){\n$kinds}\n"
+}
+
+/// A desk for a server with these data. The error is a mistake of ours.
+pub fn Desk.new(d: mcdata.Dataset) -> Result<Desk, str> {
+    let rules = mcanvil.game_rules()
+    match mcpack.Reader.only(d, shapes(rules)) {
+        .Ok(reader) => .Ok(Desk { reader, methods: methods(), rules }),
+        .Err(e) => .Err(e.why.clone()),
+    }
+}
+
+fn error_text(id: str, code: i32, message: str, data: str) -> str {
+    let more = if data.is_empty() { "" } else { ",\"data\":${quoted(data)}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$message\"$more}}"
+}
+
+fn line(level: mcanvil.LogLevel, move message: str) -> mcanvil.LogLine { mcanvil.LogLine { level, message } }
+
+/// Reads the text of one message.
+pub fn Desk.read(mut d: Desk, text: [u8]) -> Work {
+    let out = Work { steps: [], batch: false, asks: [] }
+    let v = match mcpack.parse_lenient_json(text) {
+        .Ok(v) => v,
+        .Err(e) => {
+            out.steps.push(settled(error_text("null", -32700, "Parse error", "com.google.gson.JsonSyntaxException: ${e.text()}")))
+            return out
+        },
+    }
+    match v {
+        .Object(members) => out.steps.push(d.message(mut out.asks, members)),
+        .Array(items) => {
+            out.batch = true
+            for x in items {
+                match x {
+                    .Object(members) => out.steps.push(d.message(mut out.asks, members)),
+                    _ => {
+                        out.steps.push(.Fatal("java.lang.IllegalStateException: Not a JSON Object: ${mcpack.json_text(x)}"))
+                        break
+                    },
+                }
+            }
+        },
+        _ => out.steps.push(settled(error_text("null", -32600, "Invalid Request", ""))),
+    }
+    out
+}
+
+fn settled(move reply: str) -> Step { .Settled { reply: .Some(reply), log: .None } }
+
+fn there(members: [mctext.JsonMember], key: str) -> Option<view mctext.Json> {
+    for i in 0..members.len() { if members[i].key == key { return .Some(members[i].value) } }
+    .None
+}
+
+fn text_or(v: Option<view mctext.Json>, other: str) -> str { match v { .Some(x) => mcpack.json_text(x), .None => other.clone() } }
+
+fn is_whole(v: mctext.Json) -> bool { v is .Number(_) }
+
+// `Connection.handleJsonObject`.
+fn Desk.message(mut d: Desk, mut asks: Vec<Who>, m: [mctext.JsonMember]) -> Step {
+    let id = there(m, "id")
+    let result = there(m, "result")
+    let method = ""
+    if there(m, "method") is .Some(x) {
+        match x {
+            .Str(s) => method = s.clone(),
+            .Number(s) => method = s.clone(),
+            .Bool(b) => method = "$b",
+            _ => return unhandled("Expected method to be a string, was ${mcpack.json_kind(x)}"),
+        }
+    }
+    let error = there(m, "error")
+    if error is .Some(x) { if !(x is .Object(_)) { return unhandled("Expected error to be a JsonObject, was ${mcpack.json_kind(x)}") } }
+    let has_method = there(m, "method") is .Some(_)
+    if has_method && result is .None && error is .None {
+        if id is .Some(x) {
+            if !(x is .Null || x is .Number(_) || x is .Str(_)) {
+                return settled(error_text("null", -32600, "Invalid Request", "Invalid request id - only String, Number and NULL supported"))
+            }
+        }
+        let shown: Option<str> = match id { .Some(x) => .Some(mcpack.json_text(x)), .None => .None }
+        return d.request(mut asks, move shown, method, there(m, "params"))
+    }
+    if !has_method && error is .None {
+        if result is .Some(r) {
+            if id is .Some(x) {
+                // Vanilla asks clients nothing itself, so no answer is one it waits for.
+                let said = match x {
+                    .Number(n) => {
+                        let whole = mcanvil.int_value(n) ?? return unhandled_as("java.lang.NumberFormatException: ${if n.len() > 10_000 { "Number string too large: ${n[..30]}..." } else { "Number has unsupported scale: $n" }}")
+                        "Received unknown response (id: $whole): ${mcpack.json_text(r)}"
+                    },
+                    _ => "Received respose ${mcpack.json_text(r)} with id ${mcpack.json_text(x)} we did not request",
+                }
+                return .Settled { reply: .None, log: .Some(line(.Warn, said)) }
+            }
+        }
+    }
+    if !has_method && result is .None {
+        if error is .Some(e) { return .Settled { reply: .None, log: .Some(line(.Error, "Received error (id: ${text_or(id, "null")}): ${mcpack.json_text(e)}")) } }
+    }
+    settled(error_text(text_or(id, "null"), -32600, "Invalid Request", ""))
+}
+
+fn unhandled(why: str) -> Step { unhandled_as("com.google.gson.JsonSyntaxException: $why") }
+
+fn unhandled_as(thrown: str) -> Step {
+    .Settled {
+        reply: .Some(error_text("null", -32603, "Internal error", "Unknown error handling request - check server logs for stack trace"))
+        log: .Some(line(.Error, "Error while handling rpc request\n$thrown"))
+    }
+}
+
+// `Identifier.tryParse`: the whole name.
+fn full_name(text: str) -> Option<str> {
+    let colon: Option<u64> = .None
+    for i in 0..text.len() { if text.byte(i) == ':' { colon = .Some(i); break } }
+    let space: view str = match colon { .Some(i) => text[..i], .None => "" }
+    let path: view str = match colon { .Some(i) => text[i + 1..], .None => text[..] }
+    for i in 0..space.len() { if !name_byte(space.byte(i)) { return .None } }
+    for i in 0..path.len() { if !name_byte(path.byte(i)) && path.byte(i) != '/' { return .None } }
+    .Some(if space.is_empty() { "minecraft:$path" } else { "$space:$path" })
+}
+
+fn name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' }
+
+fn Desk.request(mut d: Desk, mut asks: Vec<Who>, move id: Option<str>, name: str, params: Option<view mctext.Json>) -> Step {
+    let full = full_name(name) ?? return turned_down(move id, name, .Request("Failed to parse method value: $name"))
+    if full == "minecraft:rpc.discover" {
+        return .Ask { id, name: name.clone(), early: true, call: match no_params(params) { .Some(r) => .Err(r), .None => .Ok(.Discover) } }
+    }
+    let at: Option<u64> = .None
+    if full.starts_with("minecraft:") { for i in 0..d.methods.len() { if d.methods[i].name == full[10..] { at = .Some(i); break } } }
+    let i = at ?? return turned_down(move id, name, .NoMethod("Method not found: $name"))
+    let call = d.call(mut asks, i, params)
+    .Ask { id, name: name.clone(), early: false, call }
+}
+
+fn turned_down(move id: Option<str>, name: str, move why: Refusal) -> Step { .Ask { id, name: name.clone(), early: true, call: .Err(why) } }
+
+fn no_params(params: Option<view mctext.Json>) -> Option<Refusal> {
+    if params is .Some(p) {
+        let empty = match p { .Array(items) => items.is_empty(), _ => false }
+        if !empty { return .Some(.Params("Expected no params, or an empty array")) }
+    }
+    .None
+}
+
+fn Desk.call(mut d: Desk, mut asks: Vec<Who>, method: u64, params: Option<view mctext.Json>) -> Result<Call, Refusal> {
+    let param = d.methods[method].param.clone()
+    if param.is_empty() {
+        if no_params(params) is .Some(r) { return .Err(r) }
+        return .Ok(plain_call(d.methods[method].name))
+    }
+    let .Some(all) = params else { return .Err(.Params("Expected params as array or named")) }
+    match all {
+        .Object(members) => {
+            let .Some(v) = there(members, param) else { return .Err(.Params("Params passed by-name, but expected param [$param] does not exist")) }
+            d.with_param(mut asks, method, v)
+        },
+        .Array(items) => {
+            if items.len() != 1 { return .Err(.Params("Expected exactly one element in the params array")) }
+            d.with_param(mut asks, method, items[0])
+        },
+        _ => .Err(.Params("Expected params as array or named")),
+    }
+}
+
+fn plain_call(name: str) -> Call {
+    match name {
+        "allowlist" => .Show(.Allowlist),
+        "allowlist/clear" => .Clear(.Allowlist),
+        "bans" => .Show(.Bans),
+        "bans/clear" => .Clear(.Bans),
+        "ip_bans" => .Show(.IpBans),
+        "ip_bans/clear" => .Clear(.IpBans),
+        "operators" => .Show(.Operators),
+        "operators/clear" => .Clear(.Operators),
+        "players" => .Players,
+        "server/status" => .Status,
+        "server/stop" => .Stop,
+        "gamerules" => .Rules,
+        _ => .Read(setting_named(name)),
+    }
+}
+
+// The setting a method reads or, with `/set`, changes.
+fn setting_named(name: str) -> Setting {
+    let from: u64 = "serversettings/".len()
+    let to = if name.ends_with("/set") { name.len() - 4 } else { name.len() }
+    let key: view str = if name.starts_with("serversettings/") && to > from { name[from..to] } else { "" }
+    match key {
+        "autosave" => .Autosave,
+        "difficulty" => .Difficulty,
+        "enforce_allowlist" => .EnforceAllowlist,
+        "use_allowlist" => .UseAllowlist,
+        "max_players" => .MaxPlayers,
+        "pause_when_empty_seconds" => .PauseWhenEmpty,
+        "player_idle_timeout" => .PlayerIdleTimeout,
+        "allow_flight" => .AllowFlight,
+        "spawn_protection_radius" => .SpawnProtection,
+        "force_game_mode" => .ForceGameMode,
+        "game_mode" => .GameMode,
+        "view_distance" => .ViewDistance,
+        "simulation_distance" => .SimulationDistance,
+        "accept_transfers" => .AcceptTransfers,
+        "status_heartbeat_interval" => .HeartbeatInterval,
+        "operator_user_permission_level" => .OperatorLevel,
+        "hide_online_players" => .HideOnlinePlayers,
+        "status_replies" => .StatusReplies,
+        "entity_broadcast_range" => .EntityBroadcastRange,
+        _ => .Motd,
+    }
+}
+
+// The shape in `SHAPES` for a parameter's schema.
+fn shape_of(takes: str) -> str {
+    if takes == "[string" { return "strings" }
+    if takes == "[#kick_player" { return "kicks" }
+    if takes.starts_with("[#") { return "${takes[2..]}s" }
+    if takes.starts_with("#") {
+        let name: view str = takes[1..]
+        return name.to_owned()
+    }
+    takes.clone()
+}
+
+fn Desk.with_param(mut d: Desk, mut asks: Vec<Who>, method: u64, v: mctext.Json) -> Result<Call, Refusal> {
+    let name = d.methods[method].name.clone()
+    let got = if d.methods[method].takes == "string" { text_param(v) } else { d.reader.read(shape_of(d.methods[method].takes), v) }
+    if got.error is .Some(why) { return .Err(if got.thrown { .Thrown(why) } else { .Params(why) }) }
+    let .Some(t) = got.value.take() else { return .Err(.Params("")) }
+    let how: How = if name.ends_with("/set") { .Set } else if name.ends_with("/remove") { .Remove } else { .Add }
+    .Ok(match name {
+        "allowlist/set" | "allowlist/add" | "allowlist/remove" => .Allow { how, asks: ask_all(mut asks, t) },
+        "bans/remove" => .Pardon(ask_all(mut asks, t)),
+        "operators/remove" => .Deop(ask_all(mut asks, t)),
+        "bans/set" | "bans/add" => .Ban { how, bans: bans_in(mut asks, t, true) },
+        "ip_bans/set" | "ip_bans/add" => .BanIp { how, bans: bans_in(mut asks, t, false) },
+        "ip_bans/remove" => .PardonIp(texts_in(t)),
+        "operators/set" | "operators/add" => .Op { how, operators: operators_in(mut asks, t) },
+        "players/kick" => .Kick(kicks_in(t)),
+        "server/save" => .Save(t.as_bool() ?? false),
+        "server/system_message" => {
+            let to: Option<Vec<Who>> = match part(t, "receivingPlayers") { .Some(all) => .Some(people_in(all)), .None => .None }
+            .Say { message: match part(t, "message") { .Some(m) => message_in(m), .None => .None }, overlay: flag_in(t, "overlay") ?? false, to }
+        },
+        "gamerules/update" => d.rule_in(t),
+        _ => {
+            let value: Value = match t { .Byte(b) => .Flag(b != 0), .Int(n) => .Number(n), .String(s) => .Text(s.clone()), _ => .Text("") }
+            .Change(setting_named(name), value)
+        },
+    })
+}
+
+fn text_param(v: mctext.Json) -> mcpack.Decoded {
+    match v {
+        .Str(s) => mcpack.Decoded { value: .Some(.String(s.clone())), error: .None, thrown: false },
+        _ => mcpack.Decoded { value: .None, error: .Some("Not a string: ${mcpack.json_text(v)}"), thrown: false },
+    }
+}
+
+// ---- what was read ----
+
+fn part(t: mcnbt.Tag, key: str) -> Option<view mcnbt.Tag> {
+    let .Some(m) = t.as_compound() else { return .None }
+    m.get(key)
+}
+
+fn text_in(t: mcnbt.Tag, key: str) -> Option<str> { match part(t, key) { .Some(.String(s)) => .Some(s.clone()), _ => .None } }
+
+fn flag_in(t: mcnbt.Tag, key: str) -> Option<bool> { match part(t, key) { .Some(.Byte(b)) => .Some(b != 0), _ => .None } }
+
+fn who_in(t: Option<view mcnbt.Tag>) -> Who {
+    let .Some(p) = t else { return Who { id: .None, name: .None } }
+    let id: Option<std.Uuid> = match part(p, "id") {
+        .Some(.IntArray(v)) => .Some(std.Uuid { hi: (v[0].to_u32().to_u64() << 32) | v[1].to_u32().to_u64(), lo: (v[2].to_u32().to_u64() << 32) | v[3].to_u32().to_u64() }),
+        _ => .None,
+    }
+    Who { id, name: text_in(p, "name") }
+}
+
+fn people_in(t: mcnbt.Tag) -> Vec<Who> {
+    let out: Vec<Who> = []
+    for x in t.as_list() ?? [] { out.push(who_in(.Some(x))) }
+    out
+}
+
+fn texts_in(t: mcnbt.Tag) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in t.as_list() ?? [] { if x is .String(s) { out.push(s.clone()) } }
+    out
+}
+
+fn ask(mut asks: Vec<Who>, move who: Who) -> u64 {
+    asks.push(who)
+    asks.len() - 1
+}
+
+fn ask_all(mut asks: Vec<Who>, t: mcnbt.Tag) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in t.as_list() ?? [] { out.push(ask(mut asks, who_in(.Some(x)))) }
+    out
+}
+
+fn bans_in(mut asks: Vec<Who>, t: mcnbt.Tag, players: bool) -> Vec<NewBan> {
+    let out: Vec<NewBan> = []
+    for x in t.as_list() ?? [] {
+        let expires: Option<mcpack.Instant> = match text_in(x, "expires") { .Some(s) => mcpack.Instant.parse(s).ok(), .None => .None }
+        let at: u64 = if players { ask(mut asks, who_in(part(x, "player"))) } else { 0 }
+        let who: Option<Who> = if part(x, "player") is .Some(p) { .Some(who_in(.Some(p))) } else { .None }
+        out.push(NewBan { ask: at, who, ip: text_in(x, "ip"), reason: text_in(x, "reason"), source: text_in(x, "source") ?? "Management server", expires })
+    }
+    out
+}
+
+fn operators_in(mut asks: Vec<Who>, t: mcnbt.Tag) -> Vec<NewOperator> {
+    let out: Vec<NewOperator> = []
+    for x in t.as_list() ?? [] {
+        let level: Option<i32> = match part(x, "permissionLevel") { .Some(.Int(n)) => .Some(level_of(n)), _ => .None }
+        let at = ask(mut asks, who_in(part(x, "player")))
+        out.push(NewOperator { ask: at, level, bypasses: flag_in(x, "bypassesPlayerLimit") })
+    }
+    out
+}
+
+// `PermissionLevel.byId`.
+fn level_of(n: i32) -> i32 { std.num.min(std.num.max(n, 0), 4) }
+
+fn kicks_in(t: mcnbt.Tag) -> Vec<Kick> {
+    let out: Vec<Kick> = []
+    for x in t.as_list() ?? [] { out.push(Kick { who: who_in(part(x, "player")), why: match part(x, "message") { .Some(m) => message_in(m), .None => .None } }) }
+    out
+}
+
+// `Message.asComponent`.
+fn message_in(t: mcnbt.Tag) -> Option<mctext.Component> {
+    if text_in(t, "translatable") is .Some(key) {
+        let args: Vec<mctext.Component> = []
+        if part(t, "translatableParams") is .Some(all) { for s in texts_in(all) { args.push(mctext.Component.literal(s)) } }
+        return .Some(mctext.Component.translatable(key, args))
+    }
+    match text_in(t, "literal") { .Some(s) => .Some(mctext.Component.literal(s)), .None => .None }
+}
+
+fn Desk.rule_in(d: Desk, t: mcnbt.Tag) -> Call {
+    let key = text_in(t, "key") ?? ""
+    let at: u64 = 0
+    for i in 0..d.rules.len() { if key == "minecraft:${d.rules[i].name}" { at = i } }
+    .ChangeRule(at, match part(t, "value") { .Some(.Int(n)) => .Number(n), .Some(.Byte(b)) => .Flag(b != 0), _ => .Flag(false) })
+}

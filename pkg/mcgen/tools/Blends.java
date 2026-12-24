@@ -170,7 +170,7 @@ public final class Blends {
       // One chunk alone, seen from every side, and a hole in an old world.
       new Case("one", "overworld", over, 7, 8, -4, 20, 0, 9, 9, 1, (x, z) -> x == 0 && z == 0, new int[][] {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}, {3, 2}}),
       new Case("hole", "overworld", over, 9, 10, -4, 20, KEPT, 500, 600, 2, (x, z) -> x != 0 || z != 0, new int[][] {{0, 0}}),
-      new Case("scattered", "overworld", over, 11, 12, -4, 20, HEIGHTS, -300, -300, 5, (x, z) -> Math.floorMod(x * 7 + z * 3, 5) == 0, new int[][] {{0, 1}, {1, 0}, {2, 2}, {-1, 3}}),
+      new Case("scattered", "overworld", over, 11, 12, -4, 20, HEIGHTS, -300, -300, 5, (x, z) -> Math.floorMod(x * 7 + z * 3, 5) == 0, new int[][] {{0, 1}, {1, 0}, {2, 1}, {-1, 3}}),
       new Case("some heights known", "overworld", over, 13, 14, 0, 16, HEIGHTS | KEPT, 77, -9, 4, (x, z) -> x + z < 0, new int[][] {{0, 0}, {1, 0}, {2, -2}, {3, 2}}),
       // Old mountains beside new sea and the other way round, whatever the seeds give.
       new Case("amplified", "amplified", over, 15, 16, -4, 20, KEPT, 0, 0, 3, (x, z) -> x > 0, new int[][] {{0, 0}, {-1, 1}, {-3, 0}}),

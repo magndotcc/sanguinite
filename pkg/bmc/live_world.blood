@@ -24,12 +24,12 @@ pub struct ChunkCell {
     pub since_frame: Vec<u32>
     /// The same since the frame a worker is making now.
     pub since_encode: Vec<u32>
-    /// Its light differs from what its source would give again.
-    pub lit: bool
+    /// As in `Arrived`.
+    pub made: bool
     /// Where its block entities are, as `since_frame` has places.
     pub tiles: Vec<u32>
     /// What came with it that only saving needs, and blocks to fit to their neighbours, until that is done.
-    pub rest: Option<mcchunk.Rest>
+    pub rest: mcanvil.ChunkNbt
     pub settled: bool
     /// How long players have been near, in ticks.
     pub inhabited: i64
@@ -107,8 +107,10 @@ pub struct LiveWorld {
     place_seed: i32
     /// The world's age in ticks.
     pub time: i64
-    /// Borders whose light has to be worked out again: a chunk, and the way to its neighbour.
-    borders: Vec<(i32, i32, i32, i32)>
+    /// Borders whose light has to be worked out again: a chunk, the way to its neighbour, and in which sections.
+    borders: Vec<(i32, i32, i32, i32, Rows)>
+    /// The sections of chunks that are not there at whose sides light changed.
+    owed: mcticket.LongMap<Rows>
     pub ticking: bool
     /// Positions written this tick, and what players near them notice.
     pub touched: Vec<mcblock.Pos>
@@ -129,6 +131,10 @@ pub struct LiveWorld {
     pub climate: Climate
     /// Where the players are who are no spectators.
     pub people: Vec<(f64, f64, f64)>
+    /// What is to be logged about them.
+    pub lines: Vec<mcanvil.LogLine>
+    /// Which chunks have to be saved, and when.
+    pub plan: mcsave.SavePlan
     /// Everything that is not a block.
     pub life: EntityStore
 }
@@ -156,6 +162,7 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
         place_seed: (seed & 0xFFFF_FFFF).to_u32().cast_signed(),
         time: 0,
         borders: [],
+        owed: mcticket.LongMap.new(16),
         ticking: false,
         touched: [],
         effects: [],
@@ -170,6 +177,8 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
         rules: GameRules.new(),
         climate,
         people: [],
+        plan: mcsave.SavePlan.new(),
+        lines: [],
         life,
     }
 }
@@ -184,14 +193,21 @@ pub fn pos_key(p: mcblock.Pos) -> u64 {
 
 fn chunk_of(p: mcblock.Pos) -> i64 { mcticket.pack_chunk(p.x >> 4, p.z >> 4) }
 
+/// The chunk at place `i` differs from its save now.
+fn LiveWorld.mark(mut w: LiveWorld, i: u64) {
+    w.cells.all[i].changed = true
+    w.plan.changed(w.cells.all[i].key)
+}
+
 /// Puts a finished chunk into the world, with the light it brings.
 pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
-    let Arrived { chunk, rest, block_ticks, fluid_ticks, tiles, settled, changed } = move a
+    let Arrived { chunk, rest, block_ticks, fluid_ticks, tiles, settled, changed, made } = move a
     let c = move chunk
     let key = mcticket.pack_chunk(c.x, c.z)
     if w.cells.find(key) is .Some(_) { return }
     w.light.set_sources(c.x, c.z, mcworld.SkySources.from_chunk(c, w.light.tables_view()))
-    w.light.take_chunk(mut c)
+    // Without light it gets its first in `settle_chunk`.
+    if rest.light_correct { w.light.take_chunk(mut c) }
     w.light.add_sections(c)
     w.light.set_enabled(c.x, c.z, true)
     w.block_ticks.add_container(key, mcticket.ChunkTicks.saved(block_ticks))
@@ -202,22 +218,26 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
         w.fluid_ticks.unpack(key, w.time)
     }
     let (x, z) = (c.x, c.z)
-    // One made just now has none of what is noted here.
-    if settled || changed { w.note_places(c) }
+    w.note_places(c)
     w.cells.slots.insert(key, w.cells.all.len().to_u32())
-    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, stale_light: false, stale_since_encode: false, since_frame: [], since_encode: [], lit: changed, tiles: [], rest, settled, inhabited: 0 })
+    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, stale_light: false, stale_since_encode: false, since_frame: [], since_encode: [], made, tiles: [], inhabited: rest.inhabited_time, rest, settled })
+    if changed { w.plan.changed(key) }
     w.settle_tiles(tiles)
+    let owed = w.owed.get_cloned(key)
+    if owed is .Some(_) { let _ = w.owed.remove(key) }
     for (dx, dz) in [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)] {
-        if w.cells.find(mcticket.pack_chunk(x + dx, z + dz)) is .Some(i) { if changed || w.cells.all[i].lit { w.borders.push((x, z, dx, dz)) } }
+        let .Some(i) = w.cells.find(mcticket.pack_chunk(x + dx, z + dz)) else { continue }
+        // One was made and the other read: whether blocks changed while the other was not there is not known.
+        if made != w.cells.all[i].made { w.borders.push((x, z, dx, dz, Rows.all())) } else if owed is .Some(rows) { w.borders.push((x, z, dx, dz, rows)) }
     }
 }
 
 /// Works out again the light on both sides of the border between a chunk and its neighbour in the
-/// direction `dx`, `dz`. A chunk comes with the light it has beside untouched neighbours; this is for
-/// when one of the two was changed.
-priv fn LiveWorld.join_light(mut w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32) {
+/// direction `dx`, `dz`, in some sections. A chunk comes with the light it has beside untouched neighbours; this is for
+/// where light changed at the border while one of the two was not there.
+priv fn LiveWorld.join_light(mut w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, rows: Rows) {
     let owing: Vec<(i32, i32, i32)> = []
-    w.find_owing(cx, cz, dx, dz, mut owing)
+    w.find_owing(cx, cz, dx, dz, rows, mut owing)
     for (x, y, z) in owing {
         w.light.check_block(x, y, z)
         w.light.check_block(x + dx, y, z + dz)
@@ -225,9 +245,10 @@ priv fn LiveWorld.join_light(mut w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i3
 }
 
 /// Where the light on two sides of a border may not fit: the blocks on this side.
-fn LiveWorld.find_owing(w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, mut owing: Vec<(i32, i32, i32)>) {
+fn LiveWorld.find_owing(w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, rows: Rows, mut owing: Vec<(i32, i32, i32)>) {
     let bottom = w.kind.min_y - 16
     for row in 0..w.kind.height / 16 + 2 {
+        if !rows.has(row) { continue }
         // Mostly each of the four layers has one level all over: then one height tells of all sixteen.
         let sy = (bottom >> 4) + row
         let even = true
@@ -280,7 +301,26 @@ pub fn LiveWorld.remove_chunk(mut w: LiveWorld, key: i64) -> Option<Arrived> {
     w.light.set_enabled(cell.chunk.x, cell.chunk.z, false)
     w.light.remove_chunk(cell.chunk.x, cell.chunk.z)
     if !cell.changed { return .None }
-    .Some(Arrived { chunk: cell.chunk, rest: cell.rest, block_ticks, fluid_ticks, tiles, settled: cell.settled, changed: true })
+    let rest = cell.rest
+    rest.inhabited_time = cell.inhabited
+    .Some(Arrived { chunk: cell.chunk, rest, block_ticks, fluid_ticks, tiles, settled: cell.settled, changed: true, made: cell.made })
+}
+
+/// The chunk at place `i` as it is saved now, copied.
+fn LiveWorld.save_of(w: LiveWorld, i: u64) -> mcsave.ChunkSave {
+    let tags: Vec<mcnbt.Compound> = []
+    let bottom = w.cells.all[i].chunk.min_y()
+    let (x0, z0) = (w.cells.all[i].chunk.x * 16, w.cells.all[i].chunk.z * 16)
+    if w.work.data is .Some(d) {
+        for place in w.cells.all[i].tiles { if w.tiles.get(place_pos(x0, bottom, z0, place)) is .Some(e) { tags.push(e.save(d.view())) } }
+    }
+    let c = w.cells.all[i].chunk.clone()
+    w.light.store_chunk(mut c)
+    let key = w.cells.all[i].key
+    chunk_save(c, w.cells.all[i].rest, mcsave.ChunkState {
+        game_time: w.time, inhabited_time: w.cells.all[i].inhabited, light_correct: w.cells.all[i].rest.light_correct, block_entities: tags,
+        block_ticks: w.block_ticks.pack(key, w.time) ?? [], fluid_ticks: w.fluid_ticks.pack(key, w.time) ?? [],
+    })
 }
 
 /// Adds a place, once in a while without the repeats, so that a clock running for hours stays small.
@@ -325,15 +365,36 @@ pub fn LiveWorld.run_light(mut w: LiveWorld, mut out: Vec<mcworld.LightChange>) 
     if w.light.has_work() { let _ = w.light.run(w.cells) }
     if !w.borders.is_empty() {
         // Only now the light the chunks brought is in the engine.
-        for (x, z, dx, dz) in std.mem.take(mut w.borders) { w.join_light(x, z, dx, dz) }
+        for (x, z, dx, dz, rows) in std.mem.take(mut w.borders) { w.join_light(x, z, dx, dz, rows) }
         let _ = w.light.run(w.cells)
     }
     w.light.take_changes(mut out)
-    for c in out { if w.cells.find(mcticket.pack_chunk(c.x, c.z)) is .Some(i) { w.cells.all[i].lit = true } }
+    for c in out { if w.cells.find(mcticket.pack_chunk(c.x, c.z)) is .Some(i) { w.mark(i) } else { w.owe(c) } }
 }
+
+/// Light changed next to a chunk that is not there: its section is compared when it comes.
+priv fn LiveWorld.owe(mut w: LiveWorld, c: mcworld.LightChange) {
+    let row = c.y - (w.kind.min_y >> 4) + 1
+    if row < 0 || row >= 256 { return }
+    let key = mcticket.pack_chunk(c.x, c.z)
+    let rows = w.owed.get_cloned(key) ?? Rows { bits: [0; 4] }
+    rows.bits[(row >> 6).to_u64()] |= 1u64 << (row & 63).to_u64()
+    w.owed.insert(key, rows)
+}
+
+/// Some of a level's sections, from the one below its lowest.
+@derive(Copy)
+struct Rows { bits: [u64; 4] }
+
+fn Rows.all() -> Rows { Rows { bits: [u64.MAX; 4] } }
+fn Rows.has(r: Rows, row: i32) -> bool { r.bits[(row >> 6).to_u64()] >> (row & 63).to_u64() & 1 != 0 }
 
 impl mcphys.BlockAccess for LiveWorld {
     fn border(w: LiveWorld) -> Option<(f64, f64, f64, f64)> { .Some(w.border.edges()) }
-    fn block(w: LiveWorld, x: i32, y: i32, z: i32) -> mcphys.BlockInfo { w.states.info(mcblock.World.state(w, mcblock.Pos { x, y, z }), x, y, z) }
+    fn block(w: LiveWorld, x: i32, y: i32, z: i32) -> mcphys.BlockInfo {
+        let state = mcblock.World.state(w, mcblock.Pos { x, y, z })
+        let info = w.states.info(state, x, y, z)
+        if info.flags & (mcphys.BLOCK_LARGE_COLLISION | mcphys.BLOCK_MOVING_PISTON) == 0 { info } else { w.odd_info(info, state, x, y, z) }
+    }
     fn loaded(w: LiveWorld, x: i32, y: i32, z: i32) -> bool { w.cells.find(mcticket.pack_chunk(x >> 4, z >> 4)) is .Some(_) }
 }

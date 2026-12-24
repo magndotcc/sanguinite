@@ -10,7 +10,8 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 *Sanguinite is a blood-red mineral. Inside the code the server is still called `bmc`.*
 
 > **Work in progress.** You can join with the real game, walk, chat, use commands, dig and build in real generated
-> terrain, but it is not ready to be played on: mobs, health and saving are still being connected.
+> terrain, and the world is there again after a restart. It is not ready to be played on: mobs, health and picking up
+> items are still being connected, and dropped items are not saved yet.
 >
 > **Do not open an existing world with it.** Worlds from older versions could lose what was built in them.
 
@@ -20,13 +21,14 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 | In the running server | Written and tested, being connected | Still being written |
 |---|---|---|
-| Joining, chat, basic commands | Saving, also in a compact format of its own | Mobs and villagers |
-| Vanilla's terrain, biomes, caves, structures | Health, hunger, damage | Using items: food, bows, buckets |
-| The Nether and the End, portals | Loot, enchanting and trading rules | Most commands |
-| Digging, placing, creative mode | Advancements, statistics, maps | Boats, minecarts, item frames |
-| Redstone, pistons, fluids, TNT, dropped items | Data packs and `/reload` | The ender dragon |
-| Chests, furnaces, signs, hoppers, crafting | Upgrading worlds of older versions | Vanilla's management server |
-| Rain, snow, day and night | | |
+| Joining, chat, basic commands | Mobs and villagers | Using items: food, bows, buckets |
+| Vanilla's terrain, biomes, caves, structures | Health, hunger, damage | Boats, minecarts, item frames |
+| The Nether and the End, portals | Loot, enchanting and trading rules | The ender dragon |
+| Digging, placing, creative mode | Advancements, statistics, maps | Dialogs, waypoints |
+| Redstone, pistons, fluids, TNT, dropped items | Data packs and `/reload` | |
+| Chests, furnaces, signs, hoppers, crafting | Upgrading worlds of older versions | |
+| Rain, snow, day and night | Vanilla's management server | |
+| Saving, in vanilla's format or a compact one of its own | Most commands | |
 
 "Tested" means compared with vanilla's own answers: hundreds of thousands of recorded cases, and every one has to match.
 [docs/GOLDENS.md](docs/GOLDENS.md) lists them.
@@ -34,7 +36,8 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 ## Numbers
 
 Medians on one rented machine (4 processors for the server), measured on 2026-12-23. **Not a fair fight yet:** the
-others already do more in each tick, and mobs were switched off in all three.
+others already do more in each tick, and mobs were switched off in all three. Since then Sanguinite has gained game rules
+and data: it now takes about 75 MB with nobody online, more than the table says. A new measurement will follow.
 
 | | Sanguinite | Pumpkin | Calcite |
 |---|---:|---:|---:|
@@ -55,7 +58,7 @@ The game's data is made from that file on your own machine and is not part of th
 1. Put `server.jar` in a folder, and beside it, in `generated/`, what vanilla's data generator writes
    (`java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --all`).
 2. `(cd tools/datagen && npm install)`, then `tools/datagen/all --ref FOLDER/generated`
-3. `tools/build`
+3. `BMC_LTO=full tools/build` (takes minutes; without `BMC_LTO` it is quicker to build and up to a fifth slower)
 4. `BMC_DATA=build/bmc.dat build/bmc` in the folder where the server should live
 
 As in vanilla, the whitelist is on: type `whitelist add NAME` in the console, or set `white-list=false`.

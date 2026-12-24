@@ -76,7 +76,7 @@ public class RigLevel extends FakeLevel {
         private Points() { super(null, null, null, false, null, null); }
         @Override public java.util.stream.Stream<net.minecraft.world.entity.ai.village.poi.PoiRecord> getInRange(Predicate<Holder<net.minecraft.world.entity.ai.village.poi.PoiType>> kind, BlockPos center, int r, Occupancy who) {
             var bees = net.minecraft.world.entity.ai.village.poi.PoiTypes.BEEHIVE;
-            if (kind.test(bees)) return Server.LEVEL.hives.keySet().stream().filter(p -> p.distSqr(center) <= r * r).map(p -> new net.minecraft.world.entity.ai.village.poi.PoiRecord(p, bees, () -> {}));
+            if (kind.test(bees) && !kind.test(net.minecraft.world.entity.ai.village.poi.PoiTypes.HOME)) return Server.LEVEL.hives.keySet().stream().filter(p -> p.distSqr(center) <= r * r).map(p -> new net.minecraft.world.entity.ai.village.poi.PoiRecord(p, bees, () -> {}));
             var home = net.minecraft.world.entity.ai.village.poi.PoiTypes.HOME;
             return Server.LEVEL.homes.stream().filter(p -> p.distSqr(center) <= r * r).map(p -> new net.minecraft.world.entity.ai.village.poi.PoiRecord(p, home, () -> {}));
         }
@@ -159,6 +159,10 @@ public class RigLevel extends FakeLevel {
         put(ServerLevel.class, "waypointManager", l, allocate2(Waypoints.class));
         put(ServerLevel.class, "players", l, new ArrayList<>());
         put(ServerLevel.class, "raids", l, allocate2(NoRaids.class));
+        // Nobody tracks anything: what falling blocks and others tell their watchers goes nowhere.
+        Object map = allocate2(net.minecraft.server.level.ChunkMap.class);
+        put(net.minecraft.server.level.ChunkMap.class, "entityMap", map, new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
+        put(net.minecraft.server.level.ServerChunkCache.class, "chunkMap", l.getChunkSource(), map);
         Object data = java.lang.reflect.Proxy.newProxyInstance(RigLevel.class.getClassLoader(), new Class<?>[]{ServerLevelData.class}, (p, m, a) -> switch (m.getName()) {
             case "getGameTime" -> l.gameTime;
             case "getDifficulty" -> l.difficulty;

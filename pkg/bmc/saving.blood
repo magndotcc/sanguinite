@@ -1,0 +1,285 @@
+// What is saved and when, as `MinecraftServer` and `ServerLevel` decide it. Writing it is the workers' part: disk.blood.
+namespace bmc
+
+/// Hands a chunk to the workers that write.
+fn Wires.put_chunk(w: Wires, dim: u8, move save: mcsave.ChunkSave) {
+    w.stores[0].put_chunk(dim, save)
+    w.nudge()
+}
+
+/// Says that something waits to be written.
+fn Wires.nudge(w: Wires) { let _ = w.unsaved.try_send(true) }
+
+/// The level at hand saves some of its chunks that changed. Once a tick.
+fn Game.save_chunks(mut g: Game, w: Wires) {
+    if !w.saves() { return }
+    g.level.w.plan.begin_tick()
+    while g.level.w.plan.next(g.now_ms.to_i64(), w.stores[0].waiting()) is .Some(chunk) { g.save_chunk(w, chunk) }
+    // Also for what could not be written the first time.
+    if w.stores[0].waiting() > 0 { w.nudge() }
+}
+
+priv fn Game.save_chunk(mut g: Game, w: Wires, chunk: i64) {
+    if g.level.w.cells.find(chunk) is .Some(i) { w.put_chunk(g.dim, g.level.w.save_of(i)) } else { g.chunks.source.save_kept(w, chunk, g.data, g.time) }
+}
+
+/// Every chunk of the level at hand that differs from its save.
+priv fn Game.save_all_chunks(mut g: Game, w: Wires) { for chunk in g.level.w.plan.take_all() { g.save_chunk(w, chunk) } }
+
+/// Once a tick: everything is saved by itself every five minutes.
+fn Game.autosave(mut g: Game, w: Wires) needs { std.sys.Clock } { if g.autosaves.tick(20.0) && w.saves() { g.save_everything(w) } }
+
+/// `saveEverything` without waiting for the disk: players and the world's data now, chunks in the next ticks.
+fn Game.save_everything(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if !w.saves() { return }
+    for i in 0..g.players.len() { g.save_player(w, i) }
+    g.save_level(w)
+    let old = g.dim
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        g.level.w.plan.save_all()
+    }
+    let _ = g.visit(old)
+    w.nudge()
+}
+
+/// `save-all flush`: waits until the disk has everything. Whether it has.
+fn Game.save_and_wait(mut g: Game, w: Wires) -> bool needs { std.sys.Clock } {
+    if !w.saves() { return false }
+    for i in 0..g.players.len() { g.save_player(w, i) }
+    g.save_level(w)
+    let old = g.dim
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        g.save_all_chunks(w)
+    }
+    let _ = g.visit(old)
+    let _ = w.unsaved.send(false)
+    (try w.flushed.recv()).ok() ?? false
+}
+
+/// What is kept of `g.players[i]` until they come again.
+fn Game.save_player(mut g: Game, w: Wires, i: u64) {
+    if !w.saves() { return }
+    w.stores[0].put_player(player_id(g.players[i].profile.id), g.players[i].profile.name, g.players[i].save(g.item_rules.recipes))
+    w.nudge()
+}
+
+/// level.dat and the data that belongs to the whole world.
+priv fn Game.save_level(mut g: Game, w: Wires) {
+    let old = g.visit(OVERWORLD)
+    g.about.time = g.time
+    g.about.spawn.dimension = DIMENSIONS[g.spawn_dim.to_u64()].clone()
+    g.about.spawn.x = g.spawn.x
+    g.about.spawn.y = g.spawn.y
+    g.about.spawn.z = g.spawn.z
+    g.about.spawn.yaw = g.spawn_look.0
+    g.about.spawn.pitch = g.spawn_look.1
+    g.about.game_type = saved_mode(g.rules.game_mode)
+    g.about.difficulty.difficulty = saved_level(g.rules.difficulty)
+    w.stores[0].put_level(g.about, g.wall_ms)
+    let clocks = mcanvil.WorldClocks {}
+    for i in 0..g.sky.clocks.all.len() {
+        let c = g.sky.clocks.all[i]
+        clocks.clocks.push(mcanvil.SavedEntry { key: w.formats[0].kinds.clocks[i].clone(), value: mcanvil.SavedClock { total_ticks: c.total_ticks, partial_tick: c.partial_tick, rate: c.rate, paused: c.paused } })
+    }
+    w.put_kind(clocks)
+    let sky = g.sky.cycle
+    w.put_kind(mcanvil.WeatherData { clear_weather_time: sky.clear_weather_time, rain_time: sky.rain_time, thunder_time: sky.thunder_time, raining: sky.raining, thundering: sky.thundering })
+    let rules = mcanvil.GameRuleData {}
+    for i in 0..g.rule_list.len() {
+        let v = g.level.w.rules.number(i)
+        rules.rules.push(mcanvil.SavedEntry { key: "minecraft:${g.rule_list[i].name}", value: if g.rule_list[i].normal is .Flag(_) { .Flag(v != 0) } else { .Number(v) } })
+    }
+    w.put_kind(rules)
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        w.stores[0].put_kind(dim, g.saved_tickets(), w.formats[0].kinds)
+        let b = g.level.w.border.settings()
+        w.stores[0].put_kind(dim, mcanvil.WorldBorderData {
+            center_x: b.center_x, center_z: b.center_z, damage_per_block: b.damage_per_block, safe_zone: b.safe_zone, warning_blocks: b.warning_blocks,
+            warning_time: b.warning_time, size: b.size, lerp_time: b.lerp_time, lerp_target: b.lerp_target,
+        }, w.formats[0].kinds)
+    }
+    let _ = g.visit(OVERWORLD)
+    if g.sequences.dirty {
+        g.sequences.dirty = false
+        w.put_kind(g.sequences.store())
+    }
+    if std.mem.replace(mut g.engine, .None) is .Some(c) {
+        w.save_engine(mut c.state, g.now_ms.to_i64())
+        g.engine = .Some(c)
+    }
+    let _ = g.visit(old)
+}
+
+/// The tickets of the level at hand that outlast a restart: chunks kept by `forceload`, and portals just used.
+priv fn Game.saved_tickets(g: Game) -> mcanvil.ChunkTicketsData {
+    let out = mcanvil.ChunkTicketsData {}
+    for chunk in g.chunks.tickets.tickets.chunks() {
+        for t in g.chunks.tickets.tickets.tickets_at(chunk) {
+            if !t.kind.persists() { continue }
+            out.tickets.push(mcanvil.SavedTicket { x: mcticket.unpack_chunk_x(chunk), z: mcticket.unpack_chunk_z(chunk), kind: t.kind.index().to_u32(), level: t.level, ticks_left: t.ticks_left })
+        }
+    }
+    out
+}
+
+/// Saves one of the kinds of data a whole world has.
+priv fn Wires.put_kind<T: mcanvil.SavedData + mcsave.OneFile>(w: Wires, value: T) { w.stores[0].put_kind(OVERWORLD, value, w.formats[0].kinds) }
+
+/// What commands keep, where it changed.
+priv fn Wires.save_engine(w: Wires, mut s: mcexec.State, now: i64) {
+    if s.scores.dirty { s.scores.dirty = false; w.put_kind(s.scores.store()) }
+    if s.bars.dirty { s.bars.dirty = false; w.put_kind(s.bars.store_all()) }
+    if s.schedule.dirty { s.schedule.dirty = false; w.put_kind(s.schedule.store()) }
+    if s.watches.dirty { s.watches.dirty = false; w.put_kind(s.watches.store(now)) }
+    if s.storage.dirty {
+        s.storage.dirty = false
+        for ns in s.storage.namespaces() {
+            w.stores[0].put_data(mcsave.WORLD, mcanvil.SavedId { ns: ns.clone(), path: STORAGE_FILE }, s.storage.store(ns), w.formats[0].kinds)
+        }
+    }
+}
+
+const STORAGE_FILE: str = "command_storage"
+
+fn saved_mode(mode: i32) -> mcanvil.GameType { match mode { 1 => .Creative, 2 => .Adventure, 3 => .Spectator, _ => .Survival } }
+fn saved_level(difficulty: i32) -> mcanvil.Difficulty { match difficulty { 0 => .Peaceful, 1 => .Easy, 3 => .Hard, _ => .Normal } }
+
+/// Takes in what the opened world says, before the first tick.
+fn Game.restore(mut g: Game, store: mcsave.Store, world: str, kinds: mcanvil.SavedNames, level: mcanvil.LevelData, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
+    g.about = level.clone()
+    g.time = level.time
+    g.level.w.time = level.time
+    if level.initialized {
+        g.spawn = mcblock.Pos { x: level.spawn.x, y: level.spawn.y, z: level.spawn.z }
+        g.spawn_look = (level.spawn.yaw, level.spawn.pitch)
+        for i in 0..DIMENSIONS.len() { if DIMENSIONS[i] == level.spawn.dimension && i < g.seats.len() { g.spawn_dim = i.to_u8() } }
+    }
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        let tickets: Option<mcanvil.ChunkTicketsData> = store.load_kind(dim, kinds, mut lines)
+        if tickets is .Some(saved) {
+            for t in saved.tickets {
+                let ticket = mcticket.Ticket { kind: mcticket.ticket_type_from_index(t.kind.to_u64()), level: t.level, ticks_left: t.ticks_left }
+                if ticket.kind == .Forced { let _ = g.chunks.tickets.update_forced(t.x, t.z, true) } else { let _ = g.chunks.tickets.add_ticket(mcticket.pack_chunk(t.x, t.z), ticket) }
+            }
+        }
+        let border: Option<mcanvil.WorldBorderData> = store.load_kind(dim, kinds, mut lines)
+        if border is .Some(b) {
+            g.level.w.border = mctravel.Border.new(mctravel.BorderSettings {
+                center_x: b.center_x, center_z: b.center_z, damage_per_block: b.damage_per_block, safe_zone: b.safe_zone, warning_blocks: b.warning_blocks,
+                warning_time: b.warning_time, size: b.size, lerp_time: b.lerp_time, lerp_target: b.lerp_target,
+            }, g.level.w.border.limit)
+        }
+    }
+    let _ = g.visit(OVERWORLD)
+    let clocks: Option<mcanvil.WorldClocks> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if clocks is .Some(saved) {
+        for e in saved.clocks {
+            for i in 0..kinds.clocks.len() {
+                if kinds.clocks[i] != e.key || i >= g.sky.clocks.all.len() { continue }
+                g.sky.clocks.all[i] = mcenv.Clock { total_ticks: e.value.total_ticks, partial_tick: e.value.partial_tick, rate: e.value.rate, paused: e.value.paused }
+            }
+        }
+    }
+    let weather: Option<mcanvil.WeatherData> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if weather is .Some(s) {
+        g.sky.cycle = mcenv.WeatherCycle { clear_weather_time: s.clear_weather_time, rain_time: s.rain_time, thunder_time: s.thunder_time, raining: s.raining, thundering: s.thundering }
+        g.sky.weather = mcenv.WeatherLevels.new(g.sky.weather.possible, g.sky.cycle)
+    }
+    let rules: Option<mcanvil.GameRuleData> = store.load_kind(OVERWORLD, kinds, mut lines)
+    match move rules { .Some(saved) => g.take_rules(saved), .None => {} }
+    let sequences: Option<mcanvil.RandomSequencesData> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if sequences is .Some(saved) {
+        g.sequences.load(saved)
+        g.sequences.dirty = false
+    }
+    let .Some(c) = std.mem.replace(mut g.engine, .None) else { return }
+    let scores: Option<mcanvil.ScoreboardData> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if scores is .Some(saved) { c.state.scores = mcexec.Scoreboard.load(saved) }
+    let bars: Option<mcanvil.CustomBossEventsData> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if bars is .Some(saved) { c.state.bars.load(saved, { => mcblock.next_long(mut g.level.w).cast_unsigned() }) }
+    let schedule: Option<mcanvil.ScheduledEvents> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if schedule is .Some(saved) { c.state.schedule = mcexec.Schedule.load(saved) }
+    let watches: Option<mcanvil.StopwatchData> = store.load_kind(OVERWORLD, kinds, mut lines)
+    if watches is .Some(saved) { c.state.watches = mcexec.Stopwatches.load(saved, g.now_ms.to_i64()) }
+    for ns in storage_namespaces(world) {
+        let saved: Option<mcanvil.CommandStorageData> = store.load_data(mcsave.WORLD, mcanvil.SavedId { ns: ns.clone(), path: STORAGE_FILE }, kinds, mut lines)
+        if saved is .Some(s) { c.state.storage.load(ns, s) }
+    }
+    g.engine = .Some(c)
+}
+
+priv fn Game.take_rules(mut g: Game, saved: mcanvil.GameRuleData) {
+    for e in saved.rules {
+        let place = g.rule_place(e.key)
+        if place is .Some(at) { g.level.w.rules.set(at, match e.value { .Flag(on) => if on { 1 } else { 0 }, .Number(n) => n }) }
+    }
+    g.spawn_radius = g.level.w.rules.number(GR_RESPAWN_RADIUS)
+}
+
+/// The namespaces that have a command storage in the world's folder; vanilla opens them when they are asked for.
+priv fn storage_namespaces(world: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list("${world}/data") catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let there = std.sys.Fs.exists("${world}/data/${e.name}/${STORAGE_FILE}.dat") catch { std.sys.IoError { .. } => false }
+        if there { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// `stopServer`: hands everything that differs from its save to the store. The threads still run; whoever ends them
+/// writes what waits.
+fn Game.close_world(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if !w.saves() { return }
+    w.log("Saving players")
+    for i in 0..g.players.len() { g.save_player(w, i) }
+    w.log("Saving worlds")
+    // Chunks on their way, and half-made ones: what was made is not made again.
+    while !g.rules.flat || g.finishing > 0 {
+        if !g.asked_flush { g.asked_flush = w.making.flush() }
+        g.sort_answers(w)
+        g.save_what_came(w)
+        if g.flushed && g.finishing == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        w.log("Saving chunks for level 'ServerLevel[${g.about.name}]'/${DIMENSIONS[dim.to_u64()]}")
+        g.save_all_chunks(w)
+        g.save_what_is_kept(w)
+    }
+    g.save_level(w)
+    w.nudge()
+}
+
+/// Chunks that were made too late for the world.
+priv fn Game.save_what_came(mut g: Game, w: Wires) {
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        while g.chunks.source.take(w) is .Some(c) { if c.changed { w.put_chunk(dim, c.save(g.data, g.time)) } }
+    }
+}
+
+/// Chunks nobody needed that were not saved, looking for the spawn point or while `save-off` was on.
+priv fn Game.save_what_is_kept(mut g: Game, w: Wires) { for chunk in g.chunks.source.kept.keys_order() { g.chunks.source.save_kept(w, chunk, g.data, g.time) } }
+
+/// `setAutoSave`: whether that changed anything.
+fn Game.set_saving(mut g: Game, on: bool) -> bool {
+    let changed = false
+    let old = g.dim
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        if g.level.w.plan.off == on {
+            g.level.w.plan.off = !on
+            changed = true
+        }
+    }
+    let _ = g.visit(old)
+    changed
+}

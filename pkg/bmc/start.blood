@@ -25,15 +25,39 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
     log_line("Starting bmc for Minecraft ${GAME_VERSION}")
     let settings = load_server_settings()?
     let data = load_dataset_at(settings.data_path)?
+    if settings.convert is .Some((to, target)) {
+        convert_to(settings.props.level_name, to, target, data)?
+        return
+    }
     let host = build_host(settings, data)?
+    let facts = BlockFacts.new(data)
+    let (stores, opened) = open_disk(settings.props, settings.compact, "", data, facts)?
+    // From here on the world's folder is ours, whatever goes wrong.
+    let ran: Result<Option<str>, std.sys.IoError> = try {
+        let failure: Option<str> = try {
+            serve_world(mut stores, move opened, settings, data, host, signals, began)?
+            Option<str>.None
+        } catch { SetupFailed { message } => .Some(message.clone()), _ => ? }
+        failure
+    }
+    finish_stores(move stores)
+    if ran? is .Some(message) { fail SetupFailed { message: message.clone() } }
+}
+
+/// Serves the opened world. Its stores are lent to the threads and given back.
+priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, settings: ServerSettings, move data: mcdata.Dataset, move host: Host, signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, mccrypt.AesNative } fails { SetupFailed, std.sys.IoError } {
+    let OpenedWorld { level: about, seed, fresh: _, formats } = move opened
     let rules = WorldRules.load(settings.props, data, settings.icon)?
+    rules.seed = seed
     let environment = mcenv.EnvData.load(data) catch { mcenv.BadData { .. } => fail SetupFailed { message: "the data file's environment is unusable" } }
     let sky = Sky.new(environment, std.sys.Clock.now().cast_signed())?
     let (level, source) = open_world(data, sky.environment, rules.flat)?
     // Players choose where block entities are, so they must not know this.
     level.w.tiles = mctile.Tiles.new(data, std.crypto.SipKey.random() catch { _ => fail SetupFailed { message: "the system has no random numbers" } })
-    if parse_seed(settings.props.level_seed) is .None { rules.seed = random_long()? }
     let maker: Option<mcchunk.Maker> = .Some(load_maker(settings.data_path, data, rules.seed, settings.props)?)
+    // Structures in the world's chunks are read and saved also when the generator makes none.
+    if !settings.props.generate_structures { formats.library.push(load_library(settings.data_path, data)?) }
+    formats.structures.push(structures_of(maker, formats, data, rules.seed)?)
     if maker is .Some(m) {
         if !rules.flat {
             rules.origin = origin_of(m)?
@@ -60,7 +84,10 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
     let remote = Remote.open(settings.props)?
     let game = Game.new(rules, sky, host.access.clone(), level, source, data, item_rules, ids, load_texts(settings.data_path), load_engine()?)
     if maker is .Some(m) { game.open_other_levels(environment, m)? }
-    run_threads(settings, game, host, factory, listener, remote, signals, address.text(), began, maker)?
+    let lines: Vec<mcanvil.LogLine> = []
+    game.restore(stores[0], settings.props.level_name, formats.kinds, about, mut lines)
+    print_lines(mut lines)
+    run_threads(mut stores, formats, settings, game, host, factory, listener, remote, signals, address.text(), began, maker)?
 }
 
 /// Vanilla's English from `en_us.dat` beside the data file. Without it the console shows keys.
@@ -83,6 +110,25 @@ fn load_engine() -> Engine needs { std.sys.Random } fails { SetupFailed } {
     match move made { .Ok(e) => e, .Err(_) => fail SetupFailed { message: "the system has no random numbers" } }
 }
 
+priv fn load_library(data_path: str, d: mcdata.Dataset) -> mcstruct.Library needs { std.sys.Fs } fails { SetupFailed } {
+    mcstruct.load(read_data(beside(data_path, "structures.dat"))?, d) catch { _ => fail SetupFailed { message: "structures.dat is damaged" } }
+}
+
+/// How structures are saved, from the generator's library or, when it makes none, from `f`'s.
+priv fn structures_of(m: Option<mcchunk.Maker>, f: Formats, d: mcdata.Dataset, seed: i64) -> mcsave.Structures fails { SetupFailed } {
+    let n = biome_count(d)?
+    let made: Option<mcsave.Structures> = .None
+    if m is .Some(maker) { if library_of(maker) is .Some(l) { made = mcsave.Structures.new(l, d, n, seed.cast_unsigned()) } }
+    if made is .None && !f.library.is_empty() { made = mcsave.Structures.new(f.library[0], d, n, seed.cast_unsigned()) }
+    made ?? fail SetupFailed { message: "structures.dat has no names to save" }
+}
+
+/// How many biomes chunks may have.
+priv fn biome_count(d: mcdata.Dataset) -> u32 fails { SetupFailed } {
+    let .Some(r) = mcdata.synced_registry_find(d, "minecraft:worldgen/biome") else { fail SetupFailed { message: "the data file has no biomes" } }
+    mcdata.synced_entry_count(d, r)
+}
+
 /// Threads that make chunks, at most.
 const MOST_MAKERS: u64 = 16
 
@@ -103,7 +149,7 @@ priv fn load_maker(data_path: str, d: mcdata.Dataset, seed: i64, p: mcconf.Serve
     let pack = mcgen.PackFiles.read_packed(read_data(beside(data_path, "mcgen.dat"))?) catch { _ => fail SetupFailed { message: "mcgen.dat is damaged" } }
     let library: Option<mcstruct.Library> = .None
     if p.generate_structures {
-        library = .Some(mcstruct.load(read_data(beside(data_path, "structures.dat"))?, d) catch { _ => fail SetupFailed { message: "structures.dat is damaged" } })
+        library = .Some(load_library(data_path, d)?)
     }
     let made: Result<mcchunk.Maker, mcchunk.NotMade> = try {
         let m = mcchunk.Maker.new(d, move library)?
@@ -121,11 +167,6 @@ priv fn load_maker(data_path: str, d: mcdata.Dataset, seed: i64, p: mcconf.Serve
 priv fn origin_of(m: mcchunk.Maker) -> (i32, i32) fails { SetupFailed } {
     let worker = mcgen.GenWorker.new()
     m.worlds[0].gen.origin(mut worker) catch { mcgen.Thrown { message, .. } => fail SetupFailed { message: "the world's origin: ${message}" } }
-}
-
-priv fn random_long() -> i64 needs { std.sys.Random } fails { SetupFailed } {
-    let b = std.sys.Random.bytes(8) catch { _ => fail SetupFailed { message: "the system has no random numbers" } }
-    std.bytes.load_u64_be(b, 0).cast_signed()
 }
 
 /// The overworld without chunks, and where its chunks come from.
@@ -154,38 +195,46 @@ fn Game.open_other_levels(mut g: Game, environment: mcenv.EnvData, m: mcchunk.Ma
 }
 
 /// Starts every thread, serves on this one, and joins them all.
-priv fn run_threads(settings: ServerSettings, move game: Game, move host: Host, move factory: mccrypt.ServerSideFactory, listener: i32, move remote: Remote, signals: std.sys.SignalWatcher, address: str, began: u64, maker: Option<mcchunk.Maker>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, mccrypt.AesNative } fails { std.sys.IoError } {
+priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settings: ServerSettings, move game: Game, move host: Host, move factory: mccrypt.ServerSideFactory, listener: i32, move remote: Remote, signals: std.sys.SignalWatcher, address: str, began: u64, maker: Option<mcchunk.Maker>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, mccrypt.AesNative } fails { std.sys.IoError } {
     let threshold = host.compression_threshold
     let net = Net.new(Ctx.new(host, factory), std.sys.Poll.open()?, listener, remote)?
     // The tick and the net thread keep a processor each; the rest may make chunks.
     let makers: u64 = if maker is .Some(_) { std.num.clamp(std.os.cpu_count().saturating_sub(2), 1, MOST_MAKERS) } else { 0 }
-    let wires = Wires.new(net.poll.waker(std.sys.Token { raw: TOKEN_WAKER })?, makers)
+    let waker = net.poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
+    let wires = Wires.with_disk(waker, makers, std.mem.replace(mut stores, Vec.new_linear()), [formats])
     // A job cannot take a value with it, so the game goes to its thread through a channel.
     let games = std.sync.Channel.new<Game>(1)
     let _ = games.try_send(game)
     let outcome: Result<(), std.sys.IoError> = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        tasks.push_linear(fork { if games.try_recv() is .Ok(game) { run_ticks(wires, game) } })
+        let ticks = fork { if games.try_recv() is .Ok(game) { run_ticks(wires, game) } }
         for _ in 0..AUTH_WORKERS {
             tasks.push_linear(fork { auth_worker(wires, settings.session_base, settings.session_timeout_ms) })
         }
         if settings.props.online_mode && !settings.discovery_url.is_empty() {
             tasks.push_linear(fork { key_worker(wires, settings.discovery_url, settings.session_timeout_ms) })
         }
-        for _ in 0..CHUNK_WORKERS { tasks.push_linear(fork { chunk_worker(wires, threshold) }) }
+        for _ in 0..CHUNK_WORKERS { tasks.push_linear(fork { if maker is .Some(m) { chunk_worker(wires, m, threshold) } }) }
         if maker is .Some(_) { tasks.push_linear(fork { if maker is .Some(m) { mcchunk.plan_chunks(wires.making, m) } }) }
-        for _ in 0..makers { tasks.push_linear(fork { if maker is .Some(m) { mcchunk.make_chunks(wires.making, m, mcchunk.FeatureDecorator.new()) } }) }
+        for _ in 0..makers { tasks.push_linear(fork { if maker is .Some(m) { saving_maker(wires, m) } }) }
         tasks.push_linear(fork { file_worker(wires) })
+        tasks.push_linear(fork { save_worker(wires) })
         tasks.push_linear(fork { log_worker(wires) })
         wires.log("Listening on ${address}, started in ${(std.sys.Clock.now() - began) / 1_000_000} ms")
         let ran: Result<(), std.sys.IoError> = try net.run(wires, signals)
         wires.stop()
+        // Nobody sends what the tick still says, and the tick must not wait for that.
+        wires.commands.close()
+        wires.events.close()
+        ticks.join_ok()
         wires.close()
         Vec.drain_with(move tasks) { move t => t.join_ok() }
         ran
     }
     std.sync.Channel.release(move games)
-    wires.release()
+    let back = wires.take_apart()
+    std.mem.swap(mut stores, mut back)
+    back.drain_with({ move s => close_stores([move s]) })
     std.sys.Poll.close(mut net.poll)?
     outcome?
 }

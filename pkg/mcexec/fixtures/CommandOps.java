@@ -187,10 +187,10 @@ public final class CommandOps {
                 Watch.stop();
                 out.println("end\t-");
             }
-            // as WHO LEVEL COMMAND: WHO is `server`, `rcon` or a player's number; LEVEL `-` for its own
+            // as WHO LEVEL COMMAND: WHO is `server`, `rcon`, `block` (a command block) or a player's number; LEVEL `-` for its own
             case "as" -> {
                 String text = line.split(" ", 4)[3];
-                CommandSourceStack s = switch (w[1]) { case "server" -> rig.server.createCommandSourceStack(rig.server.overworld()); case "rcon" -> rig.rcon.createCommandSourceStack(); default -> ((ServerPlayer) find(w[1])).createCommandSourceStack(); };
+                CommandSourceStack s = switch (w[1]) { case "server" -> rig.server.createCommandSourceStack(rig.server.overworld()); case "rcon" -> rig.rcon.createCommandSourceStack(); case "block" -> block(rig); default -> ((ServerPlayer) find(w[1])).createCommandSourceStack(); };
                 int level = w[2].equals("-") ? (s.permissions() instanceof LevelBasedPermissionSet p ? p.level().id() : 0) : Integer.parseInt(w[2]);
                 if (!w[2].equals("-")) s = s.withPermission(LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level)));
                 String[] got = {"-"};
@@ -210,4 +210,14 @@ public final class CommandOps {
     }
     static double n(String s) { return Double.parseDouble(s); }
     static void tell() { Watch.changes(':'); }
+
+    /** The source of a command block at 1 1 6, as `performCommand` makes it. */
+    static CommandSourceStack block(CommandRig rig) {
+        try {
+            var b = new net.minecraft.world.level.block.entity.CommandBlockEntity(new net.minecraft.core.BlockPos(1, 1, 6), net.minecraft.world.level.block.Blocks.COMMAND_BLOCK.defaultBlockState()).getCommandBlock();
+            var make = net.minecraft.world.level.BaseCommandBlock.class.getDeclaredMethod("createSource", net.minecraft.server.level.ServerLevel.class);
+            make.setAccessible(true);
+            return b.createCommandSourceStack(rig.server.overworld(), (net.minecraft.commands.CommandSource) make.invoke(b, rig.server.overworld()));
+        } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+    }
 }

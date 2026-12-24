@@ -33,6 +33,7 @@ public final class WatchAgent implements ClassFileTransformer {
         Map.entry("net/minecraft/world/level/border/WorldBorder", Set.of("setCenter", "setSize", "lerpSizeBetween", "setDamagePerBlock", "setSafeZone", "setWarningBlocks", "setWarningTime")),
         Map.entry("net/minecraft/world/clock/ServerClockManager", Set.of("setTotalTicks", "moveToTimeMarker", "addTicks", "setPaused", "setRate")),
         Map.entry("net/minecraft/server/rcon/RconConsoleSource", Set.of("sendSystemMessage")),
+        Map.entry("net/minecraft/world/level/BaseCommandBlock$CloseableCommandBlockSource", Set.of("sendSystemMessage")),
         Map.entry("net/minecraft/server/players/PlayerList", Set.of("broadcastChatMessage", "op", "deop", "reloadWhiteList")),
         Map.entry("net/minecraft/server/players/StoredUserList", Set.of("add", "remove")),
         Map.entry("net/minecraft/server/ServerTickRateManager", Set.of("setFrozen", "stepGameIfPaused", "stopStepping", "stopSprinting", "requestGameToSprint", "setTickRate")),

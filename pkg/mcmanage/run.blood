@@ -1,0 +1,330 @@
+// Doing what clients ask, on the tick, as vanilla's services in `net.minecraft.server.jsonrpc.methods` and
+// `internalapi` do.
+namespace mcmanage
+
+/// The management server's side of the tick.
+pub struct Management {
+    rules: Vec<mcanvil.GameRule>
+    language: mctext.Language
+    discovery: str
+    heartbeat: Heartbeat
+    version: str
+    protocol: i32
+}
+
+/// What a message came to. First every client gets the notifications, then the one who asked gets the reply.
+pub struct Reply {
+    pub notices: Vec<Notice>
+    /// The text to send back, if any.
+    pub text: Option<str>
+    /// Whether vanilla drops the connection.
+    pub close: bool
+    /// What vanilla logs.
+    pub log: Vec<mcanvil.LogLine>
+}
+
+/// `language` are the server's own texts, vanilla's `en_us`, for the log. `heartbeat_seconds` is the setting
+/// `status-heartbeat-interval`; `version` and `protocol` are the game's.
+pub fn Management.new(move language: mctext.Language, version: str, protocol: i32, heartbeat_seconds: i32, now_ms: u64) -> Management {
+    let heartbeat = Heartbeat {}
+    let _ = heartbeat.schedule(heartbeat_seconds, now_ms)
+    Management { rules: mcanvil.game_rules(), language, discovery: discovery(), heartbeat, version: version.clone(), protocol }
+}
+
+/// Whether a heartbeat is due: then send every client `state_notice`. Ask again until it says no.
+pub fn Management.beat(mut m: Management, now_ms: u64) -> bool { m.heartbeat.due(now_ms) }
+
+fn Management.state<H: Host>(m: Management, h: H) -> str {
+    let out = "{\"started\":false"
+    if Host.ready(h) {
+        out = "{\"started\":true"
+        let players: Vec<str> = []
+        for p in Host.players(h) { players.push(person_text(p.who)) }
+        if !players.is_empty() { out.push(",\"players\":${list_of(players)}") }
+    }
+    out.push(",\"version\":{\"name\":${quoted(m.version)},\"protocol\":${m.protocol}}}")
+    out
+}
+
+/// The notification a heartbeat sends.
+pub fn Management.state_notice<H: Host>(m: Management, h: H) -> str { notification("server/status", .Some(m.state<H>(h))) }
+
+/// The notification a heartbeat sends before there is a server.
+pub fn Management.early_state_notice(m: Management) -> str {
+    notification("server/status", .Some("{\"started\":false,\"version\":{\"name\":${quoted(m.version)},\"protocol\":${m.protocol}}}"))
+}
+
+struct Run {
+    // The number of the connection, from 1 on.
+    connection: u64
+    found: Vec<Option<Person>>
+    reply: Reply
+    now_ms: u64
+}
+
+fn Run.log(mut r: Run, what: str) { r.reply.log.push(line(.Info, "RPC Connection #${r.connection}: $what")) }
+
+fn Run.tell(mut r: Run, move n: Notice) { r.reply.notices.push(n) }
+
+/// Answers a message before there is a server: only `rpc.discover` works then.
+pub fn Management.run_early(m: Management, work: Work) -> Reply {
+    let r = Run { connection: 0, found: [], reply: Reply { notices: [], text: .None, close: false, log: [] }, now_ms: 0 }
+    let answers: Vec<str> = []
+    for step in work.steps {
+        match step {
+            .Settled { reply, log } => {
+                if reply is .Some(t) { answers.push(t.clone()) }
+                if log is .Some(l) { r.reply.log.push(l.clone()) }
+            },
+            .Fatal(why) => return r.dropped(why),
+            .Ask { id, name, early, call } => {
+                let done: Result<str, Refusal> = if !early { .Err(.Request("Method cannot be dispatched pre server initialization: $name")) } else {
+                    match call { .Err(e) => .Err(e.clone()), .Ok(_) => .Ok(m.discovery.clone()) }
+                }
+                r.answer(mut answers, id, name, done)
+            },
+        }
+    }
+    r.finish(work.batch, answers)
+}
+
+/// Answers a message on the server. `found` are the players `Work.wanted` names, `connection` is the client's number.
+pub fn Management.run<H: Host>(mut m: Management, mut h: H, work: Work, move found: Vec<Option<Person>>, connection: u64, now_ms: u64) -> Reply {
+    let r = Run { connection, found, reply: Reply { notices: [], text: .None, close: false, log: [] }, now_ms }
+    let answers: Vec<str> = []
+    for step in work.steps {
+        match step {
+            .Settled { reply, log } => {
+                if reply is .Some(t) { answers.push(t.clone()) }
+                if log is .Some(l) { r.reply.log.push(l.clone()) }
+            },
+            .Fatal(why) => return r.dropped(why),
+            .Ask { id, name, call, .. } => {
+                let done: Result<str, Refusal> = match call { .Err(e) => .Err(e.clone()), .Ok(c) => m.serve<H>(mut h, mut r, c) }
+                r.answer(mut answers, id, name, done)
+            },
+        }
+    }
+    r.finish(work.batch, answers)
+}
+
+fn Run.dropped(move r: Run, why: str) -> Reply {
+    r.reply.log.push(line(.Warn, "An exceptionCaught() event was fired, and it reached at the tail of the pipeline. It usually means the last handler in the pipeline did not handle the exception.\n$why"))
+    r.reply.close = true
+    r.reply
+}
+
+fn Run.finish(move r: Run, batch: bool, answers: [str]) -> Reply {
+    if batch { r.reply.text = .Some(list_of(answers)) } else if answers.len() > 0 { r.reply.text = .Some(answers[0].clone()) }
+    r.reply
+}
+
+fn Run.answer(mut r: Run, mut answers: Vec<str>, id: Option<str>, name: str, done: Result<str, Refusal>) {
+    if done is .Err(.Thrown(why)) { r.reply.log.push(line(.Error, "Error while dispatching rpc method $name\n$why")) }
+    let .Some(to) = id else { return }
+    answers.push(match done {
+        .Ok(v) => "{\"jsonrpc\":\"2.0\",\"id\":$to,\"result\":$v}",
+        .Err(.Request(why)) => error_text(to, -32600, "Invalid Request", why),
+        .Err(.NoMethod(why)) => error_text(to, -32601, "Method not found", why),
+        .Err(.Params(why)) => error_text(to, -32602, "Invalid params", why),
+        .Err(.Thrown(_)) => error_text(to, -32603, "Internal error", ""),
+    })
+}
+
+fn Management.serve<H: Host>(mut m: Management, mut h: H, mut r: Run, c: Call) -> Result<str, Refusal> {
+    match c {
+        .Discover => .Ok(m.discovery.clone()),
+        .Show(roll) => .Ok(roll_text<H>(h, roll)),
+        .Clear(roll) => {
+            clear_roll<H>(mut h, mut r, roll)
+            .Ok(roll_text<H>(h, roll))
+        },
+        .Allow { how, asks } => .Ok(allow<H>(mut h, mut r, how, asks)),
+        .Ban { how, bans } => m.ban<H>(mut h, mut r, how, bans),
+        .Pardon(asks) => {
+            for a in asks { if r.found_at(a) is .Some(p) { pardon<H>(mut h, mut r, p) } }
+            .Ok(roll_text<H>(h, .Bans))
+        },
+        .BanIp { how, bans } => if how == .Set { set_ip_bans<H>(mut h, mut r, bans) } else { add_ip_bans<H>(mut h, mut r, bans) },
+        .PardonIp(ips) => {
+            for ip in ips { pardon_ip<H>(mut h, mut r, ip) }
+            .Ok(roll_text<H>(h, .IpBans))
+        },
+        .Op { how, operators } => .Ok(op_all<H>(mut h, mut r, how, operators)),
+        .Deop(asks) => {
+            for a in asks { if r.found_at(a) is .Some(p) { deop<H>(mut h, mut r, p) } }
+            .Ok(roll_text<H>(h, .Operators))
+        },
+        .Players => {
+            let out: Vec<str> = []
+            for p in Host.players(h) { out.push(person_text(p.who)) }
+            .Ok(list_of(out))
+        },
+        .Kick(kicks) => .Ok(kick<H>(mut h, mut r, kicks)),
+        .Status => .Ok(m.state<H>(h)),
+        .Save(flush) => {
+            r.log("Save everything. SuppressLogs: true, flush: $flush, force: true")
+            let good = Host.save(mut h, flush)
+            .Ok("$good")
+        },
+        .Stop => {
+            r.log("Halt server. WaitForShutdown: false")
+            Host.stop(mut h)
+            .Ok("true")
+        },
+        .Say { message, overlay, to } => {
+            let said = m.say<H>(mut h, mut r, message, overlay, to)
+            .Ok("$said")
+        },
+        .Read(s) => .Ok(value_text(Host.setting(h, s))),
+        .Change(s, v) => .Ok(m.change<H>(mut h, mut r, s, v)),
+        .Rules => {
+            let out: Vec<str> = []
+            for i in 0..m.rules.len() { if Host.rule(h, i) is .Some(v) { out.push(rule_text(m.rules[i].name, v)) } }
+            .Ok(list_of(out))
+        },
+        .ChangeRule(at, v) => {
+            let was = Host.rule(h, at) ?? return .Err(.Thrown("java.lang.IllegalArgumentException: Tried to access invalid game rule minecraft:${m.rules[at].name}"))
+            Host.change_rule(mut h, at, v)
+            r.tell(.Rule(at, v))
+            r.log("Game rule '${m.rules[at].name}' updated from '${rule_value(was)}' to '${rule_value(v)}'")
+            .Ok(rule_text(m.rules[at].name, v))
+        },
+    }
+}
+
+fn rule_value(v: mcanvil.RuleValue) -> str { match v { .Flag(b) => "$b", .Number(n) => "$n" } }
+
+fn value_text(v: Value) -> str { match v { .Flag(b) => "$b", .Number(n) => "$n", .Text(s) => quoted(s) } }
+
+fn Run.found_at(r: Run, at: u64) -> Option<Person> { if at < r.found.len() { r.found[at].clone() } else { .None } }
+
+// ---- players ----
+
+// `String.equalsIgnoreCase` against a player's name, which is ASCII. Four letters beyond ASCII count as one of it.
+fn same_name(asked: str, name: str) -> bool {
+    let plain = ""
+    for c in asked.chars() { plain.push_scalar(if c == 0x131 || c == 0x130 { 'i' } else if c == 0x17f { 's' } else if c == 0x212a { 'k' } else { c }) }
+    std.text.eq_ignore_ascii_case(plain, name)
+}
+
+fn online(all: [Online], id: Option<std.Uuid>, name: Option<str>) -> Option<u64> {
+    if id is .Some(u) {
+        for i in 0..all.len() { if all[i].who.id == u { return .Some(i) } }
+        return .None
+    }
+    if name is .Some(n) { for i in 0..all.len() { if same_name(n, all[i].who.name) { return .Some(i) } } }
+    .None
+}
+
+fn who_text(w: Who) -> str {
+    let parts: Vec<str> = []
+    if w.id is .Some(u) { parts.push("\"id\":\"${u.text()}\"") }
+    if w.name is .Some(n) { parts.push("\"name\":${quoted(n)}") }
+    let inner = list_of(parts)
+    "{${inner[1..inner.len() - 1]}}"
+}
+
+fn kick<H: Host>(mut h: H, mut r: Run, kicks: [Kick]) -> str {
+    let out: Vec<str> = []
+    for k in kicks {
+        let all = Host.players(h)
+        let .Some(i) = online(all, k.who.id, k.who.name) else { continue }
+        Host.leave(mut h, all[i].who.id)
+        r.tell(.Left(all[i].who.clone()))
+        r.log("Remove player '${all[i].who.name}'")
+        let why = match k.why { .Some(c) => c.clone(), .None => mctext.Component.translatable("multiplayer.disconnect.kicked", []) }
+        Host.disconnect(mut h, all[i].who.id, why)
+        out.push(who_text(k.who))
+    }
+    list_of(out)
+}
+
+fn Management.say<H: Host>(m: Management, mut h: H, mut r: Run, message: Option<mctext.Component>, overlay: bool, to: Option<Vec<Who>>) -> bool {
+    let .Some(c) = message else { return false }
+    let all = Host.players(h)
+    if to is .Some(some) {
+        if some.is_empty() { return false }
+        for w in some { if online(all, w.id, w.name) is .Some(i) { Host.tell(mut h, all[i].who.id, c, overlay) } }
+        return true
+    }
+    r.log("Broadcast system message (overlay: $overlay): '${c.get_string(m.language)}'")
+    for p in all { Host.tell(mut h, p.who.id, c, overlay) }
+    true
+}
+
+fn disconnect_as<H: Host>(mut h: H, who: std.Uuid, key: str) { Host.disconnect(mut h, who, mctext.Component.translatable(key, [])) }
+
+// `MinecraftServer.kickUnlistedPlayers`.
+fn kick_unlisted<H: Host>(mut h: H) {
+    if Host.setting(h, .EnforceAllowlist) != .Flag(true) || Host.setting(h, .UseAllowlist) != .Flag(true) { return }
+    let listed = Host.allowlist(h)
+    for p in Host.players(h) {
+        let good = false
+        for l in listed { if l.id == p.who.id { good = true } }
+        if !good { disconnect_as<H>(mut h, p.who.id, "multiplayer.disconnect.not_whitelisted") }
+    }
+}
+
+// ---- settings ----
+
+fn shown_enum(v: Value) -> str { match v { .Text(s) => std.text.ascii_upper_str(s), _ => "" } }
+
+fn level_name(v: Value) -> str {
+    match v { .Number(0) => "ALL", .Number(1) => "MODERATORS", .Number(2) => "GAMEMASTERS", .Number(3) => "ADMINS", _ => "OWNERS" }
+}
+
+fn number_in(v: Value) -> i32 { match v { .Number(n) => n, _ => 0 } }
+
+fn plain(v: Value) -> str { match v { .Text(s) => s.clone(), _ => value_text(v) } }
+
+fn Management.change<H: Host>(mut m: Management, mut h: H, mut r: Run, s: Setting, asked: Value) -> str {
+    let was = Host.setting(h, s)
+    let v = match s {
+        .OperatorLevel => Value.Number(level_of(number_in(asked))),
+        .EntityBroadcastRange => Value.Number(std.num.min(std.num.max(number_in(asked), 10), 1000)),
+        _ => asked.clone(),
+    }
+    if s == .HeartbeatInterval {
+        let seconds = number_in(asked)
+        if !m.heartbeat.schedule(seconds, r.now_ms) {
+            r.reply.log.push(line(.Warn, "The existing heartbeat was not canceled and the new heartbeat of $seconds seconds has not been applied."))
+            r.log("The heartbeat interval was not updated to the new value of $seconds seconds as the json rpc server is null or a pre-existing heartbeat failed to get canceled")
+            return value_text(Host.setting(h, s))
+        }
+        Host.change(mut h, s, v)
+        let now = Host.setting(h, s)
+        r.log("Updated status heartbeat interval from ${plain(now)} to $seconds")
+        return value_text(now)
+    }
+    let (old, new) = (plain(was), plain(asked))
+    r.log(match s {
+        .Autosave => "Update autosave from $old to $new",
+        .Difficulty => "Update difficulty from '${shown_enum(was)}' to '${shown_enum(asked)}'",
+        .EnforceAllowlist => "Update enforce allowlist from $old to $new",
+        .UseAllowlist => "Update using allowlist from $old to $new",
+        .MaxPlayers => "Update max players from $old to $new",
+        .PauseWhenEmpty => "Update pause when empty from $old seconds to $new seconds",
+        .PlayerIdleTimeout => "Update player idle timeout from $old minutes to $new minutes",
+        .AllowFlight => "Update allow flight from $old to $new",
+        .Motd => "Update MOTD from '$old' to '$new'",
+        .SpawnProtection => "Update spawn protection radius from $old to $new",
+        .ForceGameMode => "Update force game mode from $old to $new",
+        .GameMode => "Update game mode from '${shown_enum(was)}' to '${shown_enum(asked)}'",
+        .ViewDistance => "Update view distance from $old to $new",
+        .SimulationDistance => "Update simulation distance from $old to $new",
+        .AcceptTransfers => "Update accepts transfers from $old to $new",
+        .HeartbeatInterval => "",
+        .OperatorLevel => "Update operator user permission level from permission level: ${level_name(was)} to ${level_name(v)}",
+        .HideOnlinePlayers => "Update hides online players from $old to $new",
+        .StatusReplies => "Update replies to status from $old to $new",
+        .EntityBroadcastRange => "Update entity broadcast range percentage from $old% to $new%",
+    })
+    Host.change(mut h, s, v)
+    if s == .EnforceAllowlist || s == .UseAllowlist { kick_unlisted<H>(mut h) }
+    if s == .ForceGameMode || s == .GameMode {
+        let mode: Option<str> = if Host.setting(h, .ForceGameMode) == .Flag(true) { .Some(plain(Host.setting(h, .GameMode))) } else { .None }
+        Host.enforce_game_mode(mut h, mode)
+    }
+    value_text(Host.setting(h, s))
+}

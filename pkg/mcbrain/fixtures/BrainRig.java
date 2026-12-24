@@ -113,6 +113,10 @@ public final class BrainRig {
             case "zombify" -> { level.zombify = Rig.n(w[1]) != 0; level.env = null; Rig.out.println(line); }
             case "case" -> { SHOWN.clear(); bolts.clear(); level.zombify = false; level.env = null; Rig.command(line); level.sweep(); }
             case "trade" -> { Villager v = (Villager) Rig.ent(w[1]); v.notifyTrade(v.getOffers().get(Rig.n(w[2]))); Rig.out.println(line); }
+            case "points" -> Lookups.points(level.points, Rig.n(w[1]), Rig.n(w[2]));
+            case "gossips" -> Lookups.gossips(Rig.n(w[1]), Rig.n(w[2]));
+            case "children" -> Clicks.children(level, Rig.n(w[1]), Rig.n(w[2]));
+            case "tadpoles" -> Clicks.tadpoles(level, Rig.n(w[1]), Rig.n(w[2]));
             case "clock" -> { level.clock = Rig.n(w[1]) != 0; Rig.out.println(line); }
             case "ring" -> { new BlockPos(0, 0, 0); ((net.minecraft.world.level.block.entity.BellBlockEntity) level.getBlockEntity(new BlockPos(Rig.n(w[1]), Rig.n(w[2]), Rig.n(w[3])))).onHit(Direction.NORTH); Rig.out.println(line); }
             case "raid" -> { raid(w); Rig.out.println(line); }

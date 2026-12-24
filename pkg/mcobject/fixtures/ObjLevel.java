@@ -33,9 +33,10 @@ public class ObjLevel extends RigLevel {
     @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) { tell("C " + pos.getX() + " " + pos.getY() + " " + pos.getZ()); }
     @Override public void gameEvent(Holder<GameEvent> event, Vec3 pos, GameEvent.Context context) {
         String name = event.unwrapKey().get().identifier().getPath();
-        if (!name.equals("block_change") && !name.equals("entity_die") && !name.equals("entity_damage")) return;
+        if (!name.equals("block_change") && !name.equals("entity_die") && !name.equals("entity_damage") && !name.equals("entity_place") && !name.equals("lightning_strike")) return;
         // Mobs and items have the same events, which are not the business of these recordings.
-        if (StackWalker.getInstance().walk(q -> q.anyMatch(f -> f.getClassName().contains(".entity.decoration.") || f.getClassName().contains(".entity.vehicle.")))) tell("G " + name + " " + (context.sourceEntity() == null ? 0 : context.sourceEntity().getId()));
+        if (!name.equals("entity_damage") && (!name.equals("entity_die") || context.sourceEntity() instanceof net.minecraft.world.entity.OminousItemSpawner || context.sourceEntity() instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon)) tell("G " + name + " " + (context.sourceEntity() == null ? 0 : context.sourceEntity().getId()));
+        else if (StackWalker.getInstance().walk(q -> q.anyMatch(f -> f.getClassName().contains(".entity.decoration.") || f.getClassName().contains(".entity.vehicle.")))) tell("G " + name + " " + (context.sourceEntity() == null ? 0 : context.sourceEntity().getId()));
     }
     void heard(SoundEvent s) {
         String name = s.location().getPath();

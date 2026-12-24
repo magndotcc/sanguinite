@@ -220,6 +220,28 @@ final class Hands {
         }
     }
 
+    /** The armour of wolves and horses. */
+    static void barding() {
+        String[] armours = {"wolf_armor", "wolf_armor[damage=2]", "wolf_armor[damage=18]", "wolf_armor[damage=42]", "wolf_armor[damage=60]", "wolf_armor[unbreakable={}]", "wolf_armor[enchantments={unbreaking:3}]", "wolf_armor[max_damage=10]"};
+        String[] kinds = {"minecraft:player_attack", "minecraft:in_fire", "minecraft:fall", "minecraft:magic", "minecraft:out_of_world", "minecraft:cactus", "minecraft:arrow"};
+        for (String armour : armours) for (String kind : kinds) for (float amount : new float[] {0.4f, 3.0f, 11.0f, 30.0f}) {
+            ServerPlayer p = one("wolf " + armour + "/" + kind + "/" + amount, GameType.SURVIVAL, "", "");
+            Play.world("deep=1");
+            Entity e = Play.spawn("wolf", 0.5, 64.0, 2.5);
+            Play.tune(e, "wear=6:minecraft:" + armour);
+            Play.settle(p);
+            for (int n = 0; n < 3; n++) { Play.hurt(e, kind, amount, p, p, null); if (e.isAlive()) Play.tune(e, "rest=1"); }
+        }
+        for (String armour : new String[] {"leather_horse_armor", "iron_horse_armor", "netherite_horse_armor", "iron_horse_armor[max_damage=9,max_stack_size=1,damage=3,equippable={slot:body,damage_on_hurt:true}]", "iron_horse_armor[max_damage=9,max_stack_size=1,damage_resistant={types:\"#minecraft:is_fire\"},equippable={slot:body}]"}) for (String kind : kinds) for (float amount : new float[] {0.4f, 9.0f}) {
+            ServerPlayer p = one("horse " + armour + "/" + kind + "/" + amount, GameType.SURVIVAL, "", "");
+            Play.world("deep=1");
+            Entity e = Play.spawn("horse", 0.5, 64.0, 2.5);
+            Play.tune(e, "wear=6:minecraft:" + armour);
+            Play.settle(p);
+            for (int n = 0; n < 3; n++) { Play.hurt(e, kind, amount, p, p, null); if (e.isAlive()) Play.tune(e, "rest=1"); }
+        }
+    }
+
     static void sticks() {
         for (GameType mode : MODES) for (InteractionHand h : new InteractionHand[] {MAIN, OFF}) for (String stick : new String[] {"carrot_on_a_stick", "warped_fungus_on_a_stick", "carrot_on_a_stick[damage=20,custom_name=x]", "warped_fungus_on_a_stick[damage=99,enchantments={unbreaking:3}]", "carrot_on_a_stick[unbreakable={},damage=24]"}) for (String mount : new String[] {"", "pig", "strider", "cow"}) for (boolean saddled : new boolean[] {true, false}) {
             ServerPlayer p = one(stick + "/" + h + "/" + mount + "/" + saddled, mode, h == MAIN ? stick : "", h == OFF ? stick : "");

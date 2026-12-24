@@ -1,0 +1,311 @@
+// WebSocket frames as Netty reads and writes them (`WebSocket08FrameDecoder`, `Utf8FrameValidator`,
+// `WebSocketProtocolHandler`, `WebSocketFrameAggregator`), and those of the oldest protocol (`WebSocket00FrameDecoder`).
+namespace mcmanage
+
+struct Frames {
+    old: bool
+    // The client said goodbye: the rest is dropped.
+    deaf: bool
+    close_sent: bool
+    // Within a message of several frames.
+    fragments: bool
+    // The check of the text's encoding so far, and whether it goes on.
+    utf: Utf8
+    checking: bool
+    // The message of several frames so far, and whether it is text.
+    current: Option<(bool, Vec<u8>)>
+    aggregating: bool
+    given_up: bool
+    // How often the oldest protocol found a frame too long. What is left then is read once more when the connection
+    // ends, up to the next such frame.
+    stops: u64
+}
+
+enum FrameStep {
+    Nothing
+    Again
+    Thrown(str)
+    Message(Vec<u8>)
+}
+
+fn Frames.new(old: bool) -> Frames {
+    Frames { old, deaf: false, close_sent: false, fragments: false, utf: Utf8 {}, checking: false, current: .None, aggregating: false, given_up: false, stops: 0 }
+}
+
+fn Frames.cut_short(f: Frames) -> bool { f.aggregating && !f.given_up }
+
+// Writes a frame; `kind` is 1 for text, 8 to close, 10 for a pong.
+fn Frames.write(f: Frames, mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    if f.old {
+        if kind == 8 {
+            out.push_bytes([255, 0])
+            return
+        }
+        out.push_byte(0)
+        out.push_bytes(body)
+        out.push_byte(255)
+        return
+    }
+    out.push_byte(0x80 | kind)
+    if body.len() < 126 { out.push_byte(body.len().to_u8()) }
+    else if body.len() < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(body.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(body.len())
+    }
+    out.push_bytes(body)
+}
+
+fn Frames.write_close(f: Frames, mut out: std.bytes.Bytes, code: u16, why: str) {
+    let body: Vec<u8> = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    for b in std.bytes.of_str(why) { body.push(b) }
+    f.write(mut out, 8, body)
+}
+
+// The frame a server says goodbye with, unless it has done so.
+fn Frames.bye(mut f: Frames, mut out: std.bytes.Bytes) {
+    if !f.close_sent { f.write_close(mut out, 1000, "Bye") }
+    f.close_sent = true
+}
+
+const CORRUPTED: str = "io.netty.handler.codec.http.websocketx.CorruptedWebSocketFrameException: "
+
+// Something a client may not send: says so, then goodbye.
+fn Frames.violation(mut f: Frames, mut out: std.bytes.Bytes, mut closed: bool, code: u16, why: str) -> FrameStep {
+    if !closed {
+        // To a goodbye that is wrong there is no answer but goodbye.
+        if !f.deaf { f.write_close(mut out, code, why) }
+        f.bye(mut out)
+        closed = true
+    }
+    .Thrown("$CORRUPTED$why")
+}
+
+fn Frames.next(mut f: Frames, data: [u8], mut at: u64, mut out: std.bytes.Bytes, mut closed: bool) -> FrameStep {
+    if at >= data.len() { return .Nothing }
+    if f.deaf {
+        at = data.len()
+        return .Nothing
+    }
+    if f.old { return f.next_old(data, mut at, mut out, mut closed) }
+    let (kind, last, from, to, masked) = match frame_at(data, at, f.fragments) {
+        .More => return .Nothing,
+        .Bad(code, why) => {
+            at = data.len()
+            return f.violation(mut out, mut closed, code, why)
+        },
+        .Whole { kind, last, from, to, masked } => (kind, last, from, to, masked),
+    }
+    at = to
+    let body: Vec<u8> = Vec.with_capacity<u8>(to - from)
+    for i in from..to { body.push(data[i] ^ data[masked + ((i - from) & 3)]) }
+    match kind {
+        8 => {
+            f.deaf = true
+            at = data.len()
+            if wrong_close(body) is .Some(why) { return f.violation(mut out, mut closed, 1002, why) }
+            if f.close_sent { return .Thrown(TWICE) }
+            f.write(mut out, 8, body)
+            f.close_sent = true
+            closed = true
+            .Again
+        },
+        9 => {
+            if !closed && !f.close_sent { f.write(mut out, 10, body) }
+            .Again
+        },
+        10 => .Again,
+        _ => {
+            f.fragments = !last
+            f.data(kind, last, body, mut out, mut closed)
+        },
+    }
+}
+
+enum FrameAt {
+    More
+    Bad(u16, str)
+    // The body is `from..to`, the four bytes of the mask are at `masked`.
+    Whole { kind: u8, last: bool, from: u64, to: u64, masked: u64 }
+}
+
+fn frame_at(data: [u8], at: u64, inside: bool) -> FrameAt {
+    if data.len() - at < 2 { return .More }
+    let (a, b) = (data[at], data[at + 1])
+    let (last, extra, kind, short) = (a & 128 != 0, (a & 112) >> 4, a & 15, b & 127)
+    if extra != 0 { return .Bad(1002, "RSV != 0 and no extension negotiated, RSV:$extra") }
+    if b & 128 == 0 { return .Bad(1002, "received a frame that is not masked as expected") }
+    if kind > 7 {
+        if !last { return .Bad(1002, "fragmented control frame") }
+        if short > 125 { return .Bad(1002, "control frame with payload length > 125 octets") }
+        if kind > 10 { return .Bad(1002, "control frame using reserved opcode $kind") }
+        if kind == 8 && short == 1 { return .Bad(1002, "received close control frame with payload len 1") }
+    } else {
+        if kind > 2 { return .Bad(1002, "data frame using reserved opcode $kind") }
+        if !inside && kind == 0 { return .Bad(1002, "received continuation data frame outside fragmented message") }
+        if inside && kind != 0 { return .Bad(1002, "received non-continuation data frame while inside fragmented message") }
+    }
+    let from = at + 2
+    let len = short.to_u64()
+    if short == 126 {
+        if data.len() - from < 2 { return .More }
+        len = std.bytes.load_u16_be(data, from).to_u64()
+        from += 2
+        if len < 126 { return .Bad(1002, "invalid data frame length (not using minimal length encoding)") }
+    } else if short == 127 {
+        if data.len() - from < 8 { return .More }
+        len = std.bytes.load_u64_be(data, from)
+        from += 8
+        if len >> 63 != 0 { return .Bad(1002, "invalid data frame length (negative length)") }
+        if len < 65536 { return .Bad(1002, "invalid data frame length (not using minimal length encoding)") }
+    }
+    if len > MOST_BYTES { return .Bad(1009, "Max frame length of $MOST_BYTES has been exceeded.") }
+    if data.len() - from < 4 + len { return .More }
+    .Whole { kind, last, from: from + 4, to: from + 4 + len, masked: from }
+}
+
+// What is wrong with the body of a close frame, if anything.
+fn wrong_close(body: [u8]) -> Option<str> {
+    if body.len() < 2 { return .None }
+    let code = std.bytes.load_i16_be(body, 0).to_i32()
+    let good = code < 0 || (1000 <= code && code <= 1003) || (1007 <= code && code <= 1014) || 3000 <= code
+    if !good { return .Some("Invalid close frame getStatus code: $code") }
+    let u = Utf8 {}
+    if u.check(body[2..]) { .None } else { .Some(NOT_UTF8) }
+}
+
+// A goodbye after the server said it. Java puts a number that means nothing after the @.
+const TWICE: str = "io.netty.handler.codec.DecoderException: java.lang.IllegalArgumentException: promise already done: DefaultChannelPromise@0(success)"
+
+const NOT_UTF8: str = "bytes are not UTF-8"
+
+// A frame of a message: text (1), other data (2) or what follows either (0).
+fn Frames.data(mut f: Frames, kind: u8, last: bool, move body: Vec<u8>, mut out: std.bytes.Bytes, mut closed: bool) -> FrameStep {
+    if kind == 1 || f.checking {
+        f.checking = true
+        let good = f.utf.check(body)
+        if good && last { good = f.utf.finish() }
+        if !good || last { f.checking = false }
+        if !good { return f.violation(mut out, mut closed, 1007, NOT_UTF8) }
+    }
+    if last && kind != 0 { return if kind == 1 { .Message(body) } else { .Again } }
+    if kind != 0 {
+        f.aggregating = true
+        if std.mem.replace(mut f.current, Option.None) is .Some(_) { return f.dropped(mut out, mut closed, "io.netty.handler.codec.DecoderException: io.netty.handler.codec.MessageAggregationException") }
+        f.current = .Some((kind == 1, body))
+        return .Again
+    }
+    let .Some(so_far) = std.mem.replace(mut f.current, Option.None) else { return .Again }
+    if so_far.1.len() + body.len() > MOST_BYTES {
+        f.given_up = true
+        return f.dropped(mut out, mut closed, "io.netty.handler.codec.TooLongFrameException: content length exceeded $MOST_BYTES bytes.")
+    }
+    for b in body { so_far.1.push(b) }
+    if !last {
+        f.current = .Some(so_far)
+        return .Again
+    }
+    f.aggregating = false
+    if !so_far.0 { return .Again }
+    if std.bytes.is_valid_utf8(so_far.1) { .Message(so_far.1) } else { .Message(std.bytes.of_str(std.text.from_utf8_lossy(so_far.1))) }
+}
+
+// An exception no handler takes, which ends the connection.
+fn Frames.dropped(mut f: Frames, mut out: std.bytes.Bytes, mut closed: bool, move why: str) -> FrameStep {
+    if !closed { f.bye(mut out) }
+    closed = true
+    .Thrown(why)
+}
+
+// The oldest protocol: text between 0x00 and 0xFF, other data after its length. A text cut into two reads is lost
+// but for what its bytes happen to mean one by one, as Netty never goes back to its start.
+fn Frames.next_old(mut f: Frames, data: [u8], mut at: u64, mut out: std.bytes.Bytes, mut closed: bool) -> FrameStep {
+    if data[at] & 128 == 0 {
+        let end = std.bytes.find_byte(data, at + 1, data.len(), 255)
+        let len = end - at - 1
+        if len > MOST_BYTES {
+            at += 1
+            f.stops += 1
+            return f.dropped(mut out, mut closed, "io.netty.handler.codec.TooLongFrameException: frame length exceeds $MOST_BYTES: $len")
+        }
+        let from = at + 1
+        if end == data.len() {
+            at = from
+            return .Again
+        }
+        at = end + 1
+        return f.data(1, true, data[from..end].to_vec(), mut out, mut closed)
+    }
+    let i = at + 1
+    let (len, digits): (u64, u64) = (0, 0)
+    loop {
+        if i >= data.len() { return .Nothing }
+        let b = data[i]
+        i += 1
+        digits += 1
+        len = (len << 7) | (b & 127).to_u64()
+        if len > MOST_BYTES || digits > 8 {
+            at = i
+            f.stops += 1
+            return f.dropped(mut out, mut closed, "io.netty.handler.codec.TooLongFrameException: ${if len > MOST_BYTES { "frame length exceeds $MOST_BYTES: $len" } else { "frame length field size exceeds 8: $digits" }}")
+        }
+        if b & 128 == 0 { break }
+    }
+    if data[at] == 255 && len == 0 {
+        f.deaf = true
+        at = data.len()
+        if f.close_sent { return .Thrown(TWICE) }
+        f.write(mut out, 8, [])
+        // The connection stays, but nothing goes over it any more.
+        f.close_sent = true
+        return .Again
+    }
+    if data.len() - i < len { return .Nothing }
+    at = i + len
+    .Again
+}
+
+// A check of UTF-8 that goes on over the ends of frames.
+struct Utf8 {
+    // How many bytes are missing, and which the next may be.
+    left: u8 = 0
+    low: u8 = 0x80
+    high: u8 = 0xbf
+    // Once something was wrong it stays so until a text ends.
+    bad: bool = false
+}
+
+fn Utf8.check(mut u: Utf8, bytes: [u8]) -> bool {
+    for b in bytes {
+        if u.bad { return false }
+        if u.left > 0 {
+            if b < u.low || b > u.high {
+                u.bad = true
+                return false
+            }
+            u.left -= 1
+            u.low = 0x80
+            u.high = 0xbf
+            continue
+        }
+        if b < 128 { continue }
+        if b < 0xc2 || b > 0xf4 {
+            u.bad = true
+            return false
+        }
+        u.left = if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }
+        match b { 0xe0 => u.low = 0xa0, 0xed => u.high = 0x9f, 0xf0 => u.low = 0x90, 0xf4 => u.high = 0x8f, _ => {} }
+    }
+    true
+}
+
+fn Utf8.finish(mut u: Utf8) -> bool {
+    let good = u.left == 0 && !u.bad
+    u.left = 0
+    u.low = 0x80
+    u.high = 0xbf
+    u.bad = false
+    good
+}

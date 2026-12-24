@@ -28,6 +28,12 @@ pub struct AuthDone {
 pub enum Job {
     /// Frame and compress a packet and keep it on the net thread under `key`.
     Frame { key: u64, id: i32, body: std.bytes.Bytes }
+    /// Read a chunk from the disk.
+    Read { dim: u8, x: i32, z: i32 }
+    /// Read what was saved of a player.
+    Player { conn: u64, id: mcwire.Uuid, name: str }
+    /// Bring a chunk that was just made into the form saved ones have.
+    Finish(mcchunk.Made)
 }
 
 /// What a worker tells the tick.
@@ -48,6 +54,15 @@ pub struct Wires {
     pub files: std.sync.Channel<FileJob>
     /// Mojang's keys on their way to the tick, once.
     pub keys: std.sync.Channel<Vec<mccrypt.RsaPublicKey>>
+    /// The world's folder: one store, or none when nothing is saved. With what reading and writing need.
+    pub stores: Vec<mcsave.Store>
+    pub formats: Vec<Formats>
+    /// Chunks that were read or made. Never full: each is the answer to a job.
+    pub came: std.sync.Channel<Came>
+    /// Says that something waits in the store; `false` asks for all of it on the disk.
+    pub unsaved: std.sync.Channel<bool>
+    /// Whether everything reached the disk, after `false` was put into `unsaved`.
+    pub flushed: std.sync.Channel<bool>
     /// The way to and from the threads that make chunks.
     pub making: mcchunk.Ports
     /// Wakes the net thread's poll after something was put in `commands` or `answers`.
@@ -58,8 +73,17 @@ pub struct Wires {
     stopping: std.sync.Atomic<bool>
 }
 
-pub fn Wires.new(move waker: std.sys.Waker, makers: u64) -> Wires {
+pub fn Wires.new(move waker: std.sys.Waker, makers: u64) -> Wires { Wires.with_disk(waker, makers, Vec.new_linear(), []) }
+
+pub fn Wires.with_disk(move waker: std.sys.Waker, makers: u64, move stores: Vec<mcsave.Store>, move formats: Vec<Formats>) -> Wires {
+    let making = mcchunk.Ports.new(makers)
+    making.saves = !stores.is_empty_linear()
     Wires {
+        stores: move stores,
+        formats,
+        came: std.sync.Channel.new(JOB_QUEUE * 2),
+        unsaved: std.sync.Channel.new(1),
+        flushed: std.sync.Channel.new(1),
         events: std.sync.Channel.new(EVENT_QUEUE),
         commands: std.sync.Channel.new(COMMAND_QUEUE),
         auth: std.sync.Channel.new(AUTH_QUEUE),
@@ -69,7 +93,7 @@ pub fn Wires.new(move waker: std.sys.Waker, makers: u64) -> Wires {
         done: std.sync.Channel.new(JOB_QUEUE * 2),
         files: std.sync.Channel.new(FILE_QUEUE),
         keys: std.sync.Channel.new(1),
-        making: mcchunk.Ports.new(makers),
+        making: move making,
         waker,
         lines: std.sync.Channel.new(LOG_QUEUE),
         lost_lines: std.sync.Atomic.new(0),
@@ -110,12 +134,23 @@ pub fn Wires.close(w: Wires) {
     w.done.close()
     w.keys.close()
     w.files.close()
+    w.came.close()
+    w.unsaved.close()
+    w.flushed.close()
     w.lines.close()
     w.making.close()
 }
 
-pub fn Wires.release(move w: Wires) {
-    let Wires { events, commands, auth, answers, jobs, done, files, keys, making, waker, lines, lost_lines: _, stopping: _ } = move w
+/// Lets go of everything, the world's folder too: what still waits to be written is lost.
+pub fn Wires.release(move w: Wires) needs { std.sys.Fs } {
+    let lines: Vec<mcanvil.LogLine> = []
+    let stores = w.take_apart()
+    stores.drain_with({ move s => s.close(mut lines) })
+}
+
+/// Lets go of the channels and gives back the store, which is still to be closed.
+pub fn Wires.take_apart(move w: Wires) -> Vec<mcsave.Store> {
+    let Wires { events, commands, auth, answers, jobs, done, files, stores, formats: _, came, unsaved, flushed, keys, making, waker, lines, lost_lines: _, stopping: _ } = move w
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move auth)
@@ -126,7 +161,11 @@ pub fn Wires.release(move w: Wires) {
     std.sync.Channel.release(move keys)
     std.sync.Channel.release(move lines)
     mcchunk.Ports.release(move making)
+    std.sync.Channel.release(move came)
+    std.sync.Channel.release(move unsaved)
+    std.sync.Channel.release(move flushed)
     waker.release()
+    move stores
 }
 
 /// Answers login checks until the queue closes.
@@ -139,7 +178,8 @@ pub fn auth_worker(w: Wires, base: str, timeout_ms: u64) needs { std.sys.Process
 }
 
 /// Does chunk work until the queue closes. `threshold` is the server's compression threshold.
-pub fn chunk_worker(w: Wires, threshold: i32) {
+pub fn chunk_worker(w: Wires, m: mcchunk.Maker, threshold: i32) needs { std.sys.Fs, std.sys.Clock } {
+    let own = mcsave.Worker.new()
     let enc = mcwire.Encoder.new()
     if threshold >= 0 { enc.set_compression(threshold.to_u64()) }
     while (try w.jobs.recv()).ok() is .Some(job) {
@@ -148,9 +188,13 @@ pub fn chunk_worker(w: Wires, threshold: i32) {
                 let frame = std.bytes.Bytes.new()
                 enc.encode(id, body, mut frame) catch { _ => frame.clear() }
                 // The frame is on its way before the tick hears of it, so no send can overtake it.
-                if !w.tell_net(.Store { key, frame }) { return }
+                // With the server stopping nobody hears of it, but chunks are still to be finished.
+                if !w.tell_net(.Store { key, frame }) { continue }
                 if w.done.send(.Framed { key }).is_err() { return }
             },
+            .Player { conn, id, name } => w.read_player(conn, id, name),
+            .Read { dim, x, z } => w.read_chunk(mut own, dim, x, z),
+            .Finish(made) => w.finish_chunk(m, made),
         }
     }
 }

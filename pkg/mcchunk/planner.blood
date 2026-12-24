@@ -75,8 +75,10 @@ pub struct Planner {
     saves: bool
     /// Everything half-made is to be saved, and then it says so.
     flushing: bool
-    /// The plan in which nothing was found that could be saved or packed.
-    nothing_cold: u32
+    /// Whether nothing is left to pack until something comes back or the plan changes.
+    tidied: bool
+    /// Nobody is there: what is half made goes as soon as nothing is wanted and no job is out.
+    resting: bool
 }
 
 pub fn Planner.new(m: Maker, limits: Limits) -> Planner { Planner.with_saves(m, limits, false) }
@@ -85,7 +87,7 @@ pub fn Planner.new(m: Maker, limits: Limits) -> Planner { Planner.with_saves(m, 
 pub fn Planner.with_saves(m: Maker, limits: Limits, saves: bool) -> Planner {
     let p = Planner {
         limits: limits, fields: [], grows: [], stale: [], wants: [], free: [], want_at: Map.new(), line: [], planned: 0, changed: false,
-        held_up: false, settled: 0, begun: [], ready: std.BinaryHeap.new(), late: std.VecDeque.new(), behind: [], blocked: [], made: std.VecDeque.new(), jobs: 0, saves: saves, flushing: false, nothing_cold: 0,
+        held_up: false, settled: 0, begun: [], ready: std.BinaryHeap.new(), late: std.VecDeque.new(), behind: [], blocked: [], made: std.VecDeque.new(), jobs: 0, saves: saves, flushing: false, tidied: false, resting: false,
     }
     for i in 0..m.worlds.len() {
         let structures = m.library.is_some() && m.worlds[i].sites.is_some()
@@ -123,6 +125,7 @@ pub fn Planner.want(mut p: Planner, dim: u8, x: i32, z: i32, status: Status, pri
         return true
     }
     if p.want_at.len() >= p.limits.wants { return false }
+    p.resting = false
     let w = Want { dim: dim, x: x, z: z, status: status, priority: priority, field: .None, gone: false }
     let at: u32 = p.wants.len().to_u32()
     if p.free.len() != 0 {
@@ -204,6 +207,7 @@ fn Planner.plan(mut p: Planner) {
     if p.settled >= PLAN_AGAIN && p.raw_now() >= p.limits.raw / 2 { p.changed = true }
     if p.changed {
         p.changed = false
+        p.tidied = false
         p.settled = 0
         for i in 0..p.wants.len() {
             if !p.wants[i].gone { continue }
@@ -279,11 +283,7 @@ priv fn Planner.growing(mut p: Planner, dim: u64) -> Option<u64> {
     if !p.idle(other) { return .None }
     // Two fields at once wouldn't know each other's turns.
     if p.limits.as_asked && !p.idle(grows) { return .None }
-    p.empty(other)
-    p.fields[other].turn = p.fields[grows].turn
-    p.fields[other].turns = std.mem.take(mut p.fields[grows].turns)
-    p.grows[dim] = 1 - p.grows[dim]
-    p.stale[dim] = false
+    p.start_over(dim)
     .Some(other)
 }
 
@@ -369,6 +369,25 @@ priv fn Planner.tell(mut p: Planner, dim: u8, x: i32, z: i32, field: u64, status
 
 /// The next job, or none until a result comes back or the wants change.
 fn Planner.next(mut p: Planner) -> Option<Job> {
+    if p.next_wanted() is .Some(job) { return .Some(job) }
+    // What the last plan needed may be needless now that all of it is made: only a new one tells.
+    if p.jobs == 0 && p.settled != 0 {
+        p.changed = true
+        if p.next_wanted() is .Some(job) { return .Some(job) }
+    }
+    p.tidy()
+}
+
+/// With nothing else to do, a job that packs a chunk nothing needs now: packed it is a tenth of the size.
+priv fn Planner.tidy(mut p: Planner) -> Option<Job> {
+    // What stands further down the line may need any of them.
+    if p.tidied || p.planned < p.line.len() { return .None }
+    let job = p.pack_one()
+    p.tidied = job.is_none()
+    job
+}
+
+priv fn Planner.next_wanted(mut p: Planner) -> Option<Job> {
     if p.made.len() > p.limits.untaken { return .None }
     // What was wanted beyond chunks nobody knew about is found by a plan that knows them.
     if p.saves && p.news_of_saves() { p.changed = true }
@@ -500,6 +519,10 @@ priv fn Planner.park(mut p: Planner) -> Option<Job> {
     let raw: u64 = 0
     for f in p.fields { raw += f.raw }
     if raw < p.limits.raw * 3 / 4 { return .None }
+    p.pack_one()
+}
+
+priv fn Planner.pack_one(mut p: Planner) -> Option<Job> {
     for i in 0..p.fields.len() {
         let .Some(cell) = p.fields[i].coldest(false) else { continue }
         p.jobs += 1
@@ -540,7 +563,7 @@ priv fn Planner.news_of_saves(mut p: Planner) -> bool {
 priv fn Planner.put_by(mut p: Planner) -> Option<Job> {
     let kept: u64 = 0
     for f in p.fields { kept += f.kept }
-    if !p.flushing && kept < p.limits.kept { return .None }
+    if !p.flushing && !p.resting && kept < p.limits.kept { return .None }
     for i in 0..p.fields.len() {
         loop {
             let .Some(cell) = p.fields[i].coldest(true) else { break }
@@ -583,12 +606,46 @@ pub fn Planner.flush(mut p: Planner) {
     if p.saves { p.flushing = true } else { p.made.push_back(Made { dim: 0, x: 0, z: 0, outcome: .Flushed }) }
 }
 
+/// Nobody is near any chunk any more. What is half made is let go of, or saved where chunks are saved, as
+/// soon as nothing is wanted. Chunks made afterwards are the same as if it had stayed.
+pub fn Planner.rest(mut p: Planner) {
+    if p.want_at.len() != 0 { return }
+    p.resting = true
+    p.changed = true
+    p.let_go()
+}
+
+/// Empties the fields nobody waits for, once `rest` said so.
+priv fn Planner.let_go(mut p: Planner) {
+    if !p.resting || p.saves { return }
+    for dim in 0..p.grows.len() {
+        let grows = dim * 2 + p.grows[dim].to_u64()
+        let other = dim * 2 + (1 - p.grows[dim]).to_u64()
+        if !p.idle(grows) || !p.idle(other) || p.fields[grows].cells.len() + p.fields[other].cells.len() == 0 { continue }
+        // In which order chunks were decorated stays known: those handed out must fit those made later.
+        p.start_over(dim)
+        p.empty(grows)
+    }
+}
+
+/// The other field of a dimension grows from now on.
+priv fn Planner.start_over(mut p: Planner, dim: u64) {
+    let grows = dim * 2 + p.grows[dim].to_u64()
+    let other = dim * 2 + (1 - p.grows[dim]).to_u64()
+    p.empty(other)
+    p.fields[other].turn = p.fields[grows].turn
+    p.fields[other].turns = std.mem.take(mut p.fields[grows].turns)
+    p.grows[dim] = 1 - p.grows[dim]
+    p.stale[dim] = false
+}
+
 /// Takes in what a worker made.
 fn Planner.done(mut p: Planner, move d: Done) {
     let Done { slot, result } = move d
     let field = slot.to_u64()
     p.jobs -= 1
     p.fields[field].jobs -= 1
+    p.tidied = false
     match move result {
         .Starts { tile, starts } => {
             p.fields[field].tiles[tile.to_u64()].starts = starts
@@ -647,6 +704,7 @@ fn Planner.done(mut p: Planner, move d: Done) {
     if p.idle(field) {
         if field % 2 != p.grows[field / 2].to_u64() && p.fields[field].cells.len() != 0 { p.empty(field) }
         if p.held_up { p.changed = true }
+        p.let_go()
     }
 }
 

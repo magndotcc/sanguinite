@@ -9,7 +9,8 @@ import { Reader, Writer } from './lib/wire.mjs'
 import * as P from './lib/packets.mjs'
 
 // Registry numbers of 26.4.1, from vanilla's reports/registries.json.
-const ITEM = { stone: 1, dirt: 67, chest: 416, furnace: 419, piston: 852, hopper: 857, lever: 862, tnt: 876, flint_and_steel: 1028, coal: 1033, raw_iron: 1040, iron_ingot: 1041, oak_sign: 1125 }
+const ITEM = { stone: 1, dirt: 67, birch_sapling: 91, bone_meal: 1239, chest: 416, furnace: 419, piston: 852, hopper: 857, lever: 862, tnt: 876, flint_and_steel: 1028, coal: 1033, raw_iron: 1040, iron_ingot: 1041, oak_sign: 1125 }
+const LEAVES = [323, 350], LOG = [145, 147] // birch, from reports/blocks.json
 const ENTITY = { item: 74, tnt: 138 }
 const UP = 1, SOUTH = 3, WEST = 4
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -208,6 +209,24 @@ async function piston_door ({ a, b }) {
   return 'both saw the piston lift the stone'
 }
 
+async function tree_grows ({ a, b }) {
+  const pos = plus(a.floor, 2, 0, 2)
+  a.put(plus(pos, 0, -1, 0), ITEM.dirt)
+  a.put(pos, ITEM.birch_sapling)
+  await until(() => b.stateOf(pos, 0) > 0, 3000, 'there is no sapling')
+  const from = [a.mark(), b.mark()]
+  const within = (state, [low, high]) => state >= low && state <= high
+  a.hold(ITEM.bone_meal)
+  let meals = 0
+  // Each meal works with a chance of 0.45, and it takes two.
+  while (meals < 60 && !within(a.stateOf(pos, from[0]), LOG)) { a.use(pos, UP); meals++; await sleep(100) }
+  for (const [bot, mark] of [[a, from[0]], [b, from[1]]]) {
+    await until(() => within(bot.stateOf(plus(pos, 0, 3, 0), mark), LOG), 2000, `${bot.name} sees no trunk after ${meals} meals`)
+    await until(() => within(bot.stateOf(plus(pos, 1, 4, 0), mark), LEAVES) || within(bot.stateOf(plus(pos, 1, 5, 0), mark), LEAVES), 2000, `${bot.name} sees no leaves`)
+  }
+  return `both see a birch after ${meals} meals`
+}
+
 async function tnt_explodes ({ a, b }) {
   const pos = plus(a.floor, 3, 0, 2)
   // Something to stand on, or it falls out of earshot.
@@ -255,6 +274,7 @@ const scenarios = [
   { run: furnace_smelts, off: ['container_set_slot', 'container_set_content'] },
   { run: hopper_line, off: ['container_set_slot', 'container_set_content'] },
   { run: piston_door, off: ['block_event'] },
+  { run: tree_grows, off: ['section_blocks_update', 'block_update'] },
   { run: tnt_explodes, off: ['explode'] },
   { run: item_dropped, off: ['take_item_entity'] }
 ]
@@ -270,12 +290,13 @@ async function play (sc, level, opts) {
   }
   const a = make('A'), b = make('B'); let timer
   const began = Date.now()
+  let there = false // both are in the world; what goes wrong before says nothing about the feature
   try {
     const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('took more than 45 s')), 45000) })
-    const work = (async () => { await Promise.all([a.login(), b.login()]); const meet = { ...a.lastPosition }; await Promise.all([a.arrive(level, 0, meet), b.arrive(level, 2, meet)]); return sc.run({ a, b }) })()
-    return { ok: true, say: await Promise.race([work, late]), ms: Date.now() - began }
+    const work = (async () => { await Promise.all([a.login(), b.login()]); const meet = { ...a.lastPosition }; await Promise.all([a.arrive(level, 0, meet), b.arrive(level, 2, meet)]); there = true; return sc.run({ a, b }) })()
+    return { ok: true, there, say: await Promise.race([work, late]), ms: Date.now() - began }
   } catch (e) {
-    return { ok: false, say: e.message + (a.disconnectReason || b.disconnectReason ? ` (kicked: ${JSON.stringify(a.disconnectReason || b.disconnectReason)})` : ''), ms: Date.now() - began }
+    return { ok: false, there, say: e.message + (a.disconnectReason || b.disconnectReason ? ` (kicked: ${JSON.stringify(a.disconnectReason || b.disconnectReason)})` : ''), ms: Date.now() - began }
   } finally { clearTimeout(timer); a.close(); b.close() }
 }
 
@@ -287,7 +308,7 @@ if (!chosen.length || only.some(n => !scenarios.some(s => s.run.name === n))) { 
 const results = await Promise.all(chosen.map(sc => play(sc, scenarios.indexOf(sc), opts)))
 let bad = 0
 results.forEach((r, i) => {
-  const right = r.ok !== opts.off
+  const right = opts.off ? r.there && !r.ok : r.ok
   if (!right) bad++
   console.log(`${right ? 'PASS' : 'FAIL'} ${chosen[i].run.name}${opts.off ? ' without its feature' : ''} (${r.ms} ms): ${r.say}`)
 })

@@ -10,25 +10,10 @@ import { ChatClient, certify, newRsa, seenChecksum, signedBytes } from '../../..
 import * as P from '../../../tools/bot/lib/packets.mjs'
 import { Writer } from '../../../tools/bot/lib/wire.mjs'
 import { join, reason, runTests, status, until_ } from './client.mjs'
+import { Rcon } from './rcon.mjs'
 import { Server, fakeKeys, fakeSessions, freePort, sleep } from './server.mjs'
 
 const system = b => b.packets.filter(p => p.state === 'play' && p.name === 'system_chat').map(p => JSON.stringify(p.decoded.content))
-
-/** An RCON client that takes whole packets apart as Source's protocol says. */
-class Rcon {
-  constructor (port) { this.got = []; this.buf = Buffer.alloc(0); this.closed = false; this.s = net.connect(port, '127.0.0.1'); this.s.setNoDelay(true); this.s.on('error', () => {}); this.s.on('close', () => { this.closed = true }); this.s.on('data', d => this.feed(d)) }
-  feed (d) {
-    this.buf = Buffer.concat([this.buf, d])
-    while (this.buf.length >= 4 && this.buf.length >= 4 + this.buf.readInt32LE(0)) {
-      const n = this.buf.readInt32LE(0)
-      assert.equal(this.buf.readUInt16LE(2 + n), 0, 'two zero bytes at the end')
-      this.got.push({ id: this.buf.readInt32LE(4), kind: this.buf.readInt32LE(8), text: this.buf.subarray(12, 2 + n).toString() })
-      this.buf = this.buf.subarray(4 + n)
-    }
-  }
-  static packet (id, kind, text) { const t = Buffer.from(text); const b = Buffer.alloc(14 + t.length); b.writeInt32LE(10 + t.length, 0); b.writeInt32LE(id, 4); b.writeInt32LE(kind, 8); t.copy(b, 12); return b }
-  async ask (id, kind, text) { const at = this.got.length; this.s.write(Rcon.packet(id, kind, text)); await until_(() => this.got.length > at || this.closed, 3000, 'an RCON answer'); return this.got[at] }
-}
 
 const tests = {
   async rcon () {
@@ -128,15 +113,15 @@ const tests = {
     command(a, 'me waves', [['action', 'waves']]); const first = await said(a, 1)
     assert.equal(first.content, 'waves'); assert.ok(first.signature)
     command(a, 'me waves again', [['action', 'waves again']]); assert.equal((await said(a, 2)).content, 'waves again')
-    assert.match(s.log, /\* Anna waves\n/)
+    await until_(() => /\* Anna waves\n/.test(s.log), 3000, 'the line')
     // Unsigned where a signature is needed.
     a._send('play', 'chat_command', P.chatCommand('me hi')); assert.ok((await heard(a, n + 1)).includes(refused))
-    assert.match(s.log, /Received unsigned command packet from Anna, but the command requires signable arguments: me hi/)
+    await until_(() => /Received unsigned command packet from Anna, but the command requires signable arguments: me hi/.test(s.log), 3000, 'the warning')
     // An argument the command does not have.
     const [b, m] = await start('Bert'); command(b, 'me waves', [['other', 'waves']]); assert.ok((await heard(b, m + 1)).includes(refused))
     // Signed for other words: refused like a chat message.
     const [c, k] = await start('Carl'); command(c, 'me waves', [['action', 'waves']], { sign: () => 'cries' })
-    await until_(() => system(c).length > k || c.disconnectReason, 3000); assert.match(s.log, /Failed to update secure chat state for Carl/)
+    await until_(() => system(c).length > k || c.disconnectReason, 3000); await until_(() => /Failed to update secure chat state for Carl/.test(s.log), 3000, 'the reason')
     for (const x of [a, b, c]) x.close()
     sessions.close(); keys.close(); assert.equal((await s.stop()).code, 0)
   },

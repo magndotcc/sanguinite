@@ -67,7 +67,7 @@ const tests = {
     assert.equal(f.seen[0].ip, '127.0.0.1')
     assert.equal(f.seen[0].serverId, digest)
     // The rest fail while the net thread keeps answering others.
-    const inherited = sleep(700).then(() => curlSockets(s.pid))
+    const inherited = sleep(700).then(() => curlSockets(s))
     const [unknown, bad, broken, slow, live] = await Promise.all([
       join(s.port, 'Unknown1', { online: true }), join(s.port, 'BadJson1', { online: true }), join(s.port, 'Broken1', { online: true }),
       join(s.port, 'Slow1', { online: true }), sleep(300).then(() => status(s.port))
@@ -77,8 +77,8 @@ const tests = {
     assert.match(reason(broken), /authservers_down/)
     assert.match(reason(slow), /authservers_down/)
     assert.equal(live.version.protocol, 779)
-    // The lookup's child process holds its own connection and none of the players'.
-    assert.deepEqual(await inherited, [1])
+    // The lookup's child process holds none of the players' connections.
+    assert.deepEqual(await inherited, [0])
     f.close()
     const down = await join(s.port, 'Good2', { online: true })
     assert.match(reason(down), /authservers_down/)
@@ -198,13 +198,16 @@ function authDigest (k) {
 
 const frame = (id, w) => { const v = n => { const x = new Writer(); x.varint(n); return x.bytes() }; const b = Buffer.concat([v(id), w.bytes()]); return Buffer.concat([v(b.length), b]) }
 
-/** How many sockets each curl started by `pid` has open. */
-function curlSockets (pid) {
+/** How many connections on the server's own port each curl started by `s` has open. */
+function curlSockets (s) {
+  const port = ':' + s.port.toString(16).toUpperCase().padStart(4, '0'); const own = new Set()
+  for (const f of ['tcp', 'tcp6']) for (const line of fs.readFileSync('/proc/net/' + f, 'utf8').trim().split('\n').slice(1)) { const c = line.trim().split(/\s+/); if (c[1].endsWith(port)) own.add(`socket:[${c[9]}]`) }
+  assert.ok(own.size > 3, 'the listener and the players')
   const out = []
   for (const p of fs.readdirSync('/proc').filter(x => /^\d+$/.test(x))) {
     try {
-      if (!new RegExp(`^${p} \\(curl\\) \\S+ ${pid} `).test(fs.readFileSync(`/proc/${p}/stat`, 'utf8'))) continue
-      out.push(fs.readdirSync(`/proc/${p}/fd`).filter(f => { try { return fs.readlinkSync(`/proc/${p}/fd/${f}`).startsWith('socket:') } catch { return false } }).length)
+      if (!new RegExp(`^${p} \\(curl\\) \\S+ ${s.pid} `).test(fs.readFileSync(`/proc/${p}/stat`, 'utf8'))) continue
+      out.push(fs.readdirSync(`/proc/${p}/fd`).filter(f => { try { return own.has(fs.readlinkSync(`/proc/${p}/fd/${f}`)) } catch { return false } }).length)
     } catch {}
   }
   return out

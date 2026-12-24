@@ -43,6 +43,7 @@ public final class Uses {
         GROUPS.put("wearing", Hands::wearing);
         GROUPS.put("fishing", Flights::fishing);
         GROUPS.put("rockets", Flights::rockets);
+        GROUPS.put("barding", Hands::barding);
     }
 
     public static void main(String[] a) throws Exception {

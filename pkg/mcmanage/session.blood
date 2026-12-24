@@ -1,0 +1,354 @@
+// One client's connection as bytes: the HTTP request that opens it, with vanilla's check of the secret, and then the
+// WebSocket. It does what the handlers of `ManagementServer.start` do together, most of which are Netty's (4.2.19):
+// `HttpServerCodec`, `AuthenticationHandler`, `HttpObjectAggregator`, `WebSocketServerProtocolHandler`,
+// `HandshakeTimeoutHandler`, `WebSocketFrameAggregator`. Nothing here touches a socket or a clock.
+namespace mcmanage
+
+const HANDSHAKE_MS: u64 = 10_000
+/// The longest message, frame and request body.
+pub const MOST_BYTES: u64 = 65_536
+const MOST_WAITING: u64 = 128
+
+/// Who gets in.
+pub struct Door {
+    secret: Vec<u8>
+    origins: Vec<str>
+}
+
+/// `secret` is `management-server-secret`, `origins` is `management-server-allowed-origins`: vanilla splits it at the
+/// commas and takes blanks for a part of the name.
+pub fn Door.new(secret: str, origins: str) -> Door {
+    let all: Vec<str> = []
+    for o in origins.split(",") { all.push(o.clone()) }
+    Door { secret: std.bytes.of_str(secret), origins: all }
+}
+
+/// What to do for a client next.
+pub enum Heard {
+    /// Nothing until more bytes come.
+    Nothing
+    /// A message for `Desk.read`. Hand its answer to `Session.say` before asking on.
+    Message(Vec<u8>)
+    Log(mcanvil.LogLine)
+}
+
+/// A connection.
+pub struct Session {
+    id: u64
+    peer: str
+    began_ms: u64
+    rx: std.bytes.Bytes
+    at: u64
+    /// What is to be sent.
+    pub out: std.bytes.Bytes
+    logs: Vec<mcanvil.LogLine>
+    // What is logged after the end.
+    late: Vec<mcanvil.LogLine>
+    // There is no more to send or to read once `out` is sent.
+    closed: bool
+    // Vanilla's handler for the handshake has done its work, well or not: requests after it lead nowhere.
+    refused: bool
+    // The handshake went well but the client was gone.
+    over: bool
+    requests: Requests
+    // Whether the requests not answered yet were HEAD, whose answers have no body.
+    waiting: Vec<bool>
+    // The secret came as a WebSocket protocol, as browsers must send it.
+    by_protocol: bool
+    current: Option<Head>
+    body: Vec<u8>
+    body_len: u64
+    // In how many pieces it came, for a word of Java's.
+    pieces: u64
+    aggregating: bool
+    // The aggregator says nothing about a message cut short, as it gave one up before.
+    given_up: bool
+    // Whether the handshake is done, and from then on the frames.
+    shaken: bool
+    frames: Frames
+}
+
+/// A new client. `id` counts them from 1 on; `peer` is their address as `client_name` writes it.
+pub fn Session.new(id: u64, peer: str, now_ms: u64) -> Session {
+    let s = Session {
+        id, peer: peer.clone(), began_ms: now_ms, rx: std.bytes.Bytes.new(), at: 0, out: std.bytes.Bytes.new(), logs: [], late: [], closed: false, refused: false, over: false,
+        requests: Requests.new(), waiting: [], by_protocol: false, current: .None, body: [], body_len: 0, pieces: 0, aggregating: false, given_up: false, shaken: false, frames: Frames.new(false),
+    }
+    s.logs.push(line(.Info, "RPC Connection #$id: Management connection opened for $peer"))
+    s
+}
+
+/// An address as Java writes a socket's: `ip` is what `getHostAddress` gives.
+pub fn client_name(ip: str, port: u16) -> str { if ip.contains(":") { "/[$ip]:$port" } else { "/$ip:$port" } }
+
+/// The number of the connection, for `Management.run`.
+pub fn Session.id(s: Session) -> u64 { s.id }
+
+/// Whether the connection is to be closed once `out` is sent and `next` has nothing more.
+pub fn Session.closed(s: Session) -> bool { s.closed }
+
+/// Whether the client is through the handshake: only then it gets notifications.
+pub fn Session.ready(s: Session) -> bool { s.shaken && !s.closed }
+
+/// Bytes the client sent. Call `next` until it has nothing before giving it more.
+pub fn Session.feed(mut s: Session, data: [u8]) { if !s.closed { s.rx.push_bytes(data) } }
+
+/// Drops a client that hasn't finished the handshake in ten seconds.
+pub fn Session.expire(mut s: Session, now_ms: u64) { if !s.shaken && now_ms >= s.began_ms + HANDSHAKE_MS { s.closed = true } }
+
+/// When `expire` has something to do, if ever.
+pub fn Session.deadline(s: Session) -> Option<u64> { if !s.shaken && !s.closed { .Some(s.began_ms + HANDSHAKE_MS) } else { .None } }
+
+/// Sends a message, an answer or a notification. Without a handshake, or once closed, it goes nowhere, as in vanilla.
+pub fn Session.say(mut s: Session, text: str) {
+    if s.closed || !s.shaken || s.frames.close_sent { return }
+    s.frames.write(mut s.out, 1, std.bytes.of_str(mctext.to_utf8(text)))
+}
+
+/// Ends the connection as vanilla does after an exception, for `Reply.close`.
+pub fn Session.hang_up(mut s: Session) {
+    if s.closed { return }
+    if s.shaken { s.frames.bye(mut s.out) }
+    s.closed = true
+}
+
+/// The next thing to do for this client.
+pub fn Session.next(mut s: Session, door: Door) -> Heard {
+    // The bytes are out of the session while they are read, as reading them changes it.
+    let rx = std.mem.replace(mut s.rx, std.bytes.Bytes.new())
+    let heard = s.read(door, rx.view_of())
+    if heard is .Nothing {
+        if s.at >= rx.len() || s.closed { rx.clear() } else { rx.consume(s.at) }
+        s.at = 0
+    }
+    s.rx = rx
+    heard
+}
+
+fn Session.read(mut s: Session, door: Door, data: [u8]) -> Heard {
+    loop {
+        if !s.logs.is_empty() { return .Log(s.logs.remove(0) catch { _ => return .Nothing }) }
+        if s.shaken {
+            match s.frames.next(data, mut s.at, mut s.out, mut s.closed) {
+                .Nothing => return .Nothing,
+                .Again => {},
+                .Thrown(why) => {
+                    if s.frames.stops == 2 {
+                        s.frames.deaf = true
+                        s.late.push(line(.Warn, thrown_text(why)))
+                    } else { s.thrown(why) }
+                },
+                .Message(m) => return .Message(m),
+            }
+            continue
+        }
+        match s.requests.next(data, mut s.at) {
+            .None => return .Nothing,
+            .Some(.Head(h)) => {
+                s.head(door, h)
+                // What came with the request that opened the WebSocket is lost.
+                if s.shaken { s.at = data.len() }
+            },
+            .Some(.Body { at, len }) => s.body(data[at..at + len]),
+            .Some(.End) => {
+                if std.mem.replace(mut s.current, Option.None) is .Some(h) { s.full(h) }
+                if s.shaken { s.at = data.len() }
+            },
+        }
+    }
+}
+
+/// The connection is over, by the client or because it was closed. What there is to log; nothing else may be called after.
+pub fn Session.end(mut s: Session, door: Door) -> Vec<mcanvil.LogLine> {
+    s.closed = true
+    if s.shaken { if s.frames.cut_short() { s.thrown(CUT_SHORT) } }
+    else {
+        if s.requests.cut_short() is .Some(h) { s.head(door, h) }
+        if !s.over && s.aggregating && !s.given_up { s.thrown(CUT_SHORT) }
+    }
+    s.logs.push(line(.Info, "RPC Connection #${s.id}: Management connection closed for ${s.peer}"))
+    for l in s.late { s.logs.push(l.clone()) }
+    std.mem.replace(mut s.logs, [])
+}
+
+const CUT_SHORT: str = "io.netty.handler.codec.PrematureChannelClosureException: Channel closed while still aggregating message"
+
+fn thrown_text(why: str) -> str {
+    "An exceptionCaught() event was fired, and it reached at the tail of the pipeline. It usually means the last handler in the pipeline did not handle the exception.\n$why"
+}
+
+fn Session.thrown(mut s: Session, why: str) { s.logs.push(line(.Warn, thrown_text(why))) }
+
+// ---- requests ----
+
+// Whether they get in by the secret as a protocol, or why they don't get in.
+fn Door.check(d: Door, h: Head) -> Result<bool, str> {
+    let bearer = b"Bearer "
+    if h.get("authorization") is .Some(v) {
+        if std.bytes.starts_with(v, bearer) { return if d.fits(trimmed(v[7..])) { .Ok(false) } else { .Err("Invalid API key") } }
+    }
+    if h.get("sec-websocket-protocol") is .Some(v) {
+        if std.bytes.starts_with(v, b"minecraft-v1,") {
+            if !d.welcomes(h) { return .Err("Origin Not Allowed") }
+            return if d.fits(trimmed(v[13..])) { .Ok(true) } else { .Err("Invalid API key") }
+        }
+    }
+    .Err("Missing API key")
+}
+
+fn Door.fits(d: Door, key: [u8]) -> bool { !key.is_empty() && std.crypto.ct_eq(key, d.secret) }
+
+fn Door.welcomes(d: Door, h: Head) -> bool {
+    let .Some(v) = h.get("origin") else { return false }
+    if v.is_empty() { return false }
+    let name = ""
+    for b in v { name.push_scalar(b.to_u32()) }
+    for o in d.origins { if o == name { return true } }
+    false
+}
+
+// An answer. The status line and headers come whole, with the empty line.
+fn Session.respond(mut s: Session, head: str, body: str) {
+    let bare = if s.waiting.is_empty() { false } else { s.waiting.remove(0) catch { _ => false } }
+    if s.closed { return }
+    s.out.push_str(head)
+    if !bare { s.out.push_str(body) }
+}
+
+fn Session.head(mut s: Session, door: Door, move h: Head) {
+    if s.waiting.len() >= MOST_WAITING {
+        s.thrown("io.netty.handler.codec.DecoderException: java.lang.IllegalStateException: maxPipelineDepth exceeded: $MOST_WAITING")
+        s.closed = true
+        s.requests.state = .Broken
+        return
+    }
+    if s.over { return }
+    s.waiting.push(h.method == "HEAD")
+    match door.check(h) {
+        .Err(why) => {
+            let body = "{\"error\":\"Unauthorized\",\"message\":\"$why\"}"
+            s.respond("HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n", body)
+            s.closed = true
+            return
+        },
+        .Ok(so) => s.by_protocol = s.by_protocol || so,
+    }
+    s.aggregating = true
+    let too_long = h.length() > MOST_BYTES.to_i64()
+    let expects = if h.major > 1 || (h.major == 1 && h.minor >= 1) { h.get("expect") is .Some(_) } else { false }
+    if expects {
+        let known = if h.get("expect") is .Some(v) { is_word(v, "100-continue") } else { false }
+        h.drop("expect")
+        if s.closed { s.thrown(LOST) }
+        if !known || too_long {
+            s.respond("HTTP/1.1 ${if known { "413 Request Entity Too Large" } else { "417 Expectation Failed" }}\r\ncontent-length: 0\r\n\r\n", "")
+            // What follows is taken for another request.
+            if s.requests.state != .Broken { s.requests.reset() }
+            return
+        }
+        if !s.closed { s.out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    } else if too_long {
+        s.given_up = true
+        s.too_long(h.keeps_alive())
+        return
+    }
+    if h.broken {
+        s.body.clear()
+        s.full(h)
+        return
+    }
+    s.body.clear()
+    s.body_len = 0
+    s.pieces = 0
+    s.current = .Some(h)
+}
+
+const LOST: str = "io.netty.channel.StacklessClosedChannelException"
+
+fn Session.too_long(mut s: Session, stays: bool) {
+    s.respond("HTTP/1.1 413 Request Entity Too Large\r\ncontent-length: 0\r\n${if stays { "" } else { "connection: close\r\n" }}\r\n", "")
+    if !stays { s.closed = true }
+}
+
+fn Session.body(mut s: Session, bytes: [u8]) {
+    if s.current is .None { return }
+    s.body_len += bytes.len()
+    s.pieces += 1
+    if s.body_len > MOST_BYTES {
+        s.current = .None
+        s.given_up = true
+        s.too_long(false)
+        return
+    }
+    // The oldest protocol has something to say in its first eight bytes.
+    for b in bytes {
+        if s.body.len() >= 8 { break }
+        s.body.push(b)
+    }
+}
+
+// A whole request.
+fn Session.full(mut s: Session, move h: Head) {
+    s.aggregating = false
+    h.tidy()
+    if s.refused || !std.bytes.eq(h.path, b"/") { return }
+    let version = match h.get("sec-websocket-version") { .None => "", .Some(v) => std.text.from_utf8_lossy(v) }
+    let old = !h.has("sec-websocket-version")
+    if !old && version != "13" && version != "8" && version != "7" {
+        s.respond("HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\ncontent-length: 0\r\n\r\n", "")
+        return
+    }
+    let protocol = if s.by_protocol { "sec-websocket-protocol: minecraft-v1\r\n" } else { "" }
+    match if old { old_greeting(h, s.body, s.pieces, protocol) } else { greeting(h, protocol) } {
+        .Err(.Refused(why)) => {
+            s.refused = true
+            s.respond("HTTP/1.1 400 Bad Request\r\n\r\n", why)
+            s.closed = true
+        },
+        .Err(.Thrown(why)) => {
+            s.refused = true
+            s.thrown(why)
+            s.closed = true
+        },
+        .Ok(bytes) => {
+            if s.closed {
+                s.thrown(LOST)
+                s.over = true
+                return
+            }
+            s.frames = Frames.new(old)
+            s.shaken = true
+            s.out.push_bytes(bytes)
+        },
+    }
+}
+
+// What aggregating a request does to its headers. It shows in one refusal, which names them.
+fn Head.tidy(mut h: Head) {
+    if h.has("transfer-encoding") {
+        let others: Vec<Vec<u8>> = []
+        for x in h.headers { if std.text.eq_ignore_ascii_case(x.name, "transfer-encoding") && !is_word(x.value, "chunked") { others.push(x.value.clone()) } }
+        h.drop("transfer-encoding")
+        for v in others { h.headers.push(Header { name: "transfer-encoding", value: v.clone() }) }
+    }
+    if !h.has("content-length") { h.headers.push(Header { name: "content-length", value: [] }) }
+}
+
+enum NoGreeting {
+    Refused(str)
+    Thrown(str)
+}
+
+const SWITCHING: str = "\r\nupgrade: websocket\r\nconnection: upgrade\r\n"
+
+fn greeting(h: Head, protocol: str) -> Result<Vec<u8>, NoGreeting> {
+    if h.method != "GET" { return .Err(.Refused("Invalid WebSocket handshake method: ${h.method}")) }
+    if !h.lists("connection", "upgrade") { return .Err(.Refused("not a WebSocket request: a |Connection| header must include a token 'Upgrade'")) }
+    if !h.whole("upgrade", "websocket") { return .Err(.Refused("not a WebSocket request: an |Upgrade| header must containing the value 'websocket'")) }
+    let .Some(key) = h.get("sec-websocket-key") else { return .Err(.Refused("not a WebSocket request: missing key")) }
+    let hash = std.crypto.Sha1.new()
+    for b in key { hash.update([if b > 127 { '?' } else { b }]) }
+    hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let accept = std.enc.base64_str(hash.finish(), .Standard)
+    .Ok(std.bytes.of_str("HTTP/1.1 101 Switching Protocols${SWITCHING}sec-websocket-accept: $accept\r\n$protocol\r\n"))
+}

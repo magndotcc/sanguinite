@@ -25,6 +25,17 @@ on any FAIL. `load.mjs` refuses every host that is not loopback (`127.0.0.0/8`, 
 `chunk_sections`, `keep_alive`, `movement`, `two_clients`, `chat`, `chat_rules`, `command_help`, `dig_block`,
 `place_block`, `creative_slot`, `time_updates`, `respawn`, `malformed_input`.
 
+## Two clients and the blocks between them
+
+```
+node tools/bot/world.mjs --port N [--only chest_shared,hopper_line] [--off]
+```
+
+`world.mjs` needs a server with `gamemode=creative` in server.properties. Two players join, build in the air above the spawn, each
+scenario at its own height, and check what the *other* one is told: `chest_shared`, `sign_edited`, `furnace_smelts`, `hopper_line`,
+`piston_door`, `tree_grows`, `tnt_explodes`, `item_dropped`. With `--off` the packets that tell of the feature are thrown away on
+their way in, and each scenario must then fail: one that passes checks nothing. All of them take about a minute.
+
 ## Server assumptions
 
 - Target is vanilla-compatible 26.4.1 (protocol 779).

@@ -229,4 +229,24 @@ add("dimension: one more", { "a/a/dimension/good.json": { type: "overworld", gen
   "a/a/dimension_type/t.json": { has_skylight: true, has_ceiling: false, has_ender_dragon_fight: false, coordinate_scale: 1, min_y: 0, height: 256, logical_height: 256, infiniburn: "#minecraft:infiniburn_overworld", ambient_light: 0, monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0 } }, {});
 add("dimension: broken", { "a/a/dimension/bad.json": { type: "a:none", generator }, "a/a/dimension/worse.json": { type: "overworld" }, "a/a/dimension/text.json": "{\"a\"", "a/a/dimension/good.json": { type: "overworld", generator } });
 add("dimension: broken only at /reload", {}, { "a/a/dimension/bad.json": { type: "a:none" } });
+// Dialogs that texts name: those of the packs, and some nobody has.
+const opens = (dialog, text = "t") => ({ text, click_event: { action: "show_dialog", dialog } });
+const shows = (components) => ({ text: "t", hover_event: { action: "show_item", id: "stone", components } });
+const told = (title) => ({ criteria: { a: { trigger: "impossible" } }, display: { title, description: "d", icon: { id: "stone" }, background: "a:b" } });
+const song = (description) => ({ sound_event: "entity.pig.ambient", description, length_in_seconds: 1, comparator_output: 1 });
+const list = { type: "dialog_list", title: "l", dialogs: "#a:t" };
+const ours = { "a/a/dialog/d.json": kinds.dialog.good, "a/a/tags/dialog/t.json": { values: ["a:d"] } };
+add("dialogs in texts: the pack's own", { ...ours, "a/a/dialog/title.json": { type: "notice", title: opens("a:d") }, "a/a/jukebox_song/s.json": song(opens(list)),
+  "a/a/advancement/a.json": told(opens("a:d")), "a/a/advancement/b.json": told(shows({ custom_name: opens(list) })) }, {});
+add("dialogs in texts: lost", { ...ours, "a/a/dialog/title.json": { type: "notice", title: opens("a:none") }, "a/a/jukebox_song/s.json": song(opens({ ...list, dialogs: "#a:none" })) });
+add("dialogs in texts: lost in a hovered item", { "a/a/jukebox_song/s.json": song(shows({ lore: [opens("a:deep")], custom_name: opens("a:none") })) });
+add("dialogs in texts: named where nothing reads them", { "a/a/jukebox_song/s.json": song({ text: "t", click_event: { action: "change_page", page: 1, dialog: "a:none" } }),
+  "a/a/dialog/d.json": { type: "server_links", title: opens({ type: "server_links", title: "t", dialogs: ["a:none"] }) } });
+add("dialogs in texts: lost in what is read later", { ...ours, "a/a/advancement/a.json": told(opens("a:none")), "a/a/advancement/b.json": told(shows({ custom_name: opens("#a:t") })),
+  "a/a/item_modifier/m.json": { type: "set_name", name: opens("a:none"), target: "item_name" }, "a/a/recipe/r.json": { type: "crafting_shapeless", ingredients: ["dirt"], result: { id: "stone", components: { custom_name: opens("a:none") } } } });
+add("dialogs in texts: lost after /reload", { ...ours }, { "a/a/advancement/a.json": told(opens("a:d")), "a/a/item_modifier/m.json": { type: "set_name", name: opens("a:none") } });
+const arrays = [
+  "loot give @a loot {type:chest,pools:[I;1,2]}", "loot give @a loot {type:chest,pools:[{rolls:1,entries:[B;]}]}", "loot give @a loot {pools:[{rolls:[L;1L],entries:[{type:item,name:stone}]}]}",
+  "execute if predicate [I;1] run say a", "dialog show @a {type:notice,title:[I;1]}", "dialog show @a {type:notice,title:t,body:[B;1b]}", "dialog show @a {type:notice,title:{text:a,click_event:{action:show_dialog,dialog:\"a:none\"}}}" ];
+add("typed arrays in functions", Object.fromEntries(arrays.map((c, i) => [`a/a/function/f${i}.mcfunction`, c])));
 console.log(JSON.stringify(cases, null, 1));

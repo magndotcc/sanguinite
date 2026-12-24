@@ -318,8 +318,10 @@ public final class Rig {
                     food.setFoodLevel(n(p[0])); food.setSaturation((float) num(p[1])); food.addExhaustion((float) num(p[2]));
                 }
                 case "goals" -> { if (v.equals("none")) ((Mob) e).removeFreeWill(); }
+                case "block" -> RigLevel.put(net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", e, BuiltInRegistries.BLOCK.getValue(Identifier.parse(v)).defaultBlockState());
                 case "set" -> { String[] p = v.split(","); field(e, p[0], p[1]); }
                 case "ride" -> e.startRiding(ent(v), true, false);
+                case "off" -> e.stopRiding();
                 case "finalize" -> ((Mob) e).finalizeSpawn(level, level.getCurrentDifficultyAt(e.blockPosition()), EntitySpawnReason.NATURAL, null);
                 case "fox" -> {
                     var f = net.minecraft.world.entity.animal.fox.Fox.class;

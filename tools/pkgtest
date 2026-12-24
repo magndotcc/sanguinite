@@ -32,6 +32,7 @@ done
 # Name the members exactly: copies left by an earlier run must not be loaded.
 members=""; for p in $seen; do members="$members\"pkg/$p\", "; done
 printf 'Workspace {\n    members: [%s]\n    toolchain: "0.0.19"\n}\n' "${members%, }" > "$ws/workspace.blood"
+"$root/tools/locked" "$ws" $seen
 
 # Tests always get the recorded data, or they would skip themselves and still pass. An empty value turns it off.
 all_fixtures=$HOME/.cache/bmc-ref/fixtures
@@ -62,7 +63,7 @@ hosts=$HOME/.cache/bmc-ws/hosts
 use_host() { # NAME ADDRESS USER ALIAS KIND: sets host, addr, ssh_cmd, kind
   host=$1; kind=$5; addr=$2
   if [ "$2" = "@$1" ]; then addr=$(tailscale ip -4 "$1" 2>/dev/null | head -1); [ -n "$addr" ] || return 1; fi
-  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=4 -o HostKeyAlias=$4 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ControlPath=none"
+  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=15 -o HostKeyAlias=$4 -o ServerAliveInterval=5 -o ServerAliveCountMax=6 -o ControlPath=none"
   case "$kind $4" in
     "vm vm-"*) ssh_cmd="$ssh_cmd -i $HOME/.config/vm/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/vm/known_hosts";;
     vm*) ssh_cmd="$ssh_cmd -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes";;
@@ -82,11 +83,9 @@ pick_host() {
     # Set aside for measurements (named) or for tools/build (build): used only when BMC_HOST names it.
     if [ -n "$h_only" ] && [ "${BMC_HOST:-auto}" != "$h_name" ]; then continue; fi
     if [ "$h_kind" = vm ] && [ $novm = 1 ]; then continue; fi
-    down=$HOME/.cache/bmc-ws/.down-$h_name
-    [ "${BMC_HOST:-auto}" = "$h_name" ] || [ -z "$(find "$down" -mmin -2 2>/dev/null)" ] || continue
     if ! use_host "$h_name" "$h_addr" "$h_user" "$h_alias" "$h_kind" ||
-       ! timeout 8 $ssh_cmd -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' > "$ws/.busy" 2>/dev/null; then
-      touch "$down"; continue
+       ! timeout 25 $ssh_cmd -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' > "$ws/.busy" 2>/dev/null; then
+      continue
     fi
     busy=$(cat "$ws/.busy")
     score=$(echo "$busy" | awk -v w="$([ "$h_name" = "$last" ] && echo 30 || echo 0)" '{ printf "%d", 100 * $1 / $2 - w + r + ($3 < 4000 ? 1000 : 0) + ($4 < 1500 ? 2000 : 0) }' r="$((RANDOM % 25))")
@@ -102,6 +101,7 @@ remote() {
   prepare="mkdir -p '$ws' '$HOME/.cache/bmc-ref/fixtures' && touch '$ws/.used' || exit 1"
   # The rented machines have small disks: old build caches go when under 4 GB are left.
   # Few connections: each costs a second or two to open.
+  cp "$root/tools/slot" "$ws/.slot"; cp "$root/tools/locked" "$ws/.locked"
   rsync -az --delete --exclude .blood --exclude .host --exclude .busy --exclude .tmp --exclude .used -e "$copy_cmd" "$ws/" "$addr:$ws/" || return 1
   # Test data: recorded answers and fixtures live at the same paths on every machine.
   # Of the fixtures only this package's, its dependencies' and those its source names are sent.
@@ -129,27 +129,39 @@ remote() {
     fi
   fi
   own_fixtures=$BMC_FIXTURES; [ "${own_fixtures%/}" != "$all_fixtures" ] || own_fixtures=""
-  data=()
+  # Paths from the home folder on: on some machines that folder, or one in it, is a link (-K follows those).
+  data=(); far=()
   for d in $fix ${BMC_GOLDENS:-} $own_fixtures ${MCCOMMAND_CONFORMANCE_DIR:-}; do
-    [ ! -d "$d" ] || data+=("$(realpath -s "$d")/")
+    [ -d "$d" ] || continue
+    d=$(realpath -s "$d"); case "$d/" in "$HOME"/*) data+=("$HOME/./${d#"$HOME"/}/");; *) far+=("$d/");; esac
   done
-  [ ${#data[@]} = 0 ] || rsync -aR --no-implied-dirs $skip -e "$copy_cmd" "${data[@]}" "$addr:/" || return 1
+  [ ${#data[@]} = 0 ] || rsync -aRK --no-implied-dirs $skip -e "$copy_cmd" "${data[@]}" "$addr:$HOME/" || return 1
+  [ ${#far[@]} = 0 ] || rsync -aRK --no-implied-dirs $skip -e "$copy_cmd" "${far[@]}" "$addr:/" || return 1
   echo "$host" > "$ws/.host"
 }
-if remote; then
+# This machine is small and everybody's agents run on it: tests come here only when BMC_HOST=local asks for it,
+# or when no other machine is listed.
+reached=0
+if [ "${BMC_HOST:-auto}" != local ] && [ -f "$hosts" ]; then
+  for try in 1 2 3; do
+    if remote; then reached=1; break; fi
+    echo "(could not reach the test machine, attempt $try of 3)" >&2; sleep $((try * 4))
+  done
+  [ $reached = 1 ] || { echo "pkgtest: the test machine cannot be reached; nothing was tested. Try again in a minute." >&2; exit 3; }
+fi
+if [ $reached = 1 ]; then
   vars=""
   for v in $(env | sed -n 's/^\(\(BMC\|MC[A-Z]*\|BLOOD\)_[A-Z_]*\)=.*/\1/p'); do
     [ "$v" = BLOOD_JOBS ] || vars="$vars export $v=$(printf %q "${!v}");"
   done
   echo "(on $host)" >&2
-  rc=0; $ssh_cmd -n "$addr" "$vars export HOME='$HOME' BLOOD_JOBS=4 TMPDIR='$ws/.tmp'; mkdir -p '$ws/.tmp'; export PATH=\$HOME/.blood/lld:\$HOME/.blood/bin:\$PATH; cd '$ws' && nice -n 19 bash -c $(printf %q "$cmd")" || rc=$?
+  rc=0; $ssh_cmd -n "$addr" "$vars export HOME='$HOME' BLOOD_JOBS=3 TMPDIR='$ws/.tmp'; mkdir -p '$ws/.tmp'; export PATH=\$HOME/.blood/lld:\$HOME/.blood/bin:\$PATH; cd '$ws' && bash .locked --there && SLOT_OWNER=\$PPID nice -n 19 bash .slot bash -c $(printf %q "$cmd")" || rc=$?
   if [ $rc = 255 ] && [ -z "${BMC_RETRY:-}" ]; then # ssh itself failed, not the tests
-    echo "(lost $host, trying again)" >&2; touch "$HOME/.cache/bmc-ws/.down-$host"
+    echo "(lost $host, trying again)" >&2
     BMC_RETRY=1 exec "$root/tools/pkgtest" "${args_given[@]}"
   fi
   case "$cmd" in *.checked*) ! $ssh_cmd -n "$addr" "test -f '$ws/.checked'" || keep;; esac
   exit $rc
 fi
-if [ "${BMC_HOST:-auto}" != auto ] && [ "$BMC_HOST" != local ]; then echo "pkgtest: cannot use $BMC_HOST" >&2; exit 3; fi
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS="${BLOOD_JOBS:-2}"
 cd "$ws"; rc=0; bash -c "$cmd" || rc=$?; [ ! -f .checked ] || keep; exit $rc

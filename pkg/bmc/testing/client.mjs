@@ -8,8 +8,8 @@ import { sleep } from './server.mjs'
 
 export const bots = []
 
-/** Connects and logs in; resolves in play state or once the server ended it. */
-export async function join (port, name, { online = false, protocol = P.PROTOCOL, intent = 2, host = '127.0.0.1', until = b => b.state === 'play' } = {}) {
+/** Connects and logs in; resolves in the world or once the server ended it. */
+export async function join (port, name, { online = false, protocol = P.PROTOCOL, intent = 2, host = '127.0.0.1', until = b => b.state === 'play' && b.packets.some(p => p.name === 'login') } = {}) {
   const b = new Bot({ host, port, name, autoEncrypt: online })
   bots.push(b)
   await b.conn.connect()
@@ -23,7 +23,7 @@ export async function join (port, name, { online = false, protocol = P.PROTOCOL,
 }
 export async function until_ (f, ms, what = f.toString()) {
   const end = Date.now() + ms
-  while (!f()) { if (Date.now() > end) throw new Error('timed out waiting for ' + what); await sleep(5) }
+  while (!await f()) { if (Date.now() > end) throw new Error('timed out waiting for ' + what); await sleep(5) }
 }
 export const reason = b => JSON.stringify(b.loginDisconnect ?? b.disconnectReason ?? null)
 

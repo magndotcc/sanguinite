@@ -12,11 +12,16 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const BASE = process.env.BMC_SCRATCH || path.join(os.homedir(), '.cache/bmc-ws/e2e')
 export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-export function freePort () {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })
-    s.on('error', reject)
-  })
+const given = new Set()
+/** A port nobody has: below those the system gives to outgoing connections, and never the same twice. */
+export async function freePort () {
+  for (;;) {
+    const port = 12000 + crypto.randomInt(14000)
+    if (given.has(port)) continue
+    given.add(port)
+    const free = await new Promise(resolve => { const s = net.createServer().once('error', () => resolve(false)).listen(port, () => s.close(() => resolve(true))) })
+    if (free) return port
+  }
 }
 
 export class Server {
@@ -26,10 +31,14 @@ export class Server {
   async start ({ props = {}, files = {}, args = [], keep = false } = {}) {
     if (!keep) fs.rmSync(this.dir, { recursive: true, force: true })
     fs.mkdirSync(this.dir, { recursive: true })
-    this.port = Number(props['server-port'] || await freePort())
+    // A folder used again keeps its settings, the port too.
+    const kept = path.join(this.dir, 'server.properties')
+    const old = keep && fs.existsSync(kept) && /^server-port=(\d+)/m.exec(fs.readFileSync(kept, 'utf8'))?.[1]
+    this.port = Number(old || props['server-port'] || await freePort())
     const all = { 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': 'minecraft:flat', ...props, 'server-port': this.port }
     if (!keep) fs.writeFileSync(path.join(this.dir, 'server.properties'), Object.entries(all).map(([k, v]) => `${k}=${v}\n`).join(''))
     for (const [k, v] of Object.entries(files)) fs.writeFileSync(path.join(this.dir, k), v)
+    this.log = ''; this.code = undefined; this.signal = undefined
     this.startedAt = performance.now()
     this.proc = spawn(process.env.BMC_BIN || path.join(ROOT, 'build/bmc'), args, { cwd: this.dir, env: { ...process.env, BMC_DATA: path.join(ROOT, 'build/bmc.dat') } })
     this.exited = new Promise(resolve => this.proc.on('exit', (code, signal) => { this.code = code; this.signal = signal; resolve({ code, signal }) }))

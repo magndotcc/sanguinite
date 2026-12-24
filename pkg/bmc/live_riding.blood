@@ -1,0 +1,200 @@
+// Players who ride: where their body goes, what their clients say about boats and mounts they steer
+// (`handleMoveVehicle`, `handlePaddleBoat`), and what they are told of getting on and off.
+namespace bmc
+
+/// `Relative.ROTATION`: the look a teleport brings is added to the client's own.
+const KEEP_LOOK: i32 = 24
+/// Ticks between two corrections of somebody who moves what another one steers.
+const CORRECTION_TICKS: i32 = 20
+
+/// The listener's memory of one player's vehicle.
+@derive(Copy)
+pub struct Ride {
+    /// What they sat on when it was last looked at: the seat itself.
+    seat: mcentity.Handle = mcentity.NO_HANDLE
+    /// `lastVehicle`: the lowest vehicle, when they steer it, and where it was when the tick began and after the last move that counted.
+    steered: mcentity.Handle = mcentity.NO_HANDLE
+    first: mcphys.Vec3 = NOWHERE_AT
+    last: mcphys.Vec3 = NOWHERE_AT
+    floating: bool = false
+    floated: i32 = 0
+    corrected_at: i32 = 0
+}
+
+const NOWHERE_AT: mcphys.Vec3 = mcphys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+fn spot_of(es: mcentity.Entities, i: u64) -> mcphys.Vec3 { mcphys.Vec3 { x: es.hot[i].x, y: es.hot[i].y, z: es.hot[i].z } }
+
+/// What a player sits on, in the level at hand.
+fn Game.seat_of(g: Game, p: u64) -> Option<u64> {
+    let .Some(i) = g.level.w.life.es.slot(g.players[p].body) else { return .None }
+    mcentity.vehicle_of(g.level.w.life.es, i)
+}
+
+/// `getRootVehicle`, when it is another entity, and whether this player steers it.
+fn Game.lowest_vehicle(g: Game, p: u64) -> Option<(u64, bool)> {
+    let .Some(i) = g.level.w.life.es.slot(g.players[p].body) else { return .None }
+    let v = mcentity.root_vehicle(g.level.w.life.es, i)
+    if v == i { return .None }
+    .Some((v, mcentity.controlling_player(g.level.w.life.es, v) == Option.Some(i)))
+}
+
+/// Where riders are is where their bodies were put. Called when the store is at home.
+fn Game.follow_seats(mut g: Game) {
+    for p in 0..g.players.len() {
+        if !g.players[p].is_in(g.dim) { continue }
+        let .Some(i) = g.level.w.life.es.slot(g.players[p].body) else { continue }
+        let seat = if g.seat_of(p) is .Some(v) { g.level.w.life.es.at(v) } else { mcentity.NO_HANDLE }
+        let was = g.players[p].ride.seat
+        if seat == mcentity.NO_HANDLE && was == mcentity.NO_HANDLE { continue }
+        g.players[p].at.x = g.level.w.life.es.hot[i].x
+        g.players[p].at.y = g.level.w.life.es.hot[i].y
+        g.players[p].at.z = g.level.w.life.es.hot[i].z
+        if seat == was { continue }
+        // `startRiding` and `removeVehicle` with the `dismountTo` after it: the client learns both at once.
+        g.players[p].ride.seat = seat
+        let at = g.players[p].at
+        g.players[p].teleport_as(at, (at.x, at.y, at.z, 0.0f32, 0.0f32), KEEP_LOOK)
+        for h in [was, seat] {
+            if h == mcentity.NO_HANDLE { continue }
+            if g.level.w.life.es.slot(h) is .Some(v) { g.players[p].send_riders(g.level.w.life.es, v) }
+        }
+        if seat == mcentity.NO_HANDLE { g.players[p].ride = Ride {} }
+    }
+}
+
+/// The vehicle's part of `ServerGamePacketListenerImpl.tickPlayer`: remembers where it is, and whether to kick for floating.
+fn Game.tick_ride(mut g: Game, p: u64) -> bool {
+    let .Some((v, steers)) = g.lowest_vehicle(p) else {
+        g.players[p].ride.steered = mcentity.NO_HANDLE
+        g.players[p].ride.floating = false
+        g.players[p].ride.floated = 0
+        return false
+    }
+    if !steers {
+        g.players[p].ride.steered = mcentity.NO_HANDLE
+        g.players[p].ride.floating = false
+        g.players[p].ride.floated = 0
+        return false
+    }
+    let at = spot_of(g.level.w.life.es, v)
+    g.players[p].ride.steered = g.level.w.life.es.at(v)
+    g.players[p].ride.first = at
+    g.players[p].ride.last = at
+    if !g.players[p].ride.floating {
+        g.players[p].ride.floated = 0
+        return false
+    }
+    g.players[p].ride.floated += 1
+    g.players[p].ride.floated > most_floating(mcentity.gravity_of(g.level.w.life.es, v))
+}
+
+fn Game.send_vehicle(mut g: Game, p: u64, v: u64) {
+    let h = g.level.w.life.es.hot[v]
+    g.players[p].out.begin(mcplay.ID_MOVE_VEHICLE)
+    mcplay.encode_move_vehicle(mut g.players[p].out.bytes, h.x, h.y, h.z, h.y_rot, h.x_rot)
+    g.players[p].out.finish()
+}
+
+fn is_number(v: f64) -> bool { v - v == 0.0 }
+
+/// `handleMoveVehicle`.
+pub fn Game.move_vehicle(mut g: Game, w: Wires, p: u64, m: mcproto.ServerboundMoveVehicle) needs { std.sys.Clock } {
+    // `containsInvalidValues`: places without end are cut to the world's.
+    if m.x.is_nan() || m.y.is_nan() || m.z.is_nan() || !is_number(m.y_rot.to_f64()) || !is_number(m.x_rot.to_f64()) {
+        g.drop_player(w, p, "multiplayer.disconnect.invalid_vehicle_movement")
+        return
+    }
+    let _ = g.visit(g.players[p].dim)
+    if g.players[p].motion.awaiting is .Some(_) || !g.players[p].is_loaded() || g.level.w.life.lent { return }
+    let .Some((v, steers)) = g.lowest_vehicle(p) else { return }
+    let to = mcphys.Vec3 { x: std.num.clamp(m.x, -3.0e7, 3.0e7), y: std.num.clamp(m.y, -2.0e7, 2.0e7), z: std.num.clamp(m.z, -3.0e7, 3.0e7) }
+    let name = g.players[p].profile.name.clone()
+    let at = spot_of(g.level.w.life.es, v)
+    if !steers {
+        let (dx, dy, dz) = (at.x - m.x, at.y - m.y, at.z - m.z)
+        let now = g.players[p].motion.ticks
+        if now - g.players[p].ride.corrected_at > CORRECTION_TICKS || dx * dx + dy * dy + dz * dz > 1.0 {
+            w.log_as("WARN", "${name} was expected to be controlling a vehicle but was not. Resetting vehicle position.")
+            g.send_vehicle(p, v)
+            g.players[p].ride.corrected_at = now
+        }
+        return
+    }
+    if g.level.w.life.es.at(v) != g.players[p].ride.steered { return }
+    let (yaw, pitch) = (wrap_degrees(m.y_rot), wrap_degrees(m.x_rot))
+    let first = g.players[p].ride.first
+    let (fx, fy, fz) = (to.x - first.x, to.y - first.y, to.z - first.z)
+    let h = g.level.w.life.es.hot[v]
+    // Farther than `FARTHEST_WAY` it would have to have been that fast: walking through every block of it would stop the server.
+    let far = fx.abs() > FARTHEST_WAY || fy.abs() > FARTHEST_WAY || fz.abs() > FARTHEST_WAY
+    if far || fx * fx + fy * fy + fz * fz - (h.vx * h.vx + h.vy * h.vy + h.vz * h.vz) > 100.0 {
+        w.log_as("WARN", "${name} moved a vehicle too quickly! ${fx},${fy},${fz}")
+        g.send_vehicle(p, v)
+        return
+    }
+    let last = g.players[p].ride.last
+    let up = to.y - last.y
+    let rested = h.vertical_below
+    let who = g.level.w.life.es.at(v)
+    let b = g.lend()
+    if mcentity.is_living(b.es, v) { if mcentity.on_climbable(b.es, g, v) { mcentity.reset_fall(mut b.es, v) } }
+    mcentity.move_entity(mut b.es, mut g, mut b.env, v, to.x - last.x, up, to.z - last.z)
+    if !b.es.is_alive(who) {
+        g.give_back(b)
+        return
+    }
+    let (wx, wz) = (to.x - b.es.hot[v].x, to.z - b.es.hot[v].z)
+    let wrong = wx * wx + wz * wz > WRONG_BY
+    if wrong { w.log_as("WARN", "${name} moved a vehicle wrongly! ${(wx * wx + wz * wz).sqrt()}") }
+    let there = b.es.hot[v].bb.moved(to.x - b.es.hot[v].x, to.y - b.es.hot[v].y, to.z - b.es.hot[v].z)
+    let blocked = wrong && mcentity.box_is_free(mut b.es, g, mut b.env, v, h.bb) || mcphys.meets_anything_new(g.level.w.states.shapes, g.level.w, there, h.bb, mcentity.mover_of(b.es, v), mut g.touch)
+    if blocked {
+        mcentity.move_to(mut b.es, v, at.x, at.y, at.z)
+        b.es.hot[v].y_rot = yaw
+        b.es.hot[v].x_rot = pitch
+        // `removeLatestMovementRecording`.
+        let _ = b.es.cold[v].steps.pop() ?? mcentity.Step { fx: 0.0, fy: 0.0, fz: 0.0, tx: 0.0, ty: 0.0, tz: 0.0, by_axis: false, ax: 0.0, az: 0.0 }
+        g.give_back(b)
+        g.send_vehicle(p, v)
+        return
+    }
+    mcentity.move_to(mut b.es, v, to.x, to.y, to.z)
+    b.es.hot[v].y_rot = yaw
+    b.es.hot[v].x_rot = pitch
+    let went = mcphys.Vec3 { x: to.x - at.x, y: to.y - at.y, z: to.z - at.z }
+    // `handlePlayerKnownMovement`.
+    if b.es.slot(g.players[p].body) is .Some(me) {
+        b.es.hot[me].known_x = went.x
+        b.es.hot[me].known_y = went.y
+        b.es.hot[me].known_z = went.z
+    }
+    b.es.hot[v].on_ground = m.on_ground
+    mcentity.find_support(mut b.es, g, mut b.env, v, m.on_ground, .Some((went.x, went.z)))
+    let on = mcentity.on_pos(b.es, g, v, 0.2f32)
+    let state = mcentity.World.state(g, on.0, on.1, on.2)
+    mcentity.fall_by(mut b.es, mut g, mut b.env, v, went.y, on, state)
+    if !b.es.is_alive(who) {
+        g.give_back(b)
+        return
+    }
+    // Its riders come along before anybody asks where they are.
+    for r in b.es.cold[v].passengers.clone() { if b.es.slot(r) is .Some(j) { mcentity.seat_rider(mut b.es, b.env, v, j) } }
+    g.give_back(b)
+    g.follow_seats()
+    g.count_way(p, went.x, went.y, went.z)
+    let .Some(k) = g.level.w.life.es.slot(who) else { return }
+    let e = g.level.w.life.es.hot[k]
+    let box = mcphys.Body.new(e.x, e.y, e.z, e.width, e.height, 0.0f32)
+    let flies = e.type_id == mcentity.TYPE_HAPPY_GHAST && !mcentity.is_baby(g.level.w.life.es, k)
+    g.players[p].ride.floating = up >= -0.03125 && !rested && !g.rules.allow_flight && !flies && !e.no_gravity && nothing_around(box, g.level.w)
+    g.players[p].ride.last = spot_of(g.level.w.life.es, k)
+}
+
+/// `handlePaddleBoat`.
+pub fn Game.paddle_boat(mut g: Game, p: u64, left: bool, right: bool) {
+    let _ = g.visit(g.players[p].dim)
+    let .Some(v) = g.seat_of(p) else { return }
+    if !mcentity.is_boat(g.level.w.life.es.hot[v].type_id) || mcentity.controlling_player(g.level.w.life.es, v) != g.level.w.life.es.slot(g.players[p].body) { return }
+    mcobject.set_paddles(mut g.level.w.life.es, v, left, right)
+}

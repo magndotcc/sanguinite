@@ -56,8 +56,11 @@ public final class Rig {
             Path in = Path.of(a[i]);
             Path to = Path.of(a[0], in.getFileName().toString().replace(".txt", ".trace"));
             int cases = 0;
-            try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(to))) {
-                out = w;
+            // With HEARD=1 the sounds and game events of every tick go to a file of their own beside the traces.
+            Path sounds = Path.of(a[0]).resolveSibling("heard").resolve(to.getFileName());
+            if (System.getenv("HEARD") != null) { Files.createDirectories(sounds.getParent()); FakeLevel.noted = new ArrayList<>(); }
+            try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(to)); PrintWriter h = FakeLevel.noted == null ? null : new PrintWriter(Files.newBufferedWriter(sounds))) {
+                out = w; ear = h;
                 for (String line : Files.readAllLines(in)) {
                     line = line.strip();
                     if (line.isEmpty() || line.startsWith("#")) continue;
@@ -79,7 +82,7 @@ public final class Rig {
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
         switch (w[0]) {
-            case "case" -> { level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); }
+            case "case" -> { level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
             case "fill" -> {
                 BlockState s = state(w[7]);
                 for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) level.put(x, y, z, s);
@@ -92,12 +95,16 @@ public final class Rig {
                         case "time" -> level.gameTime = n(kv[1]);
                         case "day" -> level.dayTime = n(kv[1]);
                         case "difficulty" -> level.difficulty = Difficulty.byId(n(kv[1]));
+                        case "raidless" -> { level.raidless = n(kv[1]) != 0; level.env = null; }
                         case "burn" -> { level.burn = n(kv[1]) != 0; level.env = null; }
                         case "rain" -> level.raining = n(kv[1]) != 0;
                         case "thunder" -> level.thunder = n(kv[1]) != 0;
                         case "light" -> level.blockLight = n(kv[1]);
+                        case "stats" -> level.stats = n(kv[1]) != 0;
                         case "sync" -> level.sync = n(kv[1]) != 0;
                         case "village" -> level.village = n(kv[1]);
+                        // Its middle and how wide it is.
+                        case "border" -> { String[] p = kv[1].split(","); level.border.setCenter(num(p[0]), num(p[1])); level.border.setSize(num(p[2])); }
                         case "home" -> { String[] p = kv[1].split(","); level.homes.add(new BlockPos(n(p[0]), n(p[1]), n(p[2]))); }
                         case "hive" -> { String[] p = kv[1].split(","); BlockPos at = new BlockPos(n(p[0]), n(p[1]), n(p[2])); level.hives.put(at, new RigLevel.Hive(level, at, n(p[3]))); }
                         case "bees" -> { level.bees = n(kv[1]) != 0; level.env = null; }
@@ -133,7 +140,26 @@ public final class Rig {
                 if (w.length > 5) raid.setRaidOmenLevel(n(w[5]));
                 out.println(line);
             }
-            // A player strikes every raider dead, or those of one type.
+            // A raider comes back from a save with its raid's number and wave, as `Raider.readAdditionalSaveData` does it.
+            case "rejoin" -> {
+                var r = (net.minecraft.world.entity.raid.Raider) ent(w[1]);
+                r.setWave(n(w[3]));
+                var raid = level.getRaids().get(n(w[2]));
+                r.setCurrentRaid(raid);
+                if (raid != null) {
+                    raid.addWaveMob(level, n(w[3]), r, false);
+                    if (r.isPatrolLeader()) raid.setLeader(n(w[3]), r);
+                }
+                out.println(line);
+            }
+            // It walks to the nearest of several blocks: `nearest E REACH X,Y,Z ...`.
+            case "nearest" -> {
+                var m = (Mob) ent(w[1]);
+                var all = new java.util.HashSet<BlockPos>();
+                for (int i = 3; i < w.length; i++) { var p = w[i].split(","); all.add(new BlockPos(n(p[0]), n(p[1]), n(p[2]))); }
+                m.getNavigation().moveTo(m.getNavigation().createPath(all, n(w[2])), 1.0);
+                out.println(line);
+            }
             // Lightning strikes them, all with one bolt.
             case "bolt" -> {
                 level.events.setLength(0);
@@ -141,6 +167,7 @@ public final class Rig {
                 for (int i = 1; i < w.length; i++) ent(w[i]).thunderHit(level, bolt);
                 out.println(line);
             }
+            // A player strikes every raider dead, or those of one type.
             case "slay" -> {
                 for (Entity e : new ArrayList<>(level.entities)) if (e instanceof net.minecraft.world.entity.raid.Raider && (w.length < 3 || e.getType() == BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(w[2]))))
                     e.hurtServer(level, new DamageSource(level.registryAccess().lookupOrThrow(Registries.DAMAGE_TYPE).getOrThrow(ResourceKey.create(Registries.DAMAGE_TYPE, Identifier.parse("player_attack"))), ent(w[1]), ent(w[1])), 1000f);
@@ -148,13 +175,14 @@ public final class Rig {
             }
             case "tick" -> {
                 out.println(line);
-                for (int i = 0; i < n(w[1]); i++) { level.events.setLength(0); watch(); level.tickAll(); ticks++; dump(); }
+                for (int i = 0; i < n(w[1]); i++) { level.events.setLength(0); if (ear != null) FakeLevel.noted.clear(); watch(); level.tickAll(); ticks++; dump(); }
             }
             // The same, and then every player's own tick (`ServerPlayer.tick` and `doTick`), which puts them back where they were.
             case "live" -> {
                 out.println(line);
                 for (int i = 0; i < n(w[1]); i++) {
                     level.events.setLength(0);
+                    if (ear != null) FakeLevel.noted.clear();
                     watch();
                     level.tickAll();
                     var all = level.entities.stream().filter(e -> e instanceof ServerPlayer).map(e -> (ServerPlayer) e).toList();
@@ -320,8 +348,14 @@ public final class Rig {
                 case "goals" -> { if (v.equals("none")) ((Mob) e).removeFreeWill(); }
                 case "block" -> RigLevel.put(net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", e, BuiltInRegistries.BLOCK.getValue(Identifier.parse(v)).defaultBlockState());
                 case "set" -> { String[] p = v.split(","); field(e, p[0], p[1]); }
+                // A shield stopped the blow of a ravager.
+                case "stun" -> { var m = e.getClass().getDeclaredMethod("blockedByItem", LivingEntity.class, DamageSource.class, float.class, boolean.class); m.setAccessible(true); m.invoke(e, ent(v), level.damageSources().mobAttack(l), 5f, true); }
+                case "ench" -> { String[] p = v.split(","); var it = l.getItemBySlot(EquipmentSlot.byName(p[0])); it.enchant(level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(ResourceKey.create(Registries.ENCHANTMENT, Identifier.parse(p[1]))), n(p[2])); }
                 case "ride" -> e.startRiding(ent(v), true, false);
                 case "off" -> e.stopRiding();
+                case "keep" -> ((Mob) e).setGuaranteedDrop(EquipmentSlot.byName(v));
+                case "land" -> e.causeFallDamage(num(v), 1.0f, level.damageSources().fall());
+                case "trap" -> { ((net.minecraft.world.entity.animal.equine.SkeletonHorse) e).setTrap(true); field(e, "trapTime", v); }
                 case "finalize" -> ((Mob) e).finalizeSpawn(level, level.getCurrentDifficultyAt(e.blockPosition()), EntitySpawnReason.NATURAL, null);
                 case "fox" -> {
                     var f = net.minecraft.world.entity.animal.fox.Fox.class;
@@ -407,7 +441,9 @@ public final class Rig {
         return ((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", random)).get();
     }
 
+    static PrintWriter ear;
     static void dump() {
+        if (ear != null) { ear.println("t"); for (String s : FakeLevel.noted) ear.println(s); FakeLevel.noted.clear(); }
         out.println("T " + Long.toHexString(seed(level.getRandom())));
         out.print(level.events);
         for (Entity e : level.entities) {

@@ -16,29 +16,35 @@ pub enum ChunkLoad {
 /// A chunk as its save says, not made ready yet.
 enum Got {
     Missing
-    /// Its generation would have to go on in a way ours can't. Nothing was done about it.
+    /// It would be made from scratch over its own blocks. Nothing was done about it.
     Stopped { chunk: Option<mcanvil.SavedChunk>, why: str }
     Found(mcanvil.SavedChunk)
     Damaged { why: str }
     Refused { why: str }
 }
 
-/// Loads a chunk. `d` and `tables` are the running game's.
+/// Loads a chunk. `d` and `tables` are the running game's. One that an upgrade left without its biomes is refused:
+/// `load_whole` loads that too.
 pub fn Store.load_chunk(s: Store, mut w: Worker, d: mcdata.Dataset, tables: mcworld.BlockTables, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> ChunkLoad needs { std.sys.Fs, std.sys.Clock } {
-    match move s.peek_chunk(dim, x, z) {
-        .Some(c) => return .Found(LoadedChunk.of(move c, d, tables, mut lines)),
-        .None => {},
-    }
-    match move s.levels[dim.to_u64()].recent.with({ mut r => r.take(x, z) }) {
-        .Some(c) => return .Found(LoadedChunk.of(move c, d, tables, mut lines)),
-        .None => {},
-    }
-    match move s.read_disk(mut w, dim, x, z, mut lines) {
+    match move s.load_saved(mut w, dim, x, z, mut lines) {
         .Missing => .Missing,
-        .Found(c) => .Found(LoadedChunk.of(move c, d, tables, mut lines)),
+        .Found(c) => if level_of(c.rest) == NEEDS_BIOMES { .Refused { why: "its biomes have to be made again, for which there is no generator" } } else { .Found(LoadedChunk.of(move c, d, tables, mut lines)) },
         .Damaged { why } => .Damaged { why },
         .Refused { why } | .Stopped { why, .. } => .Refused { why },
     }
+}
+
+/// The last state of a chunk, wherever that is.
+fn Store.load_saved(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs, std.sys.Clock } {
+    match move s.peek_chunk(dim, x, z) {
+        .Some(c) => return .Found(c),
+        .None => {},
+    }
+    match move s.levels[dim.to_u64()].recent.with({ mut r => r.take(x, z) }) {
+        .Some(c) => return .Found(c),
+        .None => {},
+    }
+    s.read_disk(mut w, dim, x, z, mut lines)
 }
 
 /// A copy of a chunk that waits to be written.
@@ -86,29 +92,25 @@ fn Store.read_disk(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: 
 
 fn Store.read_anew(s: Store, mut w: Worker, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Got needs { std.sys.Fs, std.sys.Clock } {
     let level: view Level = s.levels[dim.to_u64()]
+    let at = mcticket.pack_chunk(x, z)
+    let puts = level.known.with({ mut k => k.put_count(at) })
     let before = lines.len()
     let got = match s.options.format {
         .Vanilla => s.read_vanilla(mut w, level, x, z, mut lines),
         .Compact => s.read_compact(level, x, z, mut lines),
     }
-    s.count_failures(lines, before, LOAD_FAILED)
+    s.count_failures(.Chunk, dim, mut lines, before, LOAD_FAILED)
     let got: Got = match move got {
         .Found(c) => .Found(if level.spec.sky_light { with_sky(move c) } else { move c }),
         other => other,
     }
-    let what: u8 = match got {
-        .Found(c) => c.rest.status.to_u8() + 1,
-        .Missing | .Damaged { .. } => 1,
-        .Refused { .. } => REFUSED,
-        .Stopped { .. } => STOPPED,
-    }
-    let at = mcticket.pack_chunk(x, z)
     // `stop` notes it, and tells whether it's the first time.
-    if what == STOPPED { return got }
+    if got is .Stopped { .. } { return got }
+    let (level_there, facts) = if got is .Found(c) { (level_of(c.rest), OldFacts.of(c.rest)) } else { (0u8, OldFacts.none()) }
     level.known.with({ mut k =>
-        // A full one may have been written since this was read.
-        let newer = what > 1 && what <= FULL.to_u8() && k.chunks.get_cloned(at) == .Some(FULL.to_u8() + 1)
-        if !newer { k.chunks.insert(at, what) }
+        // A newer state may have been put since this was read.
+        if k.put_count(at) != puts { return }
+        if got is .Refused { .. } { k.chunks.insert(at, REFUSED) } else { k.note(at, level_there, facts) }
     })
     got
 }
@@ -216,7 +218,7 @@ fn Store.read_vanilla(s: Store, mut w: Worker, level: Level, x: i32, z: i32, mut
     }
     match move result {
         .Ok(.Some(c)) => {
-            if !s.options.reruns { if unfinished(c) is .Some(why) { return .Stopped { chunk: .Some(c), why } } }
+            if unfinished(c) is .Some(why) { return .Stopped { chunk: .Some(c), why } }
             if lost_part(lines, before) {
                 if keep(level, "c.$x.$z.chunk", raw, mut lines) is .Some(why) { return .Refused { why } }
             }
@@ -229,22 +231,7 @@ fn Store.read_vanilla(s: Store, mut w: Worker, level: Level, x: i32, z: i32, mut
                 .Some(why) => .Refused { why },
             }
         },
-        // One of an older version that can't be read: it isn't made anew either, though vanilla does that.
-        .Err(e) => {
-            let what = "${e.exception}: ${e.message}"
-            if !s.options.reruns && is_older(nbt) { unreadable(what) } else { broken(level, x, z, what, raw, mut lines) }
-        },
-    }
-}
-
-/// A chunk of an older version that can't be read isn't made anew either, though vanilla does that.
-fn unreadable(what: str) -> Got { .Stopped { chunk: .None, why: "an older version of the game saved it, and it can't be read ($what)" } }
-
-/// Whether an older version saved a chunk.
-fn is_older(nbt: [u8]) -> bool {
-    match (try compound_of(nbt)) {
-        .Ok(root) => mcanvil.data_version(root) < mcanvil.DATA_VERSION,
-        .Err(_) => false,
+        .Err(e) => broken(level, x, z, "${e.exception}: ${e.message}", raw, mut lines),
     }
 }
 
@@ -297,7 +284,7 @@ fn CompactFolder.read(mut c: CompactFolder, s: Store, level: Level, names: mcsto
                 }
                 match move made {
                     .Ok(.Some(r)) => {
-                        if !s.options.reruns { if unfinished(r) is .Some(why) { return .Stopped { chunk: .Some(r), why } } }
+                        if unfinished(r) is .Some(why) { return .Stopped { chunk: .Some(r), why } }
                         if lost_part(lines, before) { if (try c.give_up(at, x, z, level.damaged, mut lines)) is .Err(e) { return .Refused { why: e.detail.clone() } } }
                         return .Found(r)
                     },
@@ -312,16 +299,14 @@ fn CompactFolder.read(mut c: CompactFolder, s: Store, level: Level, names: mcsto
             match (try c.open[at].file.read_nbt(x, z, mut keep_names)) {
                 .Ok(.Some((root, _))) => match move s.upgraded_tag(level.spec, root, x, z, mut lines) {
                     .Ok(.Ok(.Some(r))) => {
-                        if !s.options.reruns { if unfinished(r) is .Some(why) { return .Stopped { chunk: .Some(r), why } } }
-                        if (try c.give_up(at, x, z, level.damaged, mut lines)) is .Err(e) { return .Refused { why: e.detail.clone() } }
+                        if unfinished(r) is .Some(why) { return .Stopped { chunk: .Some(r), why } }
+                        // One that is only older loses nothing, unless its upgrade said so.
+                        let given: Result<(), mcstore.StoreError> = if e.kind is .OldVersion && !lost_part(lines, before) { (try c.open[at].file.give_up_chunk(x, z)) } else { (try c.give_up(at, x, z, level.damaged, mut lines)) }
+                        if given is .Err(e) { return .Refused { why: e.detail.clone() } }
                         return .Found(r)
                     },
                     .Ok(.Ok(.None)) => Trouble.Broken("it has no status"),
-                    .Ok(.Err(e)) => {
-                        let what = "${e.exception}: ${e.message}"
-                        if !s.options.reruns && mcanvil.data_version(root) < mcanvil.DATA_VERSION { return unreadable(what) }
-                        Trouble.Broken(what)
-                    },
+                    .Ok(.Err(e)) => Trouble.Broken("${e.exception}: ${e.message}"),
                     .Err(why) => Trouble.Unread(why),
                 },
                 .Ok(.None) => return .Missing,
@@ -362,7 +347,7 @@ fn CompactFolder.bad_file(mut f: CompactFolder, e: mcstore.StoreError, x: i32, z
 fn Store.read_region(s: Store, dim: u8, kind: Kind, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Option<mcnbt.Compound>, str> needs { std.sys.Fs } {
     let before = lines.len()
     let found = s.region_tag(dim, kind, x, z, mut lines)
-    s.count_failures(lines, before, LOAD_FAILED)
+    s.count_failures(kind, dim, mut lines, before, LOAD_FAILED)
     found
 }
 

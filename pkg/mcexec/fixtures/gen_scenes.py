@@ -369,15 +369,20 @@ ASK = ["scoreboard objectives list", "scoreboard players list", "execute as @e r
        "execute as @e[type=!player] run data get entity @s", "execute as @a run posteffect list @s"] + [f"data get block {x} {y} {z}" for x, y, z in [(1, 0, 5), (3, 0, 5)]]
 LIVE = os.environ.get("LIVE") == "1"
 def live(lines):
-    rows = []
+    rows, last = [], []
     for l in lines:
         if re.match("problem |time |testticks|hit |set (tests|world)|pack", l): continue
         if l.startswith("as "):
             _, who, level, c = l.split(" ", 3)
             if who == "block": who = "rcon"
             l = f"as {who} - {c}"
-        rows.append(l)
-    return rows + [f"as rcon - {c}" for c in ["gamerule send_command_feedback true"] + ASK]
+        # After these the server and the recording go apart (`ENDINGS` in tools/bot/replay/unlike.mjs), so they come last.
+        c = l[l.index(" - ") + 3:] if l.startswith("as ") else ""
+        apart = re.search(r"@r\b|sort=random|(^|run )(spreadplayers|kick|ban|ban-ip|stop|transfer|kill|damage)\b", c) and not re.search(r"(^|run )(kill|damage) @[en]\[[^\]]*type=(?!player)", c)
+        (last if apart else rows).append(l)
+    # First what is told by all, then what throws people out, and what ends the server at the very end.
+    last.sort(key=lambda l: 2 if re.search(r"- (.*run )?stop$", l) else 1 if re.search(r"(- |run )(kick|ban|ban-ip|transfer)\b", l) else 0)
+    return rows + [f"as rcon - {c}" for c in ["gamerule send_command_feedback true"] + ASK] + last
 os.makedirs(out, exist_ok=True)
 count = int(os.environ.get("SCENES", "20"))
 for g in os.environ.get("ONLY", " ".join(GROUPS)).split():

@@ -18,7 +18,9 @@ At its end every scene asks for everything it can have changed: scores, teams, b
 all entities, the inventories, effects and attributes of the players, block entities; and tests the changed blocks.
 
 What is not the same thing by nature is brought together first, and nothing else is: ids drawn at random must mean the
-same one throughout a scene, and the game time counts from another start. `unlike.mjs` names every command that is not
+same one throughout a scene, and the game time counts from another start. Attributes a mob has
+only because something once looked at them, with no modifier, are left out on both sides: in the recording no mob ticked.
+A player who is hurt by the world itself is healed between two commands, and their health is not compared after that. `unlike.mjs` names every command that is not
 compared, with its reason; the run prints how many there were.
 
 ## The recordings

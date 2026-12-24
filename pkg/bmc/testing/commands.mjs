@@ -32,6 +32,10 @@ const tests = {
     await until_(() => r.got.length === 6, 3000); assert.equal(r.got[5].id, 10)
     r.s.write(Buffer.concat(Array.from({ length: 50 }, (_, i) => Rcon.packet(100 + i, 2, 'x'))))
     await until_(() => r.got.length === 56, 5000); assert.deepEqual(r.got.slice(6).map(m => m.id), Array.from({ length: 50 }, (_, i) => 100 + i))
+    // Nonsense right behind a command marks the end of its answer: it is answered after it, as in vanilla.
+    r.s.write(Buffer.concat([Rcon.packet(201, 2, 'help'), Rcon.packet(202, 9, ''), Rcon.packet(203, 2, 'x'), Rcon.packet(204, 9, '')]))
+    await until_(() => r.got.some(m => m.id === 204), 5000)
+    assert.deepEqual([...new Set(r.got.slice(56).map(m => m.id))], [201, 202, 203, 204]); assert.equal(r.got.at(-1).text, 'Unknown request 9')
     // A length out of bounds ends only that connection.
     const bad = new Rcon(port); bad.s.write(Buffer.from([255, 255, 255, 127, 0, 0])); await until_(() => bad.closed, 3000)
     // 70 strangers cannot lock out who knows the password.
@@ -160,6 +164,21 @@ const tests = {
     assert.match(reason(await join(again.port, 'Stranger')), /not_whitelisted/)
     const back = await join(again.port, 'Rita'); assert.equal(back.state, 'play', reason(back)); back.close()
     assert.equal((await again.stop()).code, 0)
+  },
+
+  /** `/forceload` answers when its chunks are there: the next command finds them, in a world still to be made too. */
+  async forced_chunks_are_there () {
+    const port = await freePort(); const server = new Server('forced')
+    const s = await server.start({ props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw', 'level-type': 'minecraft:normal', 'level-seed': '11' } })
+    const r = new Rcon(port); assert.equal((await r.ask(1, 3, 'pw')).id, 1)
+    const say = async line => (await r.ask(2, 2, line)).text
+    for (const [i, level] of ['overworld', 'the_nether', 'the_end'].entries()) {
+      const x = 3200 * (i + 1)
+      assert.match(await say(`execute in ${level} run forceload add ${x} 0 ${x + 47} 47`), /9 chunks|Marked/)
+      for (const [dx, dz] of [[0, 0], [47, 0], [0, 47], [47, 47]]) assert.match(await say(`execute in ${level} run setblock ${x + dx} 100 ${dz} gold_block`), /Changed/, `${level} ${dx} ${dz}`)
+      assert.match(await say(`execute in ${level} run setblock ${x + 800} 100 0 gold_block`), /not loaded/)
+    }
+    assert.equal((await s.stop()).code, 0)
   }
 }
 await runTests(tests)

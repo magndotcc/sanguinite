@@ -208,6 +208,8 @@ public final class ObjRig {
             case "adventure" -> { ((ServerPlayer) Rig.ent(w[1])).setGameMode(net.minecraft.world.level.GameType.ADVENTURE); out.println(line); }
             // `name N [NAME]`: a custom name, the empty one when none is given.
             case "name" -> { Rig.ent(w[1]).setCustomName(net.minecraft.network.chat.Component.literal(w.length > 2 ? w[2] : "")); out.println(line); }
+            // `shield N T`: nothing but the void and the like harms it for T ticks.
+            case "shield" -> { Rig.ent(w[1]).setInvulnerableTime(Rig.n(w[2])); out.println(line); }
             case "off" -> { Rig.ent(w[1]).stopRiding(); out.println(line); }
             case "push" -> { Rig.ent(w[1]).push(Rig.ent(w[2])); out.println(line); }
             case "tick" -> {

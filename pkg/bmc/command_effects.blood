@@ -21,8 +21,9 @@ pub enum Changed {
     IpBans
     Whitelist
     WhitelistAgain
-    /// `white-list` in server.properties.
+    /// `white-list` and `player-idle-timeout` in server.properties.
     Settings
+    IdleTimeout
 }
 
 /// What commands caused that needs the threads' wires: sent on when the command is over.
@@ -32,16 +33,20 @@ pub struct Aftermath {
     /// Players to disconnect, and why.
     drops: Vec<(u64, mctext.Component)>
     files: Vec<Changed>
+    /// Files to write: their paths and texts.
+    texts: Vec<(str, str)>
     stop: bool
     /// `save-all`, and whether the disk is waited for.
     save: Option<bool>
     /// New packs to make: their folder and `pack.mcmeta`.
     new_packs: Vec<(str, str)>
+    /// Chunks `/forceload` keeps from now on, with their level: the command is over when they are there.
+    awaited: Vec<(u8, i64)>
     /// The packs to load anew, and who asked.
     reload: Option<(mcexec.Source, Vec<str>)>
 }
 
-pub fn Aftermath.new() -> Aftermath { Aftermath { lines: [], drops: [], files: [], stop: false, save: .None, new_packs: [], reload: .None } }
+pub fn Aftermath.new() -> Aftermath { Aftermath { lines: [], drops: [], files: [], texts: [], stop: false, save: .None, new_packs: [], awaited: [], reload: .None } }
 
 fn Aftermath.save(mut a: Aftermath, what: Changed) { if !a.files.contains(what) { a.files.push(what) } }
 
@@ -57,7 +62,14 @@ fn Game.with_engine(mut g: Game, w: Wires, use: |mut mcexec.Commands, mut Game| 
     }
     // None while a command runs already: nothing a command does may start another one this way.
     let .Some(engine) = std.mem.replace(mut g.engine, .None) else { return }
+    g.note_zone()
     use(mut engine, mut g)
+    // A pause is asked for by `/forceload` only: the next command finds its chunks.
+    while engine.paused() {
+        let all = std.mem.take(mut g.after.awaited)
+        g.await_chunks(w, all)
+        engine.resume(mut g)
+    }
     g.send_scores(mut engine)
     g.engine = .Some(engine)
     g.finish_command(w)
@@ -121,22 +133,15 @@ fn Game.kick_unlisted(mut g: Game) {
 
 /// `ServerPlayer.lookAt`.
 fn Game.look_at(mut g: Game, i: u64, look: mcexec.Look) {
-    let (x, y, z) = (look.x, look.y, look.z)
-    let other: Option<u64> = if look.entity == mcexec.NOBODY { .None } else { g.find(look.entity) }
-    if other is .Some(o) {
-        let e = if look.to_eyes { g.players[o].eye() } else { (g.players[o].at.x, g.players[o].at.y, g.players[o].at.z) }
-        x = e.0
-        y = e.1
-        z = e.2
-    }
+    let .Some((x, y, z)) = g.looked_at(look) else { return }
     let from = if look.from_eyes { g.players[i].eye() } else { (g.players[i].at.x, g.players[i].at.y, g.players[i].at.z) }
-    let (dx, dy, dz) = (x - from.0, y - from.1, z - from.2)
-    let flat = (dx * dx + dz * dz).sqrt()
-    g.players[i].at.pitch = wrap_degrees((-((mcphys.atan2(dy, flat) catch { _ => 0.0 }) * 57.2957763671875)).to_f32())
-    g.players[i].at.yaw = wrap_degrees(((mcphys.atan2(dz, dx) catch { _ => 0.0 }) * 57.2957763671875).to_f32() - 90.0f32)
-    let entity = if other is .Some(o) { g.players[o].entity } else { 0 }
+    let (yaw, pitch) = turned_to(x - from.0, y - from.1, z - from.2)
+    g.players[i].at.yaw = yaw
+    g.players[i].at.pitch = pitch
+    let other = look.entity != mcexec.NOBODY
+    let entity = g.entity_number(look.entity)
     g.players[i].out.begin(mcplay.ID_PLAYER_LOOK_AT)
-    mcplay.encode_player_look_at(mut g.players[i].out.bytes, if look.from_eyes { 1 } else { 0 }, x, y, z, other is .Some(_), entity, if look.to_eyes { 1 } else { 0 })
+    mcplay.encode_player_look_at(mut g.players[i].out.bytes, if look.from_eyes { 1 } else { 0 }, x, y, z, other, entity, if look.to_eyes { 1 } else { 0 })
     g.players[i].out.finish()
 }
 
@@ -145,19 +150,23 @@ priv fn Game.finish_command(mut g: Game, w: Wires) needs { std.sys.Clock } {
     g.send_effects()
     if g.after.is_nothing() { return }
     let after = std.mem.replace(mut g.after, Aftermath.new())
+    g.await_chunks(w, after.awaited)
     if after.save is .Some(flush) {
         if !flush { g.save_everything(w) } else if !g.save_and_wait(w) { w.log_as("ERROR", "Not everything could be saved") }
     }
     for (level, text) in after.lines { w.log_as(level, text) }
     for (conn, why) in after.drops { if g.find(conn) is .Some(i) { g.drop_with(w, i, why.clone()) } }
     for what in after.files { g.save_list(w, what) }
+    for (path, text) in after.texts { if w.files.try_send(.Text(path.clone(), text.clone())).is_err() { w.log_as("WARN", "Too many files to write: ${path} was not saved") } }
     if !after.files.is_empty() { let _ = w.tell_net(.Access { lists: g.access.clone(), whitelist_on: g.rules.whitelist }) }
     for (folder, meta) in after.new_packs { let _ = w.files.send(.MakePack { folder: folder.clone(), meta: meta.clone() }) }
+    // The same thread looks at the packs after that, so the new one is on the disk when the answer goes out.
+    if !after.new_packs.is_empty() { g.look_for_packs(w, "datapack") }
     if after.reload is .Some((src, names)) { g.reload(w, src, names) }
     if after.stop { let _ = w.tell_net(.Stop) }
 }
 
-priv fn Aftermath.is_nothing(a: Aftermath) -> bool { a.lines.is_empty() && a.drops.is_empty() && a.files.is_empty() && !a.stop && a.save is .None && a.reload is .None && a.new_packs.is_empty() }
+priv fn Aftermath.is_nothing(a: Aftermath) -> bool { a.lines.is_empty() && a.drops.is_empty() && a.files.is_empty() && a.texts.is_empty() && !a.stop && a.save is .None && a.reload is .None && a.new_packs.is_empty() && a.awaited.is_empty() }
 
 priv fn Game.save_list(g: Game, w: Wires, what: Changed) needs { std.sys.Clock } {
     let job: FileJob = match what {
@@ -166,7 +175,8 @@ priv fn Game.save_list(g: Game, w: Wires, what: Changed) needs { std.sys.Clock }
         .IpBans => .IpBans(g.access.ip_bans.clone()),
         .Whitelist => .Whitelist(g.access.whitelist.clone()),
         .WhitelistAgain => .ReadWhitelist,
-        .Settings => .WhitelistSetting(g.rules.whitelist),
+        .Settings => .Setting("white-list", if g.rules.whitelist { "true" } else { "false" }),
+        .IdleTimeout => .Setting("player-idle-timeout", "${g.rules.idle_minutes}"),
     }
     if w.files.try_send(job).is_err() { w.log_as("WARN", "Too many files to write: a change was not saved") }
 }
@@ -226,6 +236,7 @@ fn Game.change_mode(mut g: Game, i: u64, mode: i32) -> bool {
     if (try g.players[i].info_entry(mcplay.PLAYER_INFO_UPDATE_GAME_MODE)) is .Ok(body) { for p in mut g.players { p.out.put(mcplay.ID_PLAYER_INFO_UPDATE, body) } }
     g.players[i].out.game_event(CHANGE_GAME_MODE, mode.to_f32())
     g.players[i].send_abilities()
+    if mode != 3 { g.look_through(i, mcexec.NOBODY) }
     true
 }
 

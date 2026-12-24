@@ -7,6 +7,7 @@ import fs from 'fs'
 import net from 'net'
 import path from 'path'
 import zlib from 'zlib'
+import { testFiles } from './tests.mjs'
 import { Bot } from '../bot.mjs'
 import * as P from '../lib/packets.mjs'
 import { Reader, Writer } from '../lib/wire.mjs'
@@ -18,7 +19,7 @@ import { ending, unlike } from './unlike.mjs'
 const arg = (name, other) => { const i = process.argv.indexOf(name); return i < 0 ? other : process.argv[i + 1] }
 const has = name => process.argv.includes(name)
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-const { words, scenes } = JSON.parse(zlib.gunzipSync(fs.readFileSync(arg('--scenes'))))
+const { words, tests, scenes } = JSON.parse(zlib.gunzipSync(fs.readFileSync(arg('--scenes'))))
 setWords(words)
 const only = arg('--only', '').split(',').filter(Boolean)
 const chosen = scenes.filter(s => !only.length || only.includes(s.group) || only.includes(s.name))
@@ -40,6 +41,9 @@ const idOf = list => { const b = Buffer.alloc(16); list.forEach((x, i) => b.writ
 
 /// Coordinates that commands do not move to the middle of the block, as they do with whole numbers.
 const exact = at => at.map(v => /[.e]/.test(String(v)) ? v : `${v}.0`).join(' ')
+
+const sortedNames = t => t.replace(/(player\(s\): )([\w, ]+)/g, (_, a, b) => a + b.split(', ').sort().join(', '))
+const plainAttributes = t => t.replace(/\{id: "[^"]*", base: [^,{}\]]*\}(, )?/g, '').replace(/\}, \]/g, '}]')
 
 class Listener extends Bot {
   constructor (o) { super({ viewDistance: 7, ...o }); this.patience = 30000; this.heard = []; this.pongs = new Set() }
@@ -131,6 +135,7 @@ class Play {
     write(path.join(pack, 'pack.mcmeta'), JSON.stringify({ pack: { description: 'live', min_format: [100, 0], max_format: [200, 0] } }))
     for (const [id, lines] of Object.entries(scene.functions)) write(path.join(pack, `data/${id.replace(':', '/function/')}.mcfunction`), lines.join('\n'))
     for (const [id, of] of Object.entries(scene.tags)) write(path.join(pack, `data/${id.replace(':', '/tags/function/')}.json`), JSON.stringify({ values: of }))
+    if (scene.runs.some(r => /\btest /.test(r.text))) for (const [file, what] of testFiles(tests)) write(path.join(pack, file), what)
     write(path.join(home, 'ops.json'), JSON.stringify(scene.players.filter(p => p.level > 0).map(p => ({ uuid: offlineId(p.name), name: p.name, level: p.level, bypassesPlayerLimit: false }))))
     write(path.join(home, 'eula.txt'), 'eula=true\n')
     const props = {
@@ -157,26 +162,29 @@ class Play {
       await b.fence()
     }
     // Where the ticks themselves are asked about they go on, as in the recording, and no mob may come.
-    if (scene.runs.some(r => /\btick /.test(r.text))) await must('tick unfreeze')
+    if (scene.runs.some(r => /\btick /.test(r.text))) { await must('gamerule advance_time false'); await must('tick unfreeze') }
     else { await must('gamerule spawn_mobs true'); await must('tick rate 200') }
     await must('gamerule mob_drops false')
-    await must('gamerule max_block_modifications 1000000')
+    await must('gamerule max_block_modifications 2000000')
     await must('setworldspawn 0 0 0')
     for (const d of [1, 2]) { await must(`execute in ${DIMS[d]} run forceload add -64 -64 79 79`); await this.until(`execute in ${DIMS[d]} if loaded -64 0 -64 if loaded 79 0 79 if loaded 0 0 0`) }
     // The chunks -7 to 7 are there, in the recording -8 to 7, of which /execute if loaded sees those that tick, -4 to 4.
     await this.until('fill -112 -64 -112 127 -61 127 air strict', /Successfully|No blocks/)
     for (const d of [1, 2]) await must(`execute in ${DIMS[d]} run fill -32 0 -32 47 90 47 air strict`, /No blocks/)
+    // The recording has plains everywhere, and desert from x = 64 on.
+    for (let y = -64; y < 320; y += 64) await must(`fillbiome 64 ${y} -112 127 ${y + 63} 127 minecraft:desert`)
+    for (const d of [1, 2]) for (const [a, b, what] of [[-64, 63, 'plains'], [64, 79, 'desert']]) for (let y = 0; y < 256; y += 64) await must(`execute in ${DIMS[d]} run fillbiome ${a} ${y} -64 ${b} ${y + 63} 79 minecraft:${what}`)
     await must('gamerule max_block_modifications 32768')
     for (const p of scene.players) {
       await must(`execute in ${DIMS[p.dim]} run tp ${p.name} ${exact(p.at)} ${p.turn.join(' ')}`)
       await must(`gamemode ${MODES[p.mode]} ${p.name}`)
     }
     scene.players.forEach((p, i) => this.ids.bind(scene.beings[i], offlineId(p.name)))
-    scene.beings.forEach((id, i) => { if (i >= scene.players.length) this.ids.bind(id, id) })
     for (const s of scene.setup) if (s.before === 0) await this.step(s)
     const now = await must('time query gametime', /game time/)
     this.time = Number(/\d+/.exec(now)?.[0])
     if (!this.time) throw new Error(`setting up: /time query gametime says: ${now}`)
+    await this.shield(true)
     await this.quiet()
   }
   async until (test, sign = /Test passed/) { const end = Date.now() + 60000; for (;;) { const said = await this.rcon.ask(test); if (sign.test(said)) return; if (Date.now() > end) throw new Error(`setting up: /${test} says: ${said}`); await sleep(20) } }
@@ -185,6 +193,8 @@ class Play {
     const inside = s.dim ? `execute in ${DIMS[s.dim]} run ` : ''
     const who = i => i < this.scene.players.length ? this.scene.players[i].name : this.scene.beings[i]
     if (s.do === 'entity') {
+      // It gets the id it has in the recording; those that commands summon have others here.
+      this.ids.bind(this.scene.beings[s.being], this.scene.beings[s.being])
       const id = `UUID:[I;${ints(this.scene.beings[s.being]).join(',')}]`
       await this.must(`${inside}summon ${s.type} ${exact(s.at)} {${id}${s.nbt === '{}' ? '' : `,${s.nbt.slice(1)}`}${s.nbt === '{}' ? '}' : ''}`)
     } else if (s.do === 'block') await this.must(`${inside}setblock ${s.at} ${s.state} strict`)
@@ -211,10 +221,14 @@ class Play {
     return lines
   }
 
-  /// Whether two texts are the same; the game time counts from another start here.
+  /// Whether two texts are the same; the game time counts from another start here. Attributes that a mob only has because
+  /// something looked at them (vanilla makes them when asked) are left out: in the recording no mob ever ticked.
   same (vanilla, ours) {
     vanilla = vanilla.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
+    // Lists of names go by a hash of the ids, and those are others here.
+    if (/ (whitelisted player|ban)\(s\): ?/.test(vanilla)) { vanilla = sortedNames(vanilla); ours = sortedNames(ours) }
     if (/\/gamerule \(/.test(vanilla)) { vanilla = anyOrder(vanilla); ours = anyOrder(ours) }
+    if (/\{id: "[^"]*", base: /.test(vanilla)) { vanilla = plainAttributes(vanilla); ours = plainAttributes(ours) }
     if (this.ids.same(vanilla, ours)) return true
     const moved = vanilla.replace(/\b5\d{3}(?=L?\b)/g, n => String(Number(n) - FIRST_TIME + this.time))
     return moved !== vanilla && this.ids.same(moved, ours)
@@ -232,18 +246,41 @@ class Play {
     this.bots.forEach((b, i) => { b.old = kept[i] })
   }
 
-  async one (r, i) {
+  /// Nothing in the world hurts the players between the commands, but a command that could notice why finds them without that.
+  async shield (on) {
+    if (this.shielded === on) return
+    this.shielded = on
+    for (const b of this.bots) if (!b.closed) await this.rcon.ask(on ? `effect give ${b.name} minecraft:resistance infinite 255 true` : `effect clear ${b.name} minecraft:resistance`)
+    await this.quiet()
+  }
+
+  /// In the recording nothing that is hurt goes away. What `/damage` destroyed here comes back as the scene made it.
+  async restore (r, i) {
+    const kind = /^damage @e\[type=(\w+)/.exec(r.text)?.[1]
+    if (!kind || !r.tell.some(t => /damage\.success/.test(t[1]))) return
+    const before = this.scene.runs.slice(0, i), from = before.findLastIndex(b => b.text.startsWith(`summon ${kind} `))
+    if (from < 0) return
+    for (const b of before.slice(from)) if (b.text.includes(kind) && !b.text.startsWith('damage')) await this.rcon.ask(b.text)
+    await this.quiet()
+  }
+
+  async one (r, i) { await this.compare(r, i); await this.restore(r, i); if (/(^|run )setworldspawn/.test(r.text)) { await this.must('setworldspawn 0 0 0'); await this.quiet() } }
+  /// The console and RCON stand at the world's spawn; in the recording they never move, so that is put back.
+  async compare (r, i) {
     const late = this.scene.setup.filter(s => s.before === i && i > 0)
     for (const s of late) await this.step(s)
     if (late.length) await this.quiet()
     if (off && i % 10 === 5) return
+    if (!this.over) await this.shield(!NOTICES.test(r.text))
+    if (/(^|run )stop$/.test(r.text)) this.stopping = true
     let answer = null
-    if (r.who === 'rcon') answer = await this.rcon.ask(r.text)
-    else if (r.who === 'server') this.server.proc.stdin.write(`${r.text}\n`)
+    const text = r.text.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
+    if (r.who === 'rcon') answer = await this.rcon.ask(text)
+    else if (r.who === 'server') this.server.proc.stdin.write(`${text}\n`)
     else {
       const b = this.bots[Number(r.who)]
       if (b.closed) { this.skip('the player who runs it has been thrown out'); return }
-      b.run(r.text)
+      b.run(text)
       await b.fence()
     }
     const lines = await this.quiet()
@@ -292,6 +329,9 @@ const ownDeath = (t, want) => t[0] === 'C' && /^(death\.|chat\.type\.advancement
 /// `help` lists the names of game rules in the order of a hash map of addresses, another one each time.
 const anyOrder = s => s.split(/[(|)]/).sort().join('|')
 
+/// Commands that can notice an effect on a player, or hurt them.
+const NOTICES = /effect|nbt|\bdata\b|predicate|damage|function|attribute|schedule|reload|\btest\b|\bkill\b|advancement/
+
 const results = []
 const left = chosen.map((s, i) => [s, i])
 const began = Date.now()
@@ -304,7 +344,10 @@ await Promise.all(Array.from({ length: atOnce }, async (_, lane) => {
       await p.begin()
       for (const [i, r] of next[0].runs.entries()) await p.one(r, i)
       await p.blocks()
-    } catch (e) { trouble = e.stack.split('\n').slice(0, 3).join(' ') }
+    } catch (e) {
+      // A server that was told to stop has nothing more to say.
+      if (p.stopping) { const done = p.right + p.wrong.length + [...p.left.values()].reduce((a, b) => a + b, 0); for (let n = done; n < next[0].runs.length + Math.min(200, next[0].blocks.length); n++) p.skip('after /stop') } else trouble = e.stack.split('\n').slice(0, 3).join(' ')
+    }
     const how = await p.end().catch(e => ({ code: null, signal: e.message }))
     if (how.code !== 0) trouble = `${trouble ?? ''} the server ended with ${JSON.stringify(how)}: ${p.server?.log.slice(-500)}`
     results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, left: Object.fromEntries(p.left), trouble })

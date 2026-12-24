@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // The real server is killed again and again while people play on it, and afterwards has to be what they were told.
-//   node pkg/mcsave/tools/live_kills.mjs vanilla|compact [--rounds 20] [--seed N] [--autosave]
+//   node pkg/mcsave/tools/live_kills.mjs vanilla|compact [--rounds 20] [--seed N] [--autosave] [--spoil]
 // Three clients play at once: one places and digs where four chunks meet, one carries stacks between chests, one goes
 // from dimension to dimension and leaves a block in each. In every round the server ends in one of four ways:
 //   kill       `kill -9` at a random moment, with a `save-all` some time before
 //   flush      `kill -9` right after `save-all flush` was answered, while the clients go on
 //   stop       a normal stop while they play
 //   autosave   (with --autosave, once) `kill -9` some seconds after the save the server makes by itself after five minutes
+// With --spoil the files of one kind are put back to an earlier round's before each start: every such round must be found wrong.
 // Each chunk must then be as it was at ONE moment: after the first k of the changes its players were told of, in
 // their order, and k must reach at least to the last save. So must a pair of chests in one chunk, and each player.
 // $BMC_BIN is the program, $BMC_SCRATCH where the world goes, $BMC_REPORTS vanilla's reports.
@@ -51,13 +52,23 @@ class History {
   check (now, saved, ended) {
     const fits = this.steps.map((s, i) => s.state === now ? i : -1).filter(i => i >= 0)
     const least = this.steps.findLastIndex(s => s.told <= saved)
-    if (!fits.length) { wrong(`${this.what} is as it never was: ${now.slice(0, 300)}; last ${this.steps.at(-1).state.slice(0, 300)}`); return 0 }
+    if (!fits.length) { wrong(`${this.what} is as it never was: ${now.slice(0, 300)}; last ${this.steps.at(-1).state.slice(0, 300)}${this.explain(now)}`); return 0 }
     const k = fits.at(-1)
     if (k < least) wrong(`${this.what} went back to step ${k} of ${this.steps.length - 1}, saved was ${least}`)
     // The first change that is missing, if its player knew of it.
     const lost = this.steps[k + 1]
     return lost && lost.told < ended ? (ended - lost.told) / 1000 : 0
   }
+}
+
+/** Where a state that never was comes from: the step it is nearest to, and for each part that differs the steps that had it so. */
+History.prototype.explain = function (now) {
+  const parts = t => new Map(t.split(' ').filter(p => p.includes('=')).map(p => p.split('=')))
+  const have = parts(now), steps = this.steps.map(s => parts(s.state))
+  const differ = m => [...new Set([...m.keys(), ...have.keys()])].filter(k => m.get(k) !== have.get(k))
+  let best = 0; steps.forEach((m, i) => { if (differ(m).length <= differ(steps[best]).length) best = i })
+  const ranges = k => { const out = []; steps.forEach((m, i) => { if (m.get(k) !== have.get(k)) return; if (out.length && out.at(-1)[1] === i - 1) out.at(-1)[1] = i; else out.push([i, i]) }); return out.map(r => r.join('-')).join(',') || 'never' }
+  return `\n    nearest is step ${best} of ${steps.length - 1}, but for ` + differ(steps[best]).map(k => `${k}: ${have.get(k) ?? 0} not ${steps[best].get(k) ?? 0}, as in steps ${ranges(k)}`).join('; ')
 }
 
 const key = p => `${p.x},${p.y},${p.z}`
@@ -124,13 +135,17 @@ async function enter (name) {
 }
 const fly = b => { const w = new Writer(); w.u8(2); b.send('play', 'player_abilities', w) }
 /** Sends a player somewhere and waits for the chunks there. Gives where its new chunks begin. */
-async function send (b, dim, x, y, z, chunks) {
-  const from = b.chunks.length, mark = b.mark()
+async function send (b, dim, x, y, z, chunks, fresh = false) {
+  const mark = b.mark()
   await say(`execute in minecraft:${dim} run tp ${b.name} ${x} ${y} ${z}`)
   await until_(() => b.closed || b.packets.slice(mark).some(p => p.name === 'player_position'), 15000, `${b.name} in ${dim}`)
   fly(b)
-  await until_(() => b.closed || chunks.every(([cx, cz]) => b.chunks.some(c => c.payload.readInt32BE(0) === cx && c.payload.readInt32BE(4) === cz)), 40000, `chunks of ${dim} for ${b.name}`)
-  return from
+  // A new level begins with `respawn`: chunks from before it are the old one's. A client says when it is ready in it.
+  const moved = b.packets.slice(mark).findIndex(p => p.name === 'respawn')
+  if (moved >= 0) { b.send('play', 'player_loaded'); b.levelFrom = b.packets.slice(0, mark + moved).filter(p => p.name === 'level_chunk_with_light').length } else b.levelFrom ??= 0
+  const start = fresh ? b.levelFrom : 0
+  await until_(() => b.closed || chunks.every(([cx, cz]) => b.chunks.slice(start).some(c => c.payload.readInt32BE(0) === cx && c.payload.readInt32BE(4) === cz)), 40000, `chunks of ${dim} for ${b.name}`)
+  return start
 }
 
 // ----- the players -----
@@ -228,11 +243,11 @@ async function traveller (world, b, going) {
   while (going()) {
     const dim = DIMS[world.trip++ % 3]
     const at = { x: bx + 0.5 + pick(3) * 16, y: 200, z: bz + 0.5 }
+    const pos = { x: Math.floor(at.x) + pick(7) - 3, y: 197, z: Math.floor(at.z) + pick(7) - 3 }
     const tell = world.placeHistory.step(`${dim} ${at.x} ${at.y} ${at.z}`)
-    try { await send(b, dim, at.x, at.y, at.z, [[floor16(at.x), floor16(at.z)]]) } catch (e) { if (going()) throw e; return }
+    try { await send(b, dim, at.x, at.y, at.z, [[floor16(at.x), floor16(at.z)], [floor16(pos.x), floor16(pos.z)]], true) } catch (e) { if (going()) throw e; return }
     if (b.closed) return
     tell()
-    const pos = { x: Math.floor(at.x) + pick(7) - 3, y: 197, z: Math.floor(at.z) + pick(7) - 3 }
     const p = world.patch(dim, pos)
     if ((p.cells.get(key(pos)) ?? 0) === 0) {
       const wool = WOOL[pick(16)], want = world.states.get(wool), mark = b.mark()
@@ -271,6 +286,12 @@ async function placeOf (name) {
   return `${dim[1]} ${Number(at[1])} ${Number(at[2])} ${Number(at[3])}`
 }
 
+const NAMES = []
+for (const [name, b] of Object.entries(JSON.parse(fs.readFileSync(path.join(reports, 'blocks.json'), 'utf8')))) for (const s of b.states) NAMES[s.id] = name.slice(10)
+const FLUID = /^(water|lava|bubble_column)$/, MADE = /^(cobblestone|stone|obsidian)$/, FALLS = /^(sand|red_sand|gravel)$/
+/** Whether the game itself may have made `now` of `before` by its scheduled ticks: fluids flow, sand and gravel fall (into them, and leave them behind), leaves find their distance, a leaf rises again. */
+const grown = (before, now) => { const [a, b] = [NAMES[before], NAMES[now]]; return a === b || FLUID.test(b) || (FLUID.test(a) && (b === 'air' || b === 'cave_air' || MADE.test(b))) || ((FLUID.test(a) || a === 'air' || a === 'cave_air') && FALLS.test(b)) || (FALLS.test(a) && (b === 'air' || b === 'cave_air')) }
+
 /** The natural part of a chunk, to be the same after a restart. */
 function terrain (c, dim) { return c.sections.map(s => { const out = new Uint16Array(4096); for (let i = 0; i < 4096; i++) out[i] = s.blocks.valueAt(i); return out }) }
 
@@ -285,13 +306,14 @@ async function look (world, saved, ended, again) {
   }
   const seen = new Map()
   const collect = (b, dim, from) => { for (const one of b.chunks.slice(from)) { const x = decodeLevelChunk(one.payload); seen.set(`${dim} ${x.x} ${x.z}`, x) } }
-  const from = await send(d, 'overworld', 0.5, 200, 0.5, [[0, 0], [-1, 0], [0, -1], [-1, -1]])
+  await send(d, 'overworld', 0.5, 200, 0.5, [[0, 0], [-1, 0], [0, -1], [-1, -1]])
   await send(c, 'overworld', 128.5, 198, 3.5, [[7, 0], [8, 0]])
-  collect(d, 'overworld', from)
-  for (const dim of DIMS) {
-    const start = await send(t, dim, HOME.traveller[0] + 16.5, 200, HOME.traveller[1] + 0.5, [[-1, 9], [0, 9], [1, 9], [2, 9], [-1, 10], [0, 10], [1, 10], [2, 10]])
-    // Chunks of the level before may still be on their way: only those around here count.
-    for (const one of t.chunks.slice(start)) { const x = decodeLevelChunk(one.payload); if (Math.abs(x.x) < 8 && x.z > 2 && x.sections.length === (dim === 'overworld' ? 24 : 16)) seen.set(`${dim} ${x.x} ${x.z}`, x) }
+  collect(d, 'overworld', 0)
+  // Its own level last: only a level newly entered is sent from the start.
+  const own = (await placeOf('Traveller')).split(' ')[0], order = [...DIMS.filter(d => d !== own), own]
+  for (const dim of order) {
+    const start = await send(t, dim, HOME.traveller[0] + 16.5, 200, HOME.traveller[1] + 0.5, [[-1, 9], [0, 9], [1, 9], [2, 9], [-1, 10], [0, 10], [1, 10], [2, 10]], true)
+    for (const one of t.chunks.slice(start)) { const x = decodeLevelChunk(one.payload); seen.set(`${dim} ${x.x} ${x.z}`, x) }
   }
   if (again) {
     ages.push(world.chestHistory[0].check(await chest(CHESTS[0]) + ' | ' + await chest(CHESTS[1]), saved, ended))
@@ -314,7 +336,13 @@ async function look (world, saved, ended, again) {
         if (land[s][i] === before[s][i]) continue
         const pos = { x: chunk.x * 16 + (i & 15), y: LOWEST[dim] + s * 16 + (i >> 8), z: chunk.z * 16 + (i >> 4 & 15) }
         if (world.touched.has(dim + ' ' + key(pos))) continue
-        differ++; first ||= `${key(pos)}: ${before[s][i]} is ${land[s][i]}`
+        // The half of a tall plant whose other half was washed away.
+        const at = (y, of) => of[s + (y >> 4)]?.[(y & 15) << 8 | (i & 255)], y = i >> 8
+        const washed = NAMES[land[s][i]] === 'air' && [y - 1, y + 1].some(o => NAMES[at(o, before)] === NAMES[before[s][i]] && FLUID.test(NAMES[at(o, land)]))
+        // Lava and water that met, in the place of something they washed away first.
+        const met = MADE.test(NAMES[land[s][i]]) && [i - 256, i + 256, i - 16, i + 16, i - 1, i + 1].some(o => [before, land].some(of => FLUID.test(NAMES[of[s + (o >> 12)]?.[o & 4095]])))
+        if (washed || met || grown(before[s][i], land[s][i])) { world.count.grown++; continue }
+        differ++; first ||= `${key(pos)}: ${before[s][i]} is ${land[s][i]}, ${NAMES[before[s][i]]} is ${NAMES[land[s][i]]}`
       }
       if (differ) wrong(`${differ} blocks nobody touched changed in chunk ${k}, first ${first}`); else same++
     }
@@ -335,15 +363,29 @@ async function begin (world) {
   world.scoreHistory = new History('a score', await scores())
 }
 
+/** Twelve different stacks in the three chests and nothing else, as every round starts. */
+async function fill () {
+  for (const [i, pos] of CHESTS.entries()) {
+    await say(`setblock ${key(pos).replaceAll(',', ' ')} chest`)
+    const stacks = [0, 1, 2, 3].map(k => `{Slot:${k * 5}b,id:"minecraft:${CARGO[i * 4 + k]}",count:${i * 4 + k + 2}}`)
+    const a = await say(`data merge block ${key(pos).replaceAll(',', ' ')} {Items:[${stacks}]}`); if (!/Modified|already have/.test(a)) throw new Error('data merge: ' + a)
+  }
+  await say('clear Carrier')
+}
+
 /** Every stack that exists, wherever it is. */
 const cargo = world => [...world.chests, world.bag].flatMap(t => t.split(' ').filter(Boolean)).map(t => t.split(':')[1]).sort().join(' ')
 
 /** How the server ends in a round. */
-const ends = i => ONE_LONG && i === 0 ? 'autosave' : ['kill', 'kill', 'flush', 'kill', 'stop'][i % 5]
+const ends = i => SPOIL ? 'stop' : ONE_LONG && i === 0 ? 'autosave' : ['kill', 'kill', 'flush', 'kill', 'stop'][i % 5]
 const ONE_LONG = args.includes('--autosave')
 
+/** What --spoil puts back, one kind a round. The files of a round before are missing nothing but that round. */
+const SPOILS = ['dimensions/minecraft/overworld', 'dimensions/minecraft/the_nether', 'dimensions/minecraft/the_end', 'players', 'data']
+const SPOIL = args.includes('--spoil')
+
 const world = new World()
-Object.assign(world, { trip: 0, land: new Map(), count: { blocks: 0, stacks: 0, trips: 0, land: 0 } })
+Object.assign(world, { trip: 0, land: new Map(), count: { blocks: 0, stacks: 0, trips: 0, land: 0, grown: 0 } })
 const tally = {}
 
 await open(false)
@@ -357,21 +399,20 @@ for (const [i, wool] of WOOL.entries()) {
   world.states.set(wool, told(players[0], pos, mark))
 }
 await say('setblock 40 150 40 air')
-for (const [i, pos] of CHESTS.entries()) {
-  await say(`setblock ${key(pos).replaceAll(',', ' ')} chest`)
-  for (let k = 0; k < 4; k++) await say(`item replace block ${key(pos).replaceAll(',', ' ')} container.${k * 5} with ${CARGO[i * 4 + k]} ${i * 4 + k + 2}`)
-}
-await say('clear Carrier')
+await fill()
 const flushed = async () => { const t = await say('save-all flush'); if (!/Saved the game/.test(t)) { console.log(t, server.log.slice(-3000)); return false } return true }
 if (!await flushed()) throw new Error('save-all flush failed')
 await begin(world)
 let all = cargo(world)
-if (all.split(' ').length !== 12) throw new Error('the chests were not filled: ' + all)
+if (all.split(' ').length !== 12) throw new Error('the chests were not filled: ' + all + '; ' + await say(`data get block ${key(CHESTS[0]).replaceAll(',', ' ')}`) + server.log.slice(-1500))
+
+async function keepBefore () { if (!await flushed()) throw new Error('save-all flush failed'); fs.rmSync(path.join(server.dir, 'before'), { recursive: true, force: true }); fs.cpSync(path.join(server.dir, 'world'), path.join(server.dir, 'before'), { recursive: true }) }
+if (SPOIL) await keepBefore()
 
 for (let round = 0; round < ROUNDS; round++) {
   const how = ends(round)
-  let going = true
-  const work = [digger, carrier, traveller].map((play, i) => play(world, players[i], () => going).catch(e => { if (going) wrong(`round ${round}: ${e.message}`) }))
+  let going = true, stopping = false
+  const work = [digger, carrier, traveller].map((play, i) => play(world, players[i], () => going).catch(e => { if (going && !stopping) wrong(`round ${round}: ${e.message}`) }))
   // A number the server keeps in its saved data, as the clients' things go on.
   const count = (async () => { for (let n = round * 1000 + 1; going; n++) { const tell = world.scoreHistory.step(String(n)); try { await say(`scoreboard players set round moves ${n}`); tell() } catch { return } await sleep(30) } })()
   let saved = 0
@@ -394,6 +435,7 @@ for (let round = 0; round < ROUNDS; round++) {
   }
   const asked = performance.now()
   if (how === 'stop') saved = asked
+  stopping = true
   const { code } = await server.stop(how === 'stop' ? 'SIGTERM' : 'SIGKILL')
   const ended = performance.now()
   going = false
@@ -401,6 +443,8 @@ for (let round = 0; round < ROUNDS; round++) {
   await Promise.all([...work, count])
   for (const b of players) b.close()
   if (/ERROR|[Dd]amaged|panic|trap/.test(server.log)) wrong(`round ${round}: ${/.*(ERROR|[Dd]amaged|panic|trap).*/.exec(server.log)[0]}`)
+  const known = problems.length
+  if (SPOIL) { const at = path.join(server.dir, 'world', SPOILS[round % 5]); fs.rmSync(at, { recursive: true }); fs.cpSync(path.join(server.dir, 'before', SPOILS[round % 5]), at, { recursive: true }) }
   await open(true)
   const back = await look(world, saved, how === 'stop' ? asked : ended, true)
   players = back.players
@@ -414,7 +458,13 @@ for (let round = 0; round < ROUNDS; round++) {
   tally[how] ??= { rounds: 0, stacks: 0, oldest: 0 }
   tally[how].rounds++; tally[how].stacks += moved ? 1 : 0; tally[how].oldest = Math.max(tally[how].oldest, back.age)
   console.log(`round ${round} ${how} after ${((asked - began) / 1000).toFixed(1)} s: ${world.count.blocks} blocks, ${world.count.stacks} stacks, ${world.count.trips} trips so far; the oldest thing lost was ${back.age.toFixed(1)} s old${moved ? '; a stack on its way between chunk and player was lost or doubled' : ''}`)
-  all = now
+  if (moved) { await fill(); await begin(world) }
+  all = cargo(world)
+  if (SPOIL) {
+    if (problems.length === known) throw new Error(`the checker says nothing though ${SPOILS[round % 5]} is from the round before`)
+    problems.length = known
+    await keepBefore()
+  }
 }
 for (const b of players) b.close()
 const last = await server.stop()

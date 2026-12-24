@@ -74,9 +74,9 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
 | changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
 | vehicles: boats, old and new minecarts on and off rails, blows, hoppers, getting off, saved data (our own recordings, in fixtures/mcobject) | 3,780 | mcobject | All pass |
-| frames, paintings, cushions, knots, armour stands, mannequins, and what they save (our own recordings, in fixtures/mcobject) | 3,520 | mcobject | All pass but some of the 500 cushions, whose struck items wait for mcentity (`invulnerable_time`, sent); with it in a private copy all pass |
+| frames, paintings, cushions, knots, armour stands, mannequins, and what they save (our own recordings, in fixtures/mcobject) | 3,520 | mcobject | All pass |
 | end crystals, ominous item spawners, displays, interactions and text displays; names on dropped items (our own recordings, in fixtures/mcobject) | 1,700 | mcobject | All pass |
-| lightning, pistons that push these entities, the ender dragon, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 300 | mcobject | Waits for mcentity (six small changes, sent); with those in a private copy all pass |
+| lightning, pistons that push these entities, the ender dragon, the same among players nothing can harm, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 220, 300 | mcobject | All pass but 2 of the 220, which wait for one line in mcentity (`ignite`: creative players burn for a tick at most; sent), with which they pass too |
 | what every type of damage does to an armor stand (the lines of fixtures/mcentity/harm.txt that mcentity leaves to us) | 163 | mcobject | All pass |
 
 `chunk_nbt` proves little: all 265 inputs carry the old key `Status`, so vanilla's answer is "no chunk" for each.

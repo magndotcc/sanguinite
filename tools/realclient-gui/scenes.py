@@ -239,7 +239,8 @@ def tp(x, y, z, yaw=0, pitch=0, settle=0.8):
 
 
 def clean(mode="survival"):
-    """Empty platform, empty hands."""
+    """Whole and empty platform, empty hands."""
+    con("fill 0 150 0 20 150 20 grass_block", 0.05)
     con("fill 0 151 0 20 155 20 air", 0.05)
     con(f"gamemode {mode} {N}")
     con(f"clear {N}")

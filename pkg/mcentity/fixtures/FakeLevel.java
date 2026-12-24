@@ -144,8 +144,16 @@ public class FakeLevel extends ServerLevel {
         try { return allocate(t); } catch (Exception e) { throw new IllegalStateException(e); }
     }
     @Override public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {}
-    @Override public void playSeededSound(Entity except, double x, double y, double z, net.minecraft.core.Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {}
-    @Override public void playSeededSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch, long seed) {}
+    @Override public void playSeededSound(Entity except, double x, double y, double z, net.minecraft.core.Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) { hear(sound.value(), source, volume, pitch, x, y, z); }
+    @Override public void playSeededSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch, long seed) { hear(sound, source, volume, pitch, x, y, z); }
+    @Override public void playSeededSound(Entity except, Entity from, net.minecraft.core.Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) { hear(sound.value(), source, volume, pitch, from.getX(), from.getY(), from.getZ()); }
+    /** What is played, while somebody listens. */
+    public record Heard(SoundEvent sound, SoundSource source, float volume, float pitch, double x, double y, double z) {}
+    public static java.util.List<Heard> heard;
+    static void hear(SoundEvent sound, SoundSource source, float volume, float pitch, double x, double y, double z) {
+        if (heard != null) heard.add(new Heard(sound, source, volume, pitch, x, y, z));
+        if (noted != null) noted.add("n " + net.minecraft.core.registries.BuiltInRegistries.SOUND_EVENT.getId(sound) + " " + source.ordinal() + " " + Integer.toHexString(Float.floatToIntBits(volume)) + " " + Integer.toHexString(Float.floatToIntBits(pitch)) + " " + Long.toHexString(Double.doubleToLongBits(x)) + " " + Long.toHexString(Double.doubleToLongBits(y)) + " " + Long.toHexString(Double.doubleToLongBits(z)));
+    }
     @Override public void explode(Entity source, net.minecraft.world.damagesource.DamageSource damageSource, net.minecraft.world.level.ExplosionDamageCalculator calculator, double x, double y, double z, float radius, boolean fire, Level.ExplosionInteraction interaction) {}
     @Override public void setRespawnData(LevelData.RespawnData respawnData) {}
     @Override public LevelData.RespawnData getRespawnData() { return RESPAWN; }
@@ -187,9 +195,13 @@ public class FakeLevel extends ServerLevel {
         }
     }
     @Override public boolean isRainingAt(BlockPos pos) { return false; }
-    @Override public void gameEvent(net.minecraft.core.Holder<GameEvent> event, Vec3 pos, GameEvent.Context context) {}
-    @Override public void playSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch) {}
-    @Override public void playSound(Entity except, double x, double y, double z, net.minecraft.core.Holder<SoundEvent> sound, SoundSource source, float volume, float pitch) {}
+    @Override public void gameEvent(net.minecraft.core.Holder<GameEvent> event, Vec3 pos, GameEvent.Context context) {
+        if (noted != null) noted.add("g " + net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.getId(event.value()) + " " + (context.sourceEntity() == null ? 0 : context.sourceEntity().getId()) + " " + Long.toHexString(Double.doubleToLongBits(pos.x)) + " " + Long.toHexString(Double.doubleToLongBits(pos.y)) + " " + Long.toHexString(Double.doubleToLongBits(pos.z)));
+    }
+    /** Sounds and game events as lines, in their order, while somebody listens. */
+    public static java.util.List<String> noted;
+    @Override public void playSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch) { hear(sound, source, volume, pitch, x, y, z); }
+    @Override public void playSound(Entity except, double x, double y, double z, net.minecraft.core.Holder<SoundEvent> sound, SoundSource source, float volume, float pitch) { hear(sound.value(), source, volume, pitch, x, y, z); }
 
     /** Chunk source exposing LevelChunks built for path finding. */
     public static class FakeChunkSource extends ServerChunkCache {

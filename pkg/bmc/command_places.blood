@@ -1,0 +1,413 @@
+// `locate` and `place`: what only the world's generator knows. The threads that make chunks have one of their own; the
+// tick keeps the packed files and unpacks them when a command asks, and forgets the result when nobody does for a while.
+namespace bmc
+
+/// The files beside the data file, packed.
+pub struct PlaceFiles {
+    pub generator: Vec<u8>
+    pub structures: Vec<u8>
+}
+
+/// The generator as commands use it.
+pub struct Finder {
+    maker: mcchunk.Maker
+    /// Reads features, by name or written out, with everything they name.
+    reader: mcfeat.Reader
+    worker: mcstruct.StartWorker
+    used_ms: u64
+}
+
+/// After this long without a command that asks, the finder goes.
+const FINDER_KEPT_MS: u64 = 60_000
+
+/// No start is known yet: each is worked out, which gives those a world of this generator has.
+struct NoStarts {}
+
+impl mcstruct.StartsKnown for NoStarts {
+    fn known_start(_s: NoStarts, _x: i32, _z: i32, _structure: u32) -> mcstruct.KnownStart { .Unknown }
+}
+
+fn Finder.open(f: PlaceFiles, d: mcdata.Dataset, seed: i64, flat: bool) -> Finder fails { SetupFailed } {
+    let pack = mcgen.PackFiles.read_packed(f.generator) catch { _ => fail SetupFailed { message: "mcgen.dat is damaged" } }
+    let library = mcstruct.load(f.structures, d) catch { _ => fail SetupFailed { message: "structures.dat is damaged" } }
+    let made: Result<mcchunk.Maker, mcchunk.NotMade> = try {
+        // Structures are found also where none are made, as vanilla does.
+        let m = mcchunk.Maker.new(d, .Some(library))?
+        m.load_features(pack, d)?
+        for i in 0..DIMENSIONS.len() {
+            let preset = if flat && i == 0 { "minecraft:flat" } else { "minecraft:normal" }
+            let _ = m.add_preset(pack, d, preset, DIMENSIONS[i], seed.cast_unsigned())?
+        }
+        m
+    }
+    let reader = open_reader(pack, d) catch {
+        mcgen.Unreadable { why } => fail SetupFailed { message: why },
+        mcblock.BadBlocks { what } => fail SetupFailed { message: what },
+    }
+    match move made { .Ok(maker) => Finder { maker, reader, worker: mcstruct.StartWorker.new(), used_ms: 0 }, .Err(e) => fail SetupFailed { message: e.why } }
+}
+
+/// The most memory a template's data may take.
+const TEMPLATE_BUDGET: u64 = 1 << 28
+
+/// Reads a pack's features, with the templates they place.
+fn open_reader(pack: mcgen.PackFiles, d: mcdata.Dataset) -> mcfeat.Reader fails { mcgen.Unreadable, mcblock.BadBlocks } {
+    let c = mcfeat.Reader.new(pack.clone(), mcgen.GenBlocks.new(d)?, mcblock.Blocks.new(d)?, mcgen.Biomes.of_pack(pack, d)?)
+    for id in pack.templates.keys() {
+        let bytes = pack.template(id) ?? continue
+        let nbt = mcnbt.read_named(bytes[0..bytes.len()], TEMPLATE_BUDGET) catch { _ => fail mcgen.Unreadable { why: "template `$id` is not NBT" } }
+        let .Some(tag) = nbt.tag.as_compound() else { fail mcgen.Unreadable { why: "template `$id` is not a compound" } }
+        c.templates.insert(id.clone(), mcfeat.read_template(c.b, c.blocks, tag))
+    }
+    c
+}
+
+/// Takes the finder out, made now if need be. Give it back with `keep_finder`.
+fn Game.take_finder(mut g: Game) -> Option<Finder> {
+    if move std.mem.replace(mut g.finder, .None) is .Some(f) { return .Some(f.take()) }
+    let .Some(files) = g.place_files else { return .None }
+    let made: Result<Finder, SetupFailed> = try Finder.open(files, g.data, g.rules.seed, g.rules.flat)
+    match move made { .Ok(f) => .Some(f), .Err(_) => .None }
+}
+
+fn Game.keep_finder(mut g: Game, move f: Finder) {
+    f.used_ms = g.now_ms
+    g.finder = .Some(Box.new(f))
+}
+
+/// Once a tick.
+fn Game.forget_finder(mut g: Game) {
+    let old = if g.finder is .Some(f) { g.now_ms > f.view().used_ms + FINDER_KEPT_MS } else { false }
+    if old { g.finder = .None }
+}
+
+/// The names behind a name, or behind a tag's.
+fn names_behind(d: mcdata.Dataset, registry: str, id: str, tag: bool) -> Vec<str> {
+    if !tag { return [id.clone()] }
+    let out: Vec<str> = []
+    let .Some(r) = mcdata.registry_find(d, registry) else { return out }
+    for e in named_tag(d, registry, id) { out.push(mcdata.registry_entry_name(d, r, e).to_owned()) }
+    out
+}
+
+/// `Mth.outFromOrigin`: heights from `origin` up and down in turn, as far as they go.
+fn heights_from(origin: i32, low: i32, high: i32, step: i32) -> Vec<i32> {
+    let from = std.num.clamp(origin, low, high)
+    let out: Vec<i32> = []
+    let far = 0i32
+    while from - far >= low || from + far <= high {
+        if from + far <= high { out.push(from + far) }
+        if far != 0 && from - far >= low { out.push(from - far) }
+        far += step
+    }
+    out
+}
+
+/// `BiomeSource.findClosestBiome3d` around `from`: 6400 blocks, every 32 along the ground and every 64 up and down.
+fn Finder.nearest_biome(mut f: Finder, dim: u64, wanted: [str], from: mcexec.BlockPos, min_y: i32, height: i32) -> Option<(mcexec.BlockPos, str)> fails { mcgen.Thrown } {
+    let gen: view mcgen.WorldGen = f.maker.worlds[dim].gen
+    let asked: Vec<bool> = Vec.filled(gen.biomes.names.len(), false)
+    let any = false
+    for b in gen.source.possible() {
+        for name in wanted { if name == gen.biomes.names[b.to_u64()] { asked[b.to_u64()] = true; any = true } }
+    }
+    if !any { return .None }
+    let heights = heights_from(from.y, min_y + 1, min_y + height, 64)
+    // `BlockPos.spiralAround`, east first, then south.
+    let (x, z) = (0i32, 1i32)
+    let leg = -1i32
+    let (size, at) = (0i32, 0i32)
+    let ways: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+    while true {
+        let way = ways[(leg + 4).to_u64() % 4]
+        x += way.0
+        z += way.1
+        if at >= size {
+            if leg >= 4 * 200 { return .None }
+            leg += 1
+            at = 0
+            size = leg / 2 + 1
+        }
+        at += 1
+        let bx = from.x.wrapping_add(x * 32)
+        let bz = from.z.wrapping_add(z * 32)
+        for y in heights {
+            let b = f.worker.biome(gen, bx >> 2, y >> 2, bz >> 2)?.to_u64()
+            if asked[b] { return .Some((mcexec.BlockPos { x: bx, y, z: bz }, gen.biomes.names[b].clone())) }
+        }
+    }
+    .None
+}
+
+/// `ChunkGenerator.findNearestMapStructure`, 100 cells around.
+fn Finder.nearest_structure(mut f: Finder, dim: u64, wanted: [str], from: mcexec.BlockPos) -> Option<(mcexec.BlockPos, str)> fails { mcgen.Thrown } {
+    let .Some(l) = f.maker.library else { return .None }
+    let world: view mcchunk.World = f.maker.worlds[dim]
+    let .Some(sites) = world.sites else { return .None }
+    let ids: Vec<u32> = []
+    for name in wanted { if l.find_structure(name) is .Some(i) { ids.push(i) } }
+    let found = mcstruct.find_nearest(l, world.gen, sites, mut f.worker, NoStarts {}, ids, from.x, from.y, from.z, 100, false)?
+    let .Some(at) = found else { return .None }
+    .Some((mcexec.BlockPos { x: at.x, y: at.y, z: at.z }, l.names[l.structures[at.structure.to_u64()].name.to_u64()].clone()))
+}
+
+/// `locate structure` and `locate biome`.
+fn Game.locate(mut g: Game, kind: mcexec.Nearest, dim: u8, id: str, tag: bool, from: mcexec.BlockPos) -> Option<(mcexec.BlockPos, str)> {
+    if kind == .Poi { return .None }
+    let (min_y, height) = (g.world_of(dim).kind.min_y, g.world_of(dim).kind.height)
+    let wanted = names_behind(g.data, if kind == .Biome { "minecraft:worldgen/biome" } else { "minecraft:worldgen/structure" }, id, tag)
+    let .Some(f) = g.take_finder() else { return .None }
+    let finder = move f
+    let found: Result<Option<(mcexec.BlockPos, str)>, mcgen.Thrown> = try {
+        if kind == .Biome { finder.nearest_biome(dim.to_u64(), wanted, from, min_y, height)? } else { finder.nearest_structure(dim.to_u64(), wanted, from)? }
+    }
+    g.keep_finder(move finder)
+    match move found { .Ok(at) => at, .Err(_) => .None }
+}
+
+/// A feature written out in a command, as JSON. NBT has no flags: a byte of 0 or 1 is one.
+fn feature_text(tag: mcnbt.Tag) -> str {
+    match tag {
+        .Compound(c) => {
+            let t = "{"
+            for e in c.entries() {
+                if t.len() > 1 { t.push(",") }
+                t.push(std.json.encode(e.key))
+                t.push(":")
+                t.push(feature_text(e.value))
+            }
+            t.push("}")
+            t
+        },
+        .List(l) => {
+            let t = "["
+            for i in 0..l.len() {
+                if i > 0 { t.push(",") }
+                t.push(feature_text(l[i]))
+            }
+            t.push("]")
+            t
+        },
+        .String(s) => std.json.encode(s),
+        .Byte(b) => if b == 0 { "false" } else if b == 1 { "true" } else { "${b}" },
+        .Short(n) => "${n}",
+        .Int(n) => "${n}",
+        .Long(n) => "${n}",
+        .Float(x) => if x.is_finite() { std.json.encode(x.to_f64()) } else { "null" },
+        .Double(x) => if x.is_finite() { std.json.encode(x) } else { "null" },
+        _ => "null",
+    }
+}
+
+/// `place feature`: with the level's own random source, as things grow.
+fn Game.place_one_feature(mut g: Game, dim: u8, what: mcexec.RuleRef, p: mcblock.Pos) -> bool {
+    let text = match what { .Named(id) => "\"${id}\"", .Inline(tag) => feature_text(tag) }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    let .Some(f) = g.take_finder() else { return false }
+    let finder = move f
+    let read: Result<mcfeat.Feature, mcgen.Unreadable> = try mcfeat.read_feature(mut finder.reader, doc.root())
+    let old = g.visit(dim)
+    let done = false
+    if read is .Ok(feature) { if finder.maker.features is .Some(set) { done = g.grow_kind(set, finder.maker.worlds[dim.to_u64()].gen, feature, p) } }
+    g.leave_for(old)
+    g.keep_finder(move finder)
+    done
+}
+
+/// A template's size, before it is turned.
+fn Game.size_of_template(mut g: Game, id: str) -> Option<(i32, i32, i32)> {
+    let .Some(f) = g.take_finder() else { return .None }
+    let size: Option<(i32, i32, i32)> = .None
+    if f.maker.library is .Some(l) { if l.find_template(id) is .Some(t) {
+        let s = l.templates[t.to_u64()].size
+        size = .Some((s[0], s[1], s[2]))
+    } }
+    g.keep_finder(move f)
+    size
+}
+
+/// What a template puts at a place, neither mirrored nor turned yet.
+struct TemplateCell {
+    p: mcblock.Pos
+    state: u32
+    data: Option<mcnbt.Compound>
+    /// Whether it may hold loot, and so is given a seed.
+    loot: bool
+}
+
+/// `StructureTemplate.placeInWorld` as `place template` calls it. The template's entities are the entity store's.
+fn Game.put_template(mut g: Game, dim: u8, id: str, p: mcblock.Pos, how: mcexec.TemplateHow) -> bool {
+    let .Some(f) = g.take_finder() else { return false }
+    let cells: Vec<TemplateCell> = []
+    let there = false
+    if f.maker.library is .Some(l) { if l.find_template(id) is .Some(t) { there = template_cells(l, l.templates[t.to_u64()], p, how, g.wall_ms, mut cells) } }
+    if there {
+        let old = g.visit(dim)
+        g.put_cells(cells, how.strict, how.seed.to_i64())
+        g.leave_for(old)
+    }
+    g.keep_finder(move f)
+    there
+}
+
+/// `StructureBlockEntity.createRandom`.
+fn template_random(seed: i64, wall_ms: i64) -> mcgen.LegacyRand {
+    mcgen.LegacyRand.from_seed((if seed == 0 { wall_ms } else { seed }).cast_unsigned())
+}
+
+/// What picks the palette and lets blocks crumble: the place's own source for a whole template (`StructurePlaceSettings.getRandom`).
+fn crumbling(p: mcblock.Pos, integrity: f32, seed: i64, wall_ms: i64) -> mcgen.LegacyRand {
+    if integrity < 1.0 { return template_random(seed, wall_ms) }
+    mcgen.LegacyRand.from_seed(mcgen.position_seed(p.x, p.y, p.z).cast_unsigned())
+}
+
+/// The template's blocks where they go, without those that crumbled. False when there is nothing to place.
+fn template_cells(l: mcstruct.Library, t: mcstruct.Template, p: mcblock.Pos, how: mcexec.TemplateHow, wall_ms: i64, mut out: Vec<TemplateCell>) -> bool {
+    if t.palettes.is_empty() || t.size[0] < 1 || t.size[1] < 1 || t.size[2] < 1 { return false }
+    let whole = how.integrity >= 1.0
+    let random = crumbling(p, how.integrity, how.seed.to_i64(), wall_ms)
+    let which = random.next_bounded_i32(t.palettes.len().to_i32()).to_u64()
+    if t.palettes[which].count == 0 && t.entities.is_empty() { return false }
+    let walk = mcstruct.BlockCursor {}
+    while t.next(which, mut walk) is .Some(b) {
+        if !whole && !(random.next_f32() <= how.integrity) { continue }
+        let at = mcfeat.transform_pos(mcblock.pos(b.x, b.y, b.z), how.mirror, how.rotation, 0, 0).off(p.x, p.y, p.z)
+        let data: Option<mcnbt.Compound> = .None
+        if b.nbt != mcstruct.NONE {
+            let read = try mcnbt.read_unnamed(l.nbts[b.nbt.to_u64()], TEMPLATE_BUDGET)
+            if read is .Ok(.Compound(c)) { data = .Some(c.clone()) }
+        }
+        out.push(TemplateCell { p: at, state: l.turn_state(b.state.to_u32(), how.mirror.to_i32(), how.rotation.to_i32()), data, loot: l.in_set(l.containers, b.state) })
+    }
+    true
+}
+
+/// The same for a template that is held in memory, as structure blocks save them (`mcfeat.read_template` reads one). A block
+/// entity's seed is longer than a command's: it is given for itself, and `how.seed` not read.
+fn Game.put_saved_template(mut g: Game, dim: u8, t: mcfeat.Template, p: mcblock.Pos, how: mcexec.TemplateHow, seed: i64) -> bool {
+    if t.palettes.is_empty() || t.size.x < 1 || t.size.y < 1 || t.size.z < 1 { return false }
+    let .Some(f) = g.take_finder() else { return false }
+    let whole = how.integrity >= 1.0
+    let random = crumbling(p, how.integrity, seed, g.wall_ms)
+    let which = random.next_bounded_i32(t.palettes.len().to_i32()).to_u64()
+    let there = !t.palettes[which].is_empty() || !t.entities.is_empty()
+    let cells: Vec<TemplateCell> = []
+    if there { if f.maker.library is .Some(l) { for b in t.palettes[which] {
+        if !whole && !(random.next_f32() <= how.integrity) { continue }
+        let at = mcfeat.transform_pos(b.pos, how.mirror, how.rotation, 0, 0).off(p.x, p.y, p.z)
+        let state = l.turn_state(b.state, how.mirror.to_i32(), how.rotation.to_i32())
+        cells.push(TemplateCell { p: at, state, data: b.nbt.clone(), loot: l.in_set(l.containers, b.state.to_u16()) })
+    } } }
+    g.keep_finder(move f)
+    if there {
+        let old = g.visit(dim)
+        g.put_cells(cells, how.strict, seed)
+        g.leave_for(old)
+    }
+    there
+}
+
+const POUR_DIRS: [u8; 5] = [mcblock.UP, mcblock.NORTH, mcblock.EAST, mcblock.SOUTH, mcblock.WEST]
+const FIT_DIRS: [u8; 6] = [mcblock.WEST, mcblock.EAST, mcblock.NORTH, mcblock.SOUTH, mcblock.DOWN, mcblock.UP]
+
+fn Game.fluid_here(g: Game, p: mcblock.Pos) -> u8 { g.level.b.fluid(mcblock.World.state(g.level.w, p)) }
+
+/// Writes the blocks to the level at hand, keeps the water that stood there, and fits them to each other.
+fn Game.put_cells(mut g: Game, cells: [TemplateCell], strict: bool, seed: i64) {
+    let flags: u32 = if strict { 2 | 816 } else { 2 }
+    // A second source, which starts as the one that lets blocks crumble.
+    let seeds = template_random(seed, g.wall_ms)
+    let placed: Vec<mcblock.Pos> = []
+    let dry: Vec<mcblock.Pos> = []
+    let sources: Vec<mcblock.Pos> = []
+    for c in cells {
+        let before = g.fluid_here(c.p)
+        if c.data is .Some(_) { let _ = mcblock.set_block(mut g.level, c.p, g.level.b.dflt(mcblock.B_BARRIER), 820) }
+        if !mcblock.set_block(mut g.level, c.p, c.state, flags) { continue }
+        placed.push(c.p)
+        if c.data is .Some(own) {
+            let data = own.clone()
+            if c.loot { data.put_long("LootTableSeed", seeds.next_i64()) }
+            let at = tile_pos(c.p)
+            let quiet = mctile.Problems.new()
+            let _ = with_tiles(mut g.level, g.data, { mut side, d, mut spare =>
+                if mctile.load_tile(mut side, d, mut spare, at, data, true, mut quiet) { mctile.mark_changed(mut side, mut spare, at) }
+            })
+            g.level.w.show_tile(c.p)
+        }
+        if mcblock.fluid_is_source(g.level.b.fluid(c.state)) {
+            sources.push(c.p)
+        } else if g.level.b.has(c.state, mcblock.P_WATERLOGGED) {
+            let _ = mcblock.place_liquid(mut g.level, c.p, c.state, before)
+            if !mcblock.fluid_is_source(before) { dry.push(c.p) }
+        }
+    }
+    let more = true
+    while more && !dry.is_empty() {
+        more = false
+        let left: Vec<mcblock.Pos> = []
+        for p in dry {
+            let fluid = g.fluid_here(p)
+            for dir in POUR_DIRS {
+                if mcblock.fluid_is_source(fluid) { break }
+                let near = g.fluid_here(p.at(dir))
+                if mcblock.fluid_is_source(near) && !sources.contains(p.at(dir)) { fluid = near }
+            }
+            let state = mcblock.World.state(g.level.w, p)
+            if mcblock.fluid_is_source(fluid) && g.level.b.has(state, mcblock.P_WATERLOGGED) {
+                let _ = mcblock.place_liquid(mut g.level, p, state, fluid)
+                more = true
+            } else { left.push(p) }
+        }
+        dry = left
+    }
+    if placed.is_empty() || strict { return }
+    g.fit_edges(placed, flags)
+    for p in placed {
+        let state = mcblock.World.state(g.level.w, p)
+        let new = state
+        for dir in FIT_DIRS {
+            let near = p.at(dir)
+            let other = mcblock.World.state(g.level.w, near)
+            new = mcblock.update_shape(mut g.level, new, p, dir, near, other)
+        }
+        if new != state { let _ = mcblock.set_block(mut g.level, p, new, flags & ~1 | 16) }
+        mcblock.update_neighbors(mut g.level, p, g.level.b.block(new))
+    }
+}
+
+/// `updateShapeAtEdge`: where a placed block meets one that was there, both see each other. Faces along z come first,
+/// then along y, then along x, each line from its low end (`DiscreteVoxelShape.forAllFaces`).
+fn Game.fit_edges(mut g: Game, placed: [mcblock.Pos], flags: u32) {
+    let (low, high) = (placed[0], placed[0])
+    for p in placed {
+        low = mcblock.pos(std.num.min(low.x, p.x), std.num.min(low.y, p.y), std.num.min(low.z, p.z))
+        high = mcblock.pos(std.num.max(high.x, p.x), std.num.max(high.y, p.y), std.num.max(high.z, p.z))
+    }
+    let (sx, sy, sz) = (high.x - low.x + 1, high.y - low.y + 1, high.z - low.z + 1)
+    let full: Vec<bool> = Vec.filled((sx * sy * sz).to_u64(), false)
+    for p in placed { full[(((p.x - low.x) * sy + p.y - low.y) * sz + p.z - low.z).to_u64()] = true }
+    // For each axis: the outer, the middle and the inner count, and the ways to the inner's low and high end.
+    for (axis, outer, middle, inner, down, up) in [(0i32, sx, sy, sz, mcblock.NORTH, mcblock.SOUTH), (1i32, sz, sx, sy, mcblock.DOWN, mcblock.UP), (2i32, sy, sz, sx, mcblock.WEST, mcblock.EAST)] {
+        for a in 0..outer { for b in 0..middle {
+            let last = false
+            for c in 0..inner + 1 {
+                let (x, y, z) = match axis { 0 => (a, b, c), 1 => (b, c, a), _ => (c, a, b) }
+                let now = c < inner && full[((x * sy + y) * sz + z).to_u64()]
+                if now && !last { g.fit_edge(low.off(x, y, z), down, flags) }
+                if last && !now { g.fit_edge(low.off(x, y, z).at(down), up, flags) }
+                last = now
+            }
+        } }
+    }
+}
+
+fn Game.fit_edge(mut g: Game, p: mcblock.Pos, dir: u8, flags: u32) {
+    let near = p.at(dir)
+    let state = mcblock.World.state(g.level.w, p)
+    let other = mcblock.World.state(g.level.w, near)
+    let new = mcblock.update_shape(mut g.level, state, p, dir, near, other)
+    if new != state { let _ = mcblock.set_block(mut g.level, p, new, flags & ~1) }
+    let new_other = mcblock.update_shape(mut g.level, other, near, mcblock.opposite(dir), p, new)
+    if new_other != other { let _ = mcblock.set_block(mut g.level, near, new_other, flags & ~1) }
+}

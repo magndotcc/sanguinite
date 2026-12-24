@@ -207,4 +207,22 @@ final class Things {
             on(p, MAIN, 0, 64, 2, Direction.NORTH);
         }
     }
+
+    /** Blocks only game masters may place, open and break. */
+    static void masters() {
+        String[] blocks = {"command_block", "chain_command_block[facing=up,conditional=true]", "repeating_command_block", "structure_block[mode=load]", "jigsaw", "test_block", "test_instance_block", "spawner", "stone"};
+        for (String block : blocks) for (GameType mode : MODES) for (int op = 0; op < 2; op++) for (boolean off : new boolean[] {false, true}) {
+            String item = block.contains("[") ? block.substring(0, block.indexOf('[')) : block;
+            ServerPlayer p = one("master " + block + "/" + op, mode, off ? OFF : MAIN, item + "*3", 0.0f, 30.0f);
+            if (op == 1) Play.world("op=1");
+            Play.put(0, 64, 3, "minecraft:stone");
+            Play.put(1, 64, 3, "minecraft:" + block);
+            Play.settle(p);
+            on(p, off ? OFF : MAIN, 0, 64, 3, Direction.NORTH);
+            on(p, off ? OFF : MAIN, 1, 64, 3, Direction.NORTH);
+            Play.set(p, "sneak=1");
+            on(p, off ? OFF : MAIN, 1, 64, 3, Direction.NORTH);
+            if (mode == GameType.CREATIVE) Play.dig(p, net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, 1, 64, 3, Direction.NORTH);
+        }
+    }
 }

@@ -13,7 +13,7 @@ fn Store.write_batch(s: Store, mut w: Worker, batch: [Taken], mut lines: Vec<mca
         .Entities | .Poi => s.write_regions(mut w, batch, now, mut lines),
         _ => return [s.write_one(batch[0].key, batch[0].held, mut lines)],
     }
-    s.count_failures(lines, before, SAVE_FAILED)
+    s.count_failures(batch[0].key.kind, batch[0].key.dim, mut lines, before, SAVE_FAILED)
     done
 }
 
@@ -77,10 +77,11 @@ fn Store.write_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut lin
     level.known.with({ mut k =>
         for i in 0..batch.len() {
             if !done[i] { continue }
-            let status = batch[i].held.with({ p => if p is .Chunk(c) { c.rest.status } else { 0 } })
             let at = mcticket.pack_chunk(batch[i].key.a.to_i32(), batch[i].key.b.to_i32())
-            // One that wasn't written left what was there.
-            if !skipped[i] { k.chunks.insert(at, status.to_u8() + 1) }
+            // One that wasn't written left what was there, and what is known already is this state or a newer one.
+            if skipped[i] || (k.chunks.get_cloned(at) ?? REFUSED) != REFUSED { continue }
+            let (level_there, facts) = level_in(batch[i].held)
+            k.note(at, level_there, facts)
         }
     })
     done
@@ -93,10 +94,16 @@ fn Store.write_compact(s: Store, level: Level, ready: Vec<Option<mcstore.StoredC
 
 fn failed_chunk(mut lines: Vec<mcanvil.LogLine>, key: Key, why: str) { say(mut lines, "Failed to save chunk ${key.a},${key.b}: $why") }
 
+/// The worker's bytes as a region file has them.
+fn Store.pack(s: Store, mut w: Worker) -> Vec<u8> {
+    w.packer.level = s.options.level
+    w.packer.encode(w.bytes.view_of(), s.options.compression)
+}
+
 fn Store.encode(s: Store, mut w: Worker, c: ChunkSave) -> Vec<u8> fails { mcanvil.ChunkError } {
     w.bytes.clear()
     w.writer.write_chunk(s.names.anvil, c.chunk, c.rest, mut w.bytes)?
-    mcanvil.encode_chunk(w.bytes.view_of(), s.options.compression)
+    s.pack(mut w)
 }
 
 fn Store.store_form(s: Store, mut w: Worker, c: ChunkSave, now: u32) -> Result<mcstore.StoredChunk, str> {
@@ -110,25 +117,25 @@ fn Store.store_form(s: Store, mut w: Worker, c: ChunkSave, now: u32) -> Result<m
 /// `ChunkMap.save`'s rule: half a chunk never takes the place of a full one, and one with nothing
 /// in it isn't written.
 fn Store.may_write(s: Store, mut w: Worker, t: Taken, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let (status, empty) = t.held.with({ p => match p {
-        .Chunk(c) => (c.rest.status, if c.rest.structures.get_compound("starts") is .Some(x) { x.is_empty() } else { true }),
-        _ => (FULL, false),
+    let (level, empty) = t.held.with({ p => match p {
+        .Chunk(c) => (level_of(c.rest), if c.rest.structures.get_compound("starts") is .Some(x) { x.is_empty() } else { true }),
+        _ => (mcchunk.SAVED_FULL, false),
     } })
     // What was refused is still there and may be whole. Nobody should have made it, so nothing goes over it.
     if s.is_stopped(t.key.dim, t.key.a.to_i32(), t.key.b.to_i32()) {
         lines.push(mcanvil.LogLine.warn("Chunk [${t.key.a}, ${t.key.b}] wasn't saved, as what is saved of it has to stay as it is"))
         return false
     }
-    if status == FULL { return true }
-    if status == 0 && empty { return false }
-    let level: view Level = s.levels[t.key.dim.to_u64()]
+    if level & ~mcchunk.SAVED_AGAIN == mcchunk.SAVED_FULL { return true }
+    if level == 0 && empty { return false }
     let x = t.key.a.to_i32()
     let z = t.key.b.to_i32()
     let at = mcticket.pack_chunk(x, z)
-    if level.known.with({ mut k => k.chunks.get_cloned(at) }) is .Some(what) { return what <= FULL.to_u8() }
+    let what: u8 = s.levels[t.key.dim.to_u64()].known.with({ mut k => k.chunks.get_cloned(at) ?? 0u8 })
+    if what != 0 { return what < REFUSED && (what - 1) & ~mcchunk.SAVED_AGAIN != mcchunk.SAVED_FULL }
     // Nobody has read it yet.
     match s.read_disk(mut w, t.key.dim, x, z, mut lines) {
-        .Found(c) => c.rest.status != FULL,
+        .Found(c) => level_of(c.rest) & ~mcchunk.SAVED_AGAIN != mcchunk.SAVED_FULL,
         .Refused { .. } | .Stopped { .. } => false,
         .Missing | .Damaged { .. } => true,
     }
@@ -254,7 +261,7 @@ fn Store.write_regions(s: Store, mut w: Worker, batch: [Taken], now: i64, mut li
             _ => .Ok(false),
         } })
         let data: Option<Vec<u8>> = match encoded {
-            .Ok(true) => .Some(mcanvil.encode_chunk(w.bytes.view_of(), s.options.compression)),
+            .Ok(true) => .Some(s.pack(mut w)),
             .Ok(false) => .None,
             .Err(e) => {
                 failed_chunk(mut lines, key, mcanvil.nbt_error_string(e))
@@ -314,9 +321,9 @@ fn unsynced(mut lines: Vec<mcanvil.LogLine>, why: str) { lines.push(mcanvil.LogL
 
 /// Finishes the region files and lets the world go. Call `flush` first: what still waits is lost.
 pub fn Store.close(move s: Store, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
-    let Store { folder, names: _, options: _, saved: _, players: _, stats: _, advancements: _, levels, queue, count: _, busy: _, time: _, failures: _ } = move s
+    let Store { folder, names: _, options: _, saved: _, players: _, stats: _, advancements: _, levels, queue, count: _, busy: _, time: _, failures: _, failed, reports: _ } = move s
     levels.drain_with({ move l =>
-        let Level { spec: _, damaged: _, saved: _, chunks, entities, poi, known, recent, kept } = move l
+        let Level { spec: _, damaged: _, saved: _, chunks, entities, poi, known, recent, olds, kept } = move l
         let files = std.sync.Mutex.into_inner(move chunks)
         close_regions(mut files.vanilla, mut lines)
         let r = std.sync.Mutex.into_inner(move entities)
@@ -325,9 +332,11 @@ pub fn Store.close(move s: Store, mut lines: Vec<mcanvil.LogLine>) needs { std.s
         close_regions(mut r, mut lines)
         let _ = std.sync.Mutex.into_inner(move known)
         let _ = std.sync.Mutex.into_inner(move recent)
+        let _ = std.sync.Mutex.into_inner(move olds)
         let _ = std.sync.Mutex.into_inner(move kept)
     })
     std.sync.Mutex.into_inner(move queue).release()
+    let _ = std.sync.Mutex.into_inner(move failed)
     folder.close()
 }
 

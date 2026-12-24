@@ -483,6 +483,8 @@ function main() {
     }
     dataTagDirs.add(regPath)
   }
+  // Commands name these too, though no tag does; last, so that the other registries keep their numbers.
+  dataTagDirs.add('worldgen/template_pool')
   const worldRegPaths = new Set()
   for (const regPath of dataTagDirs) {
     const changedBefore = regs.length
@@ -499,7 +501,6 @@ function main() {
     entries.forEach((e, i) => { e.id = i })
     addRegistry({ name: 'minecraft:' + regPath, kind: 2, protocolId: 0xffff, defaultId: 0xffff, entries, aux: 0xffff, blobs: null })
   }
-  // also Register any worldgen/<dir> directories referenced by tags? already only tag used ones. Add worldgen dirs with tags done.
 
   const entryLookup = new Map()
   for (const reg of regs) entryLookup.set(reg.name, new Map(reg.entries.map(e => [e.name, e.id])))

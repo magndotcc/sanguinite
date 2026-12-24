@@ -1,0 +1,733 @@
+// Worlds of older versions are played on: their chunks come back whole, with vanilla's biomes, and the generator goes on
+// beside them and in them, also after a stop.
+namespace mcsave
+
+/// The seed of mcstore's recorded regions.
+const REGION_SEED: i64 = 20260
+
+fn seeded_maker(g: Game, dimension: str, seed: i64) -> mcchunk.Maker needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { TestFailed } {
+    let got: Option<mcchunk.Maker> = try {
+        let pack = mcgen.PackFiles.read_packed(std.sys.Fs.read(fixture("mcgen/mcgen.dat"))?.view_of())?
+        let m = mcchunk.Maker.new(g.d, .Some(mcstruct.load(std.sys.Fs.read(fixture("mcstruct/structures.dat"))?.view_of(), g.d)?))?
+        m.load_features(pack, g.d)?
+        let _ = m.add(pack, g.d, dimension, seed.cast_unsigned())?
+        m
+    }
+    got ?? fail bad("no maker")
+}
+
+/// A world of 1.21.4 with vanilla's own chunks 0 to 7, and the biomes by quarter blocks they were made with.
+struct Whole { tag: mcnbt.Compound, chunk: mcworld.Chunk }
+
+fn vanilla_1214(g: Game, m: mcchunk.Maker, dir: str) -> Vec<Whole> needs { std.sys.Host } fails { TestFailed, std.sys.IoError, std.Malformed, mcgen.Thrown } {
+    a_world(dir)?
+    let whole: Vec<Whole> = []
+    std.sys.Fs.make_dir_all("$dir/from/w/dimensions/minecraft/overworld/region")?
+    std.sys.Fs.write("$dir/from/w/dimensions/minecraft/overworld/region/r.0.0.mca", std.sys.Fs.read(fixture("mcstore/regions/overworld.r.0.0.mca"))?)?
+    with_store(g, "$dir/from", SMALL, { from => with_store(g, dir, SMALL, { to =>
+        let gen = mcgen.GenWorker.new()
+        let w = Worker.new()
+        let w0: view mcchunk.World = m.worlds[0]
+        for z in 0..8i32 { for x in 0..8i32 {
+            let tag = read_vanilla_nbt(from.levels[0], x, z) ?? fail bad("no chunk $x $z")
+            let c = load_any(g, from, x, z)?
+            let save = again(g, c)
+            let quarts = w0.gen.make_quarts(mut gen, x, z, w0.min_y, w0.height)?
+            // Vanilla's writer has them only for chunks that aren't finished.
+            save.rest.status = mcchunk.SAVED_NOISE_BIOMES.to_u32()
+            add_quarts(mut save.rest, quarts, 68)
+            let old = nbt_of(to.names, mut w, save)?
+            old.put_string("status", "minecraft:full")
+            if tag.get_string("status") != .Some("minecraft:full") { fail bad("$x $z isn't finished") }
+            put_raw_chunk(to.levels[0], x, z, as_1_21_4(old))?
+            whole.push(Whole { tag, chunk: c.chunk.clone() })
+        } }
+    })? })?
+    whole
+}
+
+fn load_any(g: Game, s: view Store, x: i32, z: i32) -> LoadedChunk needs { std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    match move s.load_chunk(mut w, g.d, g.facts.tables(), 0, x, z, mut lines) { .Found(c) => c, .Refused { why } => fail bad("chunk $x $z: $why"), _ => fail bad("chunk $x $z isn't there") }
+}
+
+/// Loads a chunk with the generator's help.
+fn load_with(g: Game, m: mcchunk.Maker, s: view Store, st: Structures, mut biomes: mcchunk.BiomeDesk, desk: std.sync.Mutex<Desk>, x: i32, z: i32) -> LoadedChunk needs { std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let library: view mcstruct.Library = held_in(m.library) ?? fail bad("no structures")
+    let lines: Vec<mcanvil.LogLine> = []
+    let got = s.load_whole(m, library, st, mut biomes, desk, g.d, 0, x, z, mut lines)
+    show(lines, 3)
+    match move got { .Found(c) => c, .Refused { why } => fail bad("chunk $x $z is refused: $why"), .Damaged { why } => fail bad("chunk $x $z is damaged: $why"), .Missing => fail bad("chunk $x $z is missing") }
+}
+
+/// Runs `body` with a desk of its own.
+fn at_desk<T>(body: |std.sync.Mutex<Desk>| -> T fails E) -> T fails { E } {
+    let desk = std.sync.Mutex.new(Desk.new())
+    defer clear_desk(move desk)
+    body(desk)?
+}
+
+fn clear_desk(move desk: std.sync.Mutex<Desk>) { let _ = std.sync.Mutex.into_inner(move desk) }
+
+fn world_as(g: Game, dir: str, format: Format, names: Names) -> str needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed } {
+    if format == .Vanilla { return dir.clone() }
+    let done = mcstore.convert_world("$dir/w", "$dir/compact/w", mcstore.ConvertOptions { to: .Mcstore }, names.compact[0], { _ => true }) catch { e => fail bad("no conversion: ${e.detail}") }
+    if done.failed != 0 { fail bad(done.text()) }
+    "$dir/compact"
+}
+
+/// Vanilla's finished chunks, given to it as 1.21.4 would have saved them, are what they were: the biomes by block are made again.
+fn biomes_again(format: Format) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError, mcgen.Thrown } {
+    let g = game()?
+    let m = seeded_maker(g, "minecraft:overworld", REGION_SEED)?
+    let st = structures_for(g)?
+    let names = names_for(g, format)?
+    let levels: Vec<LevelSpec> = [vanilla_levels()[0].clone()]
+    std.r#test.with_temp_dir("mcsave-biomes", { dir =>
+        let whole = vanilla_1214(g, m, dir)?
+        let world = world_as(g, dir, format, names)?
+        let kinds: Vec<str> = []
+        for start in 0..2 {
+            let s = open_named(world, names, StoreOptions { format, sync: false }, levels)?
+            defer close_shown(move s)
+            at_desk({ desk =>
+                let biomes = mcchunk.BiomeDesk.new()
+                let w = Worker.new()
+                let differ: u64 = 0
+                let edge: u64 = 0
+                // Each is saved before the next is loaded. Beside a finished chunk vanilla goes by its blocks' biomes, no longer by its
+                // quarters, and the recorder (mcstore's `GenRegion.terrain`) finished the chunks in this order too.
+                for z in 0..8i32 { for x in 0..8i32 {
+                    if start == 0 {
+                        // Without a generator it's refused, and stays.
+                        let lines: Vec<mcanvil.LogLine> = []
+                        let mine = Worker.new()
+                        if !(s.load_chunk(mut mine, g.d, g.facts.tables(), 0, x, z, mut lines) is .Refused { .. }) { fail bad("$x $z has no biomes and was loaded") }
+                        if s.saved_status(mut mine, 0, x, z, mut lines) != NEEDS_BIOMES { fail bad("the status of $x $z") }
+                    }
+                    let c = load_with(g, m, s, st, mut biomes, desk, x, z)?
+                    if !c.full() || c.changed != (start == 0) { fail bad("$x $z: full ${c.full()}, changed ${c.changed}") }
+                    let save = again(g, c)
+                    let now = nbt_of(s.names, mut w, save)?
+                    // It stays old, so that new land goes on fitting it; vanilla's recording never was.
+                    if now.remove(BLENDING).is_none() { fail bad("start $start, chunk $x $z isn't old any more") }
+                    let k = (z * 8 + x).to_u64()
+                    let want = whole[k].tag.clone()
+                    // By block: the same biomes in another order of the palette are the same.
+                    let other: u64 = 0
+                    let one = ""
+                    for y in 0..c.chunk.sections.len() { for i in 0..4096u64 {
+                        let (a, b) = (whole[k].chunk.sections[y].biomes.get(i), c.chunk.sections[y].biomes.get(i))
+                        if a == b { continue }
+                        // A block's biome is that of a quarter block up to two blocks off. Around the old land those are blended with it
+                        // (`Blender.getBiomeResolver`), and vanilla's recording had nothing old: only there may it differ.
+                        let (bx, bz) = (x * 16 + (i & 15).to_i32(), z * 16 + (i >> 4 & 15).to_i32())
+                        // The chunk after it then goes by those blocks, for whole quarters.
+                        if bx < 6 || bz < 6 || bx >= 126 || bz >= 126 {
+                            // It takes the biome of the old land nearest to it.
+                            if near_biome(whole[k].chunk, (i & 15).to_i32(), y.to_i32() * 16 + (i >> 8).to_i32(), (i >> 4 & 15).to_i32(), b) { edge += 1; continue }
+                        }
+                        other += 1
+                        if one == "" { one = "the first is $b, not $a, at ${x * 16 + (i & 15).to_i32()} ${y.to_i32() * 16 - 64 + (i >> 8).to_i32()} ${z * 16 + (i >> 4 & 15).to_i32()}" }
+                    } }
+                    if other != 0 {
+                        dbg("start $start, chunk $x $z: $other blocks have another biome; $one")
+                        differ += 1
+                    }
+                    // Block entities wait for their first tick, as in vanilla.
+                    let diff = difference(.Compound(without_light(without_packed(in_order(want)))), .Compound(without_light(without_packed(in_order(now)))), "")
+                    // Vanilla takes the light out of everything from before data version 4537, and makes it again.
+                    if c.rest.light_correct { fail bad("$x $z says that its light is right") }
+                    if diff != "" { fail bad("start $start, chunk $x $z: $diff") }
+                    for s in c.chunk.sections { let b = "${s.biomes.get(0)}"; if !kinds.contains(b) { kinds.push(b) } }
+                    if start == 0 { s.put_chunk(0, move save) }
+                } }
+                dbg("mcsave: $edge blocks beside new land have a biome blended with it")
+                if differ != 0 { fail bad("start $start: $differ of 64 chunks have other biomes") }
+                write_all(s)?
+            })?
+        }
+        dbg("mcsave: 64 chunks as 1.21.4 saved them are vanilla's again, twice, with ${kinds.len()} biomes in their corners")
+        if kinds.len() < 3 { fail bad("too few biomes to tell anything") }
+    })?
+}
+
+/// Whether the copy `name` is of one of these chunks.
+fn names_one(name: str, chunks: Vec<(i32, i32)>) -> bool {
+    for (x, z) in chunks { if name.starts_with("c.$x.$z.") { return true } }
+    false
+}
+
+/// Whether a biome is that of a block of the chunk up to a quarter and two blocks away. `y` counts from its bottom.
+fn near_biome(c: mcworld.Chunk, x: i32, y: i32, z: i32, biome: u16) -> bool {
+    for dy in -6..=6i32 { for dz in -6..=6i32 { for dx in -6..=6i32 {
+        let (ax, ay, az) = (x + dx, y + dy, z + dz)
+        if ax < 0 || ax > 15 || az < 0 || az > 15 || ay < 0 || ay >= c.height() { continue }
+        if c.sections[(ay >> 4).to_u64()].biomes.get(((ay & 15) << 8 | az << 4 | ax).to_u64()) == biome { return true }
+    } } }
+    false
+}
+
+/// Vanilla writes an `UpgradeData` with empty lists once as one that asks for nothing, and never again: `UpgradeData.isEmpty`
+/// goes by whether there are lists, `write` by what is in them.
+fn without_nothing(chunk: mcnbt.Compound) -> mcnbt.Compound {
+    let out = chunk.clone()
+    if out.get_compound("UpgradeData") is .Some(u) && u.len() == 1 && u.get("Sides") is .Some(.Byte(0)) { let _ = out.remove("UpgradeData") }
+    out
+}
+
+/// And without the biomes, which are compared by block.
+fn without_light(chunk: mcnbt.Compound) -> mcnbt.Compound {
+    let out = chunk.clone()
+    let _ = out.remove("isLightOn")
+    let .Some(.List(list)) = out.remove("sections") else { return out }
+    let done: Vec<mcnbt.Tag> = []
+    for t in list {
+        let .Compound(b) = t else { continue }
+        let b = b.clone()
+        let _ = b.remove("BlockLight")
+        let _ = b.remove("SkyLight")
+        let _ = b.remove("biomes")
+        // Those above and below the world have nothing else.
+        if b.entries().len() > 1 { done.push(.Compound(move b)) }
+    }
+    out.put_list("sections", move done)
+    out
+}
+
+fn without_packed(chunk: mcnbt.Compound) -> mcnbt.Compound {
+    let out = chunk.clone()
+    let .Some(.List(list)) = out.remove("block_entities") else { return out }
+    let done: Vec<mcnbt.Tag> = []
+    for t in list {
+        let .Compound(b) = t else { continue }
+        let b = b.clone()
+        let _ = b.remove("keepPacked")
+        done.push(.Compound(move b))
+    }
+    out.put_list("block_entities", move done)
+    out
+}
+
+test "upgraded chunks get vanilla's biomes, vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { biomes_again(.Vanilla)? } }
+test "upgraded chunks get vanilla's biomes, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { biomes_again(.Compact)? } }
+
+/// Asks the generator for chunks, and puts into the world what it makes, or, if it says that a chunk is saved, that. Gives how many
+/// of each there were.
+fn ask_for(g: Game, m: mcchunk.Maker, s: view Store, st: Structures, at: Vec<(i32, i32)>) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { TestFailed } {
+    let library: view mcstruct.Library = held_in(m.library) ?? fail bad("no structures")
+    let ports = mcchunk.Ports.new(4)
+    ports.saves = true
+    ports.limits.as_asked = false
+    let made: u64 = 0
+    let there: Vec<(i32, i32)> = []
+    let wrong: str = ""
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { mcchunk.plan_chunks(ports, m) })
+        for _ in 0..4 { tasks.push_linear(fork { own_desk(ports, m, s, st) }) }
+        for (x, z) in at { let _ = ports.want(0, x, z, .Full, 0) }
+        let lines: Vec<mcanvil.LogLine> = []
+        for _ in 0..at.len() {
+            let .Some(one) = ports.wait() else { break }
+            let mcchunk.Made { x, z, outcome, .. } = move one
+            match move outcome {
+                .Full { chunk, rest } => {
+                    match move s.made_chunk(library, st, g.d, g.facts.tables(), 0, move chunk, move rest, mut lines) { .Ok(c) => s.put_chunk(0, again(g, c)), .Err(why) => wrong = why.clone() }
+                    made += 1
+                },
+                .Failed { why } => wrong = "$x $z: $why",
+                _ => there.push((x, z)),
+            }
+        }
+        let _ = ports.flush()
+        let _ = ports.wait()
+        ports.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    ports.release()
+    if wrong != "" { fail bad(wrong) }
+    at_desk({ desk =>
+        let biomes = mcchunk.BiomeDesk.new()
+        for (x, z) in there { s.put_chunk(0, again(g, load_with(g, m, s, st, mut biomes, desk, x, z)?)) }
+    })?
+    (made, there.len())
+}
+
+/// The blocks of a chunk as it is saved, whatever has to be done again.
+fn blocks_of(s: view Store, x: i32, z: i32) -> mcworld.Chunk needs { std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    match move s.load_saved(mut w, 0, x, z, mut lines) { .Found(c) => c.chunk.clone(), _ => { show(lines, 3); fail bad("chunk $x $z can't be read") } }
+}
+
+/// How many blocks from `low` up differ.
+fn changed_blocks(a: mcworld.Chunk, b: mcworld.Chunk, low: i32) -> u64 {
+    let n: u64 = 0
+    for y in low..a.min_y() + a.height() { for z in 0..16i32 { for x in 0..16i32 { if a.get_block(x, y, z) != b.get_block(x, y, z) { n += 1 } } } }
+    n
+}
+
+/// Every chunk of an old world and those around it are asked for; the old land stays, and it all is there after a stop.
+fn plays_on(name: str, format: Format, dir: str, g: Game, reach: i32, low: i32) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let m = seeded_maker(g, "minecraft:overworld", REGION_SEED)?
+    let st = structures_for(g)?
+    let names = names_for(g, format)?
+    let levels: Vec<LevelSpec> = [vanilla_levels()[0].clone()]
+    let world = world_as(g, dir, format, names)?
+    let old: Vec<(i32, i32)> = []
+    with_store(g, dir, SMALL, { s => for c in all_chunks(s.levels[0]) { old.push(c) } })?
+    let at: Vec<(i32, i32)> = []
+    for (x, z) in old { for dx in -reach..=reach { for dz in -reach..=reach { if !at.contains((x + dx, z + dz)) { at.push((x + dx, z + dz)) } } } }
+    let before: Vec<mcworld.Chunk> = []
+    let after: Vec<str> = []
+    let losing: Vec<(i32, i32)> = []
+    let counts = (0u64, 0u64)
+    for start in 0..2 {
+        let s = open_named(world, names, StoreOptions { format, sync: false }, levels)?
+        defer close_shown(move s)
+        if start == 0 {
+            for (x, z) in old {
+                before.push(blocks_of(s, x, z)?)
+                let lines: Vec<mcanvil.LogLine> = []
+                let w = Worker.new()
+                let _ = s.load_saved(mut w, 0, x, z, mut lines)
+                if lost_part(lines, 0) {
+                    if losing.is_empty() { for l in lines { if l.level is .Error { dbg("mcsave: $name: chunk $x $z loses something: ${l.message}"); break } } }
+                    losing.push((x, z))
+                }
+            }
+            counts = ask_for(g, m, s, st, at)?
+        }
+        // Only of chunks that lose something is a copy kept, not of all that are old.
+        if std.sys.Fs.exists(s.levels[0].damaged)? {
+            for f in std.sys.Fs.list(s.levels[0].damaged)? { if !names_one(f.name, losing) { fail bad("$name: ${f.name} is kept as damaged, and nothing of it was lost") } }
+        }
+        let w = Worker.new()
+        for i in 0..old.len() {
+            let (x, z) = old[i]
+            let c = load_any(g, s, x, z)?
+            let n = changed_blocks(before[i], c.chunk, low)
+            if n != 0 { fail bad("$name: $n blocks of the old chunk $x $z changed") }
+        }
+        for i in 0..at.len() {
+            let c = load_any(g, s, at[i].0, at[i].1)?
+            if !c.full() { fail bad("${at[i].0} ${at[i].1} isn't finished") }
+            let text = mcnbt.Tag.Compound(without_nothing(in_order(nbt_of(s.names, mut w, again(g, c))?))).to_snbt()
+            if start == 0 { after.push(text) } else if text != after[i] {
+                let was = mcnbt.parse_compound(after[i]) catch { _ => fail bad("bad SNBT") }
+                let is = mcnbt.parse_compound(text) catch { _ => fail bad("bad SNBT") }
+                fail bad("${at[i].0} ${at[i].1} isn't the same after a stop: ${difference(.Compound(was), .Compound(is), "")}")
+            }
+        }
+        write_all(s)?
+    }
+    let _ = dbg("mcsave: $name: ${old.len()} old chunks and ${at.len() - old.len()} around them; ${counts.0} were made, ${counts.1} came as saved; the old land is as it was; ${losing.len()} had something nobody knows")
+}
+
+fn old_regions(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/w/dimensions/minecraft/overworld/region")?
+    for e in std.sys.Fs.list(fixture("mcstore/slime/$name/region"))? {
+        std.sys.Fs.write("$dir/w/dimensions/minecraft/overworld/region/${e.name}", std.sys.Fs.read(fixture("mcstore/slime/$name/region/${e.name}"))?)?
+    }
+}
+
+fn ancient(name: str, format: Format) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    std.r#test.with_temp_dir("mcsave-ancient", { dir =>
+        a_world(dir)?
+        old_regions(dir, name)?
+        // Their lowest blocks give way to what lies below.
+        plays_on(name, format, dir, g, 1, 5)?
+    })?
+}
+
+/// A finished chunk as 1.12.2 saved it: stone, dirt and grass up to y 63, and a tower of gold blocks beside the middle.
+fn of_1_12_2(x: i32, z: i32) -> mcnbt.Compound {
+    let level = mcnbt.Compound.new()
+    level.put_int("xPos", x)
+    level.put_int("zPos", z)
+    level.put_bool("TerrainPopulated", true)
+    level.put_bool("LightPopulated", true)
+    level.put_long("InhabitedTime", 77)
+    level.put_long("LastUpdate", 5)
+    level.put("Biomes", .ByteArray(Vec.filled(256, 1i8)))
+    level.put("HeightMap", .IntArray(Vec.filled(256, 64i32)))
+    level.put_list("Entities", [])
+    level.put_list("TileEntities", [])
+    let sections: Vec<mcnbt.Tag> = []
+    for y in 0..5i32 {
+        let blocks: Vec<i8> = Vec.filled(4096, 0i8)
+        for i in 0..4096u64 {
+            let up = y * 16 + (i >> 8).to_i32()
+            blocks[i] = if up == 0 { 7 } else if up < 60 { 1 } else if up < 63 { 3 } else if up == 63 { 2 } else if i & 255 == 0x88 { 41 } else { 0 }
+        }
+        let s = mcnbt.Compound.new()
+        s.put("Y", .Byte(y.to_i8()))
+        s.put("Blocks", .ByteArray(blocks))
+        s.put("Data", .ByteArray(Vec.filled(2048, 0i8)))
+        s.put("BlockLight", .ByteArray(Vec.filled(2048, 0i8)))
+        s.put("SkyLight", .ByteArray(Vec.filled(2048, -1i8)))
+        sections.push(.Compound(move s))
+    }
+    level.put_list("Sections", move sections)
+    let root = mcnbt.Compound.new()
+    root.put_int("DataVersion", 1343)
+    root.put_compound("Level", move level)
+    root
+}
+
+fn from_1_12_2(format: Format) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    std.r#test.with_temp_dir("mcsave-ancient", { dir =>
+        a_world(dir)?
+        with_store(g, dir, SMALL, { s => for x in 0..3i32 { for z in 0..3i32 { put_raw_chunk(s.levels[0], x, z, of_1_12_2(x, z))? } } })?
+        with_store(g, dir, SMALL, { s =>
+            let c = blocks_of(s, 1, 1)?
+            for (y, name) in [(70i32, "minecraft:gold_block"), (63, "minecraft:grass_block"), (62, "minecraft:dirt"), (30, "minecraft:stone")] {
+                let there: str = ""
+                mcdata.push_state_text(g.d, c.get_block(8, y, 8).to_u32(), mut there)
+                if !there.starts_with(name) { fail bad("$y is $there, not $name") }
+            }
+        })?
+        plays_on("1.12.2", format, dir, g, 1, 5)?
+    })?
+}
+
+test "a world of 1.12.2 is played on" { provide { std.sys.Host, std.tasks.PoolTasks } { from_1_12_2(.Vanilla)? } }
+test "a world of 1.12.2 is played on, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { from_1_12_2(.Compact)? } }
+
+/// Six chunks of random numbers that vanilla's own classes refuse with the same words, asked with its upgrade of them.
+test "chunks of 1.12.2 that vanilla can't read are kept and made anew" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = game()?
+        std.r#test.with_temp_dir("mcsave-ancient", { dir =>
+            a_world(dir)?
+            old_regions(dir, "w1343")?
+            with_store(g, dir, SMALL, { s =>
+                let w = Worker.new()
+                let at = all_chunks(s.levels[0])
+                if at.len() != 6 { fail bad("${at.len()} chunks") }
+                for (x, z) in at {
+                    let lines: Vec<mcanvil.LogLine> = []
+                    let got = s.load_saved(mut w, 0, x, z, mut lines)
+                    if !(got is .Damaged { why } && why == "MissingPaletteEntryException: Missing Palette entry for index 3073.") { show(lines, 3); fail bad("$x $z") }
+                    let copies: u64 = 0
+                    for e in std.sys.Fs.list(s.levels[0].damaged)? { if e.name.starts_with("c.$x.$z.chunk.") { copies += 1 } }
+                    if copies != 1 { fail bad("$copies copies of $x $z") }
+                }
+            })?
+        })?
+    }
+}
+test "a world of 1.13 is played on" { provide { std.sys.Host, std.tasks.PoolTasks } { ancient("w1513", .Vanilla)? } }
+test "a world of 1.14 is played on" { provide { std.sys.Host, std.tasks.PoolTasks } { ancient("w1976", .Vanilla)? } }
+test "a world of 1.15 is played on" { provide { std.sys.Host, std.tasks.PoolTasks } { ancient("w2230", .Vanilla)? } }
+test "a world of 1.15 is played on, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { ancient("w2230", .Compact)? } }
+
+fn beside_1214(format: Format) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    std.r#test.with_temp_dir("mcsave-beside", { dir =>
+        a_world(dir)?
+        with_store(g, dir, SMALL, { s =>
+            let w = Worker.new()
+            for x in 0..3i32 { for z in 0..3i32 { put_raw_chunk(s.levels[0], x, z, as_1_21_4(nbt_of(s.names, mut w, made_up(x, z, 9, FULL))?))? } }
+        })?
+        plays_on("1.21.4", format, dir, g, 2, -64)?
+    })?
+}
+
+test "a world of 1.21.4 is played on, vanilla's format" { provide { std.sys.Host, std.tasks.PoolTasks } { beside_1214(.Vanilla)? } }
+test "a world of 1.21.4 is played on, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { beside_1214(.Compact)? } }
+
+/// Vanilla's recorded old chunks: what they say has to be done again is still there after they were saved again.
+fn recorded(format: Format, part: u64, parts: u64, least: u64) needs { std.sys.Host, std.tasks.Tasks } fails { TestFailed, std.Malformed, std.sys.IoError, std.json.Bad } {
+    let g = game()?
+    let text = golden_rows("datafix")?
+    let names = names_for(g, format)?
+    let levels: Vec<LevelSpec> = [vanilla_levels()[0].clone()]
+    std.r#test.with_temp_dir("mcsave-recorded", { dir =>
+        a_world(dir)?
+        let wanted: Vec<bool> = []
+        with_store(g, dir, SMALL, { s =>
+            let seen: u64 = 0
+            for line in text.lines() {
+                if !line.contains("\"input\":{\"type\":\"chunk\"") { continue }
+                seen += 1
+                if seen % parts != part { continue }
+                let row = std.json.Value.parse(line)?
+                let none = std.json.Value.Null
+                put_raw_chunk(s.levels[0], (wanted.len() % 30).to_i32(), (wanted.len() / 30).to_i32(), snbt_of(row.get_view("input") ?? none)?)?
+                wanted.push(mcanvil.get_str(row.get_view("output") ?? none, "snbt").contains("retrogen:{"))
+            }
+        })?
+        let world = world_as(g, dir, format, names)?
+        let before: Vec<str> = []
+        let facts: Vec<str> = []
+        let again_count: u64 = 0
+        let blending: u64 = 0
+        let stopped: u64 = 0
+        for start in 0..2 {
+            let s = open_named(world, names, StoreOptions { format, sync: false }, levels)?
+            defer close_shown(move s)
+            let w = Worker.new()
+            for i in 0..wanted.len() {
+                let x = (i % 30).to_i32()
+                let z = (i / 30).to_i32()
+                let lines: Vec<mcanvil.LogLine> = []
+                let level = s.saved_status(mut w, 0, x, z, mut lines)
+                let f = s.facts(mut w, 0, x, z, mut lines)
+                let old = s.old_near(0, x, z)
+                match move s.load_saved(mut w, 0, x, z, mut lines) {
+                    .Found(c) => {
+                        let c = move c
+                        c.finish(g.facts.tables())
+                        if (level & mcchunk.SAVED_AGAIN != 0) != f.again.is_some() { fail bad("$x $z: level $level") }
+                        if wanted[i] != f.again.is_some() && c.rest.status != FULL { fail bad("$x $z has something to do again: ${f.again.is_some()}") }
+                        // `isOldChunkAround` may say yes for others beside it, but never no.
+                        if f.old.is_some() && !old { fail bad("$x $z is old, and nobody knows") }
+                        if f.again.is_some() { again_count += 1 }
+                        if f.old.is_some() { blending += 1 }
+                        let save = ChunkSave { chunk: c.chunk, rest: c.rest }
+                        let text = mcnbt.Tag.Compound(without_nothing(in_order(nbt_of(s.names, mut w, save)?))).to_snbt()
+                        let fact = "$level ${described(f)}"
+                        if start == 0 {
+                            before.push(text)
+                            facts.push(fact)
+                            s.put_chunk(0, move save)
+                            if s.saved_status(mut w, 0, x, z, mut lines) != level || described(s.facts(mut w, 0, x, z, mut lines)) != described(f) { fail bad("$x $z isn't known as it was put") }
+                        } else if text != before[i] || fact != facts[i] {
+                            let was = mcnbt.parse_compound(before[i]) catch { _ => fail bad("bad SNBT") }
+                            let is = mcnbt.parse_compound(text) catch { _ => fail bad("bad SNBT") }
+                            fail bad("$x $z isn't the same after a stop: ${difference(.Compound(was), .Compound(is), "")}; $fact and ${facts[i]}")
+                        }
+                    },
+                    // Those that can't be read, by vanilla either.
+                    .Damaged { .. } | .Missing => if start == 0 { before.push(""); facts.push("") } else if before[i] != "" { fail bad("$x $z is gone") },
+                    // Vanilla's recordings have a few with blocks that no game saved with their status.
+                    _ => {
+                        if !s.is_stopped(0, x, z) { fail bad("$x $z is refused") }
+                        if start == 0 { before.push("stopped"); facts.push(""); stopped += 1 } else if before[i] != "stopped" { fail bad("$x $z is refused now") }
+                    },
+                }
+            }
+            write_all(s)?
+        }
+        dbg("mcsave: of ${wanted.len()} recorded old chunks ${again_count / 2} have steps to run again and ${blending / 2} are blended with, before and after a stop; $stopped are damaged and stay as they are")
+        if stopped > 6 { fail bad("$stopped are stopped") }
+        if again_count / 2 < least || blending == 0 { fail bad("too few") }
+    })?
+}
+
+fn described(f: OldFacts) -> str {
+    let out: str = ""
+    if f.again is .Some(a) { out.push("again ${a.target} ${a.steps} ${a.missing_bedrock[0]} ${a.missing_bedrock[1]} ${a.missing_bedrock[2]} ${a.missing_bedrock[3]} ") }
+    if f.old is .Some(o) { out.push("old ${o.min_section} ${o.max_section} ${o.blends}"); for h in o.heights { out.push(" ${h}") } }
+    out
+}
+
+test "recorded old chunks keep what is to be done again 1" { provide { std.sys.Host, std.tasks.PoolTasks } { recorded(.Vanilla, 0, 2, 40)? } }
+test "recorded old chunks keep what is to be done again 2" { provide { std.sys.Host, std.tasks.PoolTasks } { recorded(.Vanilla, 1, 2, 40)? } }
+test "recorded old chunks keep what is to be done again, compact format" { provide { std.sys.Host, std.tasks.PoolTasks } { recorded(.Compact, 0, 2, 40)? } }
+
+/// A chunk's `structures` with one start of one piece, `down` blocks lower than it was, referred to `references` times.
+fn a_start(x: i32, z: i32, down: i32, references: i32) -> mcnbt.Compound fails { TestFailed } {
+    let y = 70 - down
+    mcnbt.parse_compound("{References:{},starts:{\"minecraft:swamp_hut\":{id:\"minecraft:swamp_hut\",ChunkX:$x,ChunkZ:$z,references:$references,Children:[{id:\"minecraft:tesh\",BB:[I;${x * 16},$y,${z * 16},${x * 16 + 6},${y + 6},${z * 16 + 8}],O:0,GD:0,Width:7,Height:7,Depth:9,HPos:${if down == 0 { -1 } else { y }},Witch:0b,Cat:0b}]}}}") catch { _ => fail bad("bad SNBT") }
+}
+
+/// What a save says of the hut: its height, and how often it's referred to.
+fn hut_in(structures: mcnbt.Compound) -> (i32, i32) {
+    let .Some(starts) = structures.get_compound("starts") else { return (-1, -1) }
+    let .Some(hut) = starts.get_compound("minecraft:swamp_hut") else { return (-1, -1) }
+    let .Some(pieces) = hut.get_list("Children") else { return (-1, -1) }
+    if pieces.len() != 1 { return (-1, -1) }
+    let .Compound(p) = pieces[0] else { return (-1, -1) }
+    ((p.get_int_array("BB") ?? return (-1, -1))[1], hut.get_int("references") ?? -1)
+}
+
+fn with_hut(x: i32, z: i32, status: u32, down: i32, references: i32) -> ChunkSave fails { TestFailed } {
+    let c = made_up(x, z, 9, status)
+    c.rest.structures = a_start(x, z, down, references)?
+    c
+}
+
+/// Tells of the chunk's structures as the generator does. The lowest blocks of those it has then.
+fn tell_pieces(s: view Store, library: mcstruct.Library, st: Structures, desk: std.sync.Mutex<Desk>, x: i32, told: Vec<mcstruct.Start>) -> Vec<i32> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<i32> = []
+    provide { GeneratorSaves(s, library, st, desk) } {
+        mcchunk.SavedChunks.starts_changed(0, x, 0, told.clone())
+        for one in mcchunk.SavedChunks.starts(0, x, 0) ?? [] { out.push(one.bb.y0) }
+    }
+    out
+}
+
+fn new_pieces(format: Format) needs { std.sys.Host } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    let st = structures_for(g)?
+    let bytes = std.sys.Fs.read(fixture("mcstruct/structures.dat"))?
+    let library = mcstruct.load(bytes.view_of(), g.d) catch { _ => fail bad("a bad structures.dat") }
+    let options = StoreOptions { format, sync: false }
+    std.r#test.with_temp_dir("mcsave-pieces", { dir =>
+        // On the disk whole and half made, waiting to be written, and never saved.
+        with_store(g, dir, options, { s =>
+            s.put_chunk(0, with_hut(0, 0, FULL, 0, 3)?)
+            s.put_chunk(0, with_hut(1, 0, TERRAIN, 0, 4)?)
+            write_all(s)?
+        })?
+        with_store(g, dir, options, { s => at_desk({ desk =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            s.put_chunk(0, with_hut(2, 0, FULL, 0, 5)?)
+            let now = mcstruct.load_starts(library, st.names, a_start(0, 0, 9, 1)?, st.seed)
+            if now.len() != 1 { fail bad("no hut") }
+            for x in 0..4i32 {
+                let told = mcstruct.load_starts(library, st.names, a_start(x, 0, 9, 1)?, st.seed)
+                if tell_pieces(s, library, st, desk, x, told) != [61] { fail bad("the generator isn't told of $x") }
+                if s.saved_status(mut w, 0, x, 0, mut lines) != [10u8, 5, 10, 1][x.to_u64()] { fail bad("the status of $x") }
+            }
+            // The world saves what it had from before: the pieces stay new, the count is the world's.
+            s.put_chunk(0, with_hut(2, 0, FULL, 0, 6)?)
+            write_all(s)?
+            s.put_chunk(0, with_hut(3, 0, FULL, 0, 7)?)
+            show(lines, 3)
+            write_all(s)?
+        })? })?
+        with_store(g, dir, options, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            let got: Vec<(i32, i32)> = []
+            for x in 0..4i32 {
+                match move s.load_saved(mut w, 0, x, 0, mut lines) {
+                    .Found(c) => {
+                        got.push(hut_in(c.rest.structures))
+                        // Nothing else of the chunk is lost.
+                        if changed_blocks(c.chunk, made_up(x, 0, 9, FULL).chunk, -64) != 0 { fail bad("the blocks of $x") }
+                    },
+                    _ => fail bad("$x is gone"),
+                }
+            }
+            dbg("mcsave: huts after a restart: $got")
+            if got != [(61, 3), (61, 4), (61, 6), (61, 7)] { fail bad("huts") }
+        })?
+    })?
+}
+
+test "pieces that changed are saved wherever their chunk is, vanilla's format" { provide { std.sys.Host } { new_pieces(.Vanilla)? } }
+test "pieces that changed are saved wherever their chunk is, compact format" { provide { std.sys.Host } { new_pieces(.Compact)? } }
+
+fn noted(format: Format) needs { std.sys.Host } fails { TestFailed, std.Malformed, std.sys.IoError } {
+    let g = game()?
+    let options = StoreOptions { format, sync: false }
+    let old = mcnbt.parse_compound("{blending_data:{min_section:0,max_section:16}}") catch { _ => fail bad("bad SNBT") }
+    let heights: Vec<f32> = []
+    for i in 0..16 { heights.push(60.0f32 + i.to_f32()) }
+    std.r#test.with_temp_dir("mcsave-heights", { dir =>
+        with_store(g, dir, options, { s =>
+            let c = made_up(40, 5, 9, FULL)
+            c.rest.opaque = packed_kept(old) ?? fail bad("no bytes")
+            s.put_chunk(0, move c)
+            for x in 0..3i32 { s.put_chunk(0, made_up(x, 0, 9, FULL)) }
+            write_all(s)?
+        })?
+        with_store(g, dir, options, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            // Seven chunks away, across the edge of the region, and no farther.
+            let places: Vec<(i32, i32, bool)> = [(40, 5, true), (33, 5, true), (47, 12, true), (32, 5, false), (48, 5, false), (40, 13, false), (31, -2, false), (40, -2, true), (40, -3, false), (0, 0, false)]
+            for (x, z, near) in places {
+                if s.old_near(0, x, z) != near { fail bad("old chunks near $x $z") }
+            }
+            assert s.facts(mut w, 0, 40, 5, mut lines).old is .Some(o) && o.heights.is_empty() && o.blends
+            s.keep_heights(0, 40, 5, heights)
+            s.keep_heights(0, 0, 0, heights)
+            assert s.facts(mut w, 0, 40, 5, mut lines).old is .Some(o) && o.heights == heights
+            assert s.facts(mut w, 0, 0, 0, mut lines).old.is_none()
+            // The world saves it as it was loaded.
+            s.put_chunk(0, again(g, load_any(g, s, 40, 5)?))
+            write_all(s)?
+        })?
+        with_store(g, dir, options, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            assert s.facts(mut w, 0, 40, 5, mut lines).old is .Some(o) && o.heights == heights && o.min_section == 0 && o.max_section == 16
+        })?
+    })?
+}
+
+test "heights of old chunks are saved with them, vanilla's format" { provide { std.sys.Host } { noted(.Vanilla)? } }
+test "heights of old chunks are saved with them, compact format" { provide { std.sys.Host } { noted(.Compact)? } }
+
+/// Beside old chunks, a server that is stopped half way makes the same land as one that isn't.
+test "generation beside old chunks goes on after a stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = game()?
+        let m = seeded_maker(g, "minecraft:overworld", REGION_SEED)?
+        let st = structures_for(g)?
+        let names = names_for(g, .Vanilla)?
+        let levels: Vec<LevelSpec> = [vanilla_levels()[0].clone()]
+        let options = StoreOptions { sync: false }
+        std.r#test.with_temp_dir("mcsave-half-old", { dir =>
+            let lands: Vec<Vec<str>> = []
+            for stops in [false, true] {
+                let home = "$dir/$stops"
+                std.sys.Fs.make_dir_all("$home/w/dimensions/minecraft/overworld/region")?
+                a_world(home)?
+                std.sys.Fs.write("$home/w/dimensions/minecraft/overworld/region/r.0.0.mca", std.sys.Fs.read(fixture("mcstore/slime/w2230/region/r.0.0.mca"))?)?
+                let first: Vec<(i32, i32)> = []
+                let rest: Vec<(i32, i32)> = []
+                let old = with_store(g, home, SMALL, { s => all_chunks(s.levels[0]) })?
+                for x in old[0].0 - 2..old[0].0 + 3 { for z in old[0].1 - 2..old[0].1 + 3 { if x < old[0].0 { first.push((x, z)) } else { rest.push((x, z)) } } }
+                let half: u64 = 0
+                if stops {
+                    let s = open_named(home, names, options, levels)?
+                    defer close_shown(move s)
+                    let _ = ask_for(g, m, s, st, first)?
+                    write_all(s)?
+                    for (x, z) in rest {
+                        let w = Worker.new()
+                        let lines: Vec<mcanvil.LogLine> = []
+                        let level = s.saved_status(mut w, 0, x, z, mut lines) & ~mcchunk.SAVED_AGAIN
+                        if level >= mcchunk.SAVED_TERRAIN && level < mcchunk.SAVED_FULL { half += 1 }
+                    }
+                    if half == 0 { fail bad("nothing was half made") }
+                }
+                let s = open_named(home, names, options, levels)?
+                defer close_shown(move s)
+                if !stops { let _ = ask_for(g, m, s, st, first)? }
+                let _ = ask_for(g, m, s, st, rest)?
+                let w = Worker.new()
+                let land: Vec<str> = []
+                for (x, z) in first { land.push(mcnbt.Tag.Compound(in_order(nbt_of(s.names, mut w, again(g, load_any(g, s, x, z)?))?)).to_snbt()) }
+                for (x, z) in rest { land.push(mcnbt.Tag.Compound(in_order(nbt_of(s.names, mut w, again(g, load_any(g, s, x, z)?))?)).to_snbt()) }
+                lands.push(land)
+                dbg("mcsave: stopped $stops: ${old.len()} old chunks, $half of the others were half made at the stop")
+            }
+            let same: u64 = 0
+            for i in 0..25 { if lands[0][i] == lands[1][i] { same += 1 } }
+            if same != 25 { fail bad("only $same of 25 chunks are the same after a stop") }
+        })?
+    }
+}
+
+/// What tools/live_old.sh has the server itself upgrade and play on, when `$MCSAVE_KEEP` says where they stay.
+test "old worlds for the running server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = game()?
+        let m = seeded_maker(g, "minecraft:overworld", REGION_SEED)?
+        world_dir("old-1214", { dir =>
+            assert vanilla_1214(g, m, dir)?.len() == 64
+            with_store(g, dir, SMALL, { s => assert all_chunks(s.levels[0]).len() == 64 })?
+        })?
+        world_dir("old-1122", { dir =>
+            level_file(dir, { mut c => c.put_int("DataVersion", 1343) })?
+            with_store(g, dir, SMALL, { s => for x in 0..5i32 { for z in 0..5i32 { put_raw_chunk(s.levels[0], x, z, of_1_12_2(x, z))? } } })?
+        })?
+        world_dir("old-115", { dir =>
+            level_file(dir, { mut c => c.put_int("DataVersion", 2230) })?
+            old_regions(dir, "w2230")?
+            with_store(g, dir, SMALL, { s => assert all_chunks(s.levels[0]).len() > 0 })?
+        })?
+    }
+}

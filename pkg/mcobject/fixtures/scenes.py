@@ -813,7 +813,10 @@ def blow(s, d, p, a, most=60.0):
     else: s.say(f"strike {d} {how} {n!r}{by}")
 
 
-def dragons(s, k):
+def guarded(s, k): dragons(s, k, True)
+
+
+def dragons(s, k, shielded=False):
     """A dragon without a fight in each of its phases, among players, mobs, crystals and blocks."""
     r = s.r
     s.say("rule news 1")
@@ -832,6 +835,7 @@ def dragons(s, k):
     if r.random() < 0.1: s.say("origin %d %d,0,%d" % (d, r.randint(-20, 20), r.randint(-20, 20)))
     near = 14 if low else 40
     p = s.player(r.uniform(-near, near), r.choice([60.0, 60.0, y]), r.uniform(-near, near), r.uniform(-180, 180), *STRONG, *(["creative"] if r.random() < 0.12 else ["nogravity"] if r.random() < 0.3 else []))
+    if shielded: s.say("shield %d %d" % (p, r.choice([15, 60, 400, 2000])))
     if r.random() < 0.4: s.player(x + r.uniform(-9, 9), y + r.uniform(-4, 4), z + r.uniform(-9, 9), 0.0, *STRONG, "nogravity")
     a = s.spawn("arrow", 0.5, 150.0, 0.5, 0.0, "nogravity")
     for _ in range(r.randint(0, 4)):
@@ -935,7 +939,7 @@ def fights(s, k):
 GROUPS = {"boats": (boats, 500), "carts": (carts, 600), "new_carts": (new_carts, 600), "loose_carts": (loose_carts, 400), "hits": (hits, 400), "hoppers": (hoppers, 300), "getting_off": (getting_off, 500), "saved": (saved, 480),
           "frames": (frames, 600), "paintings": (paintings, 500), "cushions": (cushions, 500), "knots": (knots, 200), "stands": (stands, 600), "mannequins": (mannequins, 400), "decor_saved": (decor_saved, 720),
           "bolts": (bolts, 500), "crystals": (crystals, 300), "shows": (shows, 1100), "pistons": (pistons, 800), "names": (names, 300),
-          "dragons": (dragons, 440), "fights": (fights, 300)}
+          "dragons": (dragons, 440), "guarded": (guarded, 220), "fights": (fights, 300)}
 
 
 def main():

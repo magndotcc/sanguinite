@@ -12,11 +12,11 @@ const pack = (dir, name, files) => {
     const p = path.join(dir, 'world/datapacks', name, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof text === 'string' ? text : JSON.stringify(text))
   }
 }
-async function start (s, { keep = true, args = [] } = {}) {
+async function start (s, { keep = true, args = [], type = 'flat' } = {}) {
   const port = await freePort(); const props = { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw' }
   if (keep) {
     s.port = await freePort()
-    fs.writeFileSync(path.join(s.dir, 'server.properties'), Object.entries({ 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': 'minecraft\\:flat', 'server-port': s.port, ...props }).map(([k, v]) => `${k}=${v}\n`).join(''))
+    fs.writeFileSync(path.join(s.dir, 'server.properties'), Object.entries({ 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': `minecraft\\:${type}`, 'server-port': s.port, ...props }).map(([k, v]) => `${k}=${v}\n`).join(''))
   }
   await s.start({ keep, props, args })
   const r = new Rcon(port); assert.equal((await r.ask(1, 3, 'pw')).id, 1); let n = 10
@@ -88,9 +88,29 @@ const tests = {
     await start(s, { args: ['--safeMode'] }); assert.match(await s.say('datapack list enabled'), /1 data pack/); assert.equal((await s.stop()).code, 0)
   },
 
+  async structures_of_a_pack_are_built () {
+    // A hut high above every chunk, where nothing else is.
+    const s = fresh('packs-structures'); pack(s.dir, 'huts', {
+      'data/my/worldgen/structure/hut.json': { type: 'minecraft:jigsaw', biomes: '#minecraft:is_overworld', step: 'surface_structures', spawn_overrides: {}, start_pool: 'my:hut', size: 1, start_height: { absolute: 200 }, max_distance_from_center: 80, use_expansion_hack: false },
+      'data/my/worldgen/template_pool/hut.json': { fallback: 'minecraft:empty', elements: [{ weight: 1, element: { element_type: 'minecraft:single_pool_element', location: 'minecraft:igloo/top', projection: 'rigid', processors: 'minecraft:empty' } }] },
+      'data/my/worldgen/structure_set/huts.json': { structures: [{ structure: 'my:hut', weight: 1 }], placement: { type: 'minecraft:random_spread', spacing: 1, separation: 0, salt: 5 } }
+    }); await start(s, { type: 'normal' })
+    await s.say('forceload add 0 0'); let told
+    await until_(async () => { told = await s.say('fill 0 200 0 15 212 15 minecraft:air'); return /filled \d+ block/.test(told) }, 40000, 'a hut').catch(e => { throw new Error(`${e.message}: ${told}`) })
+    assert.equal((await s.stop()).code, 0)
+  },
+
+  /** In one function the line after `/forceload` finds the chunk, and what comes after it still runs in order. */
+  async a_function_finds_what_it_forced () {
+    const s = fresh('packs-forced')
+    pack(s.dir, 'first', { 'data/my/function/far.mcfunction': 'forceload add 6400 0\nsetblock 6401 100 1 gold_block\nexecute if block 6401 100 1 gold_block run scoreboard players add far seen 1\nforceload add 9600 0\nexecute if loaded 9601 100 1 run scoreboard players add far seen 1\n' }); await start(s)
+    await s.say('scoreboard objectives add seen dummy'); await s.say('function my:far')
+    assert.match(await s.say('scoreboard players get far seen'), /\b2\b/); assert.equal((await s.stop()).code, 0)
+  },
+
   async a_pack_can_be_made () {
     const s = fresh('packs-made'); await start(s)
-    assert.match(await s.say('datapack create mine "My pack"'), /Created/); await sleep(200)
+    assert.match(await s.say('datapack create mine "My pack"'), /Created/)
     assert.ok(fs.existsSync(path.join(s.dir, 'world/datapacks/mine/data'))); assert.equal(JSON.parse(fs.readFileSync(path.join(s.dir, 'world/datapacks/mine/pack.mcmeta'))).pack.description, 'My pack')
     assert.match(await s.say('datapack create mine "Again"'), /already/)
     assert.match(await s.say('datapack list available'), /mine/); assert.equal((await s.stop()).code, 0)

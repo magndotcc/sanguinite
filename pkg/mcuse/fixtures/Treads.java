@@ -85,4 +85,42 @@ final class Treads {
             Play.attack(p, e);
         }
     }
+
+    static void dragonparts() {
+        for (GameType mode : Hands.MODES) for (String arm : new String[] {"", "stick", "iron_sword[enchantments={sharpness:5,knockback:2,fire_aspect:2,sweeping_edge:3,unbreaking:3}]", "mace[enchantments={density:3,wind_burst:1}]", "iron_axe[enchantments={smite:3}]", "trident"})
+            for (int part = 0; part < 8; part++) for (String way : new String[] {"ground=1", "ground=0 fall=2.5", "ground=1 sprint=1", "ground=1 strength=5"}) {
+                ServerPlayer p = Hands.one("part " + part + "/" + arm + "/" + way, mode, arm, "");
+                // The dragon last: each of its parts draws a seed of its own.
+                Play.spawn("cow", 1.5, 64.0, 2.5);
+                var d = (net.minecraft.world.entity.boss.enderdragon.EnderDragon) Play.spawn("ender_dragon", 0.5, 64.0, 4.5);
+                Play.settle(p);
+                Play.set(p, way.split(" "));
+                var hit = d.getSubEntities()[part];
+                hit.setPos(0.5, 64.0, 2.5);
+                int k = part;
+                for (int n = 0; n < 2; n++) Play.step("hitpart " + p.getId() + " " + d.getId() + " " + k + " " + hit.getId(), () -> { p.attack(hit); UseLevel.log("K " + Rig.f(d.getHealth()) + " " + d.getRemainingFireTicks()); });
+            }
+    }
+
+    /** A trident's spin meets somebody. */
+    static void spins() {
+        for (GameType mode : Hands.MODES) for (String arm : new String[] {"trident[enchantments={riptide:3}]", "trident[enchantments={riptide:1,impaling:5,unbreaking:3}]", "trident[enchantments={riptide:2,sharpness:4,fire_aspect:2,knockback:2},damage=249]"})
+            for (String now : new String[] {"", "stick", "iron_sword", "mace"}) for (String kind : new String[] {"cow", "skeleton", "squid", "iron_golem", "armor_stand"}) for (String way : new String[] {"ground=1", "ground=0 fall=2.5", "ground=0 sprint=1"}) {
+                // They let go of the trident and have something else in the hand by then, or not.
+                int cell = now.isEmpty() ? 0 : 5;
+                ServerPlayer p = Hands.one("spin " + arm + "/" + now + "/" + kind + "/" + way, mode, now.isEmpty() ? arm : now, "");
+                if (cell > 0) Play.give(p, cell, "minecraft:" + arm);
+                Entity e = Play.spawn(kind, 0.5, 64.0, 2.0);
+                Play.settle(p);
+                Play.set(p, way.split(" "));
+                var s = p.getInventory().getItem(cell);
+                Play.step("spin " + p.getId() + " " + e.getId() + " " + cell, () -> {
+                    p.startAutoSpinAttack(20, 8.0f, s);
+                    java.lang.reflect.Method m = null;
+                    for (Class<?> c = p.getClass(); m == null; c = c.getSuperclass()) for (java.lang.reflect.Method x : c.getDeclaredMethods()) if (x.getName().equals("doAutoAttackOnTouch")) m = x;
+                    m.setAccessible(true);
+                    m.invoke(p, e);
+                });
+            }
+    }
 }

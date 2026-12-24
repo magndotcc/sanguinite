@@ -36,7 +36,11 @@ const BARREL = '100 -40 100'
 /// Older servers cannot be told which numbers to draw.
 const feeds = fs.readFileSync(arg('--bin')).includes('BMC_DRAWS')
 /// A command as it is typed here.
-const sent = r => r.text.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
+const sent = r => named(r).replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
+/// Two selectors take the first of several at one spot. Players in the air change places there in each tick, in vanilla too (see
+/// unlike.mjs), in the recording there is none: so these say by name whom they mean, and the answer and all after it are compared.
+const FIRST = new Map([['tag @n[x_rotation=..48,dx=1] add b', 'tag Alice add b'], ['tag @e[level=..9,nbt=!{Tags:["b"]},limit=1] add b', 'tag Bob add b']])
+const named = r => FIRST.get(r.text) ?? r.text
 
 /// The id of a player on a server in offline mode.
 function offlineId (name) {
@@ -51,6 +55,12 @@ const idOf = list => { const b = Buffer.alloc(16); list.forEach((x, i) => b.writ
 const exact = at => at.map(v => /[.e]/.test(String(v)) ? v : `${v}.0`).join(' ')
 
 const sortedNames = t => t.replace(/(player\(s\): )([\w, ]+)/g, (_, a, b) => a + b.split(', ').sort().join(', '))
+/// Waypoints go by the entities' numbers in vanilla's hash set, but by age in the recording's: the same ones, in any order.
+const sortedWaypoints = t => t.replace(/(waypoint\(s\) in [\w:]+: )(.+)/g, (_, a, b) => a + b.split(', ').sort().join(', '))
+  .replace(/(?<=commands\.waypoint\.list\.success",with:\[.*)\{click_event.*/s, l => l.replaceAll('{color:"gray",text:", "}', '').replace('],text:""}', '').split(/(?=\{click_event)/).map(e => e.replace(/[,\[\]{}" ]+$/, '')).sort().join('|'))
+/// The setup keeps players off the locator bar by a range of 0, see `begin`.
+const fullRange = t => t.replace(/(\{id: "minecraft:waypoint_transmit_range", (?:modifiers: \[[^\]]*\], )?base: )0\.0d/g, (_, a) => `${a}6.0E7d`)
+const sortedAttributes = t => t.replace(/(?:\{id: "[^"]*", modifiers: \[[^\]]*\], base: [^,{}\]]*\}(?:, )?)+/g, all => all.match(/\{id: "[^"]*", modifiers: \[[^\]]*\], base: [^,{}\]]*\}/g).sort().join(', '))
 const plainAttributes = t => t.replace(/\{id: "[^"]*", base: [^,{}\]]*\}(, )?/g, '').replace(/\}, \]/g, '}]')
 
 /// How high a standing player's eyes are, a float.
@@ -60,6 +70,8 @@ const EYES = Math.fround(1.62)
 /// item that falls, which has never moved here either.
 const born = t => t.split(/(?<= has the following entity data: )/).map(e => /Item: \{/.test(e) && PUSHED.test(e) ? e.replace(PUSHED, 'Motion: <drawn>').replace(/Rotation: \[[^\]]*\]/, 'Rotation: <drawn>') : e).join('')
   .replace(/amount: [^,}]+(?=, id: "minecraft:random_spawn_bonus")/g, 'amount: <drawn>').replace(/(LeftHanded|CanBreakDoors): [01]b/g, '$1: <drawn>').replace(/sound_variant: "[^"]*"/g, 'sound_variant: <drawn>')
+  // A summoned zombie comes with one of these in one of a hundred cases.
+  .replace(/, equipment: \{mainhand: \{count: 1, id: "minecraft:iron_(sword|spear|shovel)"\}\}|equipment: \{mainhand: \{count: 1, id: "minecraft:iron_(sword|spear|shovel)"\}\}, /g, '')
 
 /// What goes on with players, who tick here and not in the recording: they fall, learn recipes by what they hold and get used
 /// to wardens, their effects run out, and their clients turn within one circle.
@@ -67,15 +79,36 @@ function lived (vanilla, ours) {
   const clean = t => t.split(/(?<= has the following entity data: )/).map(e => {
     if (/^\[-?[\dE.-]+f, -?[\dE.-]+f\]/.test(e)) e = e.replace(/^\[(\S+)f, (\S+)f\]/, (_, y, p) => `[${turn(y)}f, ${turn(p)}f]`)
     if (!/playerGameType: /.test(e)) return e
-    return e.replace(/\bMotion: \[[^\]]*\]/, 'Motion: <lived>').replace(/fall_distance: [^,}]+/, 'fall_distance: <lived>').replace(/OnGround: [01]b/, 'OnGround: <lived>')
+    return e.replace(/\bMotion: \[[^\]]*\]/, 'Motion: <lived>').replace(/fall_distance: [^,}]+/, 'fall_distance: <lived>').replace(/OnGround: [01]b/, 'OnGround: <lived>').replace(/\bFire: -?\d+s/, 'Fire: <lived>')
+      // The setup's /gamemode leaves none behind where it was the same before, and its /tp into the Nether says where from.
+      .replace(/previousPlayerGameType: \d+, /, '').replace(/(, )?entered_nether_pos: \[[^\]]*\]/, '')
       .replace(/ticks_since_last_warning: \d+/, 'ticks_since_last_warning: <lived>').replace(/(toBeDisplayed|recipes): \[[^\]]*\]/g, '$1: <lived>')
       .replace(/\bRotation: \[(\S+)f, (\S+)f\]/, (_, y, p) => `Rotation: [${turn(y)}f, ${turn(p)}f]`)
   }).join('')
+  // Players who live on push what stands beside them, by 0.05 at most a time, and it adds up where time stands still; in the recording nobody pushes.
+  const still = 'Motion: [0.0d, 0.0d, 0.0d]', parts = vanilla.split(/(?<= has the following entity data: )/)
+  ours = ours.split(/(?<= has the following entity data: )/).map((e, i) => parts[i]?.includes(still) ? e.replace(/Motion: \[-?\d\.\d+(?:E-\d+)?d, 0\.0d, -?\d\.\d+(?:E-\d+)?d\]/, still) : e).join('')
   const v = clean(vanilla), left = [...v.matchAll(/duration: (\d+)/g)].map(m => Number(m[1]))
   let n = 0
   return [v, clean(ours).replace(/duration: (\d+)/g, (all, d) => { const was = left[n++]; return was >= d && was - d < 20000 ? `duration: ${was}` : all })]
 }
 const turn = a => { let x = Number(a) % 360; if (x >= 180) x -= 360; if (x < -180) x += 360; return Math.fround(x) + 0 }
+
+/// What /give shows as thrown at somebody's feet (it can't be picked up) flies where they look, but for a push by lot: up to 0.02 to
+/// the sides and 0.1 up or down. Where both are within that of one throw, ours is taken for vanilla's.
+/// What did not fit flies the same way, and belongs to them.
+const THROWN = /PickupDelay: 32767s|Owner: \[I; /
+function thrown (vanilla, ours) {
+  const v = vanilla.split(/(?<= has the following entity data: )/), o = ours.split(/(?<= has the following entity data: )/)
+  if (v.length !== o.length) return ours
+  const push = /Motion: \[(\S+)d, (\S+)d, (\S+)d\]/, turned = /Rotation: \[[^\]]*\]/
+  return o.map((e, i) => {
+    const a = push.exec(v[i]), b = push.exec(e)
+    if (!a || !b || !THROWN.test(v[i]) || !THROWN.test(e)) return e
+    if ([0.0401, 0.2001, 0.0401].some((most, k) => Math.abs(a[k + 1] - b[k + 1]) > most)) return e
+    return e.replace(push, a[0]).replace(turned, turned.exec(v[i])[0])
+  }).join('')
+}
 
 const PUSHED = /Motion: \[-?\d\.[\dE-]+d, 0\.2d, -?\d\.[\dE-]+d\]/
 
@@ -162,7 +195,7 @@ class Ids {
   bind (vanilla, ours) { this.there.set(vanilla, ours); this.here.set(ours, vanilla) }
   static split (s) {
     const ids = []
-    const shape = s.replace(/\[I;(-?\d+),(-?\d+),(-?\d+),(-?\d+)\]|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (m, a, b, c, d) => { ids.push(a === undefined ? m : idOf([a, b, c, d].map(Number))); return '<id>' })
+    const shape = s.replace(/\[I; ?(-?\d+), ?(-?\d+), ?(-?\d+), ?(-?\d+)\]|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, (m, a, b, c, d) => { ids.push(a === undefined ? m : idOf([a, b, c, d].map(Number))); return '<id>' })
     return { ids, shape }
   }
   same (vanilla, ours) {
@@ -207,6 +240,10 @@ class Play {
     this.must = must
     // Before anyone is here no mob comes, and none may come later.
     await must('gamerule spawn_mobs false')
+    // A mob goes on living under a player although time stands still, in vanilla too: a zombie would burn in the sun.
+    if (scene.runs.some(r => /\bride (@[aps]\S*|\w+) mount @\S*zombie/.test(r.text)) && !/weather|thunder/.test(JSON.stringify(scene.runs))) {
+      await must('weather rain 1000000'); await sleep(2500)
+    }
     await must('tick freeze')
     // What has its place in the End, and what falls from blocks that go, is not in the recording.
     await must('gamerule block_drops false')
@@ -220,8 +257,9 @@ class Play {
     }
     // Where the ticks themselves are asked about they go on, as in the recording, and no mob may come.
     if (scene.runs.some(r => /\btick /.test(r.text))) { await must('gamerule advance_time false'); await must('tick unfreeze') }
-    // New chunks of the Nether bring striders; the recording's are empty. Who asks for the rule finds it as it was there.
-    else { if (JSON.stringify(scene.runs).includes('spawn_mobs')) await must('gamerule spawn_mobs true'); await must('tick rate 200'); this.fast = true }
+    // The recording's world is made without generation, so nothing lives in it. Here new chunks bring their first animals, as
+    // they should (striders in the Nether), also after the setup's /kill: the rule stays off, and where a scene uses it until the end.
+    else { await must('tick rate 200'); this.fast = true }
     await must('gamerule mob_drops false')
     // Players live on while the rest stands still; in the recording nobody does.
     if (!JSON.stringify(scene.runs).includes('natural_health_regeneration')) await must('gamerule natural_health_regeneration false')
@@ -240,13 +278,19 @@ class Play {
     for (const p of scene.players) {
       await must(`execute in ${DIMS[p.dim]} run tp ${p.name} ${exact(p.at)} ${p.turn.join(' ')}`)
       await must(`gamemode ${MODES[p.mode]} ${p.name}`)
+      // In the recording players came without the server noticing that they transmit; /waypoint modify put them on the list.
+      await must(`attribute ${p.name} minecraft:waypoint_transmit_range base set 0`)
     }
     scene.players.forEach((p, i) => this.ids.bind(scene.beings[i], offlineId(p.name)))
     for (const s of scene.setup) if (s.before === 0) await this.step(s)
+    if (this.fast && JSON.stringify(scene.runs).includes('spawn_mobs')) await must('gamerule spawn_mobs true')
     const now = await must('time query gametime', /game time/)
     this.time = Number(/\d+/.exec(now)?.[0])
     if (!this.time) throw new Error(`setting up: /time query gametime says: ${now}`)
     await this.shield(true)
+    await this.quiet()
+    // The setup's /tp has put them on the ground; in the recording nobody has stood anywhere yet.
+    scene.players.forEach((p, i) => this.bots[i].send('play', 'move_player_rot', P.movePlayerRot(p.turn[0], p.turn[1], 0)))
     await this.quiet()
   }
   async until (test, sign = /Test passed/) { const end = Date.now() + 60000; for (;;) { const said = await this.rcon.ask(test); if (sign.test(said)) return; if (Date.now() > end) throw new Error(`setting up: /${test} says: ${said}`); await sleep(20) } }
@@ -301,6 +345,8 @@ class Play {
   /// something looked at them (vanilla makes them when asked) are left out: in the recording no mob ever ticked.
   same (vanilla, ours) {
     vanilla = vanilla.replace(/\b10\.0\.0\.(?=\d)/g, '127.0.0.')
+    // All of a player, as they are told it in chat: judged as the same text on the console. How such text is coloured, other entities show.
+    if ([vanilla, ours].every(t => /^\{translate:"commands\.data\.entity\.query"/.test(t) && t.includes('"playerGameType"'))) { vanilla = plain(parse(vanilla)); ours = plain(parse(ours)) }
     // Lists of names go by a hash of the ids, and those are others here.
     if (/ (whitelisted player|ban)\(s\): ?/.test(vanilla)) { vanilla = sortedNames(vanilla); ours = sortedNames(ours) }
     // Scores of one name go by a hash of addresses in vanilla, and all names by a hash that holds other ids here.
@@ -310,7 +356,12 @@ class Play {
       // The recording has the experiments' rules too.
       vanilla = vanilla.replace(/max_minecart_speed\|minecraft:max_minecart_speed\|?/, '')
       vanilla = anyOrder(vanilla); ours = anyOrder(ours) }
-    if (/\{id: "[^"]*", base: /.test(vanilla)) { vanilla = plainAttributes(vanilla); ours = plainAttributes(ours) }
+    if (/waypoint\(s\) in |commands\.waypoint\.list\.success/.test(vanilla)) { vanilla = sortedWaypoints(vanilla); ours = sortedWaypoints(ours) }
+    ours = fullRange(ours).replace('[{id: "minecraft:waypoint_transmit_range", base: 6.0E7d}]', '[]')
+    if (/\{id: "[^"]*", base: /.test(vanilla + ours)) { vanilla = plainAttributes(vanilla); ours = plainAttributes(ours) }
+    // They go by the addresses of vanilla's objects (`AttributeMap`), another order in each run.
+    if (/\{id: "[^"]*", modifiers: \[/.test(vanilla)) { vanilla = sortedAttributes(vanilla); ours = sortedAttributes(ours) }
+    if (THROWN.test(vanilla)) ours = thrown(vanilla, ours)
     if (this.ids.same(vanilla, ours)) return true
     if (/has the following entity data: \{/.test(vanilla) && this.ids.same(born(vanilla), born(ours))) { this.drawn = (this.drawn ?? 0) + 1; return true }
     if (/has the following entity data: [\[{]/.test(vanilla)) {
@@ -412,7 +463,7 @@ class Play {
     })
     if (bad.length && / active_effects$/.test(r.text) && bad.every(b => /duration: 1[,}]/.test(b.want))) { this.skip('effects that last a single tick: here that tick is over'); return }
     // Players who live earn the biome they stand in within a second.
-    if (bad.length && /advancement revoke \S+ everything|adventuring_time minecraft:plains/.test(r.text)) { this.skip('the criterion for standing in plains, which players here have earned by the time'); return }
+    if (bad.length && (/advancement revoke \S+ everything|adventuring_time minecraft:plains/.test(r.text) || (/advancement grant \S+ everything/.test(r.text) && this.scene.runs.slice(0, i).some(q => /revoke .*adventuring_time minecraft:plains/.test(q.text))))) { this.skip('the criterion for standing in plains, which players here have earned by the time'); return }
     if (bad.length && /recipe (give|take) \S+ (minecraft:)?(stone_bricks_from_stone_stonecutting|oak_planks)$/.test(r.text)) { this.skip('a recipe that players here have already earned by the stone or log they hold'); return }
     if (bad.length) this.wrong.push({ at: i, who: r.who, text: r.text, bad }); else this.right++
   }
@@ -461,7 +512,11 @@ await Promise.all(Array.from({ length: atOnce }, async (_, lane) => {
       if (p.stopping) { const done = p.right + p.wrong.length + [...p.left.values()].reduce((a, b) => a + b, 0); for (let n = done; n < next[0].runs.length + Math.min(200, next[0].blocks.length); n++) p.skip('after /stop') } else trouble = e.stack.split('\n').slice(0, 3).join(' ')
     }
     const how = await p.end().catch(e => ({ code: null, signal: e.message }))
+    if (trouble) { const gone = [...(p.lost ?? []), ...(p.server?.log ?? '').split('\n').filter(l => /lost connection|left the game/.test(l))]; if (gone.length) trouble += ` (${gone.slice(0, 6).join(' / ')})` }
     if (how.code !== 0) trouble = `${trouble ?? ''} the server ended with ${JSON.stringify(how)}: ${p.server?.log.slice(-500)}`
+    // Why it stopped by itself, if it did.
+    const reports = path.join(dir, next[0].name, 'crash-reports')
+    if (fs.existsSync(reports)) for (const f of fs.readdirSync(reports)) trouble = `${trouble ?? ''}\n${fs.readFileSync(path.join(reports, f), 'utf8').slice(0, 4000)}`
     results.push({ name: next[0].name, group: next[0].group, right: p.right, wrong: p.wrong, drawn: p.drawn ?? 0, alive: p.alive ?? 0, left: Object.fromEntries(p.left), trouble })
     // What a run that is stopped has done so far is kept.
     if (arg('--json')) fs.writeFileSync(arg('--json'), JSON.stringify(results, null, 1))

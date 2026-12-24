@@ -63,6 +63,12 @@ public final class Uses {
         GROUPS.put("floating", Things::floating);
         GROUPS.put("mobbuckets", Things::mobbuckets);
         GROUPS.put("bundles", Things::bundles);
+        GROUPS.put("eaten", Extremes::eaten);
+        GROUPS.put("creative", Extremes::creative);
+        GROUPS.put("struck", Extremes::struck);
+        GROUPS.put("shot", Extremes::shot);
+        GROUPS.put("warded", Extremes::warded);
+        GROUPS.put("bundlepicks", Things::bundlepicks);
         GROUPS.put("brushes", Things::brushes);
         GROUPS.put("debugging", Things::debugging);
         GROUPS.put("cauldrons", Things::cauldrons);

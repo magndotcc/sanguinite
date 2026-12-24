@@ -152,6 +152,24 @@ final class Things {
         }
     }
 
+    /** What the player scrolled to comes out first, once. */
+    static void bundlepicks() {
+        String[] things = {"bundle[bundle_contents=[{id:stone,count:3},{id:egg,count:2},{id:dirt,count:1}]]", "red_bundle[bundle_contents=[{id:diamond_sword,count:1,components:{damage:4}}]]", "bundle"};
+        for (String thing : things) for (GameType mode : MODES) for (InteractionHand h : new InteractionHand[] {MAIN, OFF}) for (int entry = -1; entry < 4; entry++) for (int end : new int[] {1, 14}) {
+            ServerPlayer p = one("pick " + entry + "/" + thing.replace(" ", "").substring(0, Math.min(40, thing.length())) + "/" + end, mode, h, thing, 77.0f, -12.0f);
+            Play.settle(p);
+            for (int n = 0; n < 2; n++) {
+                var s = p.getItemInHand(h);
+                net.minecraft.world.item.BundleItem.toggleSelectedItem(s, entry);
+                var c = s.get(net.minecraft.core.component.DataComponents.BUNDLE_CONTENTS);
+                Play.out.println("choose " + p.getId() + " " + Play.cell(h) + " " + (c == null ? -1 : c.getSelectedItemIndex()));
+                Play.use(p, h);
+                Play.hold(p, end);
+                Play.release(p);
+            }
+        }
+    }
+
     static void brushes() {
         String[] blocks = {"suspicious_sand", "suspicious_gravel", "stone", "sand", "barrier", "oak_slab[type=bottom]", "short_grass", "water", "moving_piston", "oak_fence"};
         for (String block : blocks) for (GameType mode : MODES) for (InteractionHand h : new InteractionHand[] {MAIN, OFF}) for (String brush : new String[] {"brush", "brush[damage=63]"}) {

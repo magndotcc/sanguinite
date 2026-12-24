@@ -27,6 +27,12 @@ only because something once looked at them, with no modifier, are left out on bo
 Lists in the order of a hash of addresses or random ids (scores, names) are sorted. Answers that differ only in what a mob gets by lot
 when it comes (sight, hand, voice, doors) or in the push a fallen item got count as the same, and so do
 those that differ in what goes on with living players (falling, recipes earned, effects running out, full turns). The run says how many those were.
+So do small sideways pushes that mobs get from players beside them, the place of a thrown item within the few ticks it may have flown,
+and the random iron weapon of a zombie. Of attributes only the order is not compared: vanilla's follows the addresses of objects.
+The setup differs from an ordinary server's in three things: `spawn_mobs` is off except in scenes about that rule, since the recording's
+world was made without generation; the players' waypoint range starts at 0, as in the recording; and it rains where a player
+mounts a zombie, or the sun would burn it.
+A scene also counts as broken off when the server wrote a crash report or lost a player's connection.
 A player who is hurt by the world itself is healed between two commands, and their health is not compared after that. `unlike.mjs` names every command that is not
 compared, with its reason; the run prints how many there were.
 

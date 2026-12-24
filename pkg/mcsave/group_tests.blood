@@ -1,0 +1,244 @@
+// Saves that belong together: one worker takes all of them or none.
+namespace mcsave
+
+fn chunk_key(x: i64) -> Key { Key { kind: .Chunk, dim: 0, a: x, b: 0 } }
+
+fn person(n: i64) -> Key { Key { kind: .Player, dim: 0, a: n, b: 0 } }
+
+fn lay(mut q: Queue, key: Key) { drop_held(move q.put(key, std.sync.Shared.new(.Gone))) }
+
+fn lay_together(mut q: Queue, keys: [Key]) {
+    q.begin_group()
+    for k in keys { lay(mut q, k) }
+    q.end_group()
+}
+
+/// What a worker takes now, as slots.
+fn grab(mut q: Queue, now: u64, failed_too: bool) -> Vec<u32> {
+    let .Some(slot) = q.next(now, failed_too) else { return [] }
+    let all = q.with_group(slot)
+    for one in all { match move q.take_slot(one) { .Some(t) => t.forget(), .None => {} } }
+    all
+}
+
+fn finish(mut q: Queue, slot: u32, written: bool, now: u64) { drop_held(move q.done(slot, written, now)) }
+
+/// The keys a worker takes now and writes.
+fn round(mut q: Queue, now: u64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for one in grab(mut q, now, false) {
+        out.push(q.slots[one.to_u64()].key)
+        finish(mut q, one, true, now)
+    }
+    out
+}
+
+test "a group waits until it is closed and is taken as a whole" {
+    let q = Queue.new(test_key())
+    lay(mut q, chunk_key(1))
+    lay(mut q, chunk_key(2))
+    q.begin_group()
+    lay(mut q, person(9))
+    lay(mut q, chunk_key(2))
+    // Chunk 2 waited before, but belongs to the open group now.
+    let first = round(mut q, 0)
+    let second = round(mut q, 0)
+    q.end_group()
+    let third = round(mut q, 0)
+    assert first == [chunk_key(1)] && second.is_empty() && third == [chunk_key(2), person(9)]
+    assert q.len() == 0 && q.groups.is_empty()
+    // One with a single member, and one with none, are no groups.
+    lay_together(mut q, [chunk_key(3)])
+    lay_together(mut q, [])
+    assert q.groups.is_empty() && round(mut q, 0) == [chunk_key(3)] && q.len() == 0
+    q.release()
+}
+
+test "groups that share something are one, at the place of the older" {
+    let q = Queue.new(test_key())
+    lay_together(mut q, [chunk_key(1), person(1)])
+    lay(mut q, chunk_key(50))
+    lay_together(mut q, [chunk_key(2), person(2)])
+    lay_together(mut q, [chunk_key(2), person(1)])
+    let first = round(mut q, 0)
+    let second = round(mut q, 0)
+    assert first == [chunk_key(1), chunk_key(2), person(1), person(2)] && second == [chunk_key(50)] && q.len() == 0
+    q.release()
+}
+
+test "a group waits for a member that is being written, whether that works or not" {
+    for works in [true, false] {
+        let q = Queue.new(test_key())
+        lay(mut q, chunk_key(1))
+        let old = grab(mut q, 0, false)
+        lay_together(mut q, [chunk_key(1), person(1)])
+        lay(mut q, chunk_key(50))
+        let meanwhile = round(mut q, 0)
+        let nothing = round(mut q, 0)
+        finish(mut q, old[0], works, 0)
+        let then = round(mut q, 0)
+        assert meanwhile == [chunk_key(50)] && nothing.is_empty() && then == [chunk_key(1), person(1)] && q.len() == 0
+        q.release()
+    }
+}
+
+test "a group of one that is being written is not taken a second time" {
+    let q = Queue.new(test_key())
+    lay(mut q, chunk_key(1))
+    let old = grab(mut q, 0, false)
+    lay_together(mut q, [chunk_key(1)])
+    let meanwhile = round(mut q, 0)
+    finish(mut q, old[0], true, 0)
+    assert meanwhile.is_empty() && round(mut q, 0) == [chunk_key(1)] && q.len() == 0
+    q.release()
+}
+
+test "one that fails holds up no others, and joins a new group at once" {
+    let q = Queue.new(test_key())
+    lay_together(mut q, [chunk_key(1), person(1)])
+    let all = grab(mut q, 0, false)
+    assert all.len() == 2
+    finish(mut q, all[0], false, 0)
+    finish(mut q, all[1], true, 0)
+    let early = round(mut q, AGAIN_NS - 1)
+    let later = round(mut q, AGAIN_NS)
+    assert early.is_empty() && later == [chunk_key(1)] && q.len() == 0
+
+    lay(mut q, chunk_key(2))
+    let one = grab(mut q, 0, false)
+    finish(mut q, one[0], false, 0)
+    lay_together(mut q, [chunk_key(2), person(2)])
+    let together = round(mut q, 1)
+    assert together == [chunk_key(2), person(2)] && q.len() == 0
+    // The turn it had among the failed ones is nobody's now.
+    lay(mut q, chunk_key(3))
+    assert round(mut q, AGAIN_NS) == [chunk_key(3)] && round(mut q, AGAIN_NS).is_empty()
+    q.release()
+}
+
+/// Which of `sets` has `n`.
+fn set_with(sets: Vec<Vec<i64>>, n: i64) -> Option<u64> {
+    for i in 0..sets.len() { if sets[i].contains(n) { return .Some(i) } }
+    .None
+}
+
+test "whatever happens, exactly those who belong together are taken together" {
+    let seed: u64 = 20261224
+    let taken: u64 = 0
+    let groups: u64 = 0
+    for _ in 0..40 {
+        let q = Queue.new(test_key())
+        // What waits, in the sets it must be taken in, and what is being written.
+        let sets: Vec<Vec<i64>> = []
+        let writing: Vec<(u32, i64)> = []
+        for step in 0u64..400 {
+            let dice = next_random(mut seed) % 10
+            if dice < 5 && step < 350 {
+                let keys: Vec<i64> = []
+                let n = if dice < 2 { 1 } else { 1 + next_random(mut seed) % 3 }
+                for _ in 0..n { keys.push((next_random(mut seed) % 24).to_i64()) }
+                let named: Vec<Key> = []
+                for k in keys { named.push(if k < 16 { chunk_key(k) } else { person(k) }) }
+                if dice < 2 { lay(mut q, named[0]) } else { lay_together(mut q, named) }
+                let joined: Vec<i64> = []
+                for k in keys {
+                    if joined.contains(k) { continue }
+                    if set_with(sets, k) is .Some(i) { for one in sets.swap_remove(i) catch { std.NotFound => [] } { joined.push(one) } } else { joined.push(k) }
+                }
+                sets.push(joined)
+            } else if dice < 8 {
+                let got = grab(mut q, step, true)
+                if got.is_empty() {
+                    // Only those with a member that is being written may still wait.
+                    for set in sets {
+                        let held = false
+                        for (_, k) in writing { if set.contains(k) { held = true } }
+                        assert held
+                    }
+                    continue
+                }
+                taken += 1
+                if got.len() > 1 { groups += 1 }
+                let .Some(i) = set_with(sets, q.slots[got[0].to_u64()].key.a) else { assert false; continue }
+                let set = sets.swap_remove(i) catch { std.NotFound => [] }
+                assert set.len() == got.len()
+                for one in got {
+                    let k = q.slots[one.to_u64()].key.a
+                    assert set.contains(k)
+                    for (_, other) in writing { assert other != k }
+                }
+                for one in got { writing.push((one, q.slots[one.to_u64()].key.a)) }
+            } else if !writing.is_empty() {
+                let (slot, k) = writing.swap_remove(next_random(mut seed) % writing.len()) catch { std.NotFound => (0u32, 0i64) }
+                let ok = next_random(mut seed) % 4 != 0
+                finish(mut q, slot, ok, step)
+                // One that failed waits again, by itself unless a newer state waits already.
+                if !ok && set_with(sets, k) is .None { sets.push([k]) }
+            }
+        }
+        for (slot, k) in writing {
+            let _ = k
+            finish(mut q, slot, true, 400)
+        }
+        for _ in 0..100 { for one in grab(mut q, 400, true) { finish(mut q, one, true, 400) } }
+        assert q.len() == 0 && q.groups.is_empty()
+        q.release()
+    }
+    dbg("$taken taken, $groups of them groups")
+    assert taken > 1000 && groups > 200
+}
+
+fn one_player(n: i64) -> mcnbt.Compound {
+    let c = mcnbt.Compound.new()
+    c.put_long("Stamp", n)
+    c
+}
+
+fn groups_on_disk(g: Game, format: Format, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let who = crash_player()
+    let lines: Vec<mcanvil.LogLine> = []
+    with_store(g, dir, StoreOptions { format, sync: false }, { s =>
+        let w = Worker.new()
+        s.put_chunk(0, made_up(0, 0, 1, FULL))
+        s.begin_together()
+        // Two regions, entities and a player.
+        s.put_chunk(0, made_up(1, 0, 2, FULL))
+        s.put_chunk(0, made_up(40, 0, 3, FULL))
+        s.put_entities(0, 1, 0, [])
+        s.put_player(who, "Somebody", one_player(4))
+        assert s.waiting() == 5
+        // Though it is near, the chunk of the group doesn't go with the first one.
+        while s.write_some(mut w, mut lines) {}
+        assert s.waiting() == 4
+        s.end_together()
+        let _ = s.write_some(mut w, mut lines)
+        assert s.waiting() == 0
+        assert stamp_of(g, s, 0, 0, mut lines)? == 1 && stamp_of(g, s, 1, 0, mut lines)? == 2 && stamp_of(g, s, 40, 0, mut lines)? == 3
+        let there: Option<mcnbt.Compound> = match s.load_player(who, "Somebody", mut lines) { .Ok(c) => c, .Err(_) => .None }
+        assert if there is .Some(c) { c.get_long("Stamp") == .Some(4) } else { false }
+    })?
+    show(lines, 5)
+    assert lines.is_empty()
+}
+
+test "a group is written in one go, vanilla's format" { provide { std.sys.Host } { let g = game()?; std.r#test.with_temp_dir("mcsave-group", { dir => groups_on_disk(g, .Vanilla, dir)? })? } }
+test "a group is written in one go, compact format" { provide { std.sys.Host } { let g = game()?; std.r#test.with_temp_dir("mcsave-group", { dir => groups_on_disk(g, .Compact, dir)? })? } }
+
+test "a chunk saved with another one rests from then on" {
+    let p = SavePlan.new()
+    p.changed(1)
+    p.changed(2)
+    assert p.take(2, 0) && !p.take(2, 0) && !p.take(5, 0) && !p.is_dirty(2)
+    assert picks(mut p, 0, 0) == [1]
+    // Though it rests: its rest begins anew, and it is saved again only after that.
+    p.changed(1)
+    assert p.take(1, 4000)
+    p.changed(1)
+    assert picks(mut p, 10_000, 0).is_empty() && picks(mut p, 13_999, 0).is_empty() && picks(mut p, 14_000, 0) == [1]
+    // Never with `save-off`.
+    p.changed(3)
+    p.off = true
+    assert !p.take(3, 20_000) && p.is_dirty(3)
+    p.off = false
+    assert p.take(3, 20_000)
+}

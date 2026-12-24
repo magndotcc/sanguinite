@@ -135,9 +135,34 @@ const tests = {
   /** In one function the line after `/forceload` finds the chunk, and what comes after it still runs in order. */
   async a_function_finds_what_it_forced () {
     const s = fresh('packs-forced')
-    pack(s.dir, 'first', { 'data/my/function/far.mcfunction': 'forceload add 6400 0\nsetblock 6401 100 1 gold_block\nexecute if block 6401 100 1 gold_block run scoreboard players add far seen 1\nforceload add 9600 0\nexecute if loaded 9601 100 1 run scoreboard players add far seen 1\n' }); await start(s)
+    // The blocks are there at once. The chunk only ticks later: vanilla's `if loaded` waits for the entities, which
+    // `PersistentEntitySectionManager.tick` takes in, so within the function the answer is no.
+    pack(s.dir, 'first', { 'data/my/function/far.mcfunction': 'forceload add 6400 0\nsetblock 6401 100 1 gold_block\nexecute if block 6401 100 1 gold_block run scoreboard players add gold seen 1\nforceload add 9600 0\nexecute if loaded 9601 100 1 run scoreboard players add early seen 1\nsetblock 9601 100 1 gold_block\nexecute if block 9601 100 1 gold_block run scoreboard players add gold seen 1\nscoreboard players add end seen 1\n' }); await start(s)
     await s.say('scoreboard objectives add seen dummy'); await s.say('function my:far')
-    assert.match(await s.say('scoreboard players get far seen'), /\b2\b/); assert.equal((await s.stop()).code, 0)
+    assert.match(await s.say('scoreboard players get end seen'), /\b1\b/); assert.match(await s.say('scoreboard players get gold seen'), /\b2\b/)
+    assert.match(await s.say('scoreboard players get early seen'), /none is set|Can't get/)
+    await until_(async () => /passed/.test(await s.say('execute if loaded 9601 100 1')), 10000, 'the chunk to tick'); assert.equal((await s.stop()).code, 0)
+  },
+
+  /** A pack's own advancements are earned by what a player does, once, with their reward; `/reload` brings new ones into play. */
+  async advancements_of_a_pack_are_earned () {
+    const holds = item => ({ criteria: { it: { trigger: 'minecraft:inventory_changed', conditions: { items: [{ items: `minecraft:${item}` }] } } }, rewards: { function: `my:for_${item}` } })
+    const files = item => ({ [`data/my/advancement/${item}.json`]: holds(item), [`data/my/function/for_${item}.mcfunction`]: `scoreboard players add @s ${item} 1\n` })
+    const s = fresh('packs-earned'); pack(s.dir, 'first', files('apple')); await start(s)
+    for (const o of ['apple', 'carrot']) await s.say(`scoreboard objectives add ${o} dummy`)
+    const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b))
+    const paid = async (item, times) => { const said = await s.say(`scoreboard players get Rita ${item}`); return times ? new RegExp(`\\b${times}\\b`).test(said) : /none|Can't get/.test(said) }
+    const has = async (id, yes) => assert.match(await s.say(`execute if entity @a[advancements={my:${id}=true}]`), yes ? /passed/ : /failed/, id)
+    await s.say('give Rita carrot'); await sleep(300); await has('apple', false); assert.ok(await paid('apple', 0), 'nothing for a carrot')
+    await s.say('give Rita apple'); await until_(() => paid('apple', 1), 3000, 'the reward for an apple'); await has('apple', true)
+    pack(s.dir, 'first', files('carrot')); await s.say('clear Rita'); await s.say('reload')
+    await until_(async () => /passed|failed/.test(await s.say('execute if entity @a[advancements={my:carrot=false}]')), 5000, 'the new one')
+    // Taken again after the reload: the new one is earned, the old one is done and pays nothing more.
+    await s.say('give Rita apple'); await s.say('give Rita carrot'); await until_(() => paid('carrot', 1), 3000, 'the reward for a carrot')
+    await sleep(300); await has('carrot', true); await has('apple', true); assert.ok(await paid('apple', 1), 'the apple pays once'); assert.ok(await paid('carrot', 1), 'the carrot pays once')
+    b.close(); assert.equal((await s.stop()).code, 0)
+    // Vanilla too says this of a flat world without settings.
+    assert.doesNotMatch(s.log.replace(/.*No key layers in MapLike.*/g, ''), /ERROR/)
   },
 
   /** A pack's own advancement: given by command with its reward, asked for by a selector, kept over `/reload`, which knows new ones, and over a restart. */

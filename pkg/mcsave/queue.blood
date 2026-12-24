@@ -21,6 +21,15 @@ impl std.SipHash for Key {
     }
 }
 
+/// Where a save goes: things with the same place are written in one go. Chunks go first and players after them.
+fn Key.place(k: Key) -> (u8, u8, i64, i64) {
+    match k.kind {
+        .Chunk => (0, k.dim, k.a >> 5, k.b >> 5), .Entities => (1, k.dim, k.a >> 5, k.b >> 5), .Poi => (2, k.dim, k.a >> 5, k.b >> 5),
+        .Player => (3, 0, 0, 0), .Stats => (4, 0, 0, 0), .Advancements => (5, 0, 0, 0),
+        .Data => (6, k.dim, k.a, k.b), .Level => (7, 0, 0, 0),
+    }
+}
+
 /// A state to be written.
 enum Payload {
     Chunk(ChunkSave)
@@ -40,6 +49,10 @@ struct Slot {
     writing: bool
     /// Which entry of `order` or `late` is this slot's; others are leftovers.
     turn: u64
+    /// The number of those it is written together with, or 0.
+    group: u64 = 0
+    /// Its turn is in `late`.
+    late: bool = false
 }
 
 @derive(Copy)
@@ -69,6 +82,11 @@ linear struct Queue {
     order: std.VecDeque<Turn>
     late: std.VecDeque<Late>
     turns: u64
+    /// The slots of each group that waits. One is taken as a whole or not at all, at the turn of whichever comes first.
+    groups: std.Map<u64, Vec<u32>>
+    last_group: u64
+    /// The group what is put now belongs to, or 0.
+    open_group: u64
     /// Names of saved data, by the number in their keys.
     data: Vec<str>
 }
@@ -76,7 +94,7 @@ linear struct Queue {
 fn Queue.new(key: std.crypto.SipKey) -> Queue {
     Queue {
         index: std.SecureMap.with_key(key), slots: [], held: Vec.new_linear(), free: [], order: std.VecDeque.new(), late: std.VecDeque.new(),
-        turns: 0, data: [],
+        turns: 0, groups: std.Map.new(), last_group: 0, open_group: 0, data: [],
     }
 }
 
@@ -86,6 +104,7 @@ fn Queue.len(q: Queue) -> u64 { q.index.len() }
 fn Queue.line_up(mut q: Queue, slot: u32) {
     q.turns += 1
     q.slots[slot.to_u64()].turn = q.turns
+    q.slots[slot.to_u64()].late = false
     q.order.push_back(Turn { slot, turn: q.turns })
 }
 
@@ -96,6 +115,7 @@ fn Queue.put(mut q: Queue, key: Key, move held: std.sync.Shared<Payload>) -> Opt
         let old = std.mem.replace(mut q.held[i], .Some(move held))
         // If it waited already it keeps its place; if it's being written, `done` lines it up.
         q.slots[i].fresh = true
+        if q.open_group != 0 { q.tie(slot) }
         return move old
     }
     let s = Slot { key, fresh: true, writing: false, turn: 0 }
@@ -114,6 +134,7 @@ fn Queue.put(mut q: Queue, key: Key, move held: std.sync.Shared<Payload>) -> Opt
     }
     q.index.insert(key, slot)
     q.line_up(slot)
+    if q.open_group != 0 { q.tie(slot) }
     .None
 }
 
@@ -122,6 +143,66 @@ fn drop_held(move held: Option<std.sync.Shared<Payload>>) {
         .Some(h) => std.sync.Shared.release(move h),
         .None => {},
     }
+}
+
+/// What is put from now on is written together, directly after each other, once `end_group` was called. Not before that.
+fn Queue.begin_group(mut q: Queue) {
+    q.last_group += 1
+    q.open_group = q.last_group
+    q.groups.insert(q.last_group, [])
+}
+
+/// Adds a slot that waits to the open group, with all of the group it was in.
+fn Queue.tie(mut q: Queue, slot: u32) {
+    let old = q.slots[slot.to_u64()].group
+    if old == q.open_group { return }
+    let more: Vec<u32> = if old != 0 { q.groups.remove(old) ?? [] } else { [slot] }
+    let all = q.groups.remove(q.open_group) ?? []
+    for one in more {
+        q.slots[one.to_u64()].group = q.open_group
+        all.push(one)
+    }
+    q.groups.insert(q.open_group, all)
+}
+
+fn Queue.end_group(mut q: Queue) {
+    let g = q.open_group
+    q.open_group = 0
+    if g == 0 { return }
+    let all = q.groups.remove(g) ?? []
+    if all.is_empty() { return }
+    // One of them that waits in `order` brings the others.
+    let waits = false
+    for one in all { if q.slots[one.to_u64()].turn != 0 && !q.slots[one.to_u64()].late { waits = true } }
+    if !waits { q.line_up(all[0]) }
+    if all.len() == 1 { q.slots[all[0].to_u64()].group = 0 } else { q.groups.insert(g, all) }
+}
+
+/// Whether the slot's group is still open, or it or somebody of its group is being written just now in an older state. `done` lines that one up again, and the
+/// group goes with it.
+fn Queue.is_held_up(q: Queue, slot: u32) -> bool {
+    if q.slots[slot.to_u64()].writing { return true }
+    let g = q.slots[slot.to_u64()].group
+    if g == 0 { return false }
+    if g == q.open_group { return true }
+    if q.groups.get_view(g) is .Some(all) { for i in 0..all.len() { if q.slots[all[i].to_u64()].writing { return true } } }
+    false
+}
+
+/// A slot `next` gave and those that go with it, by kind and region; the group is no more. Take them all.
+fn Queue.with_group(mut q: Queue, slot: u32) -> Vec<u32> {
+    let g = q.slots[slot.to_u64()].group
+    if g == 0 { return [slot] }
+    let all = q.groups.remove(g) ?? [slot]
+    let by: Vec<((u8, u8, i64, i64), u32)> = []
+    for one in all {
+        q.slots[one.to_u64()].group = 0
+        by.push((q.slots[one.to_u64()].key.place(), one))
+    }
+    by.sort()
+    let out: Vec<u32> = []
+    for (_, one) in by { out.push(one) }
+    out
 }
 
 /// The last state of `key`, if it isn't on the disk yet.
@@ -135,9 +216,15 @@ fn Queue.peek(q: Queue, key: Key) -> Option<std.sync.Shared<Payload>> {
 
 fn Queue.is_turn(q: Queue, t: Turn) -> bool { q.slots[t.slot.to_u64()].turn == t.turn }
 
-/// Takes the save that has waited longest. `now` is in nanoseconds; with `failed_too` a save that
+/// Takes the save that has waited longest, without its group. `now` is in nanoseconds; with `failed_too` a save that
 /// failed a moment ago is taken as well.
 fn Queue.take(mut q: Queue, now: u64, failed_too: bool) -> Option<Taken> {
+    let .Some(slot) = q.next(now, failed_too) else { return .None }
+    q.take_slot(slot)
+}
+
+/// The slot whose turn it is, for `with_group` and `take_slot`.
+fn Queue.next(mut q: Queue, now: u64, failed_too: bool) -> Option<u32> {
     while q.late.front() is .Some(l) {
         if l.due > now && !failed_too { break }
         let at = l.at
@@ -145,7 +232,9 @@ fn Queue.take(mut q: Queue, now: u64, failed_too: bool) -> Option<Taken> {
         if q.is_turn(at) { q.line_up(at.slot) }
     }
     while q.order.pop_front() is .Some(t) {
-        if q.is_turn(t) { return q.take_slot(t.slot) }
+        if !q.is_turn(t) { continue }
+        if !q.is_held_up(t.slot) { return .Some(t.slot) }
+        q.slots[t.slot.to_u64()].turn = 0
     }
     .None
 }
@@ -167,9 +256,9 @@ fn Queue.take_near(mut q: Queue, key: Key) -> Option<Taken> {
     let n = std.num.min(q.order.len(), 256)
     for i in 0..n {
         let .Some(t) = q.order.get(i) else { break }
-        if !q.is_turn(t) { continue }
+        if !q.is_turn(t) || q.slots[t.slot.to_u64()].group != 0 { continue }
         let k = q.slots[t.slot.to_u64()].key
-        if k.kind == key.kind && (key.kind is .Player | .Stats | .Advancements || k.dim == key.dim && k.a >> 5 == key.a >> 5 && k.b >> 5 == key.b >> 5) { return q.take_slot(t.slot) }
+        if k.place() == key.place() { return q.take_slot(t.slot) }
     }
     .None
 }
@@ -178,9 +267,11 @@ fn Queue.take_near(mut q: Queue, key: Key) -> Option<Taken> {
 fn Queue.done(mut q: Queue, slot: u32, written: bool, now: u64) -> Option<std.sync.Shared<Payload>> {
     let i = slot.to_u64()
     q.slots[i].writing = false
-    if !written {
+    // With a group waiting for it there is a newer state, which is tried at once; if it fails too, it waits alone.
+    if !written && q.slots[i].group == 0 {
         q.turns += 1
         q.slots[i].turn = q.turns
+        q.slots[i].late = true
         q.slots[i].fresh = true
         q.late.push_back(Late { at: Turn { slot, turn: q.turns }, due: now + AGAIN_NS })
         return .None
@@ -209,6 +300,6 @@ fn Queue.data_number(mut q: Queue, name: str) -> i64 {
 }
 
 fn Queue.release(move q: Queue) {
-    let Queue { index: _, slots: _, held, free: _, order: _, late: _, turns: _, data: _ } = move q
+    let Queue { index: _, slots: _, held, free: _, order: _, late: _, turns: _, groups: _, last_group: _, open_group: _, data: _ } = move q
     held.drain_with({ move h => drop_held(move h) })
 }

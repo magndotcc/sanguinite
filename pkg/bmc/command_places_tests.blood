@@ -5,16 +5,26 @@ fn fixtures_folder() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("BMC_FIXTURES") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/bmc-ref/fixtures"
 }
 
-/// The files `serve_world` gives the game: mcgen/mcgen.dat and mcstruct/structures.dat.
-fn place_files() -> PlaceFiles needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+/// The files `serve_world` gives the game: mcgen/mcgen.dat and mcstruct/structures.dat. A flat world, as the stage is.
+fn place_files() -> PlaceFiles needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, SetupFailed } { files_of("minecraft:flat", 0)? }
+
+fn files_of(level_type: str, seed: i64) -> PlaceFiles needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, SetupFailed } {
     let home = fixtures_folder()
-    PlaceFiles { generator: std.sys.Fs.read("${home}/mcgen/mcgen.dat")?, structures: std.sys.Fs.read("${home}/mcstruct/structures.dat")? }
+    let generator = std.sys.Fs.read("${home}/mcgen/mcgen.dat")?
+    let pack = mcgen.PackFiles.read_packed(generator) catch { _ => fail SetupFailed { message: "mcgen.dat is damaged" } }
+    let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
+    let asked = mcgen.asked_dimensions(pack, d, level_type, "{}") catch { mcgen.Unreadable { why } => fail SetupFailed { message: why } }
+    // Vanilla complains about empty settings of a flat world too, and takes the usual ones. A preset that is not there is a mistake.
+    for n in asked.notes { if !n.error { fail SetupFailed { message: n.text.clone() } } }
+    let dimensions: Vec<(str, str)> = []
+    for a in asked.all { dimensions.push((a.id.clone(), a.made.clone())) }
+    PlaceFiles { generator, structures: std.sys.Fs.read("${home}/mcstruct/structures.dat")?, plan: WorldPlan { seed, structures: true, dimensions }, changed: mcload.Generation.vanilla(), biomes: [] }
 }
 
 /// Vanilla's answers of fixtures/NearestBiome.java for one dimension and one of the three places.
 fn check_biomes(dim: u64, place: u64) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, SetupFailed, mcgen.Thrown } {
     let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
-    let f = Finder.open(place_files()?, d, 1, false)?
+    let f = Finder.open(files_of("minecraft:normal", 1)?, d)?
     let text = std.sys.Fs.read_text("${fixtures_folder()}/bmc/nearest_biomes.txt")?
     let origins = ["0 64 0", "-1234 200 987", "70001 -70 -50003"]
     let (all, passed) = (0i32, 0i32)
@@ -129,6 +139,140 @@ test "a template held in memory is placed as one of the library" {
             assert s.g.level.b.facing(mcblock.World.state(s.g.level.w, mcblock.pos(3, -60, 4))) == mcblock.EAST
             t.palettes = []
             assert !s.g.put_saved_template(OVERWORLD, t, mcblock.pos(3, -60, 3), how, 0)
+        })?
+    }
+}
+
+test "locate goes by the generator the world has, not only by flat or normal" {
+    provide { std.sys.Host } {
+        // A world of one biome, and one of large biomes, whose biomes are elsewhere than in a normal one.
+        let single = files_of("minecraft:single_biome_surface", 1)?
+        on_stage(.Creative, { mut s, w =>
+            s.with_op(w)
+            s.g.level.w.work.chart.files = .Some(single.clone())
+            assert s.run(w, "locate biome minecraft:plains").contains("commands.locate.biome.success")
+            assert s.run(w, "locate biome minecraft:desert").contains("commands.locate.biome.not_found")
+        })?
+        let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
+        let found: Vec<str> = []
+        for kind in ["minecraft:normal", "minecraft:large_biomes"] {
+            let f = Finder.open(files_of(kind, 1)?, d)?
+            let all = ""
+            for b in ["minecraft:forest", "minecraft:river", "minecraft:beach"] {
+                if f.nearest_biome(0, [b.clone()], mcexec.BlockPos { x: 0, y: 64, z: 0 }, -64, 384)? is .Some(at) { all = "${all} $b ${at.0.x} ${at.0.z}" }
+            }
+            assert all != ""
+            found.push(all)
+        }
+        assert found[0] != found[1]
+    }
+}
+
+/// Writes a file and the folders it is in.
+fn put_file(root: str, path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = root.clone()
+    let parts = path.split("/")
+    for k in 0..parts.len() - 1 {
+        folder.push("/${parts[k]}")
+        // It may be there.
+        let _ = try std.sys.Fs.create_dir(folder)
+    }
+    std.sys.Fs.write("${root}/${path}", bytes)?
+}
+
+fn put_text(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { put_file(root, path, std.bytes.of_str(text))? }
+
+/// A structure file from its SNBT.
+fn put_template(root: str, id: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, mcnbt.Error } {
+    let out = std.bytes.Bytes.new()
+    mcnbt.write_named(mcnbt.NamedRoot { name: "", tag: mcnbt.parse_snbt(text)? }, mut out)?
+    put_file(root, "data/gt/structure/${id}.nbt", std.compress.gzip.compress(out.view_of()))?
+}
+
+fn box_of(block: str) -> str { "{DataVersion:5141,size:[2,1,1],palette:[{id:\"${block}\"}],blocks:[{pos:[1,0,0],state:0}],entities:[]}" }
+
+test "commands find what data packs bring, and find it again after a reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bmc-packs", { folder =>
+            let pack = "${folder}/demo"
+            std.sys.Fs.create_dir(pack)?
+            put_text(pack, "pack.mcmeta", "{\"pack\":{\"description\":\"p\",\"min_format\":129,\"max_format\":129}}")?
+            put_template(pack, "box", box_of("minecraft:gold_block"))?
+            // From 1.20.1, when the block on top had another name.
+            put_template(pack, "tower", "{DataVersion:3465,size:[1,2,1],palette:[{Name:\"minecraft:diamond_block\"},{Name:\"minecraft:grass\"}],blocks:[{pos:[0,0,0],state:0},{pos:[0,1,0],state:1}],entities:[]}")?
+            put_text(pack, "data/gt/structure/broken.nbt", "no template")?
+            put_text(pack, "data/gt/worldgen/feature/lump.json", "{\"type\":\"minecraft:simple_block\",\"to_place\":{\"type\":\"minecraft:simple\",\"state\":{\"id\":\"minecraft:iron_block\"}}}")?
+            put_text(pack, "data/gt/worldgen/template_pool/towers.json", "{\"fallback\":\"minecraft:empty\",\"elements\":[{\"weight\":1,\"element\":{\"element_type\":\"minecraft:single_pool_element\",\"location\":\"gt:tower\",\"processors\":{\"processors\":[]},\"projection\":\"rigid\"}}]}")?
+            put_text(pack, "data/gt/tags/worldgen/biome/anywhere.json", "{\"values\":[\"#minecraft:is_overworld\"]}")?
+            put_text(pack, "data/gt/worldgen/structure/tower.json", "{\"type\":\"minecraft:jigsaw\",\"biomes\":\"#gt:anywhere\",\"max_distance_from_center\":80,\"size\":1,\"spawn_overrides\":{},\"start_height\":{\"absolute\":200},\"start_pool\":\"gt:towers\",\"step\":\"surface_structures\",\"use_expansion_hack\":false}")?
+            put_text(pack, "data/gt/worldgen/structure_set/towers.json", "{\"placement\":{\"type\":\"minecraft:random_spread\",\"salt\":1,\"separation\":0,\"spacing\":1},\"structures\":[{\"structure\":\"gt:tower\",\"weight\":1}]}")?
+            let places = mcload.Places {
+                datapacks: folder.clone(), links: "${folder}/none.txt", data: "pkg/mcdata/testdata/bmc.dat", start: "${folder}/none.dat",
+                vanilla: "${fixtures_folder()}/mcpack/vanilla.pack", texts: "${fixtures_folder()}/mcdata/en_us.dat",
+            }
+            let setup = mcpack.Setup { config: mcanvil.DataPacks { enabled: ["vanilla", "file/demo"], disabled: [] }, features: mcanvil.VANILLA_FEATURES, init: false, safe: false }
+            let lines: Vec<mcanvil.LogLine> = []
+            let made = mcload.start(places, setup, 2, mut lines)
+            let .Ok(loaded) = move made else { fail SetupFailed { message: "the pack is refused" } }
+            let files = files_of("minecraft:normal", 1)?
+            assert loaded.generation.templates.len() == 3
+            let state = PackState {
+                packs: loaded.packs.clone(), features: loaded.features, world: loaded.world.clone(), generation: loaded.generation.clone(), trades: loaded.trades.clone(),
+                tags: loaded.tags.clone(), sources: Map.new(), places: places.clone(), level: 2, threshold: 256, bug_link: "",
+                seen: mcexec.Packs { all: [], chosen: [] }, fresh: [],
+            }
+            // In a normal world every chunk has a tower at its corner; a flat one makes only the structures of its preset.
+            files.changed = loaded.generation.clone()
+            files.biomes = biomes_of(loaded.generation, loaded.world)
+            let finder = Finder.open(files, loaded.data)?
+            let near = finder.nearest_structure(0, ["gt:tower"], mcexec.BlockPos { x: 40, y: 64, z: -40 })?
+            let .Some(tower) = near else { fail SetupFailed { message: "no tower is near" } }
+            assert tower.1 == "gt:tower" && tower.0.x % 16 == 0 && tower.0.z % 16 == 0
+            assert (tower.0.x - 40).abs() <= 16 && (tower.0.z + 40).abs() <= 16
+            on_stage(.Creative, { mut s, w =>
+                s.with_op(w)
+                s.g.data = loaded.data.clone()
+                s.g.level.w.work.chart.files = .Some(files.clone())
+                s.g.packs = .Some(state.clone())
+                assert s.run(w, "place template gt:box 0 -50 0").contains("commands.place.template.success")
+                std.test.assert_eq("of the pack", s.block(1, -50, 0), "minecraft:gold_block")
+                assert s.g.size_of_template("gt:box") == .Some((2, 1, 1))
+                assert s.run(w, "place template gt:tower 0 -48 0").contains("commands.place.template.success")
+                // Grass cannot stand on a diamond block: it goes when the blocks are fitted to each other, and stays when `strict` leaves them.
+                std.test.assert_eq("under it", s.block(0, -48, 0), "minecraft:diamond_block")
+                std.test.assert_eq("fitted", s.block(0, -47, 0), "minecraft:air")
+                assert s.run(w, "place template gt:tower 2 -48 0 none none 1.0 0 strict").contains("commands.place.template.success")
+                std.test.assert_eq("brought up to date", s.block(2, -47, 0), "minecraft:short_grass")
+                assert s.run(w, "place structure gt:tower 8 -60 8").contains("commands.place.structure.success")
+                std.test.assert_eq("a structure of the pack", s.block(0, 199, 0), "minecraft:diamond_block")
+                assert s.run(w, "place template gt:broken 0 -46 0").contains("commands.place.template.invalid")
+                // Vanilla's are still there, and features come from the pack too.
+                assert s.run(w, "place template minecraft:igloo/top 4 -50 4").contains("commands.place.template.success")
+                assert s.run(w, "place feature gt:lump 8 -60 8").contains("commands.place.feature.success")
+                std.test.assert_eq("a feature of the pack", s.block(8, -60, 8), "minecraft:iron_block")
+
+                let wrote: Option<()> = try put_template(pack, "box", box_of("minecraft:diamond_block"))
+                assert wrote.is_some()
+                let over = std.sync.Atomic<bool>.new(false)
+                scope {
+                    let worker = fork {
+                        while !over.load(std.sync.Ordering.Acquire) {
+                            if w.jobs.try_recv() is .Ok(job) {
+                                if move job is .Reload { work, threshold, bug_link } { w.reload(work.take(), threshold, bug_link) }
+                            } else if w.files.try_recv() is .Ok(.FindPacks { places, current, disabled }) {
+                                // What the thread for files does.
+                                let said: Vec<mcanvil.LogLine> = []
+                                let _ = w.found.send(find_packs(places, current, disabled, mut said))
+                            } else { std.sys.Clock.sleep(std.time.millis(1)) }
+                        }
+                    }
+                    let _ = s.run(w, "reload")
+                    over.store(true, std.sync.Ordering.Release)
+                    worker.join_ok()
+                }
+                assert s.run(w, "place template gt:box 0 -44 0").contains("commands.place.template.success")
+                std.test.assert_eq("after the reload", s.block(1, -44, 0), "minecraft:diamond_block")
+            })?
         })?
     }
 }

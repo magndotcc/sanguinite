@@ -88,6 +88,8 @@ async function look (s, x, z, far, meanwhile = async () => {}) {
   b.close()
   return new Map(want.filter(k => seen.has(k)).map(k => [k, seen.get(k)]))
 }
+/** The same for two worlds that settle side by side: either may be the one that has lost its vine already. */
+const eitherWay = (one, two) => { const [a, b] = [explained(one), explained(two)]; return (x, y, z, p, q) => b(x, y, z, p, q) || a(x, y, z, q, p) }
 
 const blockAt = (c, x, y, z) => c.sections[(y + 64) >> 4].blocks.valueAt(((y + 64) & 15) << 8 | z << 4 | x)
 /** What differs of two chunks: blocks that can't have changed by themselves, those that can, and biomes. */
@@ -202,7 +204,7 @@ await playOn('1.21.4', as_it_was('old-1214'), [4, 4], 7, seen => {
   for (const k of old) {
     // The two outer rows of a chunk take the biome of quarters beside it. Those are blended at new land, and vanilla takes them from the
     // blocks of a neighbour that is finished already: which one is, the order of loading decides. mcsave's own test has them in the recorder's order.
-    const d = compare(reference.get(k), seen.get(k), new Set(), -64, (x, z) => [x, z].some(v => (v & 15) < 2 || (v & 15) > 13), explained(seen)); grew += d.grown; edge += d.edge; kinds.add(seen.get(k).sections[8].biomes.valueAt(0))
+    const d = compare(reference.get(k), seen.get(k), new Set(), -64, (x, z) => [x, z].some(v => (v & 15) < 2 || (v & 15) > 13), eitherWay(reference, seen)); grew += d.grown; edge += d.edge; kinds.add(seen.get(k).sections[8].biomes.valueAt(0))
     if (d.blocks || d.biomes) wrong(`old chunk ${k}: ${d.blocks} blocks and ${d.biomes} biomes aren't vanilla's, first ${d.first}`)
   }
   const [ours, theirs] = [seam(seen, old), seam(reference, old)]

@@ -34,11 +34,23 @@ public final class Rig {
 
     public static class Net extends ServerGamePacketListenerImpl {
         private Net() { super(null, null, null, null); }
-        @Override public void send(Packet<?> p) {}
-        @Override public void send(Packet<?> p, io.netty.channel.ChannelFutureListener l) {}
+        @Override public void send(Packet<?> p) { send(p, null); }
+        /** With TOLD=1: what a player alone is sent, by name; the direction of a blow and game events with their numbers. */
+        @Override public void send(Packet<?> p, io.netty.channel.ChannelFutureListener l) {
+            if (told == null || player == null) return;
+            String more = p instanceof net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket h ? " " + f(h.yaw())
+                : p instanceof net.minecraft.network.protocol.game.ClientboundGameEventPacket e ? " " + gameEvent(e) + " " + f(e.getParam()) : "";
+            told.println("p " + player.getId() + " " + p.type().id().getPath() + more);
+        }
         @Override public void teleport(double x, double y, double z, float a, float b) {}
         @Override public void resetPosition() {}
         @Override public boolean isAcceptingMessages() { return true; }
+    }
+
+    static PrintWriter told;
+    static int gameEvent(net.minecraft.network.protocol.game.ClientboundGameEventPacket e) {
+        try { return (Integer) RigLevel.get(net.minecraft.network.protocol.game.ClientboundGameEventPacket.Type.class, "id", e.getEvent()); }
+        catch (Exception x) { throw new IllegalStateException(x); }
     }
 
     public static void main(String[] a) throws Exception {
@@ -62,8 +74,11 @@ public final class Rig {
             // With MADE=1 so do the attributes every living entity has an instance of, whenever these change.
             Path instances = Path.of(a[0]).resolveSibling("made").resolve(in.getFileName());
             if (System.getenv("MADE") != null) Files.createDirectories(instances.getParent());
-            try (PrintWriter m = System.getenv("MADE") == null ? null : new PrintWriter(Files.newBufferedWriter(instances)); PrintWriter w = new PrintWriter(Files.newBufferedWriter(to)); PrintWriter h = FakeLevel.noted == null ? null : new PrintWriter(Files.newBufferedWriter(sounds))) {
-                out = w; ear = h; instanced = m;
+            // With TOLD=1 so do the packets a player alone is sent.
+            Path packets = Path.of(a[0]).resolveSibling("told").resolve(in.getFileName());
+            if (System.getenv("TOLD") != null) Files.createDirectories(packets.getParent());
+            try (PrintWriter q = System.getenv("TOLD") == null ? null : new PrintWriter(Files.newBufferedWriter(packets)); PrintWriter m = System.getenv("MADE") == null ? null : new PrintWriter(Files.newBufferedWriter(instances)); PrintWriter w = new PrintWriter(Files.newBufferedWriter(to)); PrintWriter h = FakeLevel.noted == null ? null : new PrintWriter(Files.newBufferedWriter(sounds))) {
+                out = w; ear = h; instanced = m; told = q;
                 for (String line : Files.readAllLines(in)) {
                     line = line.strip();
                     if (line.isEmpty() || line.startsWith("#")) continue;
@@ -85,7 +100,7 @@ public final class Rig {
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
         switch (w[0]) {
-            case "case" -> { had.clear(); if (instanced != null) instanced.println(line); gear = false; level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
+            case "case" -> { ((Map<?, ?>) RigLevel.get(net.minecraft.world.scores.Scoreboard.class, "teamsByPlayer", FakeLevel.SCOREBOARD)).clear(); had.clear(); if (instanced != null) instanced.println(line); if (told != null) told.println(line); gear = false; level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
             case "fill" -> {
                 BlockState s = state(w[7]);
                 for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) {
@@ -277,6 +292,16 @@ public final class Rig {
         }
     }
 
+    static final Map<String, net.minecraft.world.scores.PlayerTeam> TEAMS = new HashMap<>();
+    static net.minecraft.world.scores.PlayerTeam team(String name) throws Exception {
+        var t = TEAMS.get(name);
+        if (t == null) {
+            t = new net.minecraft.world.scores.PlayerTeam(FakeLevel.SCOREBOARD, name);
+            RigLevel.put(net.minecraft.world.scores.PlayerTeam.class, "allowFriendlyFire", t, name.equals("red"));
+            TEAMS.put(name, t);
+        }
+        return t;
+    }
     static void spawn(String[] w) throws Exception {
         EntityType<?> t = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(w[1]));
         Entity e = t.create(level, EntitySpawnReason.NATURAL);
@@ -380,6 +405,11 @@ public final class Rig {
                 }
                 case "carry" -> ((net.minecraft.world.entity.monster.Enderman) e).setCarriedBlock(Block.stateById(n(v)));
                 // That many parrots on this player's shoulders.
+                // Red lets its members hurt each other, blue does not.
+                case "team" -> {
+                    @SuppressWarnings("unchecked") var teams = (Map<String, net.minecraft.world.scores.PlayerTeam>) RigLevel.get(net.minecraft.world.scores.Scoreboard.class, "teamsByPlayer", FakeLevel.SCOREBOARD);
+                    teams.put(e.getScoreboardName(), team(v));
+                }
                 case "perched" -> { for (int k = 0; k < n(v); k++) { var t = new net.minecraft.nbt.CompoundTag(); t.putString("id", "minecraft:parrot"); var m = ServerPlayer.class.getDeclaredMethod(k == 0 ? "setShoulderEntityLeft" : "setShoulderEntityRight", net.minecraft.nbt.CompoundTag.class); m.setAccessible(true); m.invoke(e, t); } }
                 case "goals" -> { if (v.equals("none")) ((Mob) e).removeFreeWill(); }
                 case "block" -> RigLevel.put(net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", e, BuiltInRegistries.BLOCK.getValue(Identifier.parse(v)).defaultBlockState());
@@ -502,6 +532,7 @@ public final class Rig {
     }
     static void dump() {
         if (instanced != null) instances();
+        if (told != null) told.println("t");
         if (ear != null) { ear.println("t"); for (String s : FakeLevel.noted) ear.println(s); FakeLevel.noted.clear(); }
         out.println("T " + Long.toHexString(seed(level.getRandom())));
         out.print(level.events);

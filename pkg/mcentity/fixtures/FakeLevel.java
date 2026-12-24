@@ -168,7 +168,18 @@ public class FakeLevel extends ServerLevel {
     @Override public MapItemSavedData getMapData(MapId id) { return null; }
     @Override public void destroyBlockProgress(int id, BlockPos blockPos, int progress) {}
     @Override public net.minecraft.server.ServerScoreboard getScoreboard() { return SCOREBOARD; }
-    public static final net.minecraft.server.ServerScoreboard SCOREBOARD = (net.minecraft.server.ServerScoreboard) allocate2(net.minecraft.server.ServerScoreboard.class);
+    public static final net.minecraft.server.ServerScoreboard SCOREBOARD = (net.minecraft.server.ServerScoreboard) allocate2(Board.class);
+    /** Teams without the packets and the file. */
+    public static class Board extends net.minecraft.server.ServerScoreboard {
+        private Board() { super(null); }
+        @Override protected void setDirty() {}
+        @Override public void removePlayerFromTeam(String name, net.minecraft.world.scores.PlayerTeam team) { ((java.util.Map<?, ?>) RigLevel.get(Scoreboard.class, "teamsByPlayer", this)).remove(name); }
+        @SuppressWarnings("unchecked")
+        @Override public boolean addPlayerToTeam(String name, net.minecraft.world.scores.PlayerTeam team) {
+            ((java.util.Map<String, net.minecraft.world.scores.PlayerTeam>) RigLevel.get(Scoreboard.class, "teamsByPlayer", this)).put(name, team);
+            return true;
+        }
+    }
     static {
         try {
             java.lang.reflect.Field f = net.minecraft.world.scores.Scoreboard.class.getDeclaredField("teamsByPlayer");

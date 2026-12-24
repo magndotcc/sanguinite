@@ -139,13 +139,36 @@ class Session {
       case 'remove_mob_effect': return fact('uneffect', { id: r.varint(), effect: named('mob_effect', r.varint()) })
       case 'set_entity_motion': return fact('push', { id: r.varint() })
       case 'set_entity_link': return fact('leash', { id: r.i32(), to: r.i32() })
-      case 'boss_event': { r.i64(); r.i64(); const op = r.varint(); return fact('boss', { op, ...(op === 2 ? { left: r.f32() } : {}) }) }
+      case 'boss_event': { r.i64(); r.i64(); const op = r.varint(); return fact('boss', { op, ...(op === 2 ? { left: r.f32() } : {}), ...(op === 0 || op === 3 ? { name: p.toString('latin1').match(/[a-z]+(?:\.[a-z_]+)+/g)?.join(' ') } : {}) }) }
       case 'mount_screen_open': return fact('mount', { menu: r.varint(), columns: r.varint(), id: r.i32() })
+      case 'map_item_data': {
+        const f = { id: r.varint(), scale: r.u8(), locked: r.bool() }
+        if (r.bool()) {
+          f.marks = []
+          for (let n = r.count(1000); n > 0; n--) {
+            f.marks.push([named('map_decoration_type', r.varint()), r.i8(), r.i8(), r.u8()])
+            if (r.bool()) return fact('map', { ...f, cut: true }) // a mark with a name: what follows it is not read
+          }
+        }
+        const w = r.u8()
+        if (w) { const h = r.u8(); const x = r.u8(); const z = r.u8(); const n = r.varint(); const c = p.subarray(r.pos, r.pos + n); f.patch = [x, z, w, h]; f.drawn = c.filter(v => v > 3).length; f.colours = new Set([...c].map(v => v >> 2)).size }
+        return fact('map', f)
+      }
+      case 'waypoint': {
+        const f = { op: r.varint() }
+        if (r.bool()) { f.who = p.subarray(r.pos, r.pos + 16).toString('hex'); r.i64(); r.i64() } else f.who = r.string()
+        r.string(); if (r.bool()) { r.u8(); r.u8(); r.u8() }
+        f.kind = ['empty', 'place', 'chunk', 'way'][r.varint()]
+        return fact('waypoint', f)
+      }
+      case 'game_rule_values': { const f = {}; for (let n = r.count(1000); n > 0; n--) { const k = r.string(); f[k.replace('minecraft:', '')] = r.string() } return fact('rules', { rules: f }) }
       case 'show_dialog': return fact('dialog', { bytes: p.length })
       case 'clear_dialog': return fact('undialog')
+      case 'level_particles': { const what = named('particle_type', r.varint()); return ['squid_ink', 'glow_squid_ink', 'crit', 'enchanted_hit'].includes(what) && fact('particles', { what }) }
+      case 'block_destruction': return fact('crack', { id: r.varint(), at: String(r.i64()), stage: r.u8() })
       case 'level_event': return fact('level', { event: r.i32() })
       case 'set_camera': return fact('camera', { id: r.varint() })
-      case 'update_advancements': return fact('awards', { bytes: p.length, reset: r.bool(), names: [...new Set(p.toString('latin1').match(/(?:story|adventure|nether|end|husbandry)\/[a-z_]+/g) ?? [])] })
+      case 'update_advancements': return fact('awards', { bytes: p.length, reset: r.bool(), names: [...new Set(p.toString('latin1').match(/(?:(?:story|adventure|nether|end|husbandry)\/|tour:)[a-z_]+/g) ?? [])] })
       case 'cooldown': return fact('cooldown', { group: r.string(), ticks: r.varint() })
       case 'merchant_offers': {
         const f = { menu: r.varint(), offers: [] }
@@ -230,6 +253,8 @@ class Session {
       case 'move_vehicle': return fact('vehicle', { from: 'client', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
       case 'paddle_boat': return fact('paddle', { left: r.bool(), right: r.bool() })
       case 'attack': return fact('attack', { id: r.varint() })
+      case 'set_game_rule': return fact('setsrule', { text: p.toString('latin1') })
+      case 'change_game_mode': return fact('asksmode', { mode: r.varint() })
       case 'client_command': return fact('asks', { action: r.varint() })
       case 'use_item': case 'use_item_on': case 'interact': case 'player_action': case 'player_command': return fact(name)
     }
@@ -254,6 +279,10 @@ function reader (side, session) {
       const name = packets[phase][side][id]
       if (phase === 'configuration') {
         if (name === 'finish_configuration') phase = 'play'
+        if (name === 'resource_pack_push') { h.i64(); h.i64(); fact('pack', { url: h.string(), hash: h.string(), required: h.bool() }) }
+        if (name === 'resource_pack') { h.i64(); h.i64(); fact('answer', { action: ['loaded', 'declined', 'failed', 'accepted', 'downloaded', 'invalid', 'reloadfailed', 'discarded'][h.varint()] }) }
+        if (name === 'server_links') fact('links', { text: p.toString('latin1').match(/https?:[!-~]+/g) ?? [] })
+        if (name === 'disconnect') fact('kicked', { text: p.toString('latin1').replace(/[^ -~]+/g, ' ') })
         if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:damage_type') session.damages = d.entries.map(e => e.id.replace('minecraft:', '')); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
         continue
       }

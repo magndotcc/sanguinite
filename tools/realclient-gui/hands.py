@@ -371,7 +371,7 @@ def trade():
     t.play("click right; wait 0.7; tap esc")
     o = t.wait(mark, "offers", 1)
     t.check("the window shows the use", o and o["offers"][0]["uses"] == 1, o)
-    t.con("kill @e[type=villager]", 0.05)
+    t.con("kill @e[type=villager]", 1.6)  # the dying one would stand in the way of the click
     battle.one("villager", z=7.8, more='{NoAI:1b,VillagerData:{profession:"minecraft:farmer",level:1,type:"minecraft:plains"}}')
     mark = t.poll()
     t.play("click right; wait 0.7; shot 72-farmer; tap esc")

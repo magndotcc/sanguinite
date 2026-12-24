@@ -46,9 +46,14 @@ for (const file of fs.readdirSync(scenesDir).filter(f => f.endsWith('.txt')).sor
     if (!s) continue
     if (/^[:~]e$/.test(kind) && f[2] !== '-' && !s.beings[f[1]]) s.beings[f[1]] = uuidOf(f[16], f[17])
     else if (/^[:~]b$/.test(kind)) s.blocks.set(f.slice(1, 5).join(' '), { state: Number(f[5]), during: s.runs.length > 0 })
-    else if (kind === 'run') s.runs.push({ who: f[1], text: unescape(f[3]), tell: [], chat: [], end: null })
+    else if (kind === 'run') s.runs.push({ who: f[1], text: unescape(f[3]), tell: [], chat: [], draws: [], end: null })
     else if (kind === 'tell' && s.runs.length) s.runs.at(-1).tell.push([f[1], unescape(f[2]), f[3] === 'overlay'])
     else if (kind === 'chat' && s.runs.length) s.runs.at(-1).chat.push(f.slice(1, 7).map(unescape))
+    else if (kind === 'rand' && s.runs.length) s.runs.at(-1).draws.push(`below ${f[1]} ${f[2].slice(2)}`)
+    else if (kind === 'randlong' && s.runs.length) s.runs.at(-1).draws.push(`long ${f[1].slice(2)}`)
+    else if (kind === 'randseed' && s.runs.length && /(^|run )spreadplayers /.test(s.runs.at(-1).text)) s.runs.at(-1).draws.push(`seed ${f[1].slice(2)}`)
+    // The stand-in for a world says at random whether a feature found its place.
+    else if (kind === 'feature' && f.at(-1) === '= 0' && s.runs.length) s.runs.at(-1).refused = true
     else if (kind === 'end' && s.runs.length) s.runs.at(-1).end ??= f[1]
   }
   let n = -1, scene
@@ -63,8 +68,8 @@ for (const file of fs.readdirSync(scenesDir).filter(f => f.endsWith('.txt')).sor
     else if (w[0] === 'entity') scene.setup.push({ do: 'entity', type: w[1], dim: Number(w[2]), at: w.slice(3, 6).map(Number), nbt: w.slice(6).join(' '), being: scene.players.length + scene.setup.filter(s => s.do === 'entity').length })
     else if (w[0] === 'block') scene.setup.push({ do: 'block', dim: Number(w[1]), at: w.slice(2, 5).join(' '), state: w[5] })
     else if (w[0] === 'floor') scene.setup.push({ do: 'fill', dim: Number(w[1]), box: `${w[2]} ${w[6]} ${w[3]} ${w[4]} ${w[6]} ${w[5]}`, state: w[7] })
-    else if (w[0] === 'slot') scene.setup.push({ do: 'slot', being: Number(w[1]), slot: slotName(Number(w[2])), item: itemArgument(w.slice(3).join(' ')) })
-    else if (w[0] === 'put') scene.setup.push({ do: 'put', at: w.slice(1, 4).join(' '), slot: `container.${w[4]}`, item: itemArgument(w.slice(5).join(' ')) })
+    else if (w[0] === 'slot') scene.setup.push({ do: 'slot', being: Number(w[1]), slot: slotName(Number(w[2])), item: itemArgument(w.slice(3).join(' ')), stack: w.slice(3).join(' ') })
+    else if (w[0] === 'put') scene.setup.push({ do: 'put', at: w.slice(1, 4).join(' '), slot: `container.${w[4]}`, item: itemArgument(w.slice(5).join(' ')), stack: w.slice(5).join(' ') })
     else if (w[0] === 'function') scene.functions[w[1]] = w.slice(2).join(' ').split('|')
     else if (w[0] === 'functiontag') scene.tags[w[1]] = w.slice(2)
     else if (w[0] === 'set') scene.flags[w[1]] = w[2]

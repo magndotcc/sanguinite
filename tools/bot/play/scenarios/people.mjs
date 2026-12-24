@@ -2,7 +2,7 @@
 import { assert, same, near, until, sleep, plus, text, Waiting } from '../stage.mjs'
 import { UP, EAST } from '../player.mjs'
 import { effect, stateOf } from '../ids.mjs'
-import { Writer } from '../../lib/wire.mjs'
+import { Reader, Writer } from '../../lib/wire.mjs'
 import { decodeLevelChunk } from '../../lib/chunks.mjs'
 
 // data/minecraft/villager_trade/farmer/1, of which a villager has two.
@@ -243,6 +243,63 @@ async function two_players (s) {
   return 'walk, sneak, hold, wear, swing, build, dig, throw, talk, leave'
 }
 
+async function advancements (s) {
+  const p = await s.join('Miner'), q = await s.join(), o = await s.floor(8, 8)
+  await s.bring(p, o); await s.bring(q, plus(o, 3, 0, 0))
+  const told = (who, id, from = 0) => who.packets.slice(from).find(x => x.name === 'update_advancements' && x.payload.includes(id))
+  await until(() => p.packets.some(x => x.name === 'update_advancements' && x.payload[0] === 1), 2000, 'nobody is told their advancements on joining (the first packet starts anew)')
+  const from = p.mark()
+  await s.give(p, 'crafting_table')
+  await s.sign('advancements', () => told(p, 'minecraft:story/root', from), 2500, 'a crafting table in the inventory reaches nothing')
+  await sleep(300)
+  assert(!q.heard('chat.type.advancement'), 'the root of a tree is announced')
+  await s.give(p, 'cobblestone')
+  await until(() => told(p, 'minecraft:story/mine_stone', from), 2500, 'cobblestone in the inventory does not reach "Stone Age"')
+  for (const who of [p, q]) await until(() => who.heard('chat.type.advancement.task') && who.heard('advancements.story.mine_stone.title'), 2000, () => `${who === p ? 'who reached it' : 'the other player'} does not read of it; last heard: ${who.lastText()}`)
+  const said = q.texts.length
+  await s.must('gamerule show_advancement_messages false')
+  await s.give(p, 'iron_ingot')
+  await until(() => told(p, 'minecraft:story/smelt_iron', from), 2500, 'an iron ingot does not reach "Acquire Hardware"')
+  await sleep(300)
+  assert(!q.heard('chat.type.advancement', said), 'announced although the rule forbids it')
+  await s.must('gamerule show_advancement_messages true')
+  // It is kept, told on joining and not reached a second time.
+  await p.leave()
+  const again = await s.join('Miner'), heard = q.texts.length
+  await until(() => again.packets.some(x => x.name === 'update_advancements' && x.payload[0] === 1 && x.payload.includes('minecraft:story/mine_stone')), 3000, 'after joining again "Stone Age" is not among their advancements')
+  await s.give(again, 'cobblestone'); await sleep(500)
+  assert(!q.heard('chat.type.advancement', heard), 'reached and announced a second time')
+  return 'Stone Age, told to both; Acquire Hardware in silence'
+}
+
+async function spectating (s) {
+  const p = await s.join(), q = await s.join(), o = await s.floor(8, 8)
+  await s.bring(p, o); await s.bring(q, plus(o, -4, 0, 0))
+  const cow = await s.summon(p, 'cow', plus(o, 2, 0, 0), '{NoAI:1b}')
+  await s.must(`gamemode spectator ${p.name}`); await sleep(200)
+  p.hit(cow); await sleep(500)
+  assert(!p.packets.some(x => x.name === 'damage_event'), 'a spectator hurts a cow')
+  const camera = () => { const c = p.packets.filter(x => x.name === 'set_camera').at(-1); return c && new Reader(c.payload).varint() }
+  const watch = e => { const w = new Writer(); w.varint(e.id + 1); p.send('play', 'spectator_action', w) }
+  watch(cow)
+  await s.sign('looking through the eyes of others', () => camera() === cow.id, 2500, 'a click on a cow does not take a spectator into it')
+  const place = async who => (await s.must(`data get entity ${who} Pos`)).match(/(-?[\d.]+)d/g).map(parseFloat)
+  await s.must(`tp @e[type=cow] ${o.x + 3.5} ${o.y} ${o.z + 2.5}`); await sleep(300)
+  const [x, , z] = await place(p.name)
+  near('x of a spectator in a cow that went away', x, o.x + 3.5, 0.01); near('z of it', z, o.z + 2.5, 0.01)
+  p.sneak(true)
+  await until(() => camera() === p.id, 2000, 'sneaking does not leave the cow')
+  p.sneak(false); await sleep(200)
+  // Out of the list of players: straight to somebody.
+  const w = new Writer(), from = p.moves; w.uuid(p.entities.get(q.id).uuid); p.send('play', 'teleport_to_entity', w)
+  await until(() => p.moves > from && Math.hypot(p.at.x - q.at.x, p.at.z - q.at.z) < 0.1, 2500, 'the list of players takes a spectator nowhere')
+  // No camera for those who play.
+  const seen = p.mark()
+  await s.must(`gamemode survival ${p.name}`); await s.bring(p, o); watch(cow); await sleep(500)
+  assert(!p.packets.slice(seen).some(x => x.name === 'set_camera'), 'a survival player looks through the eyes of a cow')
+  return 'into a cow, along with it, out again and to another player'
+}
+
 const world = { 'level-type': 'minecraft\\:normal' }
 export default [
   { name: 'trade', about: 'buy or sell with a farmer', run: trade, saved: [{ id: 'villager', x: 10.5, y: -60, z: 8.5, nbt: '{NoAI:1b,VillagerData:{profession:"minecraft:farmer",level:1,type:"minecraft:plains"}}' }], off: ['merchant_offers'] },
@@ -258,5 +315,7 @@ export default [
   { name: 'command_effect', about: '/effect', run: command_effect, off: ['update_mob_effect'] },
   { name: 'command_locate', about: '/locate biome, and what is there', run: command_locate, props: world, limit: 90, off: ['level_chunk_with_light'] },
   { name: 'command_locate_structure', about: '/locate structure', run: command_locate_structure, props: { ...world, 'generate-structures': 'true' }, limit: 90, off: ['system_chat'] },
-  { name: 'two_players', about: 'what one does the other sees', run: two_players, limit: 90, off: ['set_equipment'] }
+  { name: 'two_players', about: 'what one does the other sees', run: two_players, limit: 90, off: ['set_equipment'] },
+  { name: 'advancements', about: 'reach two, be told, and have them after joining again', run: advancements, off: ['update_advancements'] },
+  { name: 'spectating', about: 'look through the eyes of a cow and go to a player', run: spectating, off: ['set_camera'] }
 ]

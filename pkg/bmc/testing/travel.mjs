@@ -64,6 +64,21 @@ const tests = {
     assert.equal((await s.stop()).code, 0)
   },
 
+  /** Many mobs on every kind of ground: on 24 Dec one that stood on a block without sounds stopped the whole server. */
+  async crowd () {
+    const s = await new Server('travel-crowd').start({ props })
+    const b = await join(s.port, 'Walker', { until: b => b.joined })
+    await go(s, b, 'the_nether', 8.5, 100, 8.5, 60)
+    for (let k = 0; k < 3; k++) {
+      await sleep(4000)
+      const x = 8 + k * 60
+      s.type(`execute in minecraft:the_nether run tp Walker ${x} 100 8`)
+      for (let i = 0; i < 40; i++) s.type(`execute in minecraft:the_nether run summon ${['zombified_piglin', 'zombie', 'cow', 'piglin'][i % 4]} ${x + i % 9 - 4} ${70 + i % 5 * 8} ${8 + i % 7}`)
+    }
+    await sleep(4000)
+    assert.equal((await s.stop()).code, 0, s.log.slice(-1500))
+  },
+
   async portal () {
     const s = await new Server('travel-portal').start({ props })
     const b = await join(s.port, 'Walker', { until: b => b.joined })

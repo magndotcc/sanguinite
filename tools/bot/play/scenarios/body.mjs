@@ -99,7 +99,7 @@ async function eating (s) {
   assert(before.saturation === 0, `hungry, but with ${before.saturation} saturation`)
   const began = await s.server.tick()
   await p.useItem()
-  await until(() => p.count('bread') === 1, 5000, 'the bread was not eaten')
+  await s.sign('eating', () => p.count('bread') === 1, 5000, 'hungry, but holding the bread to the mouth does nothing')
   const took = await s.server.tick() - began
   assert(took >= 31 && took <= 37, `eating takes 32 ticks, here ${took}`)
   await until(() => p.health.food > before.food, 1000, 'eating did not fill')
@@ -133,6 +133,8 @@ async function die (s, p, o) {
 async function dying (s) {
   const p = await s.join(), q = await s.join(), o = await s.floor(8, 8)
   await s.bring(q, plus(o, 4, 0, 4)); await s.bring(p, o)
+  // Some things roll as far as the onlooker, who must not pick them up.
+  await s.must(`gamemode spectator ${q.name}`)
   await s.give(p, 'diamond', 3); await s.give(p, 'stone_sword'); await s.give(p, 'oak_planks', 64)
   await s.must(`experience add ${p.name} 3 levels`)
   await s.sign('experience levels', () => p.xp?.level === 3, 3000, () => `/experience add 3 levels, the client was told ${JSON.stringify(p.xp)}`)

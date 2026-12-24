@@ -2,7 +2,7 @@
 # slot CMD...: runs CMD on a shared machine when one of its places is free, so that many agents at once don't slow
 # each other down (7 places on 16 threads; with 9 on 24 Dec whole suites ran into their time limit while compiling). When SLOT_OWNER, the process of the caller's connection, ends, CMD is
 # stopped: otherwise a run that its caller gave up would go on with nobody listening.
-# Builds and tests of the whole server take up to 6.5 GB, so of those only as many run as fit into memory, 7.5 GB each.
+# Builds and tests of the whole server take up to 10 GB (24 Dec, 06:40), so of those only as many run as fit into memory, 9.5 GB each.
 places=$(( $(nproc) * 7 / 16 )); [ $places -ge 2 ] || places=2
 dir=$HOME/.cache/bmc-ws/.slots; mkdir -p "$dir"
 gone() { [ -n "${SLOT_OWNER:-}" ] && ! kill -0 "$SLOT_OWNER" 2>/dev/null; }
@@ -10,18 +10,30 @@ memory() { awk -v k="$1:" '$1 == k { print int($2 / 1024) }' /proc/meminfo; }
 big=0; need=2000
 # On 16 GB two whole-server runs leave room for one more test and one check (runs were killed there on 24 Dec).
 checks=$((places / 3 + 1)); [ "$(memory MemTotal)" -gt 24000 ] || { places=3; checks=1; }
-case "$*" in *"blood build"*|*"blood test"*"pkg/bmc") big=$(( $(memory MemTotal) / 7500 )); [ $big -ge 1 ] || big=1; need=6500;; esac
+case "$*" in *"blood build"*|*"blood test"*"pkg/bmc") big=$(( ($(memory MemTotal) + $(memory SwapTotal)) / 9500 )); [ $big -ge 1 ] || big=1; need=7500;; esac
 # Whoever holds the merge lock keeps everybody else waiting, so their runs (BMC_MERGING, set by pkgtest) have
 # four places more and look for a free one more often.
 all=$(seq $places); pause=0.5; [ -z "${BMC_MERGING:-}" ] || { all="$all m1"; [ $places -le 3 ] || all="$all m2 m3 m4"; pause=0.1
-  [ $big -lt 6 ] || big=$((big + 2)); } # still only while enough memory is free
+  [ $big -lt 6 ] || big=$((big + 1)); } # still only while enough memory is free
 # Checks are short and somebody always waits for them: they have places of their own, besides the others.
 case "$*" in *"blood test"*|*"blood build"*|*"blood bench"*) ;; *"blood check"*|*"blood lint"*) all="$(seq -f 'check%g' $checks) $all"; need=3000;; esac
 start=$SECONDS; told=0
 # take FD PLACE...: holds the first free one of these through FD.
 take() { local fd=$1 i; shift; for i in "$@"; do eval "exec $fd>> \"\$dir/\$i\""; if flock -n "$fd"; then return 0; fi; done; eval "exec $fd>&-"; return 1; }
+# Who waits longest goes first: everybody puts a ticket down, named by the time and its process, and only the oldest living
+# one of its kind may take a place. Runs under the merge lock don't queue.
+kind=small; [ $big = 0 ] || kind=big; case "$all" in check*) kind=check;; esac
+ticket=""; [ -n "${BMC_MERGING:-}" ] || { ticket=$dir/ticket-$kind-$(date +%s%N)-$$; : > "$ticket"; trap 'rm -f "$ticket"' EXIT; }
+my_turn() {
+  [ -n "$ticket" ] || return 0
+  local t; for t in "$dir"/ticket-$kind-*; do
+    if [ "$t" = "$ticket" ]; then return 0; fi
+    if kill -0 "${t##*-}" 2>/dev/null; then return 1; fi
+    rm -f "$t"
+  done; : > "$ticket"; return 0
+}
 while :; do
-  if [ $big = 0 ] || take 8 $(seq -f 'big%g' $big); then
+  if ! my_turn; then :; elif [ $big = 0 ] || take 8 $(seq -f 'big%g' $big); then
     if [ "$(memory MemAvailable)" -ge $need ] && take 9 $all; then break; fi
     exec 8>&-
   fi
@@ -29,12 +41,34 @@ while :; do
   [ $told = 1 ] || { echo "(all $places places are taken, or memory is short; waiting)" >&2; told=1; }
   sleep $pause
 done
+[ -z "$ticket" ] || rm -f "$ticket"
 [ $told = 0 ] || echo "(started after $((SECONDS - start)) s)" >&2
 if [ -d .pkgs ] && [ -f .locked ]; then bash .locked --there || { echo "slot: could not put Blood's packages into the cache" >&2; exit 1; }; fi
+# A new workspace compiles the whole server from nothing, 10 to 17 minutes on a busy machine. So it starts from a copy of a
+# finished one's build cache (Blood finds things in it by their content): then a build took 50 s. See keep_seed below.
+seed=""; case "$*" in *"blood build"*) seed=build;; *"blood test"*"pkg/bmc"|*"blood check"*"pkg/bmc"*) seed=test;; esac
+seeds=$HOME/.cache/bmc-ws/.seed; store=.blood/store-main; mkdir -p "$seeds"
+room() { [ "$(df -Pm . | awk 'END{print $4+0}')" -gt $(( $(du -sm "$1" | cut -f1) + $2 )) ]; } # a copy of $1 fits and leaves $2 MB
+if [ -n "$seed" ] && [ ! -d $store/k2-cache ] && [ -d "$seeds/$seed" ] && room "$seeds/$seed" 3500; then
+  ( flock -s -w 120 7 && mkdir -p .blood && rm -rf .blood/.new && cp -a "$seeds/$seed" .blood/.new && rm -rf $store && mv .blood/.new $store &&
+    echo "(starting from the machine's warm cache)" >&2 ) 7>> "$seeds/$seed.lock" || rm -rf .blood/.new
+fi
 setsid "$@" & p=$!
 ( exec 8>&- 9>&-; while kill -0 $p 2>/dev/null; do
     if gone; then pkill -TERM -s $p; sleep 2; pkill -KILL -s $p; exit; fi; sleep 1
   done ) > /dev/null 2>&1 & w=$!
 wait $p; rc=$?; kill $w 2>/dev/null
 [ $rc != 137 ] || echo "(killed, most likely because memory ran out: this run tested nothing, start it again)" >&2
+# keep_seed: after a whole suite or a build this cache becomes the one that new workspaces start from, at most every
+# 45 minutes; after a part of the suite only when there is none yet or it is old.
+keep_seed() {
+  local full=45 age=999999
+  case "$*" in *"blood check"*) return;; *"blood test"*" -k "*) full=240;; esac
+  [ ! -d "$seeds/$seed" ] || age=$(( ($(date +%s) - $(stat -c %Y "$seeds/$seed")) / 60 ))
+  [ $age -ge $full ] && [ -d $store/k2-cache ] || return
+  room $store 5000 || return
+  ( flock -n 7 || exit; rm -rf "$seeds/$seed.new"; cp -a $store "$seeds/$seed.new" && rm -rf "$seeds/$seed" && mv "$seeds/$seed.new" "$seeds/$seed" && touch "$seeds/$seed" ) 7>> "$seeds/$seed.lock"
+}
+exec 8>&- 9>&-
+if [ -n "$seed" ] && { [ $rc = 0 ] || { [ $rc = 1 ] && [ $seed = test ]; }; }; then mkdir -p "$seeds"; keep_seed "$*" 2>/dev/null; fi
 exit $rc

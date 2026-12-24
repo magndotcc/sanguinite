@@ -116,6 +116,35 @@ async function players_fight (s) {
   return '20 to 14, pushed'
 }
 
+/// What is worn counts from the first blow on: 10 damage against a diamond chestplate (armour 8, toughness 2).
+async function armour (s) {
+  const p = await s.join('Knight'), o = await s.floor(8, 8)
+  await s.bring(p, o); await s.must('gamerule natural_health_regeneration false')
+  await s.give(p, 'diamond_chestplate'); await p.hold('diamond_chestplate')
+  await p.useItem()
+  await s.sign('putting on armour', () => p.cells[38]?.name === 'diamond_chestplate', 2000, 'a right click does not put the chestplate on')
+  await s.must(`damage ${p.name} 10 minecraft:mob_attack`)
+  // 10 / (2 + 2 / 4) = 4 off the armour of 8 leaves 4 of 25.
+  await until(() => p.health.health < 20, 2000, 'ten damage do nothing')
+  near('health after the first blow', p.health.health, 11.6, 1e-3)
+  await until(() => p.cells[38]?.parts.damage === 2, 1000, () => `10 damage wear armour by 2, here ${p.cells[38]?.parts.damage ?? 0}`)
+  await s.must(`effect give ${p.name} instant_health 1 5`)
+  await until(() => p.health.health === 20, 2000, 'not healed')
+  // Loaded armour counts at once, too.
+  await p.leave()
+  const q = await s.join('Knight')
+  await s.must(`damage ${q.name} 10 minecraft:mob_attack`)
+  await until(() => q.health.health < 20, 2000, 'ten damage do nothing after joining again')
+  near('health after the first blow of a player who joined again', q.health.health, 11.6, 1e-3)
+  // A husk has 2 of its own: 10 - 4 = 6 of 25.
+  const husk = await s.summon(q, 'husk', plus(o, 3, 0, 0), '{NoAI:1b,IsBaby:0b,equipment:{chest:{id:"minecraft:diamond_chestplate"}}}')
+  await until(() => husk.worn[4]?.name === 'diamond_chestplate' || Object.values(husk.worn).some(w => w?.name === 'diamond_chestplate'), 2000, 'the chestplate of the husk is not seen')
+  await s.must('damage @e[type=husk,limit=1] 10 minecraft:mob_attack')
+  await until(() => husk.data[HEALTH] < 20, 2000, 'ten damage do nothing to a husk')
+  near('health of a husk in a chestplate', husk.data[HEALTH], 12.4, 1e-3)
+  return '20 to 11.6 at the first blow, twice, and a husk to 12.4'
+}
+
 const ZOMBIE = [{ id: 'zombie', x: 22.5, y: -60, z: 8.5, nbt: '{IsBaby:0b}' }]
 
 export default [
@@ -123,5 +152,6 @@ export default [
   { name: 'zombie_bites', about: 'a zombie comes at night and bites', run: zombie_bites, saved: ZOMBIE, off: ['set_health'] },
   { name: 'night', about: 'a night on a plain, with the mobs that come', run: night, off: ['add_entity'] },
   { name: 'zombie', about: 'be bitten by a zombie, then kill it', run: zombie, limit: 75, saved: ZOMBIE, off: ['set_health', 'set_entity_data'] },
-  { name: 'players_fight', about: 'one player hits another', run: players_fight, off: ['set_health'] }
+  { name: 'players_fight', about: 'one player hits another', run: players_fight, off: ['set_health'] },
+  { name: 'armour', about: 'armour counts from the first blow on, also after joining again and on mobs', run: armour, off: ['set_health'] }
 ]

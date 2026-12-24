@@ -19,7 +19,7 @@ reach() { # NAME: how to get there, in $ssh and $to
 name=${BMC_HOST:-}
 if [ -z "$name" ]; then
   need=$(grep -aoE 'GLIBC_2\.[0-9]+' "$from/bmc" | sort -t. -k2 -n | tail -1); need=${need#GLIBC_2.}
-  name=$(for h in $(awk '$5 == "vm" && $6 != "named" { print $1 }' "$HOME/.cache/bmc-ws/hosts"); do
+  name=$(for h in $(awk '$5 == "vm" && $6 == "" { print $1 }' "$HOME/.cache/bmc-ws/hosts"); do
     ( reach "$h" && timeout 25 $ssh -n "$to" 'command -v node >/dev/null && echo $(getconf GNU_LIBC_VERSION | cut -d. -f2) $(cut -d" " -f1 /proc/loadavg) $(nproc)' 2>/dev/null | awk -v h="$h" -v n="${need:-0}" '$1 >= n { printf "%.3f %s\n", $2 / $3, h }' ) &
   done | sort -n | awk 'NR == 1 { print $2 }')
 fi

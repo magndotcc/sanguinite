@@ -17,9 +17,15 @@ four players with the recorded levels. Time stands still, as in the recording, u
 At its end every scene asks for everything it can have changed: scores, teams, boss bars, storages, rules, the data of
 all entities, the inventories, effects and attributes of the players, block entities; and tests the changed blocks.
 
+Numbers that commands draw (`@r`, `sort=random`, `/random`, `/spreadplayers`) are in the recording. The harness writes them to a file
+and starts the server with `BMC_DRAWS=FILE`, so that both choose the same (`pkg/bmc/draws.blood`). A server built before that has
+its random choices, and all that follows them, not compared.
+
 What is not the same thing by nature is brought together first, and nothing else is: ids drawn at random must mean the
 same one throughout a scene, and the game time counts from another start. Attributes a mob has
 only because something once looked at them, with no modifier, are left out on both sides: in the recording no mob ticked.
+Lists in the order of a hash of addresses or random ids (scores, names) are sorted. Answers that differ only in what a mob gets by lot
+when it comes (sight, hand, voice, doors) count as the same, and the run says how many those were.
 A player who is hurt by the world itself is healed between two commands, and their health is not compared after that. `unlike.mjs` names every command that is not
 compared, with its reason; the run prints how many there were.
 
@@ -28,7 +34,7 @@ They hold Mojang's texts and stay out of this repository, in `~/.cache/bmc-ref/f
 
     cd pkg/mcexec/fixtures
     LIVE=1 SCENES=12 ONLY="scores teams data execute functions players blocks server chat show area gear items gaps" python3 gen_scenes.py SCENES 5
-    ./run.sh CommandOps LOGS SCENES/*.txt
+    LIVE=1 ./run.sh CommandOps LOGS SCENES/*.txt
     node tools/bot/replay/prepare.mjs SCENES LOGS blocks.json OUT.json.gz     # blocks.json: vanilla's report
 
 Not in them, since a server cannot be told to do it: other permission levels for the console, commands by command

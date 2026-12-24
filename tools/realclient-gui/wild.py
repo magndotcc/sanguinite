@@ -90,7 +90,7 @@ def night():
     t.check("skeletons carry bows", all("bow" in m["wears"].values() for m in bows), [m["wears"] for m in bows][:3])
     mark = t.poll()
     t.con(f"gamemode survival {t.N}")
-    hurt = t.wait(mark, "hurt", 25, lambda f: f["id"] == t.me() and f.get("source"))
+    hurt = t.wait(mark, "hurt", 25, lambda f: f["id"] in t.mine() and f.get("source"))
     t.check("they attack the player", hurt, "no damage by a mob in 25 s")
     died = hurt and t.wait(mark, "died", 25)
     t.play("shot 42-night")
@@ -132,9 +132,7 @@ def melee(wanted=12):
     begin = t.poll()
     t.con(f"gamemode survival {t.N}")
     end, shots = time.time() + 70, 0
-    # The server may give the player a new number at a respawn; every life that ended tells its own.
-    mine = lambda: {t.me()} | {f["who"] for f in t.since(0, "died")}
-    hits = lambda: [f for f in t.since(begin, "hurt") if f["id"] in mine() and f.get("by") == "mob_attack"]
+    hits = lambda: [f for f in t.since(begin, "hurt") if f["id"] in t.mine() and f.get("by") == "mob_attack"]
     swings = lambda: [f for f in t.since(begin, "swing") if f.get("type") != "player"]
     deaths = lambda: len(t.since(begin, "died"))
     while time.time() < end and not t.since(begin, "left") and not (len(hits()) >= wanted and deaths() >= 2 and any(f.get("holds") for f in swings())):

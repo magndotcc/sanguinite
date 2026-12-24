@@ -312,7 +312,7 @@ export class Bot {
         if (raw.payload.length >= 16) {
           const r = new Reader(raw.payload)
           const uuid = r.uuid()
-          const w = new Writer(); w.uuid(uuid); w.varint(1) // Declined
+          const w = new Writer(); w.uuid(uuid); w.varint(this.packAnswer ?? 1) // Declined
           this._send('configuration', 'resource_pack', w)
         }
       } else if (name === 'finish_configuration') {

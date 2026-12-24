@@ -101,6 +101,8 @@ export class Player extends Bot {
     this.clocks = new Map() // ticks by the clock's number; most packets name none
     this.texts = []
     this.broken = [] // packets that could not be read
+    this.bar = new Map() // the locator bar, by UUID
+    this.dialog = null
     this.riding = null
     this.camera = null // whose eyes these are, when not their own
     this.input = 0
@@ -241,6 +243,18 @@ export class Player extends Bot {
         for (let more = true; more;) { const slot = r.u8(); more = (slot & 128) !== 0; const s = readStack(r); if (e) e.worn[slot & 127] = s }
         break
       }
+      case 'waypoint': {
+        // The locator bar: 0 shows somebody, 1 takes them off, 2 says where they went.
+        const what = r.varint(), id = r.bool() ? bytesToUuid(r.uuid()) : r.string(), style = r.string()
+        const color = r.bool() ? (r.u8() << 16) | (r.u8() << 8) | r.u8() : null
+        const form = ['nothing', 'block', 'chunk', 'direction'][r.varint()], at = []
+        if (form === 'direction') at.push(r.f32()); else for (let n = { block: 3, chunk: 2 }[form] ?? 0; n > 0; n--) at.push(r.varint())
+        if (r.left()) throw new ProtoError(`${r.left()} bytes too many`)
+        if (what === 1) this.bar.delete(id); else if (what === 2 && !this.bar.has(id)) throw new ProtoError('news of somebody who is not on the bar'); else this.bar.set(id, { style, color, form, at, news: what })
+        break
+      }
+      case 'show_dialog': { const known = r.varint(); this.dialog = known > 0 ? { number: known - 1 } : { written: readNbt(r) }; if (r.left()) throw new ProtoError(`${r.left()} bytes too many`); break }
+      case 'clear_dialog': this.dialog = null; break
       case 'set_passengers': {
         const id = r.varint(), riders = []
         for (let n = r.count(1000); n > 0; n--) riders.push(r.varint())

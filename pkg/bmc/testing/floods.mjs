@@ -15,7 +15,8 @@ import zlib from 'zlib'
 import * as P from '../../../tools/bot/lib/packets.mjs'
 import { Writer } from '../../../tools/bot/lib/wire.mjs'
 import { join, reason, runTests, status, until_ } from './client.mjs'
-import { Server, sleep } from './server.mjs'
+import { Rcon } from './rcon.mjs'
+import { Server, freePort, sleep } from './server.mjs'
 
 const varint = v => { const w = new Writer(); w.varint(v); return w.bytes() }
 const body = w => Buffer.isBuffer(w) ? w : w.bytes()
@@ -50,6 +51,22 @@ async function watch (s, here, ms) {
 }
 const fine = (w, { status = 500 } = {}) => { assert.ok(w.rate > 18, w.text); assert.ok(w.slowest < status, w.text) }
 const start = (name, props = {}) => new Server(name).start({ props: { 'max-players': 100000, ...props } })
+
+/** A well-formed body of every play packet vanilla takes: its name and recorded frames. */
+function recordedBodies () {
+  const file = path.join(process.env.BMC_FIXTURES || path.join(os.homedir(), '.cache/bmc-ref/fixtures'), 'bmc/decode_errors.tsv')
+  const bodies = new Map()
+  for (const l of fs.readFileSync(file, 'utf8').split('\n')) {
+    const [state, threshold, hex, said] = l.split('\t')
+    if (state !== 'play' || threshold !== '-1' || !said.startsWith('ok')) continue
+    const name = said.slice(3); if (!bodies.has(name)) bodies.set(name, new Set())
+    if (bodies.get(name).size < 40) bodies.get(name).add(hex)
+  }
+  assert.ok(bodies.size > 60, `${bodies.size} packets with a body`)
+  return bodies
+}
+/** The frames were recorded without compression: length, id, body. Here one byte says "not compressed". */
+const recompress = hex => { const b = Buffer.from(hex, 'hex'); let i = 0; while (b[i] & 128) i++; return sized(Buffer.concat([Buffer.from([0]), b.subarray(i + 1)])) }
 
 const tests = {
   async bombs () {
@@ -120,23 +137,81 @@ const tests = {
     await s.stop()
   },
 
-  async packet_floods () {
-    const file = path.join(process.env.BMC_FIXTURES || path.join(os.homedir(), '.cache/bmc-ref/fixtures'), 'bmc/decode_errors.tsv')
-    const bodies = new Map()
-    for (const l of fs.readFileSync(file, 'utf8').split('\n')) {
-      const [state, threshold, hex, said] = l.split('\t')
-      if (state !== 'play' || threshold !== '-1' || !said.startsWith('ok')) continue
-      const name = said.slice(3); if (!bodies.has(name)) bodies.set(name, new Set())
-      if (bodies.get(name).size < 40) bodies.get(name).add(hex)
+  async deep_in_the_game () {
+    // Three players with full inventories, an open chest each and 200 animals, 100 items and 60 arrows around them. What is cheap
+    // for somebody alone in a field may not be so here.
+    const rcon = await freePort()
+    const s = await start('flood-deep', { 'enable-rcon': 'true', 'rcon.port': rcon, 'rcon.password': 'pw' })
+    const r = new Rcon(rcon); assert.equal((await r.ask(1, 3, 'pw')).id, 1); let n = 10
+    const say = async (line, want) => { const text = (await r.ask(++n, 2, line)).text; if (want) assert.match(text, want, `${line}: ${text}`); return text }
+    const here = await join(s.port, 'Here')
+    const bad = await Promise.all([1, 2, 3].map(i => join(s.port, 'Deep' + i, { from: '127.0.6.' + i })))
+    await say('gamerule spawn_mobs false')
+    for (let i = 0; i < 3; i++) await say(`setblock ${i} -60 3 chest`, /Changed/)
+    const goods = ['diamond_sword', 'written_book', 'filled_map', 'shulker_box', 'firework_rocket', 'cobblestone', 'oak_log', 'stick', 'bundle']
+    for (const [i, b] of bad.entries()) {
+      await say(`tp ${b.name} ${i}.5 -60 1.5`)
+      for (let k = 0; k < 40; k++) await say(`give ${b.name} ${goods[k % goods.length]} ${k % 9 === 5 ? 64 : 1}`)
+      for (let k = 0; k < 27; k++) await say(`item replace block ${i} -60 3 container.${k} with ${goods[(k + i) % goods.length]}`)
     }
-    assert.ok(bodies.size > 60, `${bodies.size} packets with a body`)
+    await say('tp Here 8.5 -60 1.5')
+    const kinds = [['cow', 100], ['chicken', 60], ['sheep', 40], ['item', 100, ',Item:{id:"minecraft:stone",count:1},PickupDelay:32767'], ['arrow', 60]]
+    for (const [kind, count, more = ''] of kinds) for (let k = 0; k < count; k++) await say(`summon ${kind} ${(k * 7 % 80) / 10 - 3} -60 ${(k * 13 % 60) / 10 - 4} {Tags:["crowd"]${more}}`, /Summoned/)
+    const crowd = async () => Number(/count: (\d+)/i.exec(await say('execute if entity @e[tag=crowd]'))?.[1])
+    assert.ok(await crowd() >= 350, `${await crowd()} entities`)
+    const open = async (b, i) => {
+      b._send('play', 'use_item_on', P.useItemOn(0, { x: i, y: -60, z: 3 }, 2, 0.5, 0.5, 0, false, false, b.nextSequence()))
+      await until_(() => b.packets.some(p => p.name === 'open_screen'), 3000, `${b.name}'s chest`)
+      const w = b.packets.filter(p => p.name === 'open_screen').at(-1).payload; let v = 0; for (let k = 0; ; k++) { v |= (w[k] & 127) << (7 * k); if (w[k] < 128) return v }
+    }
+    const menus = await Promise.all(bad.map(open))
+    const near = () => { const all = [...here.entityById.keys()]; assert.ok(all.length > 150, `${all.length} entities seen`); return all }
+    const entities = near(); const some = k => entities[k * 31 % entities.length]; const id = k => { const w = new Writer(); w.varint(some(k)); return w }
+    const click = (b, slot, button, input) => packed(18, P.containerClick(menus[bad.indexOf(b)], 0, slot, button, input))
+    const all = [...recordedBodies().entries()].filter(([name]) => name !== 'configuration_acknowledged' && name !== 'container_close' && name !== 'keep_alive' && !name.startsWith('move_') && name !== 'accept_teleportation').flatMap(([, set]) => [...set].slice(0, 6)).map(recompress)
+    const scenes = {
+      nothing: null,
+      'clicks on every slot': (b, k) => click(b, k % 63, 0, 0),
+      'shift clicks': (b, k) => click(b, k % 63, 0, 1),
+      'double clicks': (b, k) => click(b, k % 63, 0, k % 2 ? 6 : 0),
+      'dragging': (b, k) => click(b, k % 65 === 0 || k % 65 === 64 ? -999 : k % 65 - 1, k % 65 === 0 ? 0 : k % 65 === 64 ? 2 : 1, 5),
+      'throwing and swapping': (b, k) => click(b, k % 63, k % 9, k % 2 ? 4 : 2),
+      'attacks on the crowd': (b, k) => packed(1, id(k)),
+      'questions about entities': (b, k) => { const w = new Writer(); w.varint(k); w.varint(some(k)); return packed(25, w) },
+      'using what is held': (b, k) => { const w = new Writer(); w.varint(0); w.varint(b.nextSequence()); w.f32(k % 360); w.f32(0); return k % 9 ? packed(67, w) : packed(54, P.setCarriedItem(k / 9 % 9 | 0)) },
+      'every packet mixed': (b, k) => all[(k * 7919 + bad.indexOf(b)) % all.length]
+    }
+    const scene = async (name, make) => {
+      let k = 0; let sent = 0
+      const timer = make && setInterval(() => { for (const b of bad) if (!b.closed && !b.conn.socket.destroyed) { b.conn.socket.write(Buffer.concat(Array.from({ length: 400 }, () => make(b, k++)))); sent += 400 } }, 60)
+      const w = await watch(s, here, 4000); clearInterval(timer)
+      assert.equal(s.code, undefined, `${name} ended the server: ${s.log.slice(-600)}`)
+      console.log(`deep, ${name}: ${sent} sent; ${w.text}; ${bad.filter(b => b.closed || b.disconnectReason).length} of 3 thrown out ${reason(bad.find(b => b.disconnectReason) ?? {}).slice(0, 90)}`)
+      return w
+    }
+    const slow = []
+    for (const [name, make] of Object.entries(scenes)) {
+      if (make) for (const [i, b] of bad.entries()) if (b.closed || b.disconnectReason) { bad[i] = await join(s.port, b.name, { from: '127.0.6.' + (i + 1) }); await say(`tp ${b.name} ${i}.5 -60 1.5`); await sleep(300); menus[i] = await open(bad[i], i) }
+      let w = await scene(name, make); if (w.rate <= 18 || w.slowest >= 500) w = await scene(name + ', once more', make)
+      if (w.rate <= 18 || w.slowest >= 500) slow.push(`${name}: ${w.text}`)
+    }
+    // Creative players may make items out of nothing; vanilla lets them drop only so many.
+    for (const b of bad) await say(`gamemode creative ${b.name}`)
+    const w = await scene('creative drops', () => packed(57, P.setCreativeModeSlot(-1, P.encodeStack(1, 64)))); if (w.rate <= 18) slow.push('creative drops: ' + w.text)
+    const items = Number(/count: (\d+)/i.exec(await say('execute if entity @e[type=item]'))?.[1])
+    console.log(`deep: ${await crowd()} of the crowd left, ${items} items lie around`)
+    assert.ok(items < 2000, `${items} items`)
+    assert.deepEqual(slow, []); await s.stop()
+  },
+
+  async packet_floods () {
+    const bodies = recordedBodies()
     // Never leave the world: these end the player's stay, or are the flood's own frame.
     const names = [...bodies.keys()].filter(n => n !== 'configuration_acknowledged' && (!process.env.FLOOD || process.env.FLOOD.split(',').includes(n)))
     /** Three players send nothing but `name` for three seconds. */
     const flood = async (s, name) => {
       const here = await join(s.port, 'Here')
-      // The frames were recorded without compression: length, id, body. Here one byte says "not compressed".
-      const frames = [...bodies.get(name)].map(h => { const b = Buffer.from(h, 'hex'); let i = 0; while (b[i] & 128) i++; return sized(Buffer.concat([Buffer.from([0]), b.subarray(i + 1)])) })
+      const frames = [...bodies.get(name)].map(recompress)
       const burst = Buffer.concat(Array.from({ length: 400 }, (_, i) => frames[i % frames.length]))
       const bad = await Promise.all([1, 2, 3].map(i => join(s.port, 'Flood' + i, { from: '127.0.6.' + i }))); let sent = 0
       const timer = setInterval(() => { for (const b of bad) if (!b.closed && !b.conn.socket.destroyed) { b.conn.socket.write(burst); sent += 400 } }, 60)

@@ -49,6 +49,7 @@ public final class Uses {
         GROUPS.put("spins", Treads::spins);
         GROUPS.put("masters", Things::masters);
         GROUPS.put("dragonparts", Treads::dragonparts);
+        GROUPS.put("dragonspears", Treads::dragonspears);
         GROUPS.put("leashticks", Pulls::leashticks);
         GROUPS.put("mending", Mouths::mending);
         GROUPS.put("mouths", Mouths::mouths);

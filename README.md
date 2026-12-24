@@ -27,20 +27,22 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 | In the running server | Written and tested, being connected | Still being written |
 |---|---|---|
-| Joining, chat, most commands (`/summon`, `/execute`, `/scoreboard`, ...) | Placing structures by command | |
-| Vanilla's terrain, biomes, caves, structures; flat and other world types | Filling in maps | |
-| The Nether and the End; portals for players, mobs, items and vehicles | | |
+| Joining, chat, nearly all commands (`/summon`, `/execute`, `/scoreboard`, `/place`, `/locate`, `/advancement`, ...) | The last few answers of commands | |
+| Vanilla's terrain, biomes, caves, structures; flat and other world types; old worlds continue without a hard edge | | |
+| The Nether and the End; portals for players, mobs, items and vehicles | Eyes of ender | |
 | Health, hunger, eating, sleeping, death, respawn, spectating | | |
-| Digging, placing, crafting, smelting, enchanting, brewing | Eyes of ender | |
+| Digging, placing, crafting, smelting, enchanting, brewing | | |
 | Fighting, armour, bows, shields, potions, fishing, breeding, taming | Critical hits' sparks | |
-| Animals and monsters that spawn, fight, wear armour and drop loot; villagers, trading, wardens | Raids, phantoms, cats, sieges | |
-| Boats, minecarts, horses and donkeys with their windows, armour stands, item frames | | |
+| Animals and monsters that spawn, fight, wear armour and drop loot; villagers, trading, wardens, raids, phantoms, cats, sieges | | |
+| Boats, minecarts, horses and donkeys with their windows, armour stands, item frames | New minecart physics (experimental in vanilla) | |
 | The ender dragon's fight, the wither | | |
-| Advancements | The last advancement triggers, statistics, the locator bar | |
+| Maps, treasure and explorer maps | | |
+| Advancements, also from data packs | The last advancement triggers, statistics | |
 | Redstone, pistons, fluids, TNT, dropped items, spawners, bee hives, hopper minecarts, structure blocks | | |
-| Data packs and `/reload` | Data packs' structures | |
-| Rain, snow, day and night | Vanilla's management server | |
-| Saving, in vanilla's format or a compact one of its own; worlds of older versions | | |
+| Data packs with their structures, and `/reload`; dialogs, the locator bar, required resource packs | | Waypoints of mobs |
+| Rain, snow, day and night | | |
+| Saving, in vanilla's format or a compact one of its own; worlds of older versions; the world is saved even after a crash | | |
+| Vanilla's management server with TLS | | |
 
 "Tested" means compared with vanilla's own answers: hundreds of thousands of recorded cases, and every one has to match.
 [docs/GOLDENS.md](docs/GOLDENS.md) lists them.
@@ -64,13 +66,14 @@ How it was measured, and everything where Sanguinite is behind: [docs/BENCHMARKS
 
 ## Building
 
-There are no downloads yet. You need Linux on x86-64 with AVX2 (most processors since about 2015), Blood 0.0.19, Node.js, Java 25 and Mojang's 26.4.1 `server.jar`.
+There are no downloads yet. You need Linux on x86-64, Blood 0.0.19, Node.js, Java 25 and Mojang's 26.4.1 `server.jar`.
 The game's data is made from that file on your own machine and is not part of this repository.
 
 1. Put `server.jar` in a folder, and beside it, in `generated/`, what vanilla's data generator writes
    (`java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --all`).
 2. `(cd tools/datagen && npm install)`, then `tools/datagen/all --ref FOLDER/generated`
 3. `BMC_LTO=full tools/build` (takes minutes; without `BMC_LTO` it is quicker to build and up to a fifth slower)
+   The program needs AVX2 (most processors since about 2015); `BMC_CPU=generic tools/build` makes one that runs on older ones.
 4. `BMC_DATA=build/bmc.dat build/bmc` in the folder where the server should live
 
 As in vanilla, the whitelist is on: type `whitelist add NAME` in the console, or set `white-list=false`.

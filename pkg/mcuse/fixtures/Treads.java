@@ -121,6 +121,51 @@ final class Treads {
             }
     }
 
+    /** Spears find the dragon through its parts: a thrust strikes each of them, a spear held out the dragon itself. */
+    static void dragonspears() {
+        String[] arms = {"wooden_spear", "iron_spear[enchantments={sharpness:3,knockback:1,fire_aspect:1}]", "netherite_spear[damage=2030]", "stick[piercing_weapon={deals_knockback:false,dismounts:true}]", "mace[piercing_weapon={deals_knockback:true},enchantments={density:2}]"};
+        // Which parts stand on the line, by their number and how far away.
+        String[] lines = {"0:2.9", "1:2.9", "2:3.4", "5:2.4", "7:3.0", "0:2.4,2:3.6", "2:2.4,0:3.6", "3:2.2,4:3.0,5:3.8", "6:6.5"};
+        for (String arm : arms) for (String line : lines) for (GameType mode : Hands.MODES) for (String way : new String[] {"strength=40", "strength=5", "sprint=1", "ground=0 fall=3.0"}) for (boolean cow : new boolean[] {false, true}) {
+            if (cow && !way.equals("strength=40")) continue;
+            ServerPlayer p = Hands.one("dragon thrust " + arm + "/" + line + "/" + way + "/" + cow, mode, arm, "");
+            if (cow) Play.spawn("cow", 0.0, 64.0, 2.4);
+            var d = dragon(line);
+            Play.settle(p);
+            Play.set(p, way.split(" "));
+            Play.stab(p);
+            Play.hold(p, 11);
+            Play.set(p, "strength=40");
+            Play.stab(p);
+        }
+        for (String arm : new String[] {"iron_spear", "wooden_spear[enchantments={sharpness:2,fire_aspect:1}]"}) for (String line : lines) for (double speed : new double[] {0.0, 0.24, 0.3, 0.6}) for (GameType mode : Hands.MODES) {
+            ServerPlayer p = Hands.one("dragon charge " + arm + "/" + line + "/" + speed, mode, arm, "");
+            var d = dragon(line);
+            Play.settle(p);
+            Play.use(p, InteractionHand.MAIN_HAND);
+            Play.hold(p, 11);
+            Play.set(p, "known=" + -speed * 0.342 + ",0," + speed * 0.94);
+            Play.hold(p, 1);
+            Play.hold(p, 9);
+            Play.hold(p, 12);
+            Play.release(p);
+        }
+    }
+
+    /** A dragon out of reach, some of whose parts stand in the player's line of sight (yaw 20, pitch 30). */
+    static net.minecraft.world.entity.boss.enderdragon.EnderDragon dragon(String line) {
+        var d = (net.minecraft.world.entity.boss.enderdragon.EnderDragon) Play.spawn("ender_dragon", 0.5, 64.0, 30.5);
+        for (String one : line.split(",")) {
+            String[] kv = one.split(":");
+            int n = Integer.parseInt(kv[0]);
+            double far = Double.parseDouble(kv[1]);
+            var part = d.getSubEntities()[n];
+            part.setPos(0.5 - far * 0.342, 64.0, 0.5 + far * 0.94);
+            Play.out.println("partat " + d.getId() + " " + n + " " + Rig.d(part.getX()) + " " + Rig.d(part.getY()) + " " + Rig.d(part.getZ()));
+        }
+        return d;
+    }
+
     /** A trident's spin meets somebody. */
     static void spins() {
         for (GameType mode : Hands.MODES) for (String arm : new String[] {"trident[enchantments={riptide:3}]", "trident[enchantments={riptide:1,impaling:5,unbreaking:3}]", "trident[enchantments={riptide:2,sharpness:4,fire_aspect:2,knockback:2},damage=249]"})

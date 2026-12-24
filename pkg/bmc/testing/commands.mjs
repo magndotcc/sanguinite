@@ -166,6 +166,34 @@ const tests = {
     assert.equal((await again.stop()).code, 0)
   },
 
+  /** The client's game rule screen: an operator asks for the values and changes some; others get and change nothing. */
+  async game_rule_screen () {
+    const port = await freePort(); const server = new Server('rules')
+    const s = await server.start({ props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw' } })
+    const r = new Rcon(port); assert.equal((await r.ask(1, 3, 'pw')).id, 1); const say = async line => (await r.ask(2, 2, line)).text
+    const [boss, guest] = [await join(s.port, 'Boss'), await join(s.port, 'Guest')]; await say('op Boss')
+    // Their numbers in vanilla's report `registries.json`, which has 59 rules.
+    const ids = { keep_inventory: 18, mob_drops: 29, random_tick_speed: 40, nonsense: 59 }
+    const answers = b => b.packets.filter(p => p.state === 'play' && p.name === 'game_rule_values')
+    const values = p => {
+      const out = {}; let at = 0; const varint = () => { let v = 0; for (let k = 0; ; k += 7) { const x = p.payload[at++]; v |= (x & 127) << k; if (x < 128) return v } }
+      const text = () => { const n = varint(); at += n; return p.payload.toString('utf8', at - n, at) }
+      for (let n = varint(); n > 0; n--) { const id = text(); out[id] = text() }
+      assert.equal(at, p.payload.length); return out
+    }
+    const ask = b => { const w = new Writer(); w.varint(2); b._send('play', 'client_command', w) }
+    const set = (b, all) => { const w = new Writer(); w.varint(all.length); for (const [name, value] of all) { w.varint(ids[name]); w.string(value, 64) } b._send('play', 'set_game_rule', w) }
+    ask(guest); set(guest, [['keep_inventory', 'true']]); ask(boss); await until_(() => answers(boss).length === 1, 3000, 'the values')
+    const before = values(answers(boss)[0]); assert.equal(Object.keys(before).length, 58)
+    assert.equal(before['minecraft:keep_inventory'], 'false'); assert.equal(before['minecraft:random_tick_speed'], '3'); assert.ok(!('minecraft:max_minecart_speed' in before))
+    set(boss, [['keep_inventory', 'true'], ['random_tick_speed', '9'], ['mob_drops', 'maybe']]); ask(boss); await until_(() => answers(boss).length === 2, 3000, 'the new values')
+    assert.deepEqual(values(answers(boss)[1]), { ...before, 'minecraft:keep_inventory': 'true', 'minecraft:random_tick_speed': '9' })
+    assert.match(await say('gamerule keep_inventory'), /true/); assert.equal(answers(guest).length, 0); assert.ok(!guest.closed)
+    assert.equal(system(boss).filter(t => t.includes('commands.gamerule.set')).length, 2); assert.equal(system(guest).filter(t => t.includes('commands.gamerule.set')).length, 0)
+    set(boss, [['nonsense', 'true']]); await until_(() => boss.closed, 3000, 'the disconnect'); assert.match(reason(boss), /genericReason/)
+    guest.close(); assert.equal((await s.stop()).code, 0)
+  },
+
   /** `/forceload` answers when its chunks are there: the next command finds them, in a world still to be made too. */
   async forced_chunks_are_there () {
     const port = await freePort(); const server = new Server('forced')

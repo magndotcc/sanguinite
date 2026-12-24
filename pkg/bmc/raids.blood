@@ -1,0 +1,337 @@
+// Raids in the running game: the omens that call them, their bars, horns and statistics, what mobs with brains ask about
+// them, and `raids.dat`. How a raid goes is in `mcentity`.
+namespace bmc
+
+const NEUTRAL_SOUNDS: i32 = 6
+/// `BossBarColor.RED` and `BossBarOverlay.NOTCHED_10`.
+const RED_BAR: i32 = 2
+const NOTCHED_10: i32 = 2
+const RAID_OMEN_TICKS: i32 = 600
+/// `Raid.getMaxRaidOmenLevel`.
+const MOST_OMEN: i32 = 5
+/// `RaidOmenMobEffect` and `Raids` keep the place here.
+const OMEN_PLACE: str = "raid_omen_position"
+
+/// What clients know of a raid's bar.
+struct RaidBarShown {
+    raid: i32
+    id: mcwire.Uuid
+    /// The connections it was told to, and as whom each was among the raid's watchers.
+    seen_by: Vec<(mcentity.Handle, u64)>
+    visible: bool
+    progress: f32
+    title: u8
+    left: i32
+}
+
+/// A raid as mobs with brains may ask about it, while the store that has it is lent out.
+@derive(Copy)
+struct RaidNote {
+    center: (i32, i32, i32)
+    raid: mcbrain.Raid
+}
+
+// ---- omens ----
+
+/// `RaidOmenMobEffect`, before a player's effects tick: in the last tick of the omen the raid begins where they were
+/// when they got it.
+fn Game.raid_omen_ends(mut g: Game, i: u64) {
+    let .Some(p) = g.players[i].raid_omen else { return }
+    let .Some(k) = g.body_slot(i) else { return }
+    if g.players[i].is_spectator() || mcentity.effect_time(g.level.w.life.es, k, mcentity.EFFECT_RAID_OMEN) != 1 { return }
+    let b = g.lend()
+    let _ = mcentity.start_raid(mut b.es, mut g, mut b.env, k, p.x, p.y, p.z)
+    let _ = mcentity.remove_effect(mut b.es, k, mcentity.EFFECT_RAID_OMEN)
+    g.give_back(b)
+    g.players[i].raid_omen = .None
+}
+
+/// `BadOmenMobEffect`, after a player's effects ticked: in a village it turns into the omen of a raid.
+fn Game.bad_omen_turns(mut g: Game, i: u64) {
+    let .Some(k) = g.body_slot(i) else { return }
+    let level = mcentity.effect_level(g.level.w.life.es, k, mcentity.EFFECT_BAD_OMEN)
+    if level < 0 || g.players[i].is_spectator() || g.rules.difficulty == 0 { return }
+    let at = block_near(g.level.w.life.es.hot[k].x, g.level.w.life.es.hot[k].y, g.level.w.life.es.hot[k].z)
+    if mcentity.World.village_distance(g, at.x, at.y, at.z) > 1 { return }
+    if g.level.w.life.es.raids.at(at.x, at.y, at.z) is .Some(r) { if g.level.w.life.es.raids.list[r].omen >= MOST_OMEN { return } }
+    // Vanilla's walk over the effects breaks off when one is added, so the old omen goes a tick after the new one came.
+    let had = mcentity.has_effect(g.level.w.life.es, k, mcentity.EFFECT_RAID_OMEN)
+    let _ = mcentity.add_effect(mut g.level.w.life.es, k, mcentity.Effect { id: mcentity.EFFECT_RAID_OMEN, duration: RAID_OMEN_TICKS, amplifier: level })
+    g.players[i].raid_omen = .Some(at)
+    if had { let _ = mcentity.remove_effect(mut g.level.w.life.es, k, mcentity.EFFECT_BAD_OMEN) }
+}
+
+/// `ServerPlayer.addAdditionalSaveData` for where the raid would be.
+fn Player.save_omen(p: Player, mut c: mcnbt.Compound) {
+    let _ = c.remove(OMEN_PLACE)
+    if p.raid_omen is .Some(at) { c.put_int_array(OMEN_PLACE, [at.x, at.y, at.z]) }
+}
+
+fn read_omen(c: mcnbt.Compound) -> Option<mcblock.Pos> {
+    let .Some(at) = c.get_int_array(OMEN_PLACE) else { return .None }
+    if at.len() != 3 { return .None }
+    .Some(mcblock.Pos { x: std.num.clamp(at[0], -FAR_OFF, FAR_OFF), y: std.num.clamp(at[1], -FAR_OFF, FAR_OFF), z: std.num.clamp(at[2], -FAR_OFF, FAR_OFF) })
+}
+
+/// Nothing is further from the middle, in blocks.
+const FAR_OFF: i32 = 30_000_000
+
+// ---- the raids of a level ----
+
+/// `Raids.tick`.
+fn Game.tick_raids(mut g: Game) {
+    let b = g.lend()
+    mcentity.tick_raids(mut b.es, mut g, mut b.env)
+    g.give_back(b)
+}
+
+/// Notes what mobs may ask while the store is away.
+fn LiveWorld.note_raids(mut w: LiveWorld, r: mcentity.Raids) {
+    w.life.raid_notes.clear()
+    // In vanilla's order, which decides between two that are equally near.
+    for id in r.ids() {
+        let .Some(k) = r.find(id) else { continue }
+        let x: view mcentity.Raid = r.list[k]
+        w.life.raid_notes.push(RaidNote { center: x.center, raid: mcbrain.Raid {
+            id: x.id, active: x.active, victory: x.status == mcentity.RAID_WON, loss: x.status == mcentity.RAID_LOST, stopped: x.status == mcentity.RAID_STOPPED,
+            first_wave_came: x.groups_spawned > 0, between_waves: x.groups_spawned > 0 && x.cooldown > 0 && x.raiders_alive() == 0,
+        } })
+    }
+}
+
+/// `ServerLevel.getRaidAt`, of what was noted.
+fn LiveWorld.raid_near(w: LiveWorld, x: i32, y: i32, z: i32) -> Option<mcbrain.Raid> {
+    let best = 9216.0
+    let found: Option<mcbrain.Raid> = .None
+    for n in w.life.raid_notes {
+        let (dx, dy, dz) = (n.center.0.to_f64() - x.to_f64(), n.center.1.to_f64() - y.to_f64(), n.center.2.to_f64() - z.to_f64())
+        let d = dx * dx + dy * dy + dz * dz
+        if !n.raid.active || !(d < best) { continue }
+        best = d
+        found = .Some(n.raid)
+    }
+    found
+}
+
+fn LiveWorld.raid_is_gone(w: LiveWorld, id: i32) -> bool {
+    for n in w.life.raid_notes { if n.raid.id == id { return n.raid.stopped } }
+    true
+}
+
+/// Raids' own events; whether it was one.
+fn Game.on_raid_event(mut g: Game, e: mcentity.WorldEvent) -> bool {
+    match e {
+        .RaidHorn { raid, x, y, z, seed } => g.blow_horn(raid, (x, y, z), seed),
+        .RaidTriggered { player } => if g.player_numbered(player) is .Some(i) {
+            g.count(i, COUNT_RAID_TRIGGER, 1)
+            g.happened(i, .VoluntaryExile)
+        },
+        .RaidWon { player } => if g.player_numbered(player) is .Some(i) {
+            g.count(i, COUNT_RAID_WIN, 1)
+            g.happened(i, .HeroOfTheVillage)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// `Raid.playSound`: everybody near hears it, 13 blocks off in the direction the raiders come from.
+priv fn Game.blow_horn(mut g: Game, raid: i32, from: (i32, i32, i32), seed: i64) {
+    let .Some(sound) = number_in(g.data, "minecraft:sound_event", "minecraft:event.raid.horn") else { return }
+    let watchers: Vec<mcentity.Handle> = if g.level.w.life.es.raids.find(raid) is .Some(k) { g.level.w.life.es.raids.list[k].bar.watchers.clone() } else { [] }
+    let b = std.bytes.Bytes.new()
+    for i in 0..g.players.len() {
+        if !g.players[i].is_in(g.dim) { continue }
+        let at = g.players[i].at
+        let (dx, dz) = (from.0.to_f64() + 0.5 - at.x, from.2.to_f64() + 0.5 - at.z)
+        let far = (dx * dx + dz * dz).sqrt()
+        if !(far <= 64.0) && !watchers.contains(g.players[i].body) { continue }
+        // Java's `(int) NaN` is 0.
+        let (x, z): (f64, f64) = if far == 0.0 { (0.0, 0.0) } else { (at.x + 13.0 / far * dx, at.z + 13.0 / far * dz) }
+        b.clear()
+        if write_sound(mut b, mcplay.SoundHolder { id: sound + 1 }, NEUTRAL_SOUNDS, (x, at.y, z), 64.0f32, 1.0f32, seed) { g.players[i].out.put(mcplay.ID_SOUND, b) }
+    }
+}
+
+/// The enchantment provider of a raider's weapon.
+fn raid_gear_name(gear: u8) -> str {
+    match gear {
+        mcentity.RAID_GEAR_VINDICATOR => "minecraft:raid/vindicator",
+        mcentity.RAID_GEAR_VINDICATOR_LATE => "minecraft:raid/vindicator_post_wave_5",
+        mcentity.RAID_GEAR_PILLAGER => "minecraft:raid/pillager_post_wave_3",
+        _ => "minecraft:raid/pillager_post_wave_5",
+    }
+}
+
+fn Game.raid_weapon_for(mut g: Game, mut es: mcentity.Entities, i: u64, weapon: mcentity.Stack, gear: u8) -> mcentity.Stack {
+    let it = if weapon.key == 0 { mcslot.ItemStack.new(weapon.item.to_i32(), weapon.count) } else { g.level.w.life.stack(weapon) }
+    let r = mcitem.Rand.legacy_state(es.hot[i].random.seed)
+    let _ = g.nature.providers.enchant(g.item_rules, raid_gear_name(gear), 0.0f32, mut r, mut it)
+    es.hot[i].random.seed = r.a
+    g.level.w.life.users.stacks.put(it)
+}
+
+// ---- bars ----
+
+fn bar_title(title: u8, left: i32) -> Vec<u8> {
+    let raid = "event.minecraft.raid"
+    let c = match title {
+        mcentity.RAID_TITLE_LEFT => mctext.Component.translatable(raid, []).append_text(" - ").append(mctext.Component.translatable_args("event.minecraft.raid.raiders_remaining", [.Number(.Int(left))])),
+        mcentity.RAID_TITLE_VICTORY => mctext.Component.translatable("event.minecraft.raid.victory.full", []),
+        mcentity.RAID_TITLE_DEFEAT => mctext.Component.translatable("event.minecraft.raid.defeat.full", []),
+        _ => mctext.Component.translatable(raid, []),
+    }
+    c.to_nbt_bytes() catch { _ => [] }
+}
+
+/// Whether a client still sees a bar of these raids.
+fn EntityStore.shows_bars(s: EntityStore) -> bool {
+    for b in s.raid_bars { if b.visible && !b.seen_by.is_empty() { return true } }
+    false
+}
+
+/// Tells clients what became of the bars of this level's raids since the last time.
+fn Game.show_raids(mut g: Game) {
+    if g.level.w.life.raid_bars.is_empty() && g.level.w.life.es.raids.list.is_empty() { return }
+    let bars = std.mem.take(mut g.level.w.life.raid_bars)
+    let k: u64 = 0
+    while k < bars.len() {
+        if g.level.w.life.es.raids.find(bars[k].raid) is .Some(_) { k += 1; continue }
+        for (_, conn) in bars[k].seen_by { if bars[k].visible { g.tell_bar(conn, bars[k].id, .Remove) } }
+        let _ = bars.try_remove(k)
+    }
+    for r in 0..g.level.w.life.es.raids.list.len() {
+        let id = g.level.w.life.es.raids.list[r].id
+        let at = bars.len()
+        for n in 0..bars.len() { if bars[n].raid == id { at = n } }
+        let now: view mcentity.RaidBar = g.level.w.life.es.raids.list[r].bar
+        if at == bars.len() {
+            bars.push(RaidBarShown { raid: id, id: mcwire.Uuid { high: now.uuid_hi.cast_unsigned(), low: now.uuid_lo.cast_unsigned() }, seen_by: [], visible: true, progress: 0.0f32, title: mcentity.RAID_TITLE_PLAIN, left: 0 })
+        }
+        g.show_raid(mut bars[at], r)
+    }
+    g.level.w.life.raid_bars = move bars
+}
+
+/// Sends every change on its own, as `ServerBossEvent` does, also one that the same tick takes back.
+priv fn Game.show_raid(mut g: Game, mut s: RaidBarShown, r: u64) {
+    for step in std.mem.take(mut g.level.w.life.es.raids.list[r].bar.steps) {
+        match step {
+            .Progress(v) => {
+                s.progress = v
+                g.tell_all_of(s, .Progress(v))
+            },
+            .Title { title, left } => {
+                s.title = title
+                s.left = left
+                g.tell_all_of(s, .Name(bar_title(title, left)))
+            },
+            .Visible(v) => {
+                s.visible = v
+                for (_, conn) in s.seen_by { if v { g.tell_whole(conn, s) } else { g.tell_bar(conn, s.id, .Remove) } }
+            },
+            .Came(h) => {
+                let .Some(i) = g.player_with(h) else { continue }
+                let conn = g.players[i].conn
+                s.seen_by.push((h, conn))
+                if s.visible { g.tell_whole(conn, s) }
+            },
+            .Went(h) => {
+                for k in 0..s.seen_by.len() {
+                    if s.seen_by[k].0 != h { continue }
+                    let conn = s.seen_by[k].1
+                    let _ = s.seen_by.try_remove(k)
+                    if s.visible { g.tell_bar(conn, s.id, .Remove) }
+                    break
+                }
+            },
+        }
+    }
+}
+
+/// `createAddPacket`.
+priv fn Game.tell_whole(mut g: Game, conn: u64, s: RaidBarShown) {
+    let name = bar_title(s.title, s.left)
+    g.tell_bar(conn, s.id, .Add(mcplay.BossShown { name, progress: s.progress, color: RED_BAR, overlay: NOTCHED_10, flags: 0 }))
+}
+
+/// `ServerBossEvent.broadcast`.
+priv fn Game.tell_all_of(mut g: Game, s: RaidBarShown, what: mcplay.BossOperation) {
+    if !s.visible { return }
+    for (_, conn) in s.seen_by { g.tell_bar(conn, s.id, what) }
+}
+
+priv fn Game.tell_bar(mut g: Game, conn: u64, id: mcwire.Uuid, what: mcplay.BossOperation) {
+    let .Some(i) = g.index.get_cloned(conn) else { return }
+    if i >= g.players.len() { return }
+    g.players[i].out.begin(mcplay.ID_BOSS_EVENT)
+    mcplay.encode_boss_event(mut g.players[i].out.bytes, id, what)
+    g.players[i].out.finish()
+}
+
+// ---- raids.dat ----
+
+/// The UUIDs of those who killed a raider. These two change when `mcentity` keeps them in a `HashSet<HeroId>`.
+fn heroes_of(r: mcentity.Raid) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let c = r.heroes.map.cursor()
+    while r.heroes.map.advance(mut c) {
+        let h = r.heroes.map.entries[c.at].key
+        out.push((h.hi, h.lo))
+    }
+    out
+}
+fn add_hero(mut r: mcentity.Raid, hi: i64, lo: i64) { let _ = r.heroes.insert(mcentity.HeroId { hi, lo }) }
+
+fn saved_raids(r: mcentity.Raids) -> mcanvil.RaidsData {
+    let out = mcanvil.RaidsData { raids: [], next_id: r.next_id, tick: r.tick }
+    for id in r.ids() {
+        let .Some(k) = r.find(id) else { continue }
+        let x: view mcentity.Raid = r.list[k]
+        let heroes: Vec<mcanvil.PlayerId> = []
+        for (hi, lo) in heroes_of(x) { heroes.push(player_id(mcwire.Uuid { high: hi.cast_unsigned(), low: lo.cast_unsigned() })) }
+        out.raids.push(mcanvil.SavedRaid {
+            id: x.id, started: x.started, active: x.active, ticks_active: x.ticks_active, raid_omen_level: x.omen, groups_spawned: x.groups_spawned, cooldown_ticks: x.cooldown,
+            post_raid_ticks: x.post_ticks, total_health: x.total_health, group_count: x.groups, center: mcanvil.SavedPos { x: x.center.0, y: x.center.1, z: x.center.2 }, heroes
+            status: match x.status { mcentity.RAID_WON => .Victory, mcentity.RAID_LOST => .Loss, mcentity.RAID_STOPPED => .Stopped, _ => .Ongoing },
+        })
+    }
+    out
+}
+
+/// Numbers of raids stay below this, so that there is always a next one.
+const LAST_RAID: i32 = 2_000_000_000
+/// More waves, ticks and the like than a raid can have, and few enough to count on from.
+const PLENTY: i32 = 100_000
+
+/// The raids of a level as they were saved; numbers no game makes are brought within what one can go on from.
+fn EntityStore.take_raids(mut s: EntityStore, saved: mcanvil.RaidsData) {
+    let r = mcentity.Raids.empty()
+    r.next_id = std.num.clamp(saved.next_id, 1, LAST_RAID)
+    r.tick = saved.tick
+    for x in saved.raids {
+        if r.find(x.id) is .Some(_) { continue }
+        let one = mcentity.Raid.of(x.id, (std.num.clamp(x.center.x, -FAR_OFF, FAR_OFF), std.num.clamp(x.center.y, -FAR_OFF, FAR_OFF), std.num.clamp(x.center.z, -FAR_OFF, FAR_OFF)), std.num.clamp(x.group_count, 0, PLENTY), s.seeds.next_long())
+        one.started = x.started
+        one.active = x.active
+        one.ticks_active = std.num.clamp(x.ticks_active, 0, 1_000_000)
+        one.omen = std.num.clamp(x.raid_omen_level, 0, MOST_OMEN)
+        one.groups_spawned = std.num.clamp(x.groups_spawned, 0, PLENTY)
+        one.cooldown = std.num.clamp(x.cooldown_ticks, -PLENTY, PLENTY)
+        one.post_ticks = std.num.clamp(x.post_raid_ticks, 0, PLENTY)
+        one.total_health = if x.total_health.is_finite() { x.total_health } else { 0.0f32 }
+        one.status = match x.status { .Victory => mcentity.RAID_WON, .Loss => mcentity.RAID_LOST, .Stopped => mcentity.RAID_STOPPED, .Ongoing => mcentity.RAID_ONGOING }
+        // `BossEvent` begins full, and only a new raid empties it.
+        one.bar.progress = 1.0f32
+        for h in x.heroes {
+            let (hi, lo): (u64, u64) = (0, 0)
+            for n in 0u64..8 {
+                hi = hi << 8 | h.bytes[n].to_u64()
+                lo = lo << 8 | h.bytes[n + 8].to_u64()
+            }
+            add_hero(mut one, hi.cast_signed(), lo.cast_signed())
+        }
+        r.add(one)
+    }
+    s.es.raids = move r
+}

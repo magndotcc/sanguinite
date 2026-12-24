@@ -1,0 +1,338 @@
+// The door of vanilla's management server: JSON-RPC over WebSocket, with or without TLS. The net thread owns the sockets and
+// reads the messages; what they ask for is done by the tick, see manage_host.blood.
+namespace bmc
+
+const TOKEN_MANAGE: u64 = 7
+/// Poll tokens of management clients start here, above those of RCON clients. The rest is the client's number, from 1 on.
+const FIRST_MANAGER: u64 = 1 << 63
+/// Management clients at once.
+const MAX_MANAGERS: u64 = 256
+/// What such a client may leave unread before it is cut off.
+const MAX_MANAGER_BACKLOG: u64 = 8_388_608
+
+struct Manager {
+    number: u64
+    fd: i32
+    session: mcmanage.Session
+    out: std.bytes.Bytes
+    sent: u64
+    watched: u8
+    /// The tick is at a message of theirs; until its answer is here nothing more is read.
+    asked: bool
+    /// Nothing is said or read any more; they go once `out` is sent, at `drop_ms` at the latest.
+    leaving: bool
+    drop_ms: u64
+    ended: bool
+}
+
+/// The TLS of one client.
+struct Secured {
+    number: u64
+    channel: mctls.Channel
+}
+
+/// The door, closed with a `listener` of -1. End it with `forget`.
+pub struct Manage {
+    listener: i32
+    door: mcmanage.Door
+    /// One, unless the door is closed.
+    desks: Vec<mcmanage.Desk>
+    clients: Vec<Manager>
+    last: u64
+    /// The server's key, if TLS is on, and the clients' connections.
+    tls: Vec<mctls.Tls>
+    secured: Vec<Secured>
+}
+
+fn Manage.shut() -> Manage { Manage { listener: -1, door: mcmanage.Door.new("", ""), desks: [], clients: [], last: 0, tls: Vec.new_linear(), secured: Vec.new_linear() } }
+
+/// How the settings want the door, or none if they don't.
+fn manage_settings(p: mcconf.ServerProperties) -> Option<mcmanage.Settings> {
+    if !p.management_server_enabled { return .None }
+    .Some(mcmanage.Settings {
+        host: p.management_server_host.clone(), port: p.management_server_port, secret: p.management_server_secret.clone(), origins: p.management_server_allowed_origins.clone(),
+        tls: p.management_server_tls_enabled, keystore: p.management_server_tls_keystore.clone(),
+    })
+}
+
+/// Opens the door if server.properties asks for it. As in vanilla the server does not start when that fails. `data` is the
+/// game's data, needed only for an open door, which keeps a reference to it.
+pub fn Manage.open(p: mcconf.ServerProperties, data: [mcdata.Dataset]) -> Manage needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
+    let .Some(s) = manage_settings(p) else { return Manage.shut() }
+    let how = match mcmanage.Opening.of(s) { .Ok(o) => o, .Err(why) => fail SetupFailed { message: why.clone() } }
+    log_at(level_word(how.log.level), how.log.message)
+    let desk = match mcmanage.Desk.new(data[0]) { .Ok(x) => x, .Err(why) => fail SetupFailed { message: "the management server's messages: ${why}" } }
+    let at = find_host(how.host, how.port) ?? fail SetupFailed { message: "java.net.UnknownHostException: ${how.host}" }
+    let m = Manage.shut()
+    if how.keystore is .Some(path) {
+        match move open_tls(path, p) {
+            .Ok(t) => m.tls.push_linear(t),
+            .Err(why) => {
+                m.forget()
+                for l in mcmanage.tls_help() { log_at(level_word(l.level), l.message) }
+                fail SetupFailed { message: "${mcmanage.NO_TLS}\nCaused by: ${why}" }
+            },
+        }
+    }
+    let opened: Result<i32, SetupFailed> = try open_listener(at)
+    match opened {
+        .Ok(fd) => m.listener = fd,
+        .Err(e) => {
+            m.forget()
+            fail e
+        },
+    }
+    let l = how.listening(own_port(m.listener) ?? how.port)
+    log_at(level_word(l.level), l.message)
+    let Manage { listener, clients, tls, secured, .. } = move m
+    // A list literal: `push` of something that holds a reference is refused by the compiler.
+    Manage { listener, door: how.door, desks: [desk], clients, last: 0, tls, secured }
+}
+
+/// The address of a host's name or the address itself; `localhost` and an empty host need no asking.
+priv fn find_host(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host.is_empty() { return .Some(std.sys.SocketAddr.unspecified(port)) }
+    if host == "localhost" { return (try std.sys.SocketAddr.parse_ip("127.0.0.1", port)).ok() }
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(a) { return .Some(a) }
+    let all = std.sys.Dns.resolve(host) catch { _ => return .None }
+    for a in all { if (try std.sys.SocketAddr.parse_ip(a, port)) is .Ok(at) { return .Some(at) } }
+    .None
+}
+
+priv fn open_tls(path: str, p: mcconf.ServerProperties) -> Result<mctls.Tls, str> needs { std.sys.Fs, std.sys.Env } {
+    let there = (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Err(mcmanage.keystore_missing(path, false) ?? "") }).kind is .File
+    if mcmanage.keystore_missing(path, there) is .Some(why) { return .Err(why) }
+    let password = std.sys.Env.var(mcmanage.KEYSTORE_PASSWORD) ?? p.management_server_tls_keystore_password.clone()
+    let file = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return .Err("java.io.IOException: ${path}: ${kind}") }
+    mctls.Tls.open(file, password)
+}
+
+/// Asks the poll queue to watch the door.
+fn Manage.watch(m: Manage, mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if m.listener >= 0 { std.sys.Poll.register(mut poll, m.listener, std.sys.Token { raw: TOKEN_MANAGE }, std.sys.Interest.of(.Readable))? }
+}
+
+priv fn Manage.find(m: Manage, number: u64) -> Option<u64> { m.clients.find_index({ c => c.number == number }) }
+
+/// Lets waiting clients in.
+fn Manage.accept(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    while sock_accept(m.listener) is .Client { raw, ip } {
+        if m.clients.len() >= MAX_MANAGERS {
+            sock_close(raw)
+            continue
+        }
+        m.last += 1
+        let number = m.last
+        if m.has_tls() {
+            let seed = std.sys.Random.bytes(32) catch { _ => { sock_close(raw); continue } }
+            m.greet(number, seed)
+        }
+        let session = mcmanage.Session.new(number, mcmanage.client_name(ip, peer_port(raw)), now_ms)
+        m.clients.push(Manager { number, fd: raw, session, out: std.bytes.Bytes.new(), sent: 0, watched: 0, asked: false, leaving: false, drop_ms: 0, ended: false })
+        m.settle(w, mut poll, m.clients.len() - 1, now_ms)
+    }
+}
+
+priv fn Manage.has_tls(m: Manage) -> bool { !m.tls.is_empty_linear() }
+
+priv fn Manage.greet(mut m: Manage, number: u64, random: [u8]) {
+    let seed = [0u8; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    let channel = m.tls.view_linear()[0].greet(seed)
+    m.secured.push_linear(Secured { number, channel })
+}
+
+/// Where the TLS of a client is in `secured`.
+priv fn Manage.channel_of(m: Manage, number: u64) -> Option<u64> {
+    let all = m.secured.view_linear()
+    for k in 0..all.len() { if all[k].number == number { return .Some(k) } }
+    .None
+}
+
+/// Reads or writes one client. What it asks for comes back.
+fn Manage.on_ready(mut m: Manage, w: Wires, mut poll: std.sys.Poller, token: u64, mut rx: std.bytes.Bytes, e: std.sys.PollEvent, now_ms: u64) -> Option<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = m.find(token - FIRST_MANAGER) else { return .None }
+    let asked: Option<NetEvent> = .None
+    if e.readable {
+        rx.clear()
+        match sock_recv(m.clients[i].fd, mut rx, 65_536) {
+            .Moved(_) => {
+                m.hear(w, i, rx.view_of())
+                asked = m.go_on(w, i)
+            },
+            .Blocked => {},
+            .Ended => m.clients[i].ended = true,
+        }
+    } else if e.hangup || e.error { m.clients[i].ended = true }
+    m.settle(w, mut poll, i, now_ms)
+    asked
+}
+
+/// Takes bytes from the socket, through TLS where it is on.
+priv fn Manage.hear(mut m: Manage, w: Wires, i: u64, data: [u8]) needs { std.sys.Clock } {
+    // The end of the connection is all that is still waited for.
+    if m.clients[i].leaving { return }
+    let .Some(k) = m.channel_of(m.clients[i].number) else {
+        m.clients[i].session.feed(data)
+        return
+    }
+    let why = m.secured[k].channel.feed(data)
+    let plain = std.mem.take(mut m.secured[k].channel.plain)
+    m.clients[i].session.feed(plain.view_of())
+    if why is .Some(text) { w.log_as("WARN", "RPC Connection #${m.clients[i].number}: ${text}") }
+    if m.secured[k].channel.is_over() { m.clients[i].leaving = true }
+}
+
+/// Reads what client `i` said up to its next message, which the tick has to answer first.
+priv fn Manage.go_on(mut m: Manage, w: Wires, i: u64) -> Option<NetEvent> needs { std.sys.Clock } {
+    loop {
+        if m.clients[i].asked { return .None }
+        match m.clients[i].session.next(m.door) {
+            .Nothing => return .None,
+            .Log(l) => w.log_as(level_word(l.level), l.message),
+            .Message(text) => {
+                m.clients[i].asked = true
+                return .Some(.Managed { client: m.clients[i].number, work: m.desks[0].read(text) })
+            },
+        }
+    }
+}
+
+/// What the tick answers to a message, or `client` 0 and only notifications. The client's next message comes back.
+fn Manage.take_reply(mut m: Manage, w: Wires, mut poll: std.sys.Poller, client: u64, notices: [str], text: Option<str>, close: bool, now_ms: u64) -> Option<NetEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for c in mut m.clients { if c.session.ready() { for n in notices { c.session.say(n) } } }
+    let asked: Option<NetEvent> = .None
+    if m.find(client) is .Some(i) {
+        if text is .Some(t) { m.clients[i].session.say(t) }
+        if close { m.clients[i].session.hang_up() }
+        m.clients[i].asked = false
+        asked = m.go_on(w, i)
+    }
+    m.settle_all(w, mut poll, now_ms)
+    asked
+}
+
+/// Sends what there is to send to everybody, and drops those who are done. From the end, as dropping one moves the last.
+priv fn Manage.settle_all(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let i = m.clients.len()
+    while i > 0 {
+        i -= 1
+        m.settle(w, mut poll, i, now_ms)
+    }
+}
+
+/// Tells every client of something that is not the tick's to say.
+fn Manage.say(mut m: Manage, w: Wires, mut poll: std.sys.Poller, n: mcmanage.Notice, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if m.clients.is_empty() { return }
+    let .Some(text) = n.text(true) else { return }
+    for c in mut m.clients { if c.session.ready() { c.session.say(text) } }
+    m.settle_all(w, mut poll, now_ms)
+}
+
+fn Manage.is_open(m: Manage) -> bool { m.listener >= 0 }
+
+/// Now and then: ends handshakes that take too long and connections whose client does not take its last words.
+fn Manage.sweep(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if m.clients.is_empty() { return }
+    for c in mut m.clients { c.session.expire(now_ms) }
+    m.settle_all(w, mut poll, now_ms)
+}
+
+/// Whether somebody has to be looked at now and then.
+fn Manage.is_busy(m: Manage) -> bool {
+    for c in m.clients { if c.leaving || c.session.deadline() is .Some(_) { return true } }
+    false
+}
+
+priv fn Manage.settle(mut m: Manage, w: Wires, mut poll: std.sys.Poller, i: u64, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    m.pack(i)
+    if m.clients[i].session.closed() && !m.clients[i].leaving {
+        m.clients[i].leaving = true
+        if m.channel_of(m.clients[i].number) is .Some(k) {
+            m.secured[k].channel.hang_up()
+            m.pack(i)
+        }
+    }
+    if m.clients[i].leaving && m.clients[i].drop_ms == 0 { m.clients[i].drop_ms = now_ms + LINGER_MS }
+    m.clients[i].flush()
+    let left = m.clients[i].out.len()
+    if left > MAX_MANAGER_BACKLOG || (m.clients[i].leaving && (left == 0 || now_ms >= m.clients[i].drop_ms)) { m.clients[i].ended = true }
+    if !m.clients[i].ended { m.clients[i].watch(mut poll) }
+    if m.clients[i].ended { m.drop(w, mut poll, i) }
+}
+
+/// Moves what a client's session and TLS have for the socket to `out`.
+priv fn Manage.pack(mut m: Manage, i: u64) {
+    let said = std.mem.take(mut m.clients[i].session.out)
+    if said.is_empty() && !m.has_tls() { return }
+    let .Some(k) = m.channel_of(m.clients[i].number) else {
+        m.clients[i].out.push_bytes(said.view_of())
+        return
+    }
+    m.secured[k].channel.say(said.view_of())
+    let sealed = std.mem.take(mut m.secured[k].channel.out)
+    m.clients[i].out.push_bytes(sealed.view_of())
+}
+
+priv fn Manager.flush(mut c: Manager) needs { std.sys.Net } {
+    while !c.ended && c.sent < c.out.len() {
+        match sock_send(c.fd, c.out, c.sent) {
+            .Moved(n) => c.sent += n,
+            .Blocked => break,
+            .Ended => c.ended = true,
+        }
+    }
+    if c.sent == c.out.len() { c.out.clear() } else { c.out.consume(c.sent) }
+    c.sent = 0
+}
+
+priv fn Manager.watch(mut c: Manager, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let want = (if c.asked { 0u8 } else { WATCH_READ }) | (if c.out.is_empty() { 0u8 } else { WATCH_WRITE })
+    if want == c.watched { return }
+    let interest = std.sys.Interest.empty()
+    if (want & WATCH_READ) != 0 { interest = interest.with(.Readable) }
+    if (want & WATCH_WRITE) != 0 { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: FIRST_MANAGER + c.number }
+    let done: Result<(), std.sys.IoError> = try {
+        if want == 0 { std.sys.Poll.deregister(mut poll, c.fd)? } else if c.watched == 0 { std.sys.Poll.register(mut poll, c.fd, token, interest)? } else { std.sys.Poll.modify(mut poll, c.fd, token, interest)? }
+    }
+    c.watched = want
+    if done.is_err() { c.ended = true }
+}
+
+priv fn Manage.drop(mut m: Manage, w: Wires, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if m.clients[i].watched != 0 { let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poll, m.clients[i].fd) }
+    sock_close(m.clients[i].fd)
+    for l in m.clients[i].session.end(m.door) { w.log_as(level_word(l.level), l.message) }
+    if m.channel_of(m.clients[i].number) is .Some(k) {
+        match move (try m.secured.swap_remove(k)) {
+            .Ok(s) => {
+                let Secured { channel, .. } = move s
+                channel.done()
+            },
+            .Err(std.NotFound) => {},
+        }
+    }
+    let _ = m.clients.swap_remove(i) catch { std.NotFound => return }
+}
+
+/// Says goodbye to everybody and closes the door.
+fn Manage.close(mut m: Manage, w: Wires, mut poll: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if m.listener < 0 { return }
+    let _: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poll, m.listener)
+    sock_close(m.listener)
+    m.listener = -1
+    for c in mut m.clients { c.session.hang_up() }
+    m.settle_all(w, mut poll, now_ms)
+    while !m.clients.is_empty() { m.drop(w, mut poll, 0) }
+}
+
+/// Forgets the server's key and whatever connections are left.
+fn Manage.forget(move m: Manage) {
+    let Manage { tls, secured, .. } = move m
+    tls.drain_with({ move t => t.close() })
+    secured.drain_with({ move s =>
+        let Secured { channel, .. } = move s
+        channel.done()
+    })
+}

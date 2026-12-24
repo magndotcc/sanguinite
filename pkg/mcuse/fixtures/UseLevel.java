@@ -27,6 +27,14 @@ public class UseLevel extends RigLevel {
 
     protected UseLevel() {}
 
+    /** With the parts of dragons, last, as `Level.getEntities` has them. */
+    @Override public java.util.List<net.minecraft.world.entity.Entity> getEntities(net.minecraft.world.entity.Entity except, net.minecraft.world.phys.AABB bb, java.util.function.Predicate<? super net.minecraft.world.entity.Entity> selector) {
+        var out = super.getEntities(except, bb, selector);
+        for (var e : entities) if (e instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon d && d != except)
+            for (var part : d.getSubEntities()) if (part != except && selector.test(part) && bb.intersects(part.getBoundingBox())) out.add(part);
+        return out;
+    }
+
     @Override public net.minecraft.world.level.saveddata.maps.MapId getFreeMapId() { return new net.minecraft.world.level.saveddata.maps.MapId(7); }
     @Override public void setMapData(net.minecraft.world.level.saveddata.maps.MapId id, net.minecraft.world.level.saveddata.maps.MapItemSavedData data) {
         log("Y " + data.centerX + " " + data.centerZ);

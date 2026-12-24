@@ -1,0 +1,322 @@
+// Maps in the running game: who carries which, what they see of them, new ones, and their files. How a map looks and
+// what is sent of it is mcmap's part.
+namespace bmc
+
+/// How many numbers without a map are remembered, so that their files are not looked for again.
+const MOST_ASKED: u64 = 4_096
+
+/// The server's maps and what drawing them needs.
+pub struct MapRoom {
+    pub all: mcmap.Maps
+    colors: mcmap.Palette
+    crowd: Crowd
+    /// By item: whether it is a `MapItem`.
+    kinds: Vec<bool>
+    /// Framed maps that are not loaded.
+    wanted: Vec<i32>
+    /// The items of `map_invisibility_equipment`.
+    hiding: Vec<i32>
+    /// Maps that are not loaded whose files were asked for: they are on their way, or there are none.
+    asked: std.SecureMap<i32, bool>
+}
+
+/// Who may be on maps, looked up once a tick.
+struct Crowd {
+    all: Vec<Carrier>
+    /// The tick it is from.
+    tick: u64
+    /// The item of the map at hand: another kind of item with the same number does not count.
+    item: i32
+}
+
+struct Carrier {
+    player: i32
+    dim: u8
+    at: mcmap.Person
+    hides: bool
+    /// Item and number.
+    maps: Vec<(i32, i32)>
+}
+
+impl mcmap.MapPeople for Crowd {
+    fn seen(w: Crowd, player: i32) -> Option<mcmap.Person> { match w.find(player) { .Some(i) => .Some(w.all[i].at), .None => .None } }
+    fn is_in(w: Crowd, player: i32, dimension: str) -> bool { match w.find(player) { .Some(i) => DIMENSIONS[w.all[i].dim.to_u64()] == dimension, .None => false } }
+    fn carries(w: Crowd, player: i32, map: i32) -> bool {
+        let .Some(i) = w.find(player) else { return false }
+        for id in w.all[i].maps { if id.0 == w.item && id.1 == map { return true } }
+        false
+    }
+    fn hides(w: Crowd, player: i32) -> bool { match w.find(player) { .Some(i) => w.all[i].hides, .None => false } }
+}
+
+fn Crowd.find(c: Crowd, player: i32) -> Option<u64> {
+    for i in 0..c.all.len() { if c.all[i].player == player { return .Some(i) } }
+    .None
+}
+
+/// The items of vanilla's class `MapItem`.
+const MAP_ITEMS: [str; 17] = [
+    "filled_map", "ocean_monument_map", "woodland_mansion_map", "buried_trial_chambers_map", "jungle_pyramid_map", "swamp_hut_map", "desert_village_map",
+    "plains_village_map", "savanna_village_map", "snowy_village_map", "taiga_village_map", "buried_treasure_map", "buried_ancient_city_map",
+    "buried_mineshaft_map", "desert_pyramid_map", "abandoned_camp_map", "warm_ocean_ruins_map",
+]
+
+fn map_items(d: mcdata.Dataset) -> Vec<bool> fails { SetupFailed } {
+    let out: Vec<bool> = Vec.filled(mcdata.items_count(d).to_u64(), false)
+    for name in MAP_ITEMS { out[item_named(d, "minecraft:${name}")?.to_u64()] = true }
+    out
+}
+
+/// The items of the tag `map_invisibility_equipment`, which packs may change.
+fn hiding_items(d: mcdata.Dataset) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in 0u32..mcdata.items_count(d) { if mcdata.item_tag_contains(d, "minecraft:map_invisibility_equipment", id.to_u16()) { out.push(id.to_i32()) } }
+    out
+}
+
+pub fn MapRoom.new(d: mcdata.Dataset) -> MapRoom fails { SetupFailed } {
+    MapRoom {
+        all: mcmap.Maps.new(mcanvil.MapIndexData {}), colors: mcmap.Palette.load(d), crowd: Crowd { all: [], tick: 0, item: 0 },
+        kinds: map_items(d)?, wanted: [], hiding: hiding_items(d), asked: std.SecureMap.with_key(still_key()),
+    }
+}
+
+/// The land of the level at hand. Vanilla loads the chunks around a map's holder that are not there; here they stay
+/// as they were on the map until the holder comes nearer.
+impl mcmap.MapLand for LiveWorld {
+    fn enter(mut w: LiveWorld, chunk_x: i32, chunk_z: i32) -> bool {
+        let .Some(i) = w.cells.find(mcticket.pack_chunk(chunk_x, chunk_z)) else { return false }
+        w.map_cell = i
+        true
+    }
+    fn top(w: LiveWorld, x: i32, z: i32) -> i32 { w.cells.all[w.map_cell].chunk.heightmaps.get(.WorldSurface, x & 15, z & 15, w.cells.all[w.map_cell].chunk.min_y()) }
+    fn state(w: LiveWorld, x: i32, y: i32, z: i32) -> i32 { w.cells.all[w.map_cell].chunk.get_block(x & 15, y, z & 15).to_i32() }
+    fn banner(w: LiveWorld, at: mcmap.Pos) -> Option<mcmap.BannerSeen> { w.banner_at(mcblock.Pos { x: at.x, y: at.y, z: at.z }) }
+}
+
+/// `MapBanner.fromWorld`.
+fn LiveWorld.banner_at(w: LiveWorld, p: mcblock.Pos) -> Option<mcmap.BannerSeen> {
+    let .Some(e) = w.tiles.get(tile_pos(p)) else { return .None }
+    if e.kind != .Banner { return .None }
+    let .Some(d) = held_in(w.work.data) else { return .None }
+    let color: Option<u8> = .None
+    let block = mcdata.block_name(d.view(), mcdata.state_block_id(d.view(), e.state))
+    for k in 0i32..16 {
+        let dye = mcslot.DyeColor.name(mcslot.dye_from_id(k))
+        if block == "minecraft:${dye}_banner" || block == "minecraft:${dye}_wall_banner" { color = .Some(k.to_u8()) }
+    }
+    let name: Option<mctext.Component> = match e.name() { .Some(n) => (try mctext.Component.from_nbt_bytes(n.bytes())).ok(), .None => .None }
+    .Some(mcmap.BannerSeen { color: color?, name })
+}
+
+/// Whether map `id` is loaded. If not, its file is asked for, once.
+fn MapRoom.has(mut r: MapRoom, w: Wires, id: i32) -> bool {
+    if r.all.has(id) { return true }
+    if !w.saves() || r.asked.contains(id) { return false }
+    if r.asked.len() >= MOST_ASKED { r.asked.clear() }
+    if w.jobs.try_send(.LoadMap { id }).is_ok() { r.asked.insert(id, true) }
+    false
+}
+
+/// Reads a map's file for the tick, which hears of it as `NetEvent.MapRead`.
+fn Wires.read_map(w: Wires, id: i32) needs { std.sys.Fs, std.sys.Clock } {
+    let lines: Vec<mcanvil.LogLine> = []
+    let saved: Option<mcanvil.MapData> = w.stores[0].load_data(mcsave.WORLD, mcanvil.map_id(id), w.formats[0].kinds, mut lines)
+    w.log_lines(mut lines)
+    if saved is .Some(m) { let _ = w.events.send(.MapRead { id, map: Box.new(mcmap.Map.from_saved(m)) }) }
+}
+
+/// A map came from the disk. One that was made meanwhile counts more.
+fn Game.take_map(mut g: Game, id: i32, move m: mcmap.Map) {
+    let _ = g.maps.asked.remove(id)
+    if !g.maps.all.has(id) { g.maps.all.put(id, m) }
+}
+
+/// `Inventory.tick` and `synchronizeSpecialItemUpdates` for everybody's maps: who carries one is marked on it, one in a
+/// hand is drawn, and its carriers are told what is new. Once a tick.
+fn Game.tick_maps(mut g: Game, w: Wires) {
+    g.collect_maps()
+    g.settle_claims()
+    for id in std.mem.take(mut g.maps.wanted) { let _ = g.maps.has(w, id) }
+    let any: bool = false
+    for p in g.players { for c in p.items.cells { any = any || is_map_item(c, g.maps.kinds) } }
+    if !any { return }
+    g.look_for_carriers()
+    let old = g.dim
+    for i in 0..g.players.len() {
+        if g.players[i].dropped || g.players[i].trip.away { continue }
+        let _ = g.visit(g.players[i].dim)
+        let n = g.players[i].items.cells.len()
+        for cell in 0..n {
+            let .Some(id) = map_in(g.players[i].items.cells[cell], g.maps.kinds) else { continue }
+            if !g.maps.has(w, id) { continue }
+            let marks = marks_on(g.data, g.players[i].items.cells[cell])
+            let held = cell == g.players[i].cell_of(0) || cell == g.players[i].cell_of(1)
+            g.maps.crowd.item = g.players[i].items.cells[cell].item_id
+            tend_map(mut g.maps.all, g.maps.crowd, g.maps.colors, mut g.level.w, g.players[i], id, held, marks, g.time)
+        }
+        for cell in 0..n {
+            if g.players[i].items.cells[cell].is_empty() || mcitem.component_patch_state(g.players[i].items.cells[cell], mcitem.C_MAP_ID) != 1 { continue }
+            let id = mcitem.map_id_of(g.players[i].items.cells[cell]) ?? continue
+            tell_map(mut g.maps.all, mut g.players[i], id)
+        }
+    }
+    let _ = g.visit(old)
+}
+
+fn is_map_item(s: mcslot.ItemStack, kinds: [bool]) -> bool { !s.is_empty() && s.item_id >= 0 && s.item_id.to_u64() < kinds.len() && kinds[s.item_id.to_u64()] }
+
+/// The number of a filled map.
+fn map_in(s: mcslot.ItemStack, kinds: [bool]) -> Option<i32> {
+    if !is_map_item(s, kinds) || mcitem.component_patch_state(s, mcitem.C_MAP_ID) != 1 { return .None }
+    mcitem.map_id_of(s)
+}
+
+/// What the item marks itself, such as a structure.
+fn marks_on(d: mcdata.Dataset, s: mcslot.ItemStack) -> Vec<mcmap.ItemMark> {
+    if mcitem.component_patch_state(s, mcitem.C_MAP_DECORATIONS) != 1 { return [] }
+    let .Some(.MapDecorations(n)) = mcitem.component_of(s, mcitem.C_MAP_DECORATIONS) else { return [] }
+    match try { mcnbt.read_network(n.bytes())? } { .Ok(tag) => mcmap.item_marks(d, tag), .Err(_) => [] }
+}
+
+fn Game.look_for_carriers(mut g: Game) {
+    g.maps.crowd.all.clear()
+    g.maps.crowd.tick = g.ticks
+    for p in g.players {
+        if p.dropped { continue }
+        let maps: Vec<(i32, i32)> = []
+        for c in p.items.cells { if map_in(c, g.maps.kinds) is .Some(id) { maps.push((c.item_id, id)) } }
+        let hides: bool = false
+        for (slot, cell) in WORN_CELLS { if slot > 1 && !p.items.cells[cell].is_empty() { hides = hides || g.maps.hiding.contains(p.items.cells[cell].item_id) } }
+        g.maps.crowd.all.push(Carrier { player: p.entity, dim: p.dim, at: mcmap.Person { x: p.at.x, z: p.at.z, yaw: p.at.yaw }, hides, maps })
+    }
+}
+
+/// `MapItem.inventoryTick`.
+fn tend_map(mut all: mcmap.Maps, crowd: Crowd, colors: mcmap.Palette, mut land: LiveWorld, p: Player, id: i32, held: bool, marks: [mcmap.ItemMark], time: i64) {
+    all.with(id, { mut m =>
+        m.tick(crowd, id, p.entity, p.profile.name, .None, marks, time)
+        if held && !m.locked && m.dimension == DIMENSIONS[p.dim.to_u64()] {
+            let low = land.kind.min_y
+            let ceiling = land.kind.has_ceiling
+            m.scan(mut land, colors, p.entity, p.profile.name, p.at.x, p.at.z, low, ceiling)
+        }
+    })
+}
+
+/// The part of `ServerEntity.sendChanges` for a frame: everybody in the level is told of the map in it.
+fn Game.show_framed_map(mut g: Game, who: mcentity.Handle, i: u64) {
+    let key = g.level.w.life.es.cold[i].simple.stack
+    if key.empty() || key.item.to_u64() >= g.maps.kinds.len() || !g.maps.kinds[key.item.to_u64()] { return }
+    let stack = g.level.w.life.stack(key)
+    let .Some(id) = map_in(stack, g.maps.kinds) else { return }
+    if !g.maps.all.has(id) {
+        if g.maps.wanted.len() < MOST_ASKED && !g.maps.wanted.contains(id) { g.maps.wanted.push(id) }
+        return
+    }
+    let .Some(k) = g.level.w.life.objects.find(who) else { return }
+    let at = g.level.w.life.objects.list[k].decor.at
+    // `Direction.get2DDataValue`, by down, up, north, south, west, east.
+    let facing: [i32; 6] = [-1, -1, 2, 0, 1, 3]
+    let frame = mcmap.FrameSeen { pos: mcmap.Pos { x: at.0, y: at.1, z: at.2 }, facing: facing[mcobject.facing_of(g.level.w.life.es, i).to_u64()], entity: g.level.w.life.es.hot[i].entity_id }
+    if g.maps.crowd.tick != g.ticks { g.look_for_carriers() }
+    g.maps.crowd.item = stack.item_id
+    let marks = marks_on(g.data, stack)
+    let time = g.time
+    for p in 0..g.players.len() {
+        if g.players[p].dropped || !g.players[p].is_in(g.dim) { continue }
+        show_framed_to(mut g.maps.all, g.maps.crowd, mut g.players[p], id, frame, marks, time)
+    }
+}
+
+fn show_framed_to(mut all: mcmap.Maps, crowd: Crowd, mut p: Player, id: i32, frame: mcmap.FrameSeen, marks: [mcmap.ItemMark], time: i64) {
+    all.with(id, { mut m => m.tick(crowd, id, p.entity, p.profile.name, .Some(frame), marks, time) })
+    tell_map(mut all, mut p, id)
+}
+
+fn tell_map(mut all: mcmap.Maps, mut p: Player, id: i32) {
+    all.with(id, { mut m =>
+        p.out.begin(mcplay.ID_MAP_ITEM_DATA)
+        let news = m.tell(id, p.entity, mut p.out.bytes)
+        p.out.finish_if(news)
+    })
+}
+
+/// `MapItem.createNewSavedData` for an empty map used at a place in the level at hand: the number of the new map.
+pub fn Game.make_map(mut g: Game, x: i32, z: i32) -> i32 {
+    g.collect_maps()
+    let id = g.maps.all.add(mcmap.Map.fresh(DIMENSIONS[g.dim.to_u64()], x.to_f64(), z.to_f64(), 0, true, false))
+    g.level.w.work.chart.last = id
+    id
+}
+
+/// `MapItem.useOn` with a banner: false when its mark finds no room, true also when there is no such map.
+pub fn Game.mark_map_banner(mut g: Game, map: mcslot.ItemStack, p: mcblock.Pos) -> bool {
+    let .Some(id) = mcitem.map_id_of(map) else { return true }
+    let seen = g.level.w.banner_at(p)
+    let done: bool = true
+    let time = g.time
+    g.maps.all.with(id, { mut m => done = m.toggle_banner(mcmap.Pos { x: p.x, y: p.y, z: p.z }, seen, time) })
+    done
+}
+
+/// Whether the map has as many marks as frames may add to.
+pub fn Game.map_full(g: Game, map: mcslot.ItemStack) -> bool {
+    let .Some(id) = mcitem.map_id_of(map) else { return false }
+    match g.maps.all.get(id) { .Some(m) => m.is_full(), .None => false }
+}
+
+/// Saves the maps that changed, each in its file, and the last number given out.
+fn Game.save_maps(mut g: Game, w: Wires) {
+    g.collect_maps()
+    if g.maps.all.dirty {
+        g.maps.all.dirty = false
+        w.stores[0].put_kind(OVERWORLD, g.maps.all.index(), w.formats[0].kinds)
+    }
+    let ids = g.maps.all.numbers().to_vec()
+    for id in ids {
+        g.maps.all.with(id, { mut m =>
+            if m.dirty {
+                m.dirty = false
+                w.stores[0].put_data(mcsave.WORLD, mcanvil.map_id(id), m.to_saved(), w.formats[0].kinds)
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------- cartography tables and crafting
+
+/// Menus know every map by its number, in one byte each. With more maps than this they make none.
+const MOST_IN_MENUS: i32 = 4_000_000
+
+/// Tells a menu that makes maps of maps what it has to know: how many there are, and of those at hand the scale and
+/// whether they are locked. Neither ever changes.
+fn Game.show_maps(mut g: Game, i: u64) {
+    if !(g.players[i].menu.kind is .Cartography | .Crafting) { return }
+    g.collect_maps()
+    let last = g.maps.all.index().last
+    if last < 0 || last >= MOST_IN_MENUS { return }
+    show_maps_to(g.maps, mut g.players[i], last.to_u64() + 1)
+}
+
+fn show_maps_to(r: MapRoom, mut p: Player, count: u64) {
+    if p.menu.maps.len() > count { p.menu.maps.truncate(count) }
+    while p.menu.maps.len() < count { p.menu.maps.push(0) }
+    for k in 0..p.menu.own.len() { show_map_to(r, mut p.menu.maps, map_in(p.menu.own[k], r.kinds)) }
+    for k in 0..p.items.cells.len() { show_map_to(r, mut p.menu.maps, map_in(p.items.cells[k], r.kinds)) }
+    let held = map_in(p.menu.carried, r.kinds)
+    show_map_to(r, mut p.menu.maps, held)
+}
+
+fn show_map_to(r: MapRoom, mut known: Vec<u8>, id: Option<i32>) {
+    let .Some(n) = id else { return }
+    if n < 0 || n.to_u64() >= known.len() { return }
+    if r.all.get(n) is .Some(m) { known[n.to_u64()] = (m.scale.to_i32() + 1).to_u8() | (if m.locked { 128 } else { 0 }) }
+}
+
+/// `MapItem.onCraftedPostProcess`: the menu took the next number for a locked or wider map; here is the map.
+fn Game.remake_map(mut g: Game, from: i32, to: i32, lock: bool) {
+    g.collect_maps()
+    if g.maps.all.index().last.wrapping_add(1) == to { let _ = g.maps.all.remake(from, lock) }
+    g.level.w.work.chart.last = g.maps.all.index().last
+}

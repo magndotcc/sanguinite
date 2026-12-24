@@ -1,0 +1,310 @@
+// The management server's part of the tick: the running game as `mcmanage` asks for it, and what its clients are told of
+// by themselves. The sockets are the net thread's, see manage.blood.
+namespace bmc
+
+/// What the tick keeps for the management server; there is none unless server.properties turns it on.
+pub struct Office {
+    management: mcmanage.Management
+    /// What happened since the clients were told last.
+    news: Vec<mcmanage.Notice>
+    gate: mcmanage.ActivityGate
+}
+
+pub fn Office.new(texts: mctext.Language, heartbeat_seconds: i32, now_ms: u64) -> Office {
+    Office { management: mcmanage.Management.new(texts.clone(), GAME_VERSION, mcdata.PROTOCOL_VERSION.to_i32(), heartbeat_seconds, now_ms), news: [], gate: mcmanage.ActivityGate {} }
+}
+
+/// The settings that only the management server changes and nothing else in the tick looks at.
+pub struct LooseSettings {
+    motd: str
+    accepts_transfers: bool
+    hide_online_players: bool
+    enable_status: bool
+    heartbeat_seconds: i32
+    pause_seconds: i32
+}
+
+fn LooseSettings.of(p: mcconf.ServerProperties) -> LooseSettings {
+    LooseSettings {
+        motd: p.motd.clone(), accepts_transfers: p.accepts_transfers, hide_online_players: p.hide_online_players, enable_status: p.enable_status, heartbeat_seconds: p.status_heartbeat_interval,
+        pause_seconds: p.pause_when_empty_seconds,
+    }
+}
+
+fn person_of(p: mcproto.GameProfile) -> mcmanage.Person { mcmanage.Person { id: std.Uuid { hi: p.id.high, lo: p.id.low }, name: p.name.clone() } }
+fn listed_person(who: mcexec.Profile) -> mcmanage.Person { mcmanage.Person { id: std.Uuid { hi: who.hi, lo: who.lo }, name: who.name.clone() } }
+fn operator_of(o: mcconf.OpEntry) -> mcmanage.Operator { mcmanage.Operator { who: mcmanage.Person { id: o.id, name: o.name.clone() }, level: o.level, bypasses: o.bypass_player_limit } }
+fn ban_of(b: mcconf.PlayerBan) -> mcmanage.BanEntry { mcmanage.BanEntry { who: mcmanage.Person { id: b.id, name: b.name.clone() }, reason: b.reason.clone(), source: b.source.clone(), expires: b.expires_ms } }
+fn ip_ban_of(b: mcconf.IpBan) -> mcmanage.IpBanEntry { mcmanage.IpBanEntry { ip: b.ip.clone(), reason: b.reason.clone(), source: b.source.clone(), expires: b.expires_ms } }
+
+/// Has the management clients told of something, if there may be any.
+fn Game.report(mut g: Game, move n: mcmanage.Notice) {
+    // Taken out to be written to: what a pattern binds is a copy.
+    let .Some(o) = std.mem.replace(mut g.office, .None) else { return }
+    o.news.push(n)
+    g.office = .Some(o)
+}
+
+const MODES: [str; 4] = ["survival", "creative", "adventure", "spectator"]
+const DIFFICULTIES: [str; 4] = ["peaceful", "easy", "normal", "hard"]
+
+fn place_in(names: [str], v: mcmanage.Value) -> i32 {
+    if v is .Text(t) { for i in 0..names.len() { if names[i] == t { return i.to_i32() } } }
+    0
+}
+
+fn number_of_value(v: mcmanage.Value) -> i32 { if v is .Number(n) { n } else { 0 } }
+fn flag_of_value(v: mcmanage.Value) -> bool { v == mcmanage.Value.Flag(true) }
+
+impl mcmanage.Host for Game {
+    fn ready(g: Game) -> bool { true }
+    fn players(g: Game) -> Vec<mcmanage.Online> {
+        let all: Vec<u64> = []
+        mcexec.World.players(g, mut all)
+        let out: Vec<mcmanage.Online> = []
+        for conn in all { if g.find(conn) is .Some(i) { if !g.players[i].told_gone { out.push(mcmanage.Online { who: person_of(g.players[i].profile), address: g.players[i].ip.clone() }) } } }
+        out
+    }
+    fn allowlist(g: Game) -> Vec<mcmanage.Person> {
+        let out: Vec<mcmanage.Person> = []
+        for n in g.access.whitelist.entries() { out.push(mcmanage.Person { id: n.id, name: n.name.clone() }) }
+        out
+    }
+    fn operators(g: Game) -> Vec<mcmanage.Operator> {
+        let out: Vec<mcmanage.Operator> = []
+        for o in g.access.ops.entries() { out.push(operator_of(o)) }
+        out
+    }
+    fn bans(g: Game) -> Vec<mcmanage.BanEntry> {
+        let out: Vec<mcmanage.BanEntry> = []
+        for b in g.access.bans.entries() { out.push(ban_of(b)) }
+        out
+    }
+    fn ip_bans(g: Game) -> Vec<mcmanage.IpBanEntry> {
+        let out: Vec<mcmanage.IpBanEntry> = []
+        for b in g.access.ip_bans.entries() { out.push(ip_ban_of(b)) }
+        out
+    }
+    fn allow(mut g: Game, who: mcmanage.Person) {
+        g.access.whitelist.add(mcconf.Named { id: who.id, name: who.name.clone() })
+        g.after.save(.Whitelist)
+    }
+    fn op(mut g: Game, entry: mcmanage.Operator) {
+        g.access.ops.add(mcconf.OpEntry { id: entry.who.id, name: entry.who.name.clone(), level: entry.level, bypass_player_limit: entry.bypasses })
+        g.after.save(.Ops)
+    }
+    fn ban(mut g: Game, entry: mcmanage.BanEntry) {
+        g.access.bans.add(mcconf.PlayerBan { id: entry.who.id, name: entry.who.name.clone(), created_ms: g.wall_ms, source: entry.source.clone(), expires_ms: entry.expires, reason: entry.reason.clone() })
+        g.after.save(.Bans)
+    }
+    fn ban_ip(mut g: Game, entry: mcmanage.IpBanEntry) {
+        g.access.ip_bans.add(mcconf.IpBan { ip: entry.ip.clone(), created_ms: g.wall_ms, source: entry.source.clone(), expires_ms: entry.expires, reason: entry.reason.clone() })
+        g.after.save(.IpBans)
+    }
+    fn strike(mut g: Game, roll: mcmanage.Roll, key: str) {
+        if roll == .IpBans {
+            let _ = g.access.ip_bans.remove(key)
+            g.after.save(.IpBans)
+            return
+        }
+        let .Some(id) = parse_uuid_text(key) else { return }
+        match roll {
+            .Allowlist => { let _ = g.access.whitelist.remove(id); g.after.save(.Whitelist) },
+            .Bans => { let _ = g.access.bans.remove(id); g.after.save(.Bans) },
+            _ => { let _ = g.access.ops.remove(id); g.after.save(.Ops) },
+        }
+    }
+    fn clear(mut g: Game, roll: mcmanage.Roll) {
+        match roll {
+            .Allowlist => { g.access.whitelist = mcconf.Whitelist.new(); g.after.save(.Whitelist) },
+            .Bans => { g.access.bans = mcconf.PlayerBans.new(); g.after.save(.Bans) },
+            .IpBans => { g.access.ip_bans = mcconf.IpBans.new(); g.after.save(.IpBans) },
+            .Operators => { g.access.ops = mcconf.OpsList.new(); g.after.save(.Ops) },
+        }
+    }
+    fn permissions_changed(mut g: Game, who: std.Uuid) { if g.here(who) is .Some(i) { g.send_permission_level(i) } }
+    /// They stay until the message is on its way; for the clients they are gone from now on.
+    fn leave(mut g: Game, who: std.Uuid) { if g.here(who) is .Some(i) { g.players[i].told_gone = true } }
+    fn disconnect(mut g: Game, who: std.Uuid, why: mctext.Component) { if g.here(who) is .Some(i) { g.after.drops.push((g.players[i].conn, why.clone())) } }
+    fn tell(mut g: Game, who: std.Uuid, message: mctext.Component, overlay: bool) {
+        let .Some(i) = g.here(who) else { return }
+        let bytes = message.to_nbt_bytes() catch { mctext.Error { .. } => return }
+        g.players[i].tell(bytes, overlay)
+    }
+    fn setting(g: Game, s: mcmanage.Setting) -> mcmanage.Value {
+        match s {
+            .Autosave => .Flag(!g.level.w.plan.off),
+            .Difficulty => .Text(DIFFICULTIES[(g.rules.difficulty & 3).to_u64()].clone()),
+            .EnforceAllowlist => .Flag(g.rules.enforce_whitelist),
+            .UseAllowlist => .Flag(g.rules.whitelist),
+            .MaxPlayers => .Number(g.rules.max_players),
+            .PauseWhenEmpty => .Number(g.rules.loose.pause_seconds),
+            .PlayerIdleTimeout => .Number(g.rules.idle_minutes),
+            .AllowFlight => .Flag(g.rules.allow_flight),
+            .Motd => .Text(g.rules.loose.motd.clone()),
+            .SpawnProtection => .Number(g.rules.spawn_protection),
+            .ForceGameMode => .Flag(g.rules.force_mode),
+            .GameMode => .Text(MODES[(g.rules.game_mode & 3).to_u64()].clone()),
+            .ViewDistance => .Number(g.rules.asked_view),
+            .SimulationDistance => .Number(g.rules.asked_simulation),
+            .AcceptTransfers => .Flag(g.rules.loose.accepts_transfers),
+            .HeartbeatInterval => .Number(g.rules.loose.heartbeat_seconds),
+            .OperatorLevel => .Number(g.rules.op_level),
+            .HideOnlinePlayers => .Flag(g.rules.loose.hide_online_players),
+            .StatusReplies => .Flag(g.rules.loose.enable_status),
+            .EntityBroadcastRange => .Number(g.rules.broadcast_range),
+        }
+    }
+    fn change(mut g: Game, s: mcmanage.Setting, v: mcmanage.Value) {
+        let (n, on) = (number_of_value(v), flag_of_value(v))
+        let key = match s {
+            .Autosave => { let _ = g.set_saving(on); return },
+            .Difficulty => { mcexec.World.set_difficulty(mut g, place_in(DIFFICULTIES, v).to_u8()); "difficulty" },
+            .EnforceAllowlist => { g.rules.enforce_whitelist = on; "enforce-whitelist" },
+            .UseAllowlist => {
+                g.rules.whitelist = on
+                g.after.save(.Settings)
+                return
+            },
+            .MaxPlayers => { g.rules.max_players = n; "max-players" },
+            .PauseWhenEmpty => { g.rules.loose.pause_seconds = n; g.rules.pause_ticks = n.to_i64() * 20; "pause-when-empty-seconds" },
+            .PlayerIdleTimeout => { g.rules.idle_minutes = n; "player-idle-timeout" },
+            .AllowFlight => { g.rules.allow_flight = on; "allow-flight" },
+            .Motd => {
+                if v is .Text(t) { g.rules.loose.motd = t.clone() }
+                if (try mctext.Component.literal(mctext.from_utf8(g.rules.loose.motd)).to_nbt_bytes()) is .Ok(b) { g.rules.motd = b }
+                "motd"
+            },
+            .SpawnProtection => { g.rules.spawn_protection = n; "spawn-protection" },
+            .ForceGameMode => { g.rules.force_mode = on; "force-gamemode" },
+            .GameMode => { g.rules.game_mode = place_in(MODES, v); "gamemode" },
+            .ViewDistance => { g.set_view_distance(n); "view-distance" },
+            .SimulationDistance => { g.set_simulation_distance(n); "simulation-distance" },
+            .AcceptTransfers => { g.rules.loose.accepts_transfers = on; "accepts-transfers" },
+            .HeartbeatInterval => { g.rules.loose.heartbeat_seconds = n; "status-heartbeat-interval" },
+            .OperatorLevel => { g.rules.op_level = n; "op-permission-level" },
+            .HideOnlinePlayers => { g.rules.loose.hide_online_players = on; "hide-online-players" },
+            .StatusReplies => { g.rules.loose.enable_status = on; "enable-status" },
+            .EntityBroadcastRange => {
+                g.rules.broadcast_range = n
+                // Who is seen changes without anybody moving.
+                for p in mut g.players { p.look_again = true }
+                "entity-broadcast-range-percentage"
+            },
+        }
+        g.after.settings.push((key, match v { .Flag(b) => "$b", .Number(x) => "$x", .Text(t) => t.clone() }))
+    }
+    fn enforce_game_mode(mut g: Game, mode: Option<str>) {
+        let .Some(name) = mode else { return }
+        let m = place_in(MODES, .Text(name.clone()))
+        for i in 0..g.players.len() { let _ = g.change_mode(i, m) }
+    }
+    fn rule(g: Game, index: u64) -> Option<mcanvil.RuleValue> {
+        if index >= g.rule_list.len() { return .None }
+        let n = g.level.w.rules.number(index)
+        .Some(if g.rule_list[index].normal is .Flag(_) { mcanvil.RuleValue.Flag(n != 0) } else { mcanvil.RuleValue.Number(n) })
+    }
+    fn change_rule(mut g: Game, index: u64, v: mcanvil.RuleValue) {
+        if index >= g.rule_list.len() { return }
+        g.put_rule(index, match v { .Flag(b) => mcexec.Rule.On(b), .Number(n) => mcexec.Rule.Number(n) })
+    }
+    /// It happens right after the message is worked on, and before the answer goes out.
+    fn save(mut g: Game, flush: bool) -> bool { mcexec.World.save_everything(mut g, flush) }
+    fn stop(mut g: Game) { g.after.stop = true }
+}
+
+/// Where a player who is in the world is, by UUID.
+fn Game.here(g: Game, id: std.Uuid) -> Option<u64> { g.players.find_index({ p => !p.dropped && p.profile.id.high == id.hi && p.profile.id.low == id.lo }) }
+
+/// `PlayerList.setViewDistance`, in every level.
+fn Game.set_view_distance(mut g: Game, asked: i32) {
+    g.rules.asked_view = asked
+    g.rules.view_distance = std.num.clamp(asked, 2, 32)
+    g.chunks.tickets.update_player_tickets(g.rules.view_distance)
+    for p in mut g.parked { p.chunks.tickets.update_player_tickets(g.rules.view_distance) }
+    for p in mut g.players {
+        p.out.begin(mcplay.ID_SET_CHUNK_CACHE_RADIUS)
+        mcwire.write_var_int(mut p.out.bytes, asked)
+        p.out.finish()
+        if !p.trip.away { p.retrack(g.rules.view_distance) }
+    }
+}
+
+/// `PlayerList.setSimulationDistance`.
+fn Game.set_simulation_distance(mut g: Game, asked: i32) {
+    g.rules.asked_simulation = asked
+    g.rules.simulation_distance = std.num.clamp(asked, 2, 32)
+    g.chunks.tickets.update_simulation_distance(g.rules.simulation_distance)
+    for p in mut g.parked { p.chunks.tickets.update_simulation_distance(g.rules.simulation_distance) }
+    for p in mut g.players {
+        p.out.begin(mcplay.ID_SET_SIMULATION_DISTANCE)
+        mcwire.write_var_int(mut p.out.bytes, asked)
+        p.out.finish()
+    }
+}
+
+/// A player a message names, whom vanilla looks up in its user cache and at Mojang: those here and on the lists, and in
+/// offline mode everybody by name. Asking Mojang is still to come, as for commands.
+fn Game.known_person(mut g: Game, who: mcmanage.Who) -> Option<mcmanage.Person> {
+    if who.id is .Some(id) {
+        for p in g.players { if p.profile.id.high == id.hi && p.profile.id.low == id.lo { return .Some(person_of(p.profile)) } }
+        if g.access.ops.by_uuid(id) is .Some(o) { return .Some(mcmanage.Person { id, name: o.name.clone() }) }
+        for n in g.access.whitelist.entries() { if n.id == id { return .Some(mcmanage.Person { id, name: n.name.clone() }) } }
+        for b in g.access.bans.entries() { if b.id == id { return .Some(mcmanage.Person { id, name: b.name.clone() }) } }
+        return .None
+    }
+    let .Some(name) = who.name else { return .None }
+    if mcexec.World.profile(mut g, name) is .Some(p) { .Some(listed_person(p)) } else { .None }
+}
+
+/// A message of a management client: done, then everybody is told what came of it, and the client answered.
+fn Game.take_managed(mut g: Game, w: Wires, client: u64, work: mcmanage.Work) needs { std.sys.Clock } {
+    let .Some(o) = std.mem.replace(mut g.office, .None) else { return }
+    let found: Vec<Option<mcmanage.Person>> = []
+    for who in work.wanted() { found.push(g.known_person(who)) }
+    let reply = o.management.run(mut g, work, found, client, g.now_ms)
+    g.office = .Some(o)
+    w.log_lines(mut reply.log)
+    // The net thread listens no more once it is told to stop, so the answer goes first.
+    let stops = std.mem.replace(mut g.after.stop, false)
+    // Saving, too, has news.
+    g.finish_command(w)
+    for n in move reply.notices { g.report(n) }
+    g.tell_managers(w, client, reply.text.clone(), reply.close)
+    if stops {
+        let _ = w.tell_net(.Stop)
+        w.waker.wake()
+    }
+}
+
+/// Sends the clients what is new, and one of them its answer.
+fn Game.tell_managers(mut g: Game, w: Wires, client: u64, move text: Option<str>, close: bool) {
+    let notices: Vec<str> = []
+    if std.mem.replace(mut g.office, .None) is .Some(o) {
+        for n in o.news { if n.text(true) is .Some(t) { notices.push(t) } }
+        o.news.clear()
+        g.office = .Some(o)
+    }
+    if client == 0 && notices.is_empty() { return }
+    let _ = w.tell_net(.Managed { client, notices, text, close })
+    w.waker.wake()
+}
+
+/// Once a tick: heartbeats, and what happened in it.
+fn Game.tick_office(mut g: Game, w: Wires) {
+    let .Some(o) = std.mem.replace(mut g.office, .None) else { return }
+    let beats: Vec<str> = []
+    while o.management.beat(g.now_ms) { beats.push(o.management.state_notice(g)) }
+    if o.gate.tick(g.now_ms.to_i64()) { o.news.push(.Activity) }
+    g.office = .Some(o)
+    if !beats.is_empty() {
+        let _ = w.tell_net(.Managed { client: 0, notices: beats, text: .None, close: false })
+        w.waker.wake()
+    }
+    g.tell_managers(w, 0, .None, false)
+}
+
+/// The settings the net thread goes by, after one of them changed.
+fn Game.tell_settings(g: Game, w: Wires) {
+    let _ = w.tell_net(.Settings { max_players: g.rules.max_players, motd: g.rules.loose.motd.clone(), hide_online_players: g.rules.loose.hide_online_players, enable_status: g.rules.loose.enable_status, accepts_transfers: g.rules.loose.accepts_transfers })
+}

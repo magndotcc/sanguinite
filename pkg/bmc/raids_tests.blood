@@ -1,0 +1,243 @@
+// Raids on whole games without sockets.
+namespace bmc
+
+/// What a boss bar packet does: the operation after the UUID.
+fn Stage.bar_steps(s: Stage, conn: u64, step: u8) -> u64 {
+    let n: u64 = 0
+    for h in s.heard { if h.conn == conn && h.id == mcplay.ID_BOSS_EVENT && h.body.len() > 16 && h.body[16] == step { n += 1 } }
+    n
+}
+
+/// Whether a sound packet has this volume: 4 bytes of it, the pitch's 4 and the seed's 8 end the packet.
+fn has_volume(body: [u8], volume: f32) -> bool {
+    if body.len() < 17 { return false }
+    let at = body.len() - 16
+    let bits: u32 = 0
+    for k in 0u64..4 { bits = bits << 8 | body[at + k].to_u32() }
+    bits == volume.to_bits()
+}
+
+fn Stage.raiders(s: Stage) -> i32 { s.crowd({ es, i => mcentity.is_raider(es.hot[i].type_id) }) }
+
+fn Stage.effect_ticks(s: Stage, conn: u64, id: u8) -> i32 {
+    if s.g.body_slot(s.at(conn)) is .Some(k) { mcentity.effect_time(s.g.level.w.life.es, k, id) } else { -2 }
+}
+
+fn Stage.bless(mut s: Stage, conn: u64, id: u8, duration: i32, amplifier: i32) {
+    if s.g.body_slot(s.at(conn)) is .Some(k) { let _ = mcentity.add_effect(mut s.g.level.w.life.es, k, mcentity.Effect { id, duration, amplifier }) }
+}
+
+/// A village: one place of work that somebody has.
+fn Stage.found_village(mut s: Stage, w: Wires) needs { std.sys.Clock } {
+    s.build(3, -60, 3, "minecraft:composter")
+    assert s.g.level.w.points.pois.take(3, -60, 3)
+    s.steps(w, 2)
+}
+
+/// The player kills every raider there is.
+fn Stage.slay_raiders(mut s: Stage, conn: u64) {
+    let me = s.g.players[s.at(conn)].body
+    let b = s.g.lend()
+    for h in b.es.order.clone() {
+        let .Some(i) = b.es.slot(h) else { continue }
+        if !mcentity.is_raider(b.es.hot[i].type_id) { continue }
+        let _ = mcentity.hurt(mut b.es, mut s.g, mut b.env, i, mcentity.Damage { cause: me, direct: me, ..mcentity.Damage.of(mcentity.DMG_GENERIC_KILL, f32.MAX) })
+    }
+    s.g.give_back(b)
+}
+
+/// Lets the omen of a player in a village run out, so that a raid begins.
+fn Stage.call_raid(mut s: Stage, w: Wires, conn: u64) needs { std.sys.Clock } {
+    s.bless(conn, mcentity.EFFECT_BAD_OMEN, 1000, 0)
+    s.steps(w, 3)
+    let .Some(k) = s.g.body_slot(s.at(conn)) else { return }
+    for e in mut s.g.level.w.life.es.cold[k].living.effects { if e.id == mcentity.EFFECT_RAID_OMEN { e.duration = 2 } }
+    s.steps(w, 3)
+}
+
+test "a bad omen turns in a village, and nowhere else" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.steps(w, 30)
+            s.bless(1, mcentity.EFFECT_BAD_OMEN, 1000, 2)
+            s.steps(w, 5)
+            assert s.effect_ticks(1, mcentity.EFFECT_RAID_OMEN) == 0
+            s.found_village(w)
+            s.steps(w, 2)
+            assert s.effect_ticks(1, mcentity.EFFECT_BAD_OMEN) == 0
+            assert s.effect_ticks(1, mcentity.EFFECT_RAID_OMEN) > 595
+            let i = s.at(1)
+            assert s.g.players[i].raid_omen is .Some(_)
+            // It is saved, and read again.
+            let c = s.g.saved_player(i)
+            assert read_omen(c) == s.g.players[i].raid_omen
+            c.put_int_array(OMEN_PLACE, [1, 2])
+            assert read_omen(c) is .None
+        })?
+    }
+}
+
+test "a raid comes in waves with a horn and a bar, and is won when all are dead" {
+    provide { std.sys.Host } {
+        on_wide_stage(.Survival, 10, { mut s, w =>
+            s.enter(w, 1)
+            s.enter(w, 2)
+            s.steps(w, 60)
+            s.type(w, "gamerule natural_health_regeneration false")
+            s.type(w, "difficulty normal")
+            s.found_village(w)
+            // The second one is far from it.
+            s.stand(2, 2000.5, -60.0, 0.5)
+            s.steps(w, 5)
+            for h in mut s.heard { h.id = -1 }
+            s.call_raid(w, 1)
+            std.test.assert_eq("a raid", s.g.level.w.life.es.raids.list.len(), 1u64)
+            std.test.assert_eq("triggered", s.counted(1, COUNT_RAID_TRIGGER), 1)
+            assert !s.has_done(1, "minecraft:adventure/voluntary_exile") && !s.has_done(1, "minecraft:adventure/hero_of_the_village")
+            s.steps(w, 2)
+            std.test.assert_eq("the bar", s.bar_steps(1, 0), 1u64)
+            std.test.assert_eq("not for one far away", s.bar_steps(2, 0), 0u64)
+            let slots = s.g.level.w.raid_near(0, -60, 0)
+            assert slots is .Some(_)
+            let (waves, ridden): (i32, bool) = (0, false)
+            let won = false
+            for _ in 0..260 {
+                // A client that is silent for half a minute is dropped, and hears nothing more.
+                s.stay(w, 1, 10)
+                let .Some(r) = s.g.level.w.life.es.raids.list.get_view(0) else { break }
+                if r.status == mcentity.RAID_WON { won = true; break }
+                if r.raiders_alive() > 0 {
+                    waves += 1
+                    if waves == 1 {
+                        // One of a wave leads it, under a banner, and the raid of each is in its file.
+                        let (leaders, members): (i32, i32) = (0, 0)
+                        for h in s.g.level.w.life.es.order.clone() {
+                            let text = s.kept(h)
+                            if !text.contains("RaidId") { continue }
+                            members += 1
+                            if text.contains("ominous_banner") && text.contains("PatrolLeader:1b") { leaders += 1 }
+                        }
+                        std.test.assert_eq("leaders", leaders, 1)
+                        std.test.assert_eq("members", members, s.raiders())
+                        let horns: u64 = 0
+                        for h in s.heard { if h.conn == 1 && h.id == mcplay.ID_SOUND && has_volume(h.body, 64.0f32) { horns += 1 } }
+                        assert horns >= 1
+                    }
+                    let big = s.first_of(mcentity.TYPE_RAVAGER)
+                    if s.g.level.w.life.es.slot(big) is .Some(b) { if !s.g.level.w.life.es.cold[b].passengers.is_empty() { ridden = true } }
+                    s.slay_raiders(1)
+                    s.stay(w, 1, 1)
+                    // For killing one who leads.
+                    assert s.has_done(1, "minecraft:adventure/voluntary_exile")
+                }
+            }
+            // `getNumGroups` for normal difficulty.
+            std.test.assert_eq("waves", waves, 5)
+            assert won
+            // A pillager rides the ravager of the fifth wave.
+            assert ridden
+            s.steps(w, 2)
+            std.test.assert_eq("won", s.counted(1, COUNT_RAID_WIN), 1)
+            assert s.has_done(1, "minecraft:adventure/hero_of_the_village")
+            assert s.effect_ticks(1, mcentity.EFFECT_HERO_OF_THE_VILLAGE) > 47_000
+            // Those who won see it for half a minute.
+            s.stay(w, 1, 590)
+            std.test.assert_eq("still there", s.bar_steps(1, 1), 0u64)
+            s.stay(w, 1, 20)
+            assert !s.g.players[s.at(1)].dropped
+            std.test.assert_eq("gone", s.bar_steps(1, 1), 1u64)
+            assert s.g.level.w.life.es.raids.list.is_empty() && s.g.level.w.raid_is_gone(2)
+        })?
+    }
+}
+
+test "a raid ends when a rule forbids it, and its bar with it" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.steps(w, 30)
+            s.found_village(w)
+            s.call_raid(w, 1)
+            s.steps(w, 5)
+            assert s.bar_steps(1, 0) == 1 && s.bar_steps(1, 1) == 0
+            s.type(w, "gamerule raids false")
+            s.steps(w, 3)
+            assert s.bar_steps(1, 1) == 1 && s.g.level.w.life.es.raids.list.is_empty()
+            // And none begins.
+            s.call_raid(w, 1)
+            assert s.g.level.w.life.es.raids.list.is_empty()
+        })?
+    }
+}
+
+test "raids are saved and go on, and lies about them do no harm" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.steps(w, 30)
+            s.found_village(w)
+            s.call_raid(w, 1)
+            s.steps(w, 5)
+            assert s.g.level.w.life.es.raids.list.len() == 1
+            add_hero(mut s.g.level.w.life.es.raids.list[0], -5, 77)
+            let a = saved_raids(s.g.level.w.life.es.raids)
+            let left = a.raids[0].cooldown_ticks
+            assert left > 0 && left < 300 && a.next_id == 2
+            s.g.level.w.life.take_raids(a.clone())
+            let b = saved_raids(s.g.level.w.life.es.raids)
+            assert b.raids.len() == 1 && b.raids[0].cooldown_ticks == left && b.raids[0].heroes[0].bytes == a.raids[0].heroes[0].bytes
+            assert b.raids[0].center.x == a.raids[0].center.x && b.raids[0].group_count == 3 && b.next_id == 2
+            s.steps(w, 10)
+            assert s.g.level.w.life.es.raids.list[0].cooldown == left - 10
+            for n in [i32.MAX, i32.MIN, 0] {
+                let c = saved_raids(s.g.level.w.life.es.raids)
+                // The lies of the round before may have ended it.
+                if c.raids.is_empty() { c.raids.push(a.raids[0].clone()) }
+                for x in mut c.raids {
+                    x.groups_spawned = n
+                    x.cooldown_ticks = n
+                    x.post_raid_ticks = n
+                    x.group_count = n
+                    x.raid_omen_level = n
+                    x.ticks_active = n.to_i64() * 4_000_000_000
+                    x.total_health = f32.NAN
+                    x.center = mcanvil.SavedPos { x: n, y: n, z: n }
+                }
+                c.next_id = n
+                c.tick = n
+                s.g.level.w.life.take_raids(c)
+                s.steps(w, 40)
+            }
+        })?
+    }
+}
+
+test "each change of a raid's bar is sent, and of two raids equally near the one is asked that vanilla finds first" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            s.steps(w, 30)
+            s.found_village(w)
+            s.call_raid(w, 1)
+            s.steps(w, 2)
+            for h in mut s.heard { h.id = -1 }
+            // The rest between the waves moves it once a tick.
+            s.step(w)
+            std.test.assert_eq("one a tick", s.bar_steps(1, 2), 1u64)
+            s.g.level.w.life.es.raids.list[0].bar.steps.push(.Progress(0.75f32))
+            s.g.level.w.life.es.raids.list[0].bar.steps.push(.Progress(0.5f32))
+            s.step(w)
+            std.test.assert_eq("three in one tick", s.bar_steps(1, 2), 4u64)
+            // Raids 17 and 2: 17 comes first in the list, and the hash table has its own order.
+            s.g.level.w.life.es.raids = mcentity.Raids.empty()
+            for id in [17i32, 2] { s.g.level.w.life.es.raids.add(mcentity.Raid.of(id, (if id == 2 { 10 } else { -10 }, -60, 0), 3, 1)) }
+            s.g.level.w.note_raids(s.g.level.w.life.es.raids)
+            let first = s.g.level.w.life.es.raids.ids()[0]
+            assert s.g.level.w.raid_near(0, -60, 0) is .Some(r) && r.id == first
+            let k = s.g.level.w.life.es.raids.at(0, -60, 0) ?? 9
+            std.test.assert_eq("as mcentity finds it", s.g.level.w.life.es.raids.list[k].id, first)
+            std.test.assert_eq("saved in that order", saved_raids(s.g.level.w.life.es.raids).raids[0].id, first)
+        })?
+    }
+}

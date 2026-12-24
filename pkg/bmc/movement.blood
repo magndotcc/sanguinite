@@ -36,7 +36,7 @@ pub fn new_mover(at: Place, spectator: bool) -> mcphys.Body {
     b
 }
 
-/// Brings the body to where the player is and how they stand.
+/// Brings the body to where the player is and how they stand. `Game.wake_mover` adds what the store knows.
 fn Player.wake_mover(mut p: Player) {
     p.mover.x = p.at.x
     p.mover.y = p.at.y
@@ -66,6 +66,7 @@ pub fn Player.teleport_as(mut p: Player, to: Place, sent: (f64, f64, f64, f32, f
     p.wake_mover()
     p.motion.teleport_to(mut p.mover, mcphys.Vec3 { x: to.x, y: to.y, z: to.z }, to.yaw, to.pitch)
     p.at = to
+    p.halted = true
     p.send_teleport(sent, relative)
 }
 
@@ -95,11 +96,18 @@ pub fn Game.tick_movement(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock }
     let _ = g.visit(g.players[i].dim)
     if g.players[i].motion.load_timer > 0 { g.players[i].motion.load_timer -= 1 }
     let f = g.move_facts(i)
-    g.players[i].wake_mover()
+    g.wake_mover(i)
     g.players[i].motion.settle(g.players[i].mover.position())
-    tick_player_body(mut g.players[i].mover, g.level.w.states.shapes, g.level.w, g.sines, mut g.touch, f.sleeping, false)
+    g.do_player_tick(i)
+    // Where it got to does not count; what it met does.
+    if g.body_slot(i) is .Some(k) {
+        g.players[i].at.on_ground = g.level.w.life.es.hot[k].on_ground
+        g.players[i].at.yaw = g.level.w.life.es.hot[k].y_rot
+        g.players[i].at.pitch = g.level.w.life.es.hot[k].x_rot
+    }
+    g.wake_mover(i)
     let kicked = g.players[i].motion.tick(mut g.players[i].mover, f)
-    g.players[i].rest_mover()
+    g.rest_mover(i)
     if kicked {
         w.log_as("WARN", "${g.players[i].profile.name} was kicked for floating too long!")
         g.drop_player(w, i, "multiplayer.disconnect.flying")
@@ -111,7 +119,7 @@ pub fn Game.accept_teleport(mut g: Game, w: Wires, i: u64, a: mcproto.Serverboun
     let f = g.move_facts(i)
     // `hasChangedDimension`: the client is there.
     if a.teleport_id == g.players[i].motion.teleport { g.players[i].trip.changing = false }
-    g.players[i].wake_mover()
+    g.wake_mover(i)
     let to = mcphys.Vec3 { x: a.x, y: a.y, z: a.z }
     let out = g.players[i].motion.accept_teleport(mut g.players[i].mover, f, g.level.w.states.shapes, g.level.w, g.sines, mut g.touch, a.teleport_id, to, a.y_rot, a.x_rot)
     g.moved(w, i, out)
@@ -122,7 +130,7 @@ pub fn Game.move_player(mut g: Game, w: Wires, i: u64, to: Option<(f64, f64, f64
     let f = g.move_facts(i)
     let r = MoveRequest { look, on_ground: (flags & 1) != 0, against_wall: (flags & 2) != 0 }
     if to is .Some((x, y, z)) { r.to = .Some(mcphys.Vec3 { x, y, z }) }
-    g.players[i].wake_mover()
+    g.wake_mover(i)
     let out = g.players[i].motion.move_player(mut g.players[i].mover, f, g.level.w.states.shapes, g.level.w, g.sines, mut g.touch, r)
     g.moved(w, i, out)
 }
@@ -142,15 +150,30 @@ fn Game.moved(mut g: Game, w: Wires, i: u64, out: Moved) needs { std.sys.Clock }
         let b = g.players[i].mover.position()
         g.players[i].send_teleport((b.x, b.y, b.z, g.players[i].mover.y_rot, g.players[i].mover.x_rot), 0)
     }
-    if out.fall_on is .Some(_) {
-        let was = g.players[i].mover.on_ground
-        g.players[i].mover.on_ground = out.lands
-        mcphys.body_fall(mut g.players[i].mover, out.went.y)
-        g.players[i].mover.on_ground = was
+    let before = g.players[i].at
+    g.rest_mover(i)
+    if out.jumped { g.tire(i, if g.players[i].mover.sprinting { 0.2f32 } else { 0.05f32 }) }
+    if out.fall_on is .Some(at) { g.count_fall(i, out.went.y, at, out.lands) }
+    if g.body_slot(i) is .Some(k) {
+        if out.rose { g.level.w.life.es.hot[k].fall = 0.0 }
+        if out.settled && g.level.w.life.es.cold[k].living.impulse_grace == 0 { g.level.w.life.es.cold[k].living.impulse_y = .None }
     }
-    if out.rose { g.players[i].mover.fall = 0.0 }
-    g.players[i].rest_mover()
+    if out.verdict is .Went { g.count_way(i, g.players[i].at.x - before.x, g.players[i].at.y - before.y, g.players[i].at.z - before.z) }
     g.follow_chunk(i)
+}
+
+/// The second half of `updateFallDistanceAndCheckFallDamageForClientControlledEntity`: a fall that ends may hurt.
+fn Game.count_fall(mut g: Game, i: u64, dy: f64, at: (i32, i32, i32), lands: bool) {
+    let .Some(k) = g.body_slot(i) else { return }
+    let was = g.level.w.life.es.hot[k].on_ground
+    let state = mcentity.World.state(g, at.0, at.1, at.2)
+    let b = g.lend()
+    b.es.hot[k].on_ground = lands
+    b.es.cold[k].living.guarded = g.guard(i)
+    mcentity.fall_by(mut b.es, mut g, mut b.env, k, dy, at, state)
+    b.es.hot[k].on_ground = was
+    g.give_back(b)
+    if lands { g.players[i].combat.climbed = .None }
 }
 
 /// `forceSendPlayerSupportBlocks`: the client stands on nothing the server knows of, so it is told again what

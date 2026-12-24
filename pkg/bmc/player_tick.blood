@@ -1,0 +1,224 @@
+// A player's own tick: the short one with the level's other entities (`ServerPlayer.tick`) and the long one with
+// their connection (`ServerPlayer.doTick`), and what the client is told of its health, hunger, levels and effects.
+namespace bmc
+
+/// What the client was last told of its player, `lastSentHealth` and the like.
+pub struct LastTold {
+    health: f32
+    food: i32
+    /// Whether the saturation was gone.
+    empty: bool
+    xp: i32
+    /// The effects, each with the ticks the client thinks are left.
+    effects: Vec<mcentity.Effect>
+    /// What the scoreboard knows, by `BODY_CRITERIA`.
+    scores: [i32; 6]
+}
+
+/// Criteria that follow a player's body.
+const BODY_CRITERIA: [str; 6] = ["health", "food", "air", "armor", "xp", "level"]
+
+pub fn LastTold.nothing() -> LastTold { LastTold { health: -1.0e8f32, food: -99_999_999, empty: true, xp: -1, effects: [], scores: [i32.MIN; 6] } }
+
+/// Every so often an effect is told again, although nothing changed.
+const EFFECT_REPEAT: i32 = 600
+
+/// `ServerPlayer.tick`, the part of a player's tick that runs with the other entities.
+pub fn Game.player_entity_tick(mut g: Game, i: u64) {
+    let .Some(k) = g.body_slot(i) else { return }
+    if g.players[i].post_effects_new { g.players[i].tell_post_effects() }
+    mcentity.common_tick(mut g.level.w.life.es, k)
+    if g.level.w.life.es.cold[k].living.damage_cooldown > 0 { g.level.w.life.es.cold[k].living.damage_cooldown -= 1 }
+}
+
+/// `sendPostEffects`.
+fn Player.tell_post_effects(mut p: Player) {
+    p.post_effects_new = false
+    p.out.begin(mcplay.ID_POST_EFFECTS)
+    let ok = try { mcplay.encode_post_effects(mut p.out.bytes, p.post_effects)?; true } catch { _ => false }
+    p.out.finish_if(ok)
+}
+
+/// `ServerPlayer.doTick`. The body may move; the caller puts it back.
+fn Game.do_player_tick(mut g: Game, i: u64) {
+    let .Some(k) = g.body_slot(i) else { return }
+    g.recheck_combat(i, g.level.w.life.es.hot[k].tick_count, !g.level.w.life.es.cold[k].living.dead)
+    if !(g.players[i].is_spectator() && beside_nothing(g.players[i].mover, g.level.w)) {
+        g.tell_effects(i, false)
+        let b = g.lend()
+        b.es.cold[k].living.guarded = g.guard(i)
+        mcentity.player_tick(mut b.es, mut g, mut b.env, k)
+        // Once it is gone the slot still says for a while what it was.
+        if !b.es.is_alive(g.players[i].body) { g.players[i].past = .Some(CarriedBody.take(mut b.es, k)) }
+        g.give_back(b)
+        for e in mut g.players[i].told.effects { if e.duration > 0 { e.duration -= 1 } }
+        g.tell_effects(i, true)
+        g.note_climbing(i)
+        let lives = g.body_slot(i) is .Some(n) && !g.level.w.life.es.cold[n].living.dead
+        g.count_tick(i, lives)
+    }
+    g.settle_levels(i)
+    g.tell_body(i)
+}
+
+/// Tells the client its health, hunger and experience when they changed.
+fn Game.tell_body(mut g: Game, i: u64) {
+    let .Some(k) = g.body_slot(i) else { return }
+    g.players[i].tell_living(g.level.w.life.es.cold[k].living)
+    g.score_body(i, k)
+}
+
+/// The scores that follow health, hunger and the like, when those change.
+fn Game.score_body(mut g: Game, i: u64, k: u64) {
+    let l: view mcentity.Living = g.level.w.life.es.cold[k].living
+    let now = [
+        (l.health + l.absorption).ceil().to_i32_sat(), l.food.level, g.level.w.life.es.hot[k].air
+        mcentity.attr(g.level.w.life.es, k, mcentity.ATTR_ARMOR).floor().to_i32_sat(), l.xp.total, l.xp.level
+    ]
+    for n in 0..6u64 {
+        if now[n] == g.players[i].told.scores[n] { continue }
+        g.players[i].told.scores[n] = now[n]
+        g.change_scores(i, BODY_CRITERIA[n], .Set(now[n]))
+    }
+}
+
+fn Player.tell_living(mut p: Player, l: mcentity.Living) {
+    let empty = l.food.saturation == 0.0f32
+    if l.health != p.told.health || l.food.level != p.told.food || empty != p.told.empty {
+        p.told.health = l.health
+        p.told.food = l.food.level
+        p.told.empty = empty
+        p.out.begin(mcplay.ID_SET_HEALTH)
+        mcplay.encode_set_health(mut p.out.bytes, l.health, l.food.level, l.food.saturation)
+        p.out.finish()
+    }
+    if l.xp.total != p.told.xp {
+        p.told.xp = l.xp.total
+        p.tell_experience(l.xp)
+    }
+}
+
+fn Player.tell_experience(mut p: Player, x: mcentity.Xp) {
+    p.out.begin(mcplay.ID_SET_EXPERIENCE)
+    mcplay.encode_set_experience(mut p.out.bytes, x.progress, x.level, x.total)
+    p.out.finish()
+}
+
+/// `onEffectAdded`, `onEffectUpdated` and `onEffectsRemoved` of `ServerPlayer`, for all that changed since the last time.
+/// `ticked`: right after they ticked, when some are told again.
+pub fn Game.tell_effects(mut g: Game, i: u64, ticked: bool) {
+    if g.body_slot(i) is .Some(k) { g.players[i].tell_effects(g.level.w.life.es.cold[k].living.effects, ticked) }
+}
+
+fn Player.tell_effects(mut p: Player, now: [mcentity.Effect], ticked: bool) {
+    if now.is_empty() && p.told.effects.is_empty() { return }
+    let at = 0u64
+    while at < p.told.effects.len() {
+        let id = p.told.effects[at].id
+        if has_id(now, id) {
+            at += 1
+            continue
+        }
+        let _ = try p.told.effects.swap_remove(at)
+        p.out.begin(mcplay.ID_REMOVE_MOB_EFFECT)
+        mcplay.encode_remove_mob_effect(mut p.out.bytes, p.entity, id.to_i32())
+        p.out.finish()
+    }
+    for e in now {
+        let known = false
+        let same = false
+        for t in mut p.told.effects {
+            if t.id != e.id { continue }
+            known = true
+            same = t.amplifier == e.amplifier && t.duration == e.duration && t.ambient == e.ambient && t.visible == e.visible && t.show_icon == e.show_icon
+            same = same && !(ticked && e.duration % EFFECT_REPEAT == 0)
+            t = e
+        }
+        if same { continue }
+        if !known { p.told.effects.push(e) }
+        p.out.begin(mcplay.ID_UPDATE_MOB_EFFECT)
+        mcplay.encode_update_mob_effect(mut p.out.bytes, p.entity, e.id.to_i32(), e.amplifier, e.duration, effect_flags(e, !known))
+        p.out.finish()
+    }
+}
+
+fn has_id(all: [mcentity.Effect], id: u8) -> bool {
+    for e in all { if e.id == id { return true } }
+    false
+}
+
+/// Ambient, visible, with an icon, and blending in when it is new.
+fn effect_flags(e: mcentity.Effect, fresh: bool) -> i8 {
+    let f = 0i8
+    if e.ambient { f |= 1 }
+    if e.visible { f |= 2 }
+    if e.show_icon { f |= 4 }
+    if fresh { f |= 8 }
+    f
+}
+
+/// What may hurt a player now: `ServerPlayer.isInvulnerableTo`.
+fn Game.guard(g: Game, i: u64) -> u8 {
+    if !g.players[i].is_loaded() { mcentity.GUARD_ALL } else if g.players[i].trip.changing { mcentity.GUARD_TRAVEL } else { mcentity.GUARD_NONE }
+}
+
+/// `causeFoodExhaustion`.
+pub fn Game.tire(mut g: Game, i: u64, amount: f32) {
+    if g.players[i].is_creative() || g.players[i].is_spectator() { return }
+    if g.body_slot(i) is .Some(k) { g.level.w.life.es.cold[k].living.food.add_exhaustion(amount) }
+}
+
+/// What `onClimbable` leaves behind: the block they climb on, which a later fall is blamed on.
+fn Game.note_climbing(mut g: Game, i: u64) {
+    let .Some(k) = g.body_slot(i) else { return }
+    if mcentity.on_climbable(g.level.w.life.es, g, k) {
+        let h: view mcentity.Hot = g.level.w.life.es.hot[k]
+        g.players[i].combat.climbed = .Some(mcblock.Pos { x: mcphys.floor(h.x), y: mcphys.floor(h.y), z: mcphys.floor(h.z) })
+    }
+}
+
+/// Hundredths of a block, as vanilla counts ways.
+fn cm(sqr: f64) -> i32 { ((sqr.sqrt().to_f32() * 100.0f32).to_f64() + 0.5).floor().to_i32_sat() }
+
+/// `checkMovementStatistics`: a way of their own makes a player hungry.
+fn Game.count_way(mut g: Game, i: u64, dx: f64, dy: f64, dz: f64) {
+    let .Some(k) = g.body_slot(i) else { return }
+    g.note_climbing(i)
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return }
+    let es: view mcentity.Entities = g.level.w.life.es
+    if mcentity.is_passenger(es, k) { return }
+    let h: view mcentity.Hot = es.hot[k]
+    let swims = h.flags & mcentity.FLAG_SWIMMING != 0
+    let (all, flat) = (cm(dx * dx + dy * dy + dz * dz), cm(dx * dx + dz * dz))
+    if swims || h.water_eyes {
+        g.go(i, if swims { COUNT_SWIM_ONE_CM } else { COUNT_WALK_UNDER_WATER_ONE_CM }, all, 0.01f32)
+    } else if h.water > 0.0 {
+        g.go(i, COUNT_WALK_ON_WATER_ONE_CM, flat, 0.01f32)
+    } else if mcentity.on_climbable(es, g, k) {
+        if dy > 0.0 { g.count(i, COUNT_CLIMB_ONE_CM, round_long(dy * 100.0)) }
+    } else if h.on_ground {
+        if h.flags & mcentity.FLAG_SPRINTING != 0 { g.go(i, COUNT_SPRINT_ONE_CM, flat, 0.1f32) }
+        else { g.go(i, if h.pose == mcentity.POSE_CROUCHING { COUNT_CROUCH_ONE_CM } else { COUNT_WALK_ONE_CM }, flat, 0.0f32) }
+    } else if h.flags & mcentity.FLAG_FALL_FLYING != 0 { g.count(i, COUNT_AVIATE_ONE_CM, all) }
+    else if flat > 25 { g.count(i, COUNT_FLY_ONE_CM, flat) }
+}
+
+/// A way of `length` centimetres, and what it costs per metre.
+fn Game.go(mut g: Game, i: u64, what: u32, length: i32, cost: f32) {
+    if length <= 0 { return }
+    g.count(i, what, length)
+    if cost > 0.0f32 { g.tire(i, cost * length.to_f32() * 0.01f32) }
+}
+
+/// `(int) Math.round(x)`.
+fn round_long(x: f64) -> i32 { low_int(std.num.clamp((x + 0.5).floor(), -9.0e15, 9.0e15).to_i64().cast_unsigned()) }
+
+/// `addPostEffect` and `removePostEffect`: whether that changed anything.
+fn Player.change_post_effect(mut p: Player, effect: str, on: bool) -> bool {
+    let at: Option<u64> = .None
+    for n in 0..p.post_effects.len() { if p.post_effects[n] == effect { at = .Some(n) } }
+    if at.is_some() == on { return false }
+    if at is .Some(n) { let _ = try p.post_effects.remove(n) } else { p.post_effects.push(effect.clone()) }
+    p.post_effects_new = true
+    true
+}

@@ -1,4 +1,4 @@
-// Writes edits.txt: what vanilla's structure, jigsaw, test and test instance blocks, signs and hopper minecarts do when operators
+// Writes edits.txt: what vanilla's structure, jigsaw, test, test instance and command blocks, signs and hopper minecarts do when operators
 // and players use them, through vanilla's own packet handlers. The format is described in edit_tests.blood.
 import com.google.gson.*;
 import com.mojang.serialization.*;
@@ -274,6 +274,32 @@ public class GenEdits {
         }
     }
 
+    // ---------- command blocks ----------
+
+    static void commands(int n) {
+        start("commands " + n);
+        List<Block> kinds = List.of(Blocks.COMMAND_BLOCK, Blocks.REPEATING_COMMAND_BLOCK, Blocks.CHAIN_COMMAND_BLOCK);
+        BlockState first = GenHands.any(one(kinds));
+        put(P, first);
+        BlockPos behind = P.relative(first.getValue(CommandBlock.FACING).getOpposite());
+        for (int i = 0; i < 30; i++) {
+            if (up(4) == 0) {
+                if (up(4) == 0) put(behind, Blocks.STONE); else {
+                    if (!(at(behind) instanceof CommandBlockEntity)) put(behind, one(kinds));
+                    load(behind, "{Command:'x',SuccessCount:" + up(3) + "}");
+                }
+            }
+            if (up(3) == 0) load(P, "{Command:'say old',SuccessCount:" + up(4) + ",TrackOutput:" + up(2) + "b,LastOutput:'before',powered:" + up(2) + "b,auto:" + up(2) + "b,conditionMet:" + up(2) + "b}");
+            BlockPos q = up(12) == 0 ? P.above(5) : P;
+            String command = one(List.of("", "say hi", "/say hi", "\u00e4 b", "Searge"));
+            int mode = up(3);
+            boolean track = up(2) == 0, conditional = up(2) == 0, auto = up(2) == 0;
+            step("command " + at3(q) + " " + who.getId() + " " + mode + " " + (track ? 1 : 0) + " " + (conditional ? 1 : 0) + " " + (auto ? 1 : 0) + " [" + quote(command) + "]", () ->
+                hands.handleSetCommandBlock(sent(ServerboundSetCommandBlockPacket.STREAM_CODEC,
+                    new ServerboundSetCommandBlockPacket(q, command, CommandBlockEntity.Mode.values()[mode], track, conditional, auto))));
+        }
+    }
+
     // ---------- hopper minecarts ----------
 
     static void carts(int n) {
@@ -323,6 +349,7 @@ public class GenEdits {
         for (int i = 0; i < 60; i++) instances(i);
         for (int i = 0; i < 16; i++) signs(i);
         for (int i = 0; i < 56; i++) carts(i);
+        for (int i = 0; i < 30; i++) commands(i);
         out.close();
     }
 }

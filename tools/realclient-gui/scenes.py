@@ -8,7 +8,7 @@ client's own text (f3read.py). Every check ends as
   MISSING  the server says itself that it does not have a command the check needs
 The exit code is 0 only when every check is ok. Without SCENE the basic tour runs; `all` runs everything. Pictures still land
 in DIR/shots, for looking into a failure. BOT is the folder of our bot (default ../bot), KEEP=1 leaves everything running,
-and a later call with KEEP=1 plays on with what still runs.
+and a later call plays on with what still runs.
 """
 import json, math, os, re, subprocess, sys, time
 
@@ -103,7 +103,7 @@ def ask(condition, context="", seconds=0.0):
             return True
         if f"] NO{asked}\n" not in said:
             lines = [re.sub(r"^\[.*?\] \[.*?\]: ", "", x) for x in said.splitlines() if x.strip()]
-            raise Missing(f"execute if {condition}: {' / '.join(lines[:2])[:160] or 'no answer'}")
+            raise Missing(f"execute if {condition}: {' / '.join(lines[:2])[:160] or 'no answer, as for a place that is not loaded'}")
         if time.time() >= end:
             return False
         time.sleep(0.4)
@@ -256,7 +256,7 @@ second = None
 
 def start():
     free = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) // 1024
-    if "server runs as" in (rc("status") if os.path.isdir(RUN) else "") and os.environ.get("KEEP"):
+    if "server runs as" in (rc("status") if os.path.isdir(RUN) else ""):
         poll()
         can_count()
         return
@@ -492,6 +492,30 @@ def respawn():
     check("put at a spawn point", wait(mark, "put", 5))
     time.sleep(2)
     return mark
+
+
+def drown():
+    clean()
+    heal()
+    con("difficulty normal")
+    con("fill 8 151 4 12 155 8 glass")
+    con("fill 9 151 5 11 155 7 water")
+    mark = poll()
+    tp(10.5, 151, 6.5, settle=0)
+    began = time.time() * 1000
+    hurt = wait(mark, "hurt", 19, id=me())
+    air = [f["air"] for f in since(mark, "air")]
+    check("the air goes down", air and min(air) < 100, f"air sent: {air[:3]}")
+    if check("drowning hurts", hurt, "no damage within 19 s"):
+        check("after 16 seconds", 14.5 < (hurt["t"] - began) / 1000 < 17.5, f"after {(hurt['t'] - began) / 1000:.1f} s")
+        low = [f["health"] for f in since(mark, "health")]
+        check("by 2 points", low and low[0] == 18, f"health sent: {low[:3]}")
+    play("shot 26-drowning")
+    mark = poll()
+    tp(10.5, 151, 15.5, settle=4.5)
+    air = [f["air"] for f in since(mark, "air")]
+    check("the air comes back", air and air[-1] == 300, f"air sent: {air[-3:]}")
+    con("fill 8 151 4 12 155 8 air")
 
 
 def eat():
@@ -777,6 +801,7 @@ def restart():
     if health:
         h = wait(mark, "health", 2)
         check("same health and food", h and (h["health"], h["food"]) == (health["health"], health["food"]), f"{health} -> {h}")
+    tp(17.5, 151, 17.5, 90, 20, settle=5)  # when it is not the same place, these chunks still have to load
     told("placed block is still there", "block 1 151 19 gold_block")
     told("platform is still there", "block 8 150 14 grass_block")
     t = wait(mark, "time", 3)
@@ -785,7 +810,7 @@ def restart():
 
 
 TOUR = [walk, dig, menus, chat, items, redstone, furnace, two, portals]
-MORE = [fall, eat, fight, boat, sleep, f3, restart]
+MORE = [fall, drown, eat, fight, boat, sleep, f3, restart]
 SCENES = {s.__name__: s for s in TOUR + MORE}
 
 

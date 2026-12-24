@@ -38,6 +38,8 @@ pub struct Player {
     pub chunk: i64
     /// 0 survival, 1 creative, 2 adventure, 3 spectator.
     pub mode: i32
+    /// The one before, -1 for none.
+    pub mode_before: i32
     pub sneaking: bool
     pub flying: bool
     pub items: mcitem.PlayerItems
@@ -56,6 +58,21 @@ pub struct Player {
     looked_from: (f64, f64, i32)
     /// Chunks came or went since.
     look_again: bool
+    /// Put somewhere else since their body last moved: it stands still there.
+    halted: bool
+    /// `PlayerItems.levels` as they last were; what differs, menus took or gave.
+    levels_seen: i32
+    /// What the client knows of its health, food, levels and effects.
+    told: LastTold
+    /// Their life while they have no body.
+    past: Option<CarriedBody>
+    combat: Combat
+    pub stats: mcstats.PlayerStats
+    /// Where they died last.
+    pub last_death: Option<(u8, mcblock.Pos)>
+    /// Shader effects a command gave them, and whether the client has yet to hear of a change.
+    pub post_effects: Vec<str>
+    post_effects_new: bool
     /// What was read of them when they came; `Player.save` changes what bmc knows of it.
     saved: mcnbt.Compound
     /// Subscribed to `dedicated_server_tick_time`.
@@ -117,6 +134,7 @@ pub struct Game {
     pub sines: mcphys.SinTable
     /// Room for working out collisions.
     touch: mcphys.CollisionScratch
+    way: Vec<mcphys.Movement>
     /// The world's age in ticks, vanilla's game time.
     pub time: i64
     /// Ticks since the server started, and those in a row without players.
@@ -128,6 +146,9 @@ pub struct Game {
     /// What stands in the store while an entity ticks, see `Game.lend`.
     spare: Option<mcentity.Entities>
     track_kinds: TrackKinds
+    stat_types: mcstats.StatTypes
+    /// Changes of scores that came while a command held the scoreboard.
+    owed_scores: Vec<OwedScore>
     /// level.dat, and when everything is saved next.
     about: mcanvil.LevelData
     autosaves: mcsave.Autosave
@@ -144,7 +165,8 @@ pub struct Game {
     body_of: Vec<u32>
 }
 
-pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game {
+pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game fails { SetupFailed } {
+    let stat_types = mcstats.StatTypes.new(data) catch { std.NotFound { .. } => fail SetupFailed { message: "the data file lacks statistics" } }
     level.sim = mcblock.Sim.new(rules.max_chained)
     level.w.clock = sky.day_clock
     level.w.climate.zoom_seed = mcgen.biome_zoom_seed(rules.seed.cast_unsigned())
@@ -187,6 +209,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         places: mcitem.Rand.legacy(rules.seed),
         sines: mcphys.SinTable.new(),
         touch: mcphys.CollisionScratch.new(),
+        way: [],
         rules: rules.clone(),
         time: 0,
         ticks: 0,
@@ -195,6 +218,8 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         sky: sky.clone(),
         spare: .None,
         track_kinds: TrackKinds.load(data),
+        stat_types,
+        owed_scores: [],
         about: mcsave.NewWorld { name: "world", game_type: saved_mode(rules.game_mode), difficulty: saved_level(rules.difficulty), hardcore: rules.hardcore }.level(),
         autosaves: mcsave.Autosave.new(),
         finishing: 0,
@@ -256,11 +281,16 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
         .RecipeBookSeenRecipe(s) => g.take_seen_recipe(i, s.recipe),
         .PickItemFromBlock(a) => g.take_pick_block(i, a),
         .PlayerInput(p) => if g.players[i].is_loaded() { g.players[i].sneaking = (p.flags & 32) != 0 },
+        .PlayerCommand(c) => g.take_player_command(i, c.action),
         .PlayerAbilities(a) => g.players[i].flying = (a.flags & mcplay.ABILITY_FLYING) != 0 && (g.players[i].is_creative() || g.players[i].is_spectator()),
         .PlayerLoaded(_) => g.players[i].motion.load_timer = 0,
         .ChunkBatchReceived(b) => g.players[i].sender.acknowledge_batch(b.desired_chunks_per_tick),
+        .ClientCommand(c) => match c.action {
+            0 => g.respawn(i),
+            1 => g.send_stats(i),
+            _ => {},
+        },
         .DebugSubscriptionRequest(r) => g.players[i].wants_tick_times = r.subscriptions.contains(mcplay.DEBUG_TICK_TIME),
-        .ClientCommand(c) => if c.action == 0 { g.respawn(i) },
         .PingRequest(p) => {
             g.players[i].out.begin(mcplay.ID_PONG_RESPONSE)
             mcwire.write_i64(mut g.players[i].out.bytes, p.time)
@@ -324,6 +354,7 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         g.save_chunks(w)
     }
     g.travel()
+    g.pay_scores()
     g.autosave(w)
     for i in 0..g.players.len() { g.tick_movement(w, i) }
     for i in 0..g.players.len() { g.keep_alive(w, i) }
@@ -449,6 +480,7 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move sav
         view: mcticket.ChunkTracking.new(),
         chunk: 0,
         mode: g.rules.game_mode,
+        mode_before: -1,
         sneaking: false,
         flying: g.rules.game_mode == 3,
         items: new_items(g.rules.game_mode),
@@ -461,6 +493,15 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move sav
         asked: .None,
         looked_from: (at.x, at.z, -1),
         look_again: true,
+        halted: false,
+        levels_seen: 0,
+        told: LastTold.nothing(),
+        past: .None,
+        combat: Combat.new(),
+        stats: mcstats.PlayerStats.new(),
+        last_death: .None,
+        post_effects: [],
+        post_effects_new: true,
         saved,
         wants_tick_times: false,
     })
@@ -469,6 +510,8 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move sav
         let c = std.mem.replace(mut g.players[i].saved, mcnbt.Compound.new())
         g.players[i].load(c, if g.rules.force_mode { .Some(g.rules.game_mode) } else { .None }, g.item_rules.recipes, mut wrong)
         g.players[i].saved = c
+        g.players[i].levels_seen = g.players[i].items.levels
+        g.read_life(i)
         for e in wrong { w.log_as("WARN", "Player data of ${g.players[i].profile.name}: ${e}") }
     }
     g.on_join(w, i)

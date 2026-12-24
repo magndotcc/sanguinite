@@ -219,6 +219,7 @@ public class BrainLevel extends RigLevel {
     }
     @Override public EnvironmentAttributeSystem environmentAttributes() {
         if (env == null) env = EnvironmentAttributeSystem.builder().addConstantLayer(EnvironmentAttributes.MONSTERS_BURN, base -> burn).addConstantLayer(EnvironmentAttributes.PIGLINS_ZOMBIFY, base -> zombify)
+            .addConstantLayer(EnvironmentAttributes.CLOUD_COLOR, base -> net.minecraft.util.ARGB.vector4fFromARGB32(0xCCFFFFFF))
             .addTimeBasedLayer(EnvironmentAttributes.VILLAGER_ACTIVITY, (base, id) -> villager(dayTime, false))
             .addTimeBasedLayer(EnvironmentAttributes.BABY_VILLAGER_ACTIVITY, (base, id) -> villager(dayTime, true)).build();
         return env;

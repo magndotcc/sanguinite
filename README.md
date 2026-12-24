@@ -9,10 +9,9 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 *Sanguinite is a blood-red mineral. Inside the code the server is still called `bmc`.*
 
-> **Work in progress.** You can join with the real game, walk, chat, use commands, dig and build in real generated
-> terrain, meet animals and monsters, get hurt, get hungry, die and respawn, pick up items, and the world is there again
-> after a restart. Eating, fighting, armour and beds are still being connected, and whether items lying
-> on the ground survive a restart is not tested yet, so a real survival game has to wait a little.
+> **Work in progress.** You can join with the real game and play survival: dig, build, craft, smelt, eat, fight, fish, breed
+> animals, trade with villagers, sleep, die and respawn, visit the Nether and the End, and find it all again after a restart.
+> Some things are still missing or wrong, see below, and faults that stop the server turn up now and then.
 >
 > **Back up an existing world before you open it here.** Test worlds of 1.12.2, 1.15 and 1.21.4 kept everything, also
 > after the server was killed, but no world that somebody really played on has been tried yet.
@@ -28,16 +27,17 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 | In the running server | Written and tested, being connected | Still being written |
 |---|---|---|
-| Joining, chat, most commands (`/summon`, `/execute`, `/scoreboard`, ...) | Using items: food, bows, fighting | |
-| Vanilla's terrain, biomes, caves, structures | Trading (the window does not open yet) | The ender dragon |
-| The Nether and the End, portals | Loot, enchanting and trading rules | Dialogs, waypoints |
-| Health, hunger, falling, drowning, death, respawn | Sleeping, advancements, maps | |
-| Digging, placing, creative mode, picking up items | Armour and weapon damage | |
-| Animals and monsters that spawn, fight, wear armour and drop loot; villagers, wardens | Raids | |
-| Boats, minecarts, armour stands, item frames | | |
-| Redstone, pistons, fluids, TNT, dropped items | | |
-| Data packs and `/reload` | | |
-| Chests, furnaces, signs, hoppers, crafting | | |
+| Joining, chat, most commands (`/summon`, `/execute`, `/scoreboard`, ...) | Placing structures by command | The last advancement triggers |
+| Vanilla's terrain, biomes, caves, structures | Flat and other world types, filling in maps | |
+| The Nether and the End, portals for players | Portals for mobs, items and vehicles | |
+| Health, hunger, eating, sleeping, death, respawn, spectating | | |
+| Digging, placing, crafting, smelting, enchanting, brewing | Windows of horses, chest boats and chest minecarts | |
+| Fighting, armour, bows, shields, potions, fishing, breeding, taming | Critical hits' sparks | |
+| Animals and monsters that spawn, fight, wear armour and drop loot; villagers, trading, wardens | Raids, phantoms, cats, sieges | |
+| Boats, minecarts, armour stands, item frames | The ender dragon's fight, the wither | |
+| Advancements, statistics | Dialogs, the locator bar | |
+| Redstone, pistons, fluids, TNT, dropped items | Spawners, bee hives, hopper minecarts | |
+| Data packs and `/reload` | Data packs' structures | |
 | Rain, snow, day and night | Vanilla's management server | |
 | Saving, in vanilla's format or a compact one of its own; worlds of older versions | | |
 
@@ -48,7 +48,7 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 Medians on one rented machine (4 processors for the server), measured on 2026-12-23. **Not a fair fight yet:** the
 others already do more in each tick, and mobs were switched off in all three. Since then Sanguinite has gained game rules
-and data: it now takes about 75 MB with nobody online, more than the table says. A new measurement will follow.
+and data: it now takes 64 MB with nobody online and 152 MB with one player, more than the table says. A new measurement will follow.
 
 | | Sanguinite | Pumpkin | Calcite |
 |---|---:|---:|---:|

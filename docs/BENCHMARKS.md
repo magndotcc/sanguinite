@@ -241,6 +241,7 @@ question is how soon somebody can play.
 
 One player, view distance 32, 3,725 chunks, `test-1`, a `BMC_LTO=full` build (12.8 MB). The tables above are older and
 from a build without link-time optimisation.
+Newer numbers are in the next section.
 
 | | median of 3 (lowest–highest) |
 |---|---:|
@@ -269,6 +270,44 @@ come later 32, `mcticket` 21.
 
 zlib levels for saving, 1,296 saved chunks, one core: level 6 takes 220 µs and 7,939 bytes on disk a chunk, level 3 takes
 118 µs and 8,545 bytes (7.6% more), level 2 75 µs and 9,083 bytes (14% more).
+
+## Memory, and 200 mobs (2026-12-24, 07:05 state)
+
+`BMC_LTO=full` builds on `test-1`, one player. RSS in MB. "Before" is the build of 01:48 the same day, "now" the
+state of 07:05 with the allocator setting published at 07:41; median (lowest-highest) of the rounds.
+
+| | before | now | rounds |
+|---|---:|---:|---:|
+| Nobody online, 20 s after the start | 101 | 64 (64-64) | 3 |
+| Player standing, view 10 | 243 | 152 (152-153) | 3 |
+| 15 s after they left | 244 | 97 (96-97) | 3 |
+| Tick while walking, view 10, ms | 1.37 | 2.01 (1.95-2.01) | 3 |
+| View 32, peak | 543-547 | 512 (511-515) | 5 |
+| View 32, CPU per chunk, ms | 6.3-6.5 | 6.92 (6.84-7.79) | 5 |
+| View 32, chunks per second | 322-337 | 306 (257-309) | 5 |
+| View 32, CPU per chunk with zlib level 6 for saving, ms | 6.3-6.5 | 7.16 (7.15-7.24) | 3 |
+
+The goals of 30 MB idle and 120 MB with one player are missed. The server did less at 01:48. In a profile of the tick
+(45 s of walking, `--symbols` build) natural spawning is 25% and living mobs 14%, both new; random block ticks are 28%.
+The rest of the difference per chunk at view 32 is not explained.
+
+Flat world, view 10, 200 mobs of 20 kinds within 20 blocks of the player, three rounds:
+
+| | player alone | with 200 mobs |
+|---|---:|---:|
+| Memory, MB | 76 (76-76) | 84 (84-84) |
+| Tick, ms | 0.50 (0.47-0.51) | 2.45 (2.31-2.46) |
+| Tick, 99th percentile, ms | 0.94 (0.90-0.96) | 5.73 (5.65-5.80) |
+| Allocations per tick (one run, 06:08 state, Blood's store of freed memory off) | 17 | 76 |
+
+The most allocations come from telling clients about mobs (16), step sounds (about 17) and path finding (13).
+
+The allocator gives blocks from 1 MB on a mapping of their own (`OWN_MAPPING` in `pkg/bmc/idle.blood`). With 128 KB, as
+before, the peak at view 32 was about 10 MB lower, but page faults cost 0.2 to 0.3 ms per chunk.
+
+What the heap holds with nobody online, 49.6 MB, from samples of the 04:54 state: `mcdata` 9.3, `mcitem` 7.4, `bmc` 5.5,
+`mcgen` 5.0, `mcadv` 3.7 (smaller since), `mcstruct` 2.9, `mcfeat` 2.8, `mcphys` 2.0, `mcchunk` 1.7, `mcanvil` 1.4,
+`mcbrain` 1.2, `mcblock` 1.2, others below 1 each.
 
 ## How it is measured
 

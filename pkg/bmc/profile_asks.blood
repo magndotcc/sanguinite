@@ -1,0 +1,235 @@
+// What commands ask for and hear about later: players' profiles from Mojang (`/fetchprofile`), as authlib and
+// `ProfileResolver` look them up, and the file that `/perf` leaves. One thread does both, `errand_worker`.
+namespace bmc
+
+/// Errands waiting for the thread at most; one more is answered as if there were no such profile.
+const ERRAND_QUEUE: u64 = 64
+/// `ProfileResolver`'s caches: so many profiles, for so long after somebody asked for them last.
+const PROFILES_KEPT: u64 = 256
+const PROFILE_KEPT_NS: u64 = 600_000_000_000
+
+pub enum Errand {
+    Profile { number: u64, who: mcexec.ProfileAsk }
+    /// The files of a finished `/perf` and the name for them, without `.zip`.
+    Report { number: u64, name: str, files: Vec<(str, str)> }
+}
+
+pub struct ErrandDone {
+    pub number: u64
+    pub what: ErrandResult
+}
+
+pub enum ErrandResult {
+    Profile(Option<mcproto.GameProfile>)
+    Report(Option<str>)
+}
+
+/// Somebody who waits for an errand.
+struct Waiting {
+    number: u64
+    src: mcexec.Source
+    /// None for a report.
+    who: Option<mcexec.ProfileAsk>
+}
+
+/// The tick's side.
+pub struct Errands {
+    last: u64 = 0
+    waiting: Vec<Waiting> = []
+    /// Not yet handed to the thread: commands cannot reach it.
+    unsent: Vec<Errand> = []
+}
+
+fn Errands.add(mut e: Errands, src: mcexec.Source, who: Option<mcexec.ProfileAsk>) -> u64 {
+    e.last += 1
+    e.waiting.push(Waiting { number: e.last, src, who: who.clone() })
+    e.last
+}
+
+/// `/fetchprofile name` and `id`.
+fn Game.ask_profile(mut g: Game, src: mcexec.Source, who: mcexec.ProfileAsk) {
+    let number = g.errands.add(src, .Some(who.clone()))
+    g.errands.unsent.push(.Profile { number, who: who.clone() })
+}
+
+/// Hands over what commands asked for, and tells what has come.
+fn Game.run_errands(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    for e in std.mem.replace(mut g.errands.unsent, []) {
+        let number = match e { .Profile { number, .. } => number, .Report { number, .. } => number }
+        let nothing: ErrandResult = if e is .Profile { .. } { .Profile(.None) } else { .Report(.None) }
+        if w.errands.try_send(e.clone()).is_err() { g.errand_ended(w, number, nothing) }
+    }
+    for _ in 0..ERRAND_QUEUE {
+        let .Ok(done) = w.errands_done.try_recv() else { break }
+        g.errand_ended(w, done.number, done.what)
+    }
+}
+
+priv fn Game.errand_ended(mut g: Game, w: Wires, number: u64, what: ErrandResult) needs { std.sys.Clock } {
+    let found: Option<u64> = .None
+    for i in 0..g.errands.waiting.len() { if g.errands.waiting[i].number == number { found = .Some(i) } }
+    let .Some(at) = found else { return }
+    let one = g.errands.waiting.remove(at) ?? return
+    let src = one.src
+    match what {
+        .Profile(profile) => {
+            let .Some(who) = one.who else { return }
+            let tag: Option<mcnbt.Tag> = if profile is .Some(p) { tag_of_profile(p) } else { .None }
+            g.with_engine(w, { mut c, mut g => mcexec.profile_came(mut g, c.state.scores, src, who, tag) })
+        },
+        .Report(name) => {
+            if name is .None { w.log_as("ERROR", "The report of /perf could not be written") }
+            g.with_engine(w, { mut c, mut g => mcexec.perf_saved(mut g, c.state.scores, src, name) })
+        },
+    }
+}
+
+/// A whole profile as `ResolvableProfile` writes it.
+fn tag_of_profile(p: mcproto.GameProfile) -> Option<mcnbt.Tag> {
+    match mcslot.Component.to_nbt(.Profile(whole_profile(p))) { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+}
+
+/// `ResolvableProfile.createResolved`.
+fn whole_profile(p: mcproto.GameProfile) -> mcslot.Profile {
+    let properties: Vec<mcslot.ProfileProperty> = []
+    for q in p.properties { properties.push(mcslot.ProfileProperty { name: q.name.clone(), value: q.value.clone(), signature: q.signature.clone() }) }
+    mcslot.Profile { whole: true, id: .Some(mcwire.Uuid { high: p.id.high, low: p.id.low }), name: .Some(p.name.clone()), properties, texture: .None, cape: .None, elytra: .None, model: .None }
+}
+
+// ---------- the thread ----------
+
+/// Where profiles are asked for: `{name}` and `{profileId}` stand for what is asked. Empty if that cannot be done.
+struct ProfilePlaces {
+    by_name: str
+    by_id: str
+}
+
+/// `discovery.profiles.endpoints.getByName` and `discovery.session.endpoints.getProfileById` of the discovery document.
+fn profile_places(document: [u8]) -> ProfilePlaces {
+    let v = std.json.Value.parse_bytes(document) catch { _ => return ProfilePlaces { by_name: "", by_id: "" } }
+    ProfilePlaces { by_name: endpoint(v, "profiles", "getByName"), by_id: endpoint(v, "session", "getProfileById") }
+}
+
+priv fn endpoint(v: std.json.Value, service: str, name: str) -> str {
+    let found: Option<str> = try_endpoint(v, service, name)
+    let text = found ?? ""
+    if text.starts_with("https://") || text.starts_with("http://") { text } else { "" }
+}
+
+priv fn try_endpoint(v: std.json.Value, service: str, name: str) -> Option<str> {
+    let .Str(text) = v.get_view("discovery")?.get_view(service)?.get_view("endpoints")?.get_view(name)?.get_view("uri")? else { return .None }
+    .Some(text.clone())
+}
+
+/// A profile that was asked for, or that there is none, and until when that is kept.
+priv struct KeptProfile {
+    key: str
+    profile: Option<mcproto.GameProfile>
+    until: u64
+}
+
+priv struct ProfileCache { kept: Vec<KeptProfile> }
+
+priv fn ProfileCache.find(mut c: ProfileCache, key: str, now: u64) -> Option<Option<mcproto.GameProfile>> {
+    c.kept.retain({ k => k.until > now })
+    for k in mut c.kept {
+        if k.key != key { continue }
+        k.until = now + PROFILE_KEPT_NS
+        return .Some(k.profile.clone())
+    }
+    .None
+}
+
+priv fn ProfileCache.keep(mut c: ProfileCache, key: str, profile: Option<mcproto.GameProfile>, now: u64) {
+    if c.kept.len() >= PROFILES_KEPT { let _ = c.kept.remove(0) ?? return }
+    c.kept.push(KeptProfile { key: key.clone(), profile: profile.clone(), until: now + PROFILE_KEPT_NS })
+}
+
+/// `StringUtil.isValidPlayerName`.
+fn is_player_name(name: str) -> bool {
+    if name.len() > 16 { return false }
+    for b in std.bytes.of_str(name) { if b <= 32 || b >= 127 { return false } }
+    true
+}
+
+/// The id and the name in an answer about a name; none for anything else.
+fn read_name_and_id(status: u16, body: [u8]) -> Option<(std.Uuid, str)> {
+    if status != 200 { return .None }
+    let v = std.json.Value.parse_bytes(body) catch { _ => return .None }
+    let .Str(id) = v.get_view("id")? else { return .None }
+    let .Str(name) = v.get_view("name")? else { return .None }
+    .Some((parse_uuid_text(id)?, name.clone()))
+}
+
+/// An answer about an id: the profile under the name it has there.
+fn read_whole_profile(status: u16, body: [u8]) -> Option<mcproto.GameProfile> {
+    if status != 200 { return .None }
+    let v = std.json.Value.parse_bytes(body) catch { _ => return .None }
+    let .Str(name) = v.get_view("name")? else { return .None }
+    read_profile(body, name.clone())
+}
+
+priv struct Asker {
+    discovery: str
+    session: str
+    timeout_ms: u64
+    places: Option<ProfilePlaces>
+    by_name: ProfileCache
+    by_id: ProfileCache
+}
+
+/// The addresses, from the discovery document once it could be read. Another session server than Mojang's has its
+/// profiles where Mojang's once were.
+priv fn Asker.find_places(mut a: Asker) needs { std.sys.Process } {
+    if a.places is .Some(_) { return }
+    if a.discovery.is_empty() {
+        let end = if a.session.ends_with("/") { a.session.len() - 1 } else { a.session.len() }
+        a.places = .Some(ProfilePlaces { by_name: "", by_id: "${a.session[..end]}/profile/{profileId}" })
+        return
+    }
+    let .Some((200, document)) = http_get(a.discovery, a.timeout_ms) else { return }
+    a.places = .Some(profile_places(document))
+}
+
+priv fn Asker.by_id(mut a: Asker, id: std.Uuid) -> Option<mcproto.GameProfile> needs { std.sys.Process, std.sys.Clock } {
+    let plain = id.text().replace("-", "")
+    if a.by_id.find(plain, std.sys.Clock.now()) is .Some(known) { return known }
+    a.find_places()
+    let .Some(places) = a.places else { return .None }
+    let profile: Option<mcproto.GameProfile> = .None
+    if !places.by_id.is_empty() {
+        if http_get("${places.by_id.replace("{profileId}", plain)}?unsigned=false", a.timeout_ms) is .Some((status, body)) { profile = read_whole_profile(status, body) }
+    }
+    a.by_id.keep(plain, profile, std.sys.Clock.now())
+    profile
+}
+
+priv fn Asker.by_name(mut a: Asker, name: str) -> Option<mcproto.GameProfile> needs { std.sys.Process, std.sys.Clock } {
+    if !is_player_name(name) { return .None }
+    if a.by_name.find(name, std.sys.Clock.now()) is .Some(known) { return known }
+    a.find_places()
+    let .Some(places) = a.places else { return .None }
+    let profile: Option<mcproto.GameProfile> = .None
+    if !places.by_name.is_empty() {
+        let address = places.by_name.replace("{name}", url_encode(std.text.ascii_lower_str(name)))
+        if http_get(address, a.timeout_ms) is .Some((status, body)) { if read_name_and_id(status, body) is .Some((id, _)) { profile = a.by_id(id) } }
+    }
+    a.by_name.keep(name, profile, std.sys.Clock.now())
+    profile
+}
+
+/// Runs errands until the queue closes.
+pub fn errand_worker(w: Wires, discovery: str, session: str, timeout_ms: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let a = Asker { discovery: discovery.clone(), session: session.clone(), timeout_ms, places: .None, by_name: ProfileCache { kept: [] }, by_id: ProfileCache { kept: [] } }
+    while (try w.errands.recv()).ok() is .Some(errand) {
+        let done = match errand {
+            .Profile { number, who } => {
+                // Nobody waits for the rest once the server stops.
+                let profile: Option<mcproto.GameProfile> = if w.stopping() { .None } else { match who { .Name(n) => a.by_name(n), .Id(hi, lo) => a.by_id(std.Uuid { hi, lo }) } }
+                ErrandDone { number, what: .Profile(profile) }
+            },
+            .Report { number, name, files } => ErrandDone { number, what: .Report(save_report("debug/profiling", name, files) catch { std.sys.IoError { .. } => Option<str>.None }) },
+        }
+        if w.errands_done.send(done).is_err() { return }
+    }
+}

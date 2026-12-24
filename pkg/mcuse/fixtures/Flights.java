@@ -137,4 +137,42 @@ final class Flights {
             for (int n = 0; n < 40; n++) Play.fly(p, 1);
         }
     }
+
+    /** At the edge of the world: bobbers bounce, rockets go off. */
+    static void edges() {
+        String star = "{shape:star,colors:[I;1,2]}";
+        String[] borders = {"border=0,-2,16", "border=0.3,-3.1,16", "border=-4.5,0,14", "border=0,0,6"};
+        for (String border : borders) for (int pitch = -50; pitch <= 40; pitch += 15) for (float yaw : new float[] {0.0f, -40.0f, 25.0f}) {
+            ServerPlayer p = one("bobber " + border.replace("border=", "") + "/" + pitch + "/" + yaw, GameType.SURVIVAL, MAIN, "fishing_rod", yaw, pitch);
+            Play.world(border);
+            if (pitch == 10) pond("water");
+            Play.settle(p);
+            Play.use(p, MAIN);
+            for (int n = 0; n < 12; n++) Play.fly(p, n < 6 ? 1 : 5);
+            Play.use(p, MAIN);
+        }
+        for (String kind : new String[] {"firework_rocket", "firework_rocket[fireworks={flight_duration:1b,explosions:[" + star + "]}]"}) for (String border : borders) for (int pitch = -40; pitch <= 20; pitch += 20) {
+            ServerPlayer p = one("rocket " + border.replace("border=", "") + "/" + pitch, GameType.SURVIVAL, OFF, kind, 10.0f, pitch);
+            Play.world(border);
+            Play.give(p, 0, "minecraft:crossbow");
+            Play.settle(p);
+            Play.use(p, MAIN);
+            Play.hold(p, 30);
+            Play.release(p);
+            Play.use(p, MAIN);
+            for (int n = 0; n < 30; n++) Play.fly(p, 1);
+        }
+        // What a rocket does to the blocks it runs into.
+        for (String block : new String[] {"cactus", "honey_block", "wither_rose", "lava_cauldron", "big_dripleaf", "hopper", "slime_block", "campfire", "powder_snow", "tnt", "target"}) for (int pitch = -20; pitch <= 60; pitch += 20) for (int stars = 0; stars < 2; stars++) {
+            ServerPlayer p = one("into " + block + "/" + pitch, GameType.SURVIVAL, OFF, stars == 0 ? "firework_rocket" : "firework_rocket[fireworks={flight_duration:1b,explosions:[" + star + "]}]", 0.0f, pitch);
+            Play.fill(-3, 64, 5, 3, 68, 5, "minecraft:" + block);
+            Play.give(p, 0, "minecraft:crossbow");
+            Play.settle(p);
+            Play.use(p, MAIN);
+            Play.hold(p, 30);
+            Play.release(p);
+            Play.use(p, MAIN);
+            for (int n = 0; n < 25; n++) Play.fly(p, 1);
+        }
+    }
 }

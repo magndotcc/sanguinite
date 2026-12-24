@@ -5,8 +5,6 @@ namespace bmc
 /// One player in play.
 pub struct Player {
     pub trip: Trip
-    /// Whose eyes they see with, by the number commands know them by: `NOBODY` for their own.
-    pub eyes: u64
     /// When they last did something, `lastActionTime`.
     pub acted_ms: u64
     /// The bed they lie in, and for how many ticks, `sleepCounter`.
@@ -60,8 +58,8 @@ pub struct Player {
     pub window: Window
     /// What the others were told of the hands and armour, by `WORN_CELLS`.
     pub worn: Vec<mcslot.ItemStack>
-    pub dig: Dig
-    pub swing: Swing
+    /// What `mcuse` keeps of them while they have no body.
+    hands_away: Option<mcuse.User>
     /// The highest block change to acknowledge in this tick, -1 for none.
     pub ack: i32
     /// The last completion they asked for in this tick.
@@ -81,7 +79,15 @@ pub struct Player {
     /// Their life while they have no body.
     past: Option<CarriedBody>
     combat: Combat
+    /// Through whose eyes a spectator looks, in their own level.
+    camera: Option<mcentity.Handle>
     pub stats: mcstats.PlayerStats
+    /// Their advancements; none while they are being told something.
+    goals: Option<mcadv.PlayerAdvancements>
+    moments: Moments
+    /// For which mode and stance the modifiers of the reach are in place, once there are any.
+    reach_of: (bool, bool)
+    reach_set: bool
     /// Where they died last.
     pub last_death: Option<(u8, mcblock.Pos)>
     /// Shader effects a command gave them, and whether the client has yet to hear of a change.
@@ -127,6 +133,10 @@ pub struct Game {
     pub item_rules: mcitem.ItemRules
     pub effects: mcitem.EffectBook
     pub ids: KnownIds
+    owed_news: Vec<mcuse.News>
+    owed_recipes: Vec<(i32, Vec<str>)>
+    /// Entities found around something, kept to be used again.
+    near: Vec<mcentity.Handle>
     pub commands: Commands
     /// Runs commands and keeps scores, teams, boss bars and storage; none while it is at work.
     pub engine: Option<mcexec.Commands>
@@ -166,6 +176,8 @@ pub struct Game {
     pub tick_times: TickTimes
     pub rate: TickRate
     measuring: Measuring
+    recording: Recording
+    errands: Errands
     /// Clocks, weather and daylight.
     pub sky: Sky
     /// What stands in the store while an entity ticks, see `Game.lend`.
@@ -177,8 +189,15 @@ pub struct Game {
     /// See live_objects.blood.
     pub object_tables: ObjectTables
     stat_types: mcstats.StatTypes
+    pub goals: Goals
+    /// Functions advancements gave as rewards, each with the connection of who earned it.
+    owed_functions: Vec<(u64, str)>
+    /// The rule of the bed somebody is getting into.
+    bed_now: mcenv.BedRule
     /// Changes of scores that came while a command held the scoreboard.
     owed_scores: Vec<OwedScore>
+    /// Players who were hurt or died in bed while the bodies were lent out: they leave it when those are back.
+    roused: Vec<mcentity.Handle>
     /// level.dat, and when everything is saved next.
     about: mcanvil.LevelData
     autosaves: mcsave.Autosave
@@ -196,8 +215,10 @@ pub struct Game {
 }
 
 pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcblock.Level<LiveWorld>, move source: ChunkSource, move data: mcdata.Dataset, move item_rules: mcitem.ItemRules, move effects: mcitem.EffectBook, ids: KnownIds, move texts: mctext.Language, move engine: Engine) -> Game fails { SetupFailed } {
-    let nature = Nature.new(data, rules.seed)
+    let nature = Nature.new(data, level.w.life.seeds.next_long())
+    let places = mcitem.Rand.legacy(level.w.life.seeds.next_long())
     level.w.life.learn(data, nature.lore)
+    let goals = Goals.load(data)?
     let stat_types = mcstats.StatTypes.new(data) catch { std.NotFound { .. } => fail SetupFailed { message: "the data file lacks statistics" } }
     level.sim = mcblock.Sim.new(rules.max_chained)
     level.w.clock = sky.day_clock
@@ -225,6 +246,9 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         parked: [],
         seats: [0],
         effects,
+        owed_news: [],
+        owed_recipes: [],
+        near: [],
         data,
         item_rules,
         ids,
@@ -243,7 +267,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         spawn_radius: RESPAWN_RADIUS,
         spawn_dim: OVERWORLD,
         arrivals: [],
-        places: mcitem.Rand.legacy(rules.seed),
+        places,
         sines: mcphys.SinTable.new(),
         touch: mcphys.CollisionScratch.new(),
         way: [],
@@ -254,6 +278,8 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         tick_times: TickTimes.new(),
         rate: TickRate {},
         measuring: Measuring {},
+        recording: Recording {},
+        errands: Errands {},
         sky: sky.clone(),
         spare: .None,
         trade_news: [],
@@ -261,7 +287,11 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         track_kinds: TrackKinds.load(data),
         object_tables: ObjectTables.load(data),
         stat_types,
+        goals,
+        owed_functions: [],
+        bed_now: mcenv.BedRule { can_sleep: .Never, can_set_spawn: .Never },
         owed_scores: [],
+        roused: [],
         about: mcsave.NewWorld { name: "world", game_type: saved_mode(rules.game_mode), difficulty: saved_level(rules.difficulty), hardcore: rules.hardcore }.level(),
         autosaves: mcsave.Autosave.new(),
         finishing: 0,
@@ -304,10 +334,14 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
         .MoveVehicle(m) => g.move_vehicle(w, i, m),
         .PaddleBoat(b) => g.paddle_boat(i, b.left, b.right),
         .AcceptTeleportation(a) => g.accept_teleport(w, i, a),
+        .SpectatorAction(a) => g.take_spectator_action(i, if a.entity_plus_one != 0 { .Some(a.entity_plus_one.wrapping_sub(1)) } else { .None }),
+        .TeleportToEntity(a) => g.take_teleport_to(i, a.uuid),
         .ClientTickEnd(_) => g.players[i].motion.had_position = false,
         .PlayerAction(a) => g.take_player_action(w, i, a),
         .UseItemOn(u) => g.take_use_item_on(w, i, u),
         .UseItem(u) => g.take_use_item(w, i, u),
+        .Attack(a) => g.take_attack(w, i, a.entity_id),
+        .Interact(a) => g.take_interact(i, a),
         .SetStructureBlock(s) => g.take_structure_block(w, i, s),
         .SetJigsawBlock(s) => g.take_jigsaw_block(w, i, s),
         .SetCommandBlock(s) => g.take_command_block(w, i, s),
@@ -332,10 +366,12 @@ pub fn Game.on_packet(mut g: Game, w: Wires, i: u64, packet: mcproto.PlayServerb
         .RecipeBookChangeSettings(s) => g.take_book_settings(i, s),
         .RecipeBookSeenRecipe(s) => g.take_seen_recipe(i, s.recipe),
         .PickItemFromBlock(a) => g.take_pick_block(i, a),
+        .PickItemFromEntity(a) => g.take_pick_entity(i, a),
         .PlayerInput(p) => {
             g.players[i].keys = p.flags
             if g.players[i].is_loaded() { g.players[i].sneaking = (p.flags & 32) != 0 }
         },
+        .SeenAdvancements(p) => g.see_advancements(i, p.tab),
         .PlayerCommand(c) => g.take_player_command(i, c.action),
         .PlayerAbilities(a) => g.players[i].flying = (a.flags & mcplay.ABILITY_FLYING) != 0 && (g.players[i].is_creative() || g.players[i].is_spectator()),
         .PlayerLoaded(_) => g.players[i].motion.load_timer = 0,
@@ -380,6 +416,7 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         let _ = w.tell_net(.SecureChat { enforced: g.enforces_secure_chat() })
     }
     g.measure_tick()
+    g.recording_tick()
     g.forget_finder()
     for _ in 0..EVENT_QUEUE {
         let .Ok(ev) = w.events.try_recv() else { break }
@@ -389,6 +426,7 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         // Chunks go on being saved, which the last autosave asked for.
         for dim in 0u8..g.level_count() { let _ = g.visit(dim); g.save_chunks(w) }
         g.flush(w)
+        g.recording_ticked(w)
         return
     }
     // `tickChildren`: the clocks, the time for the players, then the level.
@@ -427,6 +465,7 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
     }
     g.travel()
     g.pay_scores()
+    g.run_rewards(w)
     g.autosave(w)
     for i in 0..g.players.len() { g.tick_movement(w, i) }
     for i in 0..g.players.len() { g.keep_alive(w, i) }
@@ -436,7 +475,9 @@ pub fn Game.tick(mut g: Game, w: Wires, now_ms: u64) needs { std.sys.Clock } {
         p.chat.messages.tick()
         p.chat.commands.tick()
     }
+    g.run_errands(w)
     g.flush(w)
+    g.recording_ticked(w)
 }
 
 /// `ServerLevel.tick`, in vanilla's order; the lines `HOOK` are where parts that are still to come go.
@@ -460,7 +501,7 @@ priv fn Game.tick_level(mut g: Game, w: Wires) needs { std.sys.Clock } {
     g.send_effects()
     // `ServerChunkCache.tick`: tickets and chunks, mobs that spawn, then random ticks.
     g.chunks.update(w, mut g.level, runs)
-    if runs { g.tick_spawning() }
+    if runs { g.tick_spawning() } else { g.settle_arrived() }
     g.level.w.looks = LAYER_LOOKS
     for i in 0..g.level.w.cells.all.len() {
         if runs && g.level.w.cells.all[i].simulated != 0 { run_random(mut g.level, i) }
@@ -495,7 +536,6 @@ priv fn Game.tick_hands(mut g: Game, i: u64) {
     g.tick_digging(i)
     g.send_effects()
     g.sync_menu(i)
-    g.players[i].swing.tick()
     g.show_equipment(i)
     let ack = g.players[i].ack
     if ack < 0 { return }
@@ -505,8 +545,10 @@ priv fn Game.tick_hands(mut g: Game, i: u64) {
     g.players[i].out.finish()
 }
 
-fn new_items(mode: i32) -> mcitem.PlayerItems {
+/// `seed` begins the player's own luck, at enchanting tables and anvils.
+fn new_items(mode: i32, seed: i64) -> mcitem.PlayerItems {
     let items = mcitem.PlayerItems.new()
+    items.rand = mcitem.Rand.legacy(seed)
     items.creative = mode == 1
     items.may_build = mode < 2
     items
@@ -536,9 +578,9 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move fil
     let i = g.players.len()
     g.index.insert(info.conn, i)
     let body = g.level.w.life.join(info.profile.id, at, .None)
+    let items = new_items(g.rules.game_mode, g.level.w.life.seeds.next_long())
     g.players.push(Player {
         trip: Trip {},
-        eyes: mcexec.NOBODY,
         acted_ms: g.now_ms,
         sleeping: .None,
         sleep_ticks: 0,
@@ -568,15 +610,13 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move fil
         mode: g.rules.game_mode,
         mode_before: -1,
         sneaking: false,
-        keys: 0,
         ride: Ride {},
         flying: g.rules.game_mode == 3,
-        items: new_items(g.rules.game_mode),
+        items,
         menu: mcitem.Menu.new(.Inventory, 0),
         window: Window.new(),
         worn: Vec.filled(WORN_CELLS.len(), mcslot.ItemStack.empty()),
-        dig: Dig.new(),
-        swing: Swing.new(),
+        hands_away: .None,
         ack: -1,
         asked: .None,
         looked_from: (at.x, at.z, -1),
@@ -587,7 +627,13 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move fil
         told: LastTold.nothing(),
         past: .None,
         combat: Combat.new(),
+        camera: .None,
+        keys: 0,
         stats: mcstats.PlayerStats.new(),
+        goals: .Some(mcadv.PlayerAdvancements.new(g.goals.set)),
+        moments: Moments.new(),
+        reach_of: (false, false),
+        reach_set: false,
         last_death: .None,
         post_effects: [], tags: [],
         post_effects_new: true,

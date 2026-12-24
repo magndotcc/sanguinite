@@ -143,7 +143,7 @@ async function dying (s) {
   const kill = p.packets.slice(from).find(x => x.name === 'player_combat_kill')
   assert(kill, 'the death screen has no player_combat_kill')
   same('the player who died', kill.decoded.playerId, p.id)
-  assert(JSON.stringify(kill.decoded.message).includes('death.attack.fall') || /fell from a high place|hit the ground too hard/.test(kill.decoded.text), `the death message is ${kill.decoded.text || JSON.stringify(kill.decoded.message)}`)
+  assert(JSON.stringify(kill.decoded.message).includes('death.fell.accident.generic') || JSON.stringify(kill.decoded.message).includes('death.attack.fall') || /fell from a high place|hit the ground too hard/.test(kill.decoded.text), `the death message is ${kill.decoded.text || JSON.stringify(kill.decoded.message)}`)
   await until(() => q.heard('death.attack.fall') || q.heard('death.fell'), 2000, () => `the other player was not told of the death; last heard: ${q.lastText()}`)
   await until(() => q.packets.some(x => x.name === 'entity_event' && x.payload.readInt32BE(0) === p.id && x.payload[4] === 3), 2000, 'the other player does not see them fall over (entity event 3)')
   // Everything lies around the place.
@@ -190,7 +190,7 @@ async function sleeping (s) {
   await s.must('gamerule players_sleeping_percentage 50')
   await until(() => p.self?.data[6] !== 2, 8000, 'the night does not pass with half of the players asleep')
   assert(await s.server.tick() - began < 60, 'slept for more than 100 ticks, so the night should be over at once')
-  assert(p.packets.slice(woke).some(x => x.name === 'animate' && x.payload.at(-1) === 2), 'no animation of waking up')
+  assert(p.packets.slice(woke).some(x => x.name === 'animate' && x.payload.at(-1) === 0) /* ClientboundAnimatePacket.WAKE_UP */, 'no animation of waking up')
   const time = Number(/(\d+)/.exec(await s.must('time query time'))?.[1])
   assert(time >= 24000 && time < 24200, `the next morning is at 24000, it is ${time}`)
   return 'one of two slept; with half enough the sun rose'

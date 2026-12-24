@@ -182,22 +182,14 @@ public class UseLevel extends RigLevel {
         }
     }
 
-    /** The voices of mobs that are hurt, die or are just there are mcentity's: it only says that they cry. */
-    static boolean voice(Holder<SoundEvent> sound) {
-        String s = sound.value().location().getPath();
-        return s.startsWith("entity.") && !s.startsWith("entity.player.") && (s.contains(".hurt") || s.contains(".death") || s.contains(".ambient") || s.contains(".idle"));
-    }
-
     // Draws from the random source that only makes seeds for sounds are not written down.
     @Override public void playSeededSound(Entity except, double x, double y, double z, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {
-        if (voice(sound)) return;
         log("N " + sound.value().location() + " " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + source.ordinal() + " " + f(volume) + " " + f(pitch) + " " + id(except));
     }
     @Override public void playSeededSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch, long seed) {
         playSeededSound(except, x, y, z, BuiltInRegistries.SOUND_EVENT.wrapAsHolder(sound), source, volume, pitch, seed);
     }
     @Override public void playSeededSound(Entity except, Entity on, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {
-        if (voice(sound)) return;
         log("O " + sound.value().location() + " " + id(on) + " " + source.ordinal() + " " + f(volume) + " " + f(pitch) + " " + id(except));
     }
     @Override public void playSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch) { playSeededSound(except, x, y, z, sound, source, volume, pitch, 0); }

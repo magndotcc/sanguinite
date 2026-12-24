@@ -290,11 +290,12 @@ public final class Play {
             switch (kv[0]) {
                 case "v" -> e.setDeltaMovement(Double.parseDouble(c[0]), Double.parseDouble(c[1]), Double.parseDouble(c[2]));
                 case "ground" -> e.setOnGround(kv[1].equals("1"));
+                case "fall" -> e.fallDistance = Double.parseDouble(kv[1]);
                 case "health" -> l.setHealth(Float.parseFloat(kv[1]));
                 case "effect" -> l.addEffect(new MobEffectInstance(BuiltInRegistries.MOB_EFFECT.get(Identifier.parse(c[0])).get(), Integer.parseInt(c[1]), Integer.parseInt(c[2])));
                 case "rest" -> RigLevel.put(LivingEntity.class, "damageCooldownTime", e, 0);
                 case "head" -> l.yHeadRot = Float.parseFloat(kv[1]);
-                case "rot" -> { e.setYRot(Float.parseFloat(c[0])); l.yHeadRot = e.getYRot(); e.setXRot(Float.parseFloat(c[1])); }
+                case "rot" -> { e.setYRot(Float.parseFloat(c[0])); if (l != null) l.yHeadRot = e.getYRot(); e.setXRot(Float.parseFloat(c[1])); }
                 case "speed" -> RigLevel.put(Entity.class, "lastKnownSpeed", e, new Vec3(Double.parseDouble(c[0]), Double.parseDouble(c[1]), Double.parseDouble(c[2])));
                 case "pierce" -> { try { var m = net.minecraft.world.entity.projectile.arrow.AbstractArrow.class.getDeclaredMethod("setPierceLevel", byte.class); m.setAccessible(true); m.invoke(e, Byte.parseByte(kv[1])); } catch (ReflectiveOperationException x) { throw new IllegalStateException(x); } }
                 case "on" -> e.startRiding(Rig.made.get(Integer.parseInt(kv[1]) - 1), true, false);

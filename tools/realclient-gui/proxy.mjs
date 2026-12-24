@@ -61,13 +61,13 @@ const bit = (m, i) => (m[i >> 3] >> (i & 7)) & 1
 
 /** What one client has been told: decides which facts a packet makes. */
 class Session {
-  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.size = new Map(); this.minY = -64; this.mobs = new Map() }
+  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.damages = []; this.size = new Map(); this.minY = -64; this.mobs = new Map() }
 
   /** Something moved: how far in all, the fastest in blocks a tick, and how far its body looks away from where it walks. */
   step (m, x, y, z, ticks) {
     const dx = x - m.x; const dz = z - m.z; const flat = Math.hypot(dx, dz)
     m.way += Math.hypot(flat, y - m.y); m.fastest = Math.max(m.fastest, flat / Math.max(1, ticks)); m.moves++
-    if (flat > 0.03 && ticks === 1) { const off = Math.abs(((Math.atan2(-dx, dz) * 180 / Math.PI - m.yaw) % 360 + 540) % 360 - 180); m.off += off; m.offs++ }
+    if (flat > 0.03 * ticks) { const off = Math.abs(((Math.atan2(-dx, dz) * 180 / Math.PI - m.yaw) % 360 + 540) % 360 - 180); m.off += off; m.offs++ }
     m.x = x; m.y = y; m.z = z
   }
 
@@ -129,7 +129,7 @@ class Session {
       }
       case 'remove_entities': { const ids = P.decodeRemoveEntities(p).entityIds; const types = ids.map(i => this.mobs.get(i)?.type); ids.forEach(i => this.mobs.delete(i)); return fact('gone', { ids, types }) }
       case 'entity_event': return fact('event', { id: r.i32(), event: r.u8() })
-      case 'damage_event': return fact('hurt', { id: r.varint() })
+      case 'damage_event': { const id = r.varint(); const by = this.damages[r.varint()]; const from = r.varint() - 1; return fact('hurt', { id, by, from, type: this.mobs.get(id)?.type, source: this.mobs.get(from)?.type }) }
       case 'take_item_entity': return fact('take', { item: r.varint(), by: r.varint(), n: r.varint() })
       case 'set_passengers': { const v = r.varint(); const ids = []; for (let n = r.count(1000); n > 0; n--) ids.push(r.varint()); return fact('riders', { on: v, ids }) }
       case 'move_vehicle': return fact('vehicle', { from: 'server', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
@@ -160,7 +160,7 @@ class Session {
         for (const [x, y, z, t] of path) this.step(m, m.x + x, m.y + y, m.z + z, t)
         return
       }
-      case 'move_entity_rot': { const m = this.mobs.get(r.varint()); if (m) { m.yaw = r.i8() * 360 / 256; m.pitch = r.i8() * 360 / 256 } return }
+      case 'move_entity_rot': { const m = this.mobs.get(r.varint()); r.bool(); if (m) { m.yaw = r.i8() * 360 / 256; m.pitch = r.i8() * 360 / 256 } return }
       case 'rotate_head': { const m = this.mobs.get(r.varint()); if (m) { m.head = r.i8() * 360 / 256; m.heads = (m.heads || 0) + 1 } return }
       case 'entity_position_sync': { const d = P.decodeEntityPositionSync(p); const m = this.mobs.get(d.entityId); if (m && d.kind === 0) { this.step(m, d.x, d.y, d.z, 60); m.syncs = (m.syncs || 0) + 1 } return }
       case 'teleport_entity': { const d = P.decodeTeleportEntity(p); const m = this.mobs.get(d.entityId); if (m) { m.x = d.x; m.y = d.y; m.z = d.z; m.jumps = (m.jumps || 0) + 1 } return }
@@ -227,7 +227,7 @@ function reader (side, session) {
       const name = packets[phase][side][id]
       if (phase === 'configuration') {
         if (name === 'finish_configuration') phase = 'play'
-        if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
+        if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:damage_type') session.damages = d.entries.map(e => e.id.replace('minecraft:', '')); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
         continue
       }
       if (name === 'start_configuration' || name === 'configuration_acknowledged') phase = 'configuration'

@@ -198,6 +198,7 @@ def loose_carts(s, k):
 def hits(s, k):
     """Boats and carts struck until they break."""
     r = s.r
+    s.say("rule news 1")
     s.fill((-6, 58, -6), (6, 59, 6), "stone")
     if r.random() < 0.2: s.say("rule drops 0")
     if r.random() < 0.2: s.say("rule tnt 0")
@@ -301,7 +302,404 @@ def saved(s, k):
     s.say(f"save {v}")
 
 
-GROUPS = {"boats": (boats, 500), "carts": (carts, 600), "new_carts": (new_carts, 600), "loose_carts": (loose_carts, 400), "hits": (hits, 400), "hoppers": (hoppers, 300), "getting_off": (getting_off, 500), "saved": (saved, 480)}
+NEXT = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1), 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
+WALLS = ["stone", "stone", "stone", "oak_planks", "glass", "oak_fence", "dirt", "stone_slab[type=bottom]", "stone_slab[type=double]", "oak_leaves", "repeater", "comparator", "chest", "ice", "sand", "air", "oak_stairs[facing=north]", "soul_sand", "barrier"]
+FILLS = ["water", "lava", "torch", "snow[layers=2]", "stone_pressure_plate", "cobweb", "stone", "short_grass", "stone_slab[type=bottom]", "ladder[facing=east]"]
+BLOWS = ["player_attack", "player_attack", "player_attack", "mob_attack", "arrow", "trident", "explosion", "player_explosion", "in_fire", "on_fire", "campfire", "lava", "cactus", "fall", "generic", "generic_kill", "out_of_world", "lightning_bolt", "in_wall", "drown", "magic", "mace_smash", "fireball", "falling_anvil", "thorns", "wither_skull"]
+
+
+def tell(s, grief=0.8, drops=0.85, blocks=0.9):
+    s.say("rule news 1")
+    if s.r.random() > grief: s.say("rule grief 0")
+    if s.r.random() > drops: s.say("rule drops 0")
+    if s.r.random() > blocks: s.say("rule blocks 0")
+
+
+def people(s):
+    """A player, maybe creative, maybe one who may not build, and a zombie: who strikes."""
+    r = s.r
+    p = s.player(3.0, 60.0, 0.5, 90.0, *(["creative"] if r.random() < 0.25 else []))
+    if r.random() < 0.15: s.say(f"adventure {p}")
+    if r.random() < 0.15: s.say("rule guarded 1")
+    z = s.spawn("zombie", -3.0, 60.0, 0.5, 0.0, "goals=none")
+    return p, z
+
+
+def strike(s, who, p, z):
+    how = s.r.choice(BLOWS)
+    by = f" {p}" if how.startswith("player") or how == "mace_smash" else f" {z}" if how == "mob_attack" else s.r.choice(["", f" {p}", f" {z}"]) if how in ("arrow", "trident", "explosion", "fireball", "thorns") else ""
+    s.say(f"strike {who} {how} {s.r.choice([0.5, 1.0, 4.0, 30.0])!r}{by}")
+
+
+def wall(s, d, blocks=1.0):
+    """What is behind something hanging around (0, 61, 0)."""
+    dx, dy, dz = NEXT[d]
+    r = s.r
+    def span(v): return (-3 if v == 0 else -v, 3 if v == 0 else -v)
+    (x0, x1), (y0, y1), (z0, z1) = span(dx), span(dy), span(dz)
+    s.fill((x0, 61 + max(y0, -2), z0), (x1, 61 + y1, z1), r.choice(["stone", "stone", "oak_planks", "glass", "dirt"]))
+    for _ in range(int(r.choice([0, 0, 1, 2, 5]) * blocks)):
+        at = (r.randint(x0, x1), 61 + r.randint(max(y0, -2), y1), r.randint(z0, z1))
+        s.fill(at, at, r.choice(WALLS))
+
+
+def frames(s, k):
+    """Frames placed, filled, struck, shoved, and what happens when the wall goes."""
+    r = s.r
+    tell(s)
+    s.fill((-6, 57, -6), (6, 57, 6), "stone")
+    d = r.randint(0, 5)
+    wall(s, d)
+    dx, dy, dz = NEXT[d]
+    if r.random() < 0.2: s.fill((0, 61, 0), (0, 61, 0), r.choice(FILLS))
+    fs = []
+    for i in range(r.randint(1, 3)):
+        at = (0, 61, 0) if i == 0 or r.random() < 0.4 else tuple(a + r.randint(-1, 1) * (1 - abs(b)) for a, b in zip((0, 61, 0), (dx, dy, dz)))
+        s.n += 1
+        fs.append(s.n)
+        s.say("hang %s %d %d %d %d" % (r.choice(["item_frame", "glow_item_frame"]), *at, d if r.random() < 0.8 else r.randint(0, 5)))
+    for f in fs:
+        if r.random() < 0.75:
+            s.say(f"frame {f} item={r.choice(['stone', 'diamond_sword', 'filled_map', 'clock'])}" + r.choice(["", " turn=%d" % r.randint(1, 7)]) + r.choice(["", "", " chance=%r" % r.choice([0.0, 0.5, 0.25])]) + (" fixed" if r.random() < 0.15 else ""))
+    s.say("show")
+    p, z = people(s)
+    for _ in range(r.randint(1, 3)):
+        what = r.random()
+        f = r.choice(fs)
+        if what < 0.6: strike(s, f, p, z)
+        elif what < 0.7: s.say("shove %d %r 0.0 0.0" % (f, r.choice([0.0, 0.1, -0.3])))
+        elif what < 0.75: s.say(f"struck {f}")
+        elif what < 0.9:
+            at = (-dx, 61 - dy, -dz) if r.random() < 0.7 else (0, 61, 0)
+            s.fill(at, at, r.choice(WALLS))
+        s.say("tick %d" % r.randint(1, 3))
+    if k % 2:
+        s.say("skip 98")
+        s.say("tick 5")
+
+
+PAINTINGS = ["alban", "kebab", "wanderer", "graham", "pool", "courbet", "bust", "match", "skull_and_roses", "fighters", "pointer", "burning_skull", "skeleton", "donkey_kong", "earth", "wind", "backyard", "pond", "unpacked", "bouquet", "cavebird", "passage", "tides"]
+
+
+def paintings(s, k):
+    """Which painting goes up, whether it stays, and how it breaks."""
+    r = s.r
+    tell(s)
+    s.fill((-6, 57, -6), (6, 57, 6), "stone")
+    d = r.randint(2, 5)
+    dx, _, dz = NEXT[d]
+    w, h, down = r.randint(0, 4), r.randint(0, 4), r.randint(0, 3)
+    s.fill((-dx if dx else -r.randint(0, w), 61 - down, -dz if dz else -r.randint(0, w)), (-dx if dx else w, 61 + h, -dz if dz else w), r.choice(["stone", "stone", "oak_planks", "repeater"]))
+    for _ in range(r.choice([0, 0, 1, 3])):
+        at = (r.randint(-2, 2) * (dx == 0), 61 + r.randint(-1, 3), r.randint(-2, 2) * (dz == 0))
+        s.fill(at, at, r.choice(FILLS))
+    ps = []
+    for i in range(r.randint(1, 3)):
+        at = (0, 61, 0) if i == 0 else (r.randint(-3, 3) * (dx == 0), 61 + r.randint(-1, 3), r.randint(-3, 3) * (dz == 0))
+        s.n += 1
+        kind = r.random()
+        if kind < 0.6: s.say("paint %d %d %d %d" % (*at, d))
+        elif kind < 0.7: s.say("hang item_frame %d %d %d %d" % (*at, d))
+        else:
+            ps.append(s.n)
+            s.say("paintas %d %d %d %d %s" % (*at, d, r.choice(PAINTINGS)))
+    s.say("show")
+    p, z = people(s)
+    for f in ps:
+        if r.random() < 0.7: strike(s, f, p, z)
+        elif r.random() < 0.3: s.say(f"shove {f} 0.1 0.0 0.0")
+    s.say("tick 2")
+    if r.random() < 0.5:
+        at = (-dx, 61, -dz)
+        s.fill(at, at, r.choice(WALLS))
+    if k % 2: s.say("skip 101")
+
+
+FLOORS = ["stone", "stone", "stone_slab[type=bottom]", "oak_fence", "white_carpet", "snow[layers=3]", "farmland", "oak_stairs[facing=east]", "hopper", "torch", "chest", "lectern", "cactus", "air", "white_bed[facing=north,part=foot]", "short_grass", "cauldron", "dirt_path", "soul_sand", "barrier", "scaffolding", "oak_trapdoor[open=false]"]
+
+
+def cushions(s, k):
+    """Cushions laid on all kinds of floors, in fire, lava and water, struck, and undermined."""
+    r = s.r
+    tell(s)
+    s.fill((-6, 57, -6), (6, 57, 6), "stone")
+    for x in range(-1, 2):
+        for z in range(-1, 2):
+            if r.random() < 0.8: s.fill((x, 59, z), (x, 59, z), r.choice(FLOORS[:2]) if r.random() < 0.5 else r.choice(FLOORS))
+    if r.random() < 0.45:
+        at = (r.randint(-1, 1), 60, r.randint(-1, 1))
+        s.fill(at, at, r.choice(["water", "lava", "fire", "soul_fire", "stone", "white_carpet", "torch", "stone_slab[type=top]", "oak_fence", "stone_slab[type=bottom]"]))
+    y = r.choice([60.0, 60.0, 60.0, 59.5, 59.9375, 60.0625, 59.0, 60.01, 60.5, 59.875])
+    s.n += 1
+    c = s.n
+    s.say("cushion %r %r %r" % (r.choice([0.5, 0.5, 0.0, 1.0, r.uniform(-1, 1.5)]), y, r.choice([0.5, 0.5, 0.0, r.uniform(-1, 1.5)])))
+    s.say("show")
+    p, z = people(s)
+    if r.random() < 0.6: strike(s, c, p, z)
+    elif r.random() < 0.3: s.say(f"struck {c}")
+    elif r.random() < 0.3: s.say(f"shove {c} 0.0 0.2 0.0")
+    s.say("tick 3")
+    if r.random() < 0.4: s.fill((-1, 59, -1), (1, 59, 1), r.choice(["air", "stone_slab[type=bottom]", "water", "fire"]))
+    s.say("skip %d" % r.choice([96, 97, 98, 99, 100, 101]))
+    s.say("tick 2")
+
+
+def knots(s, k):
+    """Knots on fences and on what is none."""
+    r = s.r
+    tell(s)
+    s.fill((0, 60, 0), (0, 60, 0), r.choice(["oak_fence", "nether_brick_fence", "oak_fence", "stone", "oak_fence_gate", "cobblestone_wall"]))
+    s.n += 1
+    c = s.n
+    s.say("hang leash_knot 0 60 0 0")
+    s.say("show")
+    p, z = people(s)
+    if r.random() < 0.5: strike(s, c, p, z)
+    elif r.random() < 0.3: s.say(f"shove {c} 0.1 0.0 0.0")
+    s.say("tick 2")
+    if r.random() < 0.5: s.fill((0, 60, 0), (0, 60, 0), r.choice(["air", "birch_fence"]))
+    s.say("skip %d" % r.choice([96, 97, 98, 99, 100, 101]))
+    s.say("tick 2")
+
+
+WEAR = ["head,iron_helmet", "chest,diamond_chestplate", "legs,leather_leggings", "feet,golden_boots", "mainhand,iron_sword", "offhand,shield"]
+
+
+def ground(s):
+    r = s.r
+    s.fill((-6, 58, -6), (6, 59, 6), r.choice(["stone", "stone", "ice", "slime_block", "soul_sand"]))
+    if r.random() < 0.35: s.fill((-2, 60, -2), (2, 60 + r.randint(0, 2), 2), r.choice(["water", "water", "water[level=3]", "lava", "cobweb", "powder_snow", "ladder[facing=north]", "fire"]))
+    if r.random() < 0.15: s.fill((0, 61, 0), (0, 62, 0), "stone")
+
+
+def stand_data(s):
+    r = s.r
+    f = [f"{n}:1b" for n in ("Small", "ShowArms", "NoBasePlate", "Invisible") if r.random() < 0.3]
+    if r.random() < 0.15: f.append("Marker:1b")
+    if r.random() < 0.2: f.append("DisabledSlots:%d" % r.choice([4144959, 7, 256]))
+    return "{" + ",".join(f) + "}"
+
+
+def stands(s, k):
+    """Armor stands falling, floating, burning, pushed about and broken."""
+    r = s.r
+    tell(s)
+    ground(s)
+    y = r.choice([60.0, 60.0, 61.5, 64.0])
+    a = s.spawn("armor_stand", r.uniform(-1, 1), y, r.uniform(-1, 1), r.uniform(-180, 180), *(["nogravity"] if r.random() < 0.15 else []), *([s.v(0.5, 0.4)] if r.random() < 0.4 else []))
+    if r.random() < 0.6: s.say(f"load {a} {stand_data(s)}")
+    for w in WEAR:
+        if r.random() < 0.25: s.say(f"do {a} equip={w}")
+    if r.random() < 0.15: s.say(f"do {a} attr=scale,{r.choice([0.5, 1.7])!r}")
+    if r.random() < 0.3: s.spawn(r.choice(["minecart", "minecart", "chest_minecart", "oak_boat"]), r.uniform(-1.2, 1.2), 60.0, r.uniform(-1.2, 1.2), 0.0)
+    p, z = people(s)
+    s.say("tick %d" % r.randint(1, 12))
+    for _ in range(r.randint(0, 4)):
+        strike(s, a, p, z)
+        if r.random() < 0.1: s.say(f"struck {a}")
+        s.say("tick %d" % r.choice([1, 2, 5, 6, 8]))
+    s.say("tick 10")
+
+
+def mannequins(s, k):
+    """Mannequins, which live like players nobody steers."""
+    r = s.r
+    s.say("rule news 0")
+    ground(s)
+    a = s.spawn("mannequin", r.uniform(-1, 1), r.choice([60.0, 60.0, 62.0, 66.0]), r.uniform(-1, 1), r.uniform(-180, 180), *(["nogravity"] if r.random() < 0.1 else []), *([s.v(0.5, 0.4)] if r.random() < 0.4 else []))
+    f = ["pose:%s" % r.choice(["crouching", "swimming", "fall_flying", "sleeping", "standing"])] if r.random() < 0.5 else []
+    if r.random() < 0.3: f.append("immovable:1b")
+    if f: s.say(f"load {a} {{{','.join(f)}}}")
+    for w in WEAR:
+        if r.random() < 0.15: s.say(f"do {a} equip={w}")
+    if r.random() < 0.3: s.spawn(r.choice(["pig", "minecart"]), r.uniform(-0.6, 0.6), 60.0, r.uniform(-0.6, 0.6), 0.0)
+    p, z = people(s)
+    s.say("tick %d" % r.randint(1, 10))
+    for _ in range(r.randint(0, 3)):
+        s.say("hurt %d %s %r%s" % (a, *r.choice([("player_attack", 3.0, f" {p}"), ("mob_attack", 5.0, f" {z}"), ("cactus", 1.0, ""), ("generic", 30.0, ""), ("in_fire", 1.0, "")])))
+        s.say("tick %d" % r.choice([1, 4, 12]))
+    s.say("tick 22")
+
+
+def decor_saved(s, k):
+    """What decorations, stands and mannequins keep in NBT, with good, missing and odd values."""
+    r = s.r
+    s.fill((-2, 58, -2), (2, 59, 2), "stone")
+    kind = ["item_frame", "glow_item_frame", "painting", "cushion", "leash_knot", "armor_stand", "armor_stand", "mannequin", "mannequin"][k % 9]
+    if kind in ("item_frame", "glow_item_frame", "leash_knot"):
+        s.n += 1
+        v = s.n
+        s.say(f"hang {kind} 0 60 0 {r.randint(0, 5)}")
+    elif kind == "painting":
+        s.n += 1
+        v = s.n
+        s.say(f"paintas 0 60 0 {r.randint(2, 5)} {r.choice(PAINTINGS)}")
+    elif kind == "cushion":
+        s.n += 1
+        v = s.n
+        s.say("cushion 0.5 60.0 0.5")
+    else: v = s.spawn(kind, 0.5, 60.0, 0.5, 0.0, *(["nogravity"] if r.random() < 0.2 else []))
+    def odd(*good): return r.choice([*good, *good, *good, '"text"', "[1,2]", "{a:1}", "-7b", "3.75f"])
+    f = []
+    def maybe(name, *good):
+        if r.random() < 0.6: f.append(f"{name}:{odd(*good)}")
+    maybe("block_pos", "[I;1,61,2]", "[I;0,60,0]", "[I;40,60,0]", "[1,60,3]", "[I;1,2]", "[I;1,60,1,7]", "[I;0,76,0]", "[I;0,75,0]")
+    maybe("Item", '{id:"minecraft:stone",count:1}', '{id:"dirt",count:9}', '{id:"minecraft:nope",count:1}', '{id:"minecraft:air"}', "{}")
+    maybe("ItemRotation", "3b", "9b", "-3b", "300")
+    maybe("ItemDropChance", "0.5f", "1.0f", "2")
+    maybe("Facing", "0b", "1b", "2b", "3b", "4b", "5b", "9b")
+    maybe("facing", "0b", "1b", "2b", "3b", "7b", "-2b")
+    maybe("Invisible", "1b", "0b")
+    maybe("Fixed", "1b", "0b")
+    maybe("variant", '"minecraft:pool"', '"earth"', '"minecraft:nope"', '"wanderer"')
+    maybe("color", '"red"', '"light_gray"', '"white"', '"RED"', '"mauve"')
+    maybe("Small", "1b", "0b")
+    maybe("ShowArms", "1b", "0b")
+    maybe("DisabledSlots", "16", "4144959", "-1", "70000000000L")
+    maybe("NoBasePlate", "1b", "0b")
+    maybe("Marker", "1b", "0b")
+    if r.random() < 0.6:
+        def turns(): return r.choice(["[1.0f,2.0f,3.0f]", "[-370.5f,720.0f,0.0f]", "[0.0f,0.0f,0.0f]", "[-10.0f,0.0f,-10.0f]", "[1,2,3]", "[I;4,5,6]", "[1.0f,2.0f]", "[1.0f,2.0f,3.0f,4.0f]", '"no"', "[-360.0f,0.0f,0.0f]", '[1.0f,"x",2.0f,3.0f]'])
+        f.append("Pose:{" + ",".join(f"{q}:{turns()}" for q in ("Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg") if r.random() < 0.5) + "}")
+    maybe("profile", '{name:"Steve"}', '"Alex"', '{id:[I;1,2,3,4]}', '{id:[I;1,2,3,4],name:"Bob",properties:[{name:"textures",value:"abc"}]}', "{}", '{texture:"minecraft:a/b",model:"slim"}', '{name:"far too long a name for a player"}')
+    maybe("hidden_layers", '["cape","hat"]', "[]", '["cape","nope","jacket"]', '["left_sleeve","right_sleeve","left_pants_leg","right_pants_leg"]')
+    maybe("main_hand", '"left"', '"right"', '"both"')
+    maybe("pose", '"crouching"', '"sleeping"', '"dying"', '"standing"', '"swimming"', '"fall_flying"')
+    maybe("immovable", "1b", "0b")
+    maybe("description", '"A friend"', '{text:"Bob",color:"red"}', '{translate:"entity.minecraft.mannequin.label"}')
+    maybe("hide_description", "1b", "0b", "0b")
+    s.say("load %d {%s}" % (v, ",".join(f)))
+    s.say("show")
+    s.say(f"save {v}")
+
+
+COPPER = ["copper_block", "exposed_copper", "weathered_copper", "oxidized_copper", "waxed_copper_block", "waxed_oxidized_copper", "oxidized_cut_copper", "weathered_copper_grate", "exposed_chiseled_copper", "oxidized_cut_copper_stairs[facing=west,half=top]", "weathered_copper_bulb[lit=true]", "stone"]
+
+
+def bolts(s, k):
+    """Lightning on mobs, items, vehicles, decorations and copper."""
+    r = s.r
+    tell(s)
+    s.fill((-7, 57, -7), (7, 58, 7), "stone")
+    s.fill((-7, 59, -7), (7, 59, 7), r.choice(["stone", "stone", "dirt", "glass", "copper_block", "oxidized_copper"]))
+    if r.random() < 0.5:
+        for _ in range(r.randint(5, 40)):
+            at = (r.randint(-3, 3), r.choice([58, 59, 59]), r.randint(-3, 3))
+            s.fill(at, at, r.choice(COPPER))
+    if r.random() < 0.2: s.fill((-1, 60, -1), (1, 60, 1), r.choice(["water", "fire", "stone"]))
+    for _ in range(r.randint(0, 5)):
+        x, z = r.uniform(-4.5, 4.5), r.uniform(-4.5, 4.5)
+        kind = r.choice(["pig", "creeper", "cow", "armor_stand", "item", "minecart", "oak_boat", "end_crystal", "interaction", "marker", "block_display", "chicken", "zombie"])
+        if kind == "item": s.spawn("item", x, 60.0, z, 0.0, "item=" + r.choice(["stone*3", "egg"]))
+        else: s.spawn(kind, x, 60.0, z, 0.0, *(["goals=none"] if kind in ("pig", "creeper", "cow", "chicken", "zombie") else []))
+    if r.random() < 0.3:
+        s.n += 1
+        s.say("cushion 1.5 60.0 1.5")
+    if r.random() < 0.3: s.player(r.uniform(-4, 4), 60.0, r.uniform(-4, 4), 0.0, *(["creative"] if r.random() < 0.5 else []))
+    for _ in range(r.choice([1, 1, 2])):
+        s.n += 1
+        s.say("zap %r %r %r%s" % (r.choice([0.5, r.uniform(-1, 1)]), r.choice([60.0, 60.0, 60.0, 61.0]), r.choice([0.5, r.uniform(-1, 1)]), " visual" if r.random() < 0.2 else ""))
+    s.say("tick %d" % r.choice([12, 25, 40]))
+
+
+def crystals(s, k):
+    """End crystals struck, and ominous item spawners giving their item."""
+    r = s.r
+    tell(s)
+    s.fill((-4, 58, -4), (4, 59, 4), "stone")
+    if k % 2:
+        s.n += 1
+        s.say("ominous %r %r %r %s" % (r.uniform(-1, 1), r.uniform(60, 63), r.uniform(-1, 1), r.choice(["stone*3", "diamond", "iron_sword", "air"])))
+        s.say("skip %d" % r.randint(20, 58))
+        s.say("tick 5")
+        s.say("skip 60")
+        s.say("tick 2")
+        return
+    if r.random() < 0.3: s.fill((0, 60, 0), (0, 60, 0), r.choice(["fire", "water", "cobweb", "cactus"]))
+    c = s.spawn("end_crystal", 0.5, 60.0, 0.5, 0.0)
+    if r.random() < 0.4: s.say(f"load {c} {{beam_target:[I;{r.randint(-9, 9)},70,3],ShowBottom:0b}}")
+    s.say("tick 2")
+    p, z = people(s)
+    d = s.spawn("arrow", 2.0, 63.0, 2.0, 0.0, "nogravity")
+    for _ in range(r.randint(1, 2)):
+        if r.random() < 0.15: s.say(f"struck {c}")
+        elif r.random() < 0.2: s.say(f"strike {c} arrow 1.0 {p} {d}")
+        else: strike(s, c, p, z)
+        s.say("tick 1")
+
+
+def num(r): return "%rf" % r.choice([0.0, 1.0, -1.0, 0.5, 2.0, r.uniform(-3, 3), r.uniform(-1, 1), r.uniform(-1, 1)])
+
+
+def matrix(r):
+    kind = r.random()
+    if kind < 0.2: rows = [[r.choice([0.0, 1.0, -1.0, 2.0]) if i == j or r.random() < 0.2 else 0.0 for j in range(4)] for i in range(4)]
+    elif kind < 0.6:
+        a, b, c = (r.uniform(-math.pi, math.pi) for _ in range(3))
+        x, y, z = (r.choice([1.0, 2.0, r.uniform(-2, 2), 0.0 if r.random() < 0.2 else 1.0]) for _ in range(3))
+        ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
+        m = [[cb * cc, -cb * sc, sb], [sa * sb * cc + ca * sc, ca * cc - sa * sb * sc, -sa * cb], [sa * sc - ca * sb * cc, ca * sb * sc + sa * cc, ca * cb]]
+        rows = [[m[i][0] * x, m[i][1] * y, m[i][2] * z, r.uniform(-2, 2)] for i in range(3)] + [[0.0] * 4]
+    else: rows = [[r.uniform(-2, 2) for _ in range(4)] for _ in range(4)]
+    rows[3][3] = r.choice([1.0, 1.0, 1.0, 2.0, -0.5])
+    return "[" + ",".join("%rf" % v for row in rows for v in row) + "]"
+
+
+def turn(r):
+    k = r.random()
+    if k < 0.45: return "[%s,%s,%s,%s]" % (num(r), num(r), num(r), "%rf" % r.uniform(0.1, 1.0))
+    if k < 0.55: return "[0f,0f,0f,1f]"
+    if k < 0.9: return "{angle:%s,axis:[%s,%s,%s]}" % (r.choice(["%rf" % r.uniform(-10, 10), "3", "-1.5707964f"]), num(r), num(r), num(r))
+    return r.choice(["[1f,2f]", "[1f,0f,0f,1f,5f]", '"x"', "{angle:1f}", "{angle:1f,axis:[1f,0f,0f,3f]}"])
+
+
+def shows(s, k):
+    """What displays, interactions, crystals, item spawners and rockets keep in NBT."""
+    r = s.r
+    s.fill((-2, 58, -2), (2, 59, 2), "stone")
+    kind = ["block_display", "item_display", "text_display", "interaction", "end_crystal", "ominous_item_spawner", "marker", "firework_rocket", "block_display", "item_display", "text_display"][k % 11]
+    v = s.spawn(kind, 0.5, 60.0, 0.5, 0.0)
+    def odd(*good): return r.choice([*good, *good, *good, '"text"', "[1,2]", "{a:1}", "-7b", "3.75f"])
+    f = []
+    def maybe(name, *good):
+        if r.random() < 0.6: f.append(f"{name}:{odd(*good)}")
+    if r.random() < 0.9:
+        if r.random() < 0.5: f.append("transformation:" + matrix(r))
+        else:
+            parts = [f"translation:[{num(r)},{num(r)},{num(r)}]", "left_rotation:" + turn(r), r.choice([f"scale:[{num(r)},{num(r)},{num(r)}]", "scale:[1f,1f]", "scale:[1f,2f,3f,4f]"]), "right_rotation:" + turn(r)]
+            if r.random() < 0.1: parts.pop(r.randrange(4))
+            f.append("transformation:{" + ",".join(parts) + "}")
+    maybe("interpolation_duration", "5", "0")
+    maybe("start_interpolation", "3", "-1")
+    maybe("teleport_duration", "10", "99", "-4")
+    maybe("billboard", '"center"', '"vertical"', '"fixed"', '"horizontal"')
+    for n in ("view_range", "shadow_radius", "shadow_strength", "width", "height"): maybe(n, "0.5f", "2.0f", "3")
+    maybe("glow_color_override", "255", "-1")
+    maybe("brightness", "{block:7,sky:15}", "{sky:3,block:0}", "{block:16,sky:1}", "{sky:3}")
+    maybe("block_state", '"minecraft:stone"', '{id:"minecraft:oak_log",properties:{axis:"x"}}', '{id:"minecraft:nothing"}')
+    maybe("item", '{id:"minecraft:stone",count:5}', '{id:"dirt"}', '{id:"minecraft:nope"}')
+    maybe("item_display", '"gui"', '"head"', '"on_shelf"', '"none"')
+    maybe("text", '"Hello"', '{text:"Hi",color:"red"}', '{translate:"a.b",with:["x"]}', '["a",{text:"b",bold:1b}]')
+    maybe("line_width", "50", "200")
+    maybe("text_opacity", "100b", "-1b", "300")
+    maybe("background", "0", "1073741824")
+    for n in ("shadow", "see_through", "default_background", "response", "ShowBottom", "ShotAtAngle"): maybe(n, "1b", "0b")
+    maybe("alignment", '"left"', '"right"', '"center"')
+    maybe("attack", "{player:[I;1,2,3,-4],timestamp:77L}", "{player:[I;1,2,3,4]}", "{timestamp:5}")
+    maybe("interaction", "{player:[I;1,2,3,-4],timestamp:77L}")
+    maybe("beam_target", "[I;1,2,3]", "[I;1,2]", "[1,2,3]")
+    maybe("spawn_item_after_ticks", "80L", "5")
+    maybe("Life", "3", "0")
+    maybe("LifeTime", "30", "12b")
+    maybe("FireworksItem", '{id:"minecraft:firework_rocket",count:2}', '{id:"minecraft:stone"}', '{id:"minecraft:nope"}')
+    s.say("load %d {%s}" % (v, ",".join(f)))
+    s.say("show")
+    s.say(f"save {v}")
+
+
+GROUPS = {"boats": (boats, 500), "carts": (carts, 600), "new_carts": (new_carts, 600), "loose_carts": (loose_carts, 400), "hits": (hits, 400), "hoppers": (hoppers, 300), "getting_off": (getting_off, 500), "saved": (saved, 480),
+          "frames": (frames, 600), "paintings": (paintings, 500), "cushions": (cushions, 500), "knots": (knots, 200), "stands": (stands, 600), "mannequins": (mannequins, 400), "decor_saved": (decor_saved, 720),
+          "bolts": (bolts, 500), "crystals": (crystals, 300), "shows": (shows, 1100)}
 
 
 def main():

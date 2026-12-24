@@ -36,6 +36,7 @@ public final class Uses {
         GROUPS.put("frames", Clicks::frames);
         GROUPS.put("hands", Hands::hands);
         GROUPS.put("sticks", Hands::sticks);
+        GROUPS.put("wearing", Hands::wearing);
         GROUPS.put("picking", Hands::picking);
         GROUPS.put("claims", Hands::claims);
         GROUPS.put("handticks", Hands::handticks);

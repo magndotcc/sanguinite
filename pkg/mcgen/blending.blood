@@ -1,0 +1,461 @@
+// Ported from Calcite (MIT)
+//
+// Blending: how a new chunk's terrain and biomes run into chunks from before the generator changed,
+// vanilla's `Blender` and `BlendingData`. An upgrade gives each such chunk `blending_data`. A new chunk's
+// heights are drawn towards the old ground near it, its density towards the old density right beside it,
+// the old biomes reach into it, and what the carvers cut stays close to the old chunks.
+namespace mcgen
+
+/// `Float.MAX_VALUE`: a height or density that isn't known.
+pub const NO_HEIGHT: f32 = 3.4028234663852886e38
+/// How far old heights and biomes reach, in quarter blocks: `HEIGHT_BLENDING_RANGE_CELLS`.
+const HEIGHT_CELLS: i32 = 27
+/// The same in chunks: `HEIGHT_BLENDING_RANGE_CHUNKS`.
+pub const BLEND_REACH: i32 = 7
+/// The columns an old chunk is read at: 7 on its west and north sides, 9 on its east and south sides.
+pub const OLD_COLUMNS: u64 = 16
+
+/// `Direction8`: north and on clockwise. A set of them has a bit for each.
+pub const SIDE_X: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+pub const SIDE_Z: [i32; 8] = [-1, -1, 0, 1, 1, 1, 0, -1]
+const NORTH: u8 = 1
+const NORTH_EAST: u8 = 2
+const EAST: u8 = 4
+const SOUTH_EAST: u8 = 8
+const SOUTH: u8 = 16
+const WEST: u8 = 64
+const NORTH_WEST: u8 = 128
+
+/// `BlendingData.getX` and `getZ`: the quarter block a column stands for, 0 to 4.
+pub fn old_column(i: u64) -> (i32, i32) {
+    let k = i.to_i32()
+    if k < 7 { return (not_below(3 - k), not_below(k - 3)) }
+    (4 - not_below(4 - (k - 7)), 4 - not_below(k - 7 - 4))
+}
+
+fn not_below(v: i32) -> i32 { if v < 0 { 0 } else { v } }
+
+/// The block a column is read at, for one of `old_column`'s places.
+pub fn old_block_at(quart: i32) -> i32 { if quart == 4 { 15 } else { quart * 4 } }
+
+@inline(always)
+fn inside_column(x: i32, z: i32) -> u64 { (3 - x + z).to_u64() }
+
+@inline(always)
+fn outside_column(x: i32, z: i32) -> u64 { (7 + x + 4 - z).to_u64() }
+
+/// An old chunk's `blending_data`, and whether the chunk is far enough to be blended with.
+pub struct OldFacts {
+    /// The sections that were there before, the last not in it.
+    pub min_section: i32
+    pub max_section: i32
+    /// The heights worked out before, 16 of them, or none.
+    pub heights: Vec<f32>
+    /// Whether it has biomes, or will have by the time it's made again (`getHighestGeneratedStatus`).
+    pub blends: bool
+}
+
+pub fn OldFacts.min_y(o: OldFacts) -> i32 { o.min_section * 16 }
+pub fn OldFacts.height(o: OldFacts) -> i32 { (o.max_section - o.min_section) * 16 }
+
+/// What is read of an old chunk's blocks: they are asked for by column.
+pub trait OldBlocks {
+    /// The block at a place in the chunk, plain air outside the level.
+    fn old_block(b: Self, x: i32, y: i32, z: i32) -> u16
+    /// The biome of the column at a block, 0 to 15, for a height in quarter blocks.
+    fn old_biome(b: Self, x: i32, quart_y: i32, z: i32) -> u16
+    /// The first free y of `WORLD_SURFACE_WG`, if the chunk has that heightmap.
+    fn old_surface(b: Self, x: i32, z: i32) -> Option<i32>
+}
+
+/// `BlendingData` once it is worked out.
+pub struct BlendingData {
+    pub min_section: i32
+    pub max_section: i32
+    /// By column.
+    pub heights: Vec<f32>
+    /// By column, whether densities and biomes are there.
+    has: [bool; 16]
+    /// By column and then by 8 blocks of height.
+    densities: Vec<f32>
+    /// By column and then by quarter block of height.
+    biomes: Vec<u16>
+}
+
+/// `calculateData`: reads an old chunk on those of its sides, a bit for each `Direction8`, that have no
+/// old chunk.
+pub fn blend_old<B: OldBlocks>(facts: GenBlocks, old: OldFacts, blocks: B, sides: u8) -> BlendingData {
+    let cells = ((old.max_section - old.min_section) * 2).to_u64()
+    let d = BlendingData {
+        min_section: old.min_section, max_section: old.max_section, heights: Vec.filled(OLD_COLUMNS, NO_HEIGHT), has: [false; 16],
+        densities: Vec.filled(OLD_COLUMNS * cells, -1.0f32), biomes: Vec.filled(OLD_COLUMNS * cells * 2, 0u16),
+    }
+    if old.heights.len() == OLD_COLUMNS { d.heights = old.heights.clone() }
+    if sides & (NORTH | WEST | NORTH_WEST) != 0 { d.read_column(facts, blocks, inside_column(0, 0)) }
+    for i in 1i32..4 {
+        if sides & NORTH != 0 { d.read_column(facts, blocks, inside_column(i, 0)) }
+        if sides & WEST != 0 { d.read_column(facts, blocks, inside_column(0, i)) }
+        if sides & EAST != 0 { d.read_column(facts, blocks, outside_column(4, i)) }
+    }
+    for i in 0i32..4 {
+        if sides & SOUTH != 0 { d.read_column(facts, blocks, outside_column(i, 4)) }
+    }
+    if sides & EAST != 0 && sides & NORTH_EAST != 0 { d.read_column(facts, blocks, outside_column(4, 0)) }
+    if sides & EAST != 0 && sides & SOUTH != 0 && sides & SOUTH_EAST != 0 { d.read_column(facts, blocks, outside_column(4, 4)) }
+    d
+}
+
+/// `addValuesForColumn`.
+fn BlendingData.read_column<B: OldBlocks>(mut d: BlendingData, facts: GenBlocks, blocks: B, i: u64) {
+    let place = old_column(i)
+    let x = old_block_at(place.0)
+    let z = old_block_at(place.1)
+    if d.heights[i] == NO_HEIGHT { d.heights[i] = d.old_height(facts, blocks, x, z).to_f32() }
+    d.has[i] = true
+    d.read_densities(facts, blocks, i, x, z, d.heights[i].floor().to_i32())
+    let quarts = ((d.max_section - d.min_section) * 4).to_u64()
+    for q in 0..quarts { d.biomes[i * quarts + q] = OldBlocks.old_biome(blocks, x, d.min_section * 4 + q.to_i32(), z) }
+}
+
+/// `getHeightAtXZ`: the old ground.
+fn BlendingData.old_height<B: OldBlocks>(d: BlendingData, facts: GenBlocks, blocks: B, x: i32, z: i32) -> i32 {
+    let min_y = d.min_section * 16
+    let y = d.max_section * 16 - 1
+    if OldBlocks.old_surface(blocks, x, z) is .Some(free) && free - 1 < y { y = free - 1 }
+    while y > min_y {
+        if facts.is(OldBlocks.old_block(blocks, x, y, z), IS_OLD_SURFACE) { return y }
+        y -= 1
+    }
+    min_y
+}
+
+/// `getDensityColumn`.
+fn BlendingData.read_densities<B: OldBlocks>(mut d: BlendingData, facts: GenBlocks, blocks: B, i: u64, x: i32, z: i32, height: i32) {
+    let cells = (d.max_section - d.min_section) * 2
+    let at = i * cells.to_u64()
+    let y = d.max_section * 16
+    let above = ground_below(facts, blocks, x, mut y, z, 7)
+    let cell = cells - 2
+    while cell >= 0 {
+        let one = ground_below(facts, blocks, x, mut y, z, 1)
+        let seven = ground_below(facts, blocks, x, mut y, z, 7)
+        d.densities[at + cell.to_u64()] = (above + one + seven) / 15.0
+        above = seven
+        cell -= 1
+    }
+    let highest = (height >> 3) - (d.min_section * 2 + 1)
+    if highest >= 0 && highest < cells - 1 {
+        let inside = (height.to_f32() + 0.5) % 8.0 / 8.0
+        let up = (1.0 - inside) / inside
+        let most = (if up > 1.0 { up } else { 1.0 }) * 0.25
+        d.densities[at + highest.to_u64() + 1] = -up / most
+        d.densities[at + highest.to_u64()] = 1.0 / most
+    }
+}
+
+/// `read1` and `read7`: one more for each of the next `n` blocks down that is ground, and one less for
+/// each that isn't.
+fn ground_below<B: OldBlocks>(facts: GenBlocks, blocks: B, x: i32, mut y: i32, z: i32, n: i32) -> f32 {
+    let sum: f32 = 0.0
+    for _ in 0..n {
+        y -= 1
+        sum += if facts.is(OldBlocks.old_block(blocks, x, y, z), IS_GROUND) { 1.0 } else { -1.0 }
+    }
+    sum
+}
+
+/// Whether anything was worked out, `pack`: if not, no heights are saved.
+pub fn BlendingData.any(d: BlendingData) -> bool {
+    for h in d.heights { if h != NO_HEIGHT { return true } }
+    false
+}
+
+/// `getHeight` of a quarter block, counted in the chunk.
+fn BlendingData.height_at(d: BlendingData, x: i32, z: i32) -> f32 {
+    if x == 4 || z == 4 { return d.heights[outside_column(x, z)] }
+    if x != 0 && z != 0 { NO_HEIGHT } else { d.heights[inside_column(x, z)] }
+}
+
+/// `getDensity` of a cell, counted in the chunk but for its height.
+fn BlendingData.density_at(d: BlendingData, x: i32, y: i32, z: i32) -> f32 {
+    if y == d.min_section * 2 { return 0.1 }
+    let i = if x == 4 || z == 4 { outside_column(x, z) } else if x != 0 && z != 0 { return NO_HEIGHT } else { inside_column(x, z) }
+    let cells = (d.max_section - d.min_section) * 2
+    let at = y - (d.min_section * 2 + 1)
+    if !d.has[i] || at < 0 || at >= cells { return NO_HEIGHT }
+    d.densities[i * cells.to_u64() + at.to_u64()] * 0.1
+}
+
+/// The space an old chunk filled, from its middle: what the carving filter measures from.
+@derive(Copy)
+struct OldBox {
+    x: f64
+    z: f64
+    middle_y: f64
+    half: f64
+}
+
+struct NearOld {
+    x: i32
+    z: i32
+    data: BlendingData
+}
+
+/// The old chunks about a new one: vanilla's `Blender`.
+pub struct Blender {
+    /// Those within reach, in the order vanilla's hash table goes over them, which its sums follow.
+    near: Vec<NearOld>
+    /// Places in `near` of those whose densities reach the chunk, in the order of their own table.
+    dense: Vec<u32>
+    boxes: Vec<OldBox>
+    /// `OutputBuffer`: alpha and offset by quarter block, z outermost.
+    first_x: i32
+    first_z: i32
+    alphas: [f32; 25]
+    offsets: [f32; 25]
+}
+
+/// Where a chunk's old neighbours are found.
+pub trait OldChunks {
+    /// The heights an old chunk had, its lowest y and how many blocks, if there's an old chunk.
+    fn old_area(o: Self, x: i32, z: i32) -> Option<(i32, i32)>
+    /// What was worked out for an old chunk, if it blends.
+    fn old_data(o: Self, x: i32, z: i32) -> Option<view BlendingData>
+}
+
+/// `Blender.of` for the chunk at `x`, `z`, if there's anything old about it.
+pub fn Blender.of<O: OldChunks>(old: O, x: i32, z: i32) -> Option<Blender> {
+    let any = false
+    for dx in -BLEND_REACH..=BLEND_REACH {
+        for dz in -BLEND_REACH..=BLEND_REACH { any = any || OldChunks.old_area(old, x + dx, z + dz).is_some() }
+    }
+    if !any { return .None }
+    let heights: mccoll.OpenMap<i64, u8> = mccoll.OpenMap.new()
+    let densities: mccoll.OpenMap<i64, u8> = mccoll.OpenMap.new()
+    for dx in -BLEND_REACH..=BLEND_REACH {
+        for dz in -BLEND_REACH..=BLEND_REACH {
+            if dx * dx + dz * dz > (BLEND_REACH + 1) * (BLEND_REACH + 1) { continue }
+            if OldChunks.old_data(old, x + dx, z + dz).is_none() { continue }
+            let _ = heights.insert(chunk_key(x + dx, z + dz), 1)
+            if dx.abs() <= 1 && dz.abs() <= 1 { let _ = densities.insert(chunk_key(x + dx, z + dz), 1) }
+        }
+    }
+    let b = Blender { near: [], dense: [], boxes: [], first_x: x * 4, first_z: z * 4, alphas: [1.0; 25], offsets: [0.0; 25] }
+    if OldChunks.old_area(old, x, z) is .Some(a) { b.boxes.push(old_box(0, 0, a)) }
+    for i in 0..8 {
+        if OldChunks.old_area(old, x + SIDE_X[i], z + SIDE_Z[i]) is .Some(a) { b.boxes.push(old_box(SIDE_X[i], SIDE_Z[i], a)) }
+    }
+    if heights.is_empty() && b.boxes.len() == 0 { return .None }
+    let at = heights.cursor()
+    while heights.advance(mut at) {
+        let key = heights.keys[at.at]
+        let cx = key.to_u64().to_u32().to_i32()
+        let cz = (key.to_u64() >> 32).to_u32().to_i32()
+        if OldChunks.old_data(old, cx, cz) is .Some(d) { b.near.push(NearOld { x: cx, z: cz, data: d.to_owned() }) }
+    }
+    let next = densities.cursor()
+    while densities.advance(mut next) {
+        for i in 0..b.near.len() {
+            if chunk_key(b.near[i].x, b.near[i].z) == densities.keys[next.at] { b.dense.push(i.to_u32()) }
+        }
+    }
+    for i in 0..25 {
+        let made = b.alpha_and_offset(b.first_x + (i % 5).to_i32(), b.first_z + (i / 5).to_i32())
+        b.alphas[i] = made.0
+        b.offsets[i] = made.1
+    }
+    .Some(b)
+}
+
+/// `ChunkPos.pack`.
+fn chunk_key(x: i32, z: i32) -> i64 { (x.to_u32().to_u64() | z.to_u32().to_u64() << 32).to_i64() }
+
+fn old_box(dx: i32, dz: i32, area: (i32, i32)) -> OldBox {
+    let half = area.1.to_f64() / 2.0
+    OldBox { x: (dx * 16).to_f64() + 8.0, z: (dz * 16).to_f64() + 8.0, middle_y: area.0.to_f64() + half, half: half }
+}
+
+/// `Mth.length` of whole numbers, as vanilla rounds it.
+@inline(always)
+fn length_of(x: i32, y: i32, z: i32) -> f32 {
+    let a = x.to_f32()
+    let b = y.to_f32()
+    let c = z.to_f32()
+    (a * a + b * b + c * c).to_f64().sqrt().to_f32()
+}
+
+/// `heightToOffset`.
+fn height_to_offset(height: f64) -> f64 {
+    let y = height + 0.5
+    let m = (y % 8.0 + 8.0) % 8.0
+    (32.0 * (y - 128.0) - 3.0 * (y - 120.0) * m + 3.0 * m * m) / (128.0 * (32.0 - 3.0 * m))
+}
+
+fn held_between(v: f64, low: f64, high: f64) -> f64 { if v < low { low } else if v > high { high } else { v } }
+
+/// One chunk's own value for a cell, its height if `density` is off.
+fn Blender.value_in(b: Blender, chunk_x: i32, chunk_z: i32, x: i32, y: i32, z: i32, density: bool) -> f32 {
+    for i in 0..b.near.len() {
+        let n: view NearOld = b.near[i]
+        if n.x != chunk_x || n.z != chunk_z { continue }
+        return if density { n.data.density_at(x - chunk_x * 4, y, z - chunk_z * 4) } else { n.data.height_at(x - chunk_x * 4, z - chunk_z * 4) }
+    }
+    NO_HEIGHT
+}
+
+/// `getBlendingDataValue`: a cell on the edge of a chunk may be known to the chunk before it.
+fn Blender.known(b: Blender, x: i32, y: i32, z: i32, density: bool) -> f32 {
+    let cx = x >> 2
+    let cz = z >> 2
+    let v = b.value_in(cx, cz, x, y, z, density)
+    if v == NO_HEIGHT && x & 3 == 0 && z & 3 == 0 { v = b.value_in(cx - 1, cz - 1, x, y, z, density) }
+    if v == NO_HEIGHT && x & 3 == 0 { v = b.value_in(cx - 1, cz, x, y, z, density) }
+    if v == NO_HEIGHT && z & 3 == 0 { v = b.value_in(cx, cz - 1, x, y, z, density) }
+    v
+}
+
+/// `blendOffsetAndFactor` of a quarter block: how much of the noise's own offset stays, and the old one.
+fn Blender.alpha_and_offset(b: Blender, x: i32, z: i32) -> (f32, f32) {
+    let fixed = b.known(x, 0, z, false)
+    if fixed != NO_HEIGHT { return (0.0, height_to_offset(fixed.to_f64()).to_f32()) }
+    let total: f64 = 0.0
+    let sum: f64 = 0.0
+    let closest = f64.INFINITY
+    for n in b.near {
+        for i in 0..OLD_COLUMNS {
+            let h = n.data.heights[i]
+            if h == NO_HEIGHT { continue }
+            let c = old_column(i)
+            let far = length_of(x - (n.x * 4 + c.0), 0, z - (n.z * 4 + c.1)).to_f64()
+            if far > HEIGHT_CELLS.to_f64() { continue }
+            if far < closest { closest = far }
+            let weight = 1.0 / (far * far * far * far)
+            sum += h.to_f64() * weight
+            total += weight
+        }
+    }
+    if closest == f64.INFINITY { return (1.0, 0.0) }
+    let a = held_between(closest / (HEIGHT_CELLS + 1).to_f64(), 0.0, 1.0)
+    a = 3.0 * a * a - 2.0 * a * a * a
+    (a.to_f32(), height_to_offset(sum / total).to_f32())
+}
+
+/// `OutputBuffer`: its alpha and offset at a block, worked out anew outside the chunk.
+fn Blender.output(b: Blender, block_x: i32, block_z: i32) -> (f32, f32) {
+    let x = (block_x >> 2) - b.first_x
+    let z = (block_z >> 2) - b.first_z
+    if x >= 0 && z >= 0 && x < 5 && z < 5 { return (b.alphas[(z * 5 + x).to_u64()], b.offsets[(z * 5 + x).to_u64()]) }
+    b.alpha_and_offset(block_x >> 2, block_z >> 2)
+}
+
+/// `blendDensity`.
+fn Blender.density(b: Blender, block_x: i32, block_y: i32, block_z: i32, noise: f32) -> f32 {
+    let x = block_x >> 2
+    // Towards 0, as vanilla's division has it.
+    let y = block_y / 8
+    let z = block_z >> 2
+    let fixed = b.known(x, y, z, true)
+    if fixed != NO_HEIGHT { return fixed }
+    let total: f64 = 0.0
+    let sum: f64 = 0.0
+    let closest = f64.INFINITY
+    for k in b.dense {
+        let n: view NearOld = b.near[k.to_u64()]
+        let cells = (n.data.max_section - n.data.min_section) * 2
+        let low = n.data.min_section * 2 + 1
+        let from = std.num.max(0, y - 1 - low)
+        let end = std.num.min(cells, y + 1 - low)
+        for i in 0..OLD_COLUMNS {
+            if !n.data.has[i] { continue }
+            let c = old_column(i)
+            let dx = x - (n.x * 4 + c.0)
+            let dz = z - (n.z * 4 + c.1)
+            for at in from..end {
+                let far = length_of(dx, (y - at - low) * 2, dz).to_f64()
+                if far > 2.0 { continue }
+                if far < closest { closest = far }
+                let weight = 1.0 / (far * far * far * far)
+                sum += (n.data.densities[i * cells.to_u64() + at.to_u64()] * 0.1).to_f64() * weight
+                total += weight
+            }
+        }
+    }
+    if closest == f64.INFINITY { return noise }
+    let average = sum / total
+    (average + held_between(closest / 3.0, 0.0, 1.0) * (noise.to_f64() - average)).to_f32()
+}
+
+/// `getBiomeResolver`: old biomes near enough take the place of a chunk's quarter biomes. `quarts` go by
+/// y from `min_y`, then z, then x fastest.
+fn Blender.blend_biomes(b: Blender, shift: Stack, x: i32, z: i32, min_y: i32, mut quarts: [u16]) {
+    let layers = quarts.len() / 16
+    let closest: Vec<f32> = Vec.filled(layers, 0.0f32)
+    let found: Vec<u16> = Vec.filled(layers, 0u16)
+    for i in 0..16 {
+        let qx = x * 4 + (i & 3).to_i32()
+        let qz = z * 4 + (i >> 2).to_i32()
+        std.slice.fill(mut closest, f32.INFINITY)
+        for n in b.near {
+            let height = ((n.data.max_section - n.data.min_section) * 4).to_u64()
+            for k in 0..OLD_COLUMNS {
+                if !n.data.has[k] { continue }
+                let c = old_column(k)
+                let far = length_of(qx - (n.x * 4 + c.0), 0, qz - (n.z * 4 + c.1))
+                if far > HEIGHT_CELLS.to_f32() { continue }
+                for layer in 0..layers {
+                    let up = (min_y >> 2) + layer.to_i32() - n.data.min_section * 4
+                    if up < 0 || up.to_u64() >= height || far >= closest[layer] { continue }
+                    closest[layer] = far
+                    found[layer] = n.data.biomes[k * height + up.to_u64()]
+                }
+            }
+        }
+        let moved = shift.get(qx.to_f64(), 0.0, qz.to_f64()) * 12.0
+        for layer in 0..layers {
+            if closest[layer] == f32.INFINITY { continue }
+            let a = (closest[layer] + moved) / (HEIGHT_CELLS + 1).to_f32()
+            if !(a > 0.5) { quarts[layer * 16 + i] = found[layer] }
+        }
+    }
+}
+
+/// `getCarvingFilter`: only what is less than 4 blocks from an old chunk stays carved, if there's one
+/// beside this chunk or it is one itself.
+fn Blender.filter_carved(b: Blender, shift: Stack, mut m: CarvingMask) {
+    if b.boxes.len() == 0 || !m.any { return }
+    let left = false
+    for x in 0i32..16 {
+        for z in 0i32..16 {
+            for at in 0..m.height {
+                let y = at + m.min_y
+                if !m.is_carved(x, y, z) { continue }
+                if b.near_old(shift, x, y, z) { left = true } else { m.fill_in(x, y, z) }
+            }
+        }
+    }
+    m.any = left
+}
+
+fn Blender.near_old(b: Blender, shift: Stack, x: i32, y: i32, z: i32) -> bool {
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    let fz = z.to_f64()
+    let sx = fx + 0.5 + (shift.get(fx, fy, fz) * 4.0).to_f64()
+    let sy = fy + 0.5 + (shift.get(fy, fz, fx) * 4.0).to_f64()
+    let sz = fz + 0.5 + (shift.get(fz, fx, fy) * 4.0).to_f64()
+    for o in b.boxes {
+        let dx = beyond(sx - o.x, 8.0)
+        let dy = beyond(sy - o.middle_y, o.half)
+        let dz = beyond(sz - o.z, 8.0)
+        if (dx * dx + dy * dy + dz * dz).sqrt() < 4.0 { return true }
+    }
+    false
+}
+
+fn beyond(v: f64, half: f64) -> f64 { if v.abs() > half { v.abs() - half } else { 0.0 } }
+
+/// `Blender.SHIFT_NOISE`: the noise that also shifts climates, always of the same seed.
+fn blend_shift() -> Stack {
+    let r = AnyRandom.of(false, 42)
+    NormalNoise.new(NoiseParameters { base_amplitude: 0.9381732587751005, base_octave: -3, octave_count: 4, normalize: .Enabled, modifiers: [1.0, 1.0, 1.0, 0.0] }).create(mut r)
+}

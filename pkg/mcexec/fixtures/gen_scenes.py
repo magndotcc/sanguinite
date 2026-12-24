@@ -158,6 +158,7 @@ def compute():
     return f"compute {where} float {pick(FLOATS)} {pick(['', '', '10', '0.5', '-3', '1e20'])}".strip()
 GROUPS = {
  "world": [
+  lambda: f"{pick(['', '', '', 'execute as @a run ', 'return run '])}debug function {pick(FUNCS + ['a:deep', 'a:two', 'a:cond', 'a:one'])}", lambda: f"debug function {pick(['a:deep', 'a:cond', 'a:two', '#a:tag', 'a:macro'])}",
   lambda: f"place feature {pick(FEATURES)} {pick(['', bpos(), bpos(), '127 0 0', '900 0 0'])}".strip(), lambda: f"place jigsaw {pick(POOLS)} {pick(['a:start', 'bottom', 'minecraft:empty'])} {pick(['1', '7', '20', '21', '0'])} {pick(['', bpos()])}".strip(),
   lambda: f"place structure {pick(STRUCTURES)} {pick(['', bpos(), bpos(), '120 0 120', '900 0 0'])}".strip(), lambda: f"place structure {pick(STRUCTURES[:5])} {n(-120, 120)} 0 {n(-120, 120)}",
   lambda: f"place template {pick(['igloo/top', 'a:bad', 'minecraft:village/x', 'BAD'])} {pick(['', bpos(), '100 0 100', bpos() + ' ' + pick(TURNS), bpos() + ' ' + pick(TURNS) + ' ' + pick(MIRRORS), bpos() + ' 180 none ' + pick(['0.5', '1', '0', '1.5']), bpos() + ' none left_right 0.25 ' + pick(['77', '-5', '0']), bpos() + ' none front_back 1 5 strict', bpos() + ' none none 0.75 9 strict'])}".strip(),

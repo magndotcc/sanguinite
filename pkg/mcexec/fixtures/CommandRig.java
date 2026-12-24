@@ -106,6 +106,8 @@ public final class CommandRig {
         gear = false;
         Watch.known.clear();
         if (Files.isDirectory(files.resolve("datapacks"))) try (var all = Files.walk(files.resolve("datapacks"))) { for (Path p : all.sorted(Comparator.reverseOrder()).toList()) Files.delete(p); }
+        if (Files.isDirectory(files.resolve("debug"))) for (File f : files.resolve("debug").toFile().listFiles()) f.delete();
+        if (!Files.exists(files.resolve("none"))) Files.createFile(files.resolve("none"));
         Files.createDirectories(files.resolve("datapacks"));
         WorldRig.reset(this, seed);
         Watch.next = seed;
@@ -762,6 +764,8 @@ public final class CommandRig {
             WorldRig.repository.setSelected(packs);
             return java.util.concurrent.CompletableFuture.completedFuture(null);
         }
+        /** Every fifth time there can be no folder. */
+        @Override public Path getFile(String name) { return rig.files.resolve(WorldRig.traces % 5 == 0 ? "none/no" : name); }
         @Override public Path getWorldPath(net.minecraft.world.level.storage.LevelResource r) { return rig.files.resolve(r.id()); }
         @Override public boolean isTimeProfilerRunning() { return WorldRig.profiling; }
         @Override public void startTimeProfiler() { WorldRig.profiling = true; act("profiler.start", null); }

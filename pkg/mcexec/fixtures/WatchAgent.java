@@ -78,7 +78,7 @@ public final class WatchAgent implements ClassFileTransformer {
         "net/minecraft/world/level/block/entity/StructureBlockEntity", Set.of("createRandom"),
         "net/minecraft/world/level/chunk/ChunkGenerator", Set.of("findNearestMapStructure"),
         "net/minecraft/world/entity/ai/village/poi/PoiManager", Set.of("findClosestWithType"),
-        "net/minecraft/util/Util", Set.of("nonCriticalIoPool"));
+        "net/minecraft/util/Util", Set.of("nonCriticalIoPool", "getFilenameFormattedDateTime"));
     /** Flight Recorder can't be started: bmc has none. */
     static final String RECORDER = "net/minecraft/util/profiling/jfr/JfrProfiler";
     static byte[] stub(byte[] in, Set<String> names) {

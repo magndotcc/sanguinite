@@ -205,6 +205,21 @@ final class Hands {
         }
     }
 
+    static void wearing() {
+        String[] things = {"iron_helmet", "diamond_chestplate[enchantments={binding_curse:1}]", "golden_leggings[damage=3]", "leather_boots", "elytra", "carved_pumpkin*3", "skeleton_skull*2", "turtle_helmet", "stick[equippable={slot:head}]*2", "stick[equippable={slot:offhand,equip_sound:\"minecraft:entity.cat.purr\"}]*3", "stick[equippable={slot:mainhand}]", "stone[equippable={slot:body}]", "stone[equippable={slot:saddle,swappable:false}]", "stick[equippable={slot:feet,allowed_entities:\"minecraft:cow\"}]", "stick[equippable={slot:legs,allowed_entities:[\"minecraft:player\",\"minecraft:pig\"]}]", "white_carpet", "saddle", "wolf_armor"};
+        String[] worn = {"", "chainmail_helmet[enchantments={protection:1}]", "iron_helmet[enchantments={binding_curse:1}]", "same"};
+        for (GameType mode : MODES) for (String thing : things) for (String on : worn) for (InteractionHand h : new InteractionHand[] {MAIN, OFF}) for (int full = 0; full < 2; full++) {
+            ServerPlayer p = one("wear " + thing.replace(" ", "") + "/" + on + "/" + h + "/" + full, mode, h == MAIN ? thing : "", h == OFF ? thing : "");
+            String over = on.equals("same") ? thing : on;
+            if (!over.isEmpty()) for (int c = 36; c < 40; c++) Play.give(p, c, "minecraft:" + over);
+            if (full == 1) for (int c = 0; c < 36; c++) if (c > 0 || h == OFF) Play.give(p, c, "minecraft:dirt*64");
+            Play.settle(p);
+            if (full == 1 || h == OFF) { RigLevel.put(Entity.class, "firstTick", p, false); Play.out.println("set " + p.getId() + " lived"); }
+            Play.use(p, h);
+            Play.use(p, h);
+        }
+    }
+
     static void sticks() {
         for (GameType mode : MODES) for (InteractionHand h : new InteractionHand[] {MAIN, OFF}) for (String stick : new String[] {"carrot_on_a_stick", "warped_fungus_on_a_stick", "carrot_on_a_stick[damage=20,custom_name=x]", "warped_fungus_on_a_stick[damage=99,enchantments={unbreaking:3}]", "carrot_on_a_stick[unbreakable={},damage=24]"}) for (String mount : new String[] {"", "pig", "strider", "cow"}) for (boolean saddled : new boolean[] {true, false}) {
             ServerPlayer p = one(stick + "/" + h + "/" + mount + "/" + saddled, mode, h == MAIN ? stick : "", h == OFF ? stick : "");

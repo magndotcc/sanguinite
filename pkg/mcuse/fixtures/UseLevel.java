@@ -192,6 +192,7 @@ public class UseLevel extends RigLevel {
 
     // A new block acts at once, as `LevelChunk.setBlockState` lets it: lava beside water turns to stone.
     @Override public boolean setBlock(BlockPos p, net.minecraft.world.level.block.state.BlockState state, int flags, int limit) {
+        if (isOutsideBuildHeight(p)) return false;
         var old = getBlockState(p);
         if (!super.setBlock(p, state, flags, limit)) return false;
         if ((flags & 512) == 0) state.onPlace(this, p.immutable(), old, false);

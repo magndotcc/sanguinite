@@ -62,11 +62,13 @@ hosts=$HOME/.cache/bmc-ws/hosts
 use_host() { # NAME ADDRESS USER ALIAS KIND: sets host, addr, ssh_cmd, kind
   host=$1; kind=$5; addr=$2
   if [ "$2" = "@$1" ]; then addr=$(tailscale ip -4 "$1" 2>/dev/null | head -1); [ -n "$addr" ] || return 1; fi
-  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=4 -o HostKeyAlias=$4 -o ControlMaster=no -o ControlPersist=300 -o ControlPath=$HOME/.cache/bmc-ws/.ssh-%C"
+  ssh_cmd="ssh -o LogLevel=QUIET -o BatchMode=yes -o ConnectTimeout=4 -o HostKeyAlias=$4 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ControlPath=none"
   case "$kind $4" in
     "vm vm-"*) ssh_cmd="$ssh_cmd -i $HOME/.config/vm/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/vm/known_hosts";;
     vm*) ssh_cmd="$ssh_cmd -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes";;
   esac
+  # Every command has a connection of its own: a shared one kept hanging and stopped everybody (24 Dec).
+  copy_cmd=$ssh_cmd
   addr="$3@$addr"
 }
 pick_host() {
@@ -83,9 +85,9 @@ pick_host() {
     down=$HOME/.cache/bmc-ws/.down-$h_name
     [ "${BMC_HOST:-auto}" = "$h_name" ] || [ -z "$(find "$down" -mmin -2 2>/dev/null)" ] || continue
     if ! use_host "$h_name" "$h_addr" "$h_user" "$h_alias" "$h_kind" ||
-       ! timeout 8 ${ssh_cmd/ControlMaster=no/ControlMaster=auto} -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' > "$ws/.busy" 2>/dev/null; then touch "$down"; continue; fi
-    # Only this command opens the shared connection, which stays in the background with whatever output it was
-    # given: a file and /dev/null, never the pipe of whoever runs this script, who would wait for it to close.
+       ! timeout 8 $ssh_cmd -n "$addr" 'echo $(cut -d" " -f1 /proc/loadavg) $(nproc) $(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo) $(df -Pm $HOME/.cache | awk "END{print \$4+0}")' > "$ws/.busy" 2>/dev/null; then
+      touch "$down"; continue
+    fi
     busy=$(cat "$ws/.busy")
     score=$(echo "$busy" | awk -v w="$([ "$h_name" = "$last" ] && echo 30 || echo 0)" '{ printf "%d", 100 * $1 / $2 - w + r + ($3 < 4000 ? 1000 : 0) + ($4 < 1500 ? 2000 : 0) }' r="$((RANDOM % 25))")
     if [ "$score" -lt "$best_score" ]; then best_score=$score; best="$h_name $h_addr $h_user $h_alias $h_kind"; fi
@@ -97,9 +99,10 @@ remote() {
   [ "${BMC_HOST:-auto}" != local ] || return 1
   pick_host || return 1
   skip=""; [ "$kind" != vm ] || skip="-z --exclude features.jsonl"
-  $ssh_cmd -n "$addr" "mkdir -p '$ws' '$HOME/.cache/bmc-ref/fixtures'; touch '$ws/.used'" 2>/dev/null || return 1
+  prepare="mkdir -p '$ws' '$HOME/.cache/bmc-ref/fixtures' && touch '$ws/.used' || exit 1"
   # The rented machines have small disks: old build caches go when under 4 GB are left.
-  rsync -a --delete --exclude .blood --exclude .host --exclude .busy --exclude .tmp --exclude .used -e "$ssh_cmd" "$ws/" "$addr:$ws/" || return 1
+  # Few connections: each costs a second or two to open.
+  rsync -az --delete --exclude .blood --exclude .host --exclude .busy --exclude .tmp --exclude .used -e "$copy_cmd" "$ws/" "$addr:$ws/" || return 1
   # Test data: recorded answers and fixtures live at the same paths on every machine.
   # Of the fixtures only this package's, its dependencies' and those its source names are sent.
   fix=""
@@ -109,27 +112,28 @@ remote() {
   done
   # The way to the rented machines is slow. When much is missing there, send it in the background, one
   # upload at a time and not at full speed, and test here meanwhile.
-  if [ "$kind" = vm ]; then
+  if [ "$kind" = vm ] && [[ "$ssh_cmd" = *HostKeyAlias=vm-* ]]; then
     miss=0
     for d in $fix ${BMC_GOLDENS:-}; do
       [ -d "$d" ] || continue
-      n=$(timeout 20 rsync -an --stats --exclude features.jsonl -e "$ssh_cmd" "$d/" "$addr:$d/" 2>/dev/null | sed -n 's/^Total transferred file size: \([0-9,]*\).*/\1/p' | tr -d ,)
+      n=$(timeout 20 rsync -an --stats --exclude features.jsonl -e "$copy_cmd" "$d/" "$addr:$d/" 2>/dev/null | sed -n 's/^Total transferred file size: \([0-9,]*\).*/\1/p' | tr -d ,)
       miss=$((miss + ${n:-99999999}))
     done
     # Only on the small machines (vm-*): on test-big the data is sent at once, before the test.
-    if [ $miss -gt 8000000 ] && [[ "$ssh_cmd" = *HostKeyAlias=vm-* ]]; then
+    if [ $miss -gt 8000000 ]; then
       ( flock -n 9 || exit 0
         for d in $fix ${BMC_GOLDENS:-}; do
-          [ ! -d "$d" ] || { $ssh_cmd -n "$addr" "mkdir -p '$d'"; timeout 1500 rsync -az --partial --bwlimit=1500 --exclude features.jsonl -e "$ssh_cmd" "$d/" "$addr:$d/"; }
+          [ ! -d "$d" ] || { $ssh_cmd -n "$addr" "mkdir -p '$d'"; timeout 1500 rsync -az --partial --bwlimit=1500 --exclude features.jsonl -e "$copy_cmd" "$d/" "$addr:$d/"; }
         done ) 9> "$HOME/.cache/bmc-ws/.upload-$host" > /dev/null 2>&1 < /dev/null &
       return 1
     fi
   fi
   own_fixtures=$BMC_FIXTURES; [ "${own_fixtures%/}" != "$all_fixtures" ] || own_fixtures=""
+  data=()
   for d in $fix ${BMC_GOLDENS:-} $own_fixtures ${MCCOMMAND_CONFORMANCE_DIR:-}; do
-    [ -d "$d" ] || continue
-    $ssh_cmd -n "$addr" "mkdir -p '$d'" && rsync -a $skip -e "$ssh_cmd" "$d/" "$addr:$d/" || return 1
+    [ ! -d "$d" ] || data+=("$(realpath -s "$d")/")
   done
+  [ ${#data[@]} = 0 ] || rsync -aR --no-implied-dirs $skip -e "$copy_cmd" "${data[@]}" "$addr:/" || return 1
   echo "$host" > "$ws/.host"
 }
 if remote; then

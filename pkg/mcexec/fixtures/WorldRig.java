@@ -26,6 +26,7 @@ public final class WorldRig {
     static Holder<?> building;
     static BoundingBox box;
     static boolean pieces;
+    static int traces;
 
     static int near(int n) { return draw.nextInt(2 * n + 1) - n; }
     static String name(Holder<?> h) { return h.unwrapKey().map(k -> k.identifier().toString()).orElse("-"); }
@@ -60,6 +61,7 @@ public final class WorldRig {
                 pieces = true;
                 return null;
             case "start": return false;
+            case "getFilenameFormattedDateTime": return "DATE" + traces++;
             case "createClimateSampler": return null;
             case "nonCriticalIoPool": return Watch.atOnce();
             case "createRandom": seed = (long) a[0]; return net.minecraft.util.RandomSource.create(1);
@@ -131,6 +133,7 @@ public final class WorldRig {
         disabled = new ArrayList<>();
         repository = new PackRepository(put -> packs.forEach(put));
         profiling = metrics = false;
+        traces = 0;
     }
     static void state(java.util.function.BiConsumer<String, String> put) {
         if (!open) return;
@@ -144,6 +147,11 @@ public final class WorldRig {
         if (made != null) for (var f : made) {
             try { put.accept("m\t" + Watch.esc(f.getName()), new java.io.File(f, "data").isDirectory() + "\t" + Watch.esc(java.nio.file.Files.readString(f.toPath().resolve("pack.mcmeta")))); }
             catch (java.io.IOException e) { put.accept("m\t" + Watch.esc(f.getName()), "-"); }
+        }
+        var traced = rig.files.resolve("debug").toFile().listFiles();
+        if (traced != null) for (var f : traced) {
+            try { if (f.length() > 0) put.accept("t\t" + f.getName(), Watch.esc(java.nio.file.Files.readString(f.toPath()))); }
+            catch (java.io.IOException e) { throw new IllegalStateException(e); }
         }
         for (var e : rig.all) if (e instanceof net.minecraft.world.entity.Avatar a)
             put.accept("f\t" + Watch.who(e), Watch.nbt(net.minecraft.world.item.component.ResolvableProfile.CODEC.encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, a.getProfile()).getOrThrow()));

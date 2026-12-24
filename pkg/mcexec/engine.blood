@@ -33,6 +33,9 @@ enum Task {
     Isolated(u32, Source, u32)
     /// Nothing was returned.
     Fall
+    /// A function for `debug function`, and the message that ends it.
+    Traced(u32, Source)
+    Tell(Source)
 }
 
 /// `ChainModifiers`.
@@ -91,12 +94,15 @@ pub struct Engine {
     running: bool
     /// What to say of the exception that ended the run.
     broken: Option<mctext.Component>
+    /// Whether `debug function` writes down what happens, and what it says in the end.
+    traced: Option<Traced>
+    told: Option<mctext.Component>
 }
 
 pub fn Engine.new() -> Engine {
     Engine {
         queue: [], fresh: [], lists: [], idle: [], callbacks: [], held: [], totals: [], asked: [],
-        quota: 0, fork_limit: 0, overflow: false, running: false, broken: .None,
+        quota: 0, fork_limit: 0, overflow: false, running: false, broken: .None, traced: .None, told: .None,
     }
 }
 
@@ -191,6 +197,11 @@ fn Engine.run<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p:
         if g.overflow || g.broken is .Some(_) { break }
         g.move_fresh()
     }
+    if g.traced is .Some(_) {
+        g.traced = .None
+        World.close_trace(mut w)
+    }
+    g.told = .None
     g.running = false
     g.queue.clear()
     g.fresh.clear()
@@ -216,6 +227,10 @@ priv fn Engine.move_fresh(mut g: Engine) {
 priv fn Engine.step<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, e: Entry) {
     match e.task {
         .Start(chain, src) => {
+            if g.traced is .Some(_) {
+                let text = p.chains[chain].input.clone()
+                World.trace(mut w, .Command(e.frame.depth, text))
+            }
             // Most commands have one stage, and one source.
             if p.chains[chain].stages.len() == 1 {
                 g.last_stage(mut st, mut w, mut p, e.frame, chain, src, 0)
@@ -230,7 +245,7 @@ priv fn Engine.step<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, 
             g.idle.push(first)
             g.go(mut st, mut w, mut p, e.frame, chain, stage, list, src, flags)
         },
-        .Run(chain, src, flags) => g.execute(mut st, mut w, p, chain, src, flags),
+        .Run(chain, src, flags) => g.execute(mut st, mut w, p, e.frame.depth, chain, src, flags),
         .RunMany(chain, list, at, flags) => {
             let src = g.lists[list][at]
             if at.to_u64() + 1 < g.lists[list].len() {
@@ -241,7 +256,17 @@ priv fn Engine.step<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, 
                 g.idle.push(list)
             }
         },
+        .Traced(f, src) => {
+            let id = p.functions[f].id.clone()
+            World.trace(mut w, .Begin(id))
+            g.step(mut st, mut w, mut p, Entry { frame: e.frame, task: .Call(f, src, 0, false) })
+        },
+        .Tell(src) => if g.told is .Some(what) { succeed(mut w, st.scores, src, what.clone(), true) },
         .Call(f, src, result, parent) => {
+            if g.traced is .Some(_) {
+                let line = TraceLine.Call(e.frame.depth, p.functions[f].id.clone(), p.functions[f].lines.len())
+                World.trace(mut w, line)
+            }
             g.quota -= 1
             let depth = e.frame.depth + 1
             let frame = CallFrame { depth: depth, result: result, discard: if parent { e.frame.discard } else { depth } }
@@ -306,15 +331,16 @@ priv fn Engine.go<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mu
                 failure = .Some(move why)
             }
             if move failure is .Some(why) {
+                g.failed(mut w, src, why.message, how)
                 if how & FORKED == 0 {
-                    tell_failure(mut w, src, move why.message)
                     g.idle.push(sources)
                     g.idle.push(next)
                     return
                 }
             }
             if g.lists[next].len() >= g.fork_limit {
-                if how & FORKED == 0 { tell_failure(mut w, original, tr("command.forkLimit", [arg_int(g.fork_limit.to_i32())])) }
+                let limit = tr("command.forkLimit", [arg_int(g.fork_limit.to_i32())])
+                g.failed(mut w, original, limit, how)
                 g.idle.push(sources)
                 g.idle.push(next)
                 return
@@ -330,8 +356,7 @@ priv fn Engine.go<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mu
         g.idle.push(sources)
         return
     }
-    let op = p.chains[chain].stages[last].op
-    if op == .Function || op == .Return {
+    if g.is_special(p, chain) {
         for i in 0..n { g.special(mut st, mut w, mut p, frame, chain, g.lists[sources][i], how) }
         g.idle.push(sources)
         return
@@ -349,10 +374,16 @@ priv fn Engine.go<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mu
     }
 }
 
+/// Whether the last stage works on the queue itself.
+priv fn Engine.is_special(g: Engine, p: Programs, chain: u32) -> bool {
+    let last = p.chains[chain].stages.len() - 1
+    let op = p.chains[chain].stages[last].op
+    op == .Function || op == .Return || (op == .Debug && p.chains[chain].stages[last].path == "function")
+}
+
 /// The last stage of a command with nothing before it.
 priv fn Engine.last_stage<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, mut p: Programs, frame: CallFrame, chain: u32, src: Source, flags: u8) {
-    let op = p.chains[chain].stages[0].op
-    if op == .Function || op == .Return { g.special(mut st, mut w, mut p, frame, chain, src, flags) } else { g.push(frame, .Run(chain, src, flags)) }
+    if g.is_special(p, chain) { g.special(mut st, mut w, mut p, frame, chain, src, flags) } else { g.push(frame, .Run(chain, src, flags)) }
 }
 
 /// Commands that work on the queue itself, `CustomCommandExecutor`.
@@ -360,7 +391,14 @@ priv fn Engine.special<W: World + Reading>(mut g: Engine, mut st: State, mut w: 
     let last = p.chains[chain].stages.len() - 1
     if p.chains[chain].stages[last].op == .Function {
         if (try g.call_functions(mut st, mut w, mut p, frame, chain, src, flags)) is .Err(why) {
-            if flags & FORKED == 0 { tell_failure(mut w, src, why.message.clone()) }
+            g.failed(mut w, src, why.message, flags)
+            g.answer(mut st, mut w, p, src.callback, false, 0)
+        }
+        return
+    }
+    if p.chains[chain].stages[last].op == .Debug {
+        if (try g.trace_functions(mut w, mut p, frame, chain, src, flags)) is .Err(why) {
+            g.failed(mut w, src, why.message, flags)
             g.answer(mut st, mut w, p, src.callback, false, 0)
         }
         return
@@ -373,7 +411,7 @@ priv fn Engine.special<W: World + Reading>(mut g: Engine, mut st: State, mut w: 
 }
 
 /// `ExecuteCommand`: runs a command for one source.
-priv fn Engine.execute<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, p: Programs, chain: u32, src: Source, flags: u8) {
+priv fn Engine.execute<W: World + Reading>(mut g: Engine, mut st: State, mut w: W, p: Programs, depth: u32, chain: u32, src: Source, flags: u8) {
     g.quota -= 1
     let last = p.chains[chain].stages.len() - 1
     let op = p.chains[chain].stages[last].op
@@ -383,6 +421,10 @@ priv fn Engine.execute<W: World + Reading>(mut g: Engine, mut st: State, mut w: 
         .Ok(result) => {
             g.answer(mut st, mut w, p, src.callback, true, result)
             st.scores.send_out(mut w)
+            if g.traced is .Some(_) {
+                let text = p.chains[chain].input.clone()
+                World.trace(mut w, .Return(depth, text, result))
+            }
         },
         .Err(why) => {
             if why.thrown {
@@ -391,7 +433,7 @@ priv fn Engine.execute<W: World + Reading>(mut g: Engine, mut st: State, mut w: 
             }
             g.answer(mut st, mut w, p, src.callback, false, 0)
             st.scores.send_out(mut w)
-            if flags & FORKED == 0 { tell_failure(mut w, src, why.message.clone()) }
+            g.failed(mut w, src, why.message, flags)
         },
     }
     World.settle(mut w, mut st.scores)

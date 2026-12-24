@@ -130,7 +130,7 @@ def client():
     nat = f"{D}/natives"
     for d in ("java", "jna", "lwjgl", "netty"):
         os.makedirs(f"{nat}/{d}", exist_ok=True)
-    cmd = ["nice", f"{MC}/java/bin/java", os.environ.get("CLIENT_HEAP", "-Xmx1500m"), "-Xms256m", "-XX:+UseSerialGC", "-XX:+UseCompactObjectHeaders", "-XX:StackShadowPages=32",
+    cmd = ["nice", f"{MC}/java/bin/java", os.environ.get("CLIENT_HEAP", "-Xmx1500m"), "-Xms256m", "-XX:+UseCompactObjectHeaders", "-XX:StackShadowPages=32",
            "--enable-native-access=ALL-UNNAMED", "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
            f"-Djava.library.path={nat}/java", f"-Djna.tmpdir={nat}/jna", f"-Dorg.lwjgl.system.SharedLibraryExtractPath={nat}/lwjgl",
            f"-Dio.netty.native.workdir={nat}/netty", "-Dminecraft.launcher.brand=script", "-Dminecraft.launcher.version=1",

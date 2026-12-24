@@ -434,7 +434,30 @@ def slay():
     for name, part, reach, shot in (("bow from ahead", "head", 4, "d4-bow-head"), ("bow from the side", "body", 4, "d5-bow-body")):
         lands()
         t.con(f"data merge entity {DRAGON} {{DragonPhase:10}}", 0.1)  # hovers from where it sits; arrows bounce off a sitting one
-        strike(name, part, True, reach, shot, 4)
+        strike(name, part, True, reach, shot, 8)  # it flies on, so some miss
+    back()
+
+
+def darts():
+    """After `slay`, with the dragon alive: arrows from the console, beginning where the dragon is in that very tick, from four sides and above."""
+    hands.items()
+    t.con(f"gamemode creative {t.N}", 0.05)
+    mark = t.poll()
+    t.con(f"{IN_END} run tp {t.N} 8.5 75 0.5", 0.05)
+    t.wait(mark, "respawn", 8)
+    time.sleep(4)
+    # only what a player has shot hurts it
+    owner = "[I;" + ",".join(re.findall(r"-?\d+", t.con(f"data get entity {t.N} UUID", 0.1).split("[I;")[-1].split("]")[0])) + "]"
+    for name, x, y, z in (("the west", -8, 1.5, 0), ("the east", 8, 1.5, 0), ("the north", 0, 1.5, -8), ("the south", 0, 1.5, 8), ("above", 0, 8, 0)):
+        lands()
+        t.con(f"data merge entity {DRAGON} {{DragonPhase:10}}", 0.6)  # it does not heed arrows while it sits
+        a = beast()
+        way = [-v / 1.6 for v in (x, 0 if x or z else y, z)]
+        t.con(f"execute at {DRAGON} run summon arrow ~{x} ~{y} ~{z} {{Motion:[{way[0]}d,{way[1]}d,{way[2]}d],damage:1d,Owner:{owner}}}", 1)
+        b = beast()
+        # so fast that the dragon, at up to a block a tick, cannot fly out of its way
+        t.check(f"an arrow from {name} hurts it", b["hp"] < a["hp"], f"{a} then {b}")
+        print(f"        {a['hp']:.2f} -> {b['hp']:.2f}, phase {b['phase']}", flush=True)
     back()
 
 

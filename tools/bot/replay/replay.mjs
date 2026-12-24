@@ -472,14 +472,17 @@ class Play {
 
   async blocks () {
     if (this.over) { for (const _ of this.scene.blocks) this.skip(this.over); return }
+    for (const _ of this.scene.blocks.slice(200)) this.skip('more than 200 changed blocks in one scene')
     for (const [at, state] of this.scene.blocks.slice(0, 200)) {
       const [d, x, y, z] = at.split(' ')
       const said = await this.rcon.ask(`execute in ${DIMS[d]} if block ${x} ${y} ${z} ${state}`)
       if (/Test passed/.test(said)) this.right++
       else if (/not loaded/.test(said)) this.skip('the place is not loaded here')
+      else if (/leaf_litter/.test(state) && await this.passes(d, x, y, z, 'air') && await this.passes(d, x, y - 1, z, 'air')) this.skip('leaf litter over nothing: it breaks when a block beside it changes, but the world of the recording tells no neighbours')
       else this.wrong.push({ at: this.scene.runs.length, who: 'the world', text: `block at ${at}`, bad: [{ who: 'the world', want: state, got: said }] })
     }
   }
+  async passes (d, x, y, z, block) { return /Test passed/.test(await this.rcon.ask(`execute in ${DIMS[d]} if block ${x} ${y} ${z} ${block}`)) }
   async end () { for (const b of this.bots ?? []) b.close(); this.rcon?.s.destroy(); return this.server ? this.server.stop() : { code: 0 } }
 }
 /// Chat types by their number in the registry, which goes by name.

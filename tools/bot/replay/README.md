@@ -32,6 +32,8 @@ and the random iron weapon of a zombie. Of attributes only the order is not comp
 The setup differs from an ordinary server's in three things: `spawn_mobs` is off except in scenes about that rule, since the recording's
 world was made without generation; the players' waypoint range starts at 0, as in the recording; and it rains where a player
 mounts a zombie, or the sun would burn it.
+The recording's world tells no block that its neighbour changed and lets no player tick. So leaf litter hangs in the air there, and
+spectators don't turn with whom they watch: both are named as not compared.
 A scene also counts as broken off when the server wrote a crash report or lost a player's connection.
 A player who is hurt by the world itself is healed between two commands, and their health is not compared after that. `unlike.mjs` names every command that is not
 compared, with its reason; the run prints how many there were.

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Black-box tests of the flat world: node pkg/bmc/testing/world.mjs [name...]
 import assert from 'assert/strict'
+import crypto from 'crypto'
 import fs from 'fs'
 import { Bot } from '../../../tools/bot/bot.mjs'
 import * as P from '../../../tools/bot/lib/packets.mjs'
@@ -14,6 +15,11 @@ async function join (port, name, viewDistance = 10) {
   bots.push(b)
   await b.login()
   return b
+}
+/** Waits until a player has their chunks and the server has given back what making them took. */
+async function rested (s, b) {
+  let n = -1; while (n !== b.chunks.length || !n) { n = b.chunks.length; await sleep(1000) }
+  await sleep(14000)
 }
 const names = b => b.packets.filter(p => p.state === 'play').map(p => p.name)
 const at = c => [c.payload.readInt32BE(0), c.payload.readInt32BE(4)]
@@ -170,18 +176,50 @@ const tests = {
     assert.equal((await s.stop()).code, 0)
   },
   async deaf_player_is_dropped (s) {
-    // One player stops reading while another makes the server send to both.
-    const deaf = await join(s.port, 'Deaf', 32)
-    ;(deaf.conn.socket).pause()
-    const other = await join(s.port, 'Busy', 32)
-    const from = s.rssKb()
-    const y = other.lastPosition.y
-    let i = 0
-    const end = Date.now() + 5000
-    while (Date.now() < end) { await other.moveTo(0.5 + (i++ % 2), y, 0.5, { yaw: i * 7 % 360 }); await sleep(20) }
-    assert.equal(other.closed, false)
-    assert.ok(s.rssKb() - from < 60000, `memory grew ${s.rssKb() - from} kB`)
-    deaf.close(); other.close()
+    // A player who stops reading costs at most what one who reads costs, and the backlog at which the server drops them.
+    // `Busy` lets the world come to rest first: making chunks takes memory of its own (`few_new_chunks_take_little_memory`).
+    const cost = async (s, deaf) => {
+      // Both appear at the same place, so that the second one needs no new chunk.
+      s.type('gamerule respawn_radius 0'); await sleep(100)
+      const busy = await join(s.port, 'Busy', 32); await rested(s, busy)
+      const from = s.rssKb()
+      const late = await join(s.port, 'Late', 32)
+      for (const b of [busy, late]) { b.record = false; b.packets.push = () => 0 } // Half a gigabyte of text otherwise.
+      if (deaf) late.conn.socket.pause()
+      // Many mobs around, and then far more text than may wait for anybody.
+      for (let i = 0; i < 200; i++) s.type(`summon pig ${Math.floor(busy.lastPosition.x) + i % 20 - 10} -60 ${Math.floor(busy.lastPosition.z) + Math.floor(i / 20) - 5}`)
+      await sleep(3000)
+      for (let k = 0; k < 24; k++) s.type(`data modify storage t:t l append value "${crypto.randomBytes(1500).toString('base64')}"`)
+      let most = 0; const before = s.rssKb() - from
+      const watch = setInterval(() => { most = Math.max(most, s.rssKb() - from) }, 10)
+      for (let k = 0; k < 1000; k++) { s.type('tellraw @a {"storage":"t:t","nbt":"l[]"}'); if (k % 5 === 4) await sleep(50) }
+      const gone = () => /Late left the game/.test(s.log)
+      if (deaf) await until(gone, 9000, 'the deaf player to be dropped')
+      s.type('say that was all'); await until(() => s.log.includes('that was all'), 9000, 'the end of the commands')
+      await sleep(300); clearInterval(watch)
+      assert.equal(gone(), deaf); assert.equal(busy.closed, false)
+      busy.close(); late.close()
+      console.log(`${deaf ? 'deaf' : 'reads'}: ${before} kB before the text, at most ${most}, ${s.rssKb() - from} at the end`)
+      return most
+    }
+    const other = await new Server('world-reader').start()
+    const [deaf, reads] = await Promise.all([cost(s, true), cost(other, false)])
+    await other.stop()
+    // `MAX_OUTBOUND_BACKLOG` is 16 MB; up to 4 more are on their way between the threads or in the texts that still came. Without it: all 36.
+    assert.ok(deaf <= reads + 16384 + 4096, `a deaf player cost ${deaf} kB, one who reads ${reads} kB`)
+  },
+
+  async few_new_chunks_take_little_memory (s) {
+    // One step into the next chunk, once the world is at rest.
+    const b = await join(s.port, 'Walker', 32); await rested(s, b)
+    const [from, had] = [s.rssKb(), b.chunks.length]
+    let most = 0
+    const { x, y, z } = b.lastPosition, end = Date.now() + 3000
+    for (let i = 0; Date.now() < end; i++) { await b.moveTo(x + Math.min(i, 16), y, z, { yaw: 0 }); await sleep(20); most = Math.max(most, s.rssKb() - from) }
+    const came = b.chunks.length - had
+    assert.ok(came > 0, 'no new chunk'); b.close()
+    console.log(`${came} new chunks took ${most} kB`)
+    assert.ok(most < 60000, `memory grew ${most} kB for ${came} chunks`)
   }
 }
 

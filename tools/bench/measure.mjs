@@ -287,6 +287,7 @@ async function measureChunks (name, run) { // one player with the widest view, i
 async function measureWalk (name, run) {
   const n = +opt.walkers; const s = new Server(name); await s.start({ flat: false }); await sleep(3000)
   const w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); await w.settled(400, 60000)
+  s.say('gamerule locator_bar false') // with many players it takes most of a tick and hides what is measured here
   s.say('gamemode creative @a'); s.say('execute as @a at @s run tp @s ~ 220 ~'); await sleep(2000)
   await w.ask({ do: 'mode', mode: 'spread' }); await sleep(5000)
   await w.ask({ do: 'mark' }); const pids = s.pids(); const c0 = cpuMs(pids); const t0 = performance.now(); const mark = s.log.length
@@ -295,8 +296,31 @@ async function measureWalk (name, run) {
   const r = await w.ask({ do: 'look' }); const said = s.log.slice(mark); const alive = r.bots.filter(b => b.joined && !b.closed)
   const all = k => [...said.matchAll(k)].map(x => +x[1])
   const p99 = all(/P99: ([\d.]+) ?ms/g); const chunks = alive.reduce((a, b) => a + b.during.chunks, 0)
-  put({ what: 'walk', name, run, bots: n, ...problems(r.bots), seconds: secs, tickMs: median(all(/verage time per tick: ([\d.]+) ?ms/g)), tickP99: median(p99), worstP99: Math.max(...p99), p99, tps: median(alive.map(b => b.tps).filter(x => x)), chunksPerSecond: chunks / secs, cpuPercent: cpu / secs / 10, corrections: alive.reduce((a, b) => a + b.during.corrections, 0), peakMb: memory(pids).peak, botLagP99: r.lag })
+  put({ what: 'walk', name, run, bots: n, locatorBar: false, ...problems(r.bots), seconds: secs, tickMs: median(all(/verage time per tick: ([\d.]+) ?ms/g)), tickP99: median(p99), worstP99: Math.max(...p99), p99, tps: median(alive.map(b => b.tps).filter(x => x)), chunksPerSecond: chunks / secs, cpuPercent: cpu / secs / 10, corrections: alive.reduce((a, b) => a + b.during.corrections, 0), peakMb: memory(pids).peak, botLagP99: r.lag })
   await w.ask({ do: 'close' }); await s.stop()
+}
+// Players among mobs that fight, think and breed, in normal terrain and in the nether, with saving meanwhile; then the same world
+// again from the disk. It is there for tools/size/profile, which needs to see all of this run: --only life. bmc only.
+async function measureLife (name, run) {
+  if (name !== 'bmc') return
+  const n = 12; const s = new Server(name); await s.start({ flat: false }); await sleep(1000)
+  let w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); await w.settled(400, 60000)
+  const mark = s.log.length
+  for (const l of ['difficulty normal', 'time set 18000', 'effect give @a resistance 1000 4', 'gamerule spawn_mobs true']) s.say(l)
+  const around = (mob, x, z, more = '') => s.say(`execute at @a run summon ${mob} ~${x} ~1 ~${z} ${more}`)
+  for (let i = 0; i < 3; i++) {
+    for (const m of ['zombie', 'skeleton', 'spider', 'creeper', 'piglin{IsImmuneToZombification:1b}', 'pillager']) { const [id, tag] = m.split(/(?=\{)/); around(id, 4 + i, -4 + i, tag) }
+    for (const m of ['villager', 'villager', 'iron_golem', 'cow', 'wolf', 'axolotl', 'item', 'hoglin']) if (m !== 'item') around(m, -4 - i, 4 + i)
+  }
+  await w.ask({ do: 'mode', mode: 'spread' }); await sleep(8000); s.say('save-all'); await sleep(2000)
+  s.say('execute in the_nether run tp @a 0 90 0'); await sleep(8000); s.say('save-all flush'); await sleep(1500)
+  const summoned = [...s.log.slice(mark).matchAll(/Summoned new/g)].length
+  await w.ask({ do: 'close' }); await s.stop()
+  await s.start({ flat: false, keep: true }); w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); await w.settled(400, 60000)
+  await w.ask({ do: 'mode', mode: 'spread' }); await sleep(4000); s.say('tick query'); await sleep(300)
+  put({ what: 'life', name, run, bots: n, summoned, tickP99: +(s.log.match(/P99: ([\d.]+) ?ms/)?.[1] ?? 0) })
+  await w.ask({ do: 'close' }); await s.stop()
+  if (summoned < 30 * n) throw new Error(`only ${summoned} mobs were summoned: ${s.log.slice(0, 300)}`)
 }
 // Block entities at work beside one player, each kind by itself and all together, against the same world without them. Not among
 // the usual measurements: --only tiles. bmc only: the others are not told what to do at their consoles in this way.
@@ -370,7 +394,7 @@ const attempt = async (what, name, run, f) => { try { await f() } catch (e) { pu
 for (let run = 1; run <= +opt.runs; run++) {
   // The servers take turns, so that a change of the machine's mood hits all of them.
   const turn = names.map((_, i) => names[(i + run - 1) % names.length])
-  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['tiles', measureTiles]]) {
+  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['tiles', measureTiles], ['life', measureLife]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
   if (only.has('load')) {

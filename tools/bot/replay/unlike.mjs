@@ -21,6 +21,9 @@ export function unlike (run, scene, feeds) {
   // It moves on under them although time stands still, in vanilla too; in the recording nothing does.
   const on = scene.runs.findIndex(r => /\bride (@[aps]\S*|\w+) mount @\S*pig/.test(r.text) && r.end == 1 && !/ride @e/.test(r.text))
   if (on >= 0 && scene.runs.indexOf(run) > on && /run data get entity @s( Pos| RootVehicle)?$/.test(run.text)) return 'a pig with a player on it: it falls, in the recording it does not move'
+  // `ServerPlayer.tick`: whoever spectates somebody stands and looks as they do.
+  const watched = scene.runs.findIndex(r => /\bspectate \S/.test(r.text) && r.end > 0)
+  if (watched >= 0 && scene.runs.indexOf(run) > watched && /^execute as @a run data get entity @s Rotation$/.test(run.text)) return 'where players look after /spectate: with whom they watch, in the recording no player ticks'
   // Alice stands in the air at the border of two sections. In each tick the server lets her fall a bit and puts her back, vanilla's
   // too (`doTick`, `absSnapTo`): so she is the last of her section, behind the pig that came to the same spot after her.
   // `named` in replay.mjs says who is meant.

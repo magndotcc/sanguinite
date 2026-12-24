@@ -388,6 +388,8 @@ public final class Rig {
                 case "life" -> ((net.minecraft.world.entity.monster.Vex) e).setLimitedLife(n(v));
                 case "place" -> { String[] p = v.split(","); RigLevel.put(p[0].equals("patrolTarget") ? net.minecraft.world.entity.monster.PatrollingMonster.class : e.getClass(), p[0], e, new BlockPos(n(p[1]), n(p[2]), n(p[3]))); }
                 case "target" -> ((Mob) e).setTarget((LivingEntity) ent(v));
+                // Whom they struck last, as `Player.attack` notes it.
+                case "struck" -> l.setLastHurtMob(ent(v));
                 case "push" -> { String[] p = v.split(","); e.push(num(p[0]), num(p[1]), num(p[2])); }
                 case "creative" -> ((ServerPlayer) e).setGameMode(net.minecraft.world.level.GameType.CREATIVE);
                 case "spectator" -> { ((ServerPlayer) e).setGameMode(net.minecraft.world.level.GameType.SPECTATOR); e.noPhysics = true; }

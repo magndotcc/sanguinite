@@ -162,6 +162,8 @@ class Session {
         return fact('waypoint', f)
       }
       case 'game_rule_values': { const f = {}; for (let n = r.count(1000); n > 0; n--) { const k = r.string(); f[k.replace('minecraft:', '')] = r.string() } return fact('rules', { rules: f }) }
+      case 'award_stats': { const n = r.varint(); const all = {}; for (let i = 0; i < n; i++) { const k = `${r.varint()}:${r.varint()}`; all[k] = r.varint() } return fact('stats', { all }) }
+      case 'open_book': return fact('book', { hand: r.varint() })
       case 'show_dialog': return fact('dialog', { bytes: p.length })
       case 'clear_dialog': return fact('undialog')
       case 'level_particles': { const what = named('particle_type', r.varint()); return ['squid_ink', 'glow_squid_ink', 'crit', 'enchanted_hit'].includes(what) && fact('particles', { what }) }
@@ -253,6 +255,7 @@ class Session {
       case 'move_vehicle': return fact('vehicle', { from: 'client', x: r.f64(), y: r.f64(), z: r.f64(), yaw: r.f32() })
       case 'paddle_boat': return fact('paddle', { left: r.bool(), right: r.bool() })
       case 'attack': return fact('attack', { id: r.varint() })
+      case 'bundle_item_selected': return fact('chooses', { slot: r.varint(), at: r.varint() })
       case 'set_game_rule': return fact('setsrule', { text: p.toString('latin1') })
       case 'change_game_mode': return fact('asksmode', { mode: r.varint() })
       case 'client_command': return fact('asks', { action: r.varint() })

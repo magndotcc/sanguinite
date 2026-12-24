@@ -24,5 +24,5 @@ for (const [name, b] of Object.entries(JSON.parse(fs.readFileSync(path.join(repo
   })
   blocks[short(name)] = [first, b.states.find(s => s.default).id - first, ...props.map(([key, values]) => [key, ...values])]
 }
-const out = { items: list('item'), entities: list('entity_type'), menus: list('menu'), effects: list('mob_effect'), components: list('data_component_type'), blocks }
+const out = { items: list('item'), entities: list('entity_type'), menus: list('menu'), effects: list('mob_effect'), components: list('data_component_type'), stats: list('stat_type'), customStats: list('custom_stat'), potions: list('potion'), blocks }
 fs.writeFileSync(new URL('./ids-26.4.1.json', import.meta.url), JSON.stringify(out) + '\n')

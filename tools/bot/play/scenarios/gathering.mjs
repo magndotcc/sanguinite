@@ -21,8 +21,8 @@ export async function collect (p, name, from) {
   await until(() => p.lying(name, 4, from).length > 0, 3000, () => `no ${name} lies at ${text(from)}; there are ${p.near('item', 6, from).map(e => e.data[8]?.name).join(', ') || 'no items'}`)
   for (const e of p.lying(name, 4, from)) {
     // Things are taken from a block away: what lies in a hole under a trunk need not be reached.
-    p.goal = { x: e.x, z: e.z }
-    try { await until(() => !p.entities.has(e.id), 4000, () => `${p.name} stands at ${p.at.x.toFixed(2)} ${p.at.y.toFixed(2)} ${p.at.z.toFixed(2)} and does not pick up ${name} at ${e.x.toFixed(2)} ${e.y.toFixed(2)} ${e.z.toFixed(2)}`) } finally { p.goal = null }
+    // It may still roll: the goal follows it.
+    try { await until(() => { p.goal = { x: e.x, z: e.z }; return !p.entities.has(e.id) }, 4000, () => `${p.name} stands at ${p.at.x.toFixed(2)} ${p.at.y.toFixed(2)} ${p.at.z.toFixed(2)} and does not pick up ${name} at ${e.x.toFixed(2)} ${e.y.toFixed(2)} ${e.z.toFixed(2)}`) } finally { p.goal = null }
   }
 }
 

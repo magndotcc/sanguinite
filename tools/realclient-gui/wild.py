@@ -216,8 +216,12 @@ def herd():
     dead = len(t.since(mark, "event", event=t.DEATH))  # cats hunt rabbits, and a smith's lava takes villagers
     t.check("they are still there after two restarts", len(lost) <= dead + len(before) // 20, f"{len(lost)} of {len(before)} gone, {dead} seen dying: {collections.Counter(lost)}")
     t.check("none came twice", len(after) <= len(before) + 3, f"{len(before)} before, {len(after)} after")
-    far = [m["type"] for u, m in before.items() if u in after and math.dist((m["x"], m["z"]), (after[u]["x"], after[u]["z"])) > 25]
-    t.check("near where they were", not far, far)
+    way = {u: math.dist((m["x"], m["z"]), (after[u]["x"], after[u]["z"])) for u, m in before.items() if u in after}
+    far = [(before[u]["type"], round(d), "had walked " + str(round(after[u]["way"]))) for u, d in way.items() if d > 25]
+    # a villager on its way to work, bell or bed may go further in this minute, but only on foot
+    t.check("near where they were", len(far) <= 2 and all(k == "villager" and d < 60 for k, d, _ in far), far)
+    if far:
+        print("        far walks:", far)
     jobs = lambda all_: {u: m["data"].get("19", [0, 0])[1] for u, m in all_.items() if m["type"] == "villager" and m["data"].get("19", [0, 0])[1]}
     a, b = jobs(before), jobs(after)
     t.check("villagers keep their profession", all(b.get(u) == j for u, j in a.items() if u in after), f"{a} -> {b}")

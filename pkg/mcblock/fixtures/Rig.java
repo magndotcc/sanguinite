@@ -129,11 +129,14 @@ public final class Rig {
     }
 
     /** Boots vanilla and binds the vanilla data pack's registries, tags and item components. */
+    static net.minecraft.server.packs.resources.ResourceManager files;
+
     static void boot() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         var packs = new WorldLoader.PackConfig(ServerPacksSource.createVanillaTrustedRepository(), WorldDataConfiguration.DEFAULT, false, true).createResourceManager();
         var resources = packs.getSecond();
+        files = resources;
         var initial = RegistryLayer.createRegistryAccess();
         List<Registry.PendingTags<?>> staticTags = TagLoader.loadTagsForExistingRegistries(resources, initial.getLayer(RegistryLayer.STATIC));
         RegistryAccess.Frozen context = initial.getAccessForLoading(RegistryLayer.WORLD);
@@ -252,6 +255,11 @@ public final class Rig {
         }
 
         @Override
+        public LevelChunk getChunkNow(int x, int z) {
+            return level.getChunk(x, z);
+        }
+
+        @Override
         public void onSectionEmptinessChanged(int x, int y, int z, boolean empty) {
         }
 
@@ -347,6 +355,8 @@ public final class Rig {
         /** How many entities press each plate, button and tripwire. */
         int crowd;
         boolean asksHeight;
+        /** All block entities tick, sensors hear, and recipes are there (Works). */
+        boolean works;
 
         private SimLevel() {
             super(null, null, null, null, null, null, null, false);
@@ -413,7 +423,7 @@ public final class Rig {
         @Override public boolean isPositionTickingWithEntitiesLoaded(long k) { return true; }
         @Override public boolean areEntitiesLoaded(long k) { return true; }
         @Override public boolean mayInteract(Entity e, BlockPos p) { return true; }
-        @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return Kit.RECIPES; }
+        @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return works ? Works.RECIPES : Kit.RECIPES; }
         @Override public int getNextEntityId() { return 1; }
         @Override public LevelData getLevelData() { return DATA; }
         /** Asked for right before a piglin leaves a portal; its spawning is not a block's work. */
@@ -453,6 +463,10 @@ public final class Rig {
         }
 
         @Override public void gameEvent(Holder<GameEvent> e, Vec3 p, GameEvent.Context c) {
+            if (works) {
+                super.gameEvent(e, p, c);
+                return;
+            }
             if (hurting()) return;
             log(GEVENT, (int) Math.floor(p.x), (int) Math.floor(p.y), (int) Math.floor(p.z), hash(e.unwrapKey().get().identifier().getPath()));
         }
@@ -526,8 +540,10 @@ public final class Rig {
             });
             runEvents();
             put(ServerLevel.class, this, "handlingTick", false);
-            blockEntityTickers.removeIf(t -> !t.getType().equals("minecraft:piston"));
-            pendingTickers().removeIf(t -> !t.getType().equals("minecraft:piston"));
+            if (!works) {
+                blockEntityTickers.removeIf(t -> !t.getType().equals("minecraft:piston"));
+                pendingTickers().removeIf(t -> !t.getType().equals("minecraft:piston"));
+            }
             tickBlockEntities();
         }
 

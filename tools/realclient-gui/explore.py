@@ -41,6 +41,7 @@ def top(x, z):
 def maps():
     """Draws a map by hand in the meadow, puts it in a frame, makes it bigger and locks it at the table."""
     hands.items()
+    t.con(f"clear {t.N}", 0.1)  # the proxy reads an inventory only as far as the first item with much data, such as a treasure map
     t.con("kill @e[type=!player]", 0.05)
     t.con("time set noon", 0.05)
     t.con(f"gamemode creative {t.N}", 0.05)
@@ -49,9 +50,9 @@ def maps():
     y = top(x, z)
     t.con(f"gamemode survival {t.N}", 0.05)
     hands.get("map")
-    t.tp(x + 0.5, y, z + 0.5, 0, 0, settle=1)
+    t.tp(x + 0.5, y, z + 0.5, 0, -80, settle=1)  # at the sky: a click at a frame or a table would be taken by that
     mark = t.poll()
-    t.play("click right; wait 0.8")
+    t.play("click right; wait 0.8; shot g0-drawn; look 0 0; wait 0.3")
     t.need("an empty map becomes a map", t.have("filled_map") == 1 and not t.have("map"), t.inventory())
     f = t.wait(mark, "map", 3, lambda f: f.get("drawn"))
     t.need("the client is sent a drawing", f, t.since(mark, "map")[:2])
@@ -161,7 +162,7 @@ def treasure():
     chests = [(cx, y, cz) for cx in {x, (x >> 4) * 16 + 9} for cz in {z, (z >> 4) * 16 + 9} for y in range(30, 80) if t.ask_or_none(f"block {cx} {y} {cz} chest")]
     if t.check("a chest is buried there", chests, f"none in the column at {x} {z}"):
         cx, y, cz = chests[0]
-        t.told("with a heart of the sea", f"data block {cx} {y} {cz} LootTable")
+        t.told("still unopened (in a new world)", f"data block {cx} {y} {cz} LootTable")
         t.con(f"fill {cx} {y + 1} {cz} {cx} {y + 12} {cz} air replace", 0.05)
         t.con(f"fill {cx} {y + 1} {cz - 2} {cx} {y + 3} {cz} air", 0.05)
         t.con(f"setblock {cx} {y} {cz - 2} stone", 0.05)

@@ -8,7 +8,9 @@ import { Writer } from '../../../tools/bot/lib/wire.mjs'
 import { join, reason, runTests, until_ } from './client.mjs'
 import { Server } from './server.mjs'
 
-const TEXTS = ['é', 'éa', 'aé b', 'ä漢😀', '😀', '😀 😀x', 'x\u0301', '\u00a0é', '漢 "é', "'é", 'é\\', '\u{1F468}\u200D\u{1F469}', 'ß'.repeat(200)]
+const TEXTS = ['é', 'éa', 'aé b', 'ä漢😀', '😀', '😀 😀x', 'x\u0301', '\u00a0é', '漢 "é', "'é", 'é\\', '\u{1F468}\u200D\u{1F469}', 'ß'.repeat(200),
+  // An unknown selector, a wrong escape in quotes, and letters inside a selector's options.
+  '@é', '@😀', '"\\é', "'\\😀'", '@a[é', '@a[name=é]', '@e[type=é', '@a[name="\\é', 'é:é', '{é:"\\é', '[é', '~é ~ ~', '^😀']
 const system = b => b.packets.filter(p => p.state === 'play' && /chat/.test(p.name)).map(p => JSON.stringify(p.decoded, (k, v) => typeof v === 'bigint' ? String(v) : v))
 
 const tests = {

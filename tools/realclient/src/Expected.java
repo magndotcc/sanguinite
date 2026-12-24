@@ -45,7 +45,7 @@ final class Expected {
     return trees.computeIfAbsent(level, k -> {
       try {
         PermissionSet may = LevelBasedPermissionSet.forLevel(PermissionLevel.values()[level]);
-        Class<?> context = Class.forName("net.minecraft.commands.SuggestionContext");
+        Class<?> context = Class.forName("net.minecraft.commands.suggestions.SuggestionContext");
         Object who = Proxy.newProxyInstance(Expected.class.getClassLoader(), new Class<?>[] {context}, (p, m, a) -> switch (m.getName()) {
           case "permissions" -> may;
           case "enabledFeatures" -> FeatureFlags.DEFAULT_FLAGS;
@@ -165,7 +165,11 @@ final class Expected {
     missing.removeAll(got);
     List<String> extra = new ArrayList<>(got);
     extra.removeAll(want);
-    if (missing.isEmpty() && extra.isEmpty()) say.odd("command tree in another order than vanilla", "level " + level);
+    if (missing.isEmpty() && extra.isEmpty()) {
+      int i = 0;
+      while (got.get(i).equals(want.get(i))) i++;
+      say.odd("command tree in another order than vanilla", "level " + level + ", first at node " + i + ": got " + got.get(i) + " want " + want.get(i));
+    }
     else say.error("command tree is not vanilla's", "level " + level + ": " + missing.size() + " nodes missing " + few(missing) + ", " + extra.size() + " too many " + few(extra));
   }
 

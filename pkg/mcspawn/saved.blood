@@ -1,0 +1,663 @@
+// Entities to and from NBT: what every entity, everything alive and every mob saves (`Entity.load`, `saveWithoutId`,
+// `LivingEntity` and `Mob.addAdditionalSaveData`). What single kinds add is in saved_kinds.blood.
+namespace mcspawn
+
+/// What the host keeps for entities, and the parts of their NBT other packages know.
+pub trait Keeper {
+    fn keeps(s: Self) -> view Keeps
+    /// Trades the host's `Keeps` for `k`: `std.mem.swap(mut s.keeps, mut k)`. mcspawn brings them back at once.
+    fn swap_keeps(mut s: Self, mut k: Keeps)
+    /// The key under which the host keeps a stack an entity has.
+    fn stack_in(mut s: Self, move stack: mcslot.ItemStack) -> mcentity.Stack
+    fn stack_out(s: Self, stack: mcentity.Stack) -> mcslot.ItemStack
+    fn item_table(s: Self) -> view mcitem.ItemTable
+    /// The kinds other packages own read and write the rest of their fields: `mcbrain.read_brain`, `mcobject.read_extra`
+    /// and their like. Everything here was read before; what is written here may be replaced.
+    fn read_more(mut s: Self, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, nbt: mcnbt.Compound) {}
+    fn write_more(s: Self, es: mcentity.Entities, i: u64, mut out: mcnbt.Compound) {}
+    /// `Team`: puts the entity with a UUID into a team of the scoreboard, if there is one of that name.
+    fn joins_team(mut s: Self, team: str, id: (i64, i64)) {}
+}
+
+const EFFECT_MODIFIED: [(u8, u32); 13] = [
+    (mcentity.EFFECT_SPEED, mcentity.ATTR_MOVEMENT_SPEED), (mcentity.EFFECT_SLOWNESS, mcentity.ATTR_MOVEMENT_SPEED), (mcentity.EFFECT_HASTE, mcentity.ATTR_ATTACK_SPEED),
+    (mcentity.EFFECT_MINING_FATIGUE, mcentity.ATTR_ATTACK_SPEED), (mcentity.EFFECT_STRENGTH, mcentity.ATTR_ATTACK_DAMAGE), (mcentity.EFFECT_WEAKNESS, mcentity.ATTR_ATTACK_DAMAGE),
+    (mcentity.EFFECT_JUMP_BOOST, mcentity.ATTR_SAFE_FALL_DISTANCE), (mcentity.EFFECT_HEALTH_BOOST, mcentity.ATTR_MAX_HEALTH), (mcentity.EFFECT_ABSORPTION, mcentity.ATTR_MAX_ABSORPTION),
+    (mcentity.EFFECT_LUCK, mcentity.ATTR_LUCK), (mcentity.EFFECT_UNLUCK, mcentity.ATTR_LUCK), (mcentity.EFFECT_INVISIBILITY, mcentity.ATTR_WAYPOINT_TRANSMIT_RANGE), (0xff, 0),
+]
+const EFFECT_MODIFIERS: [str; 13] = [
+    "minecraft:effect.speed", "minecraft:effect.slowness", "minecraft:effect.haste", "minecraft:effect.mining_fatigue", "minecraft:effect.strength", "minecraft:effect.weakness",
+    "minecraft:effect.jump_boost", "minecraft:effect.health_boost", "minecraft:effect.absorption", "minecraft:effect.luck", "minecraft:effect.unluck", "minecraft:effect.waypoint_transmit_range_hide", "",
+]
+const OPERATIONS: [str; 3] = ["add_value", "add_multiplied_base", "add_multiplied_total"]
+/// `EquipmentSlot` names, by ordinal.
+const SLOTS: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+/// Tags one entity can have.
+const MOST_TAGS: u64 = 1024
+/// How deep riders on riders go here. NBT itself ends at 512.
+const MOST_RIDERS: u64 = 512
+
+// ---- small codecs ----
+
+fn dec_vec2(d: view mcnbt.Tag, mut e: mctile.Errs) -> Option<(f32, f32)> {
+    let v = mctile.list_of(d, mut e, mctile.NO_MAX, mctile.dec_f32) ?? return .None
+    if v.len() != 2 { e.raise({ => "Input is not a list of 2 elements" }) }
+    return if v.len() < 2 { .None } else { .Some((v[0], v[1])) }
+}
+
+fn put_doubles(mut out: mcnbt.Compound, key: str, v: [f64]) {
+    let list: Vec<mcnbt.Tag> = []
+    for x in v { list.push(.Double(x)) }
+    out.put_list(key, move list)
+}
+
+fn put_uuid(mut out: mcnbt.Compound, key: str, id: (i64, i64)) { out.put_int_array(key, [(id.0 >> 32).to_i32(), id.0.to_i32(), (id.1 >> 32).to_i32(), id.1.to_i32()]) }
+
+fn put_place(mut out: mcnbt.Compound, key: str, p: (i32, i32, i32)) { out.put_int_array(key, [p.0, p.1, p.2]) }
+
+fn read_uuid(c: mcnbt.Compound, mut p: mctile.Problems, key: str) -> Option<(i64, i64)> { return if mctile.read(c, mut p, key, mctile.dec_uuid) is .Some(u) { .Some((u.most, u.least)) } else { .None } }
+
+fn read_place(c: mcnbt.Compound, mut p: mctile.Problems, key: str) -> Option<(i32, i32, i32)> { return if mctile.read(c, mut p, key, mctile.dec_pos) is .Some(q) { .Some((q.x, q.y, q.z)) } else { .None } }
+
+fn read_double(c: mcnbt.Compound, key: str, other: f64) -> f64 {
+    let .Some(t) = c.get(key) else { return other }
+    return match t {
+        .Double(v) => v,
+        .Float(v) => v.to_f64(),
+        _ => if mctile.is_number(t) { mctile.tag_long(t).to_f64() } else { other },
+    }
+}
+
+fn read_byte(c: mcnbt.Compound, key: str, other: i8) -> i8 {
+    let .Some(t) = c.get(key) else { return other }
+    return match t {
+        .Float(_) | .Double(_) => std.num.clamp(mctile.tag_long(t), -128, 127).to_i8(),
+        _ => if mctile.is_number(t) { mctile.tag_long(t).to_i8() } else { other },
+    }
+}
+
+/// A number, or none where there is none (`getInt`).
+fn read_whole(c: mcnbt.Compound, key: str) -> Option<i32> {
+    let .Some(t) = c.get(key) else { return .None }
+    return if mctile.is_number(t) { .Some(mctile.tag_int(t)) } else { .None }
+}
+
+fn dec_custom_data(d: view mcnbt.Tag, mut e: mctile.Errs) -> Option<mcnbt.Compound> {
+    if d is .String(s) { return if move mcnbt.read_compound_fully(s) is .Ok(c) { .Some(move c) } else { .None } }
+    return mctile.dec_compound(d, mut e)
+}
+
+/// `Math.clamp` of doubles; NaN stays.
+fn within(v: f64, most: f64) -> f64 { return if v < -most { -most } else if v > most { most } else { v } }
+
+// ---- loading ----
+
+/// `EntityType.loadEntityRecursive`: an entity from its NBT with everybody who rides on it, `x`, `y`, `z` away from
+/// where it says it is. It gets a new network id and keeps its UUID. None if it is of no kind that is saved.
+pub fn load_entity<W: mcentity.World + mcphys.BlockAccess + Place + Keeper>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, d: mcdata.Dataset, c: mcnbt.Compound, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0) -> Option<mcentity.Handle> {
+    return load_deep(mut es, mut w, mut env, d, c, (x, y, z), 0)
+}
+
+priv fn load_deep<W: mcentity.World + mcphys.BlockAccess + Place + Keeper>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, d: mcdata.Dataset, c: mcnbt.Compound, away: (f64, f64, f64), deep: u64) -> Option<mcentity.Handle> {
+    let p = mctile.Problems.new()
+    let name = mctile.read(c, mut p, "id", mctile.dec_id) ?? return .None
+    let t = mcdata.entity_type_id(d, mcdata.entity_find(d, name) ?? return .None)
+    let h = load_one(mut es, mut w, mut env, d, t, c, away) ?? return .None
+    if deep >= MOST_RIDERS { return .Some(h) }
+    if c.get_list("Passengers") is .Some(riders) {
+        for r in riders {
+            let .Compound(rc) = r else { continue }
+            let .Some(rider) = load_deep(mut es, mut w, mut env, d, rc, away, deep + 1) else {
+                // An item of nothing gets on, too, before it is gone.
+                if rc.get_string("id") is .Some(name) { if name == "minecraft:item" { ghast_wakes(mut es, h) } }
+                continue
+            }
+            let .Some(i) = es.slot(rider) else { continue }
+            let .Some(v) = es.slot(h) else { continue }
+            let _ = mcentity.ride(mut es, i, v)
+            ghast_wakes(mut es, h)
+        }
+    }
+    return .Some(h)
+}
+
+/// `HappyGhast.addPassenger`: it no longer stands still.
+priv fn ghast_wakes(mut es: mcentity.Entities, h: mcentity.Handle) { if es.slot(h) is .Some(v) { if es.hot[v].type_id == mcentity.TYPE_HAPPY_GHAST { mcbrain.set_still(mut es, v, 0) } } }
+
+/// One entity of a known type, without its riders (`EntityType.create(ValueInput, ...)`).
+pub fn load_one<W: mcentity.World + mcphys.BlockAccess + Place + Keeper>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, d: mcdata.Dataset, t: u16, c: mcnbt.Compound, away: (f64, f64, f64)) -> Option<mcentity.Handle> {
+    if t == mcentity.PLAYER_TYPE_ID || t == mcentity.TYPE_FISHING_BOBBER { return .None }
+    let p = mctile.Problems.new()
+    let at = mctile.read(c, mut p, "Pos", mctile.dec_vec3) ?? mctile.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    // Where a number is none at all vanilla gives up on the entity.
+    if !at.x.is_finite() || !at.y.is_finite() || !at.z.is_finite() { return .None }
+    let turn = mctile.read(c, mut p, "Rotation", dec_vec2) ?? (0.0f32, 0.0f32)
+    let h = mcentity.spawn_mob(mut es, mut w, mut env, t, within(at.x, 3.0000512E7) + away.0, within(at.y, 2.0E7) + away.1, within(at.z, 3.0000512E7) + away.2)
+    let i = es.slot(h) ?? return .None
+    read_common(mut es, mut w, i, c, turn, mut p)
+    if mcentity.is_cube(t) { mcentity.set_cube_size(mut es, mut w, i, mctile.read_int(c, mut p, "Size", 0).wrapping_add(1), false) }
+    if mcentity.is_living(es, i) { read_living(mut es, mut w, d, i, c, mut p) }
+    if mcentity.is_mob(t) { read_mob(mut es, mut w, mut env, i, c, mut p) }
+    read_kind(mut es, mut w, mut env, d, i, c, mut p)
+    w.read_more(mut es, mut env, i, c)
+    // What its scale makes of its size shows from its first tick on.
+    es.cold[i].outgrew = .None
+    if mcentity.is_mob(t) { mcentity.reassess_weapon(mut es, mut w, mut env, i) }
+    if es.hot[i].removed != 0 || !es.is_alive(h) { return .None }
+    return .Some(h)
+}
+
+priv fn read_common<W: Keeper>(mut es: mcentity.Entities, mut w: W, i: u64, c: mcnbt.Compound, turn: (f32, f32), mut p: mctile.Problems) {
+    let v = mctile.read(c, mut p, "Motion", mctile.dec_vec3) ?? mctile.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    es.hot[i].vx = if v.x.abs() > 10.0 { 0.0 } else { v.x }
+    es.hot[i].vy = if v.y.abs() > 10.0 { 0.0 } else { v.y }
+    es.hot[i].vz = if v.z.abs() > 10.0 { 0.0 } else { v.z }
+    es.hot[i].needs_sync = true
+    if turn.0.is_finite() { es.hot[i].y_rot = turn.0 }
+    es.cold[i].living.y_head = es.hot[i].y_rot
+    es.cold[i].living.y_body = es.hot[i].y_rot
+    if es.hot[i].type_id == mcentity.TYPE_GOAT { es.cold[i].living.y_head = mcphys.clamp_f32(mcphys.wrap_degrees(es.hot[i].y_rot), -15.0f32, 15.0f32) }
+    if turn.1.is_finite() { es.hot[i].x_rot = mcphys.clamp_f32(turn.1 % 360.0f32, -90.0f32, 90.0f32) }
+    es.hot[i].y_rot = es.hot[i].y_rot % 360.0f32
+    es.hot[i].x_rot_o = es.hot[i].x_rot
+    es.hot[i].fall = read_double(c, "fall_distance", 0.0)
+    es.hot[i].fire_ticks = mctile.read_short(c, mut p, "Fire", 0).to_i32()
+    es.hot[i].air = mctile.read_int(c, mut p, "Air", es.hot[i].air)
+    if es.hot[i].air != mcentity.max_air(es.hot[i].type_id) { let _ = es.cold[i].data.set_int(1, es.hot[i].air) }
+    es.hot[i].on_ground = mctile.read_bool(c, mut p, "OnGround", false)
+    es.hot[i].invulnerable = mctile.read_bool(c, mut p, "Invulnerable", false)
+    es.hot[i].invulnerable_time = mctile.read_int(c, mut p, "invulnerable_time", 0)
+    es.hot[i].portal_cooldown = mctile.read_int(c, mut p, "PortalCooldown", 0)
+    if read_uuid(c, mut p, "UUID") is .Some(id) {
+        es.hot[i].uuid_hi = id.0
+        es.hot[i].uuid_lo = id.1
+    }
+    if mctile.read_text(c, mut p, "CustomName") is .Some(raw) {
+        if (try { mctext.Component.from_nbt_bytes(raw.bytes())? }) is .Ok(name) { let _ = es.cold[i].data.set(2, mcentity.Value.Name(name.to_json())) }
+    }
+    let _ = es.cold[i].data.set_bool(3, mctile.read_bool(c, mut p, "CustomNameVisible", false))
+    es.hot[i].silent = mctile.read_bool(c, mut p, "Silent", false)
+    let _ = es.cold[i].data.set_bool(4, es.hot[i].silent)
+    mcentity.set_no_gravity(mut es, i, mctile.read_bool(c, mut p, "NoGravity", false))
+    es.hot[i].frozen = mctile.read_int(c, mut p, "TicksFrozen", 0)
+    let _ = es.cold[i].data.set_int(7, es.hot[i].frozen)
+    let glows = mctile.read_bool(c, mut p, "Glowing", false)
+    let burns = mctile.read_bool(c, mut p, "HasVisualFire", false)
+    if glows { mcentity.set_flag(mut es, i, mcentity.FLAG_GLOWING, true) }
+    let data = mctile.read(c, mut p, "data", dec_custom_data)
+    if data is .Some(x) { if x.is_empty() { data = .None } }
+    let tags: mccoll.HashSet<str> = mccoll.HashSet.new()
+    if mctile.read(c, mut p, "Tags", { t, e => mctile.list_of(t, mut e, MOST_TAGS, mctile.dec_str) }) is .Some(list) {
+        // A list that is too long has no value at all.
+        for t in list { let _ = tags.insert(t.clone()) }
+    }
+    if glows || burns || data is .Some(_) || tags.len() > 0 {
+        let k = Keeps.new_empty()
+        w.swap_keeps(mut k)
+        let n = k.room(es.at(i))
+        k.all[n].glows = glows
+        k.all[n].burns = burns
+        k.all[n].data = move data
+        let c = tags.map.cursor()
+        while tags.map.advance(mut c) { k.all[n].tags.push(tags.map.entries[c.at].key.clone()) }
+        w.swap_keeps(mut k)
+    }
+    if c.get_string("Team") is .Some(team) { w.joins_team(team.to_owned(), (es.hot[i].uuid_hi, es.hot[i].uuid_lo)) }
+}
+
+/// Reads whom an entity means.
+fn read_meant<W: Keeper>(mut es: mcentity.Entities, mut w: W, i: u64, c: mcnbt.Compound, mut p: mctile.Problems, key: str, means: u8) -> bool {
+    let id = read_uuid(c, mut p, key) ?? return false
+    let k = Keeps.new_empty()
+    w.swap_keeps(mut k)
+    mean_uuid(mut es, mut k, i, means, id)
+    w.swap_keeps(mut k)
+    return true
+}
+
+fn write_meant<W: Keeper>(es: mcentity.Entities, w: W, i: u64, mut out: mcnbt.Compound, key: str, means: u8) { if meant_uuid(es, w.keeps(), i, means) is .Some(id) { put_uuid(mut out, key, id) } }
+
+struct SavedAttribute {
+    id: u32
+    base: f64
+    mods: Vec<(str, f64, u8)>
+}
+
+fn dec_modifier(d: view mcnbt.Tag, mut e: mctile.Errs) -> Option<(str, f64, u8)> {
+    if !mctile.expect_map(d, mut e) { return .None }
+    let id = mctile.field(d, "id", mut e, mctile.dec_id)
+    let amount = mctile.field(d, "amount", mut e, mctile.dec_f64)
+    let op = mctile.field(d, "operation", mut e, { t, s => mctile.dec_name(t, mut s, OPERATIONS) })
+    return .Some((id ?? return .None, amount ?? return .None, op ?? return .None))
+}
+
+fn dec_attribute(d: view mcnbt.Tag, mut e: mctile.Errs) -> Option<SavedAttribute> {
+    if !mctile.expect_map(d, mut e) { return .None }
+    let name = mctile.field(d, "id", mut e, mctile.dec_id)
+    let base = mctile.field_opt(d, "base", mut e, mctile.dec_f64) ?? 0.0
+    let mods = mctile.field_opt(d, "modifiers", mut e, { t, s => mctile.list_of(t, mut s, mctile.NO_MAX, dec_modifier) }) ?? []
+    let n = name ?? return .None
+    for id in 0u32..40 { if "minecraft:${mcentity.attribute_name(id)}" == n { return .Some(SavedAttribute { id, base, mods }) } }
+    e.raise({ => "Unknown attribute $n" })
+    return .None
+}
+
+/// The key of a modifier as `mcentity` knows it.
+fn modifier_key(mut k: Keeps, attr: u32, name: str) -> i64 {
+    for q in 0..EFFECT_MODIFIERS.len() { if EFFECT_MODIFIERS[q] == name && EFFECT_MODIFIED[q].1 == attr { return mcentity.effect_modifier_id(EFFECT_MODIFIED[q].0, attr) } }
+    return k.learn_name(name)
+}
+
+/// Whose babies are faster by a modifier.
+fn has_baby_speed(t: u16) -> bool { return mcentity.is_zombie(t) || t == mcentity.TYPE_PIGLIN }
+
+/// A key without a name for a modifier whose name another took.
+fn shadow_key(key: i64, operation: u8) -> i64 { return key ^ (0x7368_6164_6f77 + operation.to_i64()) }
+
+/// The name under which a modifier is saved; none for those that only last until the entity is unloaded.
+pub fn lasting_name(k: Keeps, attr: u32, id: i64) -> Option<str> {
+    for q in 0..EFFECT_MODIFIED.len() { if EFFECT_MODIFIED[q].1 == attr && EFFECT_MODIFIED[q].0 != 0xff && mcentity.effect_modifier_id(EFFECT_MODIFIED[q].0, attr) == id { return .Some(EFFECT_MODIFIERS[q].clone()) } }
+    return k.modifier_name(id)
+}
+
+/// `MobEffectInstance.Details` and those hidden under it, the shown one first.
+fn dec_effect_details(d: view mcnbt.Tag, mut e: mctile.Errs, id: u8, mut out: Vec<mcentity.Effect>) {
+    let amplifier = mctile.field_opt(d, "amplifier", mut e, { t, s => mctile.dec_int_in(t, mut s, 0, 255) }) ?? 0
+    let duration = mctile.field_opt(d, "duration", mut e, mctile.dec_int) ?? 0
+    let ambient = mctile.field_opt(d, "ambient", mut e, mctile.dec_bool) ?? false
+    let visible = mctile.field_opt(d, "show_particles", mut e, mctile.dec_bool) ?? true
+    let icon = mctile.field_opt(d, "show_icon", mut e, mctile.dec_bool) ?? visible
+    out.push(mcentity.Effect { id, duration, amplifier, ambient, visible, show_icon: icon })
+    let .Some(under) = mctile.member(d, "hidden_effect") else { return }
+    if out.len() < 512 && under is .Compound(_) { dec_effect_details(under, mut e, id, mut out) }
+}
+
+fn dec_effect(d: view mcnbt.Tag, mut e: mctile.Errs, data: mcdata.Dataset) -> Option<Vec<mcentity.Effect>> {
+    if !mctile.expect_map(d, mut e) { return .None }
+    let name = mctile.field(d, "id", mut e, mctile.dec_id) ?? return .None
+    let id = entry_of(data, "minecraft:mob_effect", name) ?? return .None
+    let out: Vec<mcentity.Effect> = []
+    dec_effect_details(d, mut e, id.to_u8(), mut out)
+    return .Some(out)
+}
+
+/// The number of an entry in a built-in registry.
+fn entry_of(d: mcdata.Dataset, registry: str, name: str) -> Option<i32> {
+    let r = mcdata.registry_find(d, registry) ?? return .None
+    return if mcdata.registry_find_entry(d, r, name) is .Some(n) { .Some(n.to_i32()) } else { .None }
+}
+
+fn name_of(d: mcdata.Dataset, registry: str, id: i32) -> str { return if mcdata.registry_find(d, registry) is .Some(r) { mcdata.registry_entry_name(d, r, id.to_u16()).to_owned() } else { "" } }
+
+/// Takes an effect away with those hidden under it.
+priv fn forget_effect(mut es: mcentity.Entities, i: u64, id: u8) {
+    let k: u64 = 0
+    while k < es.cold[i].living.effects.len() {
+        if es.cold[i].living.effects[k].id != id { k += 1 } else { let _ = es.cold[i].living.effects.remove(k) catch { std.NotFound => return } }
+    }
+    k = 0
+    while k < es.cold[i].living.hidden.len() {
+        if es.cold[i].living.hidden[k].id != id { k += 1 } else { let _ = es.cold[i].living.hidden.remove(k) catch { std.NotFound => return } }
+    }
+}
+
+priv fn read_living<W: mcentity.World + mcphys.BlockAccess + Keeper>(mut es: mcentity.Entities, mut w: W, d: mcdata.Dataset, i: u64, c: mcnbt.Compound, mut p: mctile.Problems) {
+    es.cold[i].living.absorption = mctile.read_float(c, mut p, "AbsorptionAmount", 0.0f32)
+    if mctile.read(c, mut p, "attributes", { t, e => mctile.list_of(t, mut e, mctile.NO_MAX, dec_attribute) }) is .Some(list) {
+        let k = Keeps.new_empty()
+        w.swap_keeps(mut k)
+        for a in list {
+            if !es.cold[i].living.attrs.has(a.id) { continue }
+            es.cold[i].living.attrs.set_base(a.id, a.base)
+            for m in a.mods {
+                // Vanilla takes it away, or puts its own in its place.
+                if m.0 == "minecraft:baby" && a.id == mcentity.ATTR_MOVEMENT_SPEED && has_baby_speed(es.hot[i].type_id) { continue }
+                let key = modifier_key(mut k, a.id, m.0)
+                // One name with two operations: both count, though only the later is known by it (`AttributeInstance.apply`).
+                let _ = es.cold[i].living.attrs.remove_modifier(a.id, shadow_key(key, m.2))
+                if es.cold[i].living.attrs.find_modifier(a.id, key) is .Some(old) {
+                    if old.operation != m.2 { let _ = es.cold[i].living.attrs.add_modifier(a.id, mcentity.AttrModifier { id: shadow_key(key, old.operation), ..old }) }
+                }
+                let _ = es.cold[i].living.attrs.add_modifier(a.id, mcentity.AttrModifier { id: key, amount: m.1, operation: m.2 })
+            }
+        }
+        w.swap_keeps(mut k)
+    }
+    es.cold[i].living.effects.clear()
+    es.cold[i].living.hidden.clear()
+    if mctile.read(c, mut p, "active_effects", { t, e => mctile.list_of(t, mut e, mctile.NO_MAX, { x, s => dec_effect(x, mut s, d) }) }) is .Some(list) {
+        for one in list {
+            let id = one[0].id
+            // A later one of the same kind takes the place of an earlier.
+            forget_effect(mut es, i, id)
+            es.cold[i].living.effects.push(one[0])
+            for q in 1..one.len() { es.cold[i].living.hidden.push(one[one.len() - q]) }
+            es.cold[i].living.effects_dirty = true
+        }
+    }
+    mcentity.set_health(mut es, i, mctile.read_float(c, mut p, "Health", mcentity.max_health(es, i)))
+    es.cold[i].living.hurt_time = mctile.read_short(c, mut p, "HurtTime", 0).to_i32()
+    es.cold[i].living.death_time = mctile.read_short(c, mut p, "DeathTime", 0).to_i32()
+    mcentity.set_flag(mut es, i, mcentity.FLAG_FALL_FLYING, mctile.read_bool(c, mut p, "FallFlying", false))
+    if read_place(c, mut p, "sleeping_pos") is .Some(q) {
+        let _ = es.cold[i].data.set(14, mcentity.Value.Pos(q.0, q.1, q.2))
+        mcentity.set_pose(mut es, i, mcentity.POSE_SLEEPING)
+    }
+    let _ = read_meant(mut es, mut w, i, c, mut p, "last_hurt_by_player", MEANS_HURT_BY_PLAYER)
+    es.cold[i].living.player_memory = mctile.read_int(c, mut p, "last_hurt_by_player_memory_time", 0)
+    let _ = read_meant(mut es, mut w, i, c, mut p, "last_hurt_by_mob", MEANS_HURT_BY)
+    es.cold[i].living.last_hurt_by_time = es.hot[i].tick_count.wrapping_sub(mctile.read_int(c, mut p, "ticks_since_last_hurt_by_mob", 0))
+    if c.get_compound("equipment") is .Some(worn) {
+        for q in 0..SLOTS.len() {
+            es.cold[i].living.equipment[q] = mcentity.Stack {}
+            if move mctile.read(worn, mut p, SLOTS[q], mctile.dec_stack) is .Some(s) { if !s.is_empty() { es.cold[i].living.equipment[q] = w.stack_in(move s) } }
+        }
+    }
+    es.cold[i].living.impulse_grace = mctile.read_int(c, mut p, "current_impulse_context_reset_grace_time", 0)
+    if c.get_compound("locator_bar_icon") is .Some(icon) { if locator_icon(icon) is .Some(tag) { keep_field(mut w, es.at(i), "locator_bar_icon", tag) } }
+    if mctile.read(c, mut p, "current_explosion_impact_pos", mctile.dec_vec3) is .Some(q) {
+        es.cold[i].living.impulse_y = .Some(q.y)
+        keep_field(mut w, es.at(i), "current_explosion_impact_pos", .List([.Double(q.x), .Double(q.y), .Double(q.z)]))
+    }
+}
+
+/// `RGB_COLOR_CODEC`: a number, or red, green and blue up to 1.
+priv fn dec_colour(d: view mcnbt.Tag, mut e: mctile.Errs) -> Option<i32> {
+    if !(d is .List(_)) { return mctile.dec_int(d, mut e) }
+    let v = mctile.list_of(d, mut e, 3, mctile.dec_f32) ?? return .None
+    if v.len() != 3 {
+        e.raise({ => "Input is not a list of 3 elements" })
+        return .None
+    }
+    let n = -0x100_0000
+    for k in 0u64..3 { n |= (mcphys.floor((v[k] * 255.0f32).to_f64()) & 255) << (16 - k.to_i32() * 8) }
+    return .Some(n)
+}
+
+/// `Waypoint.Icon`, if it says anything.
+priv fn locator_icon(c: view mcnbt.Compound) -> Option<mcnbt.Tag> {
+    let e = mctile.Errs.new(false)
+    let whole: mcnbt.Tag = .Compound(c.to_owned())
+    let style = mctile.field(whole, "style", mut e, mctile.dec_id) ?? return .None
+    let color = mctile.field_opt(whole, "color", mut e, dec_colour)
+    if style == "minecraft:default" && color is .None { return .None }
+    let out = mcnbt.Compound.new()
+    out.put_string("style", style)
+    if color is .Some(n) { out.put_int("color", n) }
+    return .Some(.Compound(move out))
+}
+
+/// Keeps a field as it is, to be saved again.
+fn keep_field<W: Keeper>(mut w: W, h: mcentity.Handle, key: str, move value: mcnbt.Tag) {
+    let k = Keeps.new_empty()
+    w.swap_keeps(mut k)
+    let n = k.room(h)
+    k.all[n].rest.put(key, move value)
+    w.swap_keeps(mut k)
+}
+
+priv fn read_mob<W: mcentity.World + mcphys.BlockAccess + Keeper>(mut es: mcentity.Entities, mut w: W, mut env: mcentity.Env, i: u64, c: mcnbt.Compound, mut p: mctile.Problems) {
+    es.cold[i].mob.picks_up_loot = mctile.read_bool(c, mut p, "CanPickUpLoot", false)
+    es.cold[i].mob.persistent = mctile.read_bool(c, mut p, "PersistenceRequired", false)
+    if c.get_compound("drop_chances") is .Some(chances) {
+        for q in 0..SLOTS.len() { mcentity.set_drop_chance(mut es, i, q, mctile.read(chances, mut p, SLOTS[q], mctile.dec_f32_positive) ?? 0.085f32) }
+    }
+    if c.get("leash") is .Some(tag) { if leash_kept(tag) is .Some(t) { keep_field(mut w, es.at(i), "leash", t) } }
+    es.cold[i].mob.home_radius = mctile.read_int(c, mut p, "home_radius", -1)
+    if es.cold[i].mob.home_radius >= 0 { es.cold[i].mob.home = read_place(c, mut p, "home_pos") ?? (0, 0, 0) }
+    es.cold[i].mob.left_handed = mctile.read_bool(c, mut p, "LeftHanded", false)
+    let _ = es.cold[i].data.set_flag(15, 2, es.cold[i].mob.left_handed)
+    let table = mctile.read(c, mut p, "DeathLootTable", mctile.dec_id)
+    let seed = mctile.read_long(c, mut p, "DeathLootTableSeed", 0)
+    if table is .Some(_) || seed != 0 {
+        let k = Keeps.new_empty()
+        w.swap_keeps(mut k)
+        let n = k.room(es.at(i))
+        k.all[n].loot = table
+        k.all[n].loot_seed = seed
+        w.swap_keeps(mut k)
+    }
+    mcentity.set_no_ai(mut es, i, mctile.read_bool(c, mut p, "NoAI", false))
+    // `AgeableMob`.
+    if mcentity.is_ageable(es.hot[i].type_id) && grows(es.hot[i].type_id) {
+        let young = es.cold[i].mob.age < 0
+        mcentity.set_age(mut es, i, mctile.read_int(c, mut p, "Age", 0))
+        if young != (es.cold[i].mob.age < 0) && mcentity.has_brain(es.hot[i].type_id) { let _ = mcentity.World.brain(mut w, mut es, mut env, i, .AgeChanged) }
+        es.cold[i].mob.forced_age = mctile.read_int(c, mut p, "ForcedAge", 0)
+        let _ = es.cold[i].data.set_bool(17, mctile.read_bool(c, mut p, "AgeLocked", false))
+    }
+    if mcentity.is_animal(es.hot[i].type_id) {
+        es.cold[i].mob.in_love = mctile.read_int(c, mut p, "InLove", 0)
+        let _ = read_meant(mut es, mut w, i, c, mut p, "LoveCause", MEANS_LOVER)
+    }
+}
+
+/// `canBeABaby`.
+fn grows(t: u16) -> bool { return t != mcentity.TYPE_SLIME && t != mcentity.TYPE_MAGMA_CUBE && t != mcentity.TYPE_PARROT && t != mcentity.TYPE_CAMEL_HUSK && t != mcentity.TYPE_FROG && t != mcentity.TYPE_ZOMBIE_NAUTILUS }
+
+/// `LeashData`: who holds it, by UUID, or where the knot is.
+priv fn leash_kept(tag: view mcnbt.Tag) -> Option<mcnbt.Tag> {
+    let e = mctile.Errs.new(false)
+    let out = mcnbt.Compound.new()
+    if tag is .Compound(_) {
+        let id = mctile.field(tag, "UUID", mut e, mctile.dec_uuid) ?? return .None
+        put_uuid(mut out, "UUID", (id.most, id.least))
+        return .Some(.Compound(move out))
+    }
+    let q = mctile.dec_pos(tag, mut e) ?? return .None
+    return .Some(.IntArray([q.x, q.y, q.z]))
+}
+
+// ---- saving ----
+
+/// `Entity.save`: the entity with its riders, or none for one that rides itself or is of a kind that isn't saved.
+pub fn save_entity<W: mcentity.World + Place + Keeper>(es: mcentity.Entities, w: W, d: mcdata.Dataset, h: mcentity.Handle) -> Option<mcnbt.Compound> {
+    let i = es.slot(h) ?? return .None
+    if es.slot(es.hot[i].vehicle) is .Some(_) { return .None }
+    return save_deep(es, w, d, i, 0)
+}
+
+priv fn save_deep<W: mcentity.World + Place + Keeper>(es: mcentity.Entities, w: W, d: mcdata.Dataset, i: u64, deep: u64) -> Option<mcnbt.Compound> {
+    let t = es.hot[i].type_id
+    // `EntityType.canSerialize`, and those removed for good.
+    if t == mcentity.PLAYER_TYPE_ID || !is_saved(t) || deep >= MOST_RIDERS { return .None }
+    if es.hot[i].removed != mcentity.REMOVED_NOT && es.hot[i].removed != mcentity.REMOVED_UNLOADED { return .None }
+    let out = mcnbt.Compound.new()
+    out.put_string("id", "${mcdata.entity_name(d, t.to_u32())}")
+    save_one(es, w, d, i, mut out)
+    let riders: Vec<mcnbt.Tag> = []
+    for r in es.cold[i].passengers {
+        let .Some(j) = es.slot(r) else { continue }
+        if move save_deep(es, w, d, j, deep + 1) is .Some(c) { riders.push(.Compound(move c)) }
+    }
+    if !riders.is_empty() { out.put_list("Passengers", move riders) }
+    return .Some(move out)
+}
+
+/// `noSave` kinds.
+fn is_saved(t: u16) -> bool { return t != mcentity.TYPE_FISHING_BOBBER && t != mcentity.TYPE_LIGHTNING_BOLT && t != mcentity.TYPE_LEASH_KNOT }
+
+/// `saveWithoutId`, without riders.
+pub fn save_one<W: mcentity.World + Place + Keeper>(es: mcentity.Entities, w: W, d: mcdata.Dataset, i: u64, mut out: mcnbt.Compound) {
+    let e: view mcentity.Hot = es.hot[i]
+    let k: view Keeps = w.keeps()
+    let kept = k.find(es.at(i))
+    if kept is .Some(n) { for x in k.all[n].rest.entries() { out.put(x.key, x.value.clone()) } }
+    if es.slot(e.vehicle) is .Some(v) { put_doubles(mut out, "Pos", [es.hot[v].x, e.y, es.hot[v].z]) } else { put_doubles(mut out, "Pos", [e.x, e.y, e.z]) }
+    put_doubles(mut out, "Motion", [e.vx, e.vy, e.vz])
+    out.put_list("Rotation", [.Float(e.y_rot), .Float(e.x_rot)])
+    out.put_double("fall_distance", e.fall)
+    out.put_short("Fire", e.fire_ticks.to_i16())
+    out.put_short("Air", e.air.to_i16())
+    out.put_bool("OnGround", e.on_ground)
+    out.put_bool("Invulnerable", e.invulnerable)
+    out.put_int("PortalCooldown", e.portal_cooldown)
+    if e.invulnerable_time > 0 { out.put_int("invulnerable_time", e.invulnerable_time) }
+    put_uuid(mut out, "UUID", (e.uuid_hi, e.uuid_lo))
+    if es.cold[i].data.get_cloned(2) is .Some(.Name(json)) { if json != "" { if (try { mctext.Component.from_json(json)? }) is .Ok(name) { out.put("CustomName", mctext.tag_to_mcnbt(name.to_nbt())) } } }
+    if es.cold[i].data.bool(3) { out.put_bool("CustomNameVisible", true) }
+    if e.silent { out.put_bool("Silent", true) }
+    if e.no_gravity { out.put_bool("NoGravity", true) }
+    if e.frozen > 0 { out.put_int("TicksFrozen", e.frozen) }
+    if kept is .Some(n) {
+        if k.all[n].glows { out.put_bool("Glowing", true) }
+        if k.all[n].burns { out.put_bool("HasVisualFire", true) }
+        if !k.all[n].tags.is_empty() {
+            let list: Vec<mcnbt.Tag> = []
+            for t in k.all[n].tags { list.push(.String(t.clone())) }
+            out.put_list("Tags", move list)
+        }
+        if k.all[n].data is .Some(x) { out.put_compound("data", x.clone()) }
+    }
+    if mcentity.is_living(es, i) { save_living(es, w, d, i, mut out) }
+    if mcentity.is_mob(e.type_id) { save_mob(es, w, i, mut out) }
+    save_kind(es, w, d, i, mut out)
+    w.write_more(es, i, mut out)
+}
+
+priv fn effect_tag(d: mcdata.Dataset, e: mcentity.Effect, hidden: [mcentity.Effect], upto: u64) -> mcnbt.Compound {
+    let c = mcnbt.Compound.new()
+    if e.amplifier != 0 { c.put_byte("amplifier", e.amplifier.to_i8()) }
+    if e.duration != 0 { c.put_int("duration", e.duration) }
+    if e.ambient { c.put_bool("ambient", true) }
+    if !e.visible { c.put_bool("show_particles", false) }
+    c.put_bool("show_icon", e.show_icon)
+    // The next to show comes last for its kind.
+    let k = upto
+    while k > 0 {
+        k -= 1
+        if hidden[k].id == e.id {
+            c.put_compound("hidden_effect", effect_tag(d, hidden[k], hidden, k))
+            break
+        }
+    }
+    return c
+}
+
+priv fn save_living<W: mcentity.World + Keeper>(es: mcentity.Entities, w: W, d: mcdata.Dataset, i: u64, mut out: mcnbt.Compound) {
+    let l: view mcentity.Living = es.cold[i].living
+    out.put_float("Health", l.health)
+    out.put_short("HurtTime", l.hurt_time.to_i16())
+    out.put_short("DeathTime", l.death_time.to_i16())
+    out.put_float("AbsorptionAmount", l.absorption)
+    out.put_int("current_impulse_context_reset_grace_time", l.impulse_grace)
+    out.put_list("attributes", attributes_tag(es, w, i))
+    if !l.effects.is_empty() {
+        let list: Vec<mcnbt.Tag> = []
+        for e in l.effects {
+            let c = effect_tag(d, e, l.hidden, l.hidden.len())
+            c.put_string("id", name_of(d, "minecraft:mob_effect", e.id.to_i32()))
+            list.push(.Compound(move c))
+        }
+        out.put_list("active_effects", move list)
+    }
+    out.put_bool("FallFlying", mcentity.flag(es, i, mcentity.FLAG_FALL_FLYING))
+    if es.cold[i].data.block_pos(14) is .Some(q) { put_place(mut out, "sleeping_pos", q) }
+    let brain = mcnbt.Compound.new()
+    brain.put_compound("memories", mcnbt.Compound.new())
+    out.put_compound("Brain", move brain)
+    if meant_uuid(es, w.keeps(), i, MEANS_HURT_BY_PLAYER) is .Some(id) {
+        put_uuid(mut out, "last_hurt_by_player", id)
+        out.put_int("last_hurt_by_player_memory_time", l.player_memory)
+    }
+    if meant_uuid(es, w.keeps(), i, MEANS_HURT_BY) is .Some(id) {
+        put_uuid(mut out, "last_hurt_by_mob", id)
+        out.put_int("ticks_since_last_hurt_by_mob", es.hot[i].tick_count.wrapping_sub(l.last_hurt_by_time))
+    }
+    let worn = mcnbt.Compound.new()
+    for q in 0..SLOTS.len() {
+        if l.equipment[q].empty() { continue }
+        if move w.stack_out(l.equipment[q]).to_nbt() is .Ok(tag) { worn.put(SLOTS[q], move tag) }
+    }
+    if !worn.is_empty() { out.put_compound("equipment", move worn) }
+}
+
+/// The attributes that differ from what their type has, with the modifiers that last. Vanilla also writes those it
+/// only looked at, in no order.
+fn attributes_tag<W: Keeper>(es: mcentity.Entities, w: W, i: u64) -> Vec<mcnbt.Tag> {
+    let usual = mcentity.Attributes.new(es.hot[i].type_id)
+    let list: Vec<mcnbt.Tag> = []
+    let mods: Vec<mcentity.AttrModifier> = []
+    for id in 0u32..40 {
+        if !es.cold[i].living.attrs.has(id) { continue }
+        es.cold[i].living.attrs.modifiers(id, mut mods)
+        let kept: Vec<mcnbt.Tag> = []
+        for m in mods {
+            let name = lasting_name(w.keeps(), id, m.id) ?? continue
+            let c = mcnbt.Compound.new()
+            c.put_string("id", name)
+            c.put_double("amount", m.amount)
+            c.put_string("operation", OPERATIONS[m.operation.to_u64()])
+            kept.push(.Compound(move c))
+        }
+        if kept.is_empty() && es.cold[i].living.attrs.base(id) == usual.base(id) { continue }
+        let c = mcnbt.Compound.new()
+        c.put_string("id", "minecraft:${mcentity.attribute_name(id)}")
+        c.put_double("base", es.cold[i].living.attrs.base(id))
+        if !kept.is_empty() { c.put_list("modifiers", move kept) }
+        list.push(.Compound(move c))
+    }
+    return list
+}
+
+/// `canPickUpLoot`, which two kinds decide by what they hold.
+fn takes_loot(es: mcentity.Entities, i: u64) -> bool {
+    let worn = es.cold[i].living.equipment
+    return match es.hot[i].type_id {
+        mcentity.TYPE_ALLAY => !worn[mcentity.SLOT_MAINHAND].empty() && !mcbrain.has(es, i, mcbrain.M_ITEM_PICKUP_COOLDOWN_TICKS),
+        mcentity.TYPE_SULFUR_CUBE => worn[SLOT_BODY].empty(),
+        _ => es.cold[i].mob.picks_up_loot,
+    }
+}
+
+const SLOT_BODY: u64 = 6
+
+priv fn save_mob<W: mcentity.World + Keeper>(es: mcentity.Entities, w: W, i: u64, mut out: mcnbt.Compound) {
+    let m: view mcentity.Mob = es.cold[i].mob
+    out.put_bool("CanPickUpLoot", takes_loot(es, i))
+    out.put_bool("PersistenceRequired", m.persistent)
+    let chances = mcnbt.Compound.new()
+    for q in 0..SLOTS.len() { if m.drop_chance[q] != 0.085f32 { chances.put_float(SLOTS[q], m.drop_chance[q]) } }
+    if !chances.is_empty() { out.put_compound("drop_chances", move chances) }
+    if es.slot(w.leash_holder(es.hot[i].entity_id)) is .Some(j) {
+        let c = mcnbt.Compound.new()
+        if es.hot[j].type_id == mcentity.TYPE_LEASH_KNOT {
+            put_place(mut out, "leash", (mcphys.floor(es.hot[j].x), mcphys.floor(es.hot[j].y), mcphys.floor(es.hot[j].z)))
+        } else {
+            put_uuid(mut c, "UUID", (es.hot[j].uuid_hi, es.hot[j].uuid_lo))
+            out.put_compound("leash", move c)
+        }
+    }
+    if m.home_radius != -1 {
+        out.put_int("home_radius", m.home_radius)
+        put_place(mut out, "home_pos", m.home)
+    }
+    out.put_bool("LeftHanded", m.left_handed)
+    if w.keeps().find(es.at(i)) is .Some(n) {
+        if w.keeps().all[n].loot is .Some(t) { out.put_string("DeathLootTable", t) }
+        if w.keeps().all[n].loot_seed != 0 { out.put_long("DeathLootTableSeed", w.keeps().all[n].loot_seed) }
+    }
+    if m.no_ai { out.put_bool("NoAI", true) }
+    if mcentity.is_ageable(es.hot[i].type_id) && grows(es.hot[i].type_id) {
+        out.put_int("Age", m.age)
+        out.put_int("ForcedAge", m.forced_age)
+        out.put_bool("AgeLocked", es.cold[i].data.bool(17))
+    }
+    if mcentity.is_animal(es.hot[i].type_id) {
+        out.put_int("InLove", m.in_love)
+        write_meant(es, w, i, mut out, "LoveCause", MEANS_LOVER)
+    }
+}
+
+/// A stack from its NBT, for hosts of brains; none for one that is empty or bad.
+pub fn stack_of_tag<W: Keeper>(mut w: W, tag: mcnbt.Tag) -> Option<mcentity.Stack> {
+    let e = mctile.Errs.new(false)
+    let s = mctile.dec_stack(tag, mut e) ?? return .None
+    return if s.is_empty() { .None } else { .Some(w.stack_in(move s)) }
+}
+
+/// The NBT of a stack, `End` for an empty one.
+pub fn tag_of_stack<W: Keeper>(w: W, stack: mcentity.Stack) -> mcnbt.Tag {
+    if stack.empty() { return .End }
+    return if move w.stack_out(stack).to_nbt() is .Ok(tag) { move tag } else { .End }
+}

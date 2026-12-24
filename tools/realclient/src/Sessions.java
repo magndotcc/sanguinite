@@ -8,6 +8,9 @@ final class Sessions {
     all.put("known", m -> join(m, true));
     all.put("unknown", m -> join(m, false));
     all.put("changed-bytes", Sessions::changed);
+    all.put("changed-stream", Sessions::stream);
+    all.put("extras", Sessions::extras);
+    all.put("online", Online::run);
     all.put("life", m -> Life.run(m, false, "256"));
     all.put("life-flat", m -> Life.run(m, true, "-1"));
   }
@@ -41,5 +44,66 @@ final class Sessions {
         if (e.getValue().noticed == 0) m.report.add(Report.Level.ERROR, "changed-bytes", "no change noticed in " + e.getKey(), "", null);
     }
     Main.out.print(Mutate.text(Mutate.play(m.recorded.get("known"), "Anna", true, 60)));
+  }
+
+  /** Changes one byte of the TCP stream itself, while joining: the length, the compressed data, anything. */
+  static void stream(Main m) throws Exception {
+    Report real = m.report;
+    java.util.Random r = new java.util.Random(8);
+    int noticed = 0;
+    int tried = 0;
+    StringBuilder missed = new StringBuilder();
+    for (String threshold : new String[] {"64", "-1"}) {
+      try (Server s = new Server(m.program, m.work.resolve("run"), true, Map.of("network-compression-threshold", threshold, "view-distance", "3"), List.of(), List.of())) {
+        for (int i = 0; i < 12; i++) {
+          m.report = new Report();
+          m.report.scenario = "changed-stream";
+          Client c = m.client("Anna");
+          long at = r.nextInt(120_000);
+          byte with = (byte) (1 + r.nextInt(255));
+          c.connect("127.0.0.1", s.port);
+          c.wire.tamper = (d, from, to, offset) -> {
+            if (at >= offset && at < offset + to - from) d[(int) (at - offset) + from] ^= with;
+          };
+          m.until(4, () -> c.disconnected != null || !c.report.findings.isEmpty() || c.loaded && c.wire.bytesIn > at + 20_000 || c.ticks > 40);
+          boolean reached = c.wire.bytesIn > at;
+          c.close();
+          m.clients.clear();
+          if (!reached) continue;
+          tried++;
+          if (c.disconnected != null || !c.report.findings.isEmpty()) noticed++;
+          else missed.append(' ').append(at);
+          Thread.sleep(100);
+        }
+      } finally {
+        m.report = real;
+      }
+    }
+    Main.out.printf("%d of %d changed bytes in the TCP stream noticed%s%n", noticed, tried, missed.isEmpty() ? "" : ", not at" + missed);
+    if (tried < 12 || noticed * 2 < tried) m.report.add(Report.Level.ERROR, "changed-stream", "too few changes noticed", noticed + " of " + tried, null);
+  }
+
+  /** What a server can ask for before a player joins, and the ping of the server list. */
+  static void extras(Main m) throws Exception {
+    java.nio.file.Path dir = m.work.resolve("run");
+    Server.clear(dir);
+    java.nio.file.Files.createDirectories(dir.resolve("codeofconduct"));
+    java.nio.file.Files.writeString(dir.resolve("codeofconduct/en_us.txt"), "Be kind.\n");
+    try (Server s = new Server(m.program, dir, false, Map.of("enable-code-of-conduct", "true", "resource-pack", "http://127.0.0.1:9/pack.zip",
+        "resource-pack-sha1", "0123456789abcdef0123456789abcdef01234567", "require-resource-pack", "true", "resource-pack-prompt", "{\"text\":\"Please\"}",
+        "bug-report-link", "http://127.0.0.1/bugs", "motd", "two\\nlines"), List.of(), List.of())) {
+      Status.ping(m, s.port);
+      Client a = m.client("Anna");
+      a.connect("127.0.0.1", s.port);
+      m.need("joins after the code of conduct and the resource pack", 20, () -> a.loaded);
+      for (String t : List.of("code_of_conduct", "resource_pack_push", "server_links"))
+        m.expect("is asked: " + t, 0, () -> a.received.containsKey("configuration minecraft:" + t));
+      Client b = m.client("Bert");
+      b.acceptResourcePack = false;
+      b.connect("127.0.0.1", s.port);
+      m.expect("who declines the required pack is thrown out", 10, () -> b.disconnected != null);
+      String bad = s.stop();
+      if (bad != null) m.report.add(Report.Level.ERROR, "session", "stops cleanly", bad, null);
+    }
   }
 }

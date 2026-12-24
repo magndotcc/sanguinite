@@ -353,6 +353,9 @@ public final class Rig {
                     m.invoke(e, null, n(v));
                 }
                 case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(null);
+                case "awake" -> ((net.minecraft.world.entity.boss.wither.WitherBoss) e).makeInvulnerable();
+                case "boost" -> ((net.minecraft.world.entity.ItemSteerable) e).boost();
+                case "input" -> ((ServerPlayer) e).setLastClientInput(new net.minecraft.world.entity.player.Input((n(v) & 1) != 0, (n(v) & 2) != 0, false, false, false, false, false));
                 case "swallow" -> ((net.minecraft.world.entity.monster.cubemob.SulfurCube) e).equipItem(item(v));
                 case "shear" -> { var c = (net.minecraft.world.entity.monster.cubemob.SulfurCube) e; if (c.readyForShearing()) c.shear(level, net.minecraft.sounds.SoundSource.PLAYERS, ItemStack.EMPTY); }
                 case "lit" -> ((net.minecraft.world.entity.monster.cubemob.SulfurCube) e).primeTime(n(v) != 0);

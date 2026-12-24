@@ -484,6 +484,27 @@ function changedBlocks (bot) {
   return changed
 }
 
+// A direction in which a player can walk 1.25 blocks (and the body's half width) level: only air at feet and head.
+function freeWay (bot, chunks, pos) {
+  const changed = changedBlocks(bot), minY = minYFor(bot), y = Math.floor(pos.y)
+  const air = (x, y, z) => {
+    const key = `${Math.floor(x / 16)},${Math.floor(z / 16)}`
+    const now = changed.get(key)?.get(`${x},${y},${z}`)
+    if (now !== undefined) return now === 0
+    try { return chunks.has(key) && chunkBlock(chunks.get(key), x, y, z, minY) === 0 } catch { return false }
+  }
+  const free = ([dx, dz]) => {
+    for (let step = 0; step <= 1.25; step += 0.25) {
+      for (const [ax, az] of [[-0.3, -0.3], [-0.3, 0.3], [0.3, -0.3], [0.3, 0.3]]) {
+        const x = Math.floor(pos.x + dx * step + ax), z = Math.floor(pos.z + dz * step + az)
+        if (!air(x, y, z) || !air(x, y + 1, z)) return false
+      }
+    }
+    return true
+  }
+  return [[1, 1], [1, 0], [0, 1], [-1, 0], [0, -1], [-1, -1], [1, -1], [-1, 1]].find(free)
+}
+
 function findGroundTarget (bot, chunks, pos, far) {
   const changed = changedBlocks(bot)
   const minY = minYFor(bot)
@@ -702,27 +723,33 @@ async function malformed_input (ctx) {
 // Replace the movement placeholder with the real implementation.
 async function movement_real (ctx) {
   const bot = await joinBot(ctx, uniqueName('Mov'))
-  const start = bot.lastPosition
-  assert(start, 'no start position')
-  const mark = bot.mark()
-  const target = { x: start.x + 1.25, y: start.y, z: start.z + 1.25 }
-  for (let i = 1; i <= 5; i++) {
-    const t = i / 5
-    await bot.moveTo(start.x + (target.x - start.x) * t, start.y, start.z + (target.z - start.z) * t, { yaw: 30, pitch: 10 })
-    await sleep(40)
-  }
-  // Wait a couple of server ticks; a correcting teleport to somewhere else means rubber-banding.
-  await sleep(1200)
-  assert(!bot.conn.ended && !bot.connectionError, 'connection ended after movement')
-  const corrections = bot.packets.slice(mark).filter(p => p.state === 'play' && p.name === 'player_position' && p.decoded)
-  for (const c of corrections) {
-    const d = c.decoded
-    const dx = Math.abs(d.x - target.x), dz = Math.abs(d.z - target.z)
-    if (dx > 0.5 || dz > 0.5) throw new Error(`server rubber-banded player to ${d.x},${d.y},${d.z} (target ${target.x},${target.y},${target.z})`)
+  const { chunks } = await collectChunksNear(bot)
+  assert(bot.lastPosition, 'no start position')
+  const all = [[1, 1], [1, 0], [0, 1], [-1, 0], [0, -1], [-1, -1], [1, -1], [-1, 1]]
+  // Through air it has to work. Plants are in the way of nothing, but slopes and trees are, so without a way through
+  // air the other directions are tried: one of them without a correction is enough.
+  const sure = freeWay(bot, chunks, bot.lastPosition)
+  let refused = ''
+  for (const way of sure ? [sure] : all) {
+    const start = { ...bot.lastPosition }
+    const mark = bot.mark()
+    const target = { x: start.x + way[0] * 1.25, y: start.y, z: start.z + way[1] * 1.25 }
+    for (let i = 1; i <= 5; i++) {
+      const t = i / 5
+      await bot.moveTo(start.x + (target.x - start.x) * t, start.y, start.z + (target.z - start.z) * t, { yaw: 30, pitch: 10 })
+      await sleep(40)
+    }
+    // Wait a couple of server ticks; a correcting teleport to somewhere else means rubber-banding.
+    await sleep(1200)
+    assert(!bot.conn.ended && !bot.connectionError, 'connection ended after movement')
+    const corrections = bot.packets.slice(mark).filter(p => p.state === 'play' && p.name === 'player_position' && p.decoded)
     // Accept a tiny tolerance snap near the requested position.
+    const back = corrections.map(c => c.decoded).find(d => Math.abs(d.x - target.x) > 0.5 || Math.abs(d.z - target.z) > 0.5)
+    if (!back) return `moved ${(target.x - start.x).toFixed(2)},0,${(target.z - start.z).toFixed(2)}; corrections=${corrections.length}${sure ? '' : ', past plants'}`
+    refused = `server rubber-banded player to ${back.x},${back.y},${back.z} (target ${target.x},${target.y},${target.z})`
+    if (sure) throw new Error(refused)
   }
-  // Send a status request on a separate connection to ensure worker still healthy is not needed here.
-  return `moved ${(target.x - start.x).toFixed(2)},0,${(target.z - start.z).toFixed(2)}; corrections=${corrections.length}`
+  throw new Error(`no direction works: ${refused}`)
 }
 
 export const scenarios = [

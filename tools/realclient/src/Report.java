@@ -50,6 +50,13 @@ final class Report {
     return HexFormat.of().formatHex(b, 0, n) + (n < b.length ? "... (" + b.length + " bytes)" : "");
   }
 
+  /** Every finding with its details, to tell new ones from those a session has anyway. */
+  java.util.Set<String> keys() {
+    java.util.Set<String> k = new java.util.HashSet<>();
+    findings.forEach((n, f) -> k.add(n + "|" + f.detail));
+    return k;
+  }
+
   int errors() {
     int n = 0;
     for (Finding f : findings.values()) if (f.level == Level.ERROR) n++;

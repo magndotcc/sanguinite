@@ -1,0 +1,240 @@
+// Blocks that move, lift and count entities in the running game: pistons, blocks that grow taller, plates and strings.
+namespace bmc
+
+/// A piston's step, whose push on entities is still to come.
+@derive(Copy)
+pub struct Shove {
+    pos: mcblock.Pos
+    moving: mcblock.Moving
+    /// Its progress after the step.
+    next: f32
+}
+
+fn stride_of(d: u8) -> (f64, f64, f64) {
+    let v: (f64, f64, f64) = match d { 0 => (0.0, -1.0, 0.0), 1 => (0.0, 1.0, 0.0), 2 => (0.0, 0.0, -1.0), 3 => (0.0, 0.0, 1.0), 4 => (-1.0, 0.0, 0.0), _ => (1.0, 0.0, 0.0) }
+    v
+}
+
+fn moved_box(b: mcphys.Aabb, x: f64, y: f64, z: f64) -> mcphys.Aabb {
+    mcphys.Aabb { min_x: b.min_x + x, min_y: b.min_y + y, min_z: b.min_z + z, max_x: b.max_x + x, max_y: b.max_y + y, max_z: b.max_z + z }
+}
+
+fn joined(a: mcphys.Aabb, b: mcphys.Aabb) -> mcphys.Aabb {
+    mcphys.Aabb {
+        min_x: a.min_x.min(b.min_x), min_y: a.min_y.min(b.min_y), min_z: a.min_z.min(b.min_z),
+        max_x: a.max_x.max(b.max_x), max_y: a.max_y.max(b.max_y), max_z: a.max_z.max(b.max_z),
+    }
+}
+
+fn boxes_meet(a: mcphys.Aabb, b: mcphys.Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x && a.min_y < b.max_y && a.max_y > b.min_y && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+/// `PistonMath.getMovementArea`: what the front of a box goes through.
+fn swept(b: mcphys.Aabb, d: u8, far: f64) -> mcphys.Aabb {
+    match d {
+        0 => mcphys.Aabb { min_x: b.min_x, min_y: b.min_y - far, min_z: b.min_z, max_x: b.max_x, max_y: b.min_y, max_z: b.max_z },
+        1 => mcphys.Aabb { min_x: b.min_x, min_y: b.max_y, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y + far, max_z: b.max_z },
+        2 => mcphys.Aabb { min_x: b.min_x, min_y: b.min_y, min_z: b.min_z - far, max_x: b.max_x, max_y: b.max_y, max_z: b.min_z },
+        3 => mcphys.Aabb { min_x: b.min_x, min_y: b.min_y, min_z: b.max_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z + far },
+        4 => mcphys.Aabb { min_x: b.min_x - far, min_y: b.min_y, min_z: b.min_z, max_x: b.min_x, max_y: b.max_y, max_z: b.max_z },
+        _ => mcphys.Aabb { min_x: b.max_x, min_y: b.min_y, min_z: b.min_z, max_x: b.max_x + far, max_y: b.max_y, max_z: b.max_z },
+    }
+}
+
+/// `getMovement`: how far `b` has to go to be out of `out`.
+fn way_out(out: mcphys.Aabb, d: u8, b: mcphys.Aabb) -> f64 {
+    match d { 0 => b.max_y - out.min_y, 1 => out.max_y - b.min_y, 2 => b.max_z - out.min_z, 3 => out.max_z - b.min_z, 4 => b.max_x - out.min_x, _ => out.max_x - b.min_x }
+}
+
+/// `getPistonPushReaction` other than `IGNORE_ENTITY`.
+fn is_pushed(es: mcentity.Entities, i: u64) -> bool {
+    let t = es.hot[i].type_id
+    if es.cold[i].living.spectator { return false }
+    !(t == mcentity.TYPE_MARKER || t == mcentity.TYPE_AREA_EFFECT_CLOUD || t == mcentity.TYPE_INTERACTION || t == mcentity.TYPE_OMINOUS_ITEM_SPAWNER
+        || t == mcentity.TYPE_BLOCK_DISPLAY || t == mcentity.TYPE_ITEM_DISPLAY || t == mcentity.TYPE_TEXT_DISPLAY)
+}
+
+/// The collision boxes of a state at a block, in the world.
+fn LiveWorld.boxes_of(w: LiveWorld, state: u32, p: mcblock.Pos) -> Vec<mcphys.Aabb> {
+    let info = w.states.info(state, p.x, p.y, p.z)
+    let out: Vec<mcphys.Aabb> = []
+    for k in w.states.shapes.box_start(info.shape)..w.states.shapes.box_end(info.shape) {
+        out.push(moved_box(w.states.shapes.box(k), p.x.to_f64() + info.offset_x, p.y.to_f64() + info.offset_y, p.z.to_f64() + info.offset_z))
+    }
+    out
+}
+
+/// Pushes what stands in the way of the pistons that moved in this tick. Players are moved by their own clients.
+pub fn Game.shove_all(mut g: Game) {
+    if g.level.w.work.shoves.is_empty() { return }
+    let b = g.lend()
+    for s in std.mem.take(mut g.level.w.work.shoves) {
+        g.shove_met(mut b, s)
+        g.shove_stuck(mut b, s)
+    }
+    g.give_back(b)
+}
+
+/// How far out the block is, `getExtendedProgress` before the step.
+fn Shove.out(s: Shove) -> f64 { (if s.moving.extending { s.moving.progress - 1.0f32 } else { 1.0f32 - s.moving.progress }).to_f64() }
+fn Shove.way(s: Shove) -> u8 { if s.moving.extending { s.moving.dir } else { s.moving.dir ^ 1 } }
+
+/// `moveEntityByPiston`.
+fn Game.nudge(mut g: Game, mut b: Bodies, h: mcentity.Handle, d: u8, far: f64) {
+    let .Some(i) = b.es.slot(h) else { return }
+    if b.es.hot[i].type_id == mcentity.PLAYER_TYPE_ID { return }
+    let (x, y, z) = stride_of(d)
+    mcentity.move_entity(mut b.es, mut g, mut b.env, i, x * far, y * far, z * far)
+    mcentity.effects_from_blocks(mut b.es, mut g, mut b.env, i)
+}
+
+fn taken_head(b: mcblock.Blocks, base: u32, short: bool) -> u32 {
+    let head = b.with_dir(b.dflt(mcblock.B_PISTON_HEAD), mcblock.P_FACING, b.facing(base))
+    b.with(b.with_ix(head, mcblock.P_TYPE, if b.of(base, mcblock.B_STICKY_PISTON) { 1 } else { 0 }), mcblock.P_SHORT, short)
+}
+
+/// `moveCollidedEntities`.
+priv fn Game.shove_met(mut g: Game, mut b: Bodies, s: Shove) {
+    let m = s.moving
+    let d = s.way()
+    let state = m.state
+    // A piston on its way back collides as the head it takes in.
+    if !m.extending && m.source && (g.level.b.of(state, mcblock.B_PISTON) || g.level.b.of(state, mcblock.B_STICKY_PISTON)) { state = taken_head(g.level.b, state, m.progress > 0.25f32) }
+    let (sx, sy, sz) = stride_of(m.dir)
+    let out = s.out()
+    let boxes: Vec<mcphys.Aabb> = []
+    for box in g.level.w.boxes_of(state, s.pos) { boxes.push(moved_box(box, sx * out, sy * out, sz * out)) }
+    if boxes.is_empty() { return }
+    let all = boxes[0]
+    for box in boxes { all = joined(all, box) }
+    let far = (s.next - m.progress).to_f64()
+    let near: Vec<mcentity.Handle> = []
+    b.es.in_box(joined(swept(all, d, far), all), mut near)
+    let slime = g.level.b.of(m.state, mcblock.B_SLIME_BLOCK)
+    let (wx, wy, wz) = stride_of(d)
+    for h in near {
+        let .Some(i) = b.es.slot(h) else { continue }
+        if !is_pushed(b.es, i) { continue }
+        if slime && b.es.hot[i].type_id != mcentity.PLAYER_TYPE_ID {
+            if wx != 0.0 { b.es.hot[i].vx = wx }
+            if wy != 0.0 { b.es.hot[i].vy = wy }
+            if wz != 0.0 { b.es.hot[i].vz = wz }
+        }
+        let go: f64 = 0.0
+        for box in boxes {
+            let path = swept(box, d, far)
+            let own = b.es.hot[i].bb
+            if !boxes_meet(path, own) { continue }
+            go = go.max(way_out(path, d, own))
+            if go >= far { break }
+        }
+        if go <= 0.0 { continue }
+        g.nudge(mut b, h, d, go.min(far) + 0.01)
+        if m.extending || !m.source { continue }
+        // `fixEntityWithinPistonBase`: nobody is drawn into the piston itself.
+        let .Some(k) = b.es.slot(h) else { continue }
+        let own = b.es.hot[k].bb
+        let base = mcphys.Aabb { min_x: s.pos.x.to_f64(), min_y: s.pos.y.to_f64(), min_z: s.pos.z.to_f64(), max_x: s.pos.x.to_f64() + 1.0, max_y: s.pos.y.to_f64() + 1.0, max_z: s.pos.z.to_f64() + 1.0 }
+        if !boxes_meet(own, base) { continue }
+        let inner = mcphys.Aabb {
+            min_x: own.min_x.max(base.min_x), min_y: own.min_y.max(base.min_y), min_z: own.min_z.max(base.min_z),
+            max_x: own.max_x.min(base.max_x), max_y: own.max_y.min(base.max_y), max_z: own.max_z.min(base.max_z),
+        }
+        let back = way_out(base, d ^ 1, own) + 0.01
+        if (back - (way_out(base, d ^ 1, inner) + 0.01)).abs() < 0.01 { g.nudge(mut b, h, d ^ 1, back.min(far) + 0.01) }
+    }
+}
+
+/// `moveStuckEntities`: honey takes along what stands on it.
+priv fn Game.shove_stuck(mut g: Game, mut b: Bodies, s: Shove) {
+    let d = s.way()
+    if d < 2 || !g.level.b.of(s.moving.state, mcblock.B_HONEY_BLOCK) { return }
+    let (sx, _, sz) = stride_of(s.moving.dir)
+    let out = s.out()
+    let (x, y, z) = (s.pos.x.to_f64() + sx * out, s.pos.y.to_f64(), s.pos.z.to_f64() + sz * out)
+    let box = mcphys.Aabb { min_x: x, min_y: y + 0.9375, min_z: z, max_x: x + 1.0, max_y: y + 1.5000010000000001, max_z: z + 1.0 }
+    let near: Vec<mcentity.Handle> = []
+    b.es.in_box(box, mut near)
+    for h in near {
+        let .Some(i) = b.es.slot(h) else { continue }
+        if !is_pushed(b.es, i) || !b.es.hot[i].on_ground { continue }
+        let (ex, ez) = (b.es.hot[i].x, b.es.hot[i].z)
+        if ex >= box.min_x && ex <= box.max_x && ez >= box.min_z && ez <= box.max_z { g.nudge(mut b, h, d, (s.next - s.moving.progress).to_f64()) }
+    }
+}
+
+/// `Block.pushEntitiesUp`.
+fn LiveWorld.lift(mut w: LiveWorld, p: mcblock.Pos, old: u32, new: u32) {
+    let was = w.boxes_of(old, p)
+    let grown: Vec<mcphys.Aabb> = []
+    for b in w.boxes_of(new, p) {
+        // What only the new shape fills, for blocks that differ in their height.
+        let low = b.min_y
+        for o in was { if o.min_x <= b.min_x && o.max_x >= b.max_x && o.min_z <= b.min_z && o.max_z >= b.max_z && o.min_y <= low { low = low.max(o.max_y) } }
+        if low < b.max_y { grown.push(mcphys.Aabb { min_x: b.min_x, min_y: low, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z }) }
+    }
+    if grown.is_empty() { return }
+    let all = grown[0]
+    for b in grown { all = joined(all, b) }
+    let near: Vec<mcentity.Handle> = w.life.in_box(all).to_owned()
+    for h in near {
+        let .Some(i) = w.life.es.slot(h) else { continue }
+        if w.life.es.cold[i].living.spectator || w.life.es.hot[i].type_id == mcentity.PLAYER_TYPE_ID { continue }
+        let own = w.life.es.hot[i].bb
+        // From one block higher down onto the new shape.
+        let fall: f64 = 1.0
+        for b in grown {
+            if own.min_x < b.max_x - 1.0e-7 && own.max_x > b.min_x + 1.0e-7 && own.min_z < b.max_z - 1.0e-7 && own.max_z > b.min_z + 1.0e-7 { fall = fall.min((own.min_y + 1.0 - b.max_y).max(0.0)) }
+        }
+        mcentity.move_to(mut w.life.es, i, w.life.es.hot[i].x, w.life.es.hot[i].y + 1.0 - fall, w.life.es.hot[i].z)
+    }
+}
+
+fn fine(v: i32) -> f64 { v.to_f64() / 160.0 }
+
+/// How many entities that set off blocks are in a box of 160ths of a block.
+fn LiveWorld.count_in(w: LiveWorld, p: mcblock.Pos, box: [i32; 6], what: mcblock.Sought) -> i32 {
+    let area = mcphys.Aabb {
+        min_x: p.x.to_f64() + fine(box[0]), min_y: p.y.to_f64() + fine(box[1]), min_z: p.z.to_f64() + fine(box[2]),
+        max_x: p.x.to_f64() + fine(box[3]), max_y: p.y.to_f64() + fine(box[4]), max_z: p.z.to_f64() + fine(box[5]),
+    }
+    let near: Vec<mcentity.Handle> = []
+    w.life.es.in_box(area, mut near)
+    let n: i32 = 0
+    for h in near {
+        let .Some(i) = w.life.es.slot(h) else { continue }
+        let t = w.life.es.hot[i].type_id
+        // `isIgnoringBlockTriggers`.
+        if w.life.es.cold[i].living.spectator || t == mcentity.TYPE_BAT || t == mcentity.TYPE_MARKER { continue }
+        let counts = match what {
+            .Any => true,
+            .Living => mcentity.is_living(w.life.es, i),
+            .Minecart => mcentity.is_minecart(t),
+            .Arrow => t == mcentity.TYPE_ARROW || t == mcentity.TYPE_SPECTRAL_ARROW || t == mcentity.TYPE_TRIDENT,
+        }
+        if counts { n += 1 }
+    }
+    n
+}
+
+/// `EntityType.create` by name, looking towards `yaw`; the kinds that hatch come as babies.
+fn LiveWorld.bring(mut w: LiveWorld, kind: str, x: f64, y: f64, z: f64, yaw: f32) -> Option<u64> {
+    let name = if kind.contains(":") { kind.clone() } else { "minecraft:${kind}" }
+    let found: Option<u16> = if w.work.data is .Some(d) { if mcdata.entity_find(d.view(), name) is .Some(e) { .Some(mcdata.entity_type_id(d.view(), e)) } else { .None } } else { .None }
+    let h = w.life.make(found?, x, y, z)
+    let i = w.life.es.slot(h)?
+    w.life.es.hot[i].y_rot = yaw
+    if mcentity.is_living(w.life.es, i) { w.life.es.cold[i].living.y_head = yaw }
+    let t = w.life.es.hot[i].type_id
+    if t == mcentity.TYPE_TURTLE || t == mcentity.TYPE_SNIFFER || t == mcentity.TYPE_HAPPY_GHAST { mcentity.set_baby(mut w.life.es, i, true) }
+    .Some(i)
+}
+
+/// `FoodData.eat` for the player who acts, when they may.
+fn LiveWorld.feed(mut w: LiveWorld, food: i32, modifier: f32) -> bool {
+    let .Some(i) = w.life.es.slot(w.acting_body()) else { return false }
+    if !w.life.es.cold[i].living.creative && w.life.es.cold[i].living.food.level >= 20 { return false }
+    w.life.es.cold[i].living.food.eat_modifier(food, modifier)
+    true
+}

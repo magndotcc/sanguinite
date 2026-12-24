@@ -211,8 +211,23 @@ final class Client {
     return d;
   }
 
+  /** What went to and fro, for reading afterwards. */
+  java.io.PrintWriter trace;
+  private static final Set<String> SILENT = Set.of("level_chunk_with_light", "light_update", "chunk_batch_start", "chunk_batch_finished", "registry_data", "update_tags", "commands", "bundle_delimiter", "set_entity_motion", "forget_level_chunk");
+
+  private void note(String s) {
+    trace.println(ticks + " " + s);
+    trace.flush();
+  }
+
+  private static String brief(Packet<?> p) {
+    String s = p.toString();
+    return s.startsWith("net.minecraft") ? "" : s.length() > 400 ? s.substring(0, 400) + "..." : s;
+  }
+
   void send(Packet<?> p) {
     if (wire == null) return;
+    if (trace != null && p != ServerboundClientTickEndPacket.INSTANCE && !(p instanceof ServerboundMovePlayerPacket)) note("> " + p.type().id().getPath() + " " + brief(p));
     ByteBuf b = Unpooled.buffer();
     encode(out, b, p);
     try {
@@ -298,6 +313,7 @@ final class Client {
     Report.Seen seen = report.seen.computeIfAbsent(nowType, k -> new Report.Seen());
     seen.count++;
     seen.bytes += raw.length;
+    if (trace != null && !SILENT.contains(p.type().id().getPath())) note("< " + p.type().id().getPath() + " " + (raw.length <= 200 ? Report.hex(raw) + " " : "") + brief(p));
     if (b.isReadable()) error("bytes left over", b.readableBytes() + " of " + raw.length);
     again(raw, p, seen);
     if (inBundle && p.isTerminal()) error("terminal packet in a bundle", "");
@@ -329,8 +345,8 @@ final class Client {
     return !t.endsWith(":login") && !t.endsWith(":respawn") && !t.endsWith(":start_configuration") && !t.endsWith(":bundle_delimiter");
   }
 
-  /** Takes a changed packet; true when the client noticed something. Its report and its state of connection stay as they were. */
-  boolean probe(byte[] bad) {
+  /** Takes a changed packet; true when the client noticed something that the unchanged session doesn't show ({@code expected}). Its report and its state of connection stay as they were. */
+  boolean probe(byte[] bad, Set<String> expected) {
     // Another type now, and one that would end the state: seen as a wrong packet, not taken.
     String t = typeOf(bad);
     if (t.contains(" packet ")) return true;
@@ -346,7 +362,7 @@ final class Client {
     int cx = w.centerX, cz = w.centerZ, radius = w.radius;
     report = new Report();
     receive(bad);
-    boolean noticed = !report.findings.isEmpty() || disconnected != null;
+    boolean noticed = !expected.containsAll(report.keys()) || disconnected != null;
     report = was;
     disconnected = null;
     menu = ints[0];
@@ -520,6 +536,15 @@ final class Client {
         }
       }
       case ClientboundCookieRequestPacket c -> send(new ServerboundCookieResponsePacket(c.key(), null));
+      case ClientboundServerLinksPacket l -> {
+        for (var e : l.links()) {
+          try {
+            net.minecraft.util.Util.parseAndValidateUntrustedUri(e.link());
+          } catch (java.net.URISyntaxException x) {
+            error("a link the client refuses", e.toString());
+          }
+        }
+      }
       default -> {
         return false;
       }
@@ -622,6 +647,7 @@ final class Client {
         objectives.clear();
         bosses.clear();
         enter(l.commonPlayerSpawnInfo(), l.chunkRadius());
+        startChatSession();
       }
       case ClientboundRespawnPacket r -> {
         respawns++;
@@ -918,6 +944,7 @@ final class Client {
     for (ClientboundPlayerInfoUpdatePacket.Entry e : i.entries()) {
       if (add) {
         players.put(e.profileId(), e.profile().name());
+        e.profile().properties().get("textures").forEach(x -> skins.put(e.profileId(), x.value()));
         validators.putIfAbsent(e.profileId(), secureChat ? SignedMessageValidator.REJECT_ALL : SignedMessageValidator.ACCEPT_UNSIGNED);
       } else if (!players.containsKey(e.profileId())) {
         error("info on a player who is not listed, the client ignores it", e.toString());
@@ -1236,9 +1263,38 @@ final class Client {
     send(new ServerboundChatCommandPacket(c));
   }
 
+  /** The player's keys for signed chat; none in offline mode, as with the real client. */
+  net.minecraft.world.entity.player.ProfileKeyPair chatKeys;
+  private net.minecraft.network.chat.SignedMessageChain.Encoder signer;
+  final Map<UUID, String> skins = new HashMap<>();
+
+  private void startChatSession() {
+    signer = null;
+    if (chatKeys == null) return;
+    var s = net.minecraft.network.chat.LocalChatSession.create(chatKeys);
+    signer = s.createMessageEncoder(id);
+    send(new ServerboundChatSessionUpdatePacket(s.asRemote().asData()));
+  }
+
+  private net.minecraft.network.chat.MessageSignature sign(String text, Instant now, long salt, net.minecraft.network.chat.LastSeenMessages seen) {
+    return signer == null ? null : signer.pack(new SignedMessageBody(text, now, salt, seen));
+  }
+
   void say(String text) {
     var u = lastSeen.generateAndApplyUpdate();
-    send(new ServerboundChatPacket(text, Instant.now(), 0L, Optional.empty(), u.update()));
+    Instant now = Instant.now();
+    long salt = signer == null ? 0 : java.util.concurrent.ThreadLocalRandom.current().nextLong();
+    send(new ServerboundChatPacket(text, now, salt, Optional.ofNullable(sign(text, now, salt, u.lastSeen())), u.update()));
+  }
+
+  /** A command with one message argument, signed as the real client does it. */
+  void signedCommand(String command, String argument, String text) {
+    var u = lastSeen.generateAndApplyUpdate();
+    Instant now = Instant.now();
+    long salt = java.util.concurrent.ThreadLocalRandom.current().nextLong();
+    var s = sign(text, now, salt, u.lastSeen());
+    var all = new net.minecraft.commands.arguments.ArgumentSignatures(s == null ? List.of() : List.of(new net.minecraft.commands.arguments.ArgumentSignatures.Entry(argument, s)));
+    send(new ServerboundChatCommandSignedPacket(command, now, salt, all, u.update()));
   }
 
   void dig(BlockPos q, ServerboundPlayerActionPacket.Action a) {

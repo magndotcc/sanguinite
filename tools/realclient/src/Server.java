@@ -29,7 +29,7 @@ final class Server implements AutoCloseable {
     }
     Map<String, String> p = new TreeMap<>(Map.of(
         "server-ip", "127.0.0.1", "online-mode", "false", "level-type", "minecraft:flat", "view-distance", "8", "level-seed", "4711",
-        "network-compression-threshold", "256", "spawn-protection", "0", "motd", "realclient", "difficulty", "normal"));
+        "network-compression-threshold", "256", "spawn-protection", "0", "white-list", "false", "difficulty", "normal"));
     p.putAll(settings);
     p.put("server-port", "" + port);
     StringBuilder text = new StringBuilder();
@@ -65,6 +65,35 @@ final class Server implements AutoCloseable {
     try (var s = Files.walk(dir)) {
       s.sorted(java.util.Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
     }
+  }
+
+  /** Seconds each thread of the server has run, and has waited for a free processor: by thread name. */
+  java.util.Map<String, double[]> threads() throws IOException {
+    java.util.Map<String, double[]> out = new TreeMap<>();
+    try (var t = Files.list(Path.of("/proc/" + process.pid() + "/task"))) {
+      for (Path q : t.toList()) {
+        try {
+          String[] n = Files.readString(q.resolve("schedstat")).trim().split(" ");
+          out.put(q.getFileName() + " " + Files.readString(q.resolve("comm")).trim(), new double[] {Long.parseLong(n[0]) / 1e9, Long.parseLong(n[1]) / 1e9});
+        } catch (IOException e) {
+          continue; // the thread has ended
+        }
+      }
+    }
+    return out;
+  }
+
+  /** The busiest threads since an earlier look. */
+  String busy(java.util.Map<String, double[]> before) throws IOException {
+    List<String> l = new ArrayList<>();
+    threads().entrySet().stream()
+        .map(e -> {
+          double[] b = before.getOrDefault(e.getKey(), new double[2]);
+          return Map.entry(e.getKey(), new double[] {e.getValue()[0] - b[0], e.getValue()[1] - b[1]});
+        })
+        .sorted((x, y) -> Double.compare(y.getValue()[0] + y.getValue()[1], x.getValue()[0] + x.getValue()[1])).limit(4)
+        .forEach(e -> l.add(String.format("%s ran %.1f waited %.1f", e.getKey().replaceAll("^\\d+ ", ""), e.getValue()[0], e.getValue()[1])));
+    return String.join("; ", l);
   }
 
   String tail() throws IOException {

@@ -1,0 +1,250 @@
+// What clients say about their player's hands, with vanilla's checks of it (`ServerGamePacketListenerImpl`), and what
+// happens to hands each tick.
+namespace mcuse
+
+const C_INTERACT_ANIMATION: i32 = 41
+
+/// `getInteractAnimation`.
+fn interact_swing(s: mcslot.ItemStack) -> mcslot.SwingAnimation {
+    match mcitem.component_of(s, C_INTERACT_ANIMATION) { .Some(mcslot.Component.InteractAnimation(a)) => a, _ => WHACK }
+}
+
+/// `swingAndResetAttackStrength` after an answer that swings the arm; `how` is the item's as it was before.
+fn swing_after<W: Host>(mut w: W, mut es: mcentity.Entities, i: u64, hand: u8, a: Answer, how: mcslot.SwingAnimation) {
+    if !(a is .Success | .SuccessServer) { return }
+    let _ = swing_arm(mut w, mut es, i, hand, how, a is .SuccessServer)
+    restart_both(mut w, i)
+}
+
+// ---- clicks ----
+
+/// `handleUseItem`: a click into the air, with where the client looked.
+pub fn use_click<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, hand: u8, y_rot: f32, x_rot: f32) -> Answer {
+    if held(w, i, hand).is_empty() { return .Pass }
+    let how = interact_swing(held(w, i, hand))
+    let (y, x) = (mcphys.wrap_degrees(y_rot), mcphys.wrap_degrees(x_rot))
+    if x != es.hot[i].x_rot || y != es.hot[i].y_rot {
+        es.hot[i].y_rot = y
+        es.hot[i].x_rot = std.num.clamp(x, -90.0f32, 90.0f32)
+        es.hot[i].x_rot_o = es.hot[i].x_rot
+    }
+    let a = use_item(mut w, mut es, mut env, i, hand)
+    swing_after(mut w, mut es, i, hand, a, how)
+    a
+}
+
+/// `handleUseItemOn`: a click on a block of a world between `low` and `top`. `lost` says that the client has yet to
+/// confirm where it was put (`awaitingPositionFromClient`).
+pub fn block_click<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, hand: u8, h: mcphys.BlockHit, low: i32, top: i32, lost: bool) {
+    let p = mcblock.pos(h.bx, h.by, h.bz)
+    let me = es.hot[i].entity_id
+    if !in_block_range(es, i, p, 1.0) { return }
+    let (x, y, z) = (h.x - (p.x.to_f64() + 0.5), h.y - (p.y.to_f64() + 0.5), h.z - (p.z.to_f64() + 0.5))
+    if !(x.abs() < 1.0000001 && y.abs() < 1.0000001 && z.abs() < 1.0000001) { return }
+    if p.y > top || p.y < low {
+        Host.told(mut w, .BuildLimit { player: me, high: p.y > top, limit: if p.y > top { top } else { low } })
+        return
+    }
+    let face = h.face.to_u8()
+    if !Host.protects(mut w, me, p) {
+        if !lost && Host.may_interact(w, me, p.x, p.y, p.z) {
+            let how = interact_swing(held(w, i, hand))
+            let item = held(w, i, hand).item_id
+            let a = use_item_on(mut w, mut es, mut env, i, hand, h)
+            if a.done() { did(mut w, es, i, .UsedAnyBlock { x: p.x, y: p.y, z: p.z, stack: what_is_left(w, i, hand, item) }) }
+            let tried = !a.done() && places(Host.lore(w), user(w, i), held(w, i, hand))
+            if face == mcblock.UP && p.y >= top && tried { Host.told(mut w, .BuildLimit { player: me, high: true, limit: top }) } else { swing_after(mut w, mut es, i, hand, a, how) }
+            if tried {
+                if face == mcblock.UP && p.y >= top { Host.told(mut w, .BuildLimit { player: me, high: true, limit: top }) } else if face == mcblock.DOWN && p.y <= low { Host.told(mut w, .BuildLimit { player: me, high: false, limit: low }) }
+            } else { swing_after(mut w, mut es, i, hand, a, how) }
+        } else {
+            Host.told(mut w, .BuildLimit { player: me, high: true, limit: top })
+        }
+    }
+    Host.told(mut w, .FixBlock { player: me, x: p.x, y: p.y, z: p.z })
+    let n = p.at(face)
+    Host.told(mut w, .FixBlock { player: me, x: n.x, y: n.y, z: n.z })
+}
+
+/// The stack a click began with, as it is now: nothing when all of it was used or turned into something else.
+fn what_is_left<W: Host>(w: W, i: u64, hand: u8, item: i32) -> mcslot.ItemStack {
+    let s = held(w, i, hand).to_owned()
+    if s.is_empty() || s.item_id != item { mcslot.ItemStack.empty() } else { s }
+}
+
+/// `wasBlockPlacementAttempt`: blocks, full buckets and what makes fire.
+fn places(k: Lore, u: User, s: mcslot.ItemStack) -> bool {
+    if s.is_empty() || on_cooldown(k, u, s) { return false }
+    if mcdata.item_block(k.d, s.item_id.to_u32()) is .Some(_) { return true }
+    let name = mcdata.item_name(k.d, s.item_id.to_u32())
+    name == "minecraft:flint_and_steel" || name == "minecraft:fire_charge" || name.ends_with("_bucket") && name != "minecraft:milk_bucket"
+}
+
+/// `handleInteract`: a click on the entity in slot `e`. The host has checked that it is inside the world border.
+pub fn entity_click<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, hand: u8, e: u64, at: mcphys.Vec3, sneaking: bool) {
+    mcentity.set_flag(mut es, i, mcentity.FLAG_CROUCHING, sneaking)
+    if !in_entity_range(es, i, es.hot[e].bb, 3.0) { return }
+    let before = held(w, i, hand).to_owned()
+    let id = es.hot[e].entity_id
+    let c = click_entity(mut w, mut es, mut env, i, hand, e, at)
+    clicked(mut w, es, i, c, before, id)
+    swing_after(mut w, mut es, i, hand, c.answer, interact_swing(before))
+}
+
+// ---- moving items ----
+
+/// `SWAP_ITEM_WITH_OFFHAND`.
+pub fn swap_hands<W: Host>(mut w: W, mut es: mcentity.Entities, i: u64) {
+    if user(w, i).mode == MODE_SPECTATOR { return }
+    let main = held(w, i, MAIN_HAND).to_owned()
+    let off = held(w, i, OFF_HAND).to_owned()
+    put_held(mut w, i, OFF_HAND, main)
+    put_held(mut w, i, MAIN_HAND, off)
+    cancel_use(mut w, mut es, i)
+}
+
+/// `ServerPlayer.drop(all)`: the player throws away one or all of what they hold.
+pub fn drop_held<W: Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, all: bool) {
+    if user(w, i).mode == MODE_SPECTATOR { return }
+    let s = held(w, i, MAIN_HAND).to_owned()
+    if !s.is_empty() {
+        let n = if all { s.count } else { 1 }
+        let left = if n >= s.count { mcslot.ItemStack.empty() } else { mcitem.copy_with_count(s, s.count - n) }
+        put_held(mut w, i, MAIN_HAND, left)
+        s.count = n
+    }
+    // Thrown away whole, the stack in use is nothing.
+    if user(w, i).using && (user(w, i).used.is_empty() || user(w, i).used_hand == MAIN_HAND && held(w, i, MAIN_HAND).is_empty()) { end_using(mut w, mut es, i, mcslot.ItemStack.empty()) }
+    let _ = drop_item(mut w, mut es, mut env, i, s, true)
+    restart_both(mut w, i)
+}
+
+/// `handleSetCarriedItem`; false when there is no such slot.
+pub fn select_slot<W: Host>(mut w: W, mut es: mcentity.Entities, i: u64, slot: i32) -> bool {
+    if slot < 0 || slot > 8 { return false }
+    if user(w, i).items.selected != slot && user(w, i).used_hand == MAIN_HAND { cancel_use(mut w, mut es, i) }
+    let us = Users.new()
+    Host.swap_users(mut w, mut us)
+    let n = us.at(i)
+    us.list[n].items.selected = slot
+    Host.swap_users(mut w, mut us)
+    true
+}
+
+/// `tryPickItem`: takes this from the inventory into the hand; creative players get a new one. The host then sends the
+/// selected slot and the inventory.
+pub fn pick_item<W: Host>(mut w: W, i: u64, s: mcslot.ItemStack) {
+    if s.is_empty() { return }
+    let us = Users.new()
+    Host.swap_users(mut w, mut us)
+    let n = us.at(i)
+    let found: Option<u64> = .None
+    for c in 0u64..36 {
+        if !us.list[n].items.cells[c].is_empty() && mcitem.same_item_components(s, us.list[n].items.cells[c]) {
+            found = .Some(c)
+            break
+        }
+    }
+    if found is .Some(c) && c < 9 { us.list[n].items.selected = c.to_i32() } else if found.is_some() || us.list[n].mode == MODE_CREATIVE {
+        let to = hotbar_room(us.list[n].items)
+        us.list[n].items.selected = to.to_i32()
+        let old = us.list[n].items.cells[to].clone()
+        if found is .Some(c) {
+            us.list[n].items.cells[to] = us.list[n].items.cells[c].clone()
+            us.list[n].items.cells[c] = old
+        } else {
+            if !old.is_empty() {
+                let free = us.list[n].items.free_cell()
+                if free >= 0 { us.list[n].items.cells[free.to_u64()] = old }
+            }
+            us.list[n].items.cells[to] = s.clone()
+        }
+    }
+    Host.swap_users(mut w, mut us)
+}
+
+/// `getSuitableHotbarSlot`.
+fn hotbar_room(p: mcitem.PlayerItems) -> u64 {
+    for k in 0i32..9 {
+        let c = ((p.selected + k) % 9).to_u64()
+        if p.cells[c].is_empty() { return c }
+    }
+    for k in 0i32..9 {
+        let c = ((p.selected + k) % 9).to_u64()
+        if !enchanted(p.cells[c]) { return c }
+    }
+    p.selected.to_u64()
+}
+
+/// `getPickResult`: what stands for an entity in the inventory; nothing for most that are no mobs.
+pub fn picked_from<W: Host>(w: W, es: mcentity.Entities, e: u64) -> mcslot.ItemStack {
+    let t = es.hot[e].type_id
+    let d = Host.lore(w).d
+    let own = "${mcdata.entity_name(d, t.to_u32())}".replace("minecraft:", "")
+    let name = if mcentity.is_mob(t) { "${own}_spawn_egg" } else if mcentity.is_boat(t) || mcentity.is_minecart(t) && t != mcentity.TYPE_SPAWNER_MINECART { own } else {
+        match t {
+            mcentity.TYPE_SPAWNER_MINECART => "minecart",
+            mcentity.TYPE_ARMOR_STAND | mcentity.TYPE_END_CRYSTAL | mcentity.TYPE_PAINTING => own,
+            mcentity.TYPE_LEASH_KNOT => "lead",
+            mcentity.TYPE_CUSHION => "${mcslot.DyeColor.name(mcslot.dye_from_id(es.cold[e].data.int(8)))}_cushion",
+            mcentity.TYPE_ITEM_FRAME | mcentity.TYPE_GLOW_ITEM_FRAME => {
+                if !es.cold[e].simple.stack.empty() { return Host.users(w).stacks.get(es.cold[e].simple.stack) }
+                let s = mcslot.ItemStack.new(item_id(d, own).to_i32(), 1)
+                if Host.name_of(w, es, e) is .Some(n) { mcitem.set_component(mut s, mcitem.C_CUSTOM_NAME, .CustomName(n)) }
+                return s
+            }
+            _ => return mcslot.ItemStack.empty(),
+        }
+    }
+    match mcdata.item_find(d, "minecraft:${name}") { .Some(id) => mcslot.ItemStack.new(id.to_i32(), 1), .None => mcslot.ItemStack.empty() }
+}
+
+/// `handlePickItemFromEntity`.
+pub fn pick_entity<W: Host>(mut w: W, es: mcentity.Entities, i: u64, e: u64) {
+    if !in_entity_range(es, i, es.hot[e].bb, 3.0) { return }
+    let s = picked_from(w, es, e)
+    pick_item(mut w, i, s)
+}
+
+// ---- each tick ----
+
+/// What `Player.tick` does with the hands after the body has ticked: strength comes back, and is lost when another item
+/// is taken. The end of the player's cooldowns belongs to it (`tick_cooldowns`).
+pub fn tick_hands<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64) {
+    let us = Users.new()
+    Host.swap_users(mut w, mut us)
+    let n = us.at(i)
+    us.list[n].since_attack = us.list[n].since_attack.wrapping_add(1)
+    us.list[n].since_swap = us.list[n].since_swap.wrapping_add(1)
+    let c = us.list[n].cell(MAIN_HAND)
+    if !same_stack(us.list[n].last_held, us.list[n].items.cells[c]) {
+        let (old, new) = (kind_id(us.list[n].last_held), kind_id(us.list[n].items.cells[c]))
+        if old != new {
+            us.list[n].since_attack = 0
+            us.list[n].since_swap = 0
+        }
+        us.list[n].last_held = us.list[n].items.cells[c].clone()
+    }
+    Host.swap_users(mut w, mut us)
+    if !es.hot[i].water_eyes && wears_turtle(w, es, i) { let _ = give_effect(mut w, mut es, i, mcentity.Effect { id: mcentity.mob_effect_id("water_breathing").to_u8(), duration: 200, visible: false }) }
+    tick_cooldowns(mut w, es, i)
+}
+
+/// `isEquipped(TURTLE_HELMET)`: in the slot it is made for.
+fn wears_turtle<W: Host>(w: W, es: mcentity.Entities, i: u64) -> bool {
+    let turtle = Host.lore(w).t.turtle
+    for slot in 0u64..8 {
+        let s = gear_at(w, es, i, slot)
+        if s.is_empty() || s.item_id != turtle { continue }
+        if mcitem.component_of(s, C_EQUIPPABLE) is .Some(mcslot.Component.Equippable(q)) { if slot_index(q.slot) == slot { return true } }
+    }
+    false
+}
+
+/// `ItemStack.matches`.
+fn same_stack(a: mcslot.ItemStack, b: mcslot.ItemStack) -> bool {
+    if a.is_empty() || b.is_empty() { return a.is_empty() && b.is_empty() }
+    a.count == b.count && mcitem.same_item_components(a, b)
+}
+
+fn kind_id(s: mcslot.ItemStack) -> i32 { if s.is_empty() { 0 } else { s.item_id } }

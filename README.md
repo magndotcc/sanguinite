@@ -2,13 +2,17 @@
 
 # Sanguinite
 
+[![CI](https://github.com/magndotcc/sanguinite/actions/workflows/ci.yml/badge.svg)](https://github.com/magndotcc/sanguinite/actions/workflows/ci.yml)
+
 A Minecraft Java Edition server written from scratch in [Blood](https://github.com/anomalyco/blood), for **26.4.1** (protocol 779).
 The goal is everything vanilla does, in a server that is smaller and faster than the ones written in Rust.
 
 *Sanguinite is a blood-red mineral. Inside the code the server is still called `bmc`.*
 
 > **Work in progress.** You can join with the real game, walk, chat, use commands, dig and build in real generated
-> terrain, but it is not ready to be played on: mobs, chests and saving are still being connected.
+> terrain, but it is not ready to be played on: mobs, health and saving are still being connected.
+>
+> **Do not open an existing world with it.** Worlds from older versions could lose what was built in them.
 
 ![The real Minecraft client on a Sanguinite server](assets/first-join.png)
 
@@ -17,11 +21,12 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 | In the running server | Written and tested, being connected | Still being written |
 |---|---|---|
 | Joining, chat, basic commands | Saving, also in a compact format of its own | Mobs and villagers |
-| Vanilla's terrain, biomes, caves, structures | Crafting, loot, enchanting, trading rules | Using items: food, bows, buckets |
-| The Nether and the End, portals | Chests, furnaces, signs and other block entities | Most commands |
-| Digging, placing, creative mode | Beds, respawning | Boats, minecarts, item frames |
-| Redstone, pistons, fluids | Advancements, statistics, maps | The ender dragon |
-| Rain, snow, day and night | Data packs and `/reload` | Vanilla's management server |
+| Vanilla's terrain, biomes, caves, structures | Health, hunger, damage | Using items: food, bows, buckets |
+| The Nether and the End, portals | Loot, enchanting and trading rules | Most commands |
+| Digging, placing, creative mode | Advancements, statistics, maps | Boats, minecarts, item frames |
+| Redstone, pistons, fluids, TNT, dropped items | Data packs and `/reload` | The ender dragon |
+| Chests, furnaces, signs, hoppers, crafting | Upgrading worlds of older versions | Vanilla's management server |
+| Rain, snow, day and night | | |
 
 "Tested" means compared with vanilla's own answers: hundreds of thousands of recorded cases, and every one has to match.
 [docs/GOLDENS.md](docs/GOLDENS.md) lists them.
@@ -52,6 +57,8 @@ The game's data is made from that file on your own machine and is not part of th
 2. `(cd tools/datagen && npm install)`, then `tools/datagen/all --ref FOLDER/generated`
 3. `tools/build`
 4. `BMC_DATA=build/bmc.dat build/bmc` in the folder where the server should live
+
+As in vanilla, the whitelist is on: type `whitelist add NAME` in the console, or set `white-list=false`.
 
 The tools were written for the machines this is developed on, so expect rough edges.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the server is put together.

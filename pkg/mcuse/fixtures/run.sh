@@ -16,6 +16,9 @@ cp "$here"/../../mcentity/fixtures/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,R
 sed -i 's/private FakeChunkSource()/protected FakeChunkSource()/' "$ws/src/FakeLevel.java"
 # Loot is ours too, which every table gives the same.
 sed -i 's/new net.minecraft.server.ReloadableServerRegistries.Holder(LEVEL.access)/UseLevel.LOOT/' "$ws/src/RigLevel.java"
+# Spawn protection is the host's: nothing is protected here.
+sed -i '0,/@Override public .*reloadableRegistries/s//@Override public boolean isUnderSpawnProtection(net.minecraft.server.level.ServerLevel l, net.minecraft.core.BlockPos p, net.minecraft.world.entity.player.Player q) { return false; }\n        &/' "$ws/src/RigLevel.java"
+grep -q isUnderSpawnProtection "$ws/src/RigLevel.java" || { echo "RigLevel.java has no place for isUnderSpawnProtection"; exit 1; }
 grep -q UseLevel.LOOT "$ws/src/RigLevel.java" || { echo "RigLevel.java has no reloadableRegistries to replace"; exit 1; }
 "$java" -Xmx1g -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$ws"/src/*.java "$here"/*.java > "$ws/javac.log" 2>&1 || { grep -v "^Note:" "$ws/javac.log"; exit 1; }
 (cd "$cls" && python3 -I -c "
@@ -27,4 +30,4 @@ for f in glob.glob('mcentityfixtures/SeedAgent*.class'): z.write(f)
 z.close()")
 fi
 cd "$ws"
-exec "$java" -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:-OmitStackTraceInFastThrow -Xlog:disable --sun-misc-unsafe-memory-access=allow -Xmx1g -javaagent:"$ws/agent.jar" -cp "$cls:$cp" mcentityfixtures.Uses "$out" "$@" 2>&1 | grep -vE "INFO|^WARNING" | cut -c1-260 | head -"${LINES_MAX:-60}"
+exec "$java" -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:-OmitStackTraceInFastThrow -Xlog:disable --sun-misc-unsafe-memory-access=allow -Xmx1g -javaagent:"$ws/agent.jar" -cp "$cls:$cp" mcentityfixtures.Uses "$out" "$@" 2>&1 | grep -vE "INFO|main/WARN|Invalid recipe|^WARNING" | cut -c1-260 | head -"${LINES_MAX:-60}"

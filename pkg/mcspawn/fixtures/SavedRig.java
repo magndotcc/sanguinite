@@ -68,8 +68,8 @@ final class SavedRig {
         KEYS.put("Rotation", () -> list(f(r.nextDouble() * 800 - 400), f(r.nextDouble() * 300 - 150)));
         KEYS.put("fall_distance", () -> d(r.nextDouble() * 9));
         for (String k : "Fire Air".split(" ")) KEYS.put(k, () -> n(r.nextInt(400) - 60));
-        for (String k : "OnGround Invulnerable CustomNameVisible Silent NoGravity Glowing HasVisualFire FallFlying CanPickUpLoot PersistenceRequired LeftHanded NoAI AgeLocked FromBucket from_bucket HasNectar HasStung IsChickenJockey GotFish ChestedHorse EatingHaystack Bred Tame SkeletonTrap Trusting Sleeping Sitting Crouching IsScreamingGoat HasLeftHorn HasRightHorn PlayerCreated Pumpkin Sheared sheared has_egg powered ignited wasOnGround IsImmuneToZombification CannotBeHunted CannotHunt Johnny PatrolLeader Patrolling IsBaby CanBreakDoors VillagerDataFinalized CanJoinRaid saddle_boost".split(" ")) KEYS.put(k, () -> b(r.nextBoolean()));
-        for (String k : "PortalCooldown invulnerable_time TicksFrozen HurtTime DeathTime current_impulse_context_reset_grace_time last_hurt_by_player_memory_time ticks_since_last_hurt_by_mob home_radius ForcedAge InLove scute_time TicksSincePollination CannotEnterHiveTicks CropsGrownSincePollination EggLayTime Moistness Temper Strength SkeletonTrapTime DespawnDelay PuffState still_timeout MoreCarrotTicks DarkTicksRemaining Invul Fuse ExplosionRadius Size pickup_timer fuse Lifetime ExplosionPower TimeInOverworld SpellTicks size AttackTick StunTick RoarTick Peek Color life_ticks InWaterTime DrownedConversionTime StrayConversionTime FrostbiteConversionTime PowderSnowTime ConversionTime Xp FoodLevel RestocksToday Wave AngerTime".split(" ")) KEYS.put(k, () -> n(r.nextInt(6) == 0 ? -1 : r.nextInt(4) == 0 ? r.nextInt(3000) : r.nextInt(8)));
+        for (String k : "OnGround Invulnerable CustomNameVisible Silent NoGravity Glowing HasVisualFire FallFlying CanPickUpLoot PersistenceRequired LeftHanded NoAI AgeLocked FromBucket from_bucket HasNectar HasStung IsChickenJockey GotFish ChestedHorse EatingHaystack Bred Tame SkeletonTrap Trusting Sleeping Sitting Crouching IsScreamingGoat HasLeftHorn HasRightHorn PlayerCreated Pumpkin Sheared sheared has_egg powered ignited wasOnGround IsImmuneToZombification CannotBeHunted CannotHunt Johnny PatrolLeader Patrolling IsBaby CanBreakDoors VillagerDataFinalized CanJoinRaid".split(" ")) KEYS.put(k, () -> b(r.nextBoolean()));
+        for (String k : "PortalCooldown invulnerable_time TicksFrozen HurtTime DeathTime current_impulse_context_reset_grace_time last_hurt_by_player_memory_time ticks_since_last_hurt_by_mob home_radius ForcedAge InLove scute_time TicksSincePollination CannotEnterHiveTicks CropsGrownSincePollination EggLayTime Moistness Temper Strength SkeletonTrapTime DespawnDelay PuffState still_timeout MoreCarrotTicks DarkTicksRemaining Invul Fuse ExplosionRadius Size pickup_timer fuse Lifetime ExplosionPower TimeInOverworld SpellTicks size AttackTick StunTick RoarTick Peek Color life_ticks InWaterTime DrownedConversionTime StrayConversionTime FrostbiteConversionTime FreezingTime ConversionTime Xp FoodLevel RestocksToday Wave AngerTime".split(" ")) KEYS.put(k, () -> n(r.nextInt(6) == 0 ? -1 : r.nextInt(4) == 0 ? r.nextInt(3000) : r.nextInt(8)));
         KEYS.put("Age", () -> n(r.nextInt(3) == 0 ? -r.nextInt(24000) : r.nextInt(6000)));
         for (String k : "DeathLootTableSeed DuplicationCooldown LastPoseTick next_weather_age anger_end_time LastRestock LastGossipDecay".split(" ")) KEYS.put(k, () -> LongTag.valueOf(r.nextInt(5) == 0 ? -r.nextInt(50) : r.nextInt(100000)));
         for (String k : "LoveCause Owner last_hurt_by_player last_hurt_by_mob owner angry_at ConversionPlayer".split(" ")) KEYS.put(k, SavedRig::uuid);
@@ -103,6 +103,7 @@ final class SavedRig {
         KEYS.put("AttachFace", () -> n(r.nextInt(7)));
         KEYS.put("carriedBlockState", SavedRig::state);
         KEYS.put("stew_effects", () -> some(2, () -> c("id", s("minecraft:speed", "minecraft:blindness"), "duration", maybe(() -> n(r.nextInt(200))))));
+        KEYS.put("item_based_steering", () -> c("boosting", maybe(() -> b(r.nextBoolean())), "boost_time", maybe(() -> n(r.nextInt(200))), "boost_time_total", maybe(() -> n(r.nextInt(900)))));
         KEYS.put("Trusted", () -> some(3, SavedRig::uuid));
         KEYS.put("Items", () -> some(4, () -> { CompoundTag t = (CompoundTag) stack(); t.put("Slot", ByteTag.valueOf((byte) r.nextInt(18))); return t; }));
         KEYS.put("Inventory", () -> some(4, SavedRig::stack));
@@ -131,7 +132,7 @@ final class SavedRig {
         CompoundTag t = c("Pos", list(d(8.5), d(64 + r.nextInt(3) / 2.0), d(8.5)), "UUID", ints(r.nextInt(), r.nextInt(), r.nextInt(), r.nextInt()));
         if (kind == 0) return t;
         int one = kind % 4 == 1 ? 12 : kind % 4 == 2 ? 3 : 2;
-        for (var e : KEYS.entrySet()) if (r.nextInt(one) == 0) t.put(e.getKey(), r.nextInt(50) == 0 ? (r.nextBoolean() ? s("bad") : n(1)) : e.getValue().get());
+        for (var e : KEYS.entrySet()) if (r.nextInt(one) == 0) t.put(e.getKey(), r.nextInt(50) == 0 ? (r.nextBoolean() && !e.getKey().equals("Owner") ? s("bad") : n(1)) : e.getValue().get());
         return t;
     }
 
@@ -146,7 +147,12 @@ final class SavedRig {
         SpawnLevel level = SpawnRig.level;
         all = new ArrayList<>(SpawnRig.MOBS);
         for (EntityType<?> t : List.of(EntityTypes.ITEM, EntityTypes.EXPERIENCE_ORB, EntityTypes.FALLING_BLOCK, EntityTypes.TNT)) all.add(t);
+        // A happy ghast tells those who see it that it stands still: nobody.
+        Object seen = Reach.allocate(net.minecraft.server.level.ChunkMap.class);
+        Reach.put(net.minecraft.server.level.ChunkMap.class, "entityMap", seen, new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
+        Reach.put(net.minecraft.server.level.ServerChunkCache.class, "chunkMap", level.getChunkSource(), seen);
         int n = 0, thrown = 0;
+        Set<EntityType<?>> silent = new HashSet<>();
         for (EntityType<?> t : all) for (int k = 0; k < 40; k++) {
             long seed = r.nextLong();
             level.fresh(seed);
@@ -169,7 +175,13 @@ final class SavedRig {
                 continue;
             }
             n++;
-            if (e == null || e.isRemoved()) { out.println(head + " nobody"); continue; }
+            if (e == null || e.isRemoved()) {
+                out.println(head + " nobody");
+                if (e == null && silent.add(t)) try {
+                    t.create(level, EntitySpawnReason.LOAD).load(TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), in));
+                } catch (Throwable x) { SpawnRig.TELL.println(t + ": " + x + " at " + x.getStackTrace()[0] + " " + x.getStackTrace()[1] + " " + x.getStackTrace()[2]); }
+                continue;
+            }
             TagValueOutput o = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, level.registryAccess());
             e.save(o);
             out.println(head + " " + hex(o.buildResult()));

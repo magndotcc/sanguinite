@@ -13,7 +13,7 @@ exec 8> "$HOME/.cache/bmc-ws/mcentity-rig.lock"; flock 8
 export RIG_DATA=1
 export BMC_JAVA_TIMEOUT=${LIMIT:-300}
 if [ ! -e "$cls/built" ] || [ -n "$(find "$here" -maxdepth 1 -name '*.java' -newer "$cls/built")" ]; then
-"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$here"/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,Rig,Kinds,Offsets}.java 2>&1 | grep -v "^Note:" || true
+"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$here"/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,Rig,Kinds,Offsets,Modifiers}.java 2>&1 | grep -v "^Note:" || true
 printf 'Premain-Class: mcentityfixtures.SeedAgent\n' > "$cls/m.txt"
 "$java" -Xmx256m -m jdk.jartool/sun.tools.jar.Main cfm "$agent" "$cls/m.txt" -C "$cls" mcentityfixtures/SeedAgent.class
 [ ! -e "$cls/mcentityfixtures/Rig.class" ] || touch "$cls/built"
@@ -24,4 +24,5 @@ cd "$cls"
 run() { "$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xlog:disable --sun-misc-unsafe-memory-access=allow "$@"; }
 [ -z "${KINDS:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Kinds "$out/.."; exit; }
 [ -z "${OFFSETS:-}" ] || { run -cp "$cls:$cp" mcentityfixtures.Offsets "$out/.."; exit; }
+[ -z "${MODIFIERS:-}" ] || { run -cp "$cls:$cp" mcentityfixtures.Modifiers "$out/.."; exit; }
 run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Rig "$out" "${files[@]}" 2>&1 | grep -vE "INFO|^WARNING" | cut -c1-260 | head -"${LINES_MAX:-40}"

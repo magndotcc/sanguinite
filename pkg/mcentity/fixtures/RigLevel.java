@@ -114,6 +114,7 @@ public class RigLevel extends FakeLevel {
         static RigLevel LEVEL;
     }
     public static class Players extends net.minecraft.server.dedicated.DedicatedPlayerList {
+        @Override public net.minecraft.server.level.ServerPlayer getPlayer(java.util.UUID id) { return null; }
         private Players() { super(null, null, null); }
         @Override public ServerStatsCounter getPlayerStats(Player player) { return (ServerStatsCounter) allocate2(Stats.class); }
         @Override public net.minecraft.server.PlayerAdvancements getPlayerAdvancements(ServerPlayer player) {
@@ -307,8 +308,8 @@ public class RigLevel extends FakeLevel {
         event("X " + Rig.d(x) + " " + Rig.d(y) + " " + Rig.d(z) + " " + Float.floatToRawIntBits(radius) + " " + (fire ? 1 : 0) + " " + interaction.ordinal());
     }
     @Override public <T extends ParticleOptions> int sendParticles(T p, double x, double y, double z, int n, double a, double b, double c, double s) { return 0; }
+    @Override public void globalLevelEvent(int type, BlockPos p, int data) { levelEvent(null, type, p, data); }
     @Override public void levelEvent(Entity source, int type, BlockPos pos, int data) { event("L " + type + " " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + data); }
-    @Override public void globalLevelEvent(int type, BlockPos pos, int data) {}
     @Override public void updateNeighborsAt(BlockPos pos, Block source) {}
 
     /** Every raid as it is after its own tick. */

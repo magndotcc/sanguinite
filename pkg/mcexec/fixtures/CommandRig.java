@@ -105,6 +105,9 @@ public final class CommandRig {
         Watch.on = false;
         gear = false;
         Watch.known.clear();
+        if (Files.isDirectory(files.resolve("datapacks"))) try (var all = Files.walk(files.resolve("datapacks"))) { for (Path p : all.sorted(Comparator.reverseOrder()).toList()) Files.delete(p); }
+        Files.createDirectories(files.resolve("datapacks"));
+        WorldRig.reset(this, seed);
         Watch.next = seed;
         numbers = new IdentityHashMap<>();
         all = new ArrayList<>();
@@ -142,6 +145,7 @@ public final class CommandRig {
             case "getGameType" -> s.mode;
             case "setGameType" -> { s.mode = (GameType) a[0]; yield null; }
             case "getLevelName" -> "world";
+            case "getDataConfiguration" -> new net.minecraft.world.level.WorldDataConfiguration(new net.minecraft.world.level.DataPackConfig(List.of(), WorldRig.disabled), FeatureFlags.VANILLA_SET);
             case "overworldData" -> levels.get(0).facts;
             default -> none(m.getReturnType());
         }));
@@ -151,7 +155,7 @@ public final class CommandRig {
             @Override public Optional<NameAndId> get(UUID id) { return Optional.empty(); }
             @Override public void resolveOfflineUsers(boolean on) {}
             @Override public void save() {}
-        }, null));
+        }, WorldRig.PROFILES));
         Files.createDirectories(files);
         var quiet = new net.minecraft.server.notifications.EmptyNotificationService();
         Players p = players = blank(Players.class);
@@ -253,6 +257,7 @@ public final class CommandRig {
     // --- What the state is ---
 
     void state(BiConsumer<String, String> tell) {
+        WorldRig.state(tell);
         for (int i = 0; i < all.size(); i++) {
             Entity e = all.get(i);
             if (gone.contains(e)) continue;
@@ -570,6 +575,11 @@ public final class CommandRig {
         @Override public boolean isPositionEntityTicking(BlockPos p) { return true; }
 
         // The rest
+        @Override public com.mojang.datafixers.util.Pair<BlockPos, Holder<net.minecraft.world.level.biome.Biome>> findClosestBiome3d(Predicate<Holder<net.minecraft.world.level.biome.Biome>> of, BlockPos from, int far, int across, int up) {
+            var r = (net.minecraft.commands.arguments.ResourceOrTagArgument.Result<?>) of;
+            return (com.mojang.datafixers.util.Pair) WorldRig.nearest("biome", this, from, r.asPrintable(), WorldRig.all(r));
+        }
+        @Override public net.minecraft.world.entity.ai.village.poi.PoiManager getPoiManager() { WorldRig.asked = this; return blank(net.minecraft.world.entity.ai.village.poi.PoiManager.class); }
         @Override public MinecraftServer getServer() { return rig.server; }
         @Override public GameRules getGameRules() { return rig.server.rules; }
         @Override public long getGameTime() { return rig.gameTime; }
@@ -625,6 +635,8 @@ public final class CommandRig {
         }
         @Override public net.minecraft.world.level.chunk.ChunkAccess getChunk(int x, int z, net.minecraft.world.level.chunk.status.ChunkStatus s, boolean load) { return getChunkNow(x, z); }
         @Override public Level getLevel() { return level; }
+        @Override public net.minecraft.world.level.chunk.ChunkGenerator getGenerator() { return blank(net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator.class); }
+        @Override public net.minecraft.world.level.levelgen.RandomState randomState() { return blank(net.minecraft.world.level.levelgen.RandomState.class); }
         @Override public void sendToTrackingPlayersAndSelf(Entity e, Packet<? super ClientGamePacketListener> p) {}
         @Override public void sendToTrackingPlayers(Entity e, Packet<? super ClientGamePacketListener> p) {}
         @Override public void sendToTrackingPlayersFiltered(Entity e, Packet<? super ClientGamePacketListener> p, java.util.function.Predicate<ServerPlayer> who) {}
@@ -741,6 +753,22 @@ public final class CommandRig {
         @Override public LevelData.RespawnData getRespawnData() { return overworld().getRespawnData(); }
         @Override public net.minecraft.server.network.TextFilter createTextFilterForPlayer(ServerPlayer p) { return net.minecraft.server.network.TextFilter.DUMMY; }
         @Override public ServerPlayerGameMode createGameModeForPlayer(ServerPlayer p) { return new ServerPlayerGameMode(p); }
+        @Override public net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager getStructureTemplateManager() { return blank(net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class); }
+        @Override public net.minecraft.server.packs.repository.PackRepository getPackRepository() { return WorldRig.repository; }
+        @Override public java.util.concurrent.CompletableFuture<Void> reloadResources(Collection<String> packs) {
+            boolean ok = WorldRig.draw.nextInt(4) > 0;
+            Watch.act("reload\t" + String.join(",", packs), ok);
+            if (!ok) return java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("no"));
+            WorldRig.repository.setSelected(packs);
+            return java.util.concurrent.CompletableFuture.completedFuture(null);
+        }
+        @Override public Path getWorldPath(net.minecraft.world.level.storage.LevelResource r) { return rig.files.resolve(r.id()); }
+        @Override public boolean isTimeProfilerRunning() { return WorldRig.profiling; }
+        @Override public void startTimeProfiler() { WorldRig.profiling = true; act("profiler.start", null); }
+        @Override public net.minecraft.util.profiling.ProfileResults stopTimeProfiler() { WorldRig.profiling = false; return WorldRig.results("profiler.stop"); }
+        @Override public boolean isRecordingMetrics() { return WorldRig.metrics; }
+        @Override public void startRecordingMetrics(java.util.function.Consumer<net.minecraft.util.profiling.ProfileResults> stopped, java.util.function.Consumer<Path> done) { WorldRig.metrics = true; WorldRig.told = stopped; act("metrics.start", null); }
+        @Override public void finishRecordingMetrics() { WorldRig.metrics = false; WorldRig.told.accept(WorldRig.results("metrics.stop")); }
         @Override public String toString() { return "server"; }
     }
     public static final class Players extends DedicatedPlayerList {

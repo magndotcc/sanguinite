@@ -2,6 +2,7 @@
 """Which functions of a program need speed: turns samples into tools/size/hot.txt.
 
     hot.py PROGRAM [--share 99] [--with OLD.txt] SAMPLES... > hot.txt
+    hot.py PROGRAM --check hot.txt SAMPLES...      is the list still right? Fails if more than --slack 2 % of a run is outside it
 
 PROGRAM is a --symbols build and each SAMPLES a file `sample` wrote while that very program ran. For each file the
 functions that together took `share` per cent of its time are hot. The result is those of all files, and of the list OLD,
@@ -11,6 +12,7 @@ import argparse, bisect, collections, re, subprocess
 
 p = argparse.ArgumentParser()
 p.add_argument("program"); p.add_argument("samples", nargs="+"); p.add_argument("--share", type=float, default=99); p.add_argument("--with", dest="old")
+p.add_argument("--check"); p.add_argument("--slack", type=float, default=2)
 a = p.parse_args()
 
 starts, names = [], []
@@ -40,6 +42,14 @@ for f in a.samples:
         brief += took  # a start: too short to judge alone
     else:
         runs.append(took)
+if a.check:
+    known, bad = {l.partition("#")[0].strip() for l in open(a.check)}, False
+    for i, took in enumerate(runs + ([brief] if brief else [])):
+        all_ = sum(took.values())
+        out = [(100 * n / all_, name) for name, n in took.most_common() if name and name not in known]
+        share = sum(n for n, _ in out); bad |= share > a.slack
+        print("run %d: %.1f %% outside the list%s" % (i + 1, share, "".join("\n  %5.2f  %s" % x for x in out[:8]) if share > a.slack else ""))
+    raise SystemExit("hot.txt is out of date: run tools/size/profile" if bad else 0)
 for took in runs + ([brief] if brief else []):
     all_ = sum(took.values())
     seen = took.pop(None, 0)

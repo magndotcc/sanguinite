@@ -69,13 +69,26 @@ public final class Watch {
     static String pos(BlockPos p) { return p.getX() + "\t" + p.getY() + "\t" + p.getZ(); }
     @SuppressWarnings("unchecked") static String result(Object r) {
         if (r == null) return "-";
+        if (r instanceof WorldRig.Text t) return t.of();
         if (r instanceof Boolean b) return b ? "1" : "0";
         if (r instanceof ItemStack s) return s.isEmpty() ? "-" : stack(s);
         if (r instanceof List<?> l && (l.isEmpty() || l.getFirst() instanceof ItemStack)) return String.join("\u001e", ((List<ItemStack>) l).stream().map(Watch::result).toList());
         if (r instanceof List<?> l) return String.join(",", ((List<net.minecraft.advancements.AdvancementHolder>) l).stream().map(h -> h.id().toString()).toList());
         if (r instanceof Double v) return d(v);
+        if (r instanceof Float v && line != null && line.startsWith("compute")) return f(v);
         if (r instanceof net.minecraft.world.level.block.state.BlockState s) return Integer.toString(net.minecraft.world.level.block.Block.getId(s));
         return r instanceof Number || r instanceof Enum<?> ? r.toString() : "?";
+    }
+    /** What runs aside is run at once. */
+    static net.minecraft.TracingExecutor atOnce() {
+        return new net.minecraft.TracingExecutor(new java.util.concurrent.AbstractExecutorService() {
+            @Override public void execute(Runnable r) { r.run(); }
+            @Override public void shutdown() {}
+            @Override public List<Runnable> shutdownNow() { return List.of(); }
+            @Override public boolean isShutdown() { return false; }
+            @Override public boolean isTerminated() { return false; }
+            @Override public boolean awaitTermination(long n, java.util.concurrent.TimeUnit u) { return true; }
+        });
     }
     static Object get(Class<?> c, String name, Object on) {
         try { Field f = c.getDeclaredField(name); f.setAccessible(true); return f.get(on); }
@@ -158,6 +171,16 @@ public final class Watch {
         late = line.startsWith("advancement\t");
         line = null;
         if (!late) changes(':');
+    }
+
+    /** A number provider's arithmetic failed. */
+    public static void threw(ArithmeticException e) {
+        if (!on) return;
+        if (depth > 0) depth--;
+        if (depth > 0 || line == null) return;
+        out.println(line + "\t= !" + esc(e.getMessage()));
+        line = null;
+        changes(':');
     }
 
     static void failedSpread() {
@@ -254,6 +277,7 @@ public final class Watch {
             }
             return s.toString();
         }
+        if (name.equals("canPlaceItem")) return "refuse\t" + pos(((BlockEntity) self).getBlockPos()) + "\t" + a[0] + "\t" + result(a[1]);
         if (self instanceof BlockEntity b) return name + "\t" + rig.dim((ServerLevel) b.getLevel()) + "\t" + pos(b.getBlockPos()) + "\t" + nbt(input(a[0]));
         if (self instanceof Inventory i && name.equals("clearOrCountMatchingItems")) return (boolean) a[1] ? null : "clear\t" + who(i.player);
         if (self instanceof SlotAccess slot) {
@@ -261,8 +285,16 @@ public final class Watch {
             if (name.equals("set") && slot.getClass().getSimpleName().isEmpty() && Arrays.stream(slot.getClass().getDeclaredFields()).anyMatch(x -> x.getName().equals("val$setter") && get(slot.getClass(), "val$setter", slot).getClass().getName().contains("MutableContainer"))) return null;
             return "put\t" + result(a[0]);
         }
-        if (name.equals("canPlaceItem")) return "refuse\t" + pos(((BlockEntity) self).getBlockPos()) + "\t" + a[0] + "\t" + result(a[1]);
         if (name.startsWith("lambda$applyModifier")) return "modify\t" + result(a[2]);
+        if (a.length == 1 && a[0] instanceof net.minecraft.world.level.storage.loot.LootContext c && (name.equals("test") || name.endsWith("Unsafe"))) {
+            // Others ask such things as well.
+            if (StackWalker.getInstance().walk(s -> s.noneMatch(f -> f.getClassName().startsWith("net.minecraft.server.commands.") && (f.getClassName().contains("ExecuteCommand") || f.getClassName().contains("ComputeCommand") || f.getClassName().contains("DataCommands")) || f.getClassName().contains(".EntitySelector")))) return null;
+            var state = c.getOptional(LootContextParams.BLOCK_STATE);
+            String at = vec(c.getOptional(LootContextParams.ORIGIN)), me = who((Entity) c.getOptional(LootContextParams.THIS_ENTITY));
+            if (name.equals("test")) return "test\t" + named(Registries.PREDICATE, self) + "\t" + rig.dim(c.getLevel()) + "\t" + at + "\t" + me;
+            boolean whole = name.equals("getIntUnsafe");
+            return "compute\t" + (whole ? "i" : "f") + "\t" + (whole ? named(Registries.CONTEXT_INT_PROVIDER, self) : named(Registries.CONTEXT_FLOAT_PROVIDER, self)) + "\t" + at + "\t" + me + "\t" + (state == null ? "-" : result(state)) + "\t" + who((Entity) c.getOptional(LootContextParams.TARGET_ENTITY));
+        }
         if (self instanceof net.minecraft.world.level.storage.loot.LootTable t) return a.length == 1 && a[0] instanceof net.minecraft.world.level.storage.loot.LootParams p ? roll(t, p) : null;
         if (self instanceof ItemStack s) {
             for (Entity e : rig.all) if (!rig.gone.contains(e) && e instanceof LivingEntity l && l.getMainHandItem() == s) return "enchant\t" + who(e) + "\t" + rig.access.lookupOrThrow(Registries.ENCHANTMENT).getId(((Holder<net.minecraft.world.item.enchantment.Enchantment>) a[0]).value()) + "\t" + a[1];
@@ -314,6 +346,11 @@ public final class Watch {
         }
         if (self instanceof net.minecraft.server.ServerTickRateManager) return "tick." + name + (a.length == 0 || name.equals("stopSprinting") ? "" : "\t" + (a[0] instanceof Float v ? f(v) : a[0]));
         return null;
+    }
+    /** The name of what a registry has, by the thing itself: some written out are equal to it. */
+    @SuppressWarnings("unchecked") private static <T> String named(net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<T>> of, Object x) {
+        for (var h : rig.access.lookupOrThrow(of).listElements().toList()) if (h.value() == x) return h.key().identifier().toString();
+        return "-";
     }
     private static String roll(net.minecraft.world.level.storage.loot.LootTable t, net.minecraft.world.level.storage.loot.LootParams p) {
         var m = (net.minecraft.util.context.ContextMap) get(p.getClass(), "params", p);

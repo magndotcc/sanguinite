@@ -1,0 +1,250 @@
+// Breaking blocks: `ServerPlayerGameMode`, with vanilla's checks of what a client claims.
+namespace mcuse
+
+const C_CAN_BREAK: i32 = 15
+
+pub const DIG_START: u8 = 0
+pub const DIG_TURN: u8 = 1
+pub const DIG_ABORT: u8 = 2
+pub const DIG_STOP: u8 = 3
+
+/// What a player is breaking. `ticks` is the game mode's own clock.
+@derive(Copy)
+pub struct Digging {
+    ticks: i32 = 0
+    on: bool = false
+    at: mcblock.Pos = mcblock.Pos { x: 0, y: 0, z: 0 }
+    face: i32 = 0
+    start: i32 = 0
+    /// The client was done before the server was: the block goes when its time has come.
+    late: bool = false
+    late_at: mcblock.Pos = mcblock.Pos { x: 0, y: 0, z: 0 }
+    late_start: i32 = 0
+    last_sent: i32 = -1
+}
+
+/// Whether the player is breaking a block at this moment.
+pub fn is_digging(u: User) -> bool { u.dig.on || u.dig.late }
+
+fn keep_dig<W: Host>(mut w: W, i: u64, d: Digging) {
+    let us = Users.new()
+    Host.swap_users(mut w, mut us)
+    let k = us.at(i)
+    us.list[k].dig = d
+    Host.swap_users(mut w, mut us)
+}
+
+/// `isWithinBlockInteractionRange`: `more` is 1 for what a client claims.
+pub fn in_block_range(es: mcentity.Entities, i: u64, p: mcblock.Pos, more: f64) -> bool {
+    let eye = mcphys.Vec3 { x: es.hot[i].x, y: mcentity.eye_y(es, i), z: es.hot[i].z }
+    let far = mcentity.attr(es, i, mcentity.ATTR_BLOCK_INTERACTION_RANGE) + more
+    let (x, y, z) = (p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    box_distance_sqr(mcphys.Aabb { min_x: x, min_y: y, min_z: z, max_x: x + 1.0, max_y: y + 1.0, max_z: z + 1.0 }, eye) < far * far
+}
+
+fn block_state<W: mcentity.World>(w: W, p: mcblock.Pos) -> u32 { mcentity.World.state(w, p.x, p.y, p.z) }
+fn is_air(k: Lore, state: u32) -> bool { mcdata.state_is_air(k.d, state) }
+
+/// `Player.getDestroySpeed`.
+pub fn dig_speed<W: mcentity.World + mcphys.BlockAccess + Host>(w: W, es: mcentity.Entities, i: u64, state: u32) -> f32 {
+    let k = Host.lore(w)
+    let speed = mcitem.mining_speed(k.d, k.g.items, held(w, i, MAIN_HAND), mcdata.state_block_id(k.d, state).to_i32())
+    if speed > 1.0f32 { speed += mcentity.attr(es, i, mcentity.ATTR_MINING_EFFICIENCY).to_f32() }
+    let haste = std.num.max(mcentity.effect_level(es, i, mcentity.EFFECT_HASTE), mcentity.effect_level(es, i, mcentity.EFFECT_CONDUIT_POWER))
+    if haste >= 0 { speed *= 1.0f32 + (haste + 1).to_f32() * 0.2f32 }
+    let tired = mcentity.effect_level(es, i, mcentity.EFFECT_MINING_FATIGUE)
+    if tired >= 0 { speed *= 0.3f64.pow((tired + 1).to_f64()).to_f32() }
+    speed *= mcentity.attr(es, i, mcentity.ATTR_BLOCK_BREAK_SPEED).to_f32()
+    if mcentity.eyes_in_water(es, w, i) { speed *= mcentity.attr(es, i, mcentity.ATTR_SUBMERGED_MINING_SPEED).to_f32() }
+    if es.hot[i].on_ground { speed } else { speed / 5.0f32 }
+}
+
+/// `hasCorrectToolForDrops`.
+pub fn right_tool<W: Host>(w: W, i: u64, state: u32) -> bool {
+    let k = Host.lore(w)
+    !mcdata.state_is_tool_required(k.d, state) || mcitem.correct_for_drops(k.d, k.g.items, held(w, i, MAIN_HAND), mcdata.state_block_id(k.d, state).to_i32())
+}
+
+/// `getDestroyProgress`: how much of the block goes in one tick.
+pub fn dig_step<W: mcentity.World + mcphys.BlockAccess + Host>(w: W, es: mcentity.Entities, i: u64, state: u32) -> f32 {
+    let hard = mcdata.state_hardness(Host.lore(w).d, state)
+    if hard == -1.0f32 { return 0.0f32 }
+    dig_speed(w, es, i, state) / hard / if right_tool(w, i, state) { 30.0f32 } else { 100.0f32 }
+}
+
+/// `blockActionRestricted`.
+pub fn dig_restricted<W: mcentity.World + Host>(w: W, i: u64, p: mcblock.Pos) -> bool {
+    let mode = user(w, i).mode
+    if may_build(mode) { return false }
+    if mode == MODE_SPECTATOR { return true }
+    let .Some(mcslot.Component.CanBreak(a)) = mcitem.component_of(held(w, i, MAIN_HAND), C_CAN_BREAK) else { return true }
+    !adventure_allows(w, Host.lore(w).d, a, p.x, p.y, p.z)
+}
+
+/// `handleBlockBreakAction`: one of `DIG_*` from the player's client. `top` is the highest y of the world. The caller
+/// confirms the packet's number afterwards.
+pub fn dig<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, action: u8, p: mcblock.Pos, face: u8, top: i32) {
+    let me = es.hot[i].entity_id
+    let d = user(w, i).dig
+    if !in_block_range(es, i, p, 1.0) {
+        if d.on && action == DIG_ABORT { stop_digging(mut w, es, i, p) }
+        return
+    }
+    if p.y > top {
+        Host.told(mut w, .FixBlock { player: me, x: p.x, y: p.y, z: p.z })
+        return
+    }
+    match action {
+        DIG_START => start_digging(mut w, mut es, mut env, i, p, face),
+        DIG_TURN => keep_dig(mut w, i, Digging { face: face.to_i32(), ..d }),
+        DIG_ABORT => stop_digging(mut w, es, i, p),
+        DIG_STOP => {
+            if p != d.at { return }
+            let state = block_state(w, p)
+            if is_air(Host.lore(w), state) { return }
+            let done = dig_step(w, es, i, state) * (d.ticks.wrapping_sub(d.start) + 1).to_f32()
+            if done >= 0.7f32 {
+                keep_dig(mut w, i, Digging { on: false, ..d })
+                Host.told(mut w, .Cracks { player: me, x: p.x, y: p.y, z: p.z, stage: -1 })
+                break_or_correct(mut w, mut es, mut env, i, p)
+            } else if !d.late {
+                keep_dig(mut w, i, Digging { on: false, late: true, late_at: p, late_start: d.start, ..d })
+            }
+        }
+        _ => {}
+    }
+}
+
+fn start_digging<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, p: mcblock.Pos, face: u8) {
+    let me = es.hot[i].entity_id
+    if Host.protects(mut w, me, p) { return }
+    let mode = user(w, i).mode
+    if !Host.may_interact(w, me, p.x, p.y, p.z) || mode != MODE_CREATIVE && dig_restricted(w, i, p) {
+        Host.told(mut w, .FixBlock { player: me, x: p.x, y: p.y, z: p.z })
+        return
+    }
+    if mode == MODE_CREATIVE {
+        break_or_correct(mut w, mut es, mut env, i, p)
+        return
+    }
+    let d = user(w, i).dig
+    d.start = d.ticks
+    keep_dig(mut w, i, d)
+    let state = block_state(w, p)
+    let done = 1.0f32
+    if !is_air(Host.lore(w), state) {
+        punch(mut w, mut es, mut env, i, p, state)
+        let _ = Host.on_blocks(mut w, mut env.random, me, .Hit { at: p })
+        if mcdata.state_block_id(Host.lore(w).d, state) == block_id(Host.lore(w).d, "note_block") { Host.told(mut w, .Custom { player: me, stat: "play_noteblock", count: 1 }) }
+        done = dig_step(w, es, i, state)
+        if done >= 1.0f32 {
+            break_or_correct(mut w, mut es, mut env, i, p)
+            return
+        }
+    }
+    if d.on { Host.told(mut w, .FixBlock { player: me, x: d.at.x, y: d.at.y, z: d.at.z }) }
+    let stage = (done * 10.0f32).to_i32_sat()
+    keep_dig(mut w, i, Digging { on: true, at: p, face: face.to_i32(), last_sent: stage, ..d })
+    Host.told(mut w, .Cracks { player: me, x: p.x, y: p.y, z: p.z, stage })
+}
+
+/// `EnchantmentHelper.onHitBlock` by a hand.
+fn punch<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, p: mcblock.Pos, state: u32) {
+    let weapon = held(w, i, MAIN_HAND).to_owned()
+    if !enchanted(weapon) { return }
+    let c = Cast { this: .Some(i) }
+    let scene = scene_of(w, es, c)
+    scene.state = state.to_i32()
+    let a = spell(w, es, env, c)
+    a.x = p.x
+    a.y = p.y
+    a.z = p.z
+    Host.lore(w).b.hit_block(Host.lore(w).d, Host.lore(w).g, mut a, mut scene, weapon, mcitem.Worn { owner: .Some(.This), slot: .Some(.MainHand) })
+    let out = a.end()
+    out.settle(mut es, mut env, c)
+    carry_out(mut w, mut es, mut env, c, out.deeds)
+}
+
+/// `abortDestroyBlock`.
+fn stop_digging<W: Host>(mut w: W, es: mcentity.Entities, i: u64, p: mcblock.Pos) {
+    let me = es.hot[i].entity_id
+    let d = user(w, i).dig
+    keep_dig(mut w, i, Digging { on: false, ..d })
+    if d.at != p { Host.told(mut w, .Cracks { player: me, x: d.at.x, y: d.at.y, z: d.at.z, stage: -1 }) }
+    Host.told(mut w, .Cracks { player: me, x: p.x, y: p.y, z: p.z, stage: -1 })
+}
+
+/// `ServerPlayerGameMode.tick`: once a tick, before the player's body ticks.
+pub fn tick_digging<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64) {
+    let d = user(w, i).dig
+    d.ticks = d.ticks.wrapping_add(1)
+    keep_dig(mut w, i, d)
+    if d.late {
+        let state = block_state(w, d.late_at)
+        if is_air(Host.lore(w), state) {
+            keep_dig(mut w, i, Digging { late: false, ..d })
+        } else if crack(mut w, es, i, state, d.late_at, d.ticks.wrapping_sub(d.late_start)) >= 1.0f32 {
+            keep_dig(mut w, i, Digging { late: false, ..user(w, i).dig })
+            let _ = break_block(mut w, mut es, mut env, i, d.late_at)
+        }
+        return
+    }
+    if !d.on { return }
+    let state = block_state(w, d.at)
+    if is_air(Host.lore(w), state) {
+        Host.told(mut w, .Cracks { player: es.hot[i].entity_id, x: d.at.x, y: d.at.y, z: d.at.z, stage: -1 })
+        keep_dig(mut w, i, Digging { on: false, last_sent: -1, ..d })
+        return
+    }
+    let spent = d.ticks.wrapping_sub(d.start)
+    let done = crack(mut w, es, i, state, d.at, spent)
+    // The sound and the crumbs of a hit.
+    if done >= 0.0f32 && done <= 1.0f32 { mcentity.World.emit(mut w, .LevelEvent { event: if spent % 4 == 0 { 2020 } else { 2019 }, x: d.at.x, y: d.at.y, z: d.at.z, data: d.face }) }
+}
+
+/// `incrementDestroyProgress`.
+fn crack<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, es: mcentity.Entities, i: u64, state: u32, p: mcblock.Pos, spent: i32) -> f32 {
+    let done = dig_step(w, es, i, state) * (spent + 1).to_f32()
+    let stage = (done * 10.0f32).to_i32_sat()
+    let d = user(w, i).dig
+    if stage != d.last_sent {
+        Host.told(mut w, .Cracks { player: es.hot[i].entity_id, x: p.x, y: p.y, z: p.z, stage })
+        keep_dig(mut w, i, Digging { last_sent: stage, ..d })
+    }
+    done
+}
+
+/// `destroyAndAck`.
+fn break_or_correct<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, p: mcblock.Pos) {
+    if !break_block(mut w, mut es, mut env, i, p) { Host.told(mut w, .FixBlock { player: es.hot[i].entity_id, x: p.x, y: p.y, z: p.z }) }
+}
+
+/// `ServerPlayerGameMode.destroyBlock`: the player breaks a block, with drops, wear and statistics. False when they may not.
+pub fn break_block<W: mcentity.World + mcphys.BlockAccess + Host>(mut w: W, mut es: mcentity.Entities, mut env: mcentity.Env, i: u64, p: mcblock.Pos) -> bool {
+    let me = es.hot[i].entity_id
+    let state = block_state(w, p)
+    let tool = held(w, i, MAIN_HAND).to_owned()
+    let creative = endless(w, i)
+    if creative && !mcitem.can_destroy_blocks_in_creative(Host.lore(w).g.items, tool) { return false }
+    if dig_restricted(w, i, p) { return false }
+    let right = right_tool(w, i, state)
+    let by = mcblock.Breaker {
+        creative, no_drops: creative, correct_tool: right, item: if tool.is_empty() { 0 } else { tool.item_id.to_u32() },
+        silk: mcitem.enchant_level(tool, Host.lore(w).t.silk) > 0, operator: creative && Host.is_game_master(w, me),
+    }
+    let .Broke = Host.on_blocks(mut w, mut env.random, me, .Break { at: p, by }) else { return false }
+    if creative { return true }
+    let wear = mcitem.tool_damage_per_block(Host.lore(w).g.items, tool)
+    if wear is .Some(n) {
+        // Shears wear out on everything but fire, all else on what is hard at all.
+        let block = mcdata.state_block_id(Host.lore(w).d, state).to_u16()
+        let wears = if tool.item_id.to_u64() == item_id(Host.lore(w).d, "shears") { !mcdata.block_tag_contains(Host.lore(w).d, "minecraft:fire", block) } else { mcdata.state_hardness(Host.lore(w).d, state) != 0.0f32 }
+        if n > 0 && wears { wear_hand(mut w, mut es, mut env, i, MAIN_HAND, n) }
+        count_use(mut w, es, i, tool.item_id)
+    }
+    if right && !is_air(Host.lore(w), state) {
+        Host.told(mut w, .Stat { player: me, kind: STAT_MINED, id: mcdata.state_block_id(Host.lore(w).d, state).to_i32(), count: 1 })
+        exhaust(mut es, w, i, 0.005f32)
+    }
+    true
+}

@@ -1,8 +1,9 @@
 // Records what Java 25 says of patterns with inline flags, Unicode sets and large repeats:
 //   flags.tsv    pattern, text (both hex of UTF-8), what find and matches say ("tf" is found and
 //                not whole), or pattern, "bad" and the message of Java's exception (hex)
+//   names.tsv    the same as flags.tsv, with `\\N{..}` in every pattern
 //   classes.tsv  a pattern of one set, and the characters it takes: ranges in hex, or "bad"
-// Left out are `\N{..}`, and sets under the flag `c`, which mcanvil refuses. fixtures/run.sh runs it.
+// Left out are sets under the flag `c`, which mcanvil refuses. fixtures/run.sh runs it.
 import java.io.*;
 import java.lang.Character.*;
 import java.nio.charset.StandardCharsets;
@@ -58,6 +59,34 @@ public class PatternFixtures {
         int n = 0;
         for (int i = 0; i < s.length(); i++) n += s.charAt(i) == '(' ? 1 : s.charAt(i) == ')' ? -1 : 0;
         return n;
+    }
+
+    static final String[] NAMES = {"SNOWMAN", "snowman", " Latin Small Letter A ", "\tLATIN SMALL LETTER A\n", "LATIN SMALL LETTER E WITH ACUTE", "GRINNING FACE", "CJK UNIFIED IDEOGRAPHS 4E00", "HANGUL SYLLABLES AC00", "HANGUL SYLLABLE GA",
+        "NULL", "LINE FEED (LF)", "BELL", "BEL", "HIGH SURROGATES D83D", "PRIVATE USE AREA E000", "COMBINING ACUTE ACCENT", "NOPE", "", " ", "LATIN  SMALL LETTER A", "LATIN SMALL LETTER A\u0301", "é", "U+0041", "HYPHEN-MINUS", "ZERO WIDTH JOINER", "x\"", "x\\", "DIGIT ONE", "BASIC LATIN 41", "BASIC_LATIN 41", "BASIC LATIN 378",
+        "GREEK AND COPTIC 378", "LATIN CAPITAL LETTER K", "KELVIN SIGN", "SPACE", "TIBETAN LETTER -A", "MARK-1", "CUNEIFORM SIGN KA TIMES A"};
+    static final String[] AROUND = {"%", "%", "%+", "[%]", "[%-\\x{1F600}]", "[^%]", "[a%b]", "(?i)%", "(?iu)%", "(?iu)[%]", "(?x) %", "a%", "%|1", "(%)\\1", "(?<=%)a", "[a-%]", "[%&&\\w]", "%{2}"};
+
+    static void names(Path file) throws IOException {
+        var r = new Random(2641);
+        var all = new LinkedHashSet<String>();
+        for (var s : new String[] {"\\N", "\\N{", "\\NA", "\\N{A", "\\N{}", "[\\N]", "[\\N{", "\\N{SNOWMAN", "\\N{SNOWMAN}}", "(?x)\\N {SNOWMAN}", "(?x)\\N{SNOW MAN}", "(?x)\\N{ SNOWMAN }", "(?x)\\N{LATIN SMALL LETTER A}", "\\Q\\N{SNOWMAN}\\E", "\\N{\\QSNOWMAN\\E}"}) all.add(s);
+        for (var n : NAMES) for (var a : AROUND) all.add(a.replace("%", "\\N{" + n + "}"));
+        // Any character with a name: Java's own names, in either case.
+        while (all.size() < 4000) { int c = r.nextInt(8) == 0 ? r.nextInt(0x110000) : r.nextInt(0x20000); var n = Character.getName(c); if (n != null && (c < 0xd800 || c > 0xdfff)) all.add("\\N{" + (r.nextBoolean() ? n : n.toLowerCase(Locale.ROOT)) + "}"); }
+        try (var w = Files.newBufferedWriter(file)) {
+            int bad = 0, n = 0;
+            for (var regex : all) {
+                Pattern p;
+                try { p = Pattern.compile(regex); } catch (RuntimeException e) {
+                    w.write(hex(regex) + "\tbad\t" + hex(e.getMessage()) + "\n"); bad++; n++; continue;
+                }
+                var texts = new LinkedHashSet<String>(List.of("a", "A", "☃", "aa", "K", "x1", "é", "😀", "가", "一"));
+                int from = regex.indexOf("\\N{") + 3, to = regex.indexOf('}');
+                if (from > 2 && to > from) try { var c = Character.toString(Character.codePointOf(regex.substring(from, to))); if (!c.matches("[\\x{D800}-\\x{DFFF}]")) { texts.add(c); texts.add(c + c); } } catch (IllegalArgumentException e) {}
+                for (var t : texts) { var m = p.matcher(t); boolean f = m.find(); w.write(hex(regex) + "\t" + hex(t) + "\t" + (f ? "t" : "f") + (p.matcher(t).matches() ? "t" : "f") + "\n"); n++; }
+            }
+            System.out.println(n + " cases of names, " + bad + " refused");
+        }
     }
 
     static final Pattern CANONICAL = Pattern.compile("\\(\\?[a-zA-Z]*c");
@@ -181,6 +210,7 @@ public class PatternFixtures {
     public static void main(String[] a) throws Exception {
         if (a.length < 2 || a[1].equals("flags")) flags(Path.of(a[0], "flags.tsv"));
         if (a.length < 2 || a[1].equals("classes")) classes(Path.of(a[0], "classes.tsv"));
+        if (a.length < 2 || a[1].equals("names")) names(Path.of(a[0], "names.tsv"));
         System.exit(0);
     }
 }

@@ -27,7 +27,8 @@ final class Mutate {
       first.receive(session.get(i).bytes());
       places.computeIfAbsent(before, k -> new ArrayList<>()).add(i);
     }
-    if (!first.report.findings.isEmpty()) throw new IllegalStateException("the recording itself has findings:\n" + first.report.text());
+    // What the server itself does wrong is no notice of a change.
+    java.util.Set<String> known = first.report.keys();
     Random r = new Random(5);
     Map<Integer, Integer> tries = new TreeMap<>();
     places.forEach((k, v) -> {
@@ -48,7 +49,7 @@ final class Mutate {
           int at = r.nextInt(raw.length);
           bad[at] ^= (byte) (1 + r.nextInt(255));
           k.tried++;
-          if (c.probe(bad)) k.noticed++;
+          if (c.probe(bad, known)) k.noticed++;
           else if (k.missed.size() < 8) k.missed.add(at + "/" + raw.length);
         }
       }
@@ -87,6 +88,37 @@ final class Mutate {
       }
     }
     return out;
+  }
+
+  /** The whole session again for each change, without its chunks: for packets whose signatures hang together. */
+  static Count whole(List<Client.Frame> all, String name, String type, int times) {
+    List<Client.Frame> session = new ArrayList<>();
+    List<Integer> at = new ArrayList<>();
+    Client first = new Client(name, new Report());
+    boolean finished = false;
+    for (Client.Frame f : all) {
+      String t = first.typeOf(f.bytes());
+      if (first.state == Client.State.PLAY && (t.contains("chunk") || t.contains("light"))) continue;
+      if (t.endsWith(type)) at.add(session.size());
+      session.add(f);
+      first.receive(f.bytes());
+    }
+    java.util.Set<String> known = first.report.keys();
+    if (at.isEmpty()) throw new IllegalStateException("no " + type + " in the recording");
+    Random r = new Random(7);
+    Count k = new Count();
+    for (int j = 0; j < times; j++) {
+      int which = at.get(r.nextInt(at.size()));
+      byte[] bad = session.get(which).bytes().clone();
+      int place = 1 + r.nextInt(bad.length - 1);
+      bad[place] ^= (byte) (1 + r.nextInt(255));
+      Client c = new Client(name, new Report());
+      for (int i = 0; i < session.size() && c.disconnected == null; i++) c.receive(i == which ? bad : session.get(i).bytes());
+      k.tried++;
+      if (!known.containsAll(c.report.keys()) || c.disconnected != null) k.noticed++;
+      else if (k.missed.size() < 8) k.missed.add(place + "/" + bad.length);
+    }
+    return k;
   }
 
   static String text(Map<String, Count> m) {

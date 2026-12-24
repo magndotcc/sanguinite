@@ -79,6 +79,10 @@ public class BrainLevel extends RigLevel {
             watched = (Watched) allocate2(Watched.class);
             watched.all = source;
             for (String name : new String[]{"level", "ticketStorage"}) put(net.minecraft.server.level.ServerChunkCache.class, name, watched, get(net.minecraft.server.level.ServerChunkCache.class, name, source));
+            // Nobody is told anything through it: it follows no entity.
+            Object tracker = allocate2(net.minecraft.server.level.ChunkMap.class);
+            put(net.minecraft.server.level.ChunkMap.class, "entityMap", tracker, new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
+            put(net.minecraft.server.level.ServerChunkCache.class, "chunkMap", watched, tracker);
         }
         return watched;
     }

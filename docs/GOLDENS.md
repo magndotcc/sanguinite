@@ -14,7 +14,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | kept_parts: what is kept of a text with mistakes, and the error (our own recording, in fixtures/mctext) | 42,384 | mctext | All pass |
 | throws: where vanilla throws a Java exception while reading a text (our own recording, in fixtures/mctext) | 17,500 | mctext | All pass |
 | item_nulls: nulls, removed and unknown keys in an item's components, whole texts (our own recording, in fixtures/mctext) | 22,742 | mctext | All pass |
-| item_nulls: the component patches alone | 13,407 | mcslot | In progress: 12,232 |
+| item_nulls: the component patches alone | 13,407 | mcslot | All pass |
 | command_parse | 74,813 | mccommand | All pass |
 | items | 1,155 | mcslot | All pass |
 | items_extra (our own recording) | 1,905 | mcslot | All pass |

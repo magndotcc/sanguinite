@@ -27,6 +27,15 @@ public class UseLevel extends RigLevel {
 
     protected UseLevel() {}
 
+    @Override public net.minecraft.world.level.saveddata.maps.MapId getFreeMapId() { return new net.minecraft.world.level.saveddata.maps.MapId(7); }
+    @Override public void setMapData(net.minecraft.world.level.saveddata.maps.MapId id, net.minecraft.world.level.saveddata.maps.MapItemSavedData data) {
+        log("Y " + data.centerX + " " + data.centerZ);
+    }
+    public static class Learnt extends net.minecraft.stats.ServerRecipeBook {
+        private Learnt() { super(null); }
+        @Override public int addRecipes(Collection<net.minecraft.world.item.crafting.RecipeHolder<?>> all, ServerPlayer p) { for (var r : all) log("Y " + r.id().identifier()); return all.size(); }
+    }
+
     public static UseLevel create() throws Exception {
         RigLevel from = RigLevel.create();
         UseLevel to = (UseLevel) allocate2(UseLevel.class);
@@ -39,6 +48,7 @@ public class UseLevel extends RigLevel {
         source.ourLevel = to;
         put(ServerChunkCache.class, "level", source, to);
         put(FakeLevel.class, "source", to, source);
+        put(net.minecraft.server.MinecraftServer.class, "packetProcessor", SERVER, new net.minecraft.network.PacketProcessor(Thread.currentThread()));
         // Nobody is an operator.
         var ops = allocate2(net.minecraft.server.players.ServerOpList.class);
         put(net.minecraft.server.players.StoredUserList.class, "map", ops, new HashMap<>());
@@ -57,6 +67,10 @@ public class UseLevel extends RigLevel {
     /** Only the colours of a lamb of two like parents are looked up here, and two like dyes make nothing. */
     static class NoRecipes extends net.minecraft.world.item.crafting.RecipeManager {
         NoRecipes() { super(null); }
+        /** Every recipe with "known" in its name exists. */
+        @Override public Optional<net.minecraft.world.item.crafting.RecipeHolder<?>> byKey(net.minecraft.resources.ResourceKey<net.minecraft.world.item.crafting.Recipe<?>> id) {
+            return id.identifier().getPath().contains("known") ? Optional.of(new net.minecraft.world.item.crafting.RecipeHolder<>(id, null)) : Optional.empty();
+        }
         @Override public <I extends net.minecraft.world.item.crafting.RecipeInput, T extends net.minecraft.world.item.crafting.Recipe<I>> Optional<net.minecraft.world.item.crafting.RecipeHolder<T>> getRecipeFor(net.minecraft.world.item.crafting.RecipeType<T> type, I input, Level l) { return Optional.empty(); }
     }
 
@@ -67,7 +81,8 @@ public class UseLevel extends RigLevel {
         @Override public net.minecraft.world.level.storage.loot.LootTable getLootTable(net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable> id) {
             log("X " + id.identifier().getPath());
             var table = net.minecraft.world.level.storage.loot.LootTable.lootTable();
-            for (int n = 0; n < 2; n++) table.withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(net.minecraft.world.item.Items.BRICK)));
+            // What blocks drop is their own package's: only that they do is written down.
+            for (int n = 0; n < (id.identifier().getPath().startsWith("blocks/") ? 0 : 2); n++) table.withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(net.minecraft.world.item.Items.BRICK)));
             return table.build();
         }
     }

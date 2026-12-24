@@ -73,7 +73,7 @@ public final class BrainRig {
         RigLevel.put(Support.class, "worldAccess", null, new RegistryAccess.ImmutableRegistryAccess(all));
     }
 
-    static final Set<String> OWN = Set.of("job", "kind", "food", "give", "gossip", "trader", "xp", "settle", "day", "calm", "nohunt", "immune", "hunted", "home", "mem", "scute", "data", "sprint", "like", "hear", "dance", "heart", "weather", "flag");
+    static final Set<String> OWN = Set.of("job", "kind", "food", "give", "gossip", "trader", "xp", "settle", "day", "calm", "nohunt", "immune", "hunted", "home", "mem", "scute", "data", "sprint", "like", "hear", "dance", "heart", "weather", "flag", "jump", "off", "midair");
 
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
@@ -166,6 +166,10 @@ public final class BrainRig {
             }
             case "weather" -> RigLevel.put(net.minecraft.world.entity.animal.golem.CopperGolem.class, "nextWeatheringTick", e, (long) Rig.n(v));
             case "flag" -> ((LivingEntity) e).getBrain().setMemoryWithExpiry((MemoryModuleType<Unit>) BuiltInRegistries.MEMORY_MODULE_TYPE.byId(Rig.n(p[0])), Unit.INSTANCE, Rig.n(p[1]));
+            // What the server does with a player's START_RIDING_JUMP.
+            case "jump" -> { if (e.getControlledVehicle() instanceof net.minecraft.world.entity.PlayerRideableJumping m && m.canJump() && Rig.n(v) > 0) m.handleStartJump(Rig.n(v)); }
+            case "off" -> e.stopRiding();
+            case "midair" -> e.setOnGround(false);
             case "sprint" -> e.setSprinting(Rig.n(v) != 0);
             case "scute" -> RigLevel.put(net.minecraft.world.entity.animal.armadillo.Armadillo.class, "scuteTime", e, Rig.n(v));
             case "data" -> { for (Object it : (Object[]) RigLevel.get(net.minecraft.network.syncher.SynchedEntityData.class, "itemsById", e.getEntityData())) { var x = (net.minecraft.network.syncher.SynchedEntityData.DataItem<Object>) it; if (x.getAccessor().id() == Rig.n(p[0])) e.getEntityData().set(x.getAccessor(), p[1].equals("true") || p[1].equals("false") ? (Object) Boolean.valueOf(p[1]) : x.getValue() instanceof Enum<?> en ? en.getClass().getEnumConstants() == null ? en.getDeclaringClass().getEnumConstants()[Rig.n(p[1])] : en.getClass().getEnumConstants()[Rig.n(p[1])] : x.getValue() instanceof Long ? (Object) Long.valueOf(p[1]) : (Object) Integer.valueOf(Rig.n(p[1]))); } }

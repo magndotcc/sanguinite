@@ -69,11 +69,12 @@ public final class CommandOps {
             for (var h : rig.advancements.getAllAdvancements())
                 w.println("advancement\t" + h.id() + "\t" + Watch.text(net.minecraft.advancements.Advancement.name(h)) + "\t" + Watch.esc(String.join("\u001f", h.value().criteria().keySet())));
             for (var b : BuiltInRegistries.BLOCK) if (b.getLootTable().isPresent()) w.println("blockloot\t" + BuiltInRegistries.BLOCK.getId(b) + "\t" + b.getLootTable().get().identifier());
-            for (var h : rig.access.lookupOrThrow(Registries.LOOT_TABLE).listElements().toList())
-                for (var k : List.of(net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.CHEST, net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.FISHING)) {
-                    try { net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE.getOrCreate(h, k); }
-                    catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { w.println("unfit\t" + (k == net.minecraft.world.level.storage.loot.parameters.LootContextParamSets.CHEST ? "chest" : "fishing") + "\t" + h.key().identifier()); }
-                }
+            // Loot that can't be used with the parameters of a set, by the set's number.
+            var sets = BuiltInRegistries.CONTEXT_KEY_SET;
+            for (var of : List.of(Registries.LOOT_TABLE, Registries.ITEM_MODIFIER, Registries.PREDICATE, Registries.SLOT_SOURCE, Registries.CONTEXT_INT_PROVIDER, Registries.CONTEXT_FLOAT_PROVIDER))
+                for (int k = 2; k <= 11; k++) for (var h : (List<net.minecraft.core.Holder.Reference<net.minecraft.world.level.storage.loot.Validatable>>) (List<?>) rig.access.lookupOrThrow((net.minecraft.resources.ResourceKey<net.minecraft.core.Registry<Object>>) (Object) of).listElements().toList())
+                    try { net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE.getOrCreate(h, sets.byId(k)); }
+                    catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { w.println("unfit\t" + k + " " + of.identifier() + "\t" + h.key().identifier()); }
             for (var h : rig.recipes.getRecipes()) if (h.value().isSpecial()) w.println("special\t" + h.id().identifier());
             var english = net.minecraft.locale.Language.getInstance();
             for (var r : List.of(BuiltInRegistries.ITEM, BuiltInRegistries.BLOCK, BuiltInRegistries.ENTITY_TYPE)) for (Object o : r) {
@@ -120,9 +121,27 @@ public final class CommandOps {
             case "problem" -> {
                 String value = line.split(" ", 3)[2];
                 var tag = net.minecraft.nbt.TagParser.create(net.minecraft.nbt.NbtOps.INSTANCE).parseFully(value);
-                var codec = w[1].equals("minecraft:loot_table") ? net.minecraft.world.level.storage.loot.LootTable.DIRECT_CODEC : net.minecraft.world.level.storage.loot.functions.LootItemFunctions.DIRECT_CODEC;
-                var e = codec.parse(rig.access.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), tag).error();
+                var codec = switch (w[1]) {
+                    case "minecraft:loot_table" -> net.minecraft.world.level.storage.loot.LootTable.DIRECT_CODEC;
+                    case "minecraft:predicate" -> net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC;
+                    case "minecraft:context_int_provider" -> net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.DIRECT_CODEC;
+                    case "minecraft:context_float_provider" -> net.minecraft.world.level.storage.loot.providers.number.floats.ContextFloatProviders.DIRECT_CODEC;
+                    default -> net.minecraft.world.level.storage.loot.functions.LootItemFunctions.DIRECT_CODEC;
+                };
+                var read = codec.parse(rig.access.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE), tag);
+                var e = read.error();
+                if (e.isEmpty()) for (int k = 2; k <= 11; k++)
+                    try { net.minecraft.commands.arguments.ValidationWrapper.Provider.IMMEDIATE.getOrCreate(net.minecraft.core.Holder.direct((net.minecraft.world.level.storage.loot.Validatable) read.getOrThrow()), BuiltInRegistries.CONTEXT_KEY_SET.byId(k)); }
+                    catch (com.mojang.brigadier.exceptions.CommandSyntaxException x) { out.println("misfit\t" + k + " " + w[1] + "\t" + Watch.esc(value)); }
                 if (e.isPresent()) out.println("problem\t" + w[1] + "\t" + Watch.esc(value) + "\t" + Watch.esc(e.get().message()));
+            }
+            case "pack" -> { WorldRig.pack(line.split(" ", 8)); }
+            // packs SELECTED,.. DISABLED,..|-: which are used
+            case "packs" -> {
+                WorldRig.repository.reload();
+                WorldRig.repository.setSelected(List.of(w[1].split(",")));
+                WorldRig.disabled = new ArrayList<>(w[2].equals("-") ? List.of() : List.of(w[2].split(",")));
+                tell();
             }
             // put X Y Z NUMBER ITEM: into a container of the overworld, if it is still there
             case "put" -> {
@@ -152,6 +171,7 @@ public final class CommandOps {
                     case "tellops" -> rig.server.tellOps = on;
                     case "rconops" -> rig.server.rconOps = on;
                     case "gear" -> rig.gear = on;
+                    case "world" -> WorldRig.open = on;
                     case "forced" -> rig.server.forced = GameType.byId(Integer.parseInt(w[2]));
                     default -> throw new IllegalArgumentException(line);
                 }

@@ -88,8 +88,13 @@ pub struct RegionFile {
     size: u64,
     external_files: [u64; 16],
     external_scanned: bool,
-    written: bool,
+    /// Whether something was written that the disk may not have yet.
+    unsynced: bool,
+    /// Files of large chunks that were written without waiting for the disk.
+    loose: Vec<str>,
     tmp_counter: u64,
+    /// Sectors a header that may be on the disk leads to, though writing it failed.
+    in_doubt: Vec<(u64, u64)>,
 }
 
 /// A region file with no chunks, not on disk yet.
@@ -103,8 +108,10 @@ priv fn blank_region(path: str, folder: str) -> RegionFile {
         size: 0,
         external_files: [0u64; 16],
         external_scanned: false,
-        written: false,
+        unsynced: false,
+        loose: Vec.new(),
         tmp_counter: 0,
+        in_doubt: Vec.new(),
     }
 }
 
@@ -349,13 +356,13 @@ priv fn RegionFile.build_header(r: RegionFile) -> Vec<u8> {
 
 priv fn RegionFile.write_header(mut r: RegionFile, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let header = r.build_header()
-    r.written = true
+    r.unsynced = true
     write_at_path(r.path, 0, header.view_of())?
     if r.size < HEADER {
         r.size = HEADER
     }
     if sync {
-        sync_path(r.path)?
+        r.flush()?
     }
 }
 
@@ -427,9 +434,37 @@ priv fn RegionFile.clear_external(mut r: RegionFile, idx: u64) {
     r.external_files[idx >> 6] = r.external_files[idx >> 6] & ~(1u64 << (idx & 63))
 }
 
+/// What becomes of a chunk in [`RegionFile.write_chunks`].
+pub struct ChunkBytes {
+    pub x: i32,
+    pub z: i32,
+    /// What [`encode_chunk`] gave, or none to take the chunk out.
+    pub data: Option<Vec<u8>>,
+}
+
+// A chunk whose bytes are in the file, but not in the header yet.
+@derive(Copy)
+priv struct InFile {
+    /// Where it is in the batch, and in the header.
+    i: u64,
+    idx: u64,
+    /// Its new sectors; none if it's taken out.
+    at: u64,
+    count: u64,
+    /// The header's old entry.
+    old: u32,
+    old_time: u32,
+}
+
+priv fn bytes_in(c: ChunkBytes) -> Option<view Vec<u8>> {
+    match c.data {
+        .Some(d) => .Some(d),
+        .None => .None,
+    }
+}
+
 /// Writes the chunk's encoded bytes (as [`encode_chunk`] gives them) at `x, z`, with the
-/// timestamp `now`. Chunk data is written before the header, so a crash never leaves the header
-/// pointing at half-written data.
+/// timestamp `now`.
 pub fn RegionFile.write_chunk(
     mut r: RegionFile,
     x: i32,
@@ -439,69 +474,8 @@ pub fn RegionFile.write_chunk(
     sync: bool,
     mut lines: Vec<LogLine>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    r.ensure_external_files()
-    let idx = region_index(x, z)
-    let old = r.offsets[idx]
-    let dlen = data.len()
-    let count = sectors_for(dlen)
-    let external_move: Option<(str, str)> = .None
-    let stub: Vec<u8> = Vec.new()
-    let to_write = data.clone()
-    let remove_external = false
-    let at: u64 = 0
-    if count >= EXTERNAL_SECTORS {
-        let external = r.external_path(x, z)
-        lines.push(LogLine.warn(
-            "Saving oversized chunk [${x}, ${z}] (${dlen} bytes) to external file ${external}"
-        ))
-        count = 1
-        at = r.allocate(1)
-        let outside = to_write.slice(5, to_write.len())
-        let tmp_base = path_join(r.folder, "tmp${r.tmp_counter}.tmp")
-        r.tmp_counter += 1
-        let temporary = tmp_base
-        write_at_path(temporary, 0, outside.view_of())?
-        if sync {
-            sync_path(temporary)?
-        }
-        external_move = .Some((temporary, external))
-        r.set_external(idx)
-        stub.push(0u8)
-        stub.push(0u8)
-        stub.push(0u8)
-        stub.push(1u8)
-        stub.push(to_write[4] | EXTERNAL_FLAG)
-        to_write = Vec.new()
-        to_write.push_bytes(stub.view_of())
-        r.grow(at * SECTOR + 5)
-    } else {
-        at = r.allocate(count)
-        r.grow(at * SECTOR + dlen)
-        if r.has_external(idx) {
-            remove_external = true
-        }
-    }
-    // In this order a crash at any point leaves the header on whole data: the old chunk's until
-    // the header is written. Vanilla moves the external file in after the header.
-    write_at_path(r.path, at * SECTOR, to_write.view_of())?
-    if external_move is .Some((temporary, external)) {
-        if sync { rename_synced(temporary, external)? } else { std.sys.Fs.rename(temporary, external)? }
-    }
-    if sync {
-        sync_path(r.path)?
-    }
-    r.offsets[idx] = ((at << 8) | count).to_u32()
-    r.timestamps[idx] = now.to_u32()
-    r.write_header(sync)?
-    if remove_external {
-        remove_if_there(r.external_path(x, z))?
-        r.clear_external(idx)
-    }
-    if old != 0 {
-        let old_sector = ((old >> 8) & 0x00ff_ffff).to_u64()
-        let old_count = (old & 0xff).to_u64()
-        r.free(old_sector, old_count)
-    }
+    let failed = r.write_chunks([ChunkBytes { x, z, data: .Some(data.clone()) }], now, sync, mut lines)
+    if failed[0] is .Some(e) { fail e.clone() }
 }
 
 /// Takes the chunk out of the header, updates its time, deletes its external file if it has one
@@ -513,50 +487,164 @@ pub fn RegionFile.clear(
     now: i32,
     sync: bool,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let idx = region_index(x, z)
-    let old = r.offsets[idx]
-    if old == 0 {
-        return
-    }
+    let lines: Vec<LogLine> = Vec.new()
+    let failed = r.write_chunks([ChunkBytes { x, z, data: .None }], now, sync, mut lines)
+    if failed[0] is .Some(e) { fail e.clone() }
+}
+
+/// Writes chunks of this region together, and gives for each why it couldn't be, or none.
+///
+/// All their bytes go in first, then the header with all of them, so a crash at any point leaves
+/// each chunk as its last or its previous save. With `sync` the disk is waited for twice, however
+/// many chunks there are; vanilla waits twice for each. Of a chunk that is there twice the last
+/// counts.
+pub fn RegionFile.write_chunks(
+    mut r: RegionFile,
+    batch: [ChunkBytes],
+    now: i32,
+    sync: bool,
+    mut lines: Vec<LogLine>,
+) -> Vec<Option<std.sys.IoError>> needs { std.sys.Fs } {
     r.ensure_external_files()
-    r.offsets[idx] = 0
-    r.timestamps[idx] = now.to_u32()
-    r.write_header(sync)?
-    if r.has_external(idx) {
-        remove_if_there(r.external_path(x, z))?
-        r.clear_external(idx)
+    let failed: Vec<Option<std.sys.IoError>> = Vec.filled(batch.len(), .None)
+    let placed: Vec<InFile> = Vec.new()
+    let wrote = false
+    for i in 0..batch.len() {
+        let x = batch[i].x
+        let z = batch[i].z
+        let idx = region_index(x, z)
+        let at: u64 = 0
+        let count: u64 = 0
+        if bytes_in(batch[i]) is .Some(data) {
+            match (try r.place(x, z, data, sync, mut lines)) {
+                .Ok((a, n)) => {
+                    at = a
+                    count = n
+                    wrote = true
+                },
+                .Err(e) => {
+                    failed[i] = .Some(e.clone())
+                    continue
+                },
+            }
+        } else if r.offsets[idx] == 0 && !placed.any({ p => p.idx == idx }) { continue }
+        for k in 0..placed.len() {
+            if placed[k].idx == idx {
+                r.free(placed[k].at, placed[k].count)
+                placed.swap(k, placed.len() - 1)
+                placed.truncate(placed.len() - 1)
+                break
+            }
+        }
+        placed.push(InFile { i, idx, at, count, old: r.offsets[idx], old_time: r.timestamps[idx] })
     }
-    let old_sector = ((old >> 8) & 0x00ff_ffff).to_u64()
-    let old_count = (old & 0xff).to_u64()
-    r.free(old_sector, old_count)
+    if placed.is_empty() { return failed }
+    if sync && wrote {
+        if (try sync_path(r.path)) is .Err(e) {
+            for p in placed {
+                r.free(p.at, p.count)
+                failed[p.i] = .Some(e.clone())
+            }
+            return failed
+        }
+    }
+    for p in placed {
+        r.offsets[p.idx] = ((p.at << 8) | p.count).to_u32()
+        r.timestamps[p.idx] = now.to_u32()
+    }
+    if (try r.write_header(sync)) is .Err(e) {
+        // The disk may have the old header or the new one, so until one is written for sure
+        // nothing may go over either's chunks.
+        for p in placed {
+            r.offsets[p.idx] = p.old
+            r.timestamps[p.idx] = p.old_time
+            r.in_doubt.push((p.at, p.count))
+            failed[p.i] = .Some(e.clone())
+        }
+        return failed
+    }
+    for p in placed {
+        if (p.count == 0 || !batch_is_external(batch[p.i])) && r.has_external(p.idx) {
+            // Left behind it does no harm: the header doesn't lead to it.
+            if (try remove_if_there(r.external_path(batch[p.i].x, batch[p.i].z))) is .Ok(_) { r.clear_external(p.idx) }
+        }
+        if p.old != 0 { r.free((p.old >> 8).to_u64(), (p.old & 0xff).to_u64()) }
+    }
+    for (at, count) in r.in_doubt.clone() { r.free(at, count) }
+    r.in_doubt.clear()
+    failed
 }
 
-/// Forces the file's contents to disk.
-pub fn RegionFile.sync(r: RegionFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn batch_is_external(c: ChunkBytes) -> bool {
+    if bytes_in(c) is .Some(d) { sectors_for(d.len()) >= EXTERNAL_SECTORS } else { false }
+}
+
+// Puts a chunk's bytes into free sectors, or most of them into a file of its own, and gives the
+// first sector and how many. The header doesn't lead there yet.
+priv fn RegionFile.place(
+    mut r: RegionFile,
+    x: i32,
+    z: i32,
+    data: Vec<u8>,
+    sync: bool,
+    mut lines: Vec<LogLine>,
+) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dlen = data.len()
+    let count = sectors_for(dlen)
+    if count < EXTERNAL_SECTORS {
+        let at = r.allocate(count)
+        if (try write_at_path(r.path, at * SECTOR, data.view_of())) is .Err(e) {
+            r.free(at, count)
+            fail e.clone()
+        }
+        r.grow(at * SECTOR + dlen)
+        return (at, count)
+    }
+    let external = r.external_path(x, z)
+    lines.push(LogLine.warn(
+        "Saving oversized chunk [${x}, ${z}] (${dlen} bytes) to external file ${external}"
+    ))
+    let at = r.allocate(1)
+    let temporary = path_join(r.folder, "tmp${r.tmp_counter}.tmp")
+    r.tmp_counter += 1
+    let stub: [u8; 5] = [0u8, 0u8, 0u8, 1u8, data[4] | EXTERNAL_FLAG]
+    // The external file is there before the header leads to it. Vanilla moves it in afterwards.
+    let done: Result<(), std.sys.IoError> = try {
+        write_at_path(temporary, 0, data.slice(5, dlen).view_of())?
+        if sync { sync_path(temporary)? }
+        write_at_path(r.path, at * SECTOR, stub)?
+        if sync { rename_synced(temporary, external)? } else { std.sys.Fs.rename(temporary, external)? }
+    }
+    if done is .Err(e) {
+        r.free(at, 1)
+        let _ = try remove_if_there(temporary)
+        fail e.clone()
+    }
+    if !sync { r.loose.push(external) }
+    r.set_external(region_index(x, z))
+    r.grow(at * SECTOR + 5)
+    (at, 1)
+}
+
+/// Waits until the disk has everything written so far. Costs nothing if it does.
+pub fn RegionFile.flush(mut r: RegionFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !r.unsynced { return }
+    for path in r.loose { if fs_is_file(path) { sync_path(path)? } }
     sync_path(r.path)?
+    if !r.loose.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(r.folder))? }
+    r.loose.clear()
+    r.unsynced = false
 }
 
-/// Pads the file to whole sectors, syncs it and closes it, as vanilla does when it closes a
-/// region file.
+/// Pads the file to whole sectors, as vanilla does when it closes a region file, and waits until
+/// the disk has it.
 pub fn RegionFile.close(mut r: RegionFile) needs { std.sys.Fs } fails { std.sys.IoError } {
     let padded = ((r.size + SECTOR - 1) / SECTOR) * SECTOR
     if padded != r.size && r.size > 0 {
         let zero: [u8; 1] = [0]
+        r.unsynced = true
         write_at_path(r.path, padded - 1, zero)?
         r.size = padded
-        r.written = true
     }
-    if r.written {
-        sync_path(r.path)?
-    } else {
-        // Vanilla forces the file even if nothing changed; do it when the file exists.
-        if fs_is_file(r.path) {
-            sync_path(r.path)?
-        }
-    }
-}
-
-/// Writes all the region file's remaining pieces: this implementation holds none after writes.
-pub fn RegionFile.flush(r: RegionFile) needs { std.sys.Fs } fails { std.sys.IoError } {
-    r.sync()?
+    r.flush()?
 }

@@ -42,6 +42,8 @@ pub struct Living {
     pub xxa: f32 = 0.0f32
     pub yya: f32 = 0.0f32
     pub zza: f32 = 0.0f32
+    /// `INPUT_*`: which way the client of a player steers, for the host to set.
+    pub input: u8 = 0
     pub jumping: bool = false
     pub no_jump_delay: i32 = 0
     pub climbing: bool = false
@@ -104,7 +106,17 @@ pub struct Living {
     pub level_up_at: i32 = 0
     /// A player in bed; the host says so.
     pub sleeping: bool = false
+    /// A player nothing can hurt for a while, a `GUARD_*`; the host says so.
+    pub guarded: u8 = 0
+    /// The scale its size was made for.
+    scale_was: f64 = 1.0
 }
+
+/// Whom damage reaches: `ServerPlayer.isInvulnerableTo`. On the way to another dimension only an ender pearl's does,
+/// and none before their client has loaded.
+pub const GUARD_NONE: u8 = 0
+pub const GUARD_TRAVEL: u8 = 1
+pub const GUARD_ALL: u8 = 2
 
 /// Living state of an entity that is not alive in that sense.
 pub fn Living.empty() -> Living { return Living { attrs: Attributes.empty(), effects: Vec.new(), hidden: Vec.new() } }
@@ -148,6 +160,11 @@ pub fn set_absorption(mut es: Entities, i: u64, value: f32) {
 pub fn attributes_changed(mut es: Entities, i: u64) {
     if es.cold[i].living.health > max_health(es, i) { set_health(mut es, i, max_health(es, i)) }
     if es.cold[i].living.absorption > attr(es, i, ATTR_MAX_ABSORPTION).to_f32() { set_absorption(mut es, i, attr(es, i, ATTR_MAX_ABSORPTION).to_f32()) }
+    let scale = attr(es, i, ATTR_SCALE)
+    if scale != es.cold[i].living.scale_was {
+        es.cold[i].living.scale_was = scale
+        refresh_size(mut es, i)
+    }
     if !is_mob(es.hot[i].type_id) { return }
     let far = attr(es, i, ATTR_FOLLOW_RANGE)
     if far == es.cold[i].mob.nav.follows { return }
@@ -252,7 +269,7 @@ fn insert_hidden(mut hidden: Vec<Effect>, e: Effect, depth: u64) {
 
 /// `addEffect`; whether anything changed.
 pub fn add_effect(mut es: Entities, i: u64, e: Effect) -> bool {
-    if !can_be_affected(es, i, e.id) { return false }
+    if !can_be_affected(es, i, e.id) || es.hot[i].type_id == TYPE_WITHER { return false }
     let changed = false
     if effect_at(es, i, e.id) is .Some(k) {
         let live = es.cold[i].living.effects[k]
@@ -363,6 +380,8 @@ pub fn fire_immune(es: Entities, i: u64) -> bool { return entity_type_flags(es.h
 /// `isInvulnerableTo`.
 pub fn is_invulnerable_to(es: Entities, i: u64, d: Damage) -> bool {
     if !es.hot[i].alive || es.hot[i].leaving { return true }
+    let guard = es.cold[i].living.guarded
+    if guard == GUARD_ALL || guard == GUARD_TRAVEL && d.kind != DMG_ENDER_PEARL { return true }
     let tags = d.tags()
     if es.hot[i].type_id == TYPE_GHAST && is_reflected(es, d) { return es.hot[i].invulnerable && tags & DMG_BYPASSES_INVULNERABILITY == 0 }
     if es.hot[i].invulnerable && tags & DMG_BYPASSES_INVULNERABILITY == 0 && !by_creative(es, d) { return true }
@@ -390,6 +409,7 @@ pub fn hurt_living<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mu
     if is_invulnerable_to(es, i, d) || es.cold[i].living.health <= 0.0f32 { return false }
     let tags = d.tags()
     if tags & DMG_IS_FIRE != 0 && has_effect(es, i, EFFECT_FIRE_RESISTANCE) { return false }
+    if es.cold[i].living.sleeping { World.wake(mut w, mut es, i) }
     es.cold[i].living.no_action_time = 0
     let amount = if d.amount < 0.0f32 { 0.0f32 } else { d.amount }
     let stopped = w.block_damage(mut es, mut env, i, d, amount)
@@ -434,6 +454,13 @@ pub fn hurt_living<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mu
         w.emit(.HurtSound { entity: who.entity, death: false, kind: d.kind, pitch: hurt_sound(mut es, i) })
     }
     return after_hurt(mut es, mut w, mut env, i, d, who, amount)
+}
+
+/// After a saved entity was written into place: its size. Nobody is told. What its effects change is saved with its
+/// attributes. What it wears acts from its next tick on, as in vanilla. `reassess_weapon` finds the goal for what it holds.
+pub fn settle_restored(mut es: Entities, i: u64) {
+    refresh_size(mut es, i)
+    es.cold[i].outgrew = .None
 }
 
 /// `dealDefaultKnockback`.
@@ -554,7 +581,11 @@ fn actually_hurt<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut 
     }
     if tags & DMG_BYPASSES_EFFECTS == 0 {
         let r = effect_level(es, i, EFFECT_RESISTANCE)
-        if r >= 0 && tags & DMG_BYPASSES_RESISTANCE == 0 { dmg = resistance_damage(dmg, r) }
+        if r >= 0 && tags & DMG_BYPASSES_RESISTANCE == 0 {
+            let whole = dmg
+            dmg = resistance_damage(dmg, r)
+            if whole > dmg { w.emit(.Resisted { entity: es.hot[i].entity_id, cause: entity_id_of(es, d.cause), amount: whole - dmg }) }
+        }
         if dmg <= 0.0f32 {
             dmg = 0.0f32
         } else if tags & DMG_BYPASSES_ENCHANTMENTS == 0 {
@@ -622,17 +653,23 @@ pub fn die<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: E
     if is_raider(es.hot[i].type_id) { raider_dies(mut es, i, d) }
     let me = es.at(i)
     let by_player = es.cold[i].living.player_memory > 0
-    w.emit(.Died { entity: es.hot[i].entity_id, credit: entity_id_of(es, kill_credit(es, i)), cause: entity_id_of(es, d.cause), direct: entity_id_of(es, d.direct), kind: d.kind })
+    let credit = kill_credit(es, i)
+    w.emit(.Died { entity: es.hot[i].entity_id, credit: entity_id_of(es, credit), cause: entity_id_of(es, d.cause), direct: entity_id_of(es, d.direct), kind: d.kind })
+    if es.cold[i].living.sleeping { World.wake(mut w, mut es, i) }
     stop_using(mut es, i)
     let drops = kind_killed(mut es, mut w, mut env, i, d)
     if drops {
         w.emit(.Slain { entity: es.hot[i].entity_id, killer: entity_id_of(es, d.cause) })
         if es.hot[i].type_id == TYPE_FOX { fox_drops(mut es, mut env, i) }
-        if World.rule(w, RULE_MOB_LOOT) && drops_loot(es, i) { w.emit(.DropLoot { entity: es.hot[i].entity_id, by_player: by_player, damage: d.kind, attacker: entity_id_of(es, d.cause) }) }
+        if World.rule(w, RULE_MOB_LOOT) && drops_loot(es, i) {
+            w.emit(.DropLoot { entity: es.hot[i].entity_id, by_player: by_player, damage: d.kind, attacker: entity_id_of(es, d.cause) })
+            if es.hot[i].type_id == TYPE_WITHER { drops_star(mut es, mut env, i) }
+        }
         if player_leaves_xp(es, w, i) || (by_player && World.rule(w, RULE_MOB_LOOT) && !(is_baby(es, i) && !is_monster(es.hot[i].type_id))) {
             let xp = experience_of(mut es, mut env, i)
             award_experience(mut es, mut w, mut env, es.hot[i].x, es.hot[i].y, es.hot[i].z, xp)
         }
+        if es.slot(credit) is .Some(k) { if es.hot[k].type_id == TYPE_WITHER { leaves_rose(mut es, mut w, mut env, i) } }
     }
     w.emit(.EntityEvent { entity: es.hot[i].entity_id, event: 3 })
     if es.hot[i].type_id == PLAYER_TYPE_ID {
@@ -679,6 +716,7 @@ pub fn land<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mut env: 
     if has_brain(t) { if w.brain(mut es, mut env, i, .Fall { distance: distance0 }) is .Some(v) { return v } }
     if is_horse(t) { return horse_lands(mut es, mut w, mut env, i, distance0, modifier, kind) }
     if kind_soft_landing(mut es, i, distance0) { return false }
+    if t == PLAYER_TYPE_ID && distance0 >= 2.0 { w.emit(.Fell { player: es.hot[i].entity_id, distance: distance0 }) }
     let distance = distance0
     if es.cold[i].living.impulse_y is .Some(y) {
         let from = y - es.hot[i].y
@@ -737,7 +775,10 @@ pub fn living_base_tick<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: 
     entity_base_tick(mut es, mut w, mut env, i)
     if !es.is_alive(me) { return }
     if es.cold[i].living.health > 0.0f32 {
-        if in_wall(es, w, env, i) { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_IN_WALL, 1.0f32)) }
+        if in_wall(es, w, env, i) { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_IN_WALL, 1.0f32)) } else if es.hot[i].type_id == PLAYER_TYPE_ID {
+            let harm = World.border_damage(w, es, i)
+            if harm > 0.0f32 { let _ = hurt(mut es, mut w, mut env, i, Damage.of(DMG_OUTSIDE_BORDER, harm)) }
+        }
         breathe(mut es, mut w, mut env, i)
         if !es.is_alive(me) { return }
         let at = block_pos(es, i)
@@ -839,6 +880,11 @@ pub fn living_ai_step<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W,
     let t = es.hot[i].type_id
     let player = t == PLAYER_TYPE_ID
     if es.cold[i].living.no_jump_delay > 0 { es.cold[i].living.no_jump_delay -= 1 }
+    if !player && !moves_here(es, i) {
+        es.hot[i].vx *= 0.98
+        es.hot[i].vy *= 0.98
+        es.hot[i].vz *= 0.98
+    }
     if player {
         let (x, z) = (es.hot[i].vx, es.hot[i].vz)
         if x * x + z * z < 9.0e-6 {
@@ -852,7 +898,7 @@ pub fn living_ai_step<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W,
     if es.hot[i].vy.abs() < 0.003 { es.hot[i].vy = 0.0 }
     es.cold[i].living.xxa *= 0.98f32
     es.cold[i].living.zza *= 0.98f32
-    let ai = !player && t != TYPE_ARMOR_STAND && !no_ai(es, i)
+    let ai = !player && t != TYPE_ARMOR_STAND && !no_ai(es, i) && moves_here(es, i)
     if immobile(es, w, i) {
         es.cold[i].living.jumping = false
         es.cold[i].living.xxa = 0.0f32
@@ -868,7 +914,8 @@ pub fn living_ai_step<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W,
                 es.hot[i].vy = (0.22f32 + cube_size(es, i).to_f32() * 0.05f32).to_f64()
                 es.hot[i].needs_sync = true
             } else {
-                es.hot[i].vy += if t == TYPE_BEE { 0.01 } else if t != PLAYER_TYPE_ID && !es.cold[i].mob.nav.can_float { 0.3 } else { 0.04f32.to_f64() }
+                let push = if t == TYPE_BEE { 0.01 } else if t != PLAYER_TYPE_ID && !es.cold[i].mob.nav.can_float { 0.3 } else { 0.04f32.to_f64() }
+                rise(mut es, i, push)
             }
         } else if es.hot[i].on_ground && es.cold[i].living.no_jump_delay == 0 {
             kind_jump(mut es, mut w, mut env, i)
@@ -882,7 +929,7 @@ pub fn living_ai_step<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W,
     es.cold[i].living.climbing = on_climbable(es, w, i)
     let before = es.hot[i].bb
     if controlling_player(es, i) is .Some(rider) {
-        if still_alive(es, i) { travel_ridden(mut es, mut w, mut env, i, rider) }
+        if still_alive(es, i) { travel_ridden(mut es, i, rider) }
     } else if ai || player || t == TYPE_ARMOR_STAND {
         travel(mut es, mut w, mut env, i, es.cold[i].living.xxa.to_f64(), es.cold[i].living.yya.to_f64(), es.cold[i].living.zza.to_f64())
     }
@@ -913,7 +960,8 @@ fn fluid_jump_threshold(es: Entities, i: u64) -> f64 {
     return if es.hot[i].eyes.to_f64() < 0.4 { 0.0 } else { 0.4 }
 }
 
-const MOD_FROST: i64 = 0x4652_4f53
+/// `minecraft:powder_snow`.
+const MOD_FROST: i64 = 4355211927553528815
 
 /// `updateFrozenEffectMovementSpeedPenalty`.
 fn frost_slows(mut es: Entities, i: u64) {
@@ -1092,12 +1140,17 @@ fn travel_in_fluid<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mu
             es.hot[i].vy *= 0.8f32.to_f64()
             if !sprint { es.hot[i].vy = sinking(g, falling, es.hot[i].vy) }
         }
-        if g != 0.0 { es.hot[i].vy += -g / 4.0 }
+        if g != 0.0 {
+            let push = -g / 4.0
+            rise(mut es, i, push)
+        }
     }
     if es.cold[i].living.jumping || flag(es, i, FLAG_SWIMMING) || is_vehicle(es, i) && controlling_player(es, i).is_some() {
         if es.hot[i].horizontal_collision && is_free(es, w, env, i, es.hot[i].vx, es.hot[i].vy + 0.6f32.to_f64() - es.hot[i].y + old_y, es.hot[i].vz) { es.hot[i].vy = 0.3f32.to_f64() }
     }
-    if is_vehicle(es, i) && type_has_tag(es.hot[i].type_id, TAG_CAN_FLOAT_WHILE_RIDDEN) && (es.hot[i].water > fluid_jump_threshold(es, i) || es.hot[i].lava > fluid_jump_threshold(es, i)) { es.hot[i].vy += 0.04f32.to_f64() }
+    if is_vehicle(es, i) && type_has_tag(es.hot[i].type_id, TAG_CAN_FLOAT_WHILE_RIDDEN) && (es.hot[i].water > fluid_jump_threshold(es, i) || es.hot[i].lava > fluid_jump_threshold(es, i)) {
+        rise(mut es, i, 0.04f32.to_f64())
+    }
 }
 
 /// `getFluidFallingAdjustedMovement`.
@@ -1192,6 +1245,7 @@ pub fn living_tick<W: World + mcphys.BlockAccess>(mut es: Entities, mut w: W, mu
     if flag(es, i, FLAG_FALL_FLYING) { es.cold[i].living.glide_ticks += 1 } else { es.cold[i].living.glide_ticks = 0 }
     if es.hot[i].pose == POSE_SLEEPING { es.hot[i].x_rot = 0.0f32 }
     attributes_changed(mut es, i)
+    settle_growth(mut es, w, mut env, i)
     if es.cold[i].living.impulse_grace > 0 { es.cold[i].living.impulse_grace -= 1 }
 }
 

@@ -70,7 +70,7 @@ pub struct Track {
     /// Its network id, which outlives it here.
     id: i32
     section: u64
-    /// Connections that see it.
+    /// Connections that see it, in the order of their numbers.
     pub viewers: Vec<u64>
     told: Told
     riders: Vec<mcentity.Handle>
@@ -122,6 +122,13 @@ pub fn Game.track_entities(mut g: Game) {
         g.players[p].look_again = false
         lookers.push(Looker { player: p, conn: g.players[p].conn, x: at.x, z: at.z, range: g.players[p].view.view.to_f64() * 16.0, moved, spectator: g.players[p].is_spectator() })
     }
+    // In the order `Track.viewers` keep, so that both are gone through side by side.
+    lookers.sort_by_key({ v => v.conn })
+    // Somebody moved, came or left: only then can an entity that stays in its section be seen by others than before.
+    let anew = lookers.len() != g.level.w.life.lookers.len()
+    for k in 0..lookers.len() { if anew || lookers[k].moved || lookers[k].conn != g.level.w.life.lookers[k] { anew = true; break } }
+    g.level.w.life.lookers.clear()
+    for v in lookers { g.level.w.life.lookers.push(v.conn) }
     let tracks = std.mem.take(mut g.level.w.life.tracks)
     while tracks.len() < g.level.w.life.es.hot.len() { tracks.push(Track.empty()) }
     // Gone, or on the way to another level.
@@ -134,13 +141,16 @@ pub fn Game.track_entities(mut g: Game) {
     let n = g.level.w.life.es.order.len()
     for k in 0..n {
         let h = g.level.w.life.es.order[k]
-        if g.level.w.life.es.slot(h) is .Some(i) { g.show_to(mut tracks[i], i, lookers) }
+        if g.level.w.life.es.slot(h) is .Some(i) { g.show_to(mut tracks[i], i, lookers, anew) }
     }
     // Only when everybody has been shown what is new: riders are told of by their vehicles.
     for k in 0..n {
         let h = g.level.w.life.es.order[k]
         let .Some(i) = g.level.w.life.es.slot(h) else { continue }
-        if tracks[i].who == h { g.tell_changes(mut tracks[i], i) }
+        if tracks[i].who != h { continue }
+        g.news.bytes.clear()
+        g.tell_changes(mut tracks[i], i)
+        g.pass_on(tracks[i].viewers, lookers)
     }
     g.level.w.life.tracks = tracks
 }
@@ -155,8 +165,8 @@ fn seen_from(kinds: TrackKinds, es: mcentity.Entities, i: u64, depth: i32) -> f6
     far
 }
 
-/// `updatePlayers`: who sees the entity in slot `i` now, and who no longer.
-priv fn Game.show_to(mut g: Game, mut t: Track, i: u64, lookers: [Looker]) {
+/// `updatePlayers`: who sees the entity in slot `i` now, and who no longer. `anew` when any of the lookers has to look again.
+priv fn Game.show_to(mut g: Game, mut t: Track, i: u64, lookers: [Looker], anew: bool) {
     let kind = g.level.w.life.es.hot[i].type_id
     if g.track_kinds.range[kind.to_u64()] == 0.0 { return }
     let new = t.who != g.level.w.life.es.at(i)
@@ -177,35 +187,46 @@ priv fn Game.show_to(mut g: Game, mut t: Track, i: u64, lookers: [Looker]) {
     }
     let whole = new || person is .Some(_) || section != t.section
     t.section = section
+    if !whole && !anew { return }
     let (x, z) = (g.level.w.life.es.hot[i].x, g.level.w.life.es.hot[i].z)
     let far: f64 = -1.0
-    // Those who left the level.
-    if !t.viewers.is_empty() {
-        t.viewers.retain({ c => lookers_have(lookers, c) })
-    }
+    let chunk = mcticket.pack_chunk(block_chunk(x), block_chunk(z))
+    let old = std.mem.replace(mut t.viewers, std.mem.take(mut g.spare_viewers))
+    let at: u64 = 0
     for v in lookers {
-        if !whole && !v.moved || person == Option.Some(v.player) { continue }
+        // Those passed over left the level.
+        while at < old.len() && old[at] < v.conn { at += 1 }
+        let knew = at < old.len() && old[at] == v.conn
+        if knew { at += 1 }
+        if !whole && !v.moved || person == Option.Some(v.player) {
+            if knew { t.viewers.push(v.conn) }
+            continue
+        }
         if far < 0.0 { far = seen_from(g.track_kinds, g.level.w.life.es, i, 0) }
         let range = far.min(v.range)
         let (dx, dz) = (v.x - x, v.z - z)
-        let sees = dx * dx + dz * dz <= range * range && g.may_see(v, person) && g.players[v.player].has_entity_chunk(mcticket.pack_chunk(block_chunk(x), block_chunk(z)))
-        let knew = t.viewers.contains(v.conn)
-        if sees == knew { continue }
-        if sees {
+        let sees = dx * dx + dz * dz <= range * range && g.may_see(v, person) && g.players[v.player].has_entity_chunk(chunk)
+        if sees && !knew {
             // Nobody saw it: what it did since does not matter.
-            if t.viewers.is_empty() && person is .None { t.begin(g.level.w.life.es, i) }
-            t.viewers.push(v.conn)
+            if t.viewers.is_empty() && at >= old.len() && person is .None { t.begin(g.level.w.life.es, i) }
             g.show(v.player, t, i)
-        } else {
-            drop_id(mut t.viewers, v.conn)
-            g.hide(v.conn, t.id)
         }
+        if sees { t.viewers.push(v.conn) } else if knew { g.hide(v.conn, t.id) }
     }
+    old.clear()
+    g.spare_viewers = old
 }
 
-fn lookers_have(lookers: [Looker], conn: u64) -> bool {
-    for v in lookers { if v.conn == conn { return true } }
-    false
+/// Gives everybody who sees an entity what `tell_changes` wrote about it. Written once, copied as a whole: with many
+/// players in one place this is most of what a tick has to do.
+priv fn Game.pass_on(mut g: Game, viewers: [u64], lookers: [Looker]) {
+    if g.news.bytes.is_empty() { return }
+    let at: u64 = 0
+    for conn in viewers {
+        while at < lookers.len() && lookers[at].conn < conn { at += 1 }
+        if at == lookers.len() { return }
+        if lookers[at].conn == conn { g.players[lookers[at].player].out.bytes.push_bytes(g.news.bytes) }
+    }
 }
 
 /// `ChunkMap.isChunkTracked`.
@@ -302,9 +323,9 @@ fn Game.worn_by(g: Game, i: u64, slots: u32) -> Option<std.bytes.Bytes> {
     if all.is_empty() { .None } else { .Some(equipment_body(life.es.hot[i].entity_id, all)) }
 }
 
-/// `sendToTrackingPlayers`, and to the player whose body it is when `own`.
+/// `sendToTrackingPlayers` while `tell_changes` runs, by `Game.pass_on`, and to the player whose body it is when `own`.
 fn Game.tell(mut g: Game, t: Track, own: Option<u64>, id: i32, body: [u8]) {
-    for conn in t.viewers { if g.find(conn) is .Some(p) { g.players[p].out.put(id, body) } }
+    if !t.viewers.is_empty() { g.news.put(id, body) }
     if own is .Some(p) { g.players[p].out.put(id, body) }
 }
 
@@ -315,7 +336,8 @@ pub fn Game.tell_about(mut g: Game, entity: i32, own: bool, id: i32, body: [u8])
     let seen = false
     for t in tracks {
         if t.id != entity || t.who == mcentity.NO_HANDLE { continue }
-        g.tell(t, me, id, body)
+        for conn in t.viewers { if g.find(conn) is .Some(p) { g.players[p].out.put(id, body) } }
+        if me is .Some(p) { g.players[p].out.put(id, body) }
         seen = true
         break
     }

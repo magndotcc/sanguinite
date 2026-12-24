@@ -1,3 +1,4 @@
+import re
 #!/usr/bin/env python3
 """Writes scenes of random commands for CommandOps.java: gen_scenes.py OUT_DIR [SEED]. The same seed gives the same scenes.
 
@@ -136,8 +137,41 @@ TABLES = ["chests/simple_dungeon", "minecraft:gameplay/fishing", "entities/zombi
 def tool(): return pick(["", "", " mainhand", " offhand", " diamond_pickaxe", " diamond_pickaxe[enchantments={silk_touch:1}]", " shears"])
 def loot_from(): return pick([lambda: f"fish {pick(TABLES)} {bpos()}{tool()}", lambda: "loot " + pick(TABLES), lambda: "loot " + pick(TABLES), lambda: "kill " + one(), lambda: "kill " + pick(["@e[type=pig,limit=1]", "@e[type=zombie,limit=1]", "@e[type=armor_stand,limit=1]", "@e[type=cow,limit=1]"]), lambda: f"mine {pick(['0 0 5', '1 0 5', '2 0 5', '3 0 5', '0 9 0', bpos()])}{tool()}"])()
 SINGLE = ["container.0", "container.5", "container.25", "container.26", "container.30", "hotbar.0", "weapon", "weapon.offhand", "armor.head", "armor.feet", "inventory.3", "enderchest.1", "player.cursor", "mob.inventory.2", "container.*"]
+FEATURES = ["oak", "minecraft:lake_lava", "ore_diamond", "a:nothere", "{type:\"no_op\"}", "monster_room"]
+POOLS = ["village/plains/houses", "minecraft:empty", "bastion/starts", "a:nothere"]
+STRUCTURES = ["mansion", "minecraft:igloo", "village_plains", "fortress", "mineshaft", "a:nothere"]
+TURNS = ["none", "clockwise_90", "180", "counterclockwise_90", "bogus"]
+MIRRORS = ["none", "left_right", "front_back", "bogus"]
+PACK_LIST = [("vanilla", "builtin", "-", 0, 0), ("trade_rebalance", "feature", "minecraft:trade_rebalance", 0, 1), ("redstone_experiments", "feature", "minecraft:redstone_experiments,minecraft:minecart_improvements", 0, 1), ("file/one", "world", "-", 0, 1), ("file/two.zip", "world", "minecraft:vanilla", 0, 1), ("top", "server", "-", 1, 1), ("bottom", "usual", "-", 1, 0), ("low", "usual", "-", 0, 0), ("a_SP_b", "usual", "-", 0, 1)]
+PACKS = ["vanilla", "trade_rebalance", "redstone_experiments", "\"file/one\"", "\"file/one\"", "\"file/two.zip\"", "top", "bottom", "low", "\"a b\"", "nope"]
+NEW_PACKS = ["mine", "mine", "a.b-c_1", "Upper", "\"x y\"", "\"..\"", "nul", "com1", "aux.txt", "clock", "\"dot.\"", "lpt9.a", "com10", "\"\""]
+INTS = ["compostable/low", "minecraft:cooking/time_coal", "brewing/uses_default", "a:nothere", "5", "-7", "{type:\"sum\",inputs:[1,2,3]}", "{type:\"add\",inputs:[2147483647,1]}", "{type:\"mul\",inputs:[65536,65536]}", "{type:\"div\",left:7,right:0}", "{type:\"div\",left:-7,right:2}", "{type:\"floor_div\",left:-7,right:2}",
+  "{type:\"floor_mod\",left:-7,right:0}", "{type:\"pow\",base:2,exponent:10}", "{type:\"pow\",base:2,exponent:-1}", "{type:\"abs\",input:-2147483648}", "{type:\"storage\",storage:\"a:s\",path:\"n\"}", "{type:\"storage\",storage:\"a:s\",path:\"zz\",fallback:9}", "{type:\"score\",target:{type:\"fixed\",name:\"#f\"},score:\"x\",fallback:-1}", "{type:\"score\",target:{type:\"context\",target:\"this\"},score:\"x\"}", "{type:\"score\",target:{type:\"context\",target:\"attacker\"},score:\"x\"}",
+  "{type:\"from_float\",input:1e20}", "{type:\"from_float\",input:3.7}", "{type:\"nope\"}", "{}", "\"x\"", "{type:\"min\",inputs:[4,2]}", "{type:\"negate\",input:5}"]
+FLOATS = ["cooking/speed_default", "minecraft:brewing/speed_default", "a:nothere", "5", "2.5", "-0.75", "1e30", "{type:\"add\",inputs:[1.5,2.25]}", "{type:\"div\",left:1,right:0}", "{type:\"div\",left:0,right:0}", "{type:\"div\",left:-1,right:0}", "{type:\"sqrt\",input:-1}", "{type:\"sqrt\",input:2}", "{type:\"from_int\",input:{type:\"mul\",inputs:[65536,65536]}}", "{type:\"from_int\",input:7}",
+  "{type:\"storage\",storage:\"a:s\",path:\"n\"}", "{type:\"sin\",input:1}", "{type:\"mul\",inputs:[0.1,3]}", "{type:\"nope\"}", "{type:\"floor\",input:2.5}", "[1]"]
+PREDICATES = ["block/fast_cooking", "tool/can_shear", "a:nothere", "{type:\"weather_check\",raining:false}", "{type:\"random_chance\",chance:0.5}", "{type:\"entity_scores\",entity:\"this\",scores:{x:{min:1,max:50}}}", "{type:\"entity_properties\",entity:\"this\",predicate:{}}", "{type:\"inverted\",term:{type:\"weather_check\"}}", "{type:\"any_of\",terms:[]}",
+  "{type:\"location_check\",predicate:{position:{y:{min:100}}}}", "{condition:\"weather_check\"}", "{type:\"entity_properties\",entity:\"attacker\",predicate:{}}", "{type:\"value_check\",value:3,range:3}", "{}"]
+def compute():
+    where = pick(["default", "default", "default", "block " + pick(["1 0 5", "0 0 5", "300 0 0", bpos()]), "entity " + pick([one(), one(), "@e", "@e[type=pig]", "Nobody"])])
+    if r.random() < 0.5: return f"compute {where} integer {pick(INTS)}"
+    return f"compute {where} float {pick(FLOATS)} {pick(['', '', '10', '0.5', '-3', '1e20'])}".strip()
 GROUPS = {
+ "world": [
+  lambda: f"place feature {pick(FEATURES)} {pick(['', bpos(), bpos(), '127 0 0', '900 0 0'])}".strip(), lambda: f"place jigsaw {pick(POOLS)} {pick(['a:start', 'bottom', 'minecraft:empty'])} {pick(['1', '7', '20', '21', '0'])} {pick(['', bpos()])}".strip(),
+  lambda: f"place structure {pick(STRUCTURES)} {pick(['', bpos(), bpos(), '120 0 120', '900 0 0'])}".strip(), lambda: f"place structure {pick(STRUCTURES[:5])} {n(-120, 120)} 0 {n(-120, 120)}",
+  lambda: f"place template {pick(['igloo/top', 'a:bad', 'minecraft:village/x', 'BAD'])} {pick(['', bpos(), '100 0 100', bpos() + ' ' + pick(TURNS), bpos() + ' ' + pick(TURNS) + ' ' + pick(MIRRORS), bpos() + ' 180 none ' + pick(['0.5', '1', '0', '1.5']), bpos() + ' none left_right 0.25 ' + pick(['77', '-5', '0']), bpos() + ' none front_back 1 5 strict', bpos() + ' none none 0.75 9 strict'])}".strip(),
+  lambda: f"locate structure {pick(STRUCTURES + ['#village', '#minecraft:mineshaft', '#a:nothere'])}", lambda: f"locate biome {pick(['plains', 'minecraft:desert', '#is_forest', '#minecraft:is_ocean', 'a:nothere', '#nope'])}", lambda: f"locate poi {pick(['home', 'minecraft:meeting', '#village', '#acquirable_job_site', 'nope'])}",
+  lambda: f"execute positioned {n(-900, 900)} {n(0, 99)} {n(-900, 900)} run locate {pick(['structure mansion', 'biome #is_forest', 'poi lodestone'])}", lambda: f"execute in the_nether run {pick(['locate structure fortress', 'locate biome crimson_forest', 'place feature oak 1 1 1', 'place structure igloo'])}",
+  lambda: f"datapack enable {pick(PACKS)} {pick(['', '', 'first', 'last', 'after ' + pick(PACKS), 'before ' + pick(PACKS)])}".strip(), lambda: f"datapack enable {pick(PACKS)}", lambda: f"datapack disable {pick(PACKS)}", lambda: "datapack " + pick(["list", "list available", "list enabled"]),
+  lambda: f"datapack create {pick(NEW_PACKS)} {pick(['x', '{text:Hello,color:red}', '[a,{selector:chr}]'.replace('chr', chr(34) + '@p' + chr(34)), '{translate:chr,with:[1]}'.replace('chr', chr(34) + 'a<b>&=' + chr(39) + chr(34)), '{}'])}", lambda: "reload", lambda: "debug " + pick(["start", "stop"]), lambda: "debug " + pick(["start", "stop"]), lambda: "perf " + pick(["start", "stop"]), lambda: "perf " + pick(["start", "stop"]), lambda: "jfr " + pick(["start", "stop"]),
+  lambda: f"fetchprofile {pick(['name Alice', 'name Some One', 'name x' + chr(34) + 'y', 'id 00000001-0002-0003-0004-000000000005', 'id 1-2-3-4-5'])}", lambda: f"fetchprofile entity {pick(['@s', 'Alice', one(), '@e[type=pig,limit=1]', '@e[type=mannequin,limit=1]', '@a'])}"],
+ "rules": [compute] * 5 + [lambda: f"data modify storage a:s {pick(['c', 'l', 's', 'a.b.c', 'l[0].v'])} {pick(['set', 'set', 'append', 'prepend', 'insert 1', 'merge'])} {compute()}", lambda: f"data modify {pick(['block 1 0 5', 'entity @e[type=marker,limit=1]'])} {pick(['data.n', 'components', 'x'])} set {compute()}",
+  lambda: f"execute {pick(['if', 'if', 'unless'])} predicate {pick(PREDICATES)}{pick(['', '', ' run say yes'])}", lambda: f"execute {pick(['as @a', 'as @e at @s', 'positioned 1 200 1', 'in the_nether'])} {pick(['if', 'unless'])} predicate {pick(PREDICATES)}{pick(['', ' run say yes'])}",
+  lambda: f"tag @e[predicate={pick(['', '', '!'])}{pick(['block/fast_cooking', 'tool/can_shear', 'a:nothere'])}{pick(['', ',limit=1', ',type=pig'])}] add {pick('ab')}", lambda: f"execute store {pick(['result', 'success'])} {pick(['score @s x', 'storage a:s n double 0.5'])} run {compute()}",
+  lambda: f"scoreboard players set {pick(['@a', '#f', 'Alice', '@e[type=pig]'])} x {n(-9, 99)}", lambda: f"data merge storage a:s {{n:{pick(['4.7d', '12', '3b', '1e30d'])}}}"],
  "items": [
+  lambda: f"give {pick(['@s', 'Alice', '@a'])} air {pick(['', '1', '3', '100', '101'])}".strip(), lambda: f"{pick(['execute as @a run ', 'execute as @a at @s store result score @s x run ', 'execute as @e run '])}loot replace block 1 0 5 container.{pick('26 25 24'.split())} {pick('123')} loot {pick(TABLES)}",
   lambda: f"!slot {pick('012012012012564')} {pick(SLOT)} {any_stack()}", lambda: f"!slot {n(0, 2)} {pick(['0', '1', '98', '3', '201', '499'])} {pick(FULL)}", lambda: f"!put 1 0 5 {n(0, 26)} {any_stack()}", lambda: f"!put 1 0 5 {n(0, 5)} {pick(FULL)}", lambda: f"!put 3 0 5 {n(0, 2)} {stack()}",
   lambda: f"item {pick(['replace', 'fill', 'override'])} {item_holder()} {slots()} with {item_arg()} {pick(['', '', '1', '16', '64', '99', '3'])}".strip(), lambda: f"item replace {item_holder()} {pick(RANGES)} with {item_arg()}", lambda: f"item {pick(['replace', 'fill', 'override'])} {item_holder()} {slots()} from {item_holder()} {slots()} {pick(['', '', '', pick(MODS)])}".strip(),
   lambda: f"item {pick(['replace', 'fill', 'override'])} {pick(['entity @s', 'entity @a', 'block 1 0 5'])} {plain_source()} from {pick(['entity @s', 'entity @a', 'block 1 0 5'])} {slots()}", lambda: f"item {pick(['replace', 'fill'])} {pick(['entity @s', 'block 1 0 5'])} {plain_source()} with {item_arg()} {pick(['', '4'])}".strip(), lambda: f"item modify {item_holder()} {slots()} {pick(MODS)}", lambda: f"item modify {pick(['entity @s', 'entity @a', 'block 1 0 5'])} {plain_source()} {pick(MODS)}",
@@ -218,6 +252,7 @@ GROUPS = {
   lambda: f"team join {pick(TEAMS)} {holder()}", lambda: f"gamerule max_block_modifications {pick(['10', '32768', '100', '32768'])}"],
 }
 SETUP = {
+ "rules": ["scoreboard objectives add x dummy", "data merge storage a:s {a:{b:{c:5}},l:[{k:1,v:2}],n:4.7d}"],
  "items": ["scoreboard objectives add x dummy"],
  "gear": ["scoreboard objectives add x dummy", "team add red", "team join red Bob"],
  "scores": ["scoreboard objectives add x dummy", "scoreboard objectives add y trigger"], "teams": ["team add red", "bossbar add a:b \"Bar\"", "scoreboard objectives add x dummy"],
@@ -230,6 +265,7 @@ FUNCTIONS = ["function a:one say one|scoreboard players add @s x 1|tellraw @a \"
              "function a:deep execute as @a run function a:two|execute if score #v x matches 1.. run return 5|function a:nil", "function a:cond execute unless entity @e[type=cow] run return 0|return 3", "function a:fork execute as @e run scoreboard players add #n x 1|execute as @a store result score @s x run function a:ret|execute as @e run return 6", "function a:nil # nothing", "function a:bad say ok|no such command", "functiontag a:all a:one a:two a:ret", "functiontag a:none"]
 
 GEAR = ["gear", "items"]
+SETUP["world"] = ["team add red", "team join red Bob"]
 def scene(group, i):
     out = [f"scene {group}{i} {seed * 1000 + i}"]
     if group in GEAR: out.append("set gear true")
@@ -243,6 +279,16 @@ def scene(group, i):
         for who in "012": out += [f"slot {who} {k} {stack()}" for k in r.sample(SLOT, 5)]
         out.append(f"slot 4 98 {stack()}")
         if group == "items": out += ["entity minecraft:donkey 0 2.5 0 -2.5 {ChestedHorse:1b,Tame:1b}", "entity minecraft:item_frame 0 -1.5 1 -1.5 {Item:{id:\"minecraft:stone\",count:1}}", "entity minecraft:item 0 -2.5 0 3.5 {Item:{id:\"minecraft:bundle\",count:1}}"] + [f"put 1 0 5 {k} {any_stack()}" for k in r.sample(range(27), 6)]
+    if group == "world":
+        out.append("set world true")
+        out.append("entity minecraft:mannequin 0 -2.5 0 3.5 {profile:{name:\"Doll\"}}")
+        some = [x for x in PACK_LIST if r.random() < 0.8] or PACK_LIST
+        out += [f"pack {a} {b} {c} {d} {e} T_{a} About" for a, b, c, d, e in some]
+        used = [x[0] for x in some if r.random() < 0.5 and "experiments" not in x[2] and "_SP_" not in x[0]] or [some[0][0]]
+        r.shuffle(used)
+        out.append(f"packs {','.join(used)} {pick(['-', 'low,top', some[-1][0]])}")
+    if group == "rules" and i == 0:
+        for of, all in [("context_int_provider", INTS), ("context_float_provider", FLOATS), ("predicate", PREDICATES)]: out += [f"problem minecraft:{of} {x}" for x in all if not re.match("[a-z]", x)]
     if r.random() < 0.3: out.append("set tellops true")
     if r.random() < 0.3: out.append("set rconops true")
     if r.random() < 0.15: out.append("set forced 1")

@@ -32,7 +32,13 @@ public final class Uses {
         GROUPS.put("beasts", Clicks::beasts);
         GROUPS.put("stands", Clicks::stands);
         GROUPS.put("leads", Clicks::leads);
+        GROUPS.put("digging", Digs::digging);
         GROUPS.put("frames", Clicks::frames);
+        GROUPS.put("hands", Hands::hands);
+        GROUPS.put("sticks", Hands::sticks);
+        GROUPS.put("picking", Hands::picking);
+        GROUPS.put("claims", Hands::claims);
+        GROUPS.put("handticks", Hands::handticks);
     }
 
     public static void main(String[] a) throws Exception {

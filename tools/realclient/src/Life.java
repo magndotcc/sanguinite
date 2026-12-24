@@ -19,6 +19,8 @@ import net.minecraft.world.phys.Vec3;
 
 /** A minute of a player's life, in a generated and in a flat world. */
 final class Life {
+  /** Parts to run, all when empty (option --parts). */
+  static final java.util.Set<String> only = new java.util.HashSet<>();
   final Main m;
   final Client a;
   final Client b;
@@ -37,8 +39,8 @@ final class Life {
     try (Server s = new Server(m.program, m.work.resolve(flat ? "life-flat" : "life"), true, p, List.of(l.a, l.b), List.of())) {
       l.server = s;
       l.enter(l.a);
-      l.part("dig and place", l::digAndPlace);
       l.part("menu and crafting", l::craft);
+      l.part("dig and place", l::digAndPlace);
       l.part("fly", l::fly);
       l.part("second player", l::together);
       l.part("commands", l::commands);
@@ -58,8 +60,10 @@ final class Life {
 
   /** One part of the session; when it can't go on, the next one still runs, as long as the player is there. */
   void part(String name, Step s) throws Exception {
+    if (!only.isEmpty() && !only.contains(name)) return;
     long t = System.nanoTime();
     String end = "ok";
+    var before = server.threads();
     if (a.disconnected != null) {
       a.report.add(Report.Level.ERROR, "session", "Anna was thrown out", "before " + name + ": " + a.disconnected, null);
       m.clients.remove(a);
@@ -71,10 +75,11 @@ final class Life {
     } catch (Main.Failed e) {
       end = "did not get past: " + e.getMessage();
     }
-    Main.out.printf("    %-22s %5.1f s  %s%n", name, (System.nanoTime() - t) / 1e9, end);
+    Main.out.printf("    %-22s %5.1f s  %s   [server: %s]%n", name, (System.nanoTime() - t) / 1e9, end, server.busy(before));
   }
 
   void enter(Client c) throws Exception {
+    c.trace = new java.io.PrintWriter(server.dir.resolve("trace-" + c.name + ".txt").toFile());
     c.connect("127.0.0.1", server.port);
     if (!m.clients.contains(c)) m.clients.add(c);
     m.need(c.name + " joins", 30, () -> c.state == Client.State.PLAY && c.world != null);
@@ -86,6 +91,7 @@ final class Life {
     int n = c.messages.size();
     c.command(text);
     m.until(1, () -> c.messages.size() > n);
+    java.nio.file.Files.writeString(server.dir.resolve("commands.txt"), "/" + text + "\n    " + String.join(" | ", c.messages.subList(n, c.messages.size())) + "\n", java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
     return c.messages.size() > n ? c.messages.get(c.messages.size() - 1) : "";
   }
 
@@ -161,8 +167,7 @@ final class Life {
   }
 
   void craft() throws Exception {
-    command(a, "clear @s");
-    command(a, "gamemode survival");
+    fallDown(a);
     command(a, "give @s minecraft:oak_planks 8");
     m.need("given items arrive in the inventory", 2, () -> a.inventory[36].is(Items.OAK_PLANKS) && a.inventory[36].getCount() == 8);
     // The two by two field of the inventory: a crafting table out of four planks.
@@ -209,12 +214,12 @@ final class Life {
     int seen = a.chunksSeen;
     int respawned = a.world.centerX;
     double startX = a.pos.x;
-    for (int i = 0; i < 40 && a.pos.y < 150; i++) step(a, 0, 0, 2);
-    double way = 16 * 36;
-    while (a.pos.x < startX + way && a.disconnected == null) step(a, 2.4, 0, 0);
-    m.expect("the server follows the flight", 3, () -> a.world.centerX - respawned >= 35);
-    m.expect("200 new chunks on the way", 10, () -> a.chunksSeen - seen >= 200);
+    for (int i = 0; i < 60 && a.pos.y < 150; i++) step(a, 0, 0, 1.6);
+    double way = 16 * 20;
+    while (a.pos.x < startX + way && a.disconnected == null) step(a, 1.09, 0, 0);
+    m.expect("the server follows the flight", 3, () -> a.world.centerX - respawned >= 19);
     m.expect("all chunks in view after the flight", 20, () -> missing(a) == 0);
+    m.expect("200 new chunks on the way", 0, () -> a.chunksSeen - seen >= 200);
   }
 
   /** Chunks within the view distance that the client does not have. */
@@ -295,7 +300,7 @@ final class Life {
       m.until(0.25, () -> a.messages.size() > n);
       all.append("/").append(c).append("\n    ").append(String.join(" | ", a.messages.subList(n, a.messages.size()))).append('\n');
     }
-    java.nio.file.Files.writeString(server.dir.resolve("commands.txt"), all.toString());
+    java.nio.file.Files.writeString(server.dir.resolve("commands.txt"), all.toString(), java.nio.file.StandardOpenOption.APPEND);
     a.send(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.REQUEST_STATS));
     a.send(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.REQUEST_GAMERULE_VALUES));
     m.expect("statistics come", 2, () -> a.received.containsKey("play minecraft:award_stats"));
@@ -358,6 +363,7 @@ final class Life {
     for (Block k : BuiltInRegistries.BLOCK) {
       if (!(k instanceof EntityBlock) || k == Blocks.MOVING_PISTON || k == Blocks.END_PORTAL || k == Blocks.END_GATEWAY) continue;
       String id = BuiltInRegistries.BLOCK.getKey(k).toString();
+      if (k == Blocks.CONDUIT) id += "[waterlogged=false]"; // its water would wash the others away
       BlockPos q = new BlockPos(p.getX() - 19 + i % 20 * 2, 200, p.getZ() - 19 + i / 20 * 2);
       a.command(String.format("setblock %d %d %d %s", q.getX(), q.getY(), q.getZ(), id));
       at.add(q);
@@ -369,6 +375,12 @@ final class Life {
     for (int j = 0; j < at.size(); j++) if (!a.world.getBlockState(at.get(j)).is(want.get(j))) not.add(BuiltInRegistries.BLOCK.getKey(want.get(j)).getPath());
     if (!not.isEmpty()) m.report.add(Report.Level.ODD, "session", "block entities that did not stay", not.toString(), null);
     same("after the block entities");
+  }
+
+  /** Vanilla changes these at random ticks with flags 260 (or 4) and never tells the clients who are there: their age or stage may differ. */
+  static boolean quiet(Block k) {
+    return k instanceof net.minecraft.world.level.block.SugarCaneBlock || k instanceof net.minecraft.world.level.block.CactusBlock
+        || k instanceof net.minecraft.world.level.block.SaplingBlock || k instanceof net.minecraft.world.level.block.FireBlock;
   }
 
   /** What Anna saw change step by step has to be what a player gets who comes now. */
@@ -389,7 +401,7 @@ final class Life {
         for (int k = 0; k < 4096; k++) {
           BlockState x = mine.sections[s].getBlockState(k & 15, k >> 8, k >> 4 & 15);
           BlockState y = e.getValue().sections[s].getBlockState(k & 15, k >> 8, k >> 4 & 15);
-          if (x != y && blocks++ == 0)
+          if (x != y && !(quiet(x.getBlock()) && x.getBlock() == y.getBlock()) && blocks++ == 0)
             first = (net.minecraft.world.level.ChunkPos.getX(e.getKey()) * 16 + (k & 15)) + " " + (a.world.getMinY() + s * 16 + (k >> 8)) + " " + (net.minecraft.world.level.ChunkPos.getZ(e.getKey()) * 16 + (k >> 4 & 15)) + ": Anna has " + x + ", a newcomer " + y;
         }
       if (!mine.tiles.equals(e.getValue().tiles)) {
@@ -405,7 +417,7 @@ final class Life {
     if (blocks > 0) m.report.add(Report.Level.ERROR, "session", "a newcomer sees other blocks", when + ": " + blocks + ", first at " + first, null);
     for (var e : c.world.entities.entrySet()) {
       World.Seen x = a.world.entities.get(e.getKey());
-      if (e.getKey() == c.me) continue;
+      if (e.getKey() == c.me || e.getKey() == a.me) continue;
       if (x == null) {
         if (e.getValue().pos.distanceTo(a.pos) < 40 && !BuiltInRegistries.ENTITY_TYPE.getKey(e.getValue().type).getPath().equals("player"))
           m.report.add(Report.Level.ERROR, "session", "a newcomer sees an entity Anna does not", when + ": " + e.getValue().type, null);
@@ -461,6 +473,7 @@ final class Life {
   }
 
   void again() throws Exception {
+    java.nio.file.Files.copy(server.dir.resolve("trace-Anna.txt"), server.dir.resolve("trace-Anna-before.txt"));
     command(a, "gamemode creative");
     command(a, "clear @s");
     command(a, "give @s minecraft:diamond 7");

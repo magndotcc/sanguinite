@@ -12,6 +12,7 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.*;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -78,12 +79,14 @@ public final class Play {
             ServerPlayer p = new ServerPlayer(level.getServer(), level, new GameProfile(new UUID(1, n), "p" + n), ClientInformation.createDefault());
             p.connection = (ServerGamePacketListenerImpl) FakeLevel.allocate2(Net.class);
             RigLevel.put(ServerGamePacketListenerImpl.class, "player", p.connection, p);
+            RigLevel.put(net.minecraft.server.network.ServerCommonPacketListenerImpl.class, "server", p.connection, level.getServer());
             UseLevel.Raised told = (UseLevel.Raised) FakeLevel.allocate2(UseLevel.Raised.class);
             told.who = p.getId();
             for (String set : new String[] {"rootsToUpdate", "progressChanged", "visible"}) RigLevel.put(net.minecraft.server.PlayerAdvancements.class, set, told, new HashSet<>());
             RigLevel.put(net.minecraft.server.PlayerAdvancements.class, "activeTriggers", told, new IdentityHashMap<>());
             RigLevel.put(ServerPlayer.class, "advancements", p, told);
             RigLevel.put(ServerPlayer.class, "stats", p, FakeLevel.allocate2(UseLevel.Counted.class));
+            RigLevel.put(ServerPlayer.class, "recipeBook", p, FakeLevel.allocate2(UseLevel.Learnt.class));
             p.setGameMode(mode);
             p.snapTo(x, y, z, yaw, pitch);
             p.yHeadRot = yaw;
@@ -180,6 +183,15 @@ public final class Play {
         step("useon " + p.getId() + " " + hand.ordinal() + " " + x + " " + y + " " + z + " " + face.ordinal() + " " + Rig.d(fx) + " " + Rig.d(fy) + " " + Rig.d(fz),
             () -> UseLevel.log("R " + answer(p.gameMode.useItemOn(p, level, p.getItemInHand(hand), hand, hit))));
     }
+    /** A client's word about breaking a block, and what the game mode makes of it with time. */
+    static void dig(ServerPlayer p, ServerboundPlayerActionPacket.Action what, int x, int y, int z, Direction face) {
+        step("dig " + p.getId() + " " + what.ordinal() + " " + x + " " + y + " " + z + " " + face.ordinal(), () -> p.gameMode.handleBlockBreakAction(new BlockPos(x, y, z), what, face, 319, 0));
+    }
+    static void mine(ServerPlayer p, int ticks) {
+        step("mine " + p.getId() + " " + ticks, () -> {
+            for (int i = 0; i < ticks; i++) { level.gameTime++; p.gameMode.tick(); }
+        });
+    }
     static void release(ServerPlayer p) { step("release " + p.getId(), p::releaseUsingItem); }
     static void cancel(ServerPlayer p) { step("cancel " + p.getId(), p::cancelUsingItem); }
     /** Runs a player's use of an item for some ticks: what `LivingEntity.tick` and `Player.tick` do about it. */
@@ -236,6 +248,7 @@ public final class Play {
                 case "reach" -> p.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.BLOCK_INTERACTION_RANGE).setBaseValue(Double.parseDouble(v));
                 case "ground" -> p.setOnGround(v.equals("1"));
                 case "sprint" -> p.setSprinting(v.equals("1"));
+                case "wet" -> ((net.minecraft.world.entity.EntityFluidInteraction) RigLevel.get(Entity.class, "fluidInteraction", p)).update(p, true);
                 case "sneak" -> p.setShiftKeyDown(v.equals("1"));
                 case "v" -> p.setDeltaMovement(Double.parseDouble(c[0]), Double.parseDouble(c[1]), Double.parseDouble(c[2]));
                 case "glide" -> { try { var m = Entity.class.getDeclaredMethod("setSharedFlag", int.class, boolean.class); m.setAccessible(true); m.invoke(p, 7, v.equals("1")); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); } }

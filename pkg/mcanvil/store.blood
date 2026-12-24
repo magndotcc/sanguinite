@@ -28,13 +28,15 @@ pub struct RegionStore {
     /// Where a copy is kept of a region file whose header can't be right, before anything is
     /// written to it. Vanilla writes over what such a file still holds. Empty: no copies.
     pub damaged: str,
+    /// The highest folder that was made without waiting for the disk.
+    priv made: Option<str>,
     priv open: Vec<OpenRegion>,
     priv count: u64,
 }
 
 /// The region files in `folder`, which is made when something is first saved there.
 pub fn RegionStore.open(folder: str, compression: Compression, sync: bool) -> RegionStore {
-    RegionStore { folder: folder.clone(), compression, sync, damaged: "", open: Vec.new(), count: 0 }
+    RegionStore { folder: folder.clone(), compression, sync, damaged: "", made: .None, open: Vec.new(), count: 0 }
 }
 
 /// Where in `open` the region of a chunk is. Without `create`, a region that has no file gives
@@ -72,7 +74,7 @@ priv fn io_failed(e: std.sys.IoError, path: str) -> ChunkError {
     ChunkError { exception: "IOException", message: fs_exception(e, path) }
 }
 
-priv fn RegionStore.open_file(s: RegionStore, x: i32, z: i32, mut lines: Vec<LogLine>) -> RegionFile needs { std.sys.Fs } fails { ChunkError } {
+priv fn RegionStore.open_file(mut s: RegionStore, x: i32, z: i32, mut lines: Vec<LogLine>) -> RegionFile needs { std.sys.Fs } fails { ChunkError } {
     let top = existing_folder(s.folder)
     match make_dirs_safe(s.folder) {
         .Ok(_) => {},
@@ -83,7 +85,11 @@ priv fn RegionStore.open_file(s: RegionStore, x: i32, z: i32, mut lines: Vec<Log
     let said = lines.len()
     let file = RegionFile.open(path, s.folder, mut lines) catch { e => fail io_failed(e, path) }
     if s.damaged.len() > 0 && (lines.len() > said || file.overlaps()) { s.keep_copy(path, mut lines)? }
-    if new && s.sync { sync_folders(s.folder, top) catch { e => fail io_failed(e, s.folder) } }
+    if new {
+        if s.sync { sync_folders(s.folder, top) catch { e => fail io_failed(e, s.folder) } } else {
+            if s.made.is_none() { s.made = .Some(top) }
+        }
+    }
     file
 }
 
@@ -138,16 +144,53 @@ pub fn RegionStore.write(mut s: RegionStore, x: i32, z: i32, nbt: [u8], now: i32
 
 /// Saves what [`encode_chunk`] gave, so that compressing can happen on another thread.
 pub fn RegionStore.write_packed(mut s: RegionStore, x: i32, z: i32, packed: Vec<u8>, now: i32, mut lines: Vec<LogLine>) needs { std.sys.Fs } fails { ChunkError } {
-    let i = s.region(x, z, true, mut lines)?
+    let failed = s.write_many([ChunkBytes { x, z, data: .Some(packed.clone()) }], now, mut lines)
+    if failed[0] is .Some(e) { fail e.clone() }
+}
+
+/// Saves chunks and takes out those without bytes, and gives for each why that failed, or none.
+/// Those of one region wait for the disk together: see [`RegionFile.write_chunks`].
+pub fn RegionStore.write_many(mut s: RegionStore, batch: Vec<ChunkBytes>, now: i32, mut lines: Vec<LogLine>) -> Vec<Option<ChunkError>> needs { std.sys.Fs } {
+    let out: Vec<Option<ChunkError>> = Vec.filled(batch.len(), .None)
+    let left: Vec<u64> = Vec.with_capacity(batch.len())
+    for i in 0..batch.len() { left.push(i) }
+    while !left.is_empty() {
+        let (rx, rz) = region_coords_of_chunk(batch[left[0]].x, batch[left[0]].z)
+        let here: Vec<u64> = Vec.new()
+        let others: Vec<u64> = Vec.new()
+        for i in left { if region_coords_of_chunk(batch[i].x, batch[i].z) == (rx, rz) { here.push(i) } else { others.push(i) } }
+        s.write_here(batch, here, now, mut out, mut lines)
+        left = others
+    }
+    out
+}
+
+// Writes the chunks of `batch` at `here`, which are all in one region.
+priv fn RegionStore.write_here(mut s: RegionStore, batch: Vec<ChunkBytes>, here: Vec<u64>, now: i32, mut out: Vec<Option<ChunkError>>, mut lines: Vec<LogLine>) needs { std.sys.Fs } {
+    let first = here[0]
+    let adds = here.any({ i => batch[i].data.is_some() })
+    let at = match (try s.region(batch[first].x, batch[first].z, adds, mut lines)) {
+        .Ok(at) => at,
+        .Err(e) => {
+            for i in here { out[i] = .Some(e.clone()) }
+            return
+        },
+    }
+    if !s.open[at].there { return }
     let sync = s.sync
-    s.open[i].file.write_chunk(x, z, packed, now, sync, mut lines) catch { e => fail io_failed(e, s.open[i].file.path) }
+    let failed = if here.len() == batch.len() { s.open[at].file.write_chunks(batch, now, sync, mut lines) } else {
+        let some: Vec<ChunkBytes> = Vec.with_capacity(here.len())
+        for i in here { some.push(batch[i].clone()) }
+        s.open[at].file.write_chunks(some, now, sync, mut lines)
+    }
+    for k in 0..here.len() { if failed[k] is .Some(e) { out[here[k]] = .Some(io_failed(e, s.open[at].file.path)) } }
 }
 
 /// Takes a chunk out of its region file. Gives whether it was there.
 pub fn RegionStore.delete(mut s: RegionStore, x: i32, z: i32, now: i32, mut lines: Vec<LogLine>) -> bool needs { std.sys.Fs } fails { ChunkError } {
     let i = s.region(x, z, false, mut lines)?
-    let sync = s.sync
     if !s.open[i].file.has_chunk(x, z) { return false }
+    let sync = s.sync
     s.open[i].file.clear(x, z, now, sync) catch { e => fail io_failed(e, s.open[i].file.path) }
     true
 }
@@ -171,8 +214,8 @@ pub fn RegionStore.list(s: RegionStore, mut lines: Vec<LogLine>) -> Vec<(i32, i3
     for (rx, rz) in regions {
         let path = path_join(s.folder, region_file_name(rx * 32, rz * 32))
         let said = lines.len()
-    let file = RegionFile.open(path, s.folder, mut lines) catch { e => fail io_failed(e, path) }
-    if s.damaged.len() > 0 && (lines.len() > said || file.overlaps()) { s.keep_copy(path, mut lines)? }
+        let file = RegionFile.open(path, s.folder, mut lines) catch { e => fail io_failed(e, path) }
+        if s.damaged.len() > 0 && (lines.len() > said || file.overlaps()) { s.keep_copy(path, mut lines)? }
         for z in 0..32i32 {
             for x in 0..32i32 {
                 if file.has_chunk(x, z) { out.push((rx * 32 + x, rz * 32 + z)) }
@@ -196,10 +239,18 @@ priv fn region_of_name(name: str) -> Option<(i32, i32)> {
     .Some((x.to_i32(), z.to_i32()))
 }
 
-/// Waits until the disk has everything written so far.
-pub fn RegionStore.flush(s: RegionStore) needs { std.sys.Fs } fails { ChunkError } {
-    for r in s.open {
-        if r.there { r.file.flush() catch { e => fail io_failed(e, r.file.path) } }
+/// Waits until the disk has everything written so far, without `sync` too.
+pub fn RegionStore.flush(mut s: RegionStore) needs { std.sys.Fs } fails { ChunkError } {
+    for i in 0..s.open.len() {
+        if s.open[i].there { s.open[i].file.flush() catch { e => fail io_failed(e, s.open[i].file.path) } }
+    }
+    s.sync_made()?
+}
+
+priv fn RegionStore.sync_made(mut s: RegionStore) needs { std.sys.Fs } fails { ChunkError } {
+    if s.made is .Some(top) {
+        sync_folders(s.folder, top) catch { e => fail io_failed(e, s.folder) }
+        s.made = .None
     }
 }
 
@@ -211,6 +262,7 @@ pub fn RegionStore.close(mut s: RegionStore) needs { std.sys.Fs } fails { ChunkE
         s.close_region(i) catch { e => { if first.is_none() { first = .Some(e) } } }
     }
     s.open.clear()
+    s.sync_made()?
     if first is .Some(e) { fail e.clone() }
 }
 
@@ -301,7 +353,7 @@ pub fn ChunkStore.list(s: ChunkStore, mut lines: Vec<LogLine>) -> Vec<(i32, i32)
 }
 
 /// Waits until the disk has everything saved so far.
-pub fn ChunkStore.flush(s: ChunkStore) needs { std.sys.Fs } fails { ChunkError } {
+pub fn ChunkStore.flush(mut s: ChunkStore) needs { std.sys.Fs } fails { ChunkError } {
     s.regions.flush()?
 }
 

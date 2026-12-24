@@ -2,6 +2,8 @@
 """Makes the scenes run.sh records: scenes.py DIR [GROUP ...]. The same seeds give the same scenes."""
 import math, random, sys
 
+# A villager's brain draws random numbers of its own, which is the business of mcbrain.
+CALM = {"villager": "noai"}
 BOATS = ["oak_boat", "bamboo_raft", "spruce_chest_boat", "bamboo_chest_raft", "pale_oak_boat"]
 CARTS = ["minecart", "minecart", "minecart", "chest_minecart", "hopper_minecart", "furnace_minecart", "tnt_minecart", "command_block_minecart"]
 MOBS = ["pig", "chicken", "zombie", "villager", "iron_golem", "cow"]
@@ -34,11 +36,16 @@ class Scene:
         return "v=%r,%r,%r" % (self.r.uniform(-most, most), self.r.uniform(-up, up), self.r.uniform(-most, most))
 
 
+def mob(s, x, y, z, yaw=0.0, *more):
+    kind = s.r.choice(MOBS)
+    return s.spawn(kind, x, y, z, yaw, CALM.get(kind, "goals=none"), *more)
+
+
 def rider(s, vehicle, x, y, z, players=0.3):
     r = s.r
     if r.random() < players:
         return s.player(x, y, z, r.uniform(-180, 180), f"ride={vehicle}"), True
-    return s.spawn(r.choice(MOBS), x, y, z, r.uniform(-180, 180), "goals=none", f"ride={vehicle}"), False
+    return mob(s, x, y, z, r.uniform(-180, 180), f"ride={vehicle}"), False
 
 
 def boats(s, k):
@@ -81,7 +88,7 @@ def boats(s, k):
         a, d = r.uniform(0, 2 * math.pi), r.uniform(0.4, 1.8)
         px, pz = x + math.cos(a) * d, z + math.sin(a) * d
         if r.random() < 0.4: s.spawn(r.choice(BOATS), px, y, pz, r.uniform(-180, 180), s.v(0.3))
-        else: s.spawn(r.choice(MOBS), px, y, pz, 0.0, "goals=none")
+        else: mob(s, px, y, pz)
     s.say("tick %d" % (75 if land in ("bubbles", "deep") else 25))
     if n and r.random() < 0.5:
         s.say(f"off {b + 1}")
@@ -162,7 +169,7 @@ def carts(s, k, fresh=False):
             if player and r.random() < 0.7: s.say(f"keys {p} " + r.choice(["f", "b", "fl", "r", "fr"]))
     if r.random() < 0.35:
         x, y, z, *_ = r.choice(places)
-        s.spawn(r.choice(MOBS), x + 0.5, y + 0.1, z + 0.5, 0.0, "goals=none")
+        mob(s, x + 0.5, y + 0.1, z + 0.5)
     s.say("tick 30")
 
 
@@ -183,7 +190,7 @@ def loose_carts(s, k):
         x, z = r.uniform(-1.5, 1.5), r.uniform(-1.5, 1.5)
         c = s.spawn(kind, x, y, z, r.uniform(-180, 180), s.v(0.6, 0.1))
         if kind == "minecart" and r.random() < 0.5: rider(s, c, x, y, z)
-    if r.random() < 0.4: s.spawn(r.choice(MOBS), r.uniform(-1.5, 1.5), y, r.uniform(-1.5, 1.5), 0.0, "goals=none")
+    if r.random() < 0.4: mob(s, r.uniform(-1.5, 1.5), y, r.uniform(-1.5, 1.5))
     if r.random() < 0.2: s.fill((2, 60, -3), (2, 62, 3), "stone")
     s.say("tick 30")
 

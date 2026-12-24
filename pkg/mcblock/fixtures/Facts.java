@@ -347,7 +347,7 @@ public final class Facts {
         }
         o.append("]\n");
         int[] packed = runs.stream().mapToInt(r -> r[0] << 16 | r[1]).toArray();
-        array(o, "FACT_RUNS", "Runs of states sharing a row: `row << 16 | length`", "u32", packed);
+        array(o, "FACT_RUNS", "Runs of states sharing a row: `row << 16 | length`; with the top bit, `count << 16 | back`: as many runs again as came `back` before", "u32", fold(packed));
         Files.writeString(Path.of(args[0]), o.toString());
         java.io.PrintStream out = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out));
         out.println("kinds " + ks.size() + " rows " + rows.size() + " runs " + runs.size() + " faces " + faces.size() + " shapes " + shapes.size() + " pairs checked " + checked + " bytes " + o.length());
@@ -355,6 +355,26 @@ public final class Facts {
 
     static long bit(boolean b, int i) {
         return b ? 1L << i : 0L;
+    }
+
+    // Blocks repeat each other's runs: from the second time on, a stretch of them is one number that says where it stood.
+    static int[] fold(int[] x) {
+        Map<Long, List<Integer>> seen = new java.util.HashMap<>();
+        List<Integer> out = new ArrayList<>();
+        for (int i = 0; i < x.length;) {
+            int most = 0, back = 0;
+            for (int j : i + 1 < x.length ? seen.getOrDefault((long) x[i] << 32 | x[i + 1], List.of()) : List.<Integer>of()) {
+                int n = 0;
+                while (i + n < x.length && n < 32000 && x[j + n] == x[i + n]) { n++; }
+                if (n > most && i - j < 65536) { most = n; back = i - j; }
+            }
+            if (x[i] < 0) { throw new IllegalStateException("too many rows"); }
+            out.add(most < 2 ? x[i] : 1 << 31 | most << 16 | back);
+            for (int end = i + Math.max(most, 1); i < end; i++) {
+                if (i + 1 < x.length) { seen.computeIfAbsent((long) x[i] << 32 | x[i + 1], k -> new ArrayList<>()).add(i); }
+            }
+        }
+        return out.stream().mapToInt(k -> k).toArray();
     }
 
     static void array(StringBuilder o, String name, String doc, String type, int[] v) {

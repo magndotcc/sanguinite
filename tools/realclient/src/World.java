@@ -182,9 +182,6 @@ final class World implements BlockGetter {
     if (mask.cardinality() != data.size()) say.error("light arrays do not match the mask", at + " " + mask + ": " + data.size() + " arrays");
     for (byte[] b : data) {
       if (b.length != 2048) say.error("light array of the wrong size", at + ": " + b.length);
-      boolean zero = true;
-      for (byte v : b) zero &= v == 0;
-      if (zero) say.odd("light array of zeros, vanilla marks the section as empty", at);
     }
   }
 

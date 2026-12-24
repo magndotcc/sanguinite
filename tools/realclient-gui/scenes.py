@@ -378,6 +378,22 @@ def chat():
     check("rain ends", wait(mark, "game", 12, lambda f: f["event"] == 2 or f["event"] == 7 and f["param"] == 0))
 
 
+def letters():
+    """Letters outside ASCII in commands and chat: the server stays, and they come back whole."""
+    clean()
+    seen = lambda: [x.split("[CHAT] ", 1)[1].rstrip("\n") for x in open(f"{D}/game-{N}/logs/latest.log", errors="replace") if "[CHAT] " in x]
+    for typed, want in (("/me \u00e9", f"* {N} \u00e9"), (f"/msg {N} hi \U0001f600", f"{N} whispers to you: hi \U0001f600"),
+                        ("/say \u00e9\U0001f600 x", f"[{N}] \u00e9\U0001f600 x"), ("\u00e9 \U0001f600", f"<{N}> \u00e9 \U0001f600")):
+        before = len(seen())
+        play(f"cmd {typed}; wait 0.3")
+        check(f"{typed} is shown whole", want in seen()[before:], seen()[before:])
+    play("shot 07-letters")
+    mark = poll()
+    play("cmd /\u00e9\U0001f600; cmd /gamemode \u00e9; cmd /give @s \U0001f600; cmd /tp \u00e9 \U0001f600")  # nonsense, refused
+    told("the server still answers", f"entity @a[name={N}]", seconds=2)
+    play("shot 08-refused")
+
+
 def items():
     clean()
     tp(3.5, 151, 18.5, 180, 0)
@@ -886,7 +902,7 @@ MORE += [wild.wild, wild.village, wild.night, wild.melee, wild.roam, wild.herd, 
 MORE += [battle.skeleton, battle.creeper, battle.lives, battle.orders, battle.tab, battle.summons, battle.zoo]
 MORE += [hands.meals, hands.blows, hands.hunt, hands.guard, hands.throws, hands.fishing, hands.buckets, hands.farm, hands.cart, hands.decor, hands.trade, hands.keeping, hands.vessels]
 MORE += [realms.bed, realms.awards, realms.ghost, realms.nether, realms.end, realms.taken]
-MORE += [journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.pair]
+MORE += [letters, journeys.gate, journeys.ferry, journeys.strong, journeys.loads, journeys.dialogs, journeys.structures, journeys.dragon, journeys.again, journeys.slay, journeys.pair]
 SCENES = {s.__name__: s for s in TOUR + MORE}
 wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 

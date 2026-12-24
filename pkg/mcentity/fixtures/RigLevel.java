@@ -52,6 +52,11 @@ public class RigLevel extends FakeLevel {
     /** Hives, with how many bees are in each. */
     public LinkedHashMap<BlockPos, Hive> hives;
     public boolean bees;
+    /** Whether cats bring a present for certain, or never. */
+    public boolean gifts, melts;
+    /** Where the search for a ruin or wreck ends up. */
+    public BlockPos treasure;
+    @Override public BlockPos findNearestMapStructure(net.minecraft.tags.TagKey<net.minecraft.world.level.levelgen.structure.Structure> tag, BlockPos from, int radius, boolean reference) { return treasure; }
     /** Whether every entity's numbers and flags in its synced data are written too. */
     public boolean data;
     public static class Hive extends net.minecraft.world.level.block.entity.BeehiveBlockEntity {
@@ -110,7 +115,15 @@ public class RigLevel extends FakeLevel {
         @Override public net.minecraft.server.ServerScoreboard getScoreboard() { return SCOREBOARD; }
         @Override public net.minecraft.world.level.storage.LevelData.RespawnData getRespawnData() { return RESPAWN; }
         @Override public GameRules getGameRules() { return LEVEL.rules; }
-        @Override public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() { return new net.minecraft.server.ReloadableServerRegistries.Holder(LEVEL.access); }
+        @Override public net.minecraft.server.ReloadableServerRegistries.Holder reloadableRegistries() { return new net.minecraft.server.ReloadableServerRegistries.Holder(LEVEL.access) {
+            // Two tables with one item each: that is enough to see what comes with it.
+            @Override public net.minecraft.world.level.storage.loot.LootTable getLootTable(ResourceKey<net.minecraft.world.level.storage.loot.LootTable> id) {
+                var item = id.equals(net.minecraft.world.level.storage.loot.BuiltInLootTables.CHICKEN_LAY) ? net.minecraft.world.item.Items.EGG
+                    : id.equals(net.minecraft.world.level.storage.loot.BuiltInLootTables.CHARGED_CREEPER) ? net.minecraft.world.item.Items.ZOMBIE_HEAD : null;
+                return item == null ? super.getLootTable(id) : net.minecraft.world.level.storage.loot.LootTable.lootTable()
+                    .withPool(net.minecraft.world.level.storage.loot.LootPool.lootPool().add(net.minecraft.world.level.storage.loot.entries.LootItem.lootTableItem(item))).build();
+            }
+        }; }
         static RigLevel LEVEL;
     }
     public static class Players extends net.minecraft.server.dedicated.DedicatedPlayerList {
@@ -212,7 +225,7 @@ public class RigLevel extends FakeLevel {
         sync = false;
         homes = new ArrayList<>();
         hives = new LinkedHashMap<>();
-        bees = false;
+        bees = false; gifts = false; melts = false; treasure = null;
         data = System.getenv("RIG_DATA") != null;
         put(ServerLevel.class, "raids", this, new net.minecraft.world.entity.raid.Raids());
         ((Set<?>) get(ServerLevel.class, "navigatingMobs", this)).clear();
@@ -276,13 +289,39 @@ public class RigLevel extends FakeLevel {
     @Override public Entity getEntity(UUID id) { for (Entity e : entities) if (e.getUUID().equals(id)) return e; return null; }
 
     @Override public GameRules getGameRules() { return rules; }
+    /** Vanilla's recipes for dyes, which lambs' colours are mixed by; from the data report. */
+    static net.minecraft.world.item.crafting.RecipeManager dyes;
+    @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() {
+        if (dyes != null) return dyes;
+        try {
+            var ops = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, (net.minecraft.core.HolderLookup.Provider) access);
+            var byType = com.google.common.collect.ImmutableMultimap.<net.minecraft.world.item.crafting.RecipeType<?>, net.minecraft.world.item.crafting.RecipeHolder<?>>builder();
+            var byKey = new java.util.HashMap<ResourceKey<net.minecraft.world.item.crafting.Recipe<?>>, net.minecraft.world.item.crafting.RecipeHolder<?>>();
+            var dir = java.nio.file.Path.of("/tmp/mc-ref-26/generated/data/minecraft/recipe");
+            try (var files = java.nio.file.Files.list(dir)) {
+                for (var p : (Iterable<java.nio.file.Path>) files.filter(q -> q.getFileName().toString().contains("_dye") && !q.toString().contains("dyed")).sorted()::iterator) {
+                    var name = p.getFileName().toString().replace(".json", "");
+                    var r = net.minecraft.world.item.crafting.Recipe.CODEC.parse(ops, com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(p))).getOrThrow().value();
+                    ResourceKey<net.minecraft.world.item.crafting.Recipe<?>> key = ResourceKey.create(net.minecraft.core.registries.Registries.RECIPE, net.minecraft.resources.Identifier.withDefaultNamespace(name));
+                    var h = new net.minecraft.world.item.crafting.RecipeHolder<>(key, r);
+                    byType.put(r.getType(), h);
+                    byKey.put(key, h);
+                }
+            }
+            var c = net.minecraft.world.item.crafting.RecipeMap.class.getDeclaredConstructors()[0];
+            c.setAccessible(true);
+            var m = (net.minecraft.world.item.crafting.RecipeManager) FakeLevel.allocate2(net.minecraft.world.item.crafting.RecipeManager.class);
+            put(net.minecraft.world.item.crafting.RecipeManager.class, "recipes", m, c.newInstance(byType.build(), byKey));
+            return dyes = m;
+        } catch (Exception e) { throw new IllegalStateException(e); }
+    }
     @Override public long getGameTime() { return gameTime; }
     @Override public long getOverworldClockTime() { return dayTime; }
     @Override public Difficulty getDifficulty() { return difficulty; }
     @Override public DifficultyInstance getCurrentDifficultyAt(BlockPos pos) { return new DifficultyInstance(difficulty, dayTime, 0, 0.0f); }
     @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
     @Override public EnvironmentAttributeSystem environmentAttributes() {
-        if (env == null) env = EnvironmentAttributeSystem.builder().addConstantLayer(EnvironmentAttributes.MONSTERS_BURN, base -> burn).addConstantLayer(EnvironmentAttributes.CAN_START_RAID, base -> !raidless).addConstantLayer(EnvironmentAttributes.BEES_STAY_IN_HIVE, base -> bees).build();
+        if (env == null) env = EnvironmentAttributeSystem.builder().addConstantLayer(EnvironmentAttributes.MONSTERS_BURN, base -> burn).addConstantLayer(EnvironmentAttributes.CAN_START_RAID, base -> !raidless).addConstantLayer(EnvironmentAttributes.BEES_STAY_IN_HIVE, base -> bees).addConstantLayer(EnvironmentAttributes.CAT_WAKING_UP_GIFT_CHANCE, base -> gifts ? 1.0f : 0.0f).addConstantLayer(EnvironmentAttributes.SNOW_GOLEM_MELTS, base -> melts).build();
         return env;
     }
     @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types type, int x, int z) {
@@ -312,6 +351,12 @@ public class RigLevel extends FakeLevel {
         put(pos.getX(), pos.getY(), pos.getZ(), state);
         event("B " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + Block.getId(state));
         return true;
+    }
+    /** No structure is anywhere: cats and others ask when they spawn. */
+    @Override public net.minecraft.world.level.StructureManager structureManager() {
+        return new net.minecraft.world.level.StructureManager(this, null, null) {
+            @Override public net.minecraft.world.level.levelgen.structure.StructureStart getStructureWithPieceAt(BlockPos at, java.util.function.Predicate<net.minecraft.core.Holder<net.minecraft.world.level.levelgen.structure.Structure>> which) { return null; }
+        };
     }
     @Override public boolean destroyBlock(BlockPos pos, boolean drop, Entity by, int limit) { return setBlock(pos, getFluidState(pos).createLegacyBlock(), 3, limit); }
     @Override public void explode(Entity source, DamageSource damageSource, net.minecraft.world.level.ExplosionDamageCalculator calculator, double x, double y, double z, float radius, boolean fire, Level.ExplosionInteraction interaction) {

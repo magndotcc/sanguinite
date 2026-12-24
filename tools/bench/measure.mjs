@@ -304,12 +304,15 @@ async function measureWalk (name, run) {
 const stacks = (n, item, count) => `Items:[${Array.from({ length: n }, (_, i) => `{Slot:${i}b,id:"minecraft:${item}",count:${count}}`)}]`
 const rows = Array.from({ length: 40 }, (_, i) => i * 2 - 40)
 const bee = '{entity_data:{id:"minecraft:bee"},min_ticks_in_hive:1000000,ticks_in_hive:0}'
+const spawner = (rules, y) => `fill -30 ${y} -5 -11 ${y} 4 spawner{Delay:20s,MinSpawnDelay:200s,MaxSpawnDelay:800s,MaxNearbyEntities:0s,RequiredPlayerRange:100s,SpawnData:{${rules}entity:{id:"minecraft:pig"}}}`
 const TILES = {
   nothing: [],
   'hoppers at rest': rows.map(z => `fill -25 -58 ${z} 24 -58 ${z} hopper[facing=east]`),
   hoppers: rows.flatMap(z => [`setblock 25 -58 ${z} chest`, `fill -25 -58 ${z} 24 -58 ${z} hopper[facing=east]{${stacks(1, 'stone', 8)}}`, `setblock -25 -57 ${z} chest{${stacks(27, 'stone', 64)}}`]),
   furnaces: [`fill -30 -55 -12 -11 -55 12 furnace[lit=true]{lit_time_remaining:20000s,lit_total_time:20000s,cooking_total_time:200s,Items:[{Slot:0b,id:"minecraft:sand",count:64}]}`],
-  spawners: ['fill -30 -53 -5 -11 -53 4 spawner{Delay:20s,MinSpawnDelay:200s,MaxSpawnDelay:800s,MaxNearbyEntities:0s,RequiredPlayerRange:100s,SpawnData:{entity:{id:"minecraft:pig"}}}'],
+  spawners: [spawner('custom_spawn_rules:{},', -53)],
+  // Pigs need grass below: nothing ever comes, and as in vanilla these try again in every tick.
+  'spawners without a place for their mobs': [spawner('', -53)],
   hives: [`fill -30 -51 -7 -11 -51 7 beehive{bees:[${bee},${bee},${bee}]}`]
 }
 TILES['everything at work'] = ['hoppers', 'furnaces', 'spawners', 'hives'].flatMap(k => TILES[k])

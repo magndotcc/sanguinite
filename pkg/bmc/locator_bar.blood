@@ -1,0 +1,371 @@
+// The locator bar: at the end of each tick, looks where everybody is and lets `mcsocial` tell the players' clients of the
+// others. Vanilla does it the moment something moves; what clients hear at the end of a tick is the same.
+namespace bmc
+
+/// How a living thing looks on others' bars, `Waypoint.Icon`: what `/waypoint` changes.
+@derive(Eq)
+pub struct BarIcon {
+    pub style: str = "minecraft:default"
+    pub color: Option<i32> = .None
+}
+
+/// Its form in packets.
+fn BarIcon.shown(b: BarIcon) -> mcplay.WaypointIcon { mcplay.WaypointIcon { style: b.style.clone(), has_color: b.color.is_some(), color: (b.color ?? 0) & 0xFFFFFF } }
+
+/// `locator_bar_icon` as it is saved; nothing for one that is like everybody's.
+fn BarIcon.save(b: BarIcon, mut c: mcnbt.Compound) {
+    let _ = c.remove("locator_bar_icon")
+    if b == (BarIcon {}) { return }
+    let t = mcnbt.Compound.new()
+    t.put_string("style", b.style)
+    if b.color is .Some(rgb) { t.put_int("color", rgb) }
+    c.put_compound("locator_bar_icon", t)
+}
+
+/// The same read back: the usual one when anything is wrong with it, as `Icon.CODEC` has it.
+fn BarIcon.load(c: mcnbt.Compound) -> BarIcon {
+    let .Some(t) = c.get_compound("locator_bar_icon") else { return BarIcon {} }
+    let .Some(written) = t.get_string("style") else { return BarIcon {} }
+    let .Ok(style) = mcanvil.parse_identifier(written) else { return BarIcon {} }
+    let color: Option<i32> = .None
+    if t.get("color") is .Some(tag) {
+        match tag {
+            .Byte(v) => { color = .Some(v.to_i32()) }
+            .Short(v) => { color = .Some(v.to_i32()) }
+            .Int(v) => { color = .Some(v) }
+            .List(_) => {
+                // `VECTOR3F`: red, green and blue from 0 to 1.
+                let .Some(list) = t.get_list("color") else { return BarIcon {} }
+                if list.len() != 3 { return BarIcon {} }
+                let rgb = 0xFFu32
+                for k in 0u64..3 {
+                    let .Some(part) = number_at(list, k) else { return BarIcon {} }
+                    if !part.is_finite() { return BarIcon {} }
+                    rgb = rgb << 8 | (std.num.clamp((part.to_f32() * 255.0f32).to_f64().floor(), -2.0e9, 2.0e9).to_i64() & 255).to_u32()
+                }
+                color = .Some(rgb.cast_signed())
+            }
+            _ => return BarIcon {}
+        }
+    }
+    BarIcon { style, color }
+}
+
+/// Somebody who may be on bars, as they were when last looked at.
+struct Somebody {
+    /// Their network id.
+    entity: i32
+    /// The player's connection, 0 for others.
+    conn: u64
+    body: mcentity.Handle
+    dim: u8
+    id: mcwire.Uuid
+    beacon: mcsocial.Beacon
+    /// `waypoint_receive_range`, 0 for all but players.
+    receive: f64
+    /// The chunks a player is sent: the middle and how far.
+    view: (i32, i32, i32)
+    icon: mcplay.WaypointIcon
+    team: Option<u32>
+    team_color: Option<i32>
+    /// What they ride, and what that rides.
+    mounts: Vec<i32>
+}
+
+/// Everybody in all levels, and the packets that are still to go out.
+struct BarCrowd {
+    on: bool
+    all: Vec<Somebody>
+    /// By network id, their place in `all`.
+    seats: Map<i32, u64>
+    bodies: std.bytes.Bytes
+    /// To which connection, and from where to where in `bodies`.
+    said: Vec<(u64, u64, u64)>
+}
+
+/// The component `attribute_modifiers`.
+const C_ATTRIBUTE_MODIFIERS: i32 = 16
+
+/// Nobody: what a number stands for that isn't in the crowd.
+const FAR_AWAY: mcsocial.Beacon = mcsocial.Beacon { x: 0.0, y: 0.0, z: 0.0, range: 0.0, spectator: false, fresh: true }
+
+impl mcsocial.Field for BarCrowd {
+    fn bar_on(c: BarCrowd) -> bool { c.on }
+    fn beacon(c: BarCrowd, entity: i32) -> mcsocial.Beacon { if c.seats.get_cloned(entity) is .Some(k) { c.all[k].beacon } else { FAR_AWAY } }
+    fn watcher(c: BarCrowd, player: i32) -> mcsocial.Watcher {
+        let .Some(k) = c.seats.get_cloned(player) else { return mcsocial.Watcher { x: 0.0, y: 0.0, z: 0.0, range: 0.0, spectator: false } }
+        let b = c.all[k].beacon
+        mcsocial.Watcher { x: b.x, y: b.y, z: b.z, range: c.all[k].receive, spectator: b.spectator }
+    }
+    fn rides(c: BarCrowd, player: i32, entity: i32) -> bool {
+        let .Some(k) = c.seats.get_cloned(player) else { return false }
+        for m in c.all[k].mounts { if m == entity { return true } }
+        false
+    }
+    fn sees_chunk(c: BarCrowd, player: i32, x: i32, z: i32) -> bool {
+        let .Some(k) = c.seats.get_cloned(player) else { return false }
+        let (cx, cz, view) = c.all[k].view
+        // `ChunkTrackingView.isWithinDistance` without the ring of neighbours around it.
+        let dx = std.num.max(0, (x.to_i64() - cx.to_i64()).abs() - 1)
+        let dz = std.num.max(0, (z.to_i64() - cz.to_i64()).abs() - 1)
+        view > 0 && dx * dx + dz * dz < view.to_i64() * view.to_i64()
+    }
+    fn uuid(c: BarCrowd, entity: i32) -> mcwire.Uuid { if c.seats.get_cloned(entity) is .Some(k) { c.all[k].id } else { mcwire.Uuid { high: 0, low: 0 } } }
+    fn icon(c: BarCrowd, entity: i32) -> mcplay.WaypointIcon { if c.seats.get_cloned(entity) is .Some(k) { c.all[k].icon.clone() } else { mcplay.WaypointIcon {} } }
+    fn team_color(c: BarCrowd, entity: i32) -> Option<i32> { if c.seats.get_cloned(entity) is .Some(k) { c.all[k].team_color } else { .None } }
+    fn send(mut c: BarCrowd, player: i32, body: [u8]) {
+        let .Some(k) = c.seats.get_cloned(player) else { return }
+        let from = c.bodies.len()
+        c.bodies.push_bytes(body)
+        c.said.push((c.all[k].conn, from, c.bodies.len()))
+    }
+}
+
+/// The bars of all levels.
+pub struct Bars {
+    /// By level.
+    ways: Vec<mcsocial.Waypoints>
+    crowd: BarCrowd
+}
+
+pub fn Bars.new() -> Bars { Bars { ways: [], crowd: BarCrowd { on: true, all: [], seats: Map.new(), bodies: std.bytes.Bytes.new(), said: [] } } }
+
+/// Takes the one at `k` off all bars. Only their own level's is told as vanilla does; on others they are by a quirk
+/// of `/waypoint` or of teams, if at all, and vanilla keeps them there for ever.
+fn Bars.leave(mut b: Bars, k: u64) {
+    let e = b.crowd.all[k].entity
+    b.ways[b.crowd.all[k].dim.to_u64()].remove_player(mut b.crowd, e)
+    for d in 0..b.ways.len() { b.ways[d].untrack(mut b.crowd, e) }
+    let _ = b.crowd.seats.remove(e)
+    let _ = b.crowd.all.swap_remove(k) catch { std.NotFound => return }
+    if k < b.crowd.all.len() { b.crowd.seats.insert(b.crowd.all[k].entity, k) }
+}
+
+/// Somebody is there from now on: first they get their bar, then the others see them, once they move.
+fn Bars.come(mut b: Bars, move s: Somebody) {
+    let (e, dim, sends, receives) = (s.entity, s.dim.to_u64(), s.beacon.range > 0.0, s.receive > 0.0)
+    let k = b.crowd.all.len()
+    b.crowd.seats.insert(e, k)
+    b.crowd.all.push(s)
+    if receives { b.ways[dim].add_player(mut b.crowd, e) }
+    if sends { b.ways[dim].track(mut b.crowd, e) }
+    b.crowd.all[k].beacon.fresh = false
+}
+
+/// What is new about the one at `k`: where they are, and how far they reach. `stirred`: their client sent a movement,
+/// if only that it stands still.
+fn Bars.follow(mut b: Bars, k: u64, now: mcsocial.Beacon, receive: f64, stirred: bool) {
+    let was = b.crowd.all[k].beacon
+    let (e, dim, heard) = (b.crowd.all[k].entity, b.crowd.all[k].dim.to_u64(), b.crowd.all[k].receive)
+    let went = was.x != now.x || was.y != now.y || was.z != now.z
+    b.crowd.all[k].beacon = now
+    b.crowd.all[k].beacon.range = was.range
+    if went && was.range > 0.0 { b.ways[dim].moved(mut b.crowd, e) }
+    if (went || stirred) && heard > 0.0 { b.ways[dim].player_moved(mut b.crowd, e) }
+    if was.range != now.range {
+        b.crowd.all[k].beacon.range = now.range
+        if now.range > 0.0 { b.ways[dim].track(mut b.crowd, e) } else { b.ways[dim].untrack(mut b.crowd, e) }
+    }
+    if heard != receive {
+        b.crowd.all[k].receive = receive
+        if receive > 0.0 { b.ways[dim].add_player(mut b.crowd, e) } else { b.ways[dim].remove_player(mut b.crowd, e) }
+    }
+}
+
+/// Puts what the bars said into the players' packets.
+fn Game.deliver_bars(mut g: Game, mut b: Bars) {
+    for (conn, from, to) in b.crowd.said { if g.find(conn) is .Some(i) { g.players[i].out.put(mcplay.ID_WAYPOINT, b.crowd.bodies.view_of()[from..to]) } }
+    b.crowd.said.clear()
+    b.crowd.bodies.clear()
+}
+
+/// Whether somebody is still where they were: the same body in the same level.
+fn Game.stays(g: Game, s: Somebody) -> bool {
+    if s.conn != 0 {
+        let .Some(i) = g.find(s.conn) else { return false }
+        if g.players[i].dropped || !g.players[i].is_in(s.dim) || g.players[i].body != s.body { return false }
+    }
+    g.world_of(s.dim).life.es.slot(s.body) is .Some(_)
+}
+
+/// The locator bars of all levels, at the end of the tick.
+fn Game.tick_bars(mut g: Game) {
+    let .Some(b) = std.mem.replace(mut g.bars, .None) else { return }
+    while b.ways.len() < g.level_count().to_u64() { b.ways.push(mcsocial.Waypoints.new()) }
+    let k: u64 = 0
+    while k < b.crowd.all.len() { if g.stays(b.crowd.all[k]) { k += 1 } else { b.leave(k) } }
+    let on = g.level.w.rules.on(GR_LOCATOR_BAR)
+    if on != b.crowd.on {
+        b.crowd.on = on
+        for d in 0..b.ways.len() { if !on { b.ways[d].break_all(mut b.crowd) } }
+        if on { for p in 0..b.crowd.all.len() { if b.crowd.all[p].conn != 0 { b.ways[b.crowd.all[p].dim.to_u64()].player_moved(mut b.crowd, b.crowd.all[p].entity) } } }
+    }
+    for i in 0..g.players.len() { g.bar_player(mut b, i) }
+    for dim in 0u8..g.level_count() { for n in 0..g.world_of(dim).life.beacons.len() { g.bar_mob(mut b, dim, g.world_of(dim).life.beacons[n]) } }
+    g.bar_teams(mut b)
+    g.deliver_bars(mut b)
+    g.bars = .Some(b)
+}
+
+/// One player's part of the tick.
+fn Game.bar_player(mut g: Game, mut b: Bars, i: u64) {
+    if g.players[i].dropped || g.players[i].trip.away { return }
+    let dim = g.players[i].dim
+    let .Some(slot) = g.world_of(dim).life.es.slot(g.players[i].body) else { return }
+    let at = g.players[i].at
+    let e = g.players[i].entity
+    let crouches = g.world_of(dim).life.es.hot[slot].pose == mcentity.POSE_CROUCHING
+    let now = mcsocial.Beacon {
+        x: at.x, y: at.y, z: at.z, spectator: g.players[i].is_spectator(), fresh: false,
+        range: if crouches { 0.0 } else { g.reach_of(i, slot, mcentity.ATTR_WAYPOINT_TRANSMIT_RANGE) },
+    }
+    let receive = g.reach_of(i, slot, mcentity.ATTR_WAYPOINT_RECEIVE_RANGE)
+    let stirred = std.mem.replace(mut g.players[i].stirred, false)
+    let view = (g.players[i].view.center_x, g.players[i].view.center_z, g.players[i].view.view)
+    let k = if b.crowd.seats.get_cloned(e) is .Some(there) { there } else {
+        let team = g.team_of_player(i)
+        now.fresh = true
+        b.come(Somebody {
+            entity: e, conn: g.players[i].conn, body: g.players[i].body, dim, id: g.players[i].profile.id, beacon: now, receive, view, icon: g.players[i].bar_icon.shown(), team,
+            team_color: g.bar_colour(team), mounts: [],
+        })
+        return
+    }
+    b.crowd.all[k].view = view
+    note_mounts(g.world_of(dim).life.es, slot, mut b.crowd.all[k].mounts)
+    b.follow(k, now, receive, stirred)
+}
+
+/// The same for a mob whose range isn't 0.
+fn Game.bar_mob(g: Game, mut b: Bars, dim: u8, h: mcentity.Handle) {
+    let es: view mcentity.Entities = g.world_of(dim).life.es
+    let .Some(slot) = es.slot(h) else { return }
+    let t: view mcentity.Hot = es.hot[slot]
+    let now = mcsocial.Beacon { x: t.x, y: t.y, z: t.z, range: es.cold[slot].living.attrs.get(mcentity.ATTR_WAYPOINT_TRANSMIT_RANGE), spectator: false, fresh: false }
+    let team: Option<u32> = if g.engine is .Some(c) { c.state.scores.team_of_uuid(t.uuid_hi.cast_unsigned(), t.uuid_lo.cast_unsigned()) } else { .None }
+    if b.crowd.seats.get_cloned(t.entity_id) is .Some(k) {
+        b.crowd.all[k].team = team
+        b.crowd.all[k].team_color = g.bar_colour(team)
+        b.follow(k, now, 0.0, false)
+        return
+    }
+    now.fresh = true
+    b.come(Somebody {
+        entity: t.entity_id, conn: 0, body: h, dim, id: mcwire.Uuid { high: t.uuid_hi.cast_unsigned(), low: t.uuid_lo.cast_unsigned() }, beacon: now, receive: 0.0, view: (0, 0, 0),
+        icon: mcplay.WaypointIcon {}, team, team_color: g.bar_colour(team), mounts: [],
+    })
+}
+
+fn note_mounts(es: mcentity.Entities, slot: u64, mut out: Vec<i32>) {
+    out.clear()
+    let at = slot
+    // Nobody rides in a circle; the bound is for a store that says otherwise.
+    for _ in 0..64 {
+        let .Some(under) = mcentity.vehicle_of(es, at) else { return }
+        out.push(es.hot[under].entity_id)
+        at = under
+    }
+}
+
+/// A player's waypoint range with what they wear: nothing they wear changes the attributes of their body yet.
+fn Game.reach_of(g: Game, i: u64, slot: u64, attr: u32) -> f64 {
+    let body: view mcentity.Attributes = g.world_of(g.players[i].dim).life.es.cold[slot].living.attrs
+    let worn: Vec<mcentity.AttrModifier> = []
+    for (cell, place) in [(g.players[i].items.selected.to_u64(), mcentity.SLOT_MAINHAND), (40u64, mcentity.SLOT_OFFHAND), (36u64, mcentity.SLOT_FEET), (37u64, mcentity.SLOT_LEGS), (38u64, mcentity.SLOT_CHEST), (39u64, mcentity.SLOT_HEAD)] {
+        if g.players[i].items.cells[cell].is_empty() { continue }
+        g.worn_modifiers(g.players[i].items.cells[cell], place.to_u8(), attr, mut worn)
+    }
+    if worn.is_empty() { return body.get(attr) }
+    // What heads do, which most of these are.
+    for m in worn { if m.operation == mcentity.ADD_MULTIPLIED_TOTAL && m.amount == -1.0 { return 0.0 } }
+    let all = body.to_owned()
+    for m in worn { let _ = all.add_modifier(attr, m) }
+    all.get(attr)
+}
+
+/// The modifiers of one attribute a stack gives in one slot.
+fn Game.worn_modifiers(g: Game, s: mcslot.ItemStack, place: u8, attr: u32, mut out: Vec<mcentity.AttrModifier>) {
+    // Hardly any stack has its own.
+    for p in s.patch_ref().entries() {
+        if p.id != C_ATTRIBUTE_MODIFIERS { continue }
+        if p.value is .Some(mcslot.Component.AttributeModifiers(list)) {
+            for m in list {
+                if m.attribute.to_i64() != attr.to_i64() || !mcuse.group_has(m.slot, place) { continue }
+                let how = match m.operation { .AddValue => mcentity.ADD_VALUE, .AddMultipliedBase => mcentity.ADD_MULTIPLIED_BASE, .AddMultipliedTotal => mcentity.ADD_MULTIPLIED_TOTAL }
+                out.push(mcentity.AttrModifier { id: mcentity.modifier_id(m.id), amount: m.amount, operation: how })
+            }
+        }
+        return
+    }
+    let .Some(env) = g.level.w.life.env else { return }
+    let item = s.item_id.to_u16()
+    for n in 0..env.items.gives_count(item) {
+        let m = env.items.gives_at(item, n)
+        if m.slot == place && m.attr == attr { out.push(m.modifier) }
+    }
+}
+
+/// The colour of a team, as `TeamColor.rgb`.
+fn Game.bar_colour(g: Game, team: Option<u32>) -> Option<i32> {
+    let .Some(t) = team else { return .None }
+    let .Some(c) = g.engine else { return .None }
+    let .Some(n) = c.state.scores.teams[t.to_u64()].about.color else { return .None }
+    mctext.legacy_color_rgb(if n < 10 { '0' + n } else { 'a' + (n - 10) })
+}
+
+/// Players whose team or its colour changed look different, `ServerScoreboard.updatePlayerWaypoint` and
+/// `updateTeamWaypoints`: the second does it in every level, wherever the player is.
+fn Game.bar_teams(mut g: Game, mut b: Bars) {
+    let names: Vec<str> = []
+    // Taken out to be written to: what a pattern binds is a copy.
+    if std.mem.replace(mut g.engine, .None) is .Some(c) {
+        std.mem.swap(mut c.state.scores.moved, mut names)
+        g.engine = .Some(c)
+    }
+    for name in names {
+        for i in 0..g.players.len() {
+            if g.players[i].profile.name != name { continue }
+            let .Some(k) = b.crowd.seats.get_cloned(g.players[i].entity) else { continue }
+            let team = g.team_of_player(i)
+            let same = team.is_some() && team == b.crowd.all[k].team
+            b.crowd.all[k].team = team
+            b.crowd.all[k].team_color = g.bar_colour(team)
+            for d in 0..b.ways.len() { if same || d == b.crowd.all[k].dim.to_u64() { b.ways[d].remake(mut b.crowd, b.crowd.all[k].entity) } }
+        }
+    }
+}
+
+/// `/waypoint modify`: the waypoints of level `dim` forget them and take them on again, looking different.
+fn Game.change_bar_icon(mut g: Game, dim: u8, conn: u64, change: mcexec.WaypointChange) {
+    let .Some(i) = g.find(conn) else { return }
+    match change { .Style(s) => { g.players[i].bar_icon.style = s.clone() }, .Color(c) => { g.players[i].bar_icon.color = c } }
+    let .Some(b) = std.mem.replace(mut g.bars, .None) else { return }
+    let e = g.players[i].entity
+    if b.crowd.seats.get_cloned(e) is .Some(k) {
+        b.ways[dim.to_u64()].untrack(mut b.crowd, e)
+        b.crowd.all[k].icon = g.players[i].bar_icon.shown()
+        b.ways[dim.to_u64()].track(mut b.crowd, e)
+        g.deliver_bars(mut b)
+    }
+    g.bars = .Some(b)
+}
+
+/// `/waypoint list`: the players among those who transmit in a level; commands know of nobody else yet.
+fn Game.transmitters(g: Game, dim: u8, mut out: Vec<u64>) {
+    let .Some(b) = g.bars else { return }
+    if dim.to_u64() >= b.ways.len() { return }
+    let all: Vec<i32> = []
+    b.ways[dim.to_u64()].transmitters(mut all)
+    for e in all { if b.crowd.seats.get_cloned(e) is .Some(k) { if b.crowd.all[k].conn != 0 { out.push(b.crowd.all[k].conn) } } }
+}
+
+/// Remembers the entities of the last ones made that transmit: hardly any does, so nobody looks for them in each tick.
+fn EntityStore.note_beacons(mut s: EntityStore, from: u64) {
+    s.beacons.retain({ h => s.es.is_alive(h) })
+    for n in from..s.es.order.len() {
+        let h = s.es.order[n]
+        let .Some(i) = s.es.slot(h) else { continue }
+        if s.es.hot[i].type_id == mcentity.PLAYER_TYPE_ID || !mcentity.is_living(s.es, i) { continue }
+        if s.es.cold[i].living.attrs.get(mcentity.ATTR_WAYPOINT_TRANSMIT_RANGE) > 0.0 { s.beacons.push(h) }
+    }
+}

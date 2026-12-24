@@ -2,6 +2,7 @@
 import assert from 'assert/strict'
 import fs from 'fs'
 import path from 'path'
+import zlib from 'zlib'
 import { Server, freePort, sleep } from './server.mjs'
 import { join, reason, runTests, until_ } from './client.mjs'
 import { Rcon } from './rcon.mjs'
@@ -9,14 +10,14 @@ import { Rcon } from './rcon.mjs'
 const META = '{"pack":{"description":"a pack","min_format":129,"max_format":129}}'
 const pack = (dir, name, files) => {
   for (const [f, text] of Object.entries({ 'pack.mcmeta': META, ...files })) {
-    const p = path.join(dir, 'world/datapacks', name, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof text === 'string' ? text : JSON.stringify(text))
+    const p = path.join(dir, 'world/datapacks', name, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, typeof text === 'string' || Buffer.isBuffer(text) ? text : JSON.stringify(text))
   }
 }
-async function start (s, { keep = true, args = [], type = 'flat' } = {}) {
+async function start (s, { keep = true, args = [], type = 'flat', more = {} } = {}) {
   const port = await freePort(); const props = { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw' }
   if (keep) {
     s.port = await freePort()
-    fs.writeFileSync(path.join(s.dir, 'server.properties'), Object.entries({ 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': `minecraft\\:${type}`, 'server-port': s.port, ...props }).map(([k, v]) => `${k}=${v}\n`).join(''))
+    fs.writeFileSync(path.join(s.dir, 'server.properties'), Object.entries({ 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false', 'level-type': `minecraft\\:${type}`, 'server-port': s.port, ...props, ...more }).map(([k, v]) => `${k}=${v}\n`).join(''))
   }
   await s.start({ keep, props, args })
   const r = new Rcon(port); assert.equal((await r.ask(1, 3, 'pw')).id, 1); let n = 10
@@ -32,6 +33,28 @@ const FIRST = {
   'data/my/recipe/odd.json': { type: 'minecraft:crafting_shapeless', ingredients: ['minecraft:dirt'], result: { id: 'minecraft:diamond' } },
   'data/my/tags/block/soft.json': { values: ['minecraft:dirt'] },
   'data/my/loot_table/gift.json': { type: 'minecraft:gift', pools: [{ rolls: 1, entries: [{ type: 'minecraft:item', name: 'minecraft:apple' }] }] }
+}
+
+// NBT as a template needs it: numbers are ints, a list's parts are all of one kind.
+const u16 = n => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b }
+const i32 = n => { const b = Buffer.alloc(4); b.writeInt32BE(n); return b }
+const text = s => Buffer.concat([u16(Buffer.byteLength(s)), Buffer.from(s)])
+const kind = v => typeof v === 'number' ? 3 : typeof v === 'string' ? 8 : Array.isArray(v) ? 9 : 10
+const payload = v => typeof v === 'number' ? i32(v) : typeof v === 'string' ? text(v)
+  : Array.isArray(v) ? Buffer.concat([Buffer.from([v.length ? kind(v[0]) : 0]), i32(v.length), ...v.map(payload)])
+    : Buffer.concat([...Object.entries(v).map(([k, x]) => Buffer.concat([Buffer.from([kind(x)]), text(k), payload(x)])), Buffer.from([0])])
+const template = v => zlib.gzipSync(Buffer.concat([Buffer.from([10, 0, 0]), payload(v)]))
+// A diamond block in the corner of every chunk, 199 up (one below the start height, as a pool's first piece stands), with what was `grass` when the template was saved in 1.20.1.
+const TOWERS = {
+  'data/my/structure/tower.nbt': template({
+    DataVersion: 3465, size: [1, 2, 1], entities: [], palette: [{ Name: 'minecraft:diamond_block' }, { Name: 'minecraft:grass' }], blocks: [{ pos: [0, 0, 0], state: 0 }, { pos: [0, 1, 0], state: 1 }]
+  }),
+  'data/my/worldgen/template_pool/towers.json': { fallback: 'minecraft:empty', elements: [{ weight: 1, element: { element_type: 'minecraft:single_pool_element', location: 'my:tower', processors: { processors: [] }, projection: 'rigid' } }] },
+  'data/my/tags/worldgen/biome/anywhere.json': { values: ['#minecraft:is_overworld'] },
+  'data/my/worldgen/structure/tower.json': {
+    type: 'minecraft:jigsaw', biomes: '#my:anywhere', max_distance_from_center: 80, size: 1, spawn_overrides: {}, start_height: { absolute: 200 }, start_pool: 'my:towers', step: 'surface_structures', use_expansion_hack: false
+  },
+  'data/my/worldgen/structure_set/towers.json': { placement: { type: 'minecraft:random_spread', salt: 1, separation: 0, spacing: 1 }, structures: [{ structure: 'my:tower', weight: 1 }] }
 }
 
 const tests = {
@@ -81,6 +104,15 @@ const tests = {
     assert.match(await s.say('list'), /There are 0/); assert.equal((await s.stop()).code, 0)
   },
 
+  async features_too_far_from_their_chunk_are_refused () {
+    // One offset reaches 16 blocks at most, so that only two of them leave the chunk's neighbours.
+    const placed = (...far) => ({ feature: 'minecraft:flower_default', placement: [{ type: 'minecraft:in_square' }, ...far.map(x => ({ type: 'minecraft:offset', x, y: 0, z: 0 })), { type: 'minecraft:heightmap', heightmap: 'MOTION_BLOCKING' }, { type: 'minecraft:biome' }] })
+    const s = fresh('packs-far'); pack(s.dir, 'first', { 'data/minecraft/worldgen/placed_feature/flower_default.json': placed(16, { type: 'minecraft:uniform', min_inclusive: 0, max_inclusive: 1 }) })
+    await assert.rejects(start(s), /flower_default \(features\[\d+\]\[\d+\]\) has \[0, 32\]/)
+    const t = fresh('packs-near'); pack(t.dir, 'first', { 'data/minecraft/worldgen/placed_feature/flower_default.json': placed({ type: 'minecraft:uniform', min_inclusive: 0, max_inclusive: 16 }) })
+    await start(t); assert.equal((await t.stop()).code, 0)
+  },
+
   async a_start_with_a_broken_registry_is_refused () {
     const s = fresh('packs-refused'); pack(s.dir, 'first', { 'data/my/enchantment/bad.json': '{}' })
     await assert.rejects(start(s), /Failed to load datapacks, can't proceed with server load/)
@@ -108,12 +140,71 @@ const tests = {
     assert.match(await s.say('scoreboard players get far seen'), /\b2\b/); assert.equal((await s.stop()).code, 0)
   },
 
+  /** A pack's own advancement: given by command with its reward, asked for by a selector, kept over `/reload`, which knows new ones, and over a restart. */
+  async advancements_of_a_pack () {
+    // Roots must have a background, others may not.
+    const one = (title, more = {}) => ({ display: { title, description: 'x', icon: { id: 'minecraft:stone' }, ...(more.parent ? {} : { background: 'minecraft:gui/advancements/backgrounds/stone' }) }, criteria: { hand: { trigger: 'minecraft:impossible' } }, ...more })
+    const s = fresh('packs-advancements'); const files = { 'data/my/advancement/one.json': one('First', { rewards: { experience: 7, function: 'my:prize' } }), 'data/my/function/prize.mcfunction': 'scoreboard players add @s prize 1\n' }
+    pack(s.dir, 'first', files); await start(s); await s.say('scoreboard objectives add prize dummy')
+    const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b))
+    const has = async (id, yes = true) => assert.match(await s.say(`execute if entity @a[advancements={${id}=true}]`), yes ? /passed/ : /failed/, id)
+    await has('my:one', false); assert.match(await s.say('advancement grant Rita only my:one'), /Granted the advancement \[First\] to Rita/); await has('my:one')
+    await until_(async () => /\b1\b/.test(await s.say('scoreboard players get Rita prize')), 3000, 'the reward')
+    assert.match(await s.say('advancement grant Rita only my:one'), /already|Couldn't/); assert.match(await s.say('advancement grant Rita only my:two'), /Unknown|Can't find|HERE/)
+    pack(s.dir, 'first', { ...files, 'data/my/advancement/two.json': one('Second', { parent: 'my:one' }) }); await s.say('reload')
+    await until_(async () => /Granted/.test(await s.say('advancement grant Rita only my:two')), 5000, 'the new one'); await has('my:one'); await has('my:two')
+    assert.match(await s.say('scoreboard players get Rita prize'), /\b1\b/); b.close(); assert.equal((await s.stop()).code, 0)
+    await start(s); const c = await join(s.port, 'Rita'); await until_(async () => /passed/.test(await s.say('execute if entity @a')), 3000, 'Rita'); await has('my:one'); await has('my:two')
+    assert.match(await s.say('advancement revoke Rita everything'), /Revoked/); await has('my:one', false); c.close(); assert.equal((await s.stop()).code, 0)
+  },
+
+  /** Slot sources of a pack by name and by tag, and its predicates in item predicates of commands. */
+  async slot_sources_of_a_pack () {
+    const range = (slots, source = 'this') => ({ type: 'minecraft:slot_range', source, slots })
+    const s = fresh('packs-slots'); pack(s.dir, 'first', {
+      'data/my/slot_source/second.json': range('hotbar.1'), 'data/my/slot_source/third.json': range('hotbar.2'), 'data/my/slot_source/theirs.json': range('hotbar.1', 'container'), 'data/my/tags/slot_source/both.json': { values: ['my:second', 'my:third'] },
+      'data/my/tags/item/gems.json': { values: ['minecraft:diamond'] }
+    }); await start(s)
+    const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b)); await until_(async () => /passed/.test(await s.say('execute if entity @a')), 3000, 'Rita')
+    await s.say('item replace entity Rita hotbar.1 with diamond 5')
+    const count = async (source, what = '*') => await s.say(`execute as Rita if items entity Rita ${source} ${what}`)
+    // What fails under `execute as` says nothing.
+    // `this` is who runs the command, and the console is nobody.
+    assert.match(await s.say('execute if items entity Rita my:second *'), /failed/); assert.match(await s.say('execute if items entity Rita my:theirs *'), /passed.*5/)
+    assert.match(await count('hotbar.1'), /passed.*5/); assert.match(await count('my:second'), /passed.*5/); assert.equal(await count('my:third'), '')
+    assert.match(await count('my:second', '#my:gems'), /passed/); assert.equal(await count('my:second', 'stone'), '')
+    assert.match(await count('{type:"minecraft:group",terms:["my:third","my:second"]}'), /passed/); assert.match(await count('my:none'), /HERE/)
+    pack(s.dir, 'first', { 'data/my/slot_source/second.json': range('hotbar.2'), 'data/my/slot_source/third.json': range('hotbar.1') }); await s.say('reload')
+    await until_(async () => /passed.*5/.test(await count('my:third')), 5000, 'the new sources'); assert.equal(await count('my:second'), '')
+    b.close(); assert.equal((await s.stop()).code, 0)
+  },
+
   async a_pack_can_be_made () {
     const s = fresh('packs-made'); await start(s)
     assert.match(await s.say('datapack create mine "My pack"'), /Created/)
     assert.ok(fs.existsSync(path.join(s.dir, 'world/datapacks/mine/data'))); assert.equal(JSON.parse(fs.readFileSync(path.join(s.dir, 'world/datapacks/mine/pack.mcmeta'))).pack.description, 'My pack')
     assert.match(await s.say('datapack create mine "Again"'), /already/)
     assert.match(await s.say('datapack list available'), /mine/); assert.equal((await s.stop()).code, 0)
+  },
+
+  async structures_and_templates_of_packs_are_in_the_world () {
+    const s = fresh('packs-towers'); pack(s.dir, 'towers', TOWERS)
+    const at = async (x, y, z, block, there, on = s) => {
+      await on.say(`forceload add ${x} ${z}`); let said = ''
+      for (let n = 0; n < 200 && !/passed|failed/.test(said); n++) { said = await on.say(`execute if block ${x} ${y} ${z} minecraft:${block}`); if (/not loaded/.test(said)) await sleep(50) }
+      assert.match(said, there ? /passed/ : /failed/, `${block} at ${x} ${y} ${z}`)
+    }
+    const more = { 'level-type': 'minecraft\\:normal' }; await start(s, { more })
+    for (const [x, z] of [[0, 0], [16, 0], [-32, 48]]) { await at(x, 199, z, 'diamond_block', true); await at(x, 200, z, 'short_grass', true); await at(x + 1, 199, z, 'air', true) }
+    assert.equal((await s.stop()).code, 0)
+    // What is saved is read again, and new chunks have theirs.
+    await start(s, { more }); await at(0, 199, 0, 'diamond_block', true); await at(160, 199, 160, 'diamond_block', true); assert.equal((await s.stop()).code, 0)
+    // `generate-structures` is for new worlds: this one keeps what it was made with, and one made without has none.
+    const none = { ...more, 'generate-structures': 'false' }
+    await start(s, { more: none }); await at(160, 199, 160, 'diamond_block', true); await at(320, 199, 320, 'diamond_block', true)
+    assert.doesNotMatch(s.log, /ERROR/); assert.equal((await s.stop()).code, 0)
+    const bare = fresh('packs-no-towers'); pack(bare.dir, 'towers', TOWERS); await start(bare, { more: none }); await at(0, 199, 0, 'diamond_block', false, bare)
+    assert.doesNotMatch(bare.log, /ERROR/); assert.equal((await bare.stop()).code, 0)
   }
 }
 await runTests(tests)

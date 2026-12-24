@@ -1,0 +1,81 @@
+// `max-tick-time`: a tick that takes longer than that will not end, vanilla assumes (`ServerWatchdog`). It writes a crash
+// report and stops the server, if need be without waiting for the tick.
+namespace bmc
+
+/// How often it looks.
+const LOOK_MS: i64 = 100
+/// How long the tick may take to end after all and save the world, before the process ends without that.
+const LAST_CHANCE_MS: u64 = 10_000
+
+/// How late the tick is that was due at `due_ns`, if that is more than `max_ms`. Nothing is due at 0.
+fn overdue(due_ns: u64, now_ns: u64, max_ms: u64) -> Option<u64> {
+    if due_ns == 0 { return .None }
+    let late = now_ns.saturating_sub(due_ns)
+    if late > max_ms.saturating_mul(1_000_000) { .Some(late) } else { .None }
+}
+
+/// Seconds with two decimals, as `%.2f` writes them.
+fn seconds(ns: u64) -> str {
+    let hundredths = (ns + 5_000_000) / 10_000_000
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}${rest}"
+}
+
+/// Watches the tick thread until the server stops, and that saving the world after a trap comes to an end. `max_ms` 0: a tick
+/// may take as long as it likes.
+pub fn watch_ticks(w: Wires, max_ms: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    while !w.stopping() {
+        if max_ms > 0 && overdue(w.due_ns.load(std.sync.Ordering.Acquire), std.sys.Clock.now(), max_ms) is .Some(late) {
+            give_up(w, late)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    if w.crashed.load(std.sync.Ordering.Acquire) { last_chance(w) }
+}
+
+priv fn give_up(w: Wires, late: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    // Printed from here: the thread that prints the log may be stuck as well.
+    log_at("FATAL", "A single server tick took ${seconds(late)} seconds (should be max 0.05)")
+    log_at("FATAL", "Considering it to be crashed, server will forcibly shutdown.")
+    report_crash("Watching Server", "Watchdog (Watching Server): a tick took ${seconds(late)} seconds", "-- Thread Dump --\nDetails:\n\tThreads: ${threads_text()}")
+    w.crash()
+}
+
+/// Ends the process if the world is not saved in time: a thread that trapped may have locked what that needs.
+priv fn last_chance(w: Wires) needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let until = std.sys.Clock.now() + LAST_CHANCE_MS * 1_000_000
+    while std.sys.Clock.now() < until {
+        if w.world_closed.load(std.sync.Ordering.Acquire) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    log_at("FATAL", "The world was not saved within ${LAST_CHANCE_MS / 1000} seconds. As in the last save: ${left_text(w.left.load(std.sync.Ordering.Acquire))}.")
+    std.os.exit(1)
+}
+
+/// What the system knows of this process's threads: name, state, processor time in ticks of the clock, and where in the
+/// kernel each one waits.
+priv fn threads_text() -> str needs { std.sys.Fs } {
+    let out = ""
+    let all = std.sys.Fs.list("/proc/self/task") catch { std.sys.IoError { .. } => return "unknown" }
+    for t in all {
+        let stat: Option<str> = try std.sys.Fs.read_text("/proc/self/task/${t.name}/stat")
+        let .Some(line) = stat else { continue }
+        // The name stands in brackets and may hold anything.
+        let .Ok(end) = (try line.rfind(")")) else { continue }
+        let part = line[end + 1..].trim().split(" ")
+        if part.len() < 13 { continue }
+        let waits = std.sys.Fs.read_text("/proc/self/task/${t.name}/wchan") catch { _ => "?" }
+        out.push("\n\t\t${line[..end + 1]} state ${part[0]}, user ${part[11]}, system ${part[12]}, in ${waits}")
+    }
+    out
+}
+
+test "a tick is overdue only past the limit, and seconds have two decimals" {
+    assert overdue(0, 99_000_000_000, 1) is .None
+    assert overdue(5_000_000_000, 5_000_000_000 + 60_000_000_000, 60_000) is .None
+    assert overdue(5_000_000_000, 5_000_000_001 + 60_000_000_000, 60_000) is .Some(late) && late == 60_000_000_001
+    // Due in the future: the tick thread sleeps.
+    assert overdue(5_000_000_000, 4_000_000_000, 0) is .None
+    assert seconds(60_004_999_999) == "60.00" && seconds(60_005_000_000) == "60.01" && seconds(1_230_000_000) == "1.23" && seconds(50_000_000) == "0.05"
+}

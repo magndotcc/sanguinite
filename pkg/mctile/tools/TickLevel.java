@@ -70,9 +70,15 @@ class TickLevel extends ServerLevel {
             };
         }
         @Override public void execute(Runnable r) { }
+        @Override public net.minecraft.util.debug.ServerDebugSubscribers debugSubscribers() { return make(Nobody.class); }
         @Override public net.minecraft.network.PacketProcessor packetProcessor() { return new net.minecraft.network.PacketProcessor(Thread.currentThread()); }
         @Override public net.minecraft.commands.Commands getCommands() { return make(EditLevel.Runs.class); }
         @Override public net.minecraft.util.RandomSource getRandomSequence(Identifier key) { return new LegacyRandomSource(42); }
+    }
+
+    static final class Nobody extends net.minecraft.util.debug.ServerDebugSubscribers {
+        private Nobody() { super(null); }
+        @Override public boolean hasAnySubscriberFor(net.minecraft.util.debug.DebugSubscription<?> s) { return false; }
     }
 
     static final class Light extends ThreadedLevelLightEngine {
@@ -115,6 +121,9 @@ class TickLevel extends ServerLevel {
     PalettedContainerFactory containers;
     Difficulty difficulty;
     int nextId;
+
+    /** Whether neighbours, comparators and scheduled ticks work as in a running level. */
+    boolean whole;
 
     /** Loot tables made up for a fixture, instead of vanilla's. */
     static java.util.function.Function<String, net.minecraft.world.level.storage.loot.LootTable> tables;
@@ -159,12 +168,17 @@ class TickLevel extends ServerLevel {
     void place(BlockPos pos, BlockState state) { getChunk(pos.getX() >> 4, pos.getZ() >> 4).setBlockState(pos, state, 2 | 16 | 256 | 512); }
 
     @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int limit) {
+        if (whole) return super.setBlock(pos, state, flags, limit);
         if (getBlockState(pos) == state) return false;
         log("b " + at(pos) + " " + Block.getId(state) + " " + flags);
         place(pos, state);
         return true;
     }
-    @Override public LevelChunk getChunk(int x, int z) { return chunks.computeIfAbsent(ChunkPos.pack(x, z), k -> new Chunk(this, new ChunkPos(x, z))); }
+    @Override public LevelChunk getChunk(int x, int z) { return chunks.computeIfAbsent(ChunkPos.pack(x, z), k -> {
+        Chunk c = new Chunk(this, new ChunkPos(x, z));
+        if (whole) c.registerTickContainerInLevel(this);
+        return c;
+    }); }
     @Override public ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean load) { return getChunk(x, z); }
     @Override public boolean hasChunk(int x, int z) { return true; }
     @Override public boolean isLoaded(BlockPos p) { return true; }
@@ -191,11 +205,11 @@ class TickLevel extends ServerLevel {
     @Override public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return BORDER; }
 
     @Override public void blockEntityChanged(BlockPos pos) { changed.add(pos.immutable()); }
-    @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) { }
+    @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) { if (whole) super.updateNeighbourForOutputSignal(pos, block); }
     @Override public void sendBlockUpdated(BlockPos pos, BlockState old, BlockState current, int flags) { log("s " + at(pos)); }
-    @Override public void updateNeighborsAt(BlockPos pos, Block block) { log("u " + at(pos) + " " + BuiltInRegistries.BLOCK.getId(block)); }
-    @Override public void updateNeighborsAt(BlockPos pos, Block block, net.minecraft.world.level.redstone.Orientation way) { updateNeighborsAt(pos, block); }
-    @Override public void scheduleTick(BlockPos pos, Block block, int delay) { log("t " + at(pos) + " " + BuiltInRegistries.BLOCK.getId(block) + " " + delay); }
+    @Override public void updateNeighborsAt(BlockPos pos, Block block) { if (whole) super.updateNeighborsAt(pos, block); else log("u " + at(pos) + " " + BuiltInRegistries.BLOCK.getId(block)); }
+    @Override public void updateNeighborsAt(BlockPos pos, Block block, net.minecraft.world.level.redstone.Orientation way) { if (whole) super.updateNeighborsAt(pos, block, way); else updateNeighborsAt(pos, block); }
+    @Override public void scheduleTick(BlockPos pos, Block block, int delay) { if (whole) super.scheduleTick(pos, block, delay); else log("t " + at(pos) + " " + BuiltInRegistries.BLOCK.getId(block) + " " + delay); }
     @Override public void blockEvent(BlockPos pos, Block block, int a, int b) { log("v " + at(pos) + " " + BuiltInRegistries.BLOCK.getId(block) + " " + a + " " + b); }
     @Override public void levelEvent(Entity from, int type, BlockPos pos, int data) { log("l " + type + " " + at(pos) + " " + data); }
     @Override public void globalLevelEvent(int type, BlockPos pos, int data) { log("l " + type + " " + at(pos) + " " + data); }
@@ -241,6 +255,30 @@ class TickLevel extends ServerLevel {
             if (t != null && !e.isRemoved() && e.getBoundingBox().intersects(bb) && selector.test(t)) out.add(t);
         }
         return out;
+    }
+
+    /** From now on as in a running level: `tickWhole`. */
+    void wake() {
+        whole = true;
+        put(Level.class, this, "neighborUpdater", new net.minecraft.world.level.redstone.CollectingNeighborUpdater(this, 1000000));
+        put(ServerLevel.class, this, "blockTicks", new net.minecraft.world.ticks.LevelTicks<Block>(p -> true));
+        put(ServerLevel.class, this, "fluidTicks", new net.minecraft.world.ticks.LevelTicks<net.minecraft.world.level.material.Fluid>(p -> true));
+    }
+
+    /** The parts of `ServerLevel.tick` that hoppers depend on, in its order: scheduled ticks, entities, block entities. */
+    void tickWhole() {
+        time++;
+        getBlockTicks().tick(time, 65536, (pos, type) -> {
+            BlockState state = getBlockState(pos);
+            if (state.is(type)) state.tick(this, pos, getRandom());
+        });
+        for (Entity e : List.copyOf(entities)) if (!e.isRemoved()) {
+            e.setOldPosAndRot();
+            e.tickCount++;
+            e.tick();
+        }
+        entities.removeIf(Entity::isRemoved);
+        tickBlockEntities();
     }
 
     /** One game tick of the block entities. */

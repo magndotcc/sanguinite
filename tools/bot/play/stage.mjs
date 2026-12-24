@@ -35,8 +35,10 @@ export class Stage {
     return text
   }
 
-  async join (name = 'P' + crypto.randomBytes(4).toString('hex')) {
+  /// `packAnswer`: what they say to the server's resource pack, 1 (no) unless told otherwise.
+  async join (name = 'P' + crypto.randomBytes(4).toString('hex'), { packAnswer } = {}) {
     const p = new Player({ host: '127.0.0.1', port: this.server.port, name })
+    p.packAnswer = packAnswer
     if (this.opts.deaf) {
       const hear = p._hear.bind(p), handle = p._handle.bind(p)
       p._hear = (kind, r, payload) => { if (!this.opts.deaf.includes(kind)) hear(kind, r, payload) }

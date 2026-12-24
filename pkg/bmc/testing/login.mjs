@@ -91,8 +91,9 @@ const tests = {
     assert.equal((await status(s.port)).version.protocol, 779)
     assert.equal((await status(s.port, '::1')).version.protocol, 779)
     const a = await join(s.port, 'Four'); const b = await join(s.port, 'Six', { host: '::1' })
+    await until_(() => /Four\[\/127\.0\.0\.1:\d+\] logged in/.test(s.log) && /Six\[\/\[0:0:0:0:0:0:0:1\]:\d+\] logged in/.test(s.log), 2000)
     a.close(); b.close()
-    await until_(() => /Four \(127\.0\.0\.1\) lost/.test(s.log) && /Six \(0:0:0:0:0:0:0:1\) lost/.test(s.log), 2000)
+    await until_(() => /Four lost connection: Disconnected/.test(s.log) && /Six lost connection: Disconnected/.test(s.log), 2000)
     return s
   },
   async wrong_protocol () {

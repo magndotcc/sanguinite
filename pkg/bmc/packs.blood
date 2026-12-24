@@ -8,10 +8,10 @@ pub struct PackState {
     pub world: Option<mcpack.Registries>
     pub generation: mcload.Generation
     pub trades: mcitem.TradeBook
-    pub advancements: mcadv.Advancements
-    pub criteria: mcadv.Rules
     /// The tags of what is no registry of the data set, by names such as `minecraft:recipe#a:b`.
     pub tags: Map<str, Vec<str>>
+    /// The packs' slot sources by name. A running server has no texts of the data set any more, and vanilla has none of these.
+    pub sources: Map<str, mcnbt.Tag>
     pub places: mcload.Places
     /// `function-permission-level`.
     pub level: u8
@@ -66,28 +66,11 @@ fn load_packs(s: ServerSettings, mut level: mcanvil.LevelData, fresh: bool) -> m
 }
 
 /// The generator's files with those the packs bring laid over.
-fn lay_over(mut pack: mcgen.PackFiles, g: mcload.Generation, world: Option<mcpack.Registries>) {
+fn lay_over(mut pack: mcgen.PackFiles, g: mcload.Generation, world: Option<mcpack.Registries>, mut lines: Vec<mcanvil.LogLine>) {
     // The packs' own biomes have numbers after vanilla's; without any the generator knows them.
     if !g.files.is_empty() && world is .Some(w) { pack.biomes = biome_names(w) }
     for f in g.files { pack.add(f.registry, f.id, f.json.clone()) }
-    for t in g.templates {
-        // One that is damaged is only missed when a feature asks for it, as in vanilla.
-        let whole: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(t.bytes, MOST_TEMPLATE)
-        if move whole is .Ok(b) { pack.templates.insert(t.id.clone(), b) }
-    }
-}
-
-/// The structure templates of packs, unpacked and brought to this version. One that is damaged is only missed.
-fn pack_templates(g: mcload.Generation, mut lines: Vec<mcanvil.LogLine>) -> Vec<mcstruct.PackTemplate> {
-    let out: Vec<mcstruct.PackTemplate> = []
-    for t in g.templates {
-        let whole: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(t.bytes, MOST_TEMPLATE)
-        let .Ok(bytes) = whole else { continue }
-        let root = mcnbt.read_named(bytes, MOST_TEMPLATE) catch { _ => continue }
-        let .Compound(nbt) = root.tag else { continue }
-        if mcfix.upgrade_structure_nbt(nbt, nbt.get_int("DataVersion") ?? 500, mut lines) is .Some(new) { out.push(mcstruct.PackTemplate { id: t.id.clone(), nbt: new }) }
-    }
-    out
+    lay_templates(mut pack, g.templates, mut lines)
 }
 
 priv fn biome_names(w: mcpack.Registries) -> Vec<str> {
@@ -97,9 +80,6 @@ priv fn biome_names(w: mcpack.Registries) -> Vec<str> {
     for id in r.ids { out.push(id.text()) }
     out
 }
-
-/// The most a structure template may take as NBT.
-const MOST_TEMPLATE: u64 = 1 << 28
 
 /// What the files of packs say now.
 pub struct PacksFound {
@@ -127,6 +107,44 @@ priv fn described(repo: mcpack.Repository) -> Vec<mcexec.PackInfo> {
         out.push(mcexec.PackInfo { id: f.id.clone(), title, description: f.meta.description.clone(), source, features: mcanvil.feature_ids(f.meta.features), fixed: false, top: f.source != .BuiltIn })
     }
     out
+}
+
+/// The members of a tag of what packs define in files, such as loot tables and slot sources.
+fn Game.pack_tag(g: Game, registry: str, tag: str) -> Option<Vec<str>> {
+    let .Some(p) = held_in(g.packs) else { return .None }
+    let name = if tag.contains(":") { tag.clone() } else { "minecraft:${tag}" }
+    let key = "${registry}#${name}"
+    match p.tags.get_view(key) { .Some(members) => .Some(members.to_owned()), .None => .None }
+}
+
+/// What names and tags in item predicates of commands stand for.
+fn Game.names_of_packs(g: Game) -> mcitem.RuleNames {
+    let names = mcitem.RuleNames.with(g.registries)
+    let .Some(p) = held_in(g.packs) else { return names }
+    for key in p.tags.keys() {
+        let parts = key.split("#")
+        if parts.len() == 2 && p.tags.get_view(key) is .Some(members) { names.set_tag(parts[0], parts[1], members.view_of()) }
+    }
+    names
+}
+
+/// The slot sources of a data set that still has its texts, as commands take what is written out in them.
+fn slot_sources(d: mcdata.Dataset) -> Map<str, mcnbt.Tag> {
+    let out: Map<str, mcnbt.Tag> = Map.new()
+    for i in 0..mcdata.files_count(d, SLOT_SOURCE) {
+        let .Ok(file) = mcpack.parse_json(std.bytes.of_str(mcdata.file_json(d, SLOT_SOURCE, i)).view_of()) else { continue }
+        out.insert(mcdata.file_name(d, SLOT_SOURCE, i).to_owned(), mctext.tag_to_mcnbt(mctext.json_to_tag(file)))
+    }
+    out
+}
+
+const SLOT_SOURCE: str = "minecraft:slot_source"
+
+/// One of them, by its full name.
+fn Game.slot_source_of(g: Game, id: str) -> Option<mcnbt.Tag> {
+    let .Some(p) = held_in(g.packs) else { return .None }
+    let .Some(t) = p.sources.get_view(id) else { return .None }
+    .Some(t.to_owned())
 }
 
 /// Makes a pack's folder, `DataPackCommand.createPack`.
@@ -212,11 +230,15 @@ priv fn from_tags(d: mcdata.Dataset, rules: mcitem.ItemRules) -> (mcblock.Blocks
 /// Puts what a reload loaded in the place of what was there, `MinecraftServer.reloadResources` and
 /// `PlayerList.reloadResources`. What is wrong with it if it cannot be used; then nothing has changed.
 priv fn Game.take_loaded(mut g: Game, w: Wires, move l: mcload.Loaded) -> Option<str> needs { std.sys.Clock } {
+    let sources = slot_sources(l.data)
     let old = g.visit(OVERWORLD)
-    let mcload.Loaded { data, packs, features, world, generation, items, rules, loot, trades, effects, fuels, advancements, criteria, tags, programs } = move l
+    let mcload.Loaded { data, packs, features, world, generation, items, rules, loot, trades, effects, fuels, advancements, criteria, tags, programs, .. } = move l
     // What is made from the tags, first: it may not work out.
     let made: Result<(mcblock.Blocks, KnownIds), SetupFailed> = try from_tags(data, rules)
     let (blocks, ids) = match move made { .Ok(m) => m, .Err(e) => { let _ = g.visit(old); return .Some(e.message.clone()) } }
+    // What everybody has reached so far, by names: the numbers are others afterwards.
+    let reached: Vec<Vec<mcanvil.JsonMember>> = []
+    for i in 0..g.players.len() { reached.push(g.advancement_members(i)) }
     // Events of open menus and what they hold are numbers of recipes in the old table.
     for i in 0..g.players.len() { g.send_menu(i) }
     let moved = mcitem.RecipeMove.new(g.item_rules.recipes, rules.recipes)
@@ -230,12 +252,14 @@ priv fn Game.take_loaded(mut g: Game, w: Wires, move l: mcload.Loaded) -> Option
     let again: Result<(), SetupFailed> = try tool_up(mut g.level, data, ItemTables { rules: rules.for_blocks(), loot, fuel: fuels })
     g.data = data
     g.nature.gear = mcentity.ItemTable.new(g.data)
-    mcdata.pack_texts(mut g.data)
+    g.maps.hiding = hiding_items(g.data)
     g.item_rules = rules
     g.effects = effects
     g.registries = items
     g.ids = ids
     g.nature.uses = mcuse.Tables.load(g.data)
+    // Everything that is read from JSON is read.
+    mcdata.pack_texts(mut g.data)
     let _ = g.visit(old)
     if move std.mem.replace(mut g.engine, .None) is .Some(c) {
         let engine = move c
@@ -247,8 +271,9 @@ priv fn Game.take_loaded(mut g: Game, w: Wires, move l: mcload.Loaded) -> Option
     if move std.mem.replace(mut g.packs, .None) is .Some(p) {
         let state = move p
         let PackState { places, level, threshold, bug_link, seen, fresh, .. } = move state
-        g.packs = .Some(PackState { packs, features, world, generation, trades, advancements, criteria, tags, places, level, threshold, bug_link, seen, fresh })
+        g.packs = .Some(PackState { packs, features, world, generation, trades, tags, sources, places, level, threshold, bug_link, seen, fresh })
     }
+    g.take_goals(w, Goals.of(advancements, criteria), reached)
     g.save_people(w)
     let body = tags_payload(g.data) catch { SetupFailed { .. } => std.bytes.Bytes.new() }
     for i in 0..g.players.len() {

@@ -15,7 +15,7 @@ cp "$here"/../../mcentity/fixtures/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,R
 # Our chunk source extends theirs, whose constructor is private.
 sed -i 's/private FakeChunkSource()/protected FakeChunkSource()/' "$ws/src/FakeLevel.java"
 # Loot is ours too, which every table gives the same.
-sed -i 's/new net.minecraft.server.ReloadableServerRegistries.Holder(LEVEL.access)/UseLevel.LOOT/' "$ws/src/RigLevel.java"
+sed -i 's/@Override \(public net.minecraft.server.ReloadableServerRegistries.Holder \)reloadableRegistries() {/@Override \1reloadableRegistries() { return UseLevel.LOOT; }\n        \1theirLoot() {/' "$ws/src/RigLevel.java"
 # Spawn protection is the host's: nothing is protected here.
 sed -i '0,/@Override public .*reloadableRegistries/s//@Override public boolean isUnderSpawnProtection(net.minecraft.server.level.ServerLevel l, net.minecraft.core.BlockPos p, net.minecraft.world.entity.player.Player q) { return false; }\n        &/' "$ws/src/RigLevel.java"
 grep -q isUnderSpawnProtection "$ws/src/RigLevel.java" || { echo "RigLevel.java has no place for isUnderSpawnProtection"; exit 1; }

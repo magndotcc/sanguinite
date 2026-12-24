@@ -13,7 +13,7 @@ exec 8> "$HOME/.cache/bmc-ws/mcentity-rig.lock"; flock 8
 export RIG_DATA=1
 export BMC_JAVA_TIMEOUT=${LIMIT:-300}
 if [ ! -e "$cls/built" ] || [ -n "$(find "$here" -maxdepth 1 -name '*.java' -newer "$cls/built")" ]; then
-"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$here"/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,Rig,Kinds,Offsets,Modifiers,Voices,Tables,Seats,Harm,Synced}.java 2>&1 | grep -v "^Note:" || true
+"$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$here"/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,Rig,Kinds,Offsets,Modifiers,Voices,Tables,Seats,Harm,Synced,Douse,Instances}.java 2>&1 | grep -v "^Note:" || true
 printf 'Premain-Class: mcentityfixtures.SeedAgent\n' > "$cls/m.txt"
 "$java" -Xmx256m -m jdk.jartool/sun.tools.jar.Main cfm "$agent" "$cls/m.txt" -C "$cls" mcentityfixtures/SeedAgent.class
 [ ! -e "$cls/mcentityfixtures/Rig.class" ] || touch "$cls/built"
@@ -27,6 +27,8 @@ run() { "$java" -Xmx1g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xlog:disable --
 [ -z "${VOICES:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Voices "$out/.."; exit; }
 [ -z "${SYNCED:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Synced "${SYNCED}"; exit; }
 [ -z "${TABLES:-}" ] || { run -cp "$cls:$cp" mcentityfixtures.Tables "$out/.."; exit; }
+[ -z "${INSTANCES:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Instances "$out/.."; exit; }
+[ -z "${DOUSE:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Douse "$out/.."; exit; }
 [ -z "${HARM:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Harm "$out/.."; exit; }
 [ -z "${SEATS:-}" ] || { run -javaagent:"$agent" -cp "$cls:$cp" mcentityfixtures.Seats "$out/.."; exit; }
 [ -z "${MODIFIERS:-}" ] || { run -cp "$cls:$cp" mcentityfixtures.Modifiers "$out/.."; exit; }

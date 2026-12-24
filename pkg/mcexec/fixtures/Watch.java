@@ -103,7 +103,12 @@ public final class Watch {
 
     static long next;
     /** `RandomSource.create()`. */
-    public static RandomSource random() { return new LegacyRandomSource(next++); }
+    public static RandomSource random() {
+        // For tools/bot/replay, which gives the running server the same numbers.
+        if (LIVE && open()) out.println("randseed\t= " + next);
+        return new LegacyRandomSource(next++);
+    }
+    static final boolean LIVE = "1".equals(System.getenv("LIVE"));
 
     static boolean open() { return on && depth == 0 && summoning == null; }
 

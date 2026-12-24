@@ -28,7 +28,7 @@ export class Server {
   constructor (name) { this.dir = path.join(BASE, name); this.log = '' }
 
   /** props: server.properties lines, without them a flat world with nothing on it; files: other files; args: command line. */
-  async start ({ props = {}, files = {}, args = [], keep = false } = {}) {
+  async start ({ props = {}, files = {}, args = [], env = {}, keep = false } = {}) {
     if (!keep) fs.rmSync(this.dir, { recursive: true, force: true })
     fs.mkdirSync(this.dir, { recursive: true })
     // A folder used again keeps its settings, the port too.
@@ -40,7 +40,7 @@ export class Server {
     for (const [k, v] of Object.entries(files)) fs.writeFileSync(path.join(this.dir, k), v)
     this.log = ''; this.code = undefined; this.signal = undefined
     this.startedAt = performance.now()
-    this.proc = spawn(process.env.BMC_BIN || path.join(ROOT, 'build/bmc'), args, { cwd: this.dir, env: { ...process.env, BMC_DATA: path.join(ROOT, 'build/bmc.dat') } })
+    this.proc = spawn(process.env.BMC_BIN || path.join(ROOT, 'build/bmc'), args, { cwd: this.dir, env: { ...process.env, ...env, BMC_DATA: path.join(ROOT, 'build/bmc.dat') } })
     this.exited = new Promise(resolve => this.proc.on('exit', (code, signal) => { this.code = code; this.signal = signal; resolve({ code, signal }) }))
     const kill = () => this.proc.kill('SIGKILL')
     process.on('exit', kill)

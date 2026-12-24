@@ -63,13 +63,24 @@ const tests = {
     // The first chunks go out a tick or more after the join. Vanilla's 20-tick time sync runs before
     // them in a tick, so one such packet (it has no clocks) may stand between the two.
     const sync = b.packets.filter(p => p.name === 'set_time')[1]
-    if (got[23] === 'set_time' && sync.decoded.clocks.length === 0) got.splice(23, 1)
+    if (got[25] === 'set_time' && sync.decoded.clocks.length === 0) got.splice(25, 1)
+    // Their first tick as an entity unlocks the crafting table's recipe. It waits for their chunk, so it may come before
+    // the first batch or after it, but always as these two in a row.
+    const first = got.indexOf('chunk_batch_start'); const early = first < 0 ? [] : got.splice(25, first - 25)
+    assert.ok(early.length === 0 || JSON.stringify(early) === '["recipe_book_add","update_advancements"]', 'before the chunks: ' + early)
+    await until(() => names(b).includes('update_advancements'), 3000, 'the advancements')
     // PlayerList.placeNewPlayer, line by line, for a player who is alone.
-    assert.deepEqual(got.slice(0, 24), [
+    assert.deepEqual(got.slice(0, 26), [
       'login', 'change_difficulty', 'player_abilities', 'set_held_slot', 'update_recipes', 'entity_event', 'commands', 'recipe_book_settings', 'recipe_book_add',
       'player_position', 'server_data', 'player_info_update', 'player_info_update',
       'initialize_border', 'set_time', 'set_default_spawn_position', 'game_event', 'ticking_state', 'ticking_step',
-      'set_chunk_cache_center', 'container_set_content', 'set_health', 'set_experience', 'chunk_batch_start'])
+      'set_chunk_cache_center', 'post_effects', 'container_set_content',
+      // The order is from vanilla's code. `PlayerList.placeNewPlayer` ends with the effects, `sendPostEffects` and
+      // `initInventoryMenu`. In the tick after it `MinecraftServer.tickChildren` ticks first the levels, where
+      // `ChunkMap.tick` has `ServerEntity.sendDirtyEntityData` send players their own changed data (a new one's health is
+      // no longer the default), then the connections, where `ServerPlayer.doTick` sends health and experience, and
+      // last sends chunks.
+      'set_entity_data', 'set_health', 'set_experience', 'chunk_batch_start'])
     b.close()
   },
   async every_chunk_of_the_view (s) {

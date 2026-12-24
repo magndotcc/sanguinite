@@ -15,7 +15,9 @@ KEYS |= dict(esc=1, backspace=14, tab=15, enter=28, ctrl=29, shift=42, alt=56, s
 SHIFTED = dict(zip('!@#$%^&*()_+{}:"~|<>?', "1234567890-=[];'`\\,./"))
 BUTTONS = dict(left=0x110, right=0x111, middle=0x112)
 KEYMAP = b"""xkb_keymap { xkb_keycodes { include "evdev+aliases(qwerty)" }; xkb_types { include "complete" };
-xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)" }; };\0"""
+xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)"
+key <FK09> { type = "ONE_LEVEL", symbols[Group1] = [ eacute ] }; key <FK10> { type = "ONE_LEVEL", symbols[Group1] = [ U1F600 ] }; }; };\0"""
+KEYS |= {"\u00e9": 67, "\U0001f600": 68}  # e acute and a grinning face, in the places of F9 and F10
 
 
 class Display:

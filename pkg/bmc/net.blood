@@ -125,10 +125,11 @@ pub fn Net.new(move ctx: Ctx, move poll: std.sys.Poller, listener: i32, move rem
 }
 
 /// Serves until the command `stop`, SIGINT or SIGTERM, then disconnects everybody.
-pub fn Net.run(mut n: Net, w: Wires, signals: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+pub fn Net.run(mut n: Net, w: Wires, mut m: Manage, signals: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
     n.watch_door()?
     let readable = std.sys.Interest.of(.Readable)
     n.remote.watch(mut n.poll)?
+    m.watch(mut n.poll)?
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut n.poll, fd, std.sys.Token { raw: TOKEN_SIGNAL }, readable)?
     }
@@ -139,16 +140,20 @@ pub fn Net.run(mut n: Net, w: Wires, signals: std.sys.SignalWatcher) needs { std
     }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     n.tell_time()
-    while !n.stopping { n.turn(w, signals, mut ready)? }
-    n.shut_down(w, signals, mut ready)?
+    while !n.stopping { n.turn(w, mut m, signals, mut ready)? }
+    n.shut_down(w, mut m, signals, mut ready)?
 }
 
 /// Serves the server list until `loaded` is set. Signals, the console, RCON and queries wait for `Net.run`.
 pub fn Net.serve_door(mut n: Net, w: Wires, loaded: std.sync.Atomic<bool>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
     n.watch_door()?
+    // It opens with the world.
+    let m = Manage.shut()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
     n.tell_time()
-    while !loaded.load(std.sync.Ordering.Acquire) { n.pass(w, mut ready)? }
+    let went: Result<(), std.sys.IoError> = try { while !loaded.load(std.sync.Ordering.Acquire) { n.pass(w, mut m, mut ready)? } }
+    m.forget()
+    went?
 }
 
 /// Waits for connections, from the first call on.
@@ -172,16 +177,16 @@ priv fn Net.tell_time(mut n: Net) needs { std.sys.Clock } {
 }
 
 /// `pass`, then the signals: one stops the server.
-priv fn Net.turn(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
-    n.pass(w, mut ready)?
+priv fn Net.turn(mut n: Net, w: Wires, mut m: Manage, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    n.pass(w, mut m, mut ready)?
     if !n.signalled { return }
     n.signalled = false
     if std.sys.Signals.try_recv(signals)? is .Some(_) { n.stopping = true }
 }
 
 /// Wait, read, take the other threads' messages, then flush what changed.
-priv fn Net.pass(mut n: Net, w: Wires, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
-    std.sys.Poll.wait(mut n.poll, mut ready, n.patience())?
+priv fn Net.pass(mut n: Net, w: Wires, mut m: Manage, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+    std.sys.Poll.wait(mut n.poll, mut ready, n.patience(m))?
     n.tell_time()
     n.count_room(w)
     for i in 0..ready.len() {
@@ -193,20 +198,21 @@ priv fn Net.pass(mut n: Net, w: Wires, mut ready: Vec<std.sys.PollEvent>) needs 
             TOKEN_SIGNAL => n.signalled = true,
             TOKEN_RCON => n.remote.accept(w, mut n.poll),
             TOKEN_QUERY => n.answer_queries(),
-            id => if id >= FIRST_RCON { n.on_rcon(w, id, e) } else { n.on_ready(w, id, e) },
+            TOKEN_MANAGE => m.accept(w, mut n.poll, n.ctx.now_ms),
+            id => if id >= FIRST_MANAGER { n.on_manager(w, mut m, id, e) } else if id >= FIRST_RCON { n.on_rcon(w, id, e) } else { n.on_ready(w, id, e) },
         }
     }
-    n.take_commands(w)
-    n.take_answers(w)
+    n.take_commands(w, mut m)
+    n.take_answers(w, mut m)
     if n.any_stalled && n.ctx.play_room > 0 { n.resume_stalled(w) }
-    if n.ctx.now_ms >= n.sweep_ms { n.sweep(w) }
+    if n.ctx.now_ms >= n.sweep_ms { n.sweep(w, mut m) }
     n.settle_all(w)
 }
 
 /// How long the next wait may last: forever with nobody connected.
-priv fn Net.patience(n: Net) -> Option<u64> {
+priv fn Net.patience(n: Net, m: Manage) -> Option<u64> {
     if n.any_stalled || n.late_events.len() > 0 { return .Some(RETRY_MS * 1_000_000) }
-    if n.conns.is_empty() && n.relisten_ms == 0 { return .None }
+    if n.conns.is_empty() && n.relisten_ms == 0 && !m.is_busy() { return .None }
     .Some(SWEEP_MS * 1_000_000)
 }
 
@@ -240,7 +246,7 @@ priv fn Net.tell_tick(mut n: Net, w: Wires, move ev: NetEvent) {
 priv fn Net.accept_some(mut n: Net) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     for _ in 0..ACCEPTS_PER_PASS {
         match sock_accept(n.listener) {
-            .Client { raw, ip } => n.admit(raw, ip),
+            .Client { raw, ip, port } => n.admit(raw, ip, port),
             .Nobody => return,
             .Refused => {
                 // Out of descriptors: the listener would report ready without end.
@@ -252,7 +258,7 @@ priv fn Net.accept_some(mut n: Net) needs { std.sys.Net, std.sys.Poll, std.os.Li
     }
 }
 
-priv fn Net.admit(mut n: Net, raw: i32, ip: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn Net.admit(mut n: Net, raw: i32, ip: str, port: u16) needs { std.sys.Net, std.sys.Poll } {
     // Full of connections that say nothing, the server still lets players in: the oldest that never logged in makes room.
     if n.conns.len() >= MAX_CONNECTIONS { n.drop_idler() }
     let held = n.per_ip.get_cloned_str(ip) ?? 0
@@ -264,7 +270,9 @@ priv fn Net.admit(mut n: Net, raw: i32, ip: str) needs { std.sys.Net, std.sys.Po
     let id = n.next_id
     n.next_id += 1
     n.index.insert(id, n.conns.len())
-    n.conns.push(Conn.new(id, raw, ip, n.ctx.now_ms))
+    let c = Conn.new(id, raw, ip, n.ctx.now_ms)
+    c.port = port
+    n.conns.push(c)
     n.touch(n.conns.len() - 1)
 }
 
@@ -343,6 +351,11 @@ priv fn Net.on_rcon(mut n: Net, w: Wires, id: u64, e: std.sys.PollEvent) needs {
     for ev in move asked { n.tell_tick(w, ev) }
 }
 
+priv fn Net.on_manager(mut n: Net, w: Wires, mut m: Manage, id: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked = m.on_ready(w, mut n.poll, id, mut n.rx, e, n.ctx.now_ms)
+    if move asked is .Some(ev) { n.tell_tick(w, ev) }
+}
+
 priv fn Net.answer_queries(mut n: Net) needs { std.sys.Net } {
     let names: Vec<str> = []
     for p in n.ctx.online { names.push(p.name.clone()) }
@@ -350,7 +363,7 @@ priv fn Net.answer_queries(mut n: Net) needs { std.sys.Net } {
 }
 
 /// Acts on what connection `i` asked for.
-priv fn Net.take_events(mut n: Net, w: Wires, i: u64) needs { mccrypt.AesNative } {
+priv fn Net.take_events(mut n: Net, w: Wires, i: u64) needs { mccrypt.AesNative, std.sys.Clock } {
     if n.ctx.events.is_empty() { return }
     // Taken from the end, so that both lists keep their room for the next read.
     std.mem.swap(mut n.ctx.events, mut n.asked)
@@ -358,6 +371,7 @@ priv fn Net.take_events(mut n: Net, w: Wires, i: u64) needs { mccrypt.AesNative 
     while (try n.asked.pop()).ok() is .Some(ev) {
         match move ev {
             .Packet(p) => n.tell_tick(w, .Packet(p)),
+            .Log(line) => w.log(line),
             .Joined(info) => n.tell_tick(w, .Joined(info)),
             .Auth(job) => {
                 n.lookups.push(Lookup { from: n.conns[i].ip.clone(), job })
@@ -408,7 +422,7 @@ priv fn Net.leave(mut n: Net, w: Wires, id: u64) {
     n.tell_tick(w, .Left { conn: id, reason })
 }
 
-priv fn Net.take_commands(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mccrypt.AesNative } {
+priv fn Net.take_commands(mut n: Net, w: Wires, mut m: Manage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mccrypt.AesNative } {
     for _ in 0..COMMAND_QUEUE {
         let .Ok(boxed) = w.commands.try_recv() else { return }
         let cmd = boxed.take()
@@ -442,6 +456,18 @@ priv fn Net.take_commands(mut n: Net, w: Wires) needs { std.sys.Net, std.sys.Pol
                 n.ctx.ready = true
             },
             .Stop => n.stopping = true,
+            .Managed { client, notices, text, close } => {
+                let asked = m.take_reply(w, mut n.poll, client, notices, text, close, n.ctx.now_ms)
+                if move asked is .Some(ev) { n.tell_tick(w, ev) }
+            },
+            .Settings { max_players, motd, hide_online_players, enable_status, accepts_transfers } => {
+                n.ctx.host.max_players = max_players
+                n.ctx.host.motd = motd
+                n.ctx.host.hide_online_players = hide_online_players
+                n.ctx.host.enable_status = enable_status
+                n.ctx.host.accepts_transfers = accepts_transfers
+                n.ctx.status_json.clear()
+            },
             .RconReply { client, request, text } => {
                 let asked = n.remote.reply(w, mut n.poll, client, request, text)
                 for ev in move asked { n.tell_tick(w, ev) }
@@ -496,7 +522,7 @@ priv fn Net.send_shared(mut n: Net, targets: [u64], frame: std.bytes.Bytes) need
     }
 }
 
-priv fn Net.take_answers(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sys.Stdio, std.sys.Clock } {
+priv fn Net.take_answers(mut n: Net, w: Wires, mut m: Manage) needs { mccrypt.AesNative, std.sys.Stdio, std.sys.Clock } {
     let any: bool = false
     while w.answers.try_recv() is .Ok(done) {
         any = true
@@ -509,6 +535,7 @@ priv fn Net.take_answers(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.sy
         n.conns[i].on_auth(mut n.ctx, done.outcome)
         if n.conns[i].state is .ApplyingEncryption {
             w.log("UUID of player ${n.conns[i].profile.name} is ${n.conns[i].uuid().text()}")
+            if m.is_open() { n.tell_tick(w, .LoggedIn) }
         }
         n.touch(i)
     }
@@ -530,8 +557,9 @@ priv fn Net.resume_stalled(mut n: Net, w: Wires) needs { mccrypt.AesNative, std.
     }
 }
 
-priv fn Net.sweep(mut n: Net, w: Wires) needs { std.sys.Poll, mccrypt.AesNative } {
+priv fn Net.sweep(mut n: Net, w: Wires, mut m: Manage) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, mccrypt.AesNative } {
     n.sweep_ms = n.ctx.now_ms + SWEEP_MS
+    m.sweep(w, mut n.poll, n.ctx.now_ms)
     if n.relisten_ms > 0 && n.ctx.now_ms >= n.relisten_ms {
         n.relisten_ms = 0
         std.sys.Poll.register(mut n.poll, n.listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable)) catch {
@@ -559,9 +587,7 @@ priv fn Net.settle(mut n: Net, w: Wires, i: u64, id: u64) needs { std.sys.Net, s
     if n.conns[i].closing {
         if n.conns[i].drop_ms == 0 {
             n.conns[i].drop_ms = n.ctx.now_ms + DRAIN_MS
-            if !(n.conns[i].state is .Handshake | .Status) {
-                w.log("${n.conns[i].profile.name} (${n.conns[i].ip}) lost connection: ${n.conns[i].reason}")
-            }
+            if n.conns[i].farewell(n.ctx.host) is .Some(line) { w.log(line) }
             n.leave(w, id)
         }
         if n.conns[i].out.is_empty() && !n.conns[i].finished && !n.conns[i].dead {
@@ -638,19 +664,20 @@ priv fn Net.read_console(mut n: Net, w: Wires) -> bool needs { std.sys.Stdio } {
 }
 
 /// `MinecraftServer.stopServer`: everybody gets the reason, and a moment to receive it.
-priv fn Net.shut_down(mut n: Net, w: Wires, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
+priv fn Net.shut_down(mut n: Net, w: Wires, mut m: Manage, signals: std.sys.SignalWatcher, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, mccrypt.AesNative } fails { std.sys.IoError } {
     w.log("Stopping server")
     if n.relisten_ms == 0 { std.sys.Poll.deregister(mut n.poll, n.listener)? }
     n.relisten_ms = 0
     sock_close(n.listener)
     n.remote.close(w, mut n.poll)
+    m.say(w, mut n.poll, .Stopping, n.ctx.now_ms)
     for i in 0..n.conns.len() {
         n.conns[i].kick(mut n.ctx.enc, "multiplayer.disconnect.server_shutdown")
         n.touch(i)
     }
     n.settle_all(w)
     let until = n.ctx.now_ms + SHUTDOWN_MS
-    while n.conns.len() > 0 && n.ctx.now_ms < until { n.turn(w, signals, mut ready)? }
+    while n.conns.len() > 0 && n.ctx.now_ms < until { n.turn(w, mut m, signals, mut ready)? }
     while n.conns.len() > 0 {
         n.conns[0].dead = true
         n.settle(w, 0, n.conns[0].id)

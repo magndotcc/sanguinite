@@ -59,8 +59,11 @@ public final class Rig {
             // With HEARD=1 the sounds and game events of every tick go to a file of their own beside the traces.
             Path sounds = Path.of(a[0]).resolveSibling("heard").resolve(to.getFileName());
             if (System.getenv("HEARD") != null) { Files.createDirectories(sounds.getParent()); FakeLevel.noted = new ArrayList<>(); }
-            try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(to)); PrintWriter h = FakeLevel.noted == null ? null : new PrintWriter(Files.newBufferedWriter(sounds))) {
-                out = w; ear = h;
+            // With MADE=1 so do the attributes every living entity has an instance of, whenever these change.
+            Path instances = Path.of(a[0]).resolveSibling("made").resolve(in.getFileName());
+            if (System.getenv("MADE") != null) Files.createDirectories(instances.getParent());
+            try (PrintWriter m = System.getenv("MADE") == null ? null : new PrintWriter(Files.newBufferedWriter(instances)); PrintWriter w = new PrintWriter(Files.newBufferedWriter(to)); PrintWriter h = FakeLevel.noted == null ? null : new PrintWriter(Files.newBufferedWriter(sounds))) {
+                out = w; ear = h; instanced = m;
                 for (String line : Files.readAllLines(in)) {
                     line = line.strip();
                     if (line.isEmpty() || line.startsWith("#")) continue;
@@ -82,10 +85,30 @@ public final class Rig {
     static void command(String line) throws Exception {
         String[] w = line.split(" +");
         switch (w[0]) {
-            case "case" -> { level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
+            case "case" -> { had.clear(); if (instanced != null) instanced.println(line); gear = false; level.clear(Long.parseLong(w[2])); made = new ArrayList<>(); ticks = 0; now = w[1]; out.println(line); if (ear != null) { ear.println(line); FakeLevel.noted.clear(); } }
             case "fill" -> {
                 BlockState s = state(w[7]);
-                for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) level.put(x, y, z, s);
+                for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) {
+                    level.put(x, y, z, s);
+                    // `ServerLevel.updatePOIOnBlockStateChange` and its like tell the paths' cache of every change.
+                    if (level.getPathTypeCache() != null) level.getPathTypeCache().invalidate(new BlockPos(x, y, z));
+                }
+                out.println(line.substring(0, line.lastIndexOf(' ')) + " " + Block.getId(s));
+            }
+            // The same as `Level.setBlock` does it: those on their way hear of it (`ServerLevel.sendBlockUpdated`).
+            case "wall" -> {
+                BlockState s = state(w[7]);
+                for (int x = n(w[1]); x <= n(w[4]); x++) for (int y = n(w[2]); y <= n(w[5]); y++) for (int z = n(w[3]); z <= n(w[6]); z++) {
+                    BlockPos at = new BlockPos(x, y, z);
+                    BlockState old = level.getBlockState(at);
+                    if (old == s) continue;
+                    level.put(x, y, z, s);
+                    if (level.getPathTypeCache() != null) level.getPathTypeCache().invalidate(at);
+                    if (!net.minecraft.world.phys.shapes.Shapes.joinIsNotEmpty(old.getCollisionShape(level, at), s.getCollisionShape(level, at), net.minecraft.world.phys.shapes.BooleanOp.NOT_SAME)) continue;
+                    var todo = new ArrayList<net.minecraft.world.entity.ai.navigation.PathNavigation>();
+                    for (Entity e : level.entities) if (e instanceof Mob m && m.getNavigation().shouldRecomputePath(at)) todo.add(m.getNavigation());
+                    for (var nav : todo) nav.recomputePath();
+                }
                 out.println(line.substring(0, line.lastIndexOf(' ')) + " " + Block.getId(s));
             }
             case "world" -> {
@@ -107,11 +130,17 @@ public final class Rig {
                         case "border" -> { String[] p = kv[1].split(","); level.border.setCenter(num(p[0]), num(p[1])); level.border.setSize(num(p[2])); }
                         case "home" -> { String[] p = kv[1].split(","); level.homes.add(new BlockPos(n(p[0]), n(p[1]), n(p[2]))); }
                         case "hive" -> { String[] p = kv[1].split(","); BlockPos at = new BlockPos(n(p[0]), n(p[1]), n(p[2])); level.hives.put(at, new RigLevel.Hive(level, at, n(p[3]))); }
+                        case "melts" -> { level.melts = n(kv[1]) != 0; level.env = null; }
+                        case "treasure" -> { String[] p = kv[1].split(","); level.treasure = new BlockPos(n(p[0]), n(p[1]), n(p[2])); }
+                        case "gifts" -> { level.gifts = n(kv[1]) != 0; level.env = null; }
                         case "bees" -> { level.bees = n(kv[1]) != 0; level.env = null; }
                         case "data" -> level.data = n(kv[1]) != 0;
                         case "dark" -> level.dark = n(kv[1]);
                         case "regen" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.NATURAL_HEALTH_REGENERATION, n(kv[1]) != 0, null);
                         case "keep" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.KEEP_INVENTORY, n(kv[1]) != 0, null);
+                        case "gear" -> gear = n(kv[1]) != 0;
+                        case "drops" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.MOB_DROPS, n(kv[1]) != 0, null);
+                        case "anger" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.UNIVERSAL_ANGER, n(kv[1]) != 0, null);
                         default -> throw new IllegalArgumentException(kv[0]);
                     }
                 }
@@ -289,6 +318,10 @@ public final class Rig {
                 case "pos" -> { String[] p = v.split(","); e.setPos(num(p[0]), num(p[1]), num(p[2])); }
                 case "rot" -> { String[] p = v.split(","); e.setYRot((float) num(p[0])); e.setXRot((float) num(p[1])); }
                 case "baby" -> { if (e instanceof Mob m) m.setBaby(true); }
+                case "seed" -> ((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", e.getRandom())).set(n(v));
+                case "leash" -> ((net.minecraft.world.entity.Leashable) e).setLeashedTo(ent(v), false);
+                case "sleep" -> { String[] p = v.split(","); l.startSleeping(new BlockPos(n(p[0]), n(p[1]), n(p[2]))); }
+                case "wake" -> ((ServerPlayer) e).stopSleepInBed(false, false);
                 case "noai" -> ((Mob) e).setNoAi(true);
                 case "persist" -> ((Mob) e).setPersistenceRequired();
                 case "health" -> l.setHealth((float) num(v));
@@ -345,6 +378,9 @@ public final class Rig {
                     var food = ((ServerPlayer) e).getFoodData();
                     food.setFoodLevel(n(p[0])); food.setSaturation((float) num(p[1])); food.addExhaustion((float) num(p[2]));
                 }
+                case "carry" -> ((net.minecraft.world.entity.monster.Enderman) e).setCarriedBlock(Block.stateById(n(v)));
+                // That many parrots on this player's shoulders.
+                case "perched" -> { for (int k = 0; k < n(v); k++) { var t = new net.minecraft.nbt.CompoundTag(); t.putString("id", "minecraft:parrot"); var m = ServerPlayer.class.getDeclaredMethod(k == 0 ? "setShoulderEntityLeft" : "setShoulderEntityRight", net.minecraft.nbt.CompoundTag.class); m.setAccessible(true); m.invoke(e, t); } }
                 case "goals" -> { if (v.equals("none")) ((Mob) e).removeFreeWill(); }
                 case "block" -> RigLevel.put(net.minecraft.world.entity.item.FallingBlockEntity.class, "blockState", e, BuiltInRegistries.BLOCK.getValue(Identifier.parse(v)).defaultBlockState());
                 case "set" -> { String[] p = v.split(","); field(e, p[0], p[1]); }
@@ -388,6 +424,10 @@ public final class Rig {
                     m.setAccessible(true);
                     m.invoke(e, null, n(v));
                 }
+                case "sheared" -> ((net.minecraft.world.entity.animal.sheep.Sheep) e).setSheared(true);
+                case "grow" -> ((AgeableMob) e).ageUp(n(v), true);
+                case "ignite" -> ((net.minecraft.world.entity.monster.Creeper) e).ignite();
+                case "charge" -> { var f = net.minecraft.world.entity.monster.Creeper.class.getDeclaredField("DATA_IS_POWERED"); f.setAccessible(true); @SuppressWarnings("unchecked") var a = (net.minecraft.network.syncher.EntityDataAccessor<Boolean>) f.get(null); e.getEntityData().set(a, true); }
                 case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(null);
                 case "awake" -> ((net.minecraft.world.entity.boss.wither.WitherBoss) e).makeInvulnerable();
                 case "boost" -> ((net.minecraft.world.entity.ItemSteerable) e).boost();
@@ -442,7 +482,26 @@ public final class Rig {
     }
 
     static PrintWriter ear;
+    /** With `world gear=1`: what every mob holds and wears, item and count for each slot, in a line of its own. */
+    static boolean gear;
+    static PrintWriter instanced;
+    static final Map<Integer, Long> had = new HashMap<>();
+    /** One bit for every attribute, by its number in the registry. */
+    static void instances() {
+        instanced.println("t");
+        for (Entity e : level.entities) {
+            if (!(e instanceof LivingEntity l)) continue;
+            long bits = 0;
+            for (Object k : ((Map<?, ?>) RigLevel.get(net.minecraft.world.entity.ai.attributes.AttributeMap.class, "attributes", l.getAttributes())).keySet()) {
+                @SuppressWarnings("unchecked") var h = (net.minecraft.core.Holder<net.minecraft.world.entity.ai.attributes.Attribute>) k;
+                bits |= 1L << BuiltInRegistries.ATTRIBUTE.getId(h.value());
+            }
+            Long old = had.put(e.getId(), bits);
+            if (old == null || old != bits) instanced.println("a " + e.getId() + " " + Long.toHexString(bits));
+        }
+    }
     static void dump() {
+        if (instanced != null) instances();
         if (ear != null) { ear.println("t"); for (String s : FakeLevel.noted) ear.println(s); FakeLevel.noted.clear(); }
         out.println("T " + Long.toHexString(seed(level.getRandom())));
         out.print(level.events);
@@ -460,6 +519,14 @@ public final class Rig {
             s.append(' ').append(Long.toHexString(seed(RigLevel.get(Entity.class, "random", e))));
             s.append(' ').append(f(e.getBbWidth())).append(' ').append(f(e.getBbHeight()));
             out.println(s);
+            if (gear && e instanceof Mob m) {
+                StringBuilder q = new StringBuilder("Q ").append(e.getId());
+                for (EquipmentSlot at : new EquipmentSlot[]{EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND, EquipmentSlot.FEET, EquipmentSlot.LEGS, EquipmentSlot.CHEST, EquipmentSlot.HEAD}) {
+                    ItemStack held = m.getItemBySlot(at);
+                    q.append(' ').append(held.isEmpty() ? 0 : BuiltInRegistries.ITEM.getId(held.getItem())).append('x').append(held.isEmpty() ? 0 : held.getCount());
+                }
+                out.println(q);
+            }
             if (level.data) {
                 StringBuilder q = new StringBuilder("S ").append(e.getId());
                 Object[] items = (Object[]) RigLevel.get(net.minecraft.network.syncher.SynchedEntityData.class, "itemsById", e.getEntityData());

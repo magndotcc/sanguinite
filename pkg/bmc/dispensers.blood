@@ -70,11 +70,12 @@ fn Game.random_slot(mut g: Game, at: mctile.Pos) -> Option<u64> {
 /// The behaviours for an item: its component names a list or is one.
 fn Game.ways_of(g: Game, stack: mcslot.ItemStack) -> Vec<mcnbt.Tag> {
     if mcitem.component_of(stack, C_DISPENSE_BEHAVIOR) is .Some(.DispenseBehavior(raw)) {
-        let t = mcnbt.read_network(raw.bytes()) catch { _ => return g.ways_named("minecraft:default") }
+        // What cannot be read cannot be in a component; without one nothing happens at all.
+        let t = mcnbt.read_network(raw.bytes()) catch { _ => return [] }
         if t.as_string() is .Some(name) { return g.ways_named(name) }
         return ways_in(t)
     }
-    g.ways_named("minecraft:default")
+    []
 }
 
 fn Game.ways_named(g: Game, name: str) -> Vec<mcnbt.Tag> {
@@ -87,7 +88,7 @@ fn Game.ways_named(g: Game, name: str) -> Vec<mcnbt.Tag> {
 
 fn ways_in(t: mcnbt.Tag) -> Vec<mcnbt.Tag> {
     let out: Vec<mcnbt.Tag> = []
-    if t.as_list() is .Some(l) { for one in l { out.push(one.clone()) } } else { out.push(t.clone()) }
+    if t.as_list() is .Some(l) { for one in l { out.push(one.clone()) } }
     out
 }
 
@@ -158,6 +159,17 @@ fn decimal_in(c: mcnbt.Compound, key: str, or: f64) -> f64 { if c.get(key) is .S
 
 /// `FloatProvider.sample` with the level's random source.
 fn sample_float(mut w: LiveWorld, t: mcnbt.Tag) -> f32 {
+    // The entities' environment keeps the second half of a normal number that was drawn.
+    let env = std.mem.replace(mut w.life.env, Option.None)
+    if move env is .Some(e) {
+        e.random.seed = w.seed
+        let r = e.random.java_part()
+        let v = sample_with(mut r, t)
+        e.random.take(r)
+        w.seed = r.seed
+        w.life.env = .Some(e)
+        return v
+    }
     let r = mcentity.JavaRandom.of(0)
     r.seed = w.seed
     let v = sample_with(mut r, t)
@@ -182,6 +194,10 @@ fn sample_with(mut r: mcentity.JavaRandom, t: mcnbt.Tag) -> f32 {
             let first = r.next_float()
             let second = r.next_float()
             low + first * (range - start) + second * start
+        },
+        "minecraft:clamped_normal" => {
+            let v = decimal_in(c, "mean", 0.0).to_f32() + r.next_gaussian().to_f32() * decimal_in(c, "deviation", 0.0).to_f32()
+            std.num.clamp(v, decimal_in(c, "min", 0.0).to_f32(), decimal_in(c, "max", 1.0).to_f32())
         },
         _ => 1.0f32,
     }
@@ -240,16 +256,28 @@ fn Game.dispense_as(mut g: Game, kind: str, c: mcnbt.Compound, n: Nozzle, slot: 
         },
         "minecraft:empty_bucket" => {
             if stack.item_id == g.ids.powder_snow_bucket {
-                if front.y < g.level.w.kind.min_y || front.y > g.level.w.kind.max_y() || mcblock.at(g.level, front) != 0 { return .Next }
+                if front.y < g.level.w.kind.min_y || front.y > g.level.w.kind.max_y() || !g.level.b.air(mcblock.at(g.level, front)) { return .Next }
                 let snow = g.level.b.dflt(mcblock.B_POWDER_SNOW)
                 let _ = mcblock.set_now(mut g.level, front, snow)
                 mcblock.World.sound(mut g.level.w, front, "item.bucket.empty_powder_snow", 1.0f32, 1.0f32)
                 mcblock.World.game_event(mut g.level.w, front, "fluid_place")
             } else {
-                // Buckets of water, of lava, and of water with something swimming in it.
+                // Buckets of water, of lava, and with somebody in them.
                 let lava = stack.item_id == g.ids.lava_bucket
-                if !lava && stack.item_id != g.ids.water_bucket && !g.swims(stack) { return .Next }
-                if !mcblock.pour_at(mut g.level, front, lava) { return .Next }
+                let mob = swimmer_in(mcuse.Host.lore(g), stack)
+                if !lava && stack.item_id != g.ids.water_bucket && mob is .None { return .Next }
+                if mob == .Some(mcentity.TYPE_SULFUR_CUBE) {
+                    // It needs no water, and nothing asks whether there is room.
+                    let seed = g.level.w.next_sound_seed()
+                    g.level.w.effects.push(.Sound { x: front.x.to_f64() + 0.5, y: front.y.to_f64() + 0.5, z: front.z.to_f64() + 0.5, source: SOURCE_NEUTRAL, name: "item.bucket.empty_sulfur_cube", volume: 1.0f32, pitch: 1.0f32, except: 0, seed })
+                } else {
+                    // Its sound is another with somebody in it, as when a player pours.
+                    if mob is .Some(t) { g.level.w.doing = .Some(.Pour { hit: front, click: mcblock.Click {}, lava: false, mob: t }) }
+                    let poured = mcblock.pour_at(mut g.level, front, lava)
+                    g.level.w.doing = .None
+                    if !poured { return .Next }
+                }
+                if mob is .Some(_) { g.by_others({ mut g, mut es, mut env => dispense_mob(mut g, mut es, mut env, front, stack) }) }
             }
             .Done(g.trade(n, slot, stack, mcslot.ItemStack.new(g.ids.bucket, 1)))
         },
@@ -284,9 +312,10 @@ fn Game.dispense_as(mut g: Game, kind: str, c: mcnbt.Compound, n: Nozzle, slot: 
             .Done(g.trade(n, slot, stack, g.item_like("minecraft:glass_bottle")))
         },
         "minecraft:place_block" => {
-            let face = if mcblock.at(g.level, front.below()) == 0 { n.dir } else { mcblock.UP }
-            let click = mcblock.Click { face, item: stack.item_id.to_u32() }
-            // `DirectionalPlaceContext`: here or nowhere.
+            let face = if g.level.b.air(mcblock.at(g.level, front.below())) { n.dir } else { mcblock.UP }
+            // `DirectionalPlaceContext`: here or nowhere, looking down and then ahead (north when it points up or down).
+            let yaw = match n.dir { mcblock.SOUTH => 0.0f32, mcblock.WEST => 90.0f32, mcblock.EAST => 270.0f32, _ => 180.0f32 }
+            let click = mcblock.Click { face, yaw, pitch: 89.0f32, item: stack.item_id.to_u32() }
             if !(mcblock.placing_at(g.level, front, click) is .Some(c) && c.pos == front) { return .Next }
             g.level.w.work.placing = .Some(stack.clone())
             let done = mcblock.place_item(mut g.level, front, click)
@@ -318,14 +347,14 @@ fn Game.dispense_as(mut g: Game, kind: str, c: mcnbt.Compound, n: Nozzle, slot: 
             .Done(one_less(stack))
         },
         "minecraft:spawn_golem_from_carved_pumpkin" => {
-            if mcblock.at(g.level, front) != 0 || !mcblock.golem_waits(g.level, front) { return .Next }
+            if !g.level.b.air(mcblock.at(g.level, front)) || !mcblock.golem_waits(g.level, front) { return .Next }
             let pumpkin = g.level.b.dflt(mcblock.B_CARVED_PUMPKIN)
             let _ = mcblock.set_now(mut g.level, front, pumpkin)
             mcblock.World.game_event(mut g.level.w, front, "block_place")
             .Done(one_less(stack))
         },
         "minecraft:spawn_wither_from_wither_skeleton_skull" => {
-            if mcblock.at(g.level, front) != 0 || !mcblock.wither_waits(g.level, front) { return .Next }
+            if !g.level.b.air(mcblock.at(g.level, front)) || !mcblock.wither_waits(g.level, front) { return .Next }
             // `RotationSegment.convertToSegment`: a quarter turn is four steps, south is 0; up and down are 0.
             let turn: u32 = match n.dir { mcblock.WEST => 4, mcblock.NORTH => 8, mcblock.EAST => 12, _ => 0 }
             let skull = g.level.b.with_num(g.level.b.dflt(mcblock.B_WITHER_SKELETON_SKULL), mcblock.P_ROTATION, turn)
@@ -346,7 +375,9 @@ fn Game.dispense_as(mut g: Game, kind: str, c: mcnbt.Compound, n: Nozzle, slot: 
         },
         "minecraft:shear" => {
             let s = mcblock.at(g.level, front)
-            if !g.level.b.tag(s, mcblock.T_BEEHIVES) || g.level.b.num(s, mcblock.P_HONEY_LEVEL) < 5 { return .Next }
+            if !g.level.b.tag(s, mcblock.T_BEEHIVES) || g.level.b.num(s, mcblock.P_HONEY_LEVEL) < 5 {
+                return if g.asks_others({ mut g, mut es, mut env => dispense_shears(mut g, mut es, mut env, front, stack) }) { .Done(g.wear_stack(stack, 1)) } else { .Next }
+            }
             mcblock.World.sound(mut g.level.w, front, "block.beehive.shear", 1.0f32, 1.0f32)
             g.level.w.drop_table(front, "harvest/beehive")
             g.empty_hive(front, s)
@@ -360,7 +391,15 @@ fn Game.dispense_as(mut g: Game, kind: str, c: mcnbt.Compound, n: Nozzle, slot: 
             .Done(one_less(stack))
         },
         "minecraft:shoot_projectile" => if g.shoot_item(c, n, stack) { .Done(one_less(stack)) } else { .Next },
-        // The behaviours for what lives or stands in front come with those entities.
+        "minecraft:brush_armadillo" => if g.asks_others({ mut g, mut es, mut env => dispense_brush(mut g, mut es, mut env, front, stack) }) { .Done(g.wear_stack(stack, 16)) } else { .Next },
+        "minecraft:equip" => if g.asks_others({ mut g, mut es, mut env => dispense_gear(mut g, mut es, mut env, front, stack) }) { .Done(one_less(stack)) } else { .Next },
+        "minecraft:equip_chest" => if g.asks_others({ mut g, mut es, mut env => dispense_chest(mut g, mut es, mut env, front, stack) }) { .Done(one_less(stack)) } else { .Next },
+        "minecraft:equip_sulfur_cube" => if g.asks_others({ mut g, mut es, mut env => dispense_to_cube(mut g, mut es, mut env, front, stack) }) { .Done(one_less(stack)) } else { .Next },
+        "minecraft:spawn_mob" => {
+            if !g.asks_others({ mut g, mut es, mut env => dispense_egg(mut g, mut es, mut env, front, n.dir != mcblock.UP, stack) }) { return .Next }
+            mcblock.World.game_event(mut g.level.w, n.pos, "entity_place")
+            .Done(one_less(stack))
+        },
         _ => .Next,
     }
 }
@@ -394,10 +433,19 @@ fn Game.trade(mut g: Game, n: Nozzle, slot: u64, stack: mcslot.ItemStack, new: m
 
 fn Game.item_like(g: Game, name: str) -> mcslot.ItemStack { mcslot.ItemStack.new((mcdata.item_find(g.data, name) ?? 0).to_i32(), 1) }
 
-/// Whether a bucket has a living thing in its water.
-fn Game.swims(g: Game, stack: mcslot.ItemStack) -> bool {
-    let name = mcdata.item_name(g.data, stack.item_id.to_u32())
-    name.ends_with("_bucket") && name != "minecraft:milk_bucket"
+/// Lets `work` do something to the entities, with the whole game behind them.
+fn Game.by_others(mut g: Game, work: |mut Game, mut mcentity.Entities, mut mcentity.Env| -> ()) {
+    let b = g.lend()
+    work(mut g, mut b.es, mut b.env)
+    g.give_back(b)
+}
+
+/// The same for a question: whether somebody was there for it.
+fn Game.asks_others(mut g: Game, work: |mut Game, mut mcentity.Entities, mut mcentity.Env| -> bool) -> bool {
+    let b = g.lend()
+    let done = work(mut g, mut b.es, mut b.env)
+    g.give_back(b)
+    done
 }
 
 /// `hurtAndBreak` of a stack nobody holds.
@@ -540,6 +588,9 @@ fn Game.craft(mut g: Game, p: mcblock.Pos) {
     let grid: Vec<mcslot.ItemStack> = []
     if g.level.w.tiles.get(at) is .Some(e) { for k in 0u64..9 { grid.push(if e.item(k) is .Some(i) { i.to_owned() } else { mcslot.ItemStack.empty() }) } }
     let input = mcitem.CraftInput.of(3, 3, grid)
+    if g.crafter_waits(p, input) { return }
+    let scale = g.maps.scale_in(input)
+    input.map_scale = scale
     let recipe = mcitem.match_crafting(g.data, g.item_rules.items, g.item_rules.recipes, input)
     let made: mcslot.ItemStack = if recipe is .Some(r) { mcitem.assemble_crafting(g.data, g.item_rules.items, g.item_rules.recipes, r, input) ?? mcslot.ItemStack.empty() } else { mcslot.ItemStack.empty() }
     let .Some(r) = recipe else {
@@ -559,6 +610,7 @@ fn Game.craft(mut g: Game, p: mcblock.Pos) {
     let _ = mcblock.set_block(mut g.level, p, busy, 2)
     let dir = mcblock.crafter_front(g.level.b, state)
     let left = mcitem.remaining_crafting(g.data, g.item_rules.items, g.item_rules.recipes, r, input)
+    g.finish_map(mut made)
     if g.hand_on(p, dir, made) { g.tell_crafter(p, r, grid) }
     for s in left { if !s.is_empty() { if g.hand_on(p, dir, s) { g.tell_crafter(p, r, grid) } } }
     for k in 0u64..9 {

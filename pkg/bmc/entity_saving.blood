@@ -10,6 +10,11 @@ struct Absent {
 
 /// A chunk came, with the entities saved in it or, new, the mobs of its structures.
 fn EntityStore.chunk_came(mut s: EntityStore, chunk: i64, move with: Vec<mcnbt.Tag>, peopled: bool) {
+    // Also a new one: somebody may have been saved there before it was made. And who was saved there since it was read is in
+    // its file now, so that the next save has to look after it.
+    if !with.is_empty() || s.ahead.any({ a => a.0 == chunk }) { s.housed.insert(chunk, 1) }
+    let with = s.without_ahead(chunk, with)
+    s.ahead.retain({ a => a.0 != chunk })
     // Who left with it and was not saved since is what counts; what came is older.
     for k in 0..s.absent.len() {
         if s.absent[k].chunk != chunk { continue }
@@ -18,15 +23,35 @@ fn EntityStore.chunk_came(mut s: EntityStore, chunk: i64, move with: Vec<mcnbt.T
         for p in a.life { let _ = s.put(p, 0.0, 0.0, 0.0) }
         s.note_beacons(from)
         if !a.unread.is_empty() { s.arriving.push((chunk, a.unread)) }
-        return
+        // One that never got its first mobs brings those of its structures itself.
+        if peopled { return }
+        break
     }
     if !peopled { s.unpopulated.push(chunk) }
     if with.is_empty() { return }
-    // Also a new one: somebody may have been saved there before it was made.
-    s.housed.insert(chunk, 1)
     let list: Vec<mcnbt.Compound> = []
     for t in move with { if move t is .Compound(c) { list.push(c) } }
     s.arriving.push((chunk, list))
+}
+
+/// Whether a chunk that leaves never got its first mobs: then it gives those of its structures, who wait to enter with them.
+fn EntityStore.still_to_people(mut s: EntityStore, chunk: i64) -> Option<Vec<mcnbt.Tag>> {
+    let found = false
+    for k in 0..s.unpopulated.len() {
+        if s.unpopulated[k] != chunk { continue }
+        let _ = s.unpopulated.swap_remove(k) catch { std.NotFound => chunk }
+        found = true
+        break
+    }
+    if !found { return .None }
+    let theirs: Vec<mcnbt.Tag> = []
+    for k in 0..s.arriving.len() {
+        if s.arriving[k].0 != chunk { continue }
+        let (_, list) = s.arriving.remove(k) catch { std.NotFound => break }
+        for c in list { theirs.push(.Compound(c.clone())) }
+        break
+    }
+    .Some(theirs)
 }
 
 /// Takes everybody out of a chunk that leaves.
@@ -79,11 +104,12 @@ priv fn Game.save_strays(mut g: Game, w: Wires) -> Vec<i64> {
         if g.level.w.life.home_of(h) is .Some(home) { homes.push(home) }
         g.chunks.source.join_kept(at, c)
         w.stores[0].add_entities(g.dim, mcticket.unpack_chunk_x(at), mcticket.unpack_chunk_z(at), [c.clone()])
+        let ids = tree_ids(c)
+        g.level.w.life.ahead.retain({ a => a.0 != at || !ids.contains(a.1) })
         // A chunk on its way may have been read already: then they must still be here when it comes. So may one nobody waits
         // for just now, as a worker that reads it is not asked twice.
-        g.level.w.life.ahead_no_more(c)
         if g.chunks.source.expects(at) || g.chunks.source.reading.contains(at) {
-            g.level.w.life.goes_ahead(c, at)
+            for id in ids { g.level.w.life.ahead.push((at, id)) }
             continue
         }
         let _ = g.level.w.life.take(h)
@@ -91,16 +117,66 @@ priv fn Game.save_strays(mut g: Game, w: Wires) -> Vec<i64> {
     homes
 }
 
-/// Notes that a saved entity and its riders are in the world though their chunk is on its way.
-fn EntityStore.goes_ahead(mut s: EntityStore, c: mcnbt.Compound, chunk: i64) {
-    if saved_id(c) is .Some(id) { s.ahead.push((chunk, id)) }
-    if c.get_list("Passengers") is .Some(riders) { for r in riders { if r is .Compound(one) { s.goes_ahead(one, chunk) } } }
+/// The UUIDs of a saved entity and of all who ride on it.
+fn tree_ids(c: mcnbt.Compound) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    add_ids(c, mut out, 0)
+    out
 }
 
-fn EntityStore.ahead_no_more(mut s: EntityStore, c: mcnbt.Compound) {
-    if s.ahead.is_empty() { return }
-    if saved_id(c) is .Some(id) { s.ahead.retain({ a => a.1 != id }) }
-    if c.get_list("Passengers") is .Some(riders) { for r in riders { if r is .Compound(one) { s.ahead_no_more(one) } } }
+priv fn add_ids(c: mcnbt.Compound, mut out: Vec<(i64, i64)>, deep: u64) {
+    if saved_id(c) is .Some(id) { out.push(id) }
+    if deep == MOST_SAVED_RIDERS { return }
+    if c.get_list("Passengers") is .Some(riders) { for r in riders { if r is .Compound(one) { add_ids(one, mut out, deep + 1) } } }
+}
+
+/// What was read of a chunk, without those of whom the world knows better.
+fn EntityStore.without_ahead(s: EntityStore, chunk: i64, move with: Vec<mcnbt.Tag>) -> Vec<mcnbt.Tag> {
+    if with.is_empty() || s.ahead.is_empty() { return with }
+    let left: Vec<mcnbt.Tag> = []
+    for t in move with {
+        let known = false
+        if t is .Compound(c) && saved_id(c) is .Some(id) { known = s.ahead.contains((chunk, id)) }
+        if !known { left.push(t) }
+    }
+    left
+}
+
+/// Takes those out of the files of chunks on their way who were saved there and have left the place or died since, together
+/// with saving them where they are now. Without this they would be saved twice, or come back from the dead.
+priv fn Game.save_leavers(mut g: Game, w: Wires) {
+    if g.level.w.life.ahead.is_empty() { return }
+    // Where the living are saved now, with what they ride.
+    let homes: std.Map<(i64, i64), i64> = std.Map.new()
+    for h in g.level.w.life.es.order {
+        let .Some(i) = g.level.w.life.es.slot(h) else { continue }
+        let root = i
+        while g.level.w.life.es.slot(g.level.w.life.es.hot[root].vehicle) is .Some(v) { root = v }
+        if g.level.w.life.saved_at(root) is .Some(at) { homes.insert((g.level.w.life.es.hot[i].uuid_hi, g.level.w.life.es.hot[i].uuid_lo), at) }
+    }
+    let gone: Vec<(i64, (i64, i64))> = []
+    let also: Vec<i64> = []
+    for (chunk, id) in g.level.w.life.ahead {
+        let at = homes.get_cloned(id)
+        if at == .Some(chunk) { continue }
+        gone.push((chunk, id))
+        if at is .Some(there) { also.push(there) }
+    }
+    if gone.is_empty() { return }
+    gone.sort()
+    w.stores[0].begin_together()
+    let from: u64 = 0
+    while from < gone.len() {
+        let chunk = gone[from].0
+        let ids: Vec<(i64, i64)> = []
+        while from < gone.len() && gone[from].0 == chunk { ids.push(gone[from].1); from += 1 }
+        w.stores[0].change_entities(g.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk), ids, [])
+        g.chunks.source.leave_kept(chunk, ids)
+        // What is read of the chunk from now on is right; what may have been read before is not.
+        if !g.chunks.source.expects(chunk) && !g.chunks.source.reading.contains(chunk) { g.level.w.life.ahead.retain({ a => a.0 != chunk || !ids.contains(a.1) }) }
+    }
+    g.save_homes(w, also)
+    w.stores[0].end_together()
 }
 
 /// Saves who left with their chunks since the last tick.
@@ -126,12 +202,16 @@ fn Game.save_absent(mut g: Game, w: Wires) {
         }
     }
     g.save_homes(w, also)
+    g.save_leavers(w)
     w.nudge()
 }
 
 /// Saves the entities of loaded chunks, and of the chunks they came from or went to since they were last saved.
-fn Game.save_homes(mut g: Game, w: Wires, move chunks: Vec<i64>) {
-    if !g.has_entities() { return }
+fn Game.save_homes(mut g: Game, w: Wires, move chunks: Vec<i64>) { let _ = g.write_homes(w, chunks) }
+
+/// The same, and gives the chunks whose entities were written.
+fn Game.write_homes(mut g: Game, w: Wires, move chunks: Vec<i64>) -> Vec<i64> {
+    if !g.has_entities() { return [] }
     let todo = move chunks
     for home in g.save_strays(w) { todo.push(home) }
     let done: mcticket.LongMap<u8> = mcticket.LongMap.new(16)
@@ -154,6 +234,7 @@ fn Game.save_homes(mut g: Game, w: Wires, move chunks: Vec<i64>) {
         }
         g.put_home(w, chunk, out)
     }
+    done.keys_order()
 }
 
 /// Saves everybody in the loaded chunks of the level at hand; none where nobody is any more.
@@ -186,6 +267,7 @@ fn Game.save_entities(mut g: Game, w: Wires) {
         if g.level.w.life.housed.contains(chunk) && !places.contains(chunk) { g.put_home(w, chunk, []) }
     }
     for (chunk, list) in move lists { g.put_home(w, chunk, list) }
+    g.save_leavers(w)
     w.nudge()
 }
 

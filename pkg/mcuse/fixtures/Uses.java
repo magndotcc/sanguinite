@@ -72,6 +72,10 @@ public final class Uses {
         GROUPS.put("brushes", Things::brushes);
         GROUPS.put("debugging", Things::debugging);
         GROUPS.put("cauldrons", Things::cauldrons);
+        GROUPS.put("playerfiles", Saved::playerfiles);
+        GROUPS.put("mined", Extremes::mined);
+        for (int part = 0; part < 12; part++) { int n = part; GROUPS.put("table" + n, () -> Matrix.table(n)); }
+        for (int part = 0; part < 4; part++) { int n = part; GROUPS.put("holders" + n, () -> Matrix.holders(n)); }
     }
 
     public static void main(String[] a) throws Exception {

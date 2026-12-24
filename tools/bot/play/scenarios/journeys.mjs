@@ -32,6 +32,9 @@ async function journey (s) {
   await s.give(p, 'oak_boat'); await p.hold('oak_boat')
   await p.useItem({ x: o.x + 2.5, y: o.y - 0.2, z: o.z - 3.5 })
   const boat = await until(() => p.near('oak_boat', 12)[0], 2500, 'no boat on the water')
+  // It bobs up first: whoever sits down before it lies still is carried those centimetres.
+  let lay = boat.y, calm = 0
+  await until(() => { calm = boat.y === lay ? calm + 1 : 0; lay = boat.y; return calm > 40 }, 6000, 'the boat never lies still')
   p.interact(boat); await until(() => p.riding === boat.id, 2500, 'a click on the boat does not seat the player'); await sleep(300)
   now = await p.stats(); same('centimetres by boat after getting on', now('custom:boat_one_cm'), 0)
   const on = now('custom:walk_one_cm'), from = p.boat.x
@@ -127,10 +130,14 @@ async function ranch (s) {
 
   // A bee's own work: at least 400 ticks at a flower, 2400 in the hive, one step of honey.
   await s.set(plus(hive, 0, -1, 0), 'oak_planks'); await s.set(plus(o, 3, 0, -5), 'dandelion')
-  const bee = await s.summon(p, 'bee', plus(o, 2, 1, -4)), began = await s.server.tick()
+  // It lives there: one without a home may fly away before it looks for any.
+  await s.must(`setblock ${hive.x} ${hive.y} ${hive.z} beehive[facing=south]{bees:[{entity_data:{id:"minecraft:bee"},ticks_in_hive:0,min_ticks_in_hive:1}]}`)
+  const began = await s.server.tick()
+  await s.sign('bees in hives', () => p.near('bee', 32)[0], 8000, 'no bee comes out of its hive')
   const trail = []
   for (let k = 0; k < 24 && propsOf(p.block(hive)).honey_level === '0'; k++) {
-    await s.must('tick sprint 500'); const till = await s.server.tick() + 495
+    // The time from before it: a quick server is through before anybody can ask.
+    const till = await s.server.tick() + 495; await s.must('tick sprint 500')
     await until(async () => (await s.server.tick()) >= till, 15000, 'the ticks do not come')
     const seen = p.near('bee', 64)[0]
     trail.push(seen ? `${(seen.x - o.x).toFixed(0)},${(seen.y - o.y).toFixed(0)},${(seen.z - o.z).toFixed(0)}${Object.values(seen.data).includes(8) ? ' with nectar' : ''}` : 'unseen')
@@ -143,7 +150,49 @@ async function ranch (s) {
   return `a calf, milk, ${wool} wool, honey after ${took} ticks`
 }
 
+/// Off a tower with an elytra and two rockets, and down again unhurt.
+async function flight (s) {
+  const p = await s.join('Icarus'), q = await s.join(), o = await s.floor(8, 8), up = plus(o, 0, 70, 0)
+  await s.untilRuns(`fill ${up.x - 2} ${up.y - 1} ${up.z - 2} ${up.x + 2} ${up.y - 1} ${up.z + 2} stone`)
+  await s.bring(q, plus(o, 0, 0, 2)); await s.bring(p, plus(up, 1, 0, 0))
+  await s.give(p, 'elytra'); await p.hold('elytra'); await p.useItem()
+  await until(() => p.cells[38]?.name === 'elytra', 2000, 'a click with an elytra does not put it on')
+  await s.give(p, 'firework_rocket', 3); await p.hold('firework_rocket')
+  p.look(EAST, 0); p.goal = { x: up.x + 5.5, z: up.z + 0.5 }
+  await until(() => !p.ground && p.speed < -0.2, 5000, 'setting up: does not step off the tower'); p.goal = null
+  const corrected = p.moves, from = { ...p.at }, began = await s.server.tick()
+  let way = 0, fastest = 0, last = { ...p.at }, seen = q.entities.get(p.id)
+  p.gliding = { x: 0.2, y: p.speed, z: 0 }; p.act(6)
+  const watch = setInterval(() => { const d = Math.hypot(p.at.x - last.x, p.at.y - last.y, p.at.z - last.z); way += d; last = { ...p.at } }, 5)
+  let push = 0
+  const timer = setInterval(() => { if (p.gliding) fastest = Math.max(fastest, Math.hypot(p.gliding.x, p.gliding.y, p.gliding.z)) }, 20)
+  try {
+    await s.sign('gliding', () => seen && (seen.data[0] & 128) !== 0, 2000, 'the onlooker does not see them glide')
+    await until(() => seen.data[6] === 1, 1000, () => `the pose of who glides is ${seen.data[6]}, not 1`)
+    for (; push < 2; push++) {
+      await p.useItem(); await p.has('firework_rocket', 2 - push, 2000, 'a rocket is used up')
+      await until(() => p.near('firework_rocket', 16).length, 1500, 'the rocket does not fly along')
+      await until(() => !p.near('firework_rocket', 32).length, 3000, 'the rocket never burns out'); await sleep(400)
+    }
+    p.look(EAST, 12)
+    await until(() => !p.gliding, 60000, () => `still in the air at ${JSON.stringify(p.at)}`)
+  } finally { clearInterval(watch); clearInterval(timer) }
+  const ticks = await s.server.tick() - began
+  await p.settle(); await sleep(300)
+  same('corrections of the way by the server', p.moves - corrected, 0)
+  assert(fastest > 1.4, `with rockets it goes ${fastest.toFixed(2)} blocks a tick, vanilla at least 1.4`)
+  const far = p.at.x - from.x; assert(far > 100, `only ${far.toFixed(0)} blocks far`)
+  same('health after landing', p.health.health, 20)
+  const now = await p.stats(), flown = now('custom:aviate_one_cm')
+  near('centimetres in the air', flown, Math.round(way * 100), way * 3)
+  same('rockets used', now('used:firework_rocket'), 2)
+  // One each twenty ticks in the air.
+  near('the wear of the elytra', p.cells[38].parts.damage ?? 0, ticks / 20, 2)
+  return `${far.toFixed(0)} blocks in ${ticks} ticks, ${fastest.toFixed(2)} a tick at most`
+}
+
 export default [
   { name: 'journey', about: 'on foot, by boat and by powered rail: the statistics say the same as the way, also after a restart', run: journey, limit: 120, off: ['award_stats'] },
+  { name: 'flight', about: 'off a tower with an elytra and two rockets', run: flight, limit: 120, off: ['set_entity_data'] },
   { name: 'ranch', about: 'breed and milk cows, shear a sheep, take honey, and a bee that makes some', run: ranch, limit: 150, off: ['set_entity_data'] }
 ]

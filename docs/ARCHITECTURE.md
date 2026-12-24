@@ -14,6 +14,14 @@ They talk only through bounded channels that carry owned values:
 - net -> tick: `Joined`, `Packet { conn, packet }`, `Left`. The tick drains them at the start of each tick.
 - tick -> net: per-connection byte batches, `Kick`, `Close`. Flushed once at the end of each tick.
 - tick -> workers -> tick: jobs and results. A result for a chunk or player that is gone is dropped.
+- **Chunks are made** by one planner thread and the makers (`mcchunk/threads.blood`), one maker for each processor, or as many as
+  `chunk-threads` in `server.properties` says (0, the default, leaves it to the server; two processors get one). All but two of
+  them always work. The others stand aside: they begin a job only between two ticks, unless nobody is online.
+  Makers sleep until there are chunks for them, about one for 16 still to make.
+- The tick asks for up to 256 chunks at once (`UNDER_WAY` in `bmc/chunks.blood`; vanilla has 4), because chunks made side by side
+  share their neighbours. It takes finished ones in for at most 4 ms at a time (`CHUNK_TIME`), but always a quarter of those that
+  wait. Without that limit they come in bursts and the 99th percentile of the tick rises.
+- A chunk the store has given up as damaged is announced with `Ports.lost`; the next `want` makes it anew.
 
 ## Rules that keep it fast
 1. A packet for many players is encoded, and compressed, once; the bytes are shared.
@@ -30,6 +38,11 @@ They talk only through bounded channels that carry owned values:
    tick, pending logins, connections per address, outbound backlog (a client that stops reading is dropped).
 3. Every state has a timeout: 30 s for login as in vanilla, 15 s keep-alive interval, 30 s without an answer.
 4. Shutdown (SIGINT, SIGTERM, `stop`) kicks players with a message, saves everything, then exits 0.
+5. A deliberate difference from vanilla in when files are written (`bmc/joint_saving.blood`): a chunk that is saved by itself brings
+   along the players who moved items in it since their own last save, and the other chunks they did that in. A player who leaves
+   brings those chunks too. Vanilla writes such a chunk at once but its players only at the next autosave, which after a kill
+   loses or doubles the items; that is known from reading its code, not from running it. The files of a group are written one
+   right after the other, but not as one: a kill between two of them can still lose or double what was moved.
 
 ## Files
 - `bmc.dat`, the generated game data, is found through `$BMC_DATA`, then beside the executable, then in the working

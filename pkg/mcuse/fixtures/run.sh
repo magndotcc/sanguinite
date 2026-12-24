@@ -16,10 +16,12 @@ cp "$here"/../../mcentity/fixtures/{Seeds,SeedAgent,Support,FakeLevel,RigLevel,R
 sed -i 's/private FakeChunkSource()/protected FakeChunkSource()/' "$ws/src/FakeLevel.java"
 # Loot is ours too, which every table gives the same.
 sed -i 's/@Override \(public net.minecraft.server.ReloadableServerRegistries.Holder \)reloadableRegistries() {/@Override \1reloadableRegistries() { return UseLevel.LOOT; }\n        \1theirLoot() {/' "$ws/src/RigLevel.java"
-# Spawn protection is the host's: nothing is protected here.
-sed -i '0,/@Override public .*reloadableRegistries/s//@Override public boolean isUnderSpawnProtection(net.minecraft.server.level.ServerLevel l, net.minecraft.core.BlockPos p, net.minecraft.world.entity.player.Player q) { return false; }\n        &/' "$ws/src/RigLevel.java"
+# Spawn protection is the host's: only one block is ever protected here.
+sed -i '0,/@Override public .*reloadableRegistries/s//@Override public boolean isUnderSpawnProtection(net.minecraft.server.level.ServerLevel l, net.minecraft.core.BlockPos p, net.minecraft.world.entity.player.Player q) { return p.equals(UseLevel.guarded); }\n        &/' "$ws/src/RigLevel.java"
 grep -q isUnderSpawnProtection "$ws/src/RigLevel.java" || { echo "RigLevel.java has no place for isUnderSpawnProtection"; exit 1; }
 grep -q UseLevel.LOOT "$ws/src/RigLevel.java" || { echo "RigLevel.java has no reloadableRegistries to replace"; exit 1; }
+# The recipes of the vanilla data pack too, for WholeLevel.
+sed -i 's/^        staticTags.forEach(Registry.PendingTags::apply);/&\n        files = resources;/; s/^    public static RegistryAccess worldAccess() {/    static net.minecraft.server.packs.resources.ResourceManager files;\n    static net.minecraft.world.item.crafting.RecipeManager recipes() {\n        List<HolderLookup.RegistryLookup<?>> known = new java.util.ArrayList<>();\n        worldAccess.listRegistries().forEach(known::add);\n        return new net.minecraft.world.item.crafting.RecipeManager(net.minecraft.resources.RegistryDataLoader.load(files, known, net.minecraft.resources.RegistryDataLoader.RELOADABLE_REGISTRIES, Runnable::run).join());\n    }\n&/' "$ws/src/Support.java"
 "$java" -Xmx1g -m jdk.compiler/com.sun.tools.javac.Main -nowarn -proc:none -d "$cls" -cp "$cp" "$ws"/src/*.java "$here"/*.java > "$ws/javac.log" 2>&1 || { grep -v "^Note:" "$ws/javac.log"; exit 1; }
 (cd "$cls" && python3 -I -c "
 import zipfile

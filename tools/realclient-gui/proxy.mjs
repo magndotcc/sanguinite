@@ -157,12 +157,22 @@ class Session {
       case 'waypoint': {
         const f = { op: r.varint() }
         if (r.bool()) { f.who = p.subarray(r.pos, r.pos + 16).toString('hex'); r.i64(); r.i64() } else f.who = r.string()
-        r.string(); if (r.bool()) { r.u8(); r.u8(); r.u8() }
+        f.style = r.string(); if (r.bool()) f.colour = [r.u8(), r.u8(), r.u8()].map(v => v.toString(16).padStart(2, '0')).join('')
         f.kind = ['empty', 'place', 'chunk', 'way'][r.varint()]
+        if (f.kind === 'place') f.at = [r.varint() | 0, r.varint() | 0, r.varint() | 0]
+        if (f.kind === 'chunk') f.at = [r.varint() | 0, r.varint() | 0]
+        if (f.kind === 'way') f.at = [r.f32()]
         return fact('waypoint', f)
       }
       case 'game_rule_values': { const f = {}; for (let n = r.count(1000); n > 0; n--) { const k = r.string(); f[k.replace('minecraft:', '')] = r.string() } return fact('rules', { rules: f }) }
       case 'award_stats': { const n = r.varint(); const all = {}; for (let i = 0; i < n; i++) { const k = `${r.varint()}:${r.varint()}`; all[k] = r.varint() } return fact('stats', { all }) }
+      case 'block_update': { const { x, y, z } = r.instruction(); return fact('laid', { cells: [[x, y, z, r.varint()]] }) }
+      case 'section_blocks_update': {
+        const v = r.i64(); const [cx, cy, cz] = [Number(v >> 42n), Number(BigInt.asIntN(20, v)), Number(BigInt.asIntN(22, v >> 20n))]
+        const n = r.varint(); if (n > 12) return fact('laid', { many: n, at: [cx, cy, cz] })
+        return fact('laid', { cells: Array.from({ length: n }, () => { const c = BigInt(r.varlong()); const k = Number(c & 4095n); return [cx * 16 + (k >> 8), cy * 16 + (k & 15), cz * 16 + (k >> 4 & 15), Number(c >> 12n)] }) })
+      }
+      case 'block_entity_data': { const v = r.i64(); return fact('tile', { x: Number(v >> 38n), y: Number(BigInt.asIntN(12, v)), z: Number(BigInt.asIntN(26, v >> 12n)), text: p.toString('latin1').replace(/[^ -~]+/g, ' ').slice(0, 400) }) }
       case 'open_book': return fact('book', { hand: r.varint() })
       case 'show_dialog': return fact('dialog', { bytes: p.length })
       case 'clear_dialog': return fact('undialog')
@@ -191,8 +201,11 @@ class Session {
         try {
           for (let i = r.u8(); i !== 255; i = r.u8()) {
             const kind = r.varint()
-            if (!SIMPLE[kind]) break
-            const v = SIMPLE[kind](r)
+            const raw = () => { if (m) (m.raw ??= {})[i] = `${kind}:${p.subarray(r.pos, r.pos + 60).toString('hex')}` } // seen, but not understood
+            const from = r.pos
+            if (!SIMPLE[kind]) { raw(); break }
+            let v
+            try { v = SIMPLE[kind](r) } catch (e) { r.pos = from; raw(); throw e }
             if (id === this.me && i === 1) fact('air', { air: v })
             if (id === this.me && i === 6 && kind === POSE) fact('pose', { pose: v })
             if (m) { if (i === 0 && v & 1 && !(m.data[0] & 1)) { m.burned = Date.now(); fact('burns', { id, type: m.type }) } m.data[i] = v }
@@ -256,6 +269,7 @@ class Session {
       case 'paddle_boat': return fact('paddle', { left: r.bool(), right: r.bool() })
       case 'attack': return fact('attack', { id: r.varint() })
       case 'bundle_item_selected': return fact('chooses', { slot: r.varint(), at: r.varint() })
+      case 'jigsaw_generate': return fact('generate', { at: String(r.i64()), levels: r.varint(), keep: r.bool() })
       case 'set_game_rule': return fact('setsrule', { text: p.toString('latin1') })
       case 'change_game_mode': return fact('asksmode', { mode: r.varint() })
       case 'client_command': return fact('asks', { action: r.varint() })

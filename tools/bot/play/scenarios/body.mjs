@@ -57,8 +57,9 @@ async function falling (s) {
   await s.set(o, 'hay_block'); await sleep(200)
   // Hay takes four fifths of it: floor(9 - 3 = 6 blocks from its top, times 0.2) is 1.
   near('health after 9 blocks onto hay', (await fall(s, p, o, 10))?.health, 11)
-  await s.set(o, 'water'); await sleep(200)
-  same('health after a fall into water', await fall(s, p, o, 20), null)
+  // Four deep: only the tick ends a fall in water, not the packet, so whoever is through it within one tick is hurt in vanilla too.
+  await s.untilRuns(`fill ${o.x - 2} ${o.y} ${o.z - 2} ${o.x + 2} ${o.y + 3} ${o.z + 2} glass`); await s.untilRuns(`fill ${o.x - 1} ${o.y} ${o.z - 1} ${o.x + 1} ${o.y + 3} ${o.z + 1} water`); await p.sees(plus(o, 0, 3, 0), 'water')
+  const wet = await fall(s, p, o, 20); assert(!wet, `vanilla says nothing about health after a fall into water, here ${say(wet)}`)
   return 'falls of 3, 4 and 10 blocks, onto hay and into water'
 }
 

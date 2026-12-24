@@ -3,6 +3,7 @@
 //   stand          stops walking
 //   use X Y Z      right-clicks the top of that block, a bed for example
 //   creative SLOT ITEM COUNT   puts an item, by its number, into a slot as a creative client does
+//   bundle SLOT CHOICE   chooses in the bundle in that slot of the inventory window, then uses what the hand holds
 //   quit
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
@@ -11,6 +12,7 @@ const [dir, port] = process.argv.slice(2)
 const load = f => import(pathToFileURL(path.resolve(dir, f)))
 const { Bot } = await load('bot.mjs')
 const P = await load('lib/packets.mjs')
+const { Writer } = await load('lib/wire.mjs')
 const bot = new Bot({ host: '127.0.0.1', port: Number(port), name: 'Second', viewDistance: 4, record: false })
 await bot.login()
 console.log('joined')
@@ -21,6 +23,10 @@ readline.createInterface({ input: process.stdin }).on('line', l => {
   if (cmd === 'stand') circle = null
   if (cmd === 'use') { bot.send('play', 'use_item_on', P.useItemOn(0, { x, y, z }, 1, 0.5, 0.5, 0.5, false, false, ++sequence)); bot.send('play', 'punch') }
   if (cmd === 'creative') bot.send('play', 'set_creative_mode_slot', P.setCreativeModeSlot(x, P.encodeStack(y, z)))
+  if (cmd === 'bundle') {
+    const pick = new Writer(); pick.varint(x); pick.varint(y); bot.send('play', 'bundle_item_selected', pick)
+    const use = new Writer(); use.varint(0); use.varint(++sequence); use.f32(0); use.f32(0); bot.send('play', 'use_item', use)
+  }
   if (cmd === 'quit') process.exit(0)
   console.log('did', l)
 }).on('close', () => process.exit(0))

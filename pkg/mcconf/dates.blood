@@ -7,9 +7,15 @@ namespace mcconf
 /// Formats `at_ms` as vanilla does with local UTC offset `offset_seconds`:
 /// `2026-10-29 12:00:00 +0100`.
 pub fn format_list_date(at_ms: i64, offset_seconds: i64) -> str {
-    let ts = std.time.Timestamp { ns: at_ms * 1000 * 1000 }
-    let dt = std.time.at_offset(ts, offset_seconds)
-    let base = std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+    // Java adds the offset to the day and the time of day apart, so that nothing overflows.
+    let rem = floor_mod(at_ms, DAY_MS) + offset_seconds * 1000
+    let day = floor_div(at_ms, DAY_MS) + floor_div(rem, DAY_MS)
+    let (y, m, d) = java_day(day)
+    let s = floor_mod(rem, DAY_MS) / 1000
+    // Years before the first are counted backwards, without a sign.
+    let year = "${if y > 0 { y } else { 1 - y }}"
+    while year.len() < 4 { year = "0$year" }
+    let base = "$year-${two_digits(m)}-${two_digits(d)} ${two_digits(s / 3600)}:${two_digits(s / 60 % 60)}:${two_digits(s % 60)}"
     let sign = if offset_seconds < 0 { "-" } else { "+" }
     let abs = if offset_seconds < 0 { -offset_seconds } else { offset_seconds }
     let minutes = abs / 60
@@ -20,8 +26,7 @@ pub fn format_list_date(at_ms: i64, offset_seconds: i64) -> str {
 
 /// Formats `at_ms` in the system's local time zone. Needs `std.sys.Clock` for the zone offset.
 pub fn list_date(at_ms: i64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
-    let ts = std.time.Timestamp { ns: at_ms * 1000 * 1000 }
-    let offset = std.sys.Clock.zone_offset(ts)?
+    let offset = std.sys.Clock.zone_offset(near_moment(at_ms))?
     format_list_date(at_ms, offset)
 }
 
@@ -77,12 +82,54 @@ pub fn parse_list_date(text: str) -> Option<i64> {
     skip_space_tab(text, mut at)
     let gap = at > zone_from
     let offset = zone_offset(text, mut at, gap) ?? return .None
-    let months = year * 12 + month - 1
-    let y = floor_div(months, 12)
-    let m = floor_mod(months, 12) + 1
-    let days = civil_days(y, m) + day - 1
-    let seconds = days * 86400 + hour * 3600 + minute * 60 + second - offset
-    .Some(seconds * 1000)
+    let time = hour * 3600 + minute * 60 + second
+    let days = java_days(year, month, day - 1 + floor_div(time, 86400))
+    .Some((days * 86400 + floor_mod(time, 86400) - offset).wrapping_mul(1000))
+}
+
+const DAY_MS: i64 = 86400000
+
+/// The day on which the Gregorian calendar began, 15 October 1582, in days since 1970.
+const GREGORIAN_FROM: i64 = -141427
+
+/// A moment as the clock takes it, at most some 290 years from 1970; farther away it is the last such moment.
+fn near_moment(at_ms: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: std.num.clamp(at_ms, -9_000_000_000_000, 9_000_000_000_000) * 1000 * 1000 }
+}
+
+/// Days from 1970 to `more` days after the first of `month`, as Java's `GregorianCalendar` counts them: before
+/// `GREGORIAN_FROM` on the Julian calendar. Months below 1 and above 12 belong to other years. Months and years are `int`s there.
+fn java_days(year: i64, month: i64, more: i64) -> i64 {
+    let from_january = as_int(month - 1)
+    let y = as_int(year + floor_div(from_january, 12))
+    let m = floor_mod(from_january, 12) + 1
+    let gregorian = civil_days(y, m) + more
+    let julian = julian_days(y, m) + more
+    if year > 1582 { return if gregorian >= GREGORIAN_FROM { gregorian } else { julian } }
+    if year < 1582 { return julian }
+    // The ten days that were left out count on from the Julian 4 October.
+    if gregorian >= GREGORIAN_FROM { gregorian } else { julian }
+}
+
+/// Days from 1970 to the first of `month` in `year` on the Julian calendar.
+fn julian_days(year: i64, month: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    y * 365 + floor_div(y, 4) + (153 * m + 2) / 5 - 719470
+}
+
+/// Year, month and day of a day since 1970, on the calendar in use then.
+fn java_day(day: i64) -> (i64, i64, i64) {
+    if day >= GREGORIAN_FROM { return civil_from_days(day) }
+    let z = day + 719470
+    let four = floor_div(z, 1461)
+    let in_four = z - four * 1461
+    let years = (in_four - in_four / 1460) / 365
+    let in_year = in_four - years * 365
+    let mp = (5 * in_year + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = four * 4 + years
+    (if m <= 2 { y + 1 } else { y }, m, in_year - (153 * mp + 2) / 5 + 1)
 }
 
 fn skip_space_tab(text: str, mut at: u64) {
@@ -95,21 +142,51 @@ fn skip_space_tab(text: str, mut at: u64) {
     }
 }
 
+/// A whole number as Java's `DecimalFormat` reads it, with a minus sign or an exponent (`1E3`), as an `int`: a `long` is cut to its
+/// lower 32 bits, and what is no `long` is the nearest `int`.
 fn date_number(text: str, mut at: u64) -> Option<i64> {
-    let start = at
-    let n: i64 = 0
-    while at < text.len() {
-        let b = text.byte(at)
-        if b < '0' || b > '9' {
-            break
+    let negative = at < text.len() && text.byte(at) == '-'
+    if negative { at += 1 }
+    let from = at
+    let to = digits_end(text, from)
+    if to == from { return .None }
+    at = to
+    let shift: i64 = 0
+    if to < text.len() && text.byte(to) == 'E' {
+        let down = to + 1 < text.len() && text.byte(to + 1) == '-'
+        let first = if down { to + 2 } else { to + 1 }
+        let last = digits_end(text, first)
+        if last > first {
+            for i in first..last { shift = std.num.min(shift * 10 + (text.byte(i) - '0').to_i64(), 1_000_000) }
+            if down { shift = -shift }
+            at = last
         }
-        if n > 100000000000 {
-            return .None
-        }
-        n = n * 10 + (b - '0').to_i64()
-        at += 1
     }
-    if at == start { .None } else { .Some(n) }
+    let whole = (to - from).to_i64() + shift
+    let n: i64 = 0
+    let zero = true
+    for i in from..to { if text.byte(i) != '0' { zero = false } }
+    if zero { return .Some(0) }
+    let i: i64 = 0
+    while i < whole {
+        let digit: i64 = if i < (to - from).to_i64() { (text.byte(from + i.to_u64()) - '0').to_i64() } else { 0 }
+        if n > (9223372036854775807 - digit) / 10 { return .Some(if negative { -2147483648 } else { 2147483647 }) }
+        n = n * 10 + digit
+        i += 1
+    }
+    .Some(as_int(if negative { -n } else { n }))
+}
+
+/// The lower 32 bits, as Java's cast to `int` leaves them.
+fn as_int(n: i64) -> i64 {
+    let low = floor_mod(n, 4294967296)
+    if low >= 2147483648 { low - 4294967296 } else { low }
+}
+
+fn digits_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    at
 }
 
 fn expect_byte(text: str, mut at: u64, b: u8) -> bool {
@@ -264,8 +341,7 @@ pub fn month_later_at(now_ms: i64, offset_seconds: i64) -> i64 {
 /// A month after `now_ms` in the system's local time zone, matching Java's
 /// `Calendar.add(MONTH, 1)` across daylight-saving changes.
 pub fn month_later(now_ms: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
-    let now_ts = std.time.Timestamp { ns: now_ms * 1000 * 1000 }
-    let now_off = std.sys.Clock.zone_offset(now_ts)?
+    let now_off = std.sys.Clock.zone_offset(near_moment(now_ms))?
     let wall = now_ms + now_off * 1000
     let day = floor_div(wall, 86400000)
     let rem = floor_mod(wall, 86400000)
@@ -279,8 +355,7 @@ pub fn month_later(now_ms: i64) -> i64 needs { std.sys.Clock } fails { std.sys.I
     let probes = [target_wall - 86400000, target_wall, target_wall + 86400000]
     let offsets = Vec.new<i64>()
     for p in probes {
-        let ts = std.time.Timestamp { ns: p * 1000 * 1000 }
-        let o = std.sys.Clock.zone_offset(ts)?
+        let o = std.sys.Clock.zone_offset(near_moment(p))?
         let seen = false
         for i in 0..offsets.len() {
             if offsets[i] == o {

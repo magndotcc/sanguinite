@@ -135,7 +135,7 @@ class Server {
     const line = hidden.map(d => `mount -t tmpfs none ${d}`).join(' && ') + ` && cd ${dir} && exec taskset -c ${SERVER_CPUS} "$@"`
     this.exit = undefined; this.log = ''
     const t0 = performance.now()
-    this.p = spawn('unshare', ['-m', 'sh', '-c', line, 'sh', ...this.s.command()], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8' } })
+    this.p = spawn('unshare', ['-m', 'sh', '-c', line, 'sh', ...this.s.command()], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8', BMC_SESSION_SERVER: 'http://127.0.0.1:1' } })
     this.p.stdin.on('error', () => {})
     this.p.stdout.on('data', d => { this.log += d }); this.p.stderr.on('data', d => { this.log += d })
     this.gone = new Promise(resolve => this.p.on('exit', (c, sig) => { this.exit = c ?? sig; resolve() }))
@@ -167,10 +167,10 @@ class Server {
 }
 
 class Swarm {
-  constructor (n, { view = VIEW, batch = 25 } = {}) {
+  constructor (n, { view = VIEW, batch = 25, from = 0 } = {}) {
     this.n = n; this.next = 1
     const k = Math.min(BOT_WORKERS, n)
-    this.workers = Array.from({ length: k }, (_, i) => ({ first: i, w: new Worker(new URL('./swarm.mjs', import.meta.url), { workerData: { ids: Array.from({ length: n }, (_, j) => j).filter(j => j % k === i), opts: { port: PORT, view, batch } } }) }))
+    this.workers = Array.from({ length: k }, (_, i) => ({ first: i, w: new Worker(new URL('./swarm.mjs', import.meta.url), { workerData: { ids: Array.from({ length: n }, (_, j) => j).filter(j => j % k === i).map(j => j + from), opts: { port: PORT, view, batch } } }) }))
   }
 
   async ask (m) {
@@ -225,15 +225,17 @@ async function measureIdle (name, run) {
   put({ what: 'idle', name, run, cpuPercent: (c1 - c0) / (t1 - t0) * 100, memory: memory(s.pids()), threads: s.pids().reduce((n, p) => n + fs.readdirSync(`/proc/${p}/task`).length, 0) })
   await s.stop()
 }
-async function measureJoin (name, run) {
+// With `made` somebody is there already and every chunk made, so that only what each player costs is measured: --only joinmade.
+async function measureJoin (name, run, made = false) {
   const n = 200; const s = new Server(name); await s.start(); await sleep(3000)
+  const host = made && new Swarm(1, { from: n }); if (host) { await host.ask({ do: 'join', gap: 0 }); await host.settled() }
   const w = new Swarm(n); const c0 = cpuMs(s.pids())
   const r = await w.ask({ do: 'join', gap: 0 })
   const ok = r.bots.filter(b => b.joined)
   const first = Math.min(...r.bots.map(b => b.started)); const last = Math.max(...ok.map(b => b.started + b.joinMs))
   const done = await w.settled()
-  put({ what: 'join', name, run, bots: n, ...problems(done.bots), joinsPerSecond: ok.length / (last - first) * 1000, joinMsMedian: median(ok.map(b => b.joinMs)), allChunksMs: done.last - first, unfinished: done.unfinished, fewestChunks: done.fewest, longestPauseMs: done.pause, chunksEach: median(done.bots.map(b => b.total.chunks)), kbEach: median(done.bots.map(b => b.total.bytes)) / 1024, cpuMsPerJoin: (cpuMs(s.pids()) - c0) / n, peakMb: memory(s.pids()).peak })
-  await w.ask({ do: 'close' }); await s.stop()
+  put({ what: made ? 'joinmade' : 'join', name, run, bots: n, ...problems(done.bots), joinsPerSecond: ok.length / (last - first) * 1000, joinMsMedian: median(ok.map(b => b.joinMs)), allChunksMs: done.last - first, unfinished: done.unfinished, fewestChunks: done.fewest, longestPauseMs: done.pause, chunksEach: median(done.bots.map(b => b.total.chunks)), kbEach: median(done.bots.map(b => b.total.bytes)) / 1024, cpuMsPerJoin: (cpuMs(s.pids()) - c0) / n, peakMb: memory(s.pids()).peak })
+  await w.ask({ do: 'close' }); if (host) await host.ask({ do: 'close' }); await s.stop()
 }
 async function measureLoad (name, run, n, mode) {
   const s = new Server(name); await s.start(); await sleep(2000); await s.findTick()
@@ -307,20 +309,20 @@ async function measureLife (name, run) {
   let w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); await w.settled(400, 60000)
   const mark = s.log.length
   for (const l of ['difficulty normal', 'time set 18000', 'effect give @a resistance 1000 4', 'gamerule spawn_mobs true']) s.say(l)
-  const around = (mob, x, z, more = '') => s.say(`execute at @a run summon ${mob} ~${x} ~1 ~${z} ${more}`)
+  const around = (mob, x, z, more = '') => s.say(`execute at @a run summon ${mob} ~${x} ~1 ~${z} ${more}`.trim())
   for (let i = 0; i < 3; i++) {
     for (const m of ['zombie', 'skeleton', 'spider', 'creeper', 'piglin{IsImmuneToZombification:1b}', 'pillager']) { const [id, tag] = m.split(/(?=\{)/); around(id, 4 + i, -4 + i, tag) }
     for (const m of ['villager', 'villager', 'iron_golem', 'cow', 'wolf', 'axolotl', 'item', 'hoglin']) if (m !== 'item') around(m, -4 - i, 4 + i)
   }
   await w.ask({ do: 'mode', mode: 'spread' }); await sleep(8000); s.say('save-all'); await sleep(2000)
   s.say('execute in the_nether run tp @a 0 90 0'); await sleep(8000); s.say('save-all flush'); await sleep(1500)
-  const summoned = [...s.log.slice(mark).matchAll(/Summoned new/g)].length
+  const said = s.log.slice(mark); const summoned = [...said.matchAll(/Summoned new/g)].length
   await w.ask({ do: 'close' }); await s.stop()
   await s.start({ flat: false, keep: true }); w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); await w.settled(400, 60000)
   await w.ask({ do: 'mode', mode: 'spread' }); await sleep(4000); s.say('tick query'); await sleep(300)
   put({ what: 'life', name, run, bots: n, summoned, tickP99: +(s.log.match(/P99: ([\d.]+) ?ms/)?.[1] ?? 0) })
   await w.ask({ do: 'close' }); await s.stop()
-  if (summoned < 30 * n) throw new Error(`only ${summoned} mobs were summoned: ${s.log.slice(0, 300)}`)
+  if (summoned < 30 * n) throw new Error(`only ${summoned} mobs were summoned: ${said.slice(0, 1500)}`)
 }
 // Block entities at work beside one player, each kind by itself and all together, against the same world without them. Not among
 // the usual measurements: --only tiles. bmc only: the others are not told what to do at their consoles in this way.
@@ -394,7 +396,7 @@ const attempt = async (what, name, run, f) => { try { await f() } catch (e) { pu
 for (let run = 1; run <= +opt.runs; run++) {
   // The servers take turns, so that a change of the machine's mood hits all of them.
   const turn = names.map((_, i) => names[(i + run - 1) % names.length])
-  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['tiles', measureTiles], ['life', measureLife]]) {
+  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['tiles', measureTiles], ['life', measureLife]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
   if (only.has('load')) {

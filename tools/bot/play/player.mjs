@@ -1,6 +1,7 @@
 // A player of the playtest: the test client of ../bot.mjs with a body that walks and falls like vanilla's, and with
 // everything the server has said about blocks, items, entities, health and experience.
 import zlib from 'zlib'
+import { AsyncLocalStorage } from 'async_hooks'
 import { Bot } from '../bot.mjs'
 import { Reader, Writer, ProtoError, readNbt, componentText, bytesToUuid } from '../lib/wire.mjs'
 import * as P from '../lib/packets.mjs'
@@ -15,12 +16,22 @@ export const beside = (p, face, n = 1) => ({ x: p.x + STEP[face][0] * n, y: p.y 
 export const plus = (p, x, y, z) => ({ x: p.x + x, y: p.y + y, z: p.z + z })
 export const text = p => `${p.x} ${p.y} ${p.z}`
 
+/// The stage whose scenario is running: its `clock` is the last game time its players were told, once a second.
+export const scene = new AsyncLocalStorage()
+
+/// Waits for `ready`, for `timeout` milliseconds of a server that keeps its 20 ticks a second. One on a busy machine gets
+/// as many ticks as that, in at most four times as long; `late` counts how often that was needed.
 export async function until (ready, timeout, why) {
-  const end = Date.now() + timeout
+  const began = Date.now(), end = began + timeout, stage = scene.getStore(), first = stage?.clock
+  const behind = () => first !== undefined && Date.now() < began + 4 * timeout && stage.clock - first < Math.max(20, timeout / 50 - 20)
+  let late = false
   for (;;) {
     const got = await ready()
     if (got) return got
-    if (Date.now() > end) throw new Error(typeof why === 'function' ? why() : why)
+    if (Date.now() > end) {
+      if (!behind()) throw new Error(typeof why === 'function' ? why() : why)
+      if (!late) { late = true; stage.late++ }
+    }
     await sleep(20)
   }
 }
@@ -34,6 +45,11 @@ export function readStack (r) {
   if (count <= 0) return null
   const s = { count, id: r.varint(), parts: {} }
   s.name = ids.itemName(s.id)
+  readParts(r, s)
+  return s
+}
+
+function readParts (r, s) {
   const added = r.varint(), removed = r.varint()
   for (let i = 0; i < added; i++) {
     const name = ids.componentName(r.varint())
@@ -49,11 +65,17 @@ export function readStack (r) {
       if (r.bool()) r.i32()
       if (r.varint()) throw new Unknown('a potion with effects of its own')
       if (r.bool()) r.string()
-    }
-    else throw new Unknown(`component ${name}`)
+    } else if (name === 'container') {
+      // What a shulker box holds: for each place whether anything is there, and there the item stands before its count.
+      s.parts[name] = []
+      for (let n = r.count(256); n > 0; n--) {
+        if (!r.bool()) { s.parts[name].push(null); continue }
+        const c = { id: r.varint(), count: r.varint(), parts: {} }
+        c.name = ids.itemName(c.id); readParts(r, c); s.parts[name].push(c)
+      }
+    } else throw new Unknown(`component ${name}`)
   }
   for (let i = 0; i < removed; i++) s.parts[ids.componentName(r.varint())] = null
-  return s
 }
 
 function readEntityValue (r) {
@@ -106,6 +128,7 @@ export class Player extends Bot {
     this.effects = new Map()
     this.clocks = new Map() // ticks by the clock's number; most packets name none
     this.maps = new Map()
+    this.curses = 0 // how often an elder guardian showed itself
     this.bosses = new Map() // the bars at the top, by UUID: name, progress
     this.counted = new Map() // the statistics, by kind:name
     this.toldStats = 0
@@ -265,7 +288,7 @@ export class Player extends Bot {
       }
       case 'show_dialog': { const known = r.varint(); this.dialog = known > 0 ? { number: known - 1 } : { written: readNbt(r) }; if (r.left()) throw new ProtoError(`${r.left()} bytes too many`); break }
       case 'clear_dialog': this.dialog = null; break
-      case 'game_event': { const what = r.u8(), v = r.f32(); if (what === 3) this.gameMode = v; break }
+      case 'game_event': { const what = r.u8(), v = r.f32(); if (what === 3) this.gameMode = v; if (what === 10) this.curses++; break }
       case 'boss_event': {
         const id = bytesToUuid(r.uuid()), what = r.varint(), b = this.bosses.get(id)
         if (what === 0) { this.bosses.set(id, { name: componentText(readNbt(r)), progress: r.f32(), color: r.varint(), overlay: r.varint(), flags: r.u8() }) } else if (!b) throw new ProtoError('news of a boss bar that is not there')
@@ -309,7 +332,7 @@ export class Player extends Bot {
       case 'container_set_data': { const id = r.varint(), key = r.i16(), v = r.i16(); if (this.window?.id === id) this.window.data[key] = v; break }
       case 'set_player_inventory': { const cell = r.varint(); this.cells[cell] = readStack(r); break }
       case 'set_cursor_item': this.cursor = readStack(r); break
-      case 'set_time': for (const c of P.decodeSetTime(payload).clocks) this.clocks.set(c.clock, Number(c.totalTicks)); break
+      case 'set_time': this.gameTime = Number(P.decodeSetTime(payload).gameTime); for (const c of P.decodeSetTime(payload).clocks) this.clocks.set(c.clock, Number(c.totalTicks)); break
       case 'set_held_slot': this.held = r.varint(); break
       case 'open_screen': { const id = r.varint(), type = ids.menuName(r.varint()); this.window = { id, type, title: componentText(readNbt(r)), own: [], data: {}, size: null }; break }
       case 'container_close': this.window = null; break
@@ -352,6 +375,9 @@ export class Player extends Bot {
       const k = slot - this.window.size
       if (this.window.size === null || k < 0) this.window.own[slot] = stack
       else this.cells[k < 27 ? k + 9 : k - 27] = stack
+    } else if (!this.window && this.shutWindow?.id === id && this.shutWindow.size !== null) {
+      const k = slot - this.shutWindow.size
+      if (k >= 0) this.cells[k < 27 ? k + 9 : k - 27] = stack
     }
   }
 
@@ -455,9 +481,10 @@ export class Player extends Bot {
           else { bumped = true; if (this.ground && !this._blocked(this.at.x, this.at.y + 1.2, this.at.z)) { this.speed = 0.42; this.ground = false } }
         }
       }
+      if (this.gliding) this._glide()
       if (this.leap && this.ground) { this.speed = 0.42; this.ground = false }
       this.leap = false
-      if (!(this.fly && this.gameMode !== 0)) {
+      if (!this.gliding && !(this.fly && this.gameMode !== 0)) {
         const top = this._height(this.at.x, this.at.y, this.at.z)
         if (top !== undefined) {
           if (this.ground && top <= this.at.y + 0.6 && top >= this.at.y - 1e-9) this.at.y = top
@@ -481,6 +508,24 @@ export class Player extends Bot {
     else if (wasGround !== this.ground) this.send('play', 'move_player_status_only', P.movePlayerStatusOnly(flags))
     this.sent = { yaw: this.yaw, pitch: this.pitch, moves: this.moves }
     this.send('play', 'client_tick_end')
+  }
+
+  /// `LivingEntity.updateFallFlyingMovement`, and the push of `FireworkRocketEntity.tick` while one is burning. Ends on the ground.
+  _glide () {
+    const m = this.gliding, lean = this.pitch * Math.PI / 180, yaw = this.yaw * Math.PI / 180
+    const look = { x: -Math.sin(yaw) * Math.cos(lean), y: -Math.sin(lean), z: Math.cos(yaw) * Math.cos(lean) }
+    if (this.near('firework_rocket', 12).length) for (const k of ['x', 'y', 'z']) m[k] += look[k] * 0.1 + (look[k] * 1.5 - m[k]) * 0.5
+    const flat = Math.hypot(look.x, look.z), went = Math.hypot(m.x, m.z), lift = Math.cos(lean) ** 2
+    m.y += 0.08 * (-1 + lift * 0.75)
+    if (m.y < 0 && flat > 0) { const c = m.y * -0.1 * lift; m.x += look.x * c / flat; m.y += c; m.z += look.z * c / flat }
+    if (lean < 0 && flat > 0) { const c = went * -Math.sin(lean) * 0.04; m.x -= look.x * c / flat; m.y += c * 3.2; m.z -= look.z * c / flat }
+    if (flat > 0) { m.x += (look.x / flat * went - m.x) * 0.1; m.z += (look.z / flat * went - m.z) * 0.1 }
+    m.x *= 0.99; m.y *= 0.98; m.z *= 0.99
+    // Not into what has not come yet: a client waits at the edge of its world.
+    if (this.block({ x: Math.floor(this.at.x + m.x), y: 0, z: Math.floor(this.at.z + m.z) }) === undefined) { this.waited = (this.waited ?? 0) + 1; return }
+    const top = this._height(this.at.x, this.at.y, this.at.z)
+    this.at.x += m.x; this.at.z += m.z
+    if (top !== undefined && this.at.y + m.y <= top) { this.at.y = top; this.ground = true; this.speed = 0; this.gliding = null } else { this.at.y += m.y; this.ground = false }
   }
 
   _ride () {
@@ -617,7 +662,8 @@ export class Player extends Bot {
 
   async shut () {
     const w = new Writer(); w.varint(this.window?.id ?? 0); this.send('play', 'container_close', w)
-    this.window = null
+    // A late answer to the last click still counts: a client has worked out what that does by itself, this one has not.
+    this.shutWindow = this.window && { id: this.window.id, size: this.window.size }; this.window = null
     await sleep(150)
   }
 
@@ -642,7 +688,10 @@ export class Player extends Bot {
 
   /// Carries `count` of an item from the inventory to a slot, one right click each.
   async put (name, slot, count = 1) {
-    const cell = this.cells.findIndex((s, i) => i < 36 && s?.name === name && s.count >= count)
+    // On a busy machine the answer to the click before may still be on its way.
+    const find = () => this.cells.findIndex((s, i) => i < 36 && s?.name === name && s.count >= count)
+    await until(() => find() >= 0, 2000, '').catch(() => {})
+    const cell = find()
     if (cell < 0) throw new Error(`${this.name} has not ${count} ${name} to put in slot ${slot}: ${this.describe()}`)
     const all = this.cells[cell].count === count
     await this.click(this.slotOf(cell))

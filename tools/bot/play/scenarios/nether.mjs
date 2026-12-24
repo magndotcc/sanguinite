@@ -24,7 +24,9 @@ async function fortress (s) {
   await until(() => p.gameMode === 0 && Math.abs(p.at.y - 100) < 0.1, 3000, () => `setting up: not in the room: mode ${p.gameMode}, ${JSON.stringify(p.at)}, on ${p.blockName(plus(o, 0, -1, 0))}`); await p.settle()
   await s.must('effect give Alchemist resistance infinite 10 true'); await s.must('effect give Alchemist strength infinite 20 true')
   await s.give(p, 'diamond_sword'); await p.hold('diamond_sword')
-  await s.must(`${THERE} setblock ${x + 3} 100 ${z + 3} spawner{SpawnData:{entity:{id:"minecraft:blaze"}},Delay:20s,MinSpawnDelay:100s,MaxSpawnDelay:200s}`)
+  // In the middle: it reaches four blocks far, and the walls are five away.
+  await s.must(`${THERE} tp Alchemist ${x + 0.5} 100 ${z + 3.5}`)
+  await s.must(`${THERE} setblock ${x} 100 ${z} spawner{SpawnData:{entity:{id:"minecraft:blaze"}},Delay:20s,MinSpawnDelay:100s,MaxSpawnDelay:200s}`)
   await s.sign('spawners', () => p.near('blaze', 12).length, 15000, 'a spawner makes no blaze')
   let killed = 0
   await until(async () => {
@@ -35,7 +37,7 @@ async function fortress (s) {
     }
     return p.lying('blaze_rod', 12).length || p.count('blaze_rod')
   }, 45000, () => `${killed} blazes killed, and no rod`)
-  await s.must(`${THERE} setblock ${x + 3} 100 ${z + 3} air`); await s.must('kill @e[type=blaze]')
+  await s.must(`${THERE} setblock ${x} 100 ${z} air`); await s.server.run('kill @e[type=blaze]')
   if (!p.count('blaze_rod')) await collect(p, 'blaze_rod', p.lying('blaze_rod', 12)[0])
   let now = await p.stats(); assert(now('killed:blaze') >= 1, 'killing blazes is not counted')
   // One rod is two powders, in the hands' own grid.
@@ -72,12 +74,14 @@ async function fortress (s) {
   await s.must('effect clear Alchemist'); await until(() => !p.effects.size, 2000, 'setting up: /effect clear')
   await p.hold('potion'); await p.useItem()
   const e = await until(() => p.effects.get(effect('fire_resistance')), 4000, 'the potion does nothing')
-  same('ticks of fire resistance', e.ticks, 3600); await p.has('glass_bottle', 1)
+  const lasts = e.ticks; await p.has('glass_bottle', 1)
   const health = p.health.health
   await s.must(`${THERE} setblock ${p.feet().x} 100 ${p.feet().z} lava`); await sleep(2000)
   same('health after two seconds in lava', p.health.health, health)
   await s.must('effect clear Alchemist'); await until(() => p.health.health < health, 3000, 'lava does nothing without the potion')
   now = await p.stats(); same('potions drunk', now('used:potion'), 1); same('brewing stands opened', now('custom:interact_with_brewingstand'), 1)
+  // `LivingEntity.tick`: the item is used up after the effects have ticked, so none of it is gone when the client is told.
+  same('ticks of fire resistance', lasts, 3600)
   return `${JSON.stringify(has)}, ${killed} blazes, three potions, one drunk in lava`
 }
 

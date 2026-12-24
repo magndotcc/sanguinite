@@ -9,7 +9,9 @@ import { saveMobs } from './saved.mjs'
 export class Waiting extends Error { constructor (feature, saw) { super(saw); this.feature = feature } }
 
 export class Stage {
-  constructor (opts) { this.opts = opts; this.players = []; this.server = new Server(opts) }
+  constructor (opts) { this.opts = opts; this.players = []; this.late = 0; this.server = new Server(opts) }
+
+  get clock () { const all = this.players.map(p => p.gameTime).filter(t => t !== undefined); return all.length ? Math.max(...all) : undefined }
 
   /// The usual place: a flat world, day, no mobs of its own, nothing that changes by itself.
   /// `saved` has mobs that are there from the start, for `saved()`.
@@ -88,13 +90,8 @@ export class Stage {
 
   /// Waits for the first sign of a feature. Without any the scenario waits for it; wrong signs are for asserts.
   async sign (feature, ready, timeout, saw) {
-    const end = Date.now() + timeout
-    for (;;) {
-      const got = ready()
-      if (got) return got
-      if (Date.now() > end) throw new Waiting(feature, typeof saw === 'function' ? saw() : saw)
-      await sleep(20)
-    }
+    const none = {}
+    try { return await until(ready, timeout, () => { throw none }) } catch (e) { if (e === none) throw new Waiting(feature, typeof saw === 'function' ? saw() : saw); throw e }
   }
 
   /// The mob of the scenario's `saved` list that stands nearest to `at`: scenarios about mobs need no /summon for them.

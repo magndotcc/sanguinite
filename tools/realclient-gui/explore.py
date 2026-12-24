@@ -259,6 +259,110 @@ def locator():
         gone_other()
 
 
+def bar():
+    """Mobs on the locator bar: by their range, colour, team and style, near, some chunks off and far; hidden, dead, and after a restart."""
+    hands.stage("creative")
+    for line in ("gamerule locator_bar true", "gamerule spawn_mobs false", "kill @e[type=!player]", "team add pinks", "team modify pinks color light_purple"):
+        t.con(line, 0.05)
+    t.tp(10.5, 151, 3.5, 0, 0)
+    sends = 'attributes:[{id:"minecraft:waypoint_transmit_range",base:%s}]'
+    who = {}
+
+    def make(name, kind, x, z, reach, more=""):
+        t.con(f'summon {kind} {x} 151 {z} {{NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Silent:1b,Tags:["{name}"],{sends % reach}{more}}}', 0.15)
+        n = [int(v) & 0xffffffff for v in re.findall(r"-?\d+", t.con(f"data get entity {one(name)} UUID", 0.05).split("[I;")[-1].split("]")[0])]
+        who[name] = "".join(f"{v:08x}" for v in n)
+
+    one = lambda name: f"@e[tag={name},limit=1]"
+    told = lambda mark, name, op, seconds=2.0, **want: t.wait(mark, "waypoint", seconds, lambda f: all(f.get(k) == v for k, v in want.items()), who=who[name], op=op)
+    said = lambda mark, name: [{k: v for k, v in f.items() if k not in ("t", "k", "who")} for f in t.since(mark, "waypoint", who=who[name])][-4:]
+
+    mark = t.poll()
+    make("near", "cow", 6.5, 12.5, "1000.0")
+    t.check("a mob that sends is told by its place", told(mark, "near", 0, kind="place", at=[6, 151, 12], style="minecraft:default"), said(mark, "near"))
+    make("mute", "pig", 14.5, 12.5, "0.0")
+    make("short", "sheep", 10.5, 16.5, "8.0")
+    time.sleep(0.6)
+    t.check("one without a range is not told", not t.since(mark, "waypoint", who=who["mute"]), said(mark, "mute"))
+    t.check("nor one whose range is too short", not t.since(mark, "waypoint", who=who["short"]), said(mark, "short"))
+    t.play("shot l1-one")
+    mark = t.poll()
+    t.tp(10.5, 151, 10.5, 0, 0)
+    t.check("but it is from nearby", told(mark, "short", 0), said(mark, "short"))
+    t.tp(10.5, 151, 3.5, 0, 0)
+    t.check("and goes when one leaves", told(mark, "short", 1), said(mark, "short"))
+    mark = t.poll()
+    t.con(f"attribute {one('mute')} minecraft:waypoint_transmit_range base set 500", 0.05)
+    t.check("/attribute makes one send", told(mark, "mute", 0), said(mark, "mute"))
+
+    mark = t.poll()
+    t.con(f"waypoint modify {one('near')} color hex 12AB34", 0.05)
+    t.check("a colour of one's own", told(mark, "near", 0, colour="12ab34"), said(mark, "near"))
+    t.con(f"waypoint modify {one('mute')} color red", 0.05)
+    t.check("a named colour", told(mark, "mute", 0, colour="ff5555"), said(mark, "mute"))
+    t.con(f"waypoint modify {one('mute')} style set minecraft:bowtie", 0.05)
+    t.check("another style", told(mark, "mute", 0, style="minecraft:bowtie", colour="ff5555"), said(mark, "mute"))
+    t.play("wait 0.3; shot l2-green-and-red-bowtie")
+    mark = t.poll()
+    t.con(f"team join pinks {one('short')}", 0.05)
+    t.con(f"attribute {one('short')} minecraft:waypoint_transmit_range base set 300", 0.05)
+    t.check("a team's colour", told(mark, "short", 0, colour="ff55ff"), said(mark, "short"))
+    t.play("wait 0.3; shot l3-pink-too")
+    said3 = t.con("waypoint list", 0.3)
+    t.check("/waypoint list counts them and the player", re.search(r"\b4 waypoint", said3), said3[-200:])
+    mark = t.poll()
+    t.con(f"waypoint modify {one('mute')} style reset", 0.05)
+    t.con(f"waypoint modify {one('mute')} color reset", 0.05)
+    t.check("both taken back", t.wait(mark, "waypoint", 2, lambda f: f["style"] == "minecraft:default" and "colour" not in f, who=who["mute"], op=0), said(mark, "mute"))
+
+    mark = t.poll()
+    t.con(f"tp {one('near')} 8.5 153 12.5", 0.05)
+    t.check("moving is told", t.wait(mark, "waypoint", 2, lambda f: f["op"] in (0, 2) and f.get("at") == [8, 153, 12], who=who["near"]), said(mark, "near"))
+    t.con("forceload add 200 0 215 15", 0.05)
+    t.con("forceload add 600 0 615 15", 0.05)
+    t.ask_or_none("loaded 205 151 5", seconds=15)
+    t.ask_or_none("loaded 605 151 5", seconds=15)
+    for name, x, kind, at in (("near", 205.5, "chunk", [12, 0]), ("short", 605.5, "way", None)):
+        t.con(f"attribute {one(name)} minecraft:waypoint_transmit_range base set 5000", 0.05)
+        mark = t.poll()
+        t.con(f"tp {one(name)} {x} 151 5.5", 0.05)
+        f = told(mark, name, 0, 3, kind=kind)
+        t.check(f"{x:.0f} blocks off it is told by its {kind}", f and (at is None or f["at"] == at), said(mark, name))
+        if kind == "way" and f:  # east of the player: this far a quarter turn, by vanilla's sum
+            dx, dz = 10.5 - x, 3.5 - 5.5
+            want = math.atan2(dx, -dz)
+            t.check("and the direction is right", abs(f["at"][0] - want) < 0.02, (f["at"], want))
+    t.tp(10.5, 151, 3.5, -90, 0)
+    t.play("wait 0.3; shot l4-far-ones")
+    t.tp(10.5, 151, 3.5, 0, 0)
+
+    mark = t.poll()
+    make("masked", "zombie", 10.5, 9.5, "1000.0")
+    t.check("a zombie is told", told(mark, "masked", 0), said(mark, "masked"))
+    mark = t.poll()
+    t.con(f"item replace entity {one('masked')} armor.head with carved_pumpkin", 0.05)
+    t.check("a pumpkin on its head hides it", told(mark, "masked", 1), said(mark, "masked"))
+    mark = t.poll()
+    t.con(f"attribute {t.N} minecraft:waypoint_receive_range base set 5", 0.05)
+    t.check("a player who receives only 5 blocks loses the rest", told(mark, "mute", 1), said(mark, "mute"))
+    t.con(f"attribute {t.N} minecraft:waypoint_receive_range base reset", 0.05)
+    t.check("and gets them back", told(mark, "mute", 0), said(mark, "mute"))
+    mark = t.poll()
+    t.con(f"kill {one('mute')}", 0.05)
+    t.check("a dead one goes", told(mark, "mute", 1, 4), said(mark, "mute"))
+
+    t.con(f"tp {one('near')} 8.5 151 12.5", 0.3)
+    mark = t.bounce()
+    t.check("after a restart it is told in its colour", told(mark, "near", 0, 10, colour="12ab34"), said(mark, "near"))
+    t.check("and the far one by its direction", told(mark, "short", 0, 10, kind="way", colour="ff55ff"), said(mark, "short"))
+    t.play("shot l5-after-restart")
+    mark = t.poll()
+    t.con("gamerule locator_bar false", 0.05)
+    t.check("the rule takes them away", told(mark, "near", 1) and told(mark, "short", 1), said(mark, "near"))
+    for line in ("gamerule locator_bar true", "gamerule spawn_mobs true", "forceload remove all", "kill @e[type=!player]", "team remove pinks"):
+        t.con(line, 0.05)
+
+
 # ---- rarer mobs
 
 def uuid_of_player():

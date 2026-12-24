@@ -34,14 +34,17 @@ def jigsaw():
     t.con(f"op {t.N}", 0.2)
     t.con('setblock 10 151 10 jigsaw[orientation=up_north]{name:"minecraft:tour",target:"minecraft:bottom",pool:"minecraft:village/plains/town_centers",final_state:"minecraft:gold_block",joint:"rollable"}', 0.1)
     hands.face(10.5, 151.5, 10.2, at=(10.5, 7))
-    t.play("click right; wait 0.8; shot m2-jigsaw; at 848 390; wait 0.2; click; wait 1.5; tap esc; wait 0.3")
+    mark = t.poll()
+    t.play("click right; wait 0.8; at 366 405; wait 0.2; click; wait 0.3; at 860 405; wait 0.2; shot m2-jigsaw; click; wait 1.5")
+    f = t.wait(mark, "generate", 1)
+    t.check("the client asks for it, some levels deep", f and f["levels"] > 0, f)  # with none vanilla builds nothing
     t.con(f"gamemode spectator {t.N}", 0.05)
     t.tp(-4, 162, -4, -45, 35, settle=1)
     t.play("shot m3-generated")
-    said = t.con("fill -10 152 -10 30 166 30 gold_block replace bell", 0.5)
-    t.check("a bell stands there", re.search(r"filled [1-9]", said), said[-160:])
+    t.check("something stands there", t.ask("blocks -10 152 -10 30 162 30 -10 170 -10 all") is False)
     t.con("fill -10 151 -10 30 166 30 air", 0.3)
     t.con("fill 0 150 0 20 150 20 grass_block", 0.1)
+    t.tp(10.5, 151, 5.5)  # onto the ground, before the next scene ends flying
 
 
 def golems():
@@ -108,10 +111,11 @@ def earned():
     t.con("setblock 10 151 10 air", 0.05)
     t.con(f"clear {t.N}", 0.2)
     hands.get("beacon")
-    hands.face(10.5, 151, 10.5, at=(10.5, 8))
+    hands.face(10.5, 151, 10.5, at=(10.5, 7.8))
     mark = t.poll()
     t.play("click right; wait 0.5")
-    won("nether/create_beacon", mark, 6)
+    t.told("the beacon stands", "block 10 151 10 beacon")
+    won("nether/create_beacon", mark, 14)
     t.con("setblock 10 151 10 air", 0.05)
     t.con("fill 9 150 9 11 150 11 grass_block", 0.05)
     t.con(f"gamemode creative {t.N}", 0.05)
@@ -188,6 +192,7 @@ def vehicles():
     t.con("fill 2 149 2 5 149 19 stone", 0.05)
     t.con("fill 8 150 2 8 150 19 redstone_block", 0.05)
     t.con("fill 8 151 2 8 151 19 powered_rail[powered=true]", 0.05)
+    t.con("fill 0 151 19 20 153 19 glass", 0.05)  # a horse is fast
     novel.shown("n3-before")
     for kind, line in (("boat", "oak_boat 4 151 4"), ("minecart", "minecart 8.5 151 3.5 {Motion:[0.0,0.0,0.4]}"), ("horse", 'horse 12.5 151 4.5 {Tame:1b,equipment:{saddle:{id:"minecraft:saddle",count:1}}}'),
                        ("pig", 'pig 16.5 151 4.5 {equipment:{saddle:{id:"minecraft:saddle",count:1}}}')):

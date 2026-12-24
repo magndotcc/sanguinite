@@ -86,6 +86,43 @@ test "vanilla's features come out the same from 8 threads as the plain way" {
     }
 }
 
+/// A worker of a running server, whose entities have ids.
+fn worker_with_ids(ports: Ports, m: Maker, seed: u64) { make_chunks(ports, m, FeatureDecorator.with_ids(seed)) }
+
+test "the crystals of the End's spikes have UUIDs of their own when they come from the threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+        let pack = mcgen.PackFiles.read_packed(read_fixture("mcgen/mcgen.dat")?.view_of())?
+        let m = Maker.new(d, .None)?
+        m.load_features(pack, d)?
+        let _ = m.add(pack, d, "minecraft:the_end", 20261223)?
+        let ports = Ports.new(2)
+        let ids: Vec<Vec<i32>> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork { plan_chunks(ports, m) })
+            for i in 1u64..3 { tasks.push_linear(fork { worker_with_ids(ports, m, i) }) }
+            for x in -3i32..3 {
+                for z in -3i32..3 { while !ports.want(0, x, z, .Full, 0) {} }
+            }
+            for _ in 0..36 {
+                let .Some(made) = ports.wait() else { break }
+                if move made.outcome is .Full { chunk: _, rest } {
+                    for e in rest.extras.entities { ids.push(if e.get("UUID") is .Some(.IntArray(v)) { v.clone() } else { [] }) }
+                }
+            }
+            ports.close()
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        ports.release()
+        assert ids.len() == 10
+        for i in 0..ids.len() {
+            assert ids[i].len() == 4
+            for k in 0..i { assert ids[k] != ids[i] }
+        }
+    }
+}
+
 /// Counts the pieces that placing changes.
 struct Counted {
     real: FeatureDecorator
@@ -203,6 +240,8 @@ test "workers that stand aside make the same chunks, and none while they may not
         let plain = plain_hashes(m, mut scribe, 0, 3, -5, 6)?
         let ports = Ports.new(5)
         ports.limits.as_asked = false
+        // All are wanted at once.
+        ports.chunks_each = 1
         let out: Vec<u64> = Vec.filled(36, 0u64)
         let early = false
         scope {
@@ -232,5 +271,90 @@ test "workers that stand aside make the same chunks, and none while they may not
         ports.release()
         assert !early
         assert out == plain
+    }
+}
+
+test "a few chunks leave most workers asleep, many wake them all, and then they sleep again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([0], true, true)?
+        let ports = Ports.new(8)
+        ports.chunks_each = 4
+        // Workers awake: while a few chunks are made and after them, while many are and after them.
+        let seen: Vec<u64> = []
+        let made: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork { plan_chunks(ports, m) })
+            for _ in 0..8 { tasks.push_linear(fork { make_chunks(ports, m, Scribbler { done: 0 }) }) }
+            for round in 0i32..2 {
+                let side: i32 = if round == 0 { 2 } else { 6 }
+                for i in 0..side * side { assert ports.want(0, round * 20 + i / side, i % side, .Full, 0) }
+                let most: u64 = 0
+                for _ in 0..side * side {
+                    if ports.wait().is_none() { break }
+                    made += 1
+                    most = std.num.max(most, ports.workers_awake())
+                }
+                seen.push(most)
+                for _ in 0..2000 {
+                    if ports.workers_awake() <= 3 && ports.jobs.len() == 0 { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                seen.push(ports.workers_awake())
+            }
+            ports.close()
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        ports.release()
+        assert made == 40
+        assert seen == [3, 3, 8, 3]
+    }
+}
+
+/// A server with three processors has one worker that always works and two that stand aside.
+test "of three workers the two that stand aside sleep through a few chunks and work when many are wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([0], true, true)?
+        let ports = Ports.new(3)
+        ports.chunks_each = 4
+        let early = false
+        let alone: u64 = 0
+        let made: u64 = 0
+        let calm = false
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork { plan_chunks(ports, m) })
+            for _ in 0..2 { tasks.push_linear(fork { provide { SavedChunks.Nothing } { make_chunks_aside(ports, m, Scribbler { done: 0 }) } }) }
+            for i in 0i32..4 { assert ports.want(0, i / 2, i % 2, .Full, 0) }
+            std.sys.Clock.sleep(std.time.millis(300))
+            early = ports.take().is_some() || ports.jobs.len() == 0
+            // The third isn't there yet, so what is made now is theirs.
+            for i in 0i32..36 { assert ports.want(0, 20 + i / 6, i % 6, .Full, 0) }
+            for _ in 0..20_000 {
+                if ports.take().is_some() {
+                    alone += 1
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            made = alone
+            tasks.push_linear(fork { make_chunks(ports, m, Scribbler { done: 0 }) })
+            while made < 40 {
+                if ports.wait().is_none() { break }
+                made += 1
+            }
+            for _ in 0..2000 {
+                calm = !ports.crowded.load(.Relaxed)
+                if calm { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            ports.close()
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        ports.release()
+        assert !early
+        assert alone == 1
+        assert made == 40
+        assert calm
     }
 }

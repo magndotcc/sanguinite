@@ -71,19 +71,28 @@ pub struct ChunkSource {
     pub finished: std.VecDeque<Came>
     /// Chunks the disk could not give, to be asked for again.
     refused: Vec<i64>
+    /// Chunks the disk lost, of which the generator could not be told yet.
+    gone: Vec<i64>
     /// Chunks a worker is reading. Never two at once for one chunk: the slower could bring what was there before
     /// the chunk was changed.
     reading: mcticket.LongMap<u8>
     /// Why chunks could not be made, to be logged.
     pub faults: Vec<str>
+    /// Of those already logged, why chunks could not be made: one bad chunk keeps up to 80 around it from being made too.
+    causes: Vec<str>
+    /// Wanted chunks that cannot be made, or that the disk could not give so far.
+    broken: mcticket.LongMap<u8>
 }
+
+/// Causes remembered at most; after that they are logged anew.
+const MOST_CAUSES: u64 = 64
 
 /// Kept chunks saved in one tick once saving is on again.
 const LET_GO: u64 = 16
 
 /// `flat` is every chunk of a flat world; without it the threads of `Wires.making` make them.
 pub fn ChunkSource.new(move flat: Option<mcworld.Chunk>) -> ChunkSource {
-    ChunkSource { dim: OVERWORLD, flat, at_hand: std.VecDeque.new(), coming: mcticket.LongMap.new(256), unheard: std.VecDeque.new(), kept: mcticket.LongMap.new(16), finished: std.VecDeque.new(), refused: [], reading: mcticket.LongMap.new(16), faults: [] }
+    ChunkSource { dim: OVERWORLD, flat, at_hand: std.VecDeque.new(), coming: mcticket.LongMap.new(256), unheard: std.VecDeque.new(), kept: mcticket.LongMap.new(16), finished: std.VecDeque.new(), refused: [], gone: [], reading: mcticket.LongMap.new(16), faults: [], causes: [], broken: mcticket.LongMap.new(4) }
 }
 
 /// Asks for a chunk; a smaller priority comes first.
@@ -101,6 +110,7 @@ pub fn ChunkSource.want(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32)
 pub fn ChunkSource.hurry(mut s: ChunkSource, w: Wires, chunk: i64, priority: u32) { if s.coming.contains(chunk) { s.want(w, chunk, priority) } }
 
 pub fn ChunkSource.unwant(mut s: ChunkSource, w: Wires, chunk: i64) {
+    let _ = s.broken.remove(chunk)
     // What is made all the same is dropped by `take`, or by who took it.
     if s.coming.remove(chunk) && s.flat is .None { let _ = w.making.unwant(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk)) }
 }
@@ -126,6 +136,14 @@ fn ChunkSource.read(mut s: ChunkSource, w: Wires, chunk: i64) -> bool {
 /// Whether a chunk is still to come.
 pub fn ChunkSource.expects(s: ChunkSource, chunk: i64) -> bool { s.coming.contains(chunk) }
 
+/// Whether the chunk or one of the eight around it cannot be had, so that it will not tick.
+fn ChunkSource.hindered(s: ChunkSource, chunk: i64) -> bool {
+    if s.broken.is_empty() { return false }
+    let (x, z) = (mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk))
+    for dx in -1i32..2 { for dz in -1i32..2 { if s.broken.contains(mcticket.pack_chunk(x + dx, z + dz)) { return true } } }
+    false
+}
+
 /// The chunks still being made.
 pub fn ChunkSource.coming_chunks(s: ChunkSource) -> Vec<i64> { s.coming.keys_order() }
 
@@ -138,6 +156,9 @@ pub fn ChunkSource.take(mut s: ChunkSource, w: Wires) -> Option<Arrived> {
             return .Some(old)
         }
         if s.new_flat(chunk) is .Some(c) { return .Some(c) }
+    }
+    for chunk in std.mem.take(mut s.gone) {
+        if !w.making.lost(s.dim, mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk)) { s.gone.push(chunk) } else if s.coming.contains(chunk) { s.ask(w, chunk, 0) }
     }
     for _ in 0..s.unheard.len() {
         let .Some(chunk) = s.unheard.pop_front() else { break }
@@ -154,16 +175,28 @@ pub fn ChunkSource.take(mut s: ChunkSource, w: Wires) -> Option<Arrived> {
         match move what {
             .Ok(found) => {
                 let _ = s.coming.remove(chunk)
+                let _ = s.broken.remove(chunk)
                 // A new one nobody wants any more is saved all the same.
                 let one: Option<Arrived> = if move found is .Some(c) { .Some(Arrived.from(c, built, new)) } else { s.new_flat(chunk) }
                 if move one is .Some(a) {
                     for e in move waiting { a.rest.entities.push(.Compound(e)) }
                     return .Some(a)
                 }
-                s.want(w, chunk, 0)
+                // The generator had it from the disk that this chunk is whole there, but it cannot be read any more and the store has
+                // given it up: it is made anew. Without `lost` the generator would send us to the disk for ever.
+                if w.making.lost(s.dim, x, z) { s.want(w, chunk, 0) } else {
+                    s.coming.insert(chunk, 0)
+                    s.gone.push(chunk)
+                }
             },
             .Err(why) => {
-                s.faults.push("Chunk ${x}, ${z}: ${why}")
+                if !new || !s.causes.contains(why) { s.faults.push("Chunk ${x}, ${z}: ${why}") }
+                if new && !s.causes.contains(why) {
+                    if s.causes.len() >= MOST_CAUSES { s.causes.clear() }
+                    s.causes.push(why)
+                }
+                // One nobody wants any more hinders nobody.
+                if s.coming.contains(chunk) { s.broken.insert(chunk, 1) }
                 if new { let _ = s.coming.remove(chunk) } else { s.refused.push(chunk) }
             },
         }
@@ -181,8 +214,17 @@ fn ChunkSource.new_flat(s: ChunkSource, chunk: i64) -> Option<Arrived> {
     .Some(Arrived { chunk: c, rest, block_ticks: [], fluid_ticks: [], tiles: [], settled: true, changed: false, made: true, peopled: true, built: Built { starts: [], reach: [] } })
 }
 
+/// Takes the entities `gone` out of a kept chunk, if it is kept.
+fn ChunkSource.leave_kept(mut s: ChunkSource, chunk: i64, gone: Vec<(i64, i64)>) {
+    let .Some(k) = s.kept.get_view(chunk) else { return }
+    let a: Arrived = k.to_owned()
+    a.rest.entities.retain({ t => if t is .Compound(e) && saved_id(e) is .Some(id) { !gone.contains(id) } else { true } })
+    s.kept.insert(chunk, a)
+}
+
 /// An entity that is where a kept chunk is, if one is kept there.
 fn ChunkSource.join_kept(mut s: ChunkSource, chunk: i64, e: mcnbt.Compound) {
+    s.leave_kept(chunk, tree_ids(e))
     let .Some(k) = s.kept.get_view(chunk) else { return }
     let a: Arrived = k.to_owned()
     a.rest.entities.push(.Compound(e.clone()))

@@ -70,6 +70,7 @@ export class Bot {
   }
 
   async _pump () {
+    let turn = performance.now()
     try {
       while (!this.closed) {
         let pkt
@@ -82,6 +83,9 @@ export class Bot {
           break
         }
         this._onPacket(pkt)
+        // Packets that are here already come without a pause. After 10 ms of them everybody else gets a turn: timers, and
+        // so the client's own ticks, and the other bots of this program. `turn` is when the last one was.
+        if (performance.now() - turn > 10) { await new Promise(resolve => setImmediate(resolve)); turn = performance.now() }
       }
     } catch (e) {
       this.connectionError = this.connectionError || e

@@ -1,0 +1,104 @@
+// Data packs that change what villagers sell, and what mobs know by tags.
+namespace bmc
+
+/// A trade of one thing for another, as a file has it.
+fn trade_file(wants: str, gives: str) -> str { "{\"wants\":{\"id\":\"minecraft:$wants\"},\"gives\":{\"id\":\"minecraft:$gives\"},\"max_uses\":3,\"xp\":1}" }
+
+/// What a new farmer offers: how many trades, and the first one.
+fn Stage.new_farmer(mut s: Stage, x: i32) -> str {
+    let h = s.bring("{id:\"minecraft:villager\",Pos:[$x.5d,-60.0d,1.5d],NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:1,type:\"minecraft:plains\"}}")
+    let n = s.trade(1, h)
+    let t = s.deal(h, 0)
+    "$n: ${mcdata.item_name(s.g.data, t.a.item.to_u32())} for ${mcdata.item_name(s.g.data, t.gives.item.to_u32())}, ${t.max_uses} times"
+}
+
+/// What three of the tables behind mobs say of a gold block and of this place.
+fn Stage.known_by_tags(s: Stage) -> str {
+    let gold = mcdata.block_default_state(s.g.data, mcdata.block_find(s.g.data, "minecraft:gold_block") ?? 0)
+    let climbed = if s.g.level.w.life.env is .Some(e) { e.table.flags[gold.to_u64()] & mcentity.STATE_CLIMBABLE != 0 } else { false }
+    let feared = s.g.nature.lore.block(gold) & mcbrain.B_PIGLIN_REPELLENT != 0
+    let white = s.g.nature.book.biome_in(s.g.level.w.biome_at(at_pos(1, -60, 1)), mcspawn.BIOME_WHITE_RABBITS)
+    "climbed $climbed, feared $feared, white rabbits $white"
+}
+
+/// A world whose folder of data packs is `folder`, with the pack `demo` in it.
+fn places_in(folder: str) -> mcload.Places needs { std.sys.Env } {
+    mcload.Places {
+        datapacks: folder.clone(), links: "${folder}/none.txt", data: "pkg/mcdata/testdata/bmc.dat", start: "${folder}/none.dat",
+        vanilla: "${fixtures_folder()}/mcpack/vanilla.pack", texts: "${fixtures_folder()}/mcdata/en_us.dat",
+    }
+}
+
+fn started_with(folder: str) -> mcload.Loaded needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { SetupFailed } {
+    let setup = mcpack.Setup { config: mcanvil.DataPacks { enabled: ["vanilla", "file/demo"], disabled: [] }, features: mcanvil.VANILLA_FEATURES, init: false, safe: false }
+    let lines: Vec<mcanvil.LogLine> = []
+    let made = mcload.start(places_in(folder), setup, 2, mut lines)
+    let .Ok(loaded) = move made else { fail SetupFailed { message: "the pack is refused" } }
+    loaded
+}
+
+fn pack_state(loaded: mcload.Loaded, folder: str) -> PackState needs { std.sys.Env } {
+    PackState {
+        packs: loaded.packs.clone(), features: loaded.features, world: loaded.world.clone(), generation: loaded.generation.clone(),
+        tags: loaded.tags.clone(), sources: Map.new(), places: places_in(folder), level: 2, threshold: 256, bug_link: "",
+        seen: mcexec.Packs { all: [], chosen: [] }, fresh: [],
+    }
+}
+
+/// `/reload`, with the threads that do its work.
+fn Stage.reload_packs(mut s: Stage, w: Wires) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let over = std.sync.Atomic<bool>.new(false)
+    scope {
+        let worker = fork {
+            while !over.load(std.sync.Ordering.Acquire) {
+                if w.jobs.try_recv() is .Ok(job) {
+                    if move job is .Reload { work, threshold, bug_link } { w.reload(work.take(), threshold, bug_link) }
+                } else if w.files.try_recv() is .Ok(.FindPacks { places, current, disabled }) {
+                    let said: Vec<mcanvil.LogLine> = []
+                    let _ = w.found.send(find_packs(places, current, disabled, mut said))
+                } else { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+        }
+        let _ = s.run(w, "reload")
+        over.store(true, std.sync.Ordering.Release)
+        worker.join_ok()
+    }
+}
+
+test "villagers sell what data packs say, from the start and after a reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("bmc-trades", { folder =>
+            let pack = "${folder}/demo"
+            std.sys.Fs.create_dir(pack)?
+            put_text(pack, "pack.mcmeta", "{\"pack\":{\"description\":\"p\",\"min_format\":129,\"max_format\":129}}")?
+            put_text(pack, "data/gt/villager_trade/first.json", trade_file("dirt", "diamond"))?
+            put_text(pack, "data/gt/villager_trade/second.json", trade_file("stick", "apple"))?
+            let list = "data/minecraft/tags/villager_trade/farmer/level_1.json"
+            put_text(pack, list, "{\"replace\":true,\"values\":[\"gt:first\"]}")?
+            let loaded = started_with(folder)?
+            let state = pack_state(loaded, folder)
+            on_stage(.Creative, { mut s, w =>
+                s.calm()
+                s.with_op(w)
+                s.steps(w, 30)
+                s.g.data = loaded.data.clone()
+                // As the start of a server makes it.
+                s.g.nature = LifeTables.new(loaded.data, 1, loaded.trades.clone()).nature
+                s.g.packs = .Some(state.clone())
+                std.test.assert_eq("tags at the start", s.known_by_tags(), "climbed false, feared false, white rabbits false")
+                std.test.assert_eq("at the start", s.new_farmer(1), "1: minecraft:dirt for minecraft:diamond, 3 times")
+
+                // Lists are read again by a reload, the trades themselves only when a server starts.
+                let relisted: Option<()> = try put_text(pack, list, "{\"replace\":true,\"values\":[\"gt:second\"]}")
+                let changed: Option<()> = try put_text(pack, "data/gt/villager_trade/second.json", trade_file("stick", "bread"))
+                let climbable: Option<()> = try put_text(pack, "data/minecraft/tags/block/climbable.json", "{\"values\":[\"minecraft:gold_block\"]}")
+                let feared: Option<()> = try put_text(pack, "data/minecraft/tags/block/piglin_repellents.json", "{\"values\":[\"minecraft:gold_block\"]}")
+                let white: Option<()> = try put_text(pack, "data/minecraft/tags/worldgen/biome/spawns_white_rabbits.json", "{\"values\":[\"minecraft:plains\"]}")
+                assert relisted.is_some() && changed.is_some() && climbable.is_some() && feared.is_some() && white.is_some()
+                s.reload_packs(w)
+                std.test.assert_eq("tags after the reload", s.known_by_tags(), "climbed true, feared true, white rabbits true")
+                std.test.assert_eq("after the reload", s.new_farmer(3), "1: minecraft:stick for minecraft:apple, 3 times")
+            })?
+        })?
+    }
+}

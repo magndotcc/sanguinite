@@ -1,0 +1,316 @@
+// What treasure and explorer maps need of the generator, done by the threads that make chunks: finding the structure and
+// drawing the shores take longer than a tick may. Who opens a container is asked to wait until the search is over; loot that
+// something else rolls is searched for at once, as vanilla does.
+namespace bmc
+
+/// A search that a roll of loot will ask for.
+struct Quest {
+    id: u32
+    dim: u8
+    from: mcblock.Pos
+    /// As the table names it, with the namespace.
+    to: str
+    ids: Vec<u32>
+    radius: i32
+    skip_known: bool
+    state: Answer
+    /// When somebody last wanted it.
+    at: u64
+}
+
+@derive(Copy)
+enum Answer { Unsent, Sent, Nowhere, Found(mcstruct.FoundStructure), Unable }
+
+/// The same on its way to a worker, with the starts that are known here.
+pub struct Search { id: u32, dim: u8, from: mcblock.Pos, ids: Vec<u32>, radius: i32, skip_known: bool, known: KnownHere }
+
+/// A map whose shores a worker draws.
+pub struct Drawing { id: i32, dim: u8, seed: i64, wet: Vec<str>, map: mcmap.Map }
+
+/// An answer that nobody wants any more goes after this long.
+const ASK_KEPT_MS: u64 = 10_000
+/// More searches than this don't wait for a worker at one time.
+const MOST_ASKS: u64 = 64
+/// So many ticks a player waits for a container at most. Then the search is done on the spot.
+const OPENING_WAITS: u64 = 40
+
+/// Which place of the chart's list of searches this one has.
+priv fn Chart.ask_at(c: Chart, dim: u8, from: mcblock.Pos, to: str, radius: i32, skip_known: bool) -> Option<u64> {
+    for k in 0..c.asks.len() {
+        if c.asks[k].dim == dim && c.asks[k].from == from && c.asks[k].radius == radius && c.asks[k].skip_known == skip_known && c.asks[k].to == to { return .Some(k) }
+    }
+    .None
+}
+
+/// Notes a search for the workers unless its answer is here.
+fn Chart.foresee(mut c: Chart, w: LiveWorld, dim: u8, from: mcblock.Pos, to: str, ids: [u32], radius: i32, skip_known: bool) {
+    if c.ask_at(dim, from, to, radius, skip_known) is .Some(k) {
+        c.asks[k].at = c.now_ms
+        match c.asks[k].state {
+            .Found(f) => if skip_known && c.is_known(w, dim, f) { c.asks[k].state = .Unsent } else { return },
+            .Nowhere | .Unable => return,
+            _ => {},
+        }
+        c.missing = true
+        return
+    }
+    if c.asks.len() >= MOST_ASKS { return }
+    c.missing = true
+    c.next_ask = c.next_ask.wrapping_add(1)
+    c.asks.push(Quest { id: c.next_ask, dim, from, to: to.clone(), ids: ids.to_vec(), radius, skip_known, state: .Unsent, at: c.now_ms })
+}
+
+/// What a worker found for this search. Nothing when none looked, or when a map leads there by now: starts only ever
+/// become known, so what was the nearest unknown one is it still while it is unknown.
+fn Chart.answer(c: Chart, w: LiveWorld, dim: u8, from: mcblock.Pos, to: str, radius: i32, skip_known: bool) -> Option<Option<mcstruct.FoundStructure>> {
+    let k = c.ask_at(dim, from, to, radius, skip_known)?
+    match c.asks[k].state {
+        .Found(f) => if skip_known && c.is_known(w, dim, f) { .None } else { .Some(.Some(f)) },
+        .Nowhere => .Some(.None),
+        _ => .None,
+    }
+}
+
+/// Whether a map leads to this start already.
+priv fn Chart.is_known(c: Chart, w: LiveWorld, dim: u8, f: mcstruct.FoundStructure) -> bool {
+    let name = c.name_of(f.structure)
+    for x in c.claims { if x.dim == dim && x.x == f.chunk_x && x.z == f.chunk_z && x.name == name { return true } }
+    let .Some(i) = w.cells.find(mcticket.pack_chunk(f.chunk_x, f.chunk_z)) else { return false }
+    for s in 0..w.cells.all[i].built.starts.len() { if w.cells.all[i].built.starts[s].structure == f.structure && w.cells.all[i].built.starts[s].references > 0 { return true } }
+    false
+}
+
+/// Gives the workers what is to be searched and drawn while they have room. Once a tick.
+fn Game.send_chart_work(mut g: Game, w: Wires) {
+    // Without workers everything is done at once.
+    g.level.w.work.chart.helped = w.hands.load(std.sync.Ordering.Acquire) > 0
+    let now = g.now_ms
+    g.level.w.work.chart.asks.retain({ a => now < a.at + ASK_KEPT_MS })
+    let old = g.dim
+    for k in 0..g.level.w.work.chart.asks.len() {
+        if !(g.level.w.work.chart.asks[k].state is .Unsent) || w.jobs.len() >= JOB_QUEUE { continue }
+        let _ = g.visit(g.level.w.work.chart.asks[k].dim)
+        let job = g.level.w.search_for(k)
+        if w.jobs.try_send(.Search(Box.new(job))).is_ok() { g.level.w.work.chart.asks[k].state = .Sent }
+    }
+    let _ = g.visit(old)
+    for k in 0..g.level.w.work.chart.drawings.len() {
+        if g.level.w.work.chart.drawings[k].1 || w.jobs.len() >= JOB_QUEUE { continue }
+        let id = g.level.w.work.chart.drawings[k].0
+        let .Some(job) = g.drawing_of(id) else { continue }
+        if w.jobs.try_send(.Draw(Box.new(job))).is_ok() { g.level.w.work.chart.drawings[k].1 = true }
+    }
+}
+
+priv fn LiveWorld.search_for(w: LiveWorld, k: u64) -> Search {
+    let c: view Chart = w.work.chart
+    let known = c.known_starts(w, c.asks[k].dim)
+    // The structure the map is found in counts as known too, but it is claimed only when the map is made.
+    if c.asks[k].skip_known && c.start_here(w, c.asks[k].dim, c.asks[k].ids, c.asks[k].from) is .Some(here) && c.number_of(here.name) is .Some(n) { known.claims.push((here.x, here.z, n)) }
+    Search { id: c.asks[k].id, dim: c.asks[k].dim, from: c.asks[k].from, ids: c.asks[k].ids.clone(), radius: c.asks[k].radius, skip_known: c.asks[k].skip_known, known }
+}
+
+/// On a worker. Nothing when this maker cannot look for structures.
+fn run_search(m: mcchunk.Maker, q: Search) -> (bool, Option<mcstruct.FoundStructure>) {
+    let .Some(l) = m.library else { return (false, .None) }
+    if q.dim.to_u64() >= m.worlds.len() { return (false, .None) }
+    let world: view mcchunk.World = m.worlds[q.dim.to_u64()]
+    let .Some(sites) = world.sites else { return (false, .None) }
+    let worker = mcstruct.StartWorker.new()
+    let found: Result<Option<mcstruct.FoundStructure>, mcgen.Thrown> = try { mcstruct.find_nearest(l, world.gen, sites, mut worker, q.known, q.ids, q.from.x, q.from.y, q.from.z, std.num.clamp(q.radius, 0, 100), q.skip_known)? }
+    match found { .Ok(at) => (true, at), .Err(_) => (true, .None) }
+}
+
+/// The same, with the chunks on the disk looked at too: a start there may have a map leading to it already, and a chunk of
+/// another version may lack the start this generator gives it (`StructureCheck.checkStart`).
+fn Wires.search_saved(w: Wires, m: mcchunk.Maker, mut own: mcsave.Worker, mut q: Search) -> (bool, Option<mcstruct.FoundStructure>) needs { std.sys.Fs, std.sys.Clock } {
+    while true {
+        let r = run_search(m, q)
+        let .Some(f) = r.1 else { return r }
+        let .Some(l) = m.library else { return r }
+        // What is loaded was told with the search.
+        if !w.saves() || q.known.chunks.get_cloned(mcticket.pack_chunk(f.chunk_x, f.chunk_z)) is .Some(_) { return r }
+        let lines: Vec<mcanvil.LogLine> = []
+        let load = w.stores[0].load_chunk(mut own, w.formats[0].data, w.formats[0].facts.tables(), q.dim, f.chunk_x, f.chunk_z, mut lines)
+        w.log_lines(mut lines)
+        let .Found(c) = move load else { return r }
+        let .Some(n) = saved_start(c.rest.structures, l.names[l.structures[f.structure.to_u64()].name.to_u64()]) else { return r }
+        // Each round rules out one more start, so this ends.
+        if n < 0 { q.known.absent.push((f.chunk_x, f.chunk_z, f.structure)) } else if n > 0 && q.skip_known { q.known.claims.push((f.chunk_x, f.chunk_z, f.structure)) } else { return r }
+    }
+    (true, .None)
+}
+
+/// How often a chunk's saved `structures` say that a start is referenced: -1 when it has no such start, nothing when they
+/// don't tell of starts.
+fn saved_start(saved: mcnbt.Compound, name: str) -> Option<i32> {
+    let starts = saved.get_compound("starts")?
+    let .Some(one) = starts.get_compound(name) else { return .Some(-1) }
+    if one.get_string("id") is .Some(id) && id == "INVALID" { return .Some(-1) }
+    .Some(std.num.max(one.get_int("references") ?? 0, 0))
+}
+
+/// A worker's answer.
+fn Game.search_done(mut g: Game, id: u32, able: bool, found: Option<mcstruct.FoundStructure>) {
+    for k in 0..g.level.w.work.chart.asks.len() {
+        if g.level.w.work.chart.asks[k].id != id { continue }
+        g.level.w.work.chart.asks[k].state = if !able { .Unable } else if found is .Some(f) { .Found(f) } else { .Nowhere }
+    }
+}
+
+// ---- drawing ----
+
+fn Game.drawing_of(g: Game, id: i32) -> Option<Drawing> {
+    let m = g.maps.all.get(id)?
+    let dim: u8 = 0
+    for i in 0..DIMENSIONS.len() { if DIMENSIONS[i] == m.dimension { dim = i.to_u8() } }
+    let blank = mcmap.Map.fresh(m.dimension, m.center_x.to_f64(), m.center_z.to_f64(), m.scale, true, true)
+    // `fresh` lays the middle on a grid; it is on it already.
+    blank.center_x = m.center_x
+    blank.center_z = m.center_z
+    .Some(Drawing { id, dim, seed: g.rules.seed, wet: names_behind(g.data, "minecraft:worldgen/biome", "minecraft:water_on_map_outlines", true), map: blank })
+}
+
+/// `renderBiomePreviewMap` onto a map's empty copy.
+fn draw_shores(m: mcchunk.Maker, sines: mcphys.SinTable, mut q: Drawing) {
+    if q.dim.to_u64() >= m.worlds.len() { return }
+    let gen: view mcgen.WorldGen = m.worlds[q.dim.to_u64()].gen
+    let wet: Vec<bool> = Vec.filled(gen.biomes.names.len(), false)
+    for name in q.wet { for b in 0..gen.biomes.names.len() { if gen.biomes.names[b] == name { wet[b] = true } } }
+    let y = gen.settings.sea_level
+    let seed = mcgen.biome_zoom_seed(q.seed.cast_unsigned())
+    let worker = mcstruct.StartWorker.new()
+    q.map.preview(sines, { x, z =>
+        let at = nearest_quart(seed, mcblock.Pos { x, y, z })
+        let b: Result<u16, mcgen.Thrown> = try worker.biome(gen, at[0], at[1], at[2])
+        b is .Ok(n) && wet[n.to_u64()]
+    })
+}
+
+/// The shores are drawn. What a player explored meanwhile stays.
+fn Game.shores_drawn(mut g: Game, id: i32, drawn: mcmap.Map) {
+    g.level.w.work.chart.drawings.retain({ d => d.0 != id })
+    g.maps.all.with(id, { mut m =>
+        for y in 0u64..128 { for x in 0u64..128 {
+            let c = drawn.color(x, y)
+            if c != 0 && m.color(x, y) == 0 { m.paint(x.to_i32(), y.to_i32(), c) }
+        } }
+    })
+}
+
+/// Draws the shores of a new map: on a worker, or now without one.
+fn Game.plan_shores(mut g: Game, id: i32) {
+    if g.level.w.work.chart.helped { g.level.w.work.chart.drawings.push((id, false)) } else { g.draw_now(id) }
+}
+
+fn Game.draw_now(mut g: Game, id: i32) {
+    let .Some(job) = g.drawing_of(id) else { return }
+    let .Some(f) = g.take_finder() else { return }
+    let q = move job
+    draw_shores(f.maker, g.sines, mut q)
+    g.keep_finder(move f)
+    g.shores_drawn(id, q.map)
+}
+
+/// The world is about to be saved for the last time: shores no worker brought are drawn now.
+fn Game.finish_shores(mut g: Game) {
+    for d in std.mem.take(mut g.level.w.work.chart.drawings) { g.draw_now(d.0) }
+}
+
+// ---- who waits ----
+
+/// A container that opens for a player when it is known where the maps in it lead.
+struct Opening { player: i32, dim: u8, what: Opened, block: u32, since: u64, asked: u64 }
+
+enum Opened { Block(Behind), Cargo(mcentity.Handle) }
+
+/// Whether rolling this table here now would search for a structure that no worker has looked for. Nothing is left changed:
+/// the table draws the same random numbers when it is rolled in earnest.
+fn LiveWorld.foresees(mut w: LiveWorld, p: mctile.Pos, table: str, seed: i64) -> bool {
+    if !w.work.chart.helped || w.work.chart.names.is_empty() { return false }
+    w.work.chart.probing = true
+    w.work.chart.missing = false
+    let cells: Vec<mcslot.ItemStack> = Vec.filled(27, mcslot.ItemStack.empty())
+    w.fill_from_table(p, table, seed, mut cells)
+    w.work.chart.probing = false
+    w.work.chart.missing
+}
+
+/// Whether a player has to wait for a container; then `retry_openings` opens it.
+fn Game.opening_waits(mut g: Game, i: u64, what: Opened) -> bool {
+    let missing = false
+    match what {
+        .Block(b) => {
+            if b.ender || !b.kind.world_backed() { return false }
+            for half in [Option<mctile.Pos>.Some(b.first), b.second] {
+                let .Some(p) = half else { continue }
+                let loot: Option<mctile.Loot> = if g.level.w.tiles.get(p) is .Some(e) && e.loot() is .Some(x) { .Some(x.to_owned()) } else { .None }
+                if loot is .Some(x) && g.level.w.foresees(p, x.table, x.seed) { missing = true }
+            }
+        },
+        .Cargo(h) => {
+            let .Some(m) = g.level.w.life.es.slot(h) else { return false }
+            let .Some(k) = g.level.w.life.objects.find(h) else { return false }
+            let table: Option<str> = g.level.w.life.objects.list[k].loot.clone()
+            let (x, y, z) = mcentity.block_pos(g.level.w.life.es, m)
+            if table is .Some(name) && g.level.w.foresees(tile_pos(at_pos(x, y, z)), name, g.level.w.life.objects.list[k].loot_seed) { missing = true }
+        },
+    }
+    let who = g.players[i].entity
+    let block = if what is .Block(b) { g.level.b.block(mcblock.at(g.level, block_at(b.first))) } else { 0 }
+    let now = g.ticks
+    let since = now
+    for o in g.openings { if o.player == who && o.dim == g.dim && same_opening(o.what, what) { since = o.since } }
+    g.openings.retain({ o => o.player != who })
+    if !missing || now - since >= OPENING_WAITS { return false }
+    g.openings.push(Opening { player: who, dim: g.dim, what: what.clone(), block, since, asked: now })
+    true
+}
+
+priv fn same_opening(a: Opened, b: Opened) -> bool {
+    match a {
+        .Block(x) => if b is .Block(y) { x.first == y.first } else { false },
+        .Cargo(x) => if b is .Cargo(y) { x == y } else { false },
+    }
+}
+
+/// Opens what players wait for, once the answers are here. Once a tick, before anything else is done with the answers.
+fn Game.retry_openings(mut g: Game) {
+    if g.openings.is_empty() { return }
+    let old = g.dim
+    let now = g.ticks
+    for o in g.openings.clone() {
+        let .Some(i) = g.player_numbered(o.player) else { continue }
+        // Whoever opened something else since, or left, doesn't want it any more.
+        if g.players[i].window.own is .Some(_) || g.players[i].dropped || !g.players[i].is_in(o.dim) { continue }
+        let _ = g.visit(o.dim)
+        match o.what {
+            .Block(b) => if g.level.b.block(mcblock.at(g.level, block_at(b.first))) == o.block { g.open_menu(i, b) },
+            .Cargo(h) => if g.open_cargo(i, h) { g.cargo_event(i, h, "container_open") },
+        }
+    }
+    let _ = g.visit(old)
+    g.openings.retain({ o => o.asked == now })
+}
+
+/// Who trades with a villager may raise its level, and it sells its new maps at once: they are searched for before.
+fn Game.foresee_trades(mut g: Game) {
+    if g.ticks % 4 != 0 || !g.level.w.work.chart.helped || g.level.w.work.chart.names.is_empty() { return }
+    let old = g.dim
+    for i in 0..g.players.len() {
+        let .Some(h) = g.players[i].window.trader else { continue }
+        if g.players[i].dropped || g.players[i].trip.away { continue }
+        let _ = g.visit(g.players[i].dim)
+        let b = g.lend()
+        if b.es.slot(h) is .Some(k) && b.es.hot[k].type_id == mcentity.TYPE_VILLAGER {
+            let (_, job, level) = b.es.cold[k].data.villager(mcbrain.FIELD_VILLAGER)
+            if level >= 1 && level < 5 && mcitem.trade_set_of(g.data, job, level + 1) is .Some(name) {
+                g.level.w.work.chart.probing = true
+                let _ = g.offers_from(b.es, mut b.env, k, name)
+                g.level.w.work.chart.probing = false
+            }
+        }
+        g.give_back(b)
+    }
+    let _ = g.visit(old)
+}

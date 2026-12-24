@@ -200,7 +200,7 @@ async function whole (place) {
 }
 
 const inside = (p, b) => [0, 1, 2].every(i => p[i] >= b[i] && p[i] < b[i + 3] + 1)
-/** Lets mobs come around a structure until `ready` or for so many seconds, at five times the speed, and gives those that did.
+/** Lets mobs come around a structure until `ready` or for so many seconds' worth of ticks at five times the speed, however long a busy machine takes for them, and gives those that did.
  *  `rare`: whoever comes needs the dark and has little room: it is night, and in every tick whoever is outside goes, or they would fill the level. */
 async function comers (place, above, ready, seconds, rare = false) {
   const [name, , dim] = place
@@ -221,12 +221,12 @@ async function comers (place, above, ready, seconds, rare = false) {
     assert.match(await block(x + 1, 'kill @e[type=!player,tag=!old,tag=!came]'), /Changed/)
   }
   await s.say('gamerule spawn_mobs true'); await s.say('tick rate 100')
-  const end = Date.now() + seconds * 1000; let mobs = []
+  const ticks = async () => Number(/\d+/.exec(await s.say('time query gametime'))[0]), end = await ticks() + seconds * 100; let mobs = []
   for (;;) {
     await sleep(2500)
     await s.say('tick freeze'); await s.say('save-all flush')
     for (let x = area[0]; x <= area[2]; x++) for (let z = area[1]; z <= area[3]; z++) for (const e of savedChunk(path.join(dimension(s, dim), 'entities'), x, z)?.Entities ?? []) if (!e.Tags?.includes('old')) mobs.push(e)
-    if (ready(mobs, box, boxes) || Date.now() > end) break
+    if (ready(mobs, box, boxes) || await ticks() > end) break
     // Others would fill the level.
     if (!rare) await s.say('kill @e[type=!player,tag=!old]'); mobs = []; await s.say('tick unfreeze')
   }
@@ -349,7 +349,7 @@ const visits = {
 const OWN = { 'minecraft:chicken': ['EggLayTime'], 'minecraft:turtle': [], 'minecraft:armadillo': ['scute_time'] }
 /** A mob with its riders, as `known` gives them. */
 const rides = e => { const out = known(e); for (const k of OWN[e.id] ?? []) delete out[k]; if (e.Passengers) out.Passengers = e.Passengers.map(rides); return out }
-/** The animals of new chunks: who, where, and all they drew from the chunk's random: riders, gear, babies, looks, attributes. */
+/** The animals of new chunks, only of those where vanilla makes the same whichever neighbour it decorates first (record_animals.mjs): who, where, and all they drew from the chunk's random: riders, gear, babies, looks, attributes. */
 async function animals (name) {
   const file = path.join(FIXTURES, '../animals', name + '.json'); assert.ok(fs.existsSync(file), file + ' is missing')
   const recorded = JSON.parse(fs.readFileSync(file, 'utf8')); assert.ok(recorded.chunks.length > 0)
@@ -374,6 +374,6 @@ async function animals (name) {
 
 const groups = Object.fromEntries(Object.entries(PLACES).map(([g, l]) => [g, Object.fromEntries(l.map(p => [p[0], () => whole(p)]))]))
 groups.spawns = spawns; groups.visits = visits
-groups.animals = Object.fromEntries(['overworld_a', 'overworld_b', 'the_nether', 'the_end'].map(n => ['animals_' + n, () => animals(n)]))
+groups.animals = Object.fromEntries(['overworld_a', 'overworld_b', 'overworld_c', 'overworld_d', 'overworld_e', 'the_nether', 'the_end'].map(n => ['animals_' + n, () => animals(n)]))
 const names = process.argv.slice(2).flatMap(n => groups[n] ? Object.keys(groups[n]) : [n])
 await runTests(Object.assign({}, ...Object.values(groups)), { names, limit: 58000 })

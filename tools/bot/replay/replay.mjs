@@ -222,8 +222,11 @@ class Play {
     if (scene.runs.some(r => /\btest /.test(r.text))) for (const [file, what] of testFiles(tests)) write(path.join(pack, file), what)
     write(path.join(home, 'ops.json'), JSON.stringify(scene.players.filter(p => p.level > 0).map(p => ({ uuid: offlineId(p.name), name: p.name, level: p.level, bypassesPlayerLimit: false }))))
     write(path.join(home, 'eula.txt'), 'eula=true\n')
+    // Who is not here was here before, as in the recording: nobody outside is asked for them, and their names keep their capitals.
+    const named = new Set(scene.runs.flatMap(r => [...r.text.matchAll(/\b(?:op|deop|ban|pardon|whitelist add|whitelist remove) ([A-Z]\w*)/g)].map(m => m[1])))
+    write(path.join(home, 'usercache.json'), JSON.stringify([...named].map(name => ({ uuid: offlineId(name), name, expiresOn: '2099-01-01 00:00:00 +0000' }))))
     const props = {
-      'server-ip': '127.0.0.1', 'server-port': this.port, 'online-mode': false, 'white-list': false, 'spawn-protection': 0, gamemode: flags.forced ? MODES[flags.forced] : 'survival', difficulty: 'normal', 'allow-flight': true, 'enforce-secure-profile': false,
+      'server-ip': '127.0.0.1', ...(has('--slow') ? { 'max-tick-time': -1 } : {}), 'server-port': this.port, 'online-mode': false, 'white-list': false, 'spawn-protection': 0, gamemode: flags.forced ? MODES[flags.forced] : 'survival', difficulty: 'normal', 'allow-flight': true, 'enforce-secure-profile': false,
       'level-type': 'minecraft\\:flat', 'level-seed': '1234567890123', 'generate-structures': false, 'view-distance': 7, 'simulation-distance': 4, 'pause-when-empty-seconds': 0, 'force-gamemode': !!flags.forced, 'enable-rcon': true, 'rcon.port': this.port + 100, 'rcon.password': 'x',
       'broadcast-rcon-to-ops': flags.rconops === 'true', 'broadcast-console-to-ops': flags.tellops === 'true', 'command-spam-threshold-seconds': 0, 'chat-spam-threshold-seconds': 0, 'max-players': 20
     }
@@ -232,11 +235,12 @@ class Play {
     const drew = new Set(scene.runs.filter(r => r.draws?.length).map(r => r.text))
     write(path.join(home, 'draws.txt'), scene.runs.filter(r => drew.has(r.text)).map(r => [`run ${sent(r)}`, ...(r.draws ?? [])].join('\n')).join('\n'))
     this.server = new Server({ bin: path.resolve(arg('--bin')), data: path.resolve(arg('--data')), dir: home, port: this.port })
+    this.server.args = ['--session-server', 'http://127.0.0.1:1']
     if (feeds) this.server.env = { BMC_DRAWS: path.join(home, 'draws.txt') }
     await this.server.start({}, { keep: true })
     this.rcon = new Rcon(this.port + 100)
     await this.rcon.ask('x', 3)
-    const must = async (text, but) => { const said = await this.rcon.ask(text); if (has('--talk')) console.log(`${text} => ${said}`); if (/<--\[HERE\]|^(Unknown|Incorrect|No |Too many|Unable|Could not|Expected|Invalid|That |An unexpected|Can't|Cannot|Failed|Not )/m.test(said) && !but?.test(said)) throw new Error(`setting up: /${text.slice(0, 200)} says: ${said.slice(0, 300)}`); return said }
+    const must = async (text, but) => { const from = Date.now(), said = await this.rcon.ask(text); if (has('--talk')) console.log(`${Date.now() - from} ms ${text} => ${said}`); if (/<--\[HERE\]|^(Unknown|Incorrect|No |Too many|Unable|Could not|Expected|Invalid|That |An unexpected|Can't|Cannot|Failed|Not )/m.test(said) && !but?.test(said)) throw new Error(`setting up: /${text.slice(0, 200)} says: ${said.slice(0, 300)}`); return said }
     this.must = must
     // Before anyone is here no mob comes, and none may come later.
     await must('gamerule spawn_mobs false')
@@ -246,7 +250,7 @@ class Play {
     }
     await must('tick freeze')
     // What has its place in the End, and what falls from blocks that go, is not in the recording.
-    await must('gamerule block_drops false')
+    if (!scene.runs.some(r => /gamerule (minecraft:)?block_drops/.test(r.text))) await must('gamerule block_drops false')
     this.bots = []
     for (const p of scene.players) {
       const b = new Listener({ host: '127.0.0.1', port: this.port, name: p.name, localAddress: `127.0.0.${7 + this.bots.length}` })
@@ -286,6 +290,7 @@ class Play {
     if (this.fast && JSON.stringify(scene.runs).includes('spawn_mobs')) await must('gamerule spawn_mobs true')
     const now = await must('time query gametime', /game time/)
     this.time = Number(/\d+/.exec(now)?.[0])
+    this.begun = Date.now()
     if (!this.time) throw new Error(`setting up: /time query gametime says: ${now}`)
     await this.shield(true)
     await this.quiet()
@@ -426,12 +431,15 @@ class Play {
     const late = this.scene.setup.filter(s => s.before === i && i > 0)
     for (const s of late) await this.step(s)
     if (late.length) await this.quiet()
-    if (off && i % 10 === 5) return
+    // Left out, but its answers are expected all the same. One that ends the scene would leave both sides apart.
+    const missing = off && i % 10 === 5
+    if (missing && ending(r, feeds)) return
     if (!this.over) await this.shield(!NOTICES.test(r.text))
     if (/(^|run )stop$/.test(r.text)) this.stopping = true
     let answer = null
     const text = sent(r)
-    if (r.who === 'rcon') answer = await this.rcon.ask(text)
+    if (missing) answer = ''
+    else if (r.who === 'rcon') answer = await this.rcon.ask(text)
     else if (r.who === 'server') this.server.proc.stdin.write(`${text}\n`)
     else {
       const b = this.bots[Number(r.who)]
@@ -461,6 +469,9 @@ class Play {
       const talked = b.old.filter(h => h.chat !== undefined).map(h => `${CHATS[h.chat] ?? h.chat} ${print(h.sender)} ${h.target ? print(h.target) : '-'} ${print(h.text)}`)
       this.check(bad, `${b.name}'s chat`, talk.join('\n'), talked.join('\n'))
     })
+    // Players' effects run out by the ticks that passed, also while time stands still; a slow machine takes longer for a scene.
+    const passed = (Date.now() - this.begun) / 50
+    if (bad.length && / active_effects$/.test(r.text) && bad.every(b => !/duration/.test(b.got ?? '') && [...b.want.matchAll(/duration: (\d+)/g)].every(m => Number(m[1]) <= passed))) { this.skip('effects of less time than the scene took: here they have run out'); return }
     if (bad.length && / active_effects$/.test(r.text) && bad.every(b => /duration: 1[,}]/.test(b.want))) { this.skip('effects that last a single tick: here that tick is over'); return }
     // Players who live earn the biome they stand in within a second.
     if (bad.length && (/advancement revoke \S+ everything|adventuring_time minecraft:plains/.test(r.text) || (/advancement grant \S+ everything/.test(r.text) && this.scene.runs.slice(0, i).some(q => /revoke .*adventuring_time minecraft:plains/.test(q.text))))) { this.skip('the criterion for standing in plains, which players here have earned by the time'); return }

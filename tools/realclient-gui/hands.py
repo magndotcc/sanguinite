@@ -118,7 +118,12 @@ def hunt():
     cow = battle.one("cow", z=7.8, more='{Tags:["c"]}')
     face(10.5, 151.8, 7.8, settle=1)
     mark = t.poll()
-    t.play("click; wait 0.3")
+    for _ in range(3):  # it walks about, so a blow may miss
+        m = next(m for m in wild.mobs(["cow"]) if m["id"] == cow["id"])
+        face(m["x"], 151.8, m["z"], at=(round(m["x"], 1), round(m["z"] - 2.3, 1)), settle=0.1)
+        t.play("click; wait 0.3")
+        if t.since(mark, "hurt", id=cow["id"]):
+            break
     t.check("the cow is hurt and pushed", t.wait(mark, "hurt", 1, id=cow["id"], source=None) and t.wait(mark, "push", 1, id=cow["id"]), f"health {hp('c')}")
     for _ in range(9):
         m = [m for m in wild.mobs(["cow"]) if m["id"] == cow["id"]]

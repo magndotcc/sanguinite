@@ -37,9 +37,9 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 | Boats, minecarts, horses and donkeys with their windows, armour stands, item frames, the new minecart physics (experimental in vanilla) | | |
 | The ender dragon's fight, the wither | | |
 | Maps, treasure and explorer maps | | |
-| Advancements, also from data packs; statistics | A few advancements about animal variants | |
+| Advancements, also from data packs; statistics | | |
 | Redstone, pistons, fluids, TNT, dropped items, spawners, bee hives, hopper minecarts, structure blocks | | |
-| Data packs with their structures, and `/reload`; dialogs, the locator bar, required resource packs | | Waypoints of mobs |
+| Data packs with their structures, and `/reload`; dialogs, the locator bar, also for mobs, required resource packs | Data packs that add enchantments: don't use them yet, items are saved with wrong ones | |
 | Rain, snow, day and night | | |
 | Saving, in vanilla's format or a compact one of its own; worlds of older versions; the world is saved even after a crash | | |
 | Vanilla's management server with TLS | | |
@@ -50,8 +50,15 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 ## Numbers
 
 Medians on one rented machine (4 processors for the server), measured on 2026-12-23. **Not a fair fight yet:** the
-others already do more in each tick, and mobs were switched off in all three. Since then Sanguinite has gained game rules
-and data: it now takes 64 MB with nobody online and 152 MB with one player, more than the table says. A new measurement will follow.
+others already did more in each tick, and mobs were switched off in all three. The table is a day old; Sanguinite has gained much
+since. Measured on 2026-12-24 on another rented machine, with the code of that afternoon:
+
+- Memory: about 53 MB with nobody online, 121 MB with one player in terrain that exists, 153 MB a minute after new terrain was made
+  and up to about 245 MB while it is being made.
+- New terrain, two runs each in turns with Calcite: 496 and 502 chunks per second (Calcite 513 and 474), peak memory 551 MB
+  (607 and 611), but more processor time per chunk: 6.7 to 6.8 ms (5.4 to 5.7). Both servers make the same 4,761 chunks.
+
+The table of 2026-12-23:
 
 | | Sanguinite | Pumpkin | Calcite |
 |---|---:|---:|---:|

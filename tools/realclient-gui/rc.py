@@ -21,6 +21,7 @@ D = os.path.abspath(sys.argv[1])
 CMD, ARGS = sys.argv[2], sys.argv[3:]
 PORT = os.environ.get("PORT", "25871")
 SESSION = os.environ.get("SESSION", "bmcgui")
+NICE = os.environ.get("NICE", "10")
 RUN, MC = f"{D}/run", f"{D}/mc"
 NAME = "BmcTester"
 F3 = ("player_position light_levels heightmap biome local_difficulty day_count looking_at_block_state looking_at_fluid_state "
@@ -38,7 +39,9 @@ def game(name):
 
 
 def oma(*args, **kw):
-    return subprocess.run(["oma-use", "bg", "--session", SESSION, *args], **kw)
+    """The hidden desktop: oma-use where there is one, else our own desk.py, which takes the same commands."""
+    tool = ["oma-use", "bg"] if shutil.which("oma-use") else [sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "desk.py")]
+    return subprocess.run([*tool, "--session", SESSION, *args], **kw)
 
 
 def hidden():
@@ -48,7 +51,7 @@ def hidden():
     rt, sock = env.get("XDG_RUNTIME_DIR", ""), env.get("WAYLAND_DISPLAY", "")
     path = f"{rt}/{sock}"
     live = f"/run/user/{os.getuid()}"
-    if not sock or "/" in sock or os.path.basename(rt) != f"oma-use-bg-{SESSION}" or os.path.realpath(rt) == live:
+    if not sock or "/" in sock or os.path.basename(rt) not in (f"oma-use-bg-{SESSION}", f"desk-{SESSION}") or os.path.realpath(rt) == live:
         sys.exit("refused: no hidden display of our own")
     if not os.path.exists(path) or os.path.realpath(path) == f"{live}/{sock}":
         sys.exit("refused: the hidden display's socket is missing or is the live one")
@@ -105,7 +108,7 @@ def proxy():
     here = os.path.dirname(os.path.abspath(__file__))
     out = open(f"{RUN}/proxy.log", "w")
     open(f"{RUN}/facts.jsonl", "w").close()
-    p = subprocess.Popen(["nice", "node", f"{here}/proxy.mjs", os.path.abspath(ARGS[0]), ARGS[1], PORT], stdin=fifo("proxy-in"),
+    p = subprocess.Popen(["nice", "-n", NICE, "node", f"{here}/proxy.mjs", os.path.abspath(ARGS[0]), ARGS[1], PORT], stdin=fifo("proxy-in"),
                          stdout=out, stderr=out, env=dict(os.environ, FACTS=f"{RUN}/facts.jsonl", **({"NAMES": f"{D}/names.json"} if os.path.exists(f"{D}/names.json") else {})), start_new_session=True)
     remember(f"{RUN}/proxy.pid", p.pid)
     for _ in range(100):
@@ -138,8 +141,8 @@ def server():
     if os.path.exists(f"{RUN}/server.log"):
         os.replace(f"{RUN}/server.log", f"{RUN}/server-before.log")
     out = open(f"{RUN}/server.log", "w")
-    env = dict(os.environ, BMC_DATA=f"{D}/server/bmc.dat")
-    p = subprocess.Popen(["nice", f"{D}/server/bmc"], cwd=RUN, stdin=keep, stdout=out, stderr=out, env=env, start_new_session=True)
+    env = dict(os.environ, BMC_SESSION_SERVER="http://127.0.0.1:1", BMC_DATA=f"{D}/server/bmc.dat")
+    p = subprocess.Popen(["nice", "-n", NICE, f"{D}/server/bmc"], cwd=RUN, stdin=keep, stdout=out, stderr=out, env=env, start_new_session=True)
     remember(f"{RUN}/server.pid", p.pid)
     for _ in range(300):
         if p.poll() is not None:
@@ -172,7 +175,7 @@ def client():
     nat = f"{D}/natives"
     for d in ("java", "jna", "lwjgl", "netty"):
         os.makedirs(f"{nat}/{d}", exist_ok=True)
-    cmd = ["nice", f"{MC}/java/bin/java", os.environ.get("CLIENT_HEAP", "-Xmx1500m"), "-Xms256m", "-XX:+UseCompactObjectHeaders", "-XX:StackShadowPages=32",
+    cmd = ["nice", "-n", NICE, f"{MC}/java/bin/java", os.environ.get("CLIENT_HEAP", "-Xmx1500m"), "-Xms256m", "-XX:+UseCompactObjectHeaders", "-XX:StackShadowPages=32",
            "--enable-native-access=ALL-UNNAMED", "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
            f"-Djava.library.path={nat}/java", f"-Djna.tmpdir={nat}/jna", f"-Dorg.lwjgl.system.SharedLibraryExtractPath={nat}/lwjgl",
            f"-Dio.netty.native.workdir={nat}/netty", "-Dminecraft.launcher.brand=script", "-Dminecraft.launcher.version=1",

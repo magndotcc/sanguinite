@@ -1,0 +1,197 @@
+// Items in items in items, as deep as commands and files can make them: read, written, copied, compared and hashed on
+// little stack, and refused beyond `MAX_SAVED_NESTING`. Whoever runs out of stack here takes the whole server down.
+namespace mcslot
+
+/// What holds items: its item, the component, and what stands around the item in it.
+const HOLDERS: [(str, str, str, str); 6] = [
+    ("bundle", "bundle_contents", "[", "]"), ("crossbow", "charged_projectiles", "[", "]"),
+    ("shulker_box", "container", "[{slot:0,item:", "}]"), ("apple", "use_remainder", "", ""),
+    ("decorated_pot", "pot_decorations", "{left:", "}"), ("sulfur_cube_bucket", "sulfur_cube_content", "", ""),
+]
+/// The stack one operation may take, in KB. The main thread has 8 MB, of which the server uses some already.
+const MOST_STACK: u64 = 2600
+/// The same where texts are in the circle: most of it goes to the text codec.
+const MOST_FOR_TEXTS: u64 = 5800
+
+fn nested_text(kind: u64, depth: u64, last: str) -> str {
+    let k = HOLDERS[kind]
+    let (open, close) = ("", "")
+    for _ in 0..depth {
+        open.push("{id:${k.0},components:{${k.1}:${k.2}")
+        close.push("${k.3}}}")
+    }
+    "$open$last$close"
+}
+
+/// The same without any reading.
+fn nested_item(kind: u64, depth: u64, last: i32) -> ItemStack {
+    let s = ItemStack.new(last, 1)
+    for _ in 0..depth {
+        let c = match kind {
+            0 => Component.BundleContents([s]), 1 => Component.ChargedProjectiles([s]),
+            2 => Component.Container([ContainerSlot { slot: 0, item: s }]), 3 => Component.UseRemainder(s),
+            4 => Component.PotDecorations(PotDecorations { back: .None, left: .Some(s), right: .None, front: .None }),
+            _ => Component.SulfurCubeContent(s),
+        }
+        s = ItemStack.new(2, 1)
+        let _ = try { s.put_component(c.id(), c)?; true } catch { _ => false }
+    }
+    s
+}
+
+/// The most stack this process has used so far, in KB; 0 where the system does not tell.
+fn stack_kb() -> u64 needs { std.sys.Fs } {
+    let t = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => "" }
+    let i = t.find("VmStk:") ?? return 0
+    let n: u64 = 0
+    for at in i + 6..std.num.min(t.len(), i + 40) {
+        let b = t.byte(at)
+        if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64() } else if n > 0 { break }
+    }
+    n
+}
+
+fn little_stack(what: str, most: u64 = MOST_STACK) needs { std.sys.Fs, std.test.Asserts } {
+    let used = stack_kb()
+    std.test.assert_eq("$what took $used KB of stack", used > 0 && used <= most, true)
+}
+
+test "nesting: items in items are read to the limit, and refused beyond" {
+    provide { std.sys.Host } {
+        let most = MAX_SAVED_NESTING.to_u64()
+        for kind in 0..HOLDERS.len() {
+            // SNBT itself ends at 1024 levels, before the limit for some.
+            for (depth, good) in [(1u64, true), (100, true), (most - 1, true), (most, true), (most + 1, false), (2 * most, false)] {
+                let .Ok(tag) = mcnbt.read_snbt_fully(nested_text(kind, depth, "{id:stone}")) else { assert depth > 200; continue }
+                match template_from_nbt(tag) {
+                    .Ok(s) => { std.test.assert_eq("${HOLDERS[kind].0} $depth deep", good && !s.is_empty(), true) },
+                    .Err(why) => {
+                        std.test.assert_eq("${HOLDERS[kind].0} $depth deep: ${why.message[0..std.num.min(80u64, why.message.len())]}", good, false)
+                        std.test.assert_eq_str("why", why.message, "java.lang.StackOverflowError")
+                        assert why.thrown && why.partial is .None
+                    },
+                }
+            }
+        }
+        little_stack("reading")
+    }
+}
+
+test "nesting: every other way in has the same limit" {
+    provide { std.sys.Host } {
+        let deep = nested_text(3, 400, "{id:stone}")
+        let .Ok(tag) = mcnbt.read_snbt_fully(deep) else { assert false; return }
+        assert ItemStack.from_nbt(tag) is .Err(_) && ItemStack.from_snbt(deep) is .Err(_)
+        assert Component.from_nbt(25, tag) is .Err(_) && Component.from_snbt(25, deep) is .Err(_)
+        assert ComponentPatch.from_snbt("{use_remainder:$deep}") is .Err(_)
+        let fine = nested_text(3, 300, "{id:stone}")
+        assert ItemStack.from_snbt(fine) is .Ok(_) && Component.from_snbt(25, fine) is .Ok(_) && ComponentPatch.from_snbt("{use_remainder:$fine}") is .Ok(_)
+        little_stack("reading")
+    }
+}
+
+test "nesting: a mistake at the very bottom is told" {
+    provide { std.sys.Host } {
+        for kind in 0..HOLDERS.len() {
+            let .Ok(tag) = mcnbt.read_snbt_fully(nested_text(kind, 150, "{id:no_such_thing}")) else { assert false; return }
+            match template_from_nbt(tag) { .Ok(_) => { assert false }, .Err(why) => { assert !why.thrown && why.message.contains("no_such_thing") } }
+        }
+        little_stack("failing")
+    }
+}
+
+test "nesting: deep items are copied, compared and dropped" {
+    provide { std.sys.Host } {
+        for kind in 0..HOLDERS.len() {
+            let s = nested_item(kind, 320, 1)
+            let c = s.clone()
+            assert s.equals(c)? && !s.equals(nested_item(kind, 320, 3))? && !s.equals(nested_item(kind, 319, 1))?
+        }
+        little_stack("comparing")
+    }
+}
+
+test "nesting: deep items are saved and read again" {
+    provide { std.sys.Host } {
+        for kind in 0..HOLDERS.len() {
+            let s = nested_item(kind, 319, 1)
+            let .Ok(tag) = template_to_nbt(s) else { std.test.fail_msg("${HOLDERS[kind].0} not written"); return }
+            let .Ok(again) = template_from_nbt(tag) else { std.test.fail_msg("${HOLDERS[kind].0} not read"); return }
+            assert s.equals(again)?
+            assert s.to_json() is .Ok(_)
+        }
+        little_stack("saving")
+    }
+}
+
+test "nesting: deep items are sent and hashed" {
+    provide { std.sys.Host } {
+        for kind in 0..HOLDERS.len() {
+            let s = nested_item(kind, 320, 1)
+            let out = std.bytes.Bytes.new()
+            let ctx = Ctx.new()
+            s.encode(mut out, mut ctx)?
+            assert out.len() > 640
+            assert s.hashed_patch().added.len() == 1
+        }
+        little_stack("sending")
+    }
+}
+
+test "nesting: predicates in predicates take little stack" {
+    provide { std.sys.Host } {
+        for depth in [1u64, 100, 155] {
+            let (open, close) = ("", "")
+            for _ in 0..depth {
+                open.push("{predicates:{bundle_contents:{items:{contains:[")
+                close.push("]}}}}")
+            }
+            let .Ok(tag) = mcnbt.read_snbt_fully("$open{items:stone}$close") else { std.test.fail_msg("$depth"); return }
+            assert item_predicate_from_nbt(tag) is .Ok(_)
+        }
+        little_stack("a predicate")
+    }
+}
+
+/// The components of an item, `depth` times in each other through `open1` and `close1`.
+fn nested_patch(open1: str, close1: str, depth: u64) -> str { "${open1.repeat(depth)}{}${close1.repeat(depth)}" }
+
+test "nesting: every circle through texts, locks and predicates goes as deep as vanilla's, and ends" {
+    provide { std.sys.Host } {
+        let hover = "{text:a,hover_event:{action:show_item,id:stone,components:"
+        let circles: [(str, str, str, u64); 6] = [
+            ("names", "{custom_name:$hover", "}}}", 220), ("lores", "{lore:[$hover", "}}]}", 170),
+            ("books", "{written_book_content:{title:a,author:b,pages:[$hover", "}}]}}", 155),
+            ("names and remainders", "{custom_name:${hover}{use_remainder:{id:stone,components:", "}}}}}", 125),
+            ("locks", "{lock:{components:", "}}", 380), ("places", "{can_place_on:{components:", "}}", 380),
+        ]
+        for (name, open1, close1, vanilla) in circles {
+            for (depth, good) in [(1u64, true), (vanilla, true), (vanilla * 2, false), (500, false)] {
+                let .Ok(tag) = mcnbt.read_snbt_fully(nested_patch(open1, close1, depth)) else { assert !good; continue }
+                std.test.assert_eq("$name $depth deep", ComponentPatch.from_nbt(tag) is .Ok(_), good)
+            }
+            little_stack(name, MOST_FOR_TEXTS)
+        }
+    }
+}
+
+test "nesting: books in the texts of books take no more than twice as long for twice as many" {
+    provide { std.sys.Host } {
+        let long = "a".repeat(5000)
+        let took: Vec<u64> = []
+        for depth in [8u64, 16, 32] {
+            let (open, close) = ("", "")
+            for _ in 0..depth {
+                open.push("{id:written_book,components:{written_book_content:{title:a,author:b,pages:[{text:a,hover_event:{action:show_item,id:stone,components:{use_remainder:")
+                close.push("}}}]}}}")
+            }
+            let .Ok(tag) = mcnbt.read_snbt_fully("$open{id:stone,components:{custom_name:\"$long\"}}$close") else { std.test.fail_msg("$depth"); return }
+            let start = std.sys.Clock.now()
+            assert template_from_nbt(tag) is .Ok(_)
+            took.push(std.sys.Clock.now() - start)
+            if took[took.len() - 1] > 2_000_000_000 { break }
+        }
+        std.test.assert_eq("8, 16 and 32 books: $took ns", took.len() == 3 && took[2] < 40 * took[0] + 50_000_000, true)
+        little_stack("a book", MOST_FOR_TEXTS)
+    }
+}

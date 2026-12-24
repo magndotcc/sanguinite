@@ -487,7 +487,7 @@ def homemade():
     t.bounce()
     hands.face(10.5, 151.5, 10.3, at=(10.5, 7.5), settle=2)
     t.check("and after a restart", "tour:scorching" in inside(), inside())
-    t.play("click right; wait 0.7; at 480 266; wait 0.4; shot z5-after-restart; down shift; at 480 266; click; wait 0.2; up shift; wait 0.3; tap esc; wait 0.4")
+    t.play("click right; wait 0.7; at 492 246; wait 0.4; shot z5-after-restart; down shift; at 492 246; click; wait 0.2; up shift; wait 0.3; tap esc; wait 0.4")
     t.check("the player takes it out again", "tour:scorching" in held(), held() or inside())
     t.con(f"clear {t.N}", 0.1)
     hands.get('iron_sword[enchantments={"tour:scorching":2}]')

@@ -485,7 +485,8 @@ public final class CommandRig {
         @Override public boolean tryAddFreshEntityWithPassengers(Entity e) {
             if (Watch.on && Watch.summoning != null) Watch.changes('~');
             boolean taken = e.getSelfAndPassengers().anyMatch(q -> { for (Entity o : seats.keySet()) if (o.getUUID().equals(q.getUUID())) return true; return false; });
-            if (!taken) e.getSelfAndPassengers().forEach(this::seat);
+            // `addEntity` leaves out who is gone already, as an item of nothing is once it was read.
+            if (!taken) e.getSelfAndPassengers().forEach(q -> { if (!q.isRemoved()) seat(q); });
             if (Watch.on && Watch.summoning != null) {
                 String s = "summon\t" + BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()) + "\t" + number + "\t" + Watch.vec(e.position()) + "\t" + Watch.summoning + "\t" + Watch.fresh;
                 Watch.summoning = null;

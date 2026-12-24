@@ -184,7 +184,7 @@ def zoo():
                 refused.append(kind)
         time.sleep(1.5)
         seen = {f["name"] for f in t.since(mark, "add")}
-        unseen += [k for k in kinds[n:n + 20] if k not in seen and k not in refused]
+        unseen += [k for k in kinds[n:n + 20] if k not in seen and k not in refused and k not in ("marker", "item")]  # vanilla never sends markers; an item without data is empty and gone
         t.rc("shot", f"57-zoo{n // 20}")
         t.con("kill @e[type=!player]", 0.05)
         if not t.check(f"the client bears {kinds[n]} to {kinds[n:n + 20][-1]}", not t.since(mark, "left"), "it left, see game-*/debug/disconnect-*"):

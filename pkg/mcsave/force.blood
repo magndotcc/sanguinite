@@ -1,0 +1,368 @@
+// `--forceUpgrade`, `--eraseCache` and `--recreateRegionFiles`: every saved chunk, its entities and points of interest are brought to
+// this version at once, as `WorldUpgrader` and `RegionStorageUpgrader` do it, and region files are written anew.
+namespace mcsave
+
+@derive(Copy, Eq)
+pub enum UpgradePart { Entities, Poi, Chunks }
+
+/// How far it is. The numbers begin anew with each part, as in vanilla.
+pub struct UpgradeStep {
+    pub what: UpgradePart
+    pub done: u64
+    pub total: u64
+}
+
+pub struct UpgradeDone {
+    /// Chunks (or their entities, or points of interest) that were written, and that were not, as nothing had to change.
+    pub converted: u64 = 0
+    pub skipped: u64 = 0
+    /// They stay in their files as they are; `lines` says why.
+    pub failed: u64 = 0
+    pub stopped: bool = false
+}
+
+/// What is asked for.
+@derive(Copy)
+struct UpgradeAsk { what: UpgradePart, erase: bool, recreate: bool }
+
+/// Chunks of one region.
+struct UpgradeRegion { dim: u8, places: Vec<(i32, i32)> }
+
+/// What a region is written into anew; `there` is false when it is not, or cannot be.
+struct Fresh { store: mcanvil.RegionStore, there: bool }
+
+/// Upgrades all that is saved. Call it before anything else uses the store. `told` gives false to stop: what was written until then
+/// is good, and the rest is as it was.
+pub fn Store.upgrade_all(s: Store, erase_cache: bool, recreate: bool, told: |UpgradeStep| -> bool, mut lines: Vec<mcanvil.LogLine>) -> UpgradeDone needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let out = UpgradeDone {}
+    let w = Worker.new()
+    for what in [UpgradePart.Entities, .Poi, .Chunks] {
+        let ask = UpgradeAsk { what, erase: erase_cache, recreate }
+        let all = s.regions_to_upgrade(what, mut out, mut lines)
+        let total: u64 = 0
+        for r in all { total += r.places.len() }
+        let done: u64 = 0
+        if !told(UpgradeStep { what, done, total }) { out.stopped = true; return out }
+        for r in all {
+            let target = s.new_region(ask, r, mut lines)
+            let failed = out.failed
+            let from: u64 = 0
+            while from < r.places.len() {
+                let to = std.num.min(from + MOST_AT_ONCE, r.places.len())
+                let part = r.places[from..to]
+                if s.is_compact(what) { s.upgrade_compact(mut w, ask, r.dim, part, mut out, mut lines) } else { s.upgrade_batch(mut w, ask, r.dim, part, mut target, mut out, mut lines) }
+                done += part.len()
+                from = to
+                if !told(UpgradeStep { what, done, total }) {
+                    drop_new_region(r, move target)
+                    s.drop_new_folder(what, r.dim)
+                    out.stopped = true
+                    return out
+                }
+            }
+            if recreate {
+                if s.is_compact(what) { s.rewrite_compact(r, mut lines) } else { s.finish_region(what, r, move target, out.failed == failed, mut lines) }
+            }
+        }
+        if recreate { for dim in 0..s.levels.len_linear() { s.drop_new_folder(what, dim.to_u8()) } }
+    }
+    let _ = s.settle(mut lines)
+    lines.push(mcanvil.LogLine.info("World optimization finished after ${(std.sys.Clock.now() - began) / 1_000_000_000} seconds"))
+    out
+}
+
+fn Store.is_compact(s: Store, what: UpgradePart) -> bool { what is .Chunks && s.options.format == .Compact }
+
+/// A file that can't be read is told and left alone; the others go on.
+fn Store.regions_to_upgrade(s: Store, what: UpgradePart, mut out: UpgradeDone, mut lines: Vec<mcanvil.LogLine>) -> Vec<UpgradeRegion> needs { std.sys.Fs } {
+    let all: Vec<UpgradeRegion> = []
+    for i in 0..s.levels.len_linear() {
+        let level: view Level = s.levels[i]
+        let dim = i.to_u8()
+        if s.is_compact(what) {
+            match level.chunks.with({ mut f => f.compact.regions() }) {
+                .Ok(regions) => for (rx, rz) in regions {
+                    match level.chunks.with({ mut f => f.compact.places(rx, rz) }) {
+                        .Ok(places) => if !places.is_empty() { all.push(UpgradeRegion { dim, places: places.clone() }) },
+                        .Err(why) => { out.failed += 1; unread_region(mut lines, mcanvil.path_join(level.chunks.with({ mut f => f.compact.folder.clone() }), "r.$rx.$rz.mcs"), why) },
+                    }
+                },
+                .Err(why) => { out.failed += 1; unread_region(mut lines, level.chunks.with({ mut f => f.compact.folder.clone() }), why) },
+            }
+            continue
+        }
+        let r = level.region_store(what)
+        match (try r.regions()) {
+            .Ok(regions) => for (rx, rz) in regions {
+                match (try r.list_region(rx, rz, mut lines)) {
+                    .Ok(places) => if !places.is_empty() { all.push(UpgradeRegion { dim, places: places.clone() }) },
+                    .Err(e) => { out.failed += 1; unread_region(mut lines, mcanvil.path_join(r.folder, mcanvil.region_file_name(rx * 32, rz * 32)), e.message) },
+                }
+            },
+            .Err(e) => { out.failed += 1; unread_region(mut lines, r.folder, e.message) },
+        }
+    }
+    all
+}
+
+fn unread_region(mut lines: Vec<mcanvil.LogLine>, path: str, why: str) { say(mut lines, "Failed to read chunks from region file $path: $why") }
+
+/// Another store of the same files, only to look: it has none of them open.
+fn Level.region_store(l: Level, what: UpgradePart) -> mcanvil.RegionStore {
+    match what {
+        .Entities => l.entities.with({ mut r => same_files(r) }),
+        .Poi => l.poi.with({ mut r => same_files(r) }),
+        .Chunks => l.chunks.with({ mut f => same_files(f.vanilla) }),
+    }
+}
+
+fn same_files(r: mcanvil.RegionStore) -> mcanvil.RegionStore {
+    let new = mcanvil.RegionStore.open(r.folder, r.compression, true)
+    new.damaged = r.damaged.clone()
+    new
+}
+
+/// The folder beside `folder` that region files are written into before they take the place of the old ones.
+fn new_folder(folder: str) -> str {
+    let at = folder.rfind("/") catch { std.NotFound => return "new_$folder" }
+    "${folder[..at]}/new_${folder[at + 1..]}"
+}
+
+/// `RegionStorageUpgrader.tryProcessOnePosition`: what a chunk's bytes are in this version; none when nothing has changed.
+fn Store.upgraded_bytes(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, x: i32, z: i32, nbt: [u8], mut lines: Vec<mcanvil.LogLine>) -> Result<Option<Vec<u8>>, str> {
+    let root = compound_of(nbt) catch { e => return .Err(e.message.clone()) }
+    let from = mcanvil.data_version_or(root, if ask.what is .Poi { 1945 } else { -1 })
+    let changed = from < mcanvil.DATA_VERSION
+    if changed {
+        let spec: view LevelSpec = s.levels[dim.to_u64()].spec
+        let new = match ask.what {
+            .Entities => mcfix.upgrade_entities_nbt(root, from, mut lines),
+            .Poi => Result<mcnbt.Compound, str>.Ok(mcfix.upgrade_poi_nbt(root, from)),
+            .Chunks => mcfix.upgrade_chunk_nbt(root, from, mcfix.ChunkContext { dimension: "${spec.ns}:${spec.path}", generator: if spec.generator.is_some() { spec.generator.clone() } else { s.names.generator.clone() } }, mut lines),
+        }
+        match new { .Ok(c) => root = c.clone(), .Err(why) => return .Err(why.clone()) }
+    }
+    if ask.what is .Chunks {
+        let (sx, sz) = (root.get_int("xPos") ?? 0, root.get_int("zPos") ?? 0)
+        if sx != x || sz != z { lines.push(mcanvil.LogLine.warn("Chunk [$x, $z] has invalid position [$sx, $sz]")) }
+        if ask.erase && erase_cache_of(mut root) { changed = true }
+    }
+    if !changed && !ask.recreate { return .Ok(.None) }
+    w.bytes.clear()
+    let cut = mcnbt.write_file_cut(.Compound(root), mcnbt.WriteOptions { empty_long_strings: true, java_order: true }, mut w.bytes) catch { e => return .Err(mcanvil.nbt_error_string(e)) }
+    if cut { lines.push(mcanvil.cut_line("chunk $x,$z")) }
+    .Ok(.Some(s.pack(mut w)))
+}
+
+/// `WorldUpgrader.verifyChunkPosAndEraseCache`: whether there was anything to erase. It is worked out again when the chunk is loaded.
+fn erase_cache_of(mut root: mcnbt.Compound) -> bool {
+    let changed = root.remove("Heightmaps") is .Some(_)
+    if root.remove("isLightOn") is .Some(_) { changed = true }
+    if root.get_list("sections") is .Some(_) {
+        let kept: Vec<mcnbt.Tag> = []
+        if move root.remove("sections") is .Some(.List(all)) {
+            for t in move all {
+                if move t is .Compound(c) {
+                    let c = c
+                    if c.remove("BlockLight") is .Some(_) { changed = true }
+                    if c.remove("SkyLight") is .Some(_) { changed = true }
+                    kept.push(.Compound(move c))
+                }
+            }
+        }
+        root.put_list("sections", move kept)
+    }
+    changed
+}
+
+/// Upgrades chunks of one region in place or, when it is written anew, into `target`.
+fn Store.upgrade_batch(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, places: [(i32, i32)], mut target: Fresh, mut out: UpgradeDone, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
+    let level: view Level = s.levels[dim.to_u64()]
+    let batch: Vec<mcanvil.ChunkBytes> = []
+    for (x, z) in places {
+        let read = match ask.what {
+            .Entities => level.entities.with({ mut r => (try r.read(x, z, mut lines)) }),
+            .Poi => level.poi.with({ mut r => (try r.read(x, z, mut lines)) }),
+            .Chunks => level.chunks.with({ mut f => (try f.vanilla.read(x, z, mut lines)) }),
+        }
+        let made: Result<Option<Vec<u8>>, str> = match read {
+            .Ok(.Some(nbt)) => s.upgraded_bytes(mut w, ask, dim, x, z, nbt, mut lines),
+            // Its place in the file was empty or outside of it, which was told.
+            .Ok(.None) => .Err("nothing is there"),
+            .Err(e) => .Err(e.message.clone()),
+        }
+        match move made {
+            .Ok(.Some(data)) => batch.push(mcanvil.ChunkBytes { x, z, data: .Some(data) }),
+            .Ok(.None) => out.skipped += 1,
+            .Err(why) => failed_upgrade(mut out, mut lines, x, z, why),
+        }
+    }
+    if batch.is_empty() { return }
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_i32()
+    let failed: Vec<Option<mcanvil.ChunkError>> = if ask.recreate {
+        // Without a folder to write into nothing is written at all: that was told.
+        if !target.there {
+            out.failed += batch.len()
+            return
+        }
+        target.store.write_many(batch, now, mut lines)
+    } else {
+        match ask.what {
+            .Entities => level.entities.with({ mut r => r.write_many(batch, now, mut lines) }),
+            .Poi => level.poi.with({ mut r => r.write_many(batch, now, mut lines) }),
+            .Chunks => level.chunks.with({ mut f => f.vanilla.write_many(batch, now, mut lines) }),
+        }
+    }
+    for i in 0..batch.len() { if failed[i] is .Some(e) { failed_upgrade(mut out, mut lines, batch[i].x, batch[i].z, e.message) } else { out.converted += 1 } }
+}
+
+fn failed_upgrade(mut out: UpgradeDone, mut lines: Vec<mcanvil.LogLine>, x: i32, z: i32, why: str) {
+    out.failed += 1
+    say(mut lines, "Error upgrading chunk [$x, $z]: $why")
+}
+
+/// The store a region is written into anew. What an earlier try left of it goes.
+fn Store.new_region(s: Store, ask: UpgradeAsk, r: UpgradeRegion, mut lines: Vec<mcanvil.LogLine>) -> Fresh needs { std.sys.Fs } {
+    let old = s.levels[r.dim.to_u64()].region_store(ask.what)
+    let folder = new_folder(old.folder)
+    let store = mcanvil.RegionStore.open(folder, old.compression, true)
+    if !ask.recreate || s.is_compact(ask.what) { return Fresh { store, there: false } }
+    remove_region(folder, r.places)
+    if mcanvil.make_dirs_safe(folder) is .Err(why) {
+        say(mut lines, "The folder $folder can't be made: $why")
+        return Fresh { store, there: false }
+    }
+    Fresh { store, there: true }
+}
+
+fn remove_region(folder: str, places: [(i32, i32)]) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(mcanvil.path_join(folder, mcanvil.region_file_name(places[0].0, places[0].1)))).ok()
+    for (x, z) in places { let _ = (try std.sys.Fs.remove(mcanvil.path_join(folder, "c.$x.$z.mcc"))).ok() }
+}
+
+fn drop_new_region(r: UpgradeRegion, move target: Fresh) needs { std.sys.Fs } {
+    if !target.there { return }
+    let store = target.store
+    let _ = (try store.close()).ok()
+    remove_region(store.folder, r.places)
+}
+
+/// The folder is there only while region files are written anew.
+fn Store.drop_new_folder(s: Store, what: UpgradePart, dim: u8) needs { std.sys.Fs } {
+    if s.is_compact(what) { return }
+    let folder = new_folder(s.levels[dim.to_u64()].region_store(what).folder)
+    if mcanvil.fs_is_dir(folder) { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+}
+
+/// `RegionStorageUpgrader.onFileFinished`: the new file takes the place of the old one, if every chunk is in it. Chunks too great for
+/// it are in files of their own, which go first: an old file that leads to them finds the same chunk there. Vanilla forgets
+/// those files, and has the old state of such chunks afterwards.
+fn Store.finish_region(s: Store, what: UpgradePart, r: UpgradeRegion, move target: Fresh, whole: bool, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    let level: view Level = s.levels[r.dim.to_u64()]
+    let old = level.region_store(what).folder.clone()
+    let name = mcanvil.region_file_name(r.places[0].0, r.places[0].1)
+    let path = mcanvil.path_join(old, name)
+    if !whole || !target.there {
+        say(mut lines, "Failed to convert region file $path")
+        drop_new_region(r, move target)
+        return
+    }
+    let new = new_folder(old)
+    let done: Result<(), mcanvil.ChunkError> = try {
+        let written = target.store
+        written.close()?
+        // Nobody may go on reading the old file.
+        match what {
+            .Entities => level.entities.with({ mut f => (try f.close()) })?,
+            .Poi => level.poi.with({ mut f => (try f.close()) })?,
+            .Chunks => level.chunks.with({ mut f => (try f.vanilla.close()) })?,
+        }
+        put_in_place(new, old, name, r.places)?
+    }
+    if done is .Err(e) { say(mut lines, "Failed to replace the old region file $path: ${e.message}") }
+}
+
+fn put_in_place(new: str, old: str, name: str, places: [(i32, i32)]) needs { std.sys.Fs } fails { mcanvil.ChunkError } {
+    let apart: Vec<(i32, i32)> = []
+    for (x, z) in places {
+        if !mcanvil.fs_is_file("$new/c.$x.$z.mcc") { continue }
+        std.sys.Fs.rename("$new/c.$x.$z.mcc", "$old/c.$x.$z.mcc") catch { e => fail disk_error(e, "$old/c.$x.$z.mcc") }
+        apart.push((x, z))
+    }
+    std.sys.Fs.rename("$new/$name", "$old/$name") catch { e => fail disk_error(e, "$old/$name") }
+    mcanvil.sync_folders(old, old) catch { e => fail disk_error(e, old) }
+    for (x, z) in places {
+        let own = "$old/c.$x.$z.mcc"
+        if !apart.contains((x, z)) && mcanvil.fs_is_file(own) { std.sys.Fs.remove(own) catch { e => fail disk_error(e, own) } }
+    }
+}
+
+fn disk_error(e: std.sys.IoError, path: str) -> mcanvil.ChunkError { mcanvil.ChunkError { exception: "IOException", message: mcanvil.fs_exception(e, path) } }
+
+/// The regions of a folder of the compact format.
+fn CompactFolder.regions(f: CompactFolder) -> Result<Vec<(i32, i32)>, str> needs { std.sys.Fs } {
+    let out: Vec<(i32, i32)> = []
+    if !mcanvil.fs_is_dir(f.folder) { return .Ok(out) }
+    let entries = std.sys.Fs.list(f.folder) catch { e => return .Err(mcanvil.fs_exception(e, f.folder)) }
+    for e in entries { if mcstore.region_of_file_name(e.name) is .Some(at) { out.push(at) } }
+    out.sort()
+    .Ok(out)
+}
+
+fn CompactFolder.places(mut f: CompactFolder, rx: i32, rz: i32) -> Result<Vec<(i32, i32)>, str> needs { std.sys.Fs } {
+    let (x0, z0) = (rx * mcstore.REGION_SIDE, rz * mcstore.REGION_SIDE)
+    let out: Vec<(i32, i32)> = []
+    match (try f.file(x0, z0, false)) {
+        .Ok(.Some(i)) => for z in z0..z0 + mcstore.REGION_SIDE { for x in x0..x0 + mcstore.REGION_SIDE { if f.open[i].file.has_chunk(x, z) { out.push((x, z)) } } },
+        .Ok(.None) => {},
+        .Err(e) => return .Err(e.detail.clone()),
+    }
+    .Ok(out)
+}
+
+/// Whether a compact chunk is of an older version than this game.
+fn CompactFolder.is_old(mut f: CompactFolder, names: mcstore.GameNames, x: i32, z: i32) -> bool needs { std.sys.Fs } {
+    let .Ok(.Some(i)) = (try f.file(x, z, false)) else { return false }
+    match (try f.open[i].file.read_chunk(x, z, names)) { .Err(e) => e.kind is .OldVersion, .Ok(_) => false }
+}
+
+/// The same for chunks in the compact format. Their heightmaps are only saved where they differ from the blocks, so that
+/// `--eraseCache` has only the light to erase.
+fn Store.upgrade_compact(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, places: [(i32, i32)], mut out: UpgradeDone, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
+    if s.names.compact.is_empty() { return }
+    let level: view Level = s.levels[dim.to_u64()]
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u32()
+    let ready: Vec<Option<mcstore.StoredChunk>> = []
+    for (x, z) in places {
+        if !ask.erase && !level.chunks.with({ mut f => f.compact.is_old(s.names.compact[0], x, z) }) { out.skipped += 1; continue }
+        match move s.read_compact(level, x, z, mut lines) {
+            .Found(c) => {
+                let mcanvil.SavedChunk { chunk, rest, .. } = move c
+                let save = ChunkSave { chunk, rest }
+                if ask.erase { save.rest.light_correct = false }
+                match move s.store_form(mut w, save, now) { .Ok(form) => ready.push(.Some(move form)), .Err(why) => failed_upgrade(mut out, mut lines, x, z, why) }
+            },
+            .Missing => out.skipped += 1,
+            .Damaged { why } | .Refused { why } => failed_upgrade(mut out, mut lines, x, z, why),
+            .Stopped { why, .. } => failed_upgrade(mut out, mut lines, x, z, why),
+        }
+    }
+    if ready.is_empty() { return }
+    let written = s.write_compact(mut w, level, ready, mut lines).len()
+    out.converted += written
+    out.failed += ready.len() - written
+}
+
+/// Writes a compact region file anew, without holes.
+fn Store.rewrite_compact(s: Store, r: UpgradeRegion, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
+    if s.names.compact.is_empty() { return }
+    let (x, z) = r.places[0]
+    let why: Option<str> = s.levels[r.dim.to_u64()].chunks.with({ mut f =>
+        try {
+            if f.compact.file(x, z, false)? is .Some(i) { let _ = f.compact.open[i].file.compact(s.names.compact[0])? }
+            Option<str>.None
+        } catch { mcstore.StoreError { detail, .. } => .Some(detail.clone()) }
+    })
+    if why is .Some(w) { say(mut lines, "Failed to convert region file ${mcstore.region_file_name(x, z)}: $w") }
+}

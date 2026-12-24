@@ -68,7 +68,15 @@ async function crash (kind, format, old = []) {
     ['execute if entity @e[type=cow,tag=second]', whole ? /passed\. Count: 1$/i : /failed$|passed\. Count: 1$/i]
   ])
   const c = await enter(t)
-  await all(t, [['clear Rita diamond 0', /3/], ['clear Rita emerald 0', whole ? /5/ : /No items/]])
+  await all(t, [['clear Rita diamond 0', /3/]])
+  // Like the cow, the emeralds given after the flush may be in Rita's last save or not. But all five or none, on her, in the
+  // chest and on the ground together: another number would be things doubled or lost.
+  const numbers = (text, what) => [...text.matchAll(what)].reduce((n, m) => n + Number(m[1]), 0)
+  const hers = await t.say('clear Rita emerald 0'); assert.match(hers, /No items|Found \d+/i)
+  const emeralds = numbers(hers, /Found (\d+)/gi)
+    + numbers(await t.say('data get block 2 -50 1 Items[{id:"minecraft:emerald"}].count'), /: (\d+)/g)
+    + numbers(await t.say('execute as @e[type=item] if items entity @s contents emerald run data get entity @s Item.count'), /: (\d+)/g)
+  assert.ok(emeralds === 5 || !whole && emeralds === 0, `${emeralds} emeralds: ${hers}`)
   c.close?.(); b.close?.()
   assert.equal((await t.stop()).code, 0)
 }

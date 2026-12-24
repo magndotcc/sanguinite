@@ -22,8 +22,8 @@ const text = n => '{text:"x",hover_event:{action:"show_text",value:'.repeat(n) +
 
 const str = s => { const b = Buffer.from(s), h = Buffer.alloc(2); h.writeUInt16BE(b.length); return Buffer.concat([h, b]) }
 const field = (kind, name) => Buffer.concat([Buffer.from([kind]), str(name)])
-/** The path of the innermost text. */
-const innermost = n => '.hover_event.value'.repeat(n) + '{text:"end"}'
+/** The path of the innermost text, which is kept as a string: it is plain. */
+const innermost = n => '.hover_event.value'.repeat(n)
 /** The same as a client sends it: a compound without a name. */
 function wire (n) {
   const level = Buffer.concat([field(8, 'text'), str('x'), field(10, 'hover_event'), field(8, 'action'), str('show_text'), field(10, 'value')])
@@ -122,7 +122,8 @@ const tests = {
       for (const [z, path] of [[2, 'Items[0].components."minecraft:custom_name"'], [6, 'front_text.messages[0]']]) {
         await s.say('data modify storage deep:t end set value 0')
         await type(s, `execute if data block ${i} -60 ${z} ${path}${innermost(n)} run data modify storage deep:t end set value 1`)
-        assert.match(await s.say('data get storage deep:t end'), /: 1$/m, `the innermost of ${n} texts at ${i} ${z}`)
+        // The console and RCON are two ways in: the answer may take a tick.
+        await until_(async () => /: 1$/m.test(await s.say('data get storage deep:t end')), 3000, `the innermost of ${n} texts at ${i} ${z}`)
       }
       if (n <= 252) { await p.open({ x: i, y: -60, z: 2 }, 'generic_9x3'); await until_(() => p.slot(0)?.name === 'stone', 3000, `the stone with ${n} levels`); await p.shut() }
     }

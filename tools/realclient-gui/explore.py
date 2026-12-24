@@ -430,8 +430,13 @@ def parrot():
     t.con(f"summon parrot 11.5 151 11.5 {{Owner:[I; {owner}],Variant:1,Sitting:0b}}", 0.1)
     bird = t.wait(mark, "add", 3, name="parrot")
     t.need("the parrot is there", bird)
-    gone = t.wait(mark, "gone", 25, lambda f: bird["id"] in f["ids"])
-    if not t.check("it settles on the shoulder", gone, f"at {[(round(m['x']), round(m['y']), round(m['z'])) for m in wild.mobs(['parrot'])]} after 25 s"):
+    # It sits down only when its flight happens to touch its owner, so the owner goes away again and again and it comes after them.
+    for turn in range(8):
+        gone = t.wait(mark, "gone", 10, lambda f: bird["id"] in f["ids"])
+        if gone:
+            break
+        t.tp(3.5 if turn % 2 == 0 else 17.5, 151, 10.5, 0, 0)
+    if not t.check("it settles on the shoulder", gone, f"at {[(round(m['x']), round(m['y']), round(m['z'])) for m in wild.mobs(['parrot'])]} after 80 s"):
         return
     t.play("tap f5; wait 0.5; shot g1-parrot; tap f5; tap f5; wait 0.2")
     mark = t.poll()

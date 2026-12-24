@@ -75,9 +75,31 @@ final class NaturalRig {
         lands.add(level.source.chunks);
     }
 
-    static void record(PrintWriter out) throws Exception {
+    /** Mobs whose numbers only a data pack has drawn so: every kind of `IntProvider`. */
+    static List<MobSpawnSettings> oddOnes(PrintWriter out) throws Exception {
+        String[][] mobs = {{"zombie", "skeleton", "creeper", "spider", "magma_cube"}, {"cow", "sheep", "pig", "chicken", "strider"}, {"bat"}, {"squid", "dolphin"}, {"cod", "salmon"}};
+        List<MobSpawnSettings> all = new ArrayList<>();
+        int k = 0;
+        for (int i = 0; i < 6; i++) {
+            var b = new MobSpawnSettings.Builder();
+            for (String[] few : mobs) for (String name : few) {
+                String kind = LightDraws.KINDS[k++ * 7 % LightDraws.KINDS.length];
+                IntProvider n = IntProviders.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE, net.minecraft.nbt.TagParser.create(net.minecraft.nbt.NbtOps.INSTANCE).parseFully(kind)).getOrThrow();
+                EntityType<?> t = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.withDefaultNamespace(name));
+                b.addSpawn(t, 1 + k % 4, n);
+                out.println("S " + i + " " + t.getCategory().ordinal() + " " + BuiltInRegistries.ENTITY_TYPE.getId(t) + " " + (1 + k % 4) + " " + kind);
+            }
+            all.add(b.build());
+        }
+        return all;
+    }
+
+    static void record(PrintWriter out) throws Exception { record(out, false); }
+
+    /** `odd`: with the mobs of `oddOnes` instead of the biomes' and the structures'. */
+    static void record(PrintWriter out, boolean odd) throws Exception {
         level = SpawnRig.level;
-        Random r = new Random(79);
+        Random r = new Random(odd ? 80 : 79);
         Reach.put(ServerChunkCache.class, "chunkMap", level.source, Reach.allocate(Map2.class));
         level.fresh(1);
         String[] green = {"grass_block", "grass_block", "sand", "grass_block", "snow_block", "mycelium", "oak_leaves", "stone"};
@@ -108,9 +130,10 @@ final class NaturalRig {
             String n = SpawnRig.biomes.getKey(SpawnRig.biomes.byId(i)).getPath();
             if (Set.of("nether_wastes", "soul_sand_valley", "crimson_forest", "warped_forest", "basalt_deltas").contains(n)) nether.add(i); else over.add(i);
         }
+        List<MobSpawnSettings> strange = odd ? oddOnes(out) : List.of();
         int n = 0;
-        for (int k = 0; k < 1100; k++) {
-            boolean fresh = k >= 800;
+        for (int k = 0; k < (odd ? 400 : 1100); k++) {
+            boolean fresh = k >= (odd ? 250 : 800);
             int land = r.nextInt(3);
             long seed = r.nextLong();
             level.source.chunks = new HashMap<>();
@@ -125,6 +148,7 @@ final class NaturalRig {
             level.slimes = r.nextInt(5) / 4.0f;
             level.worldSeed = r.nextInt(100000);
             level.structure = !fresh && r.nextInt(4) == 0 ? 1 + r.nextInt(5) : level.nether && r.nextInt(2) == 0 ? 1 : 0;
+            if (odd) level.structure = 0;
             level.inside = level.structure != 0;
             level.border = LOW / 16 + 3 + r.nextInt(4);
             level.difficulty = Difficulty.byId(1 + r.nextInt(3));
@@ -134,7 +158,8 @@ final class NaturalRig {
             System.setProperty("rig.halloween", "false");
             StringBuilder line = new StringBuilder((fresh ? "G " : "N ") + land + " " + seed + " " + level.biome + " " + level.sky + " " + level.blockLight + " " + level.dark + " " + level.moon + " " + SpawnRig.f(level.slimes) + " " + level.worldSeed + " " + level.structure
                 + " " + level.border + " " + level.difficulty.getId() + " " + SpawnRig.f(level.local.getSpecialMultiplier()) + " " + (level.hasSpawn ? level.spawn.getX() + " " + level.spawn.getY() + " " + level.spawn.getZ() : "none 0 0"));
-            level.spawns = null;
+            level.spawns = odd ? strange.get(k % strange.size()) : null;
+            if (odd) out.println("U " + k % strange.size());
             if (fresh) {
                 int cx = r.nextInt(3) - 1, cz = r.nextInt(3) - 1;
                 float chance = SpawnRig.biomes.byId(level.biome).getAttributes().applyModifier(EnvironmentAttributes.CREATURE_WORLD_GEN_SPAWN_PROBABILITY, EnvironmentAttributes.CREATURE_WORLD_GEN_SPAWN_PROBABILITY.defaultValue());

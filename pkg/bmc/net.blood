@@ -67,6 +67,9 @@ pub struct Net {
     late_events: Vec<NetEvent>
     /// Frames kept for `Outbox.put_stored`.
     stored: Map<u64, std.bytes.Bytes>
+    /// Frames of the packets that several players get in the tick at hand, and where each is, by its packet's place.
+    shared: std.bytes.Bytes
+    shared_at: Map<u64, (u64, u64)>
     console: mcconf.ConsoleLineReader
     sweep_ms: u64
     /// When to listen again after the system refused another socket; 0 while listening.
@@ -107,6 +110,8 @@ pub fn Net.new(move ctx: Ctx, move poll: std.sys.Poller, listener: i32, move rem
         asked: [],
         late_events: [],
         stored: Map.new(),
+        shared: std.bytes.Bytes.new(),
+        shared_at: Map.new(),
         console: mcconf.ConsoleLineReader.new(),
         sweep_ms: 0,
         relisten_ms: 0,
@@ -440,8 +445,11 @@ priv fn Net.take_commands(mut n: Net, w: Wires, mut m: Manage, mut desk: mcmanag
         let .Ok(boxed) = w.commands.try_recv() else { return }
         let cmd = boxed.take()
         match move cmd {
-            .Batch { conn, packets } => n.take_batch(w, conn, packets),
-            .Batches { all } => { for (conn, packets) in move all { n.take_batch(w, conn, packets) } },
+            .Batch { conn, packets } => n.take_batch(w, conn, packets, []),
+            .Batches { all, shared } => {
+                n.frame_shared(shared)
+                for (conn, packets) in move all { n.take_batch(w, conn, packets, shared) }
+            },
             .Store { key, frame } => n.stored.insert(key, frame),
             .Forget { key } => { let _ = n.stored.remove(key) },
             .SecureChat { enforced } => {
@@ -487,21 +495,43 @@ priv fn Net.take_commands(mut n: Net, w: Wires, mut m: Manage, mut desk: mcmanag
 }
 
 /// Sends what the tick has for one connection, if it is still there, and gives the buffer back.
-priv fn Net.take_batch(mut n: Net, w: Wires, conn: u64, move packets: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mccrypt.AesNative } {
+priv fn Net.take_batch(mut n: Net, w: Wires, conn: u64, move packets: std.bytes.Bytes, shared: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mccrypt.AesNative } {
     if n.find(conn) is .Some(i) {
-        n.send_batch(i, packets)
+        n.send_batch(i, packets, shared)
         n.touch(i)
     }
     w.give_buffer(packets)
 }
 
-priv fn Net.send_batch(mut n: Net, i: u64, packets: std.bytes.Bytes) needs { mccrypt.AesNative } {
+/// Frames and compresses the packets of a tick that several players get.
+priv fn Net.frame_shared(mut n: Net, packets: [u8]) {
+    n.shared.clear()
+    n.shared_at.clear()
+    if packets.is_empty() { return }
+    if n.ctx.host.compression_threshold >= 0 { n.ctx.enc.set_compression(n.ctx.host.compression_threshold.to_u64()) } else { n.ctx.enc.clear_compression() }
+    let at: u64 = 0
+    while record_at(packets, at) is .Some(r) {
+        let from = n.shared.len()
+        let framed = try { n.ctx.enc.encode(r.id, packets[r.from..r.to], mut n.shared)?; true } catch { _ => false }
+        if framed { n.shared_at.insert(at, (from, n.shared.len())) } else { n.shared.truncate(from) }
+        at = r.to
+    }
+}
+
+priv fn Net.send_batch(mut n: Net, i: u64, packets: std.bytes.Bytes, shared: [u8]) needs { mccrypt.AesNative } {
     let bytes = packets.view_of()
     let at: u64 = 0
     while record_at(bytes, at) is .Some(r) {
         at = r.to
         if r.stored_key(bytes) is .Some(key) {
             if n.stored.get_view(key) is .Some(frame) { n.conns[i].send_frame(frame.view_of()) }
+        } else if r.shared_at(bytes) is .Some(place) {
+            if n.shared_at.get_cloned(place) is .Some((from, to)) {
+                n.conns[i].send_frame(n.shared.view_of()[from..to])
+            } else if record_at(shared, place) is .Some(s) {
+                // It cannot be framed, which ends the connection as with any other packet.
+                n.conns[i].send(mut n.ctx.enc, s.id, shared[s.from..s.to])
+            }
         } else {
             n.conns[i].send(mut n.ctx.enc, r.id, bytes[r.from..r.to])
         }

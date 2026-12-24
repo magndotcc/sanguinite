@@ -37,6 +37,9 @@ final class Matrix {
     static final Map<BlockState, Integer> blocks = new LinkedHashMap<>();
     static final TreeMap<String, Integer> broken = new TreeMap<>();
     static WholeLevel level;
+    /** What `Boards` does before a click, and what it adds to the answer. */
+    static java.util.function.Consumer<ServerPlayer> first;
+    static java.util.function.Supplier<String> also;
 
     static int item(String s) {
         Integer n = items.get(s);
@@ -97,6 +100,7 @@ final class Matrix {
         RigLevel.put(net.minecraft.world.entity.Entity.class, "firstTick", p, false);
         p.getInventory().setItem(0, stack(it));
         p.setShiftKeyDown(way[1] == 1);
+        if (first != null) first.accept(p);
         String before = Play.hex(p.getInventory().getItem(0));
         level.written.clear();
         level.events.setLength(0);
@@ -130,10 +134,12 @@ final class Matrix {
                 case "O" -> { if (w[6].equals("0")) told.merge("o" + w[1], 1, Integer::sum); }
                 case "L", "G" -> told.merge("l" + w[1], 1, Integer::sum);
                 case "W" -> { if (w[2].equals("swing")) told.merge("pswing", 1, Integer::sum); }
+                case "E" -> told.merge("psign," + w[1], 1, Integer::sum);
                 case "Q" -> told.merge("g" + w[1], 1, Integer::sum);
                 default -> {}
             }
         }
+        if (also != null) s.append(also.get());
         for (Entity e : level.entities) if (e != p) told.merge("e" + BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath(), 1, Integer::sum);
         if (p.isUsingItem()) told.put("using", p.getUseItemRemainingTicks());
         if (p.containerMenu != p.inventoryMenu) told.put("menu", 1);

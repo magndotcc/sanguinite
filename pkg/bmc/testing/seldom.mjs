@@ -6,7 +6,7 @@ import fs from 'fs'
 import path from 'path'
 import zlib from 'zlib'
 import { sleep } from './server.mjs'
-import { runTests, until_ } from './client.mjs'
+import { join, reason, runTests, until_ } from './client.mjs'
 import { open, enter } from './field.mjs'
 import { Writer } from '../../../tools/bot/lib/wire.mjs'
 
@@ -274,7 +274,7 @@ const tests = {
     const p = await enter(s, 'Stella')
     await s.all([['op Stella', /./], ['gamemode creative Stella', /./], ['tp Stella -2.5 -60 -2.5', /./],
       ['setblock 0 -60 0 stone', /Changed/], ['setblock 3 -60 1 oak_stairs[facing=east]', /Changed/], ['setblock 1 -60 3 chest[facing=north]{Items:[{Slot:0b,id:"minecraft:diamond",count:5}]}', /Changed/], ['setblock 2 -59 0 stone', /Changed/],
-      ['summon item_frame 2 -59 1 {Facing:3b,Item:{id:"minecraft:apple",count:1}}', /Summoned/], ['summon pig 3.25 -60 3.5 {NoAI:1b,Rotation:[30f,0f],Tags:["p"]}', /Summoned/], ['setblock -1 -60 -1 structure_block[mode=save]', /Changed/]])
+      ['summon item_frame 2 -59 1 {Facing:3b,Item:{id:"minecraft:apple",count:1}}', /Summoned/], ['summon pig 3.25 -60 3.5 {NoAI:1b,Rotation:[30f,0f],Tags:["p"]}', /Summoned/], ['setblock 0 -58 0 stone', /Changed/], ['summon painting 0 -58 1 {variant:"minecraft:kebab",facing:0b}', /Summoned/], ['setblock -1 -60 -1 structure_block[mode=save]', /Changed/]])
     await sleep(300)
     // Save the 5 x 4 x 5 blocks from 0 -60 0 on, with entities (no flag set).
     const w = new Writer().i64((BigInt.asUintN(26, -1n) << 38n | BigInt.asUintN(26, -1n) << 12n | BigInt.asUintN(12, -60n)) - (1n << 64n)).varint(1).varint(0).string('minecraft:house')
@@ -300,9 +300,106 @@ const tests = {
     assert.match(await near('item_frame', 18.5, -58.5, -20.03, 'Facing'), /^2b/); assert.match(await near('item_frame', 41.03, -58.5, -21.5, 'Facing'), /^5b/); assert.match(await near('item_frame', 2.5, -58.5, -20.03, 'Facing'), /^2b/)
     const yaw = async (x, z) => (parseFloat(await near('pig', x, -60, z, 'Rotation[0]')) + 720) % 360
     assert.deepEqual([await yaw(17.75, -22.5), await yaw(43.5, -22.25), await yaw(3.25, -22.5)], [210, 300, 150])
+    // Paintings know their wall and their block by themselves, by quarter turns from the south: as saved, and the five times placed.
+    for (const [x, z, facing] of [[0, 1, 0], [19, 20, 1], [40, 21, 0], [20, -21, 2], [41, -20, 3], [0, -21, 2]]) {
+      const d = await t.say(`data get entity @e[type=painting,x=${x + 0.5},y=-57.5,z=${z + 0.5},distance=..0.7,limit=1]`)
+      assert.match(d, new RegExp(`facing: ${facing}b`), `the painting at ${x}, ${z}`); assert.match(d, new RegExp(`block_pos: \\[I; ${x}, -58, ${z}\\]`))
+    }
     // The six pigs are six, not one with the same UUID.
     assert.equal(await t.count('@e[type=pig,tag=p]'), 6)
     const r = await t.stop(); assert.equal(r.code, 0); assert.match(t.log, /Couldn't load structure/)
+  },
+
+  /** ServerStatsCounter and PlayerAdvancements: a file that can't be read keeps nobody out, and isn't lost by it. */
+  async progress_unreadable () {
+    const s = await field('unreadable'); let p = await enter(s, 'Uma')
+    await s.say('advancement grant Uma only minecraft:story/root'); await sleep(500); await p.leave(); await s.end()
+    const files = ['stats', 'advancements'].map(d => { const at = path.join(s.dir, 'world/players', d); return path.join(at, fs.readdirSync(at)[0]) })
+    const before = files.map(f => fs.readFileSync(f, 'utf8')); assert.match(before[0], /minecraft:/); assert.match(before[1], /story\/root/)
+    for (const f of files) fs.chmodSync(f, 0)
+    const t = await open('seldom-unreadable', undefined, true)
+    p = await enter(t, 'Uma'); await sleep(500); await p.leave(); assert.equal((await t.stop()).code, 0)
+    assert.match(t.log, /Couldn't read statistics file/); assert.match(t.log, /Couldn't access player advancements/)
+    // mcsave's set_aside: the file itself, under another name; the new one beside it is of this visit.
+    const kept = files.map(f => f + '.unread1'); for (const f of kept) { assert.ok(t.log.includes(path.basename(f)), f); fs.chmodSync(f, 0o644) }
+    assert.deepEqual(kept.map(f => fs.readFileSync(f, 'utf8')), before, 'what could not be read is lost')
+  },
+
+  /** Inventory.setSelectedHotbarSlot throws for a slot past 8, and so ServerPlayer's file is refused (ServerConfigurationPacketListenerImpl: invalid_player_data). They may not come in as somebody new: that would replace what they had. */
+  async player_refused () {
+    const s = await field('refused'); let p = await enter(s, 'Pam')
+    await s.say('give Pam diamond 7'); await sleep(300); await p.leave(); await s.end()
+    const dir = path.join(s.dir, 'world/players/data'), file = path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.dat')))
+    const good = fs.readFileSync(file), raw = zlib.gunzipSync(good), slot = raw.indexOf('SelectedItemSlot'); assert.ok(slot > 0)
+    raw.writeInt32BE(12, slot + 'SelectedItemSlot'.length); const bad = zlib.gzipSync(raw); fs.writeFileSync(file, bad)
+    const t = await open('seldom-refused', undefined, true)
+    for (let n = 0; n < 2; n++) { p = await join(t.port, 'Pam'); await until_(() => p.closed, 4000, 'the refusal'); assert.match(reason(p), /multiplayer\.disconnect\.invalid_player_data/) }
+    assert.match(t.log, /ERROR.*The data of Pam/); p = await enter(t, 'Quin'); await p.leave(); assert.equal((await t.stop()).code, 0)
+    assert.ok(fs.readFileSync(file).equals(bad), 'the file of who was refused was written')
+    fs.writeFileSync(file, good); const u = await open('seldom-refused', undefined, true)
+    p = await enter(u, 'Pam'); assert.equal(await u.has('Pam', 'diamond'), 7); await p.leave(); assert.equal((await u.stop()).code, 0)
+  },
+
+  /** A chest and a cart with a treasure map in their table open once a worker has found where it leads; in the Nether nothing is found and vanilla's table drops the map (ExplorationMapFunction, chests/shipwreck_map). */
+  async maps_in_containers () {
+    const s = await open('seldom-boxes', undefined, false, { 'level-type': 'minecraft:normal', 'level-seed': '42', gamemode: 'creative' })
+    const p = await enter(s, 'Theo'), loot = 'LootTable:"minecraft:chests/shipwreck_map",LootTableSeed:5L'
+    const floor = async (dim, y) => {
+      await s.all([[`execute in ${dim} run forceload add 0 0`, /./], [`execute in ${dim} run fill 0 ${y} 0 8 ${y} 8 stone`, /./], [`execute in ${dim} run fill 0 ${y + 1} 0 8 ${y + 4} 8 air`, /./], [`execute in ${dim} run setblock 4 ${y + 1} 2 chest{${loot}}`, /Changed/]])
+      await s.say(`execute in ${dim} run tp Theo 2.5 ${y + 1} 2.5`); await until_(() => String(p.dimension).includes(dim), 5000, dim); await sleep(1200)
+    }
+    await floor('overworld', 200); await s.say('summon chest_minecart 2.5 201 4.5 {Tags:["mine"],' + loot + '}'); await p.empty()
+    // The test's player can't read what a map says of its marks, so only the window counts here; the server is asked for the rest.
+    const opens = async what => { p.window = null; await what(); await until_(() => p.window, 6000, 'the window'); assert.equal(p.window.type, 'generic_9x3') }
+    const at0 = Date.now(); await opens(() => p.use(at(4, 201, 2))); const took = Date.now() - at0; await p.shut()
+    const lead = t => ['x', 'z'].map(n => t.match(new RegExp(`\\b${n}: (-?[\\d.]+)`))?.[1]).join(' ')
+    const chest = await s.say('data get block 4 201 2 Items[{id:"minecraft:buried_treasure_map"}].components."minecraft:map_decorations"'); assert.match(chest, /red_x/)
+    await until_(() => p.near('chest_minecart').length, 3000, 'the cart'); await opens(() => p.interact(p.near('chest_minecart')[0])); await p.shut()
+    const cart = await s.say('data get entity @e[tag=mine,limit=1] Items[{id:"minecraft:buried_treasure_map"}].components."minecraft:map_decorations"'); assert.match(cart, /red_x/)
+    assert.equal(lead(cart), lead(chest), 'this table does not pass by what another map leads to'); assert.match(lead(chest), /^-?\d+\.0 -?\d+\.0$/)
+    await floor('the_nether', 100); await opens(() => p.use(at(4, 101, 2))); await p.shut()
+    assert.doesNotMatch(await s.say('data get block 4 101 2 Items'), /treasure_map/)
+    console.log(`  the chest opened after ${took} ms`); assert.equal((await s.stop()).code, 0)
+  },
+
+  /** Dolphin.DolphinSwimToTreasureGoal: one that was fed swims towards the nearest of #dolphin_located, which a worker looks for. */
+  async dolphin_leads () {
+    const s = await open('seldom-dolphin', undefined, false, { 'level-type': 'minecraft:normal', 'level-seed': '42', gamemode: 'creative', difficulty: 'peaceful' })
+    const p = await enter(s, 'Dora'); await s.all([['gamerule spawn_mobs false', /./], ['forceload add -32 -32 31 31', /./]]); await s.say('tp Dora 0.5 206 0.5')
+    // A lake in the sky, 49 blocks wide.
+    await s.all([['fill -25 199 -25 25 204 25 stone', /filled/i], ['fill -24 200 -24 24 204 24 water', /filled/i]])
+    const [, x, z] = /\[(-?\d+), ~, (-?\d+)\]/.exec(await s.say('execute positioned 0 202 0 run locate structure #minecraft:dolphin_located')); const far = Math.hypot(x, z)
+    // Five, all within ten seconds: one that wasn't fed gets as far by chance, but slower.
+    const best = [0, 0, 0, 0, 0]; for (const k in best) await s.say(`summon dolphin 0.5 202 0.5 {Tags:["led${k}"],GotFish:1b}`)
+    await until_(async () => {
+      for (const k in best) { const m = /\[(-?[\d.E-]+)d, (-?[\d.E-]+)d, (-?[\d.E-]+)d\]/.exec(await s.say(`data get entity @e[tag=led${k},limit=1] Pos`)); if (m) best[k] = Math.max(best[k], (m[1] * x + m[3] * z) / far) }
+      return best.every(b => b > 12)
+    }, 10000, 'the dolphins on their way').catch(e => { throw new Error(`${e.message}: ${best} blocks towards ${x}, ${z}`) })
+    assert.equal((await s.stop()).code, 0)
+  },
+
+  /** LivingEntity.baseTick and WorldBorder: damage per block beyond the border and its buffer; StrawBedBlock.destroyOnUse: straw falls apart in the Nether and hurts nobody. The border is there after a restart. */
+  async border_and_straw () {
+    const s = await field('border'), p = await enter(s, 'Bo'); await s.all([['gamemode survival Bo', /./]]).catch(() => {})
+    await s.all([['worldborder center 0.0 0.0', /./], ['worldborder damage buffer 5', /./], ['worldborder damage amount 2', /./], ['worldborder set 10', /./], ['tp Bo 9.5 -60 0.5', /./]]); await sleep(1500)
+    assert.equal(await s.look('Bo', 'Health'), '20.0f', 'within the buffer nobody is hurt')
+    const from = p.mark(); await s.all([['worldborder warning distance 7', /./]]); await p.waitFor(q => q.name === 'set_border_warning_distance', 3000, from)
+    // 4.5 blocks outside at 2 a block: 9 at once, and nothing for ten ticks.
+    const n = p.healths.length; await s.say('worldborder damage buffer 0'); await until_(() => p.healths.length > n, 3000, 'the border hurts')
+    const first = p.healths[n]; assert.equal(first.health ?? first, 11)
+    await s.all([['worldborder set 1000', /./], ['effect give Bo instant_health 1 10', /./], ['execute in the_nether run forceload add 0 0', /./], ['execute in the_nether run fill 0 99 0 8 99 8 obsidian', /./], ['execute in the_nether run fill 0 100 0 8 104 8 air', /./],
+      ['execute in the_nether run setblock 6 100 4 straw_bed[facing=east,part=head]', /./], ['execute in the_nether run setblock 5 100 4 straw_bed[facing=east,part=foot]', /./], ['execute in the_nether run tp Bo 2.5 100 4.5', /./]])
+    await until_(() => /nether/.test(String(p.dimension)), 5000, 'the Nether'); await sleep(1200); await p.empty()
+    const before = await s.look('Bo', 'Health'), mark = p.mark(); await p.use(at(5, 100, 4)); await p.waitFor(q => q.name === 'sound', 3000, mark); await sleep(300)
+    for (const x of [5, 6]) assert.ok(yes(await s.say(`execute in the_nether if block ${x} 100 4 air`)), `straw at ${x}`)
+    assert.ok(!p.packets.slice(mark).some(q => q.name === 'explode')); assert.equal(await s.look('Bo', 'Health'), before)
+    // WorldBorder is saved per level: after a restart each command finds its value there already, and the Nether has its own.
+    const same = [['worldborder center 3.0 -4.0', /./], ['worldborder set 640', /./], ['worldborder damage amount 1.5', /./], ['worldborder damage buffer 2.5', /./], ['worldborder warning distance 9', /./], ['worldborder warning time 11', /./]]
+    for (const [line, want] of same) assert.match(await s.say(line), want); await s.say('execute in the_nether run worldborder set 320')
+    await p.leave(); await s.end(); const t = await open('seldom-border', undefined, true)
+    for (const [line] of same) assert.match(await t.say(line), /nothing changed/i, line)
+    assert.match(await t.say('worldborder get'), /640/); assert.match(await t.say('execute in the_nether run worldborder get'), /320/)
+    assert.equal((await t.stop()).code, 0)
   },
 
   /** TemplateSource.load: a structure file of an older game is brought up to date (blocks, items, signs, entities). This one is as 1.15.2 writes it. */

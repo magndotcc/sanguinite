@@ -1,0 +1,287 @@
+// Saves somebody or something has damaged: what can be read of them stays, and nobody loses more than that.
+namespace bmc
+
+/// A number as the fixture writes it, or `-`.
+fn place_words(all: [f64]) -> str {
+    let out = ""
+    for v in all { out = if out == "" { "$v" } else { "$out $v" } }
+    out
+}
+
+fn numbers_in(text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if text == "-" { return out }
+    for x in text.split(" ") { out.push(std.num.parse_f64(x) catch { _ => f64.NAN }) }
+    out
+}
+
+test "a player's level, place and look are taken from a damaged file as vanilla takes them" {
+    provide { std.sys.Host } {
+        let recorded = std.sys.Fs.read_text("${fixtures_folder()}/bmc/saved_places.tsv")?
+        let (total, good) = (0i32, 0i32)
+        for line in recorded.split("\n") {
+            if line.is_empty() { continue }
+            let part: Vec<str> = []
+            for x in line.split("\t") { part.push(x.clone()) }
+            total += 1
+            let c = typed_player(nbt_of(part[0]))
+            let (dim, place) = saved_place(c, DIMENSIONS)
+            let level = if dim is .Some(d) { DIMENSIONS[d.to_u64()] } else { "-" }
+            // Levels there are none of count for none, there too (`MinecraftServer.getLevel`).
+            let want_level = if DIMENSIONS.any({ x => x == part[1] }) { part[1].clone() } else { "-" }
+            // `Entity.load` and `setXRot` keep them within these.
+            let at = numbers_in(part[2])
+            for i in 0..at.len() { at[i] = if i == 1 { std.num.clamp(at[i], -HIGHEST, HIGHEST) } else { std.num.clamp(at[i], -FARTHEST, FARTHEST) } }
+            let look = numbers_in(part[3])
+            if look.len() == 2 { look[1] = std.num.clamp(look[1] % 360.0, -90.0, 90.0) }
+            let has: Vec<f64> = if place is .Some(p) { [p.x, p.y, p.z] } else { [] }
+            let looks: Vec<f64> = if saved_look(c) is .Some(l) { [l.0.to_f64(), l.1.to_f64()] } else { [] }
+            let (a, b) = ("$level|${place_words(has)}|${place_words(looks)}", "$want_level|${place_words(at)}|${place_words(look)}")
+            if a == b { good += 1 } else { dbg("${part[0]}: $a, vanilla $b") }
+        }
+        dbg("saved places: $good / $total")
+        assert total == 47 && good == total
+    }
+}
+
+test "a place of death without its level or its numbers is none, and who has no file keeps the life they have" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            for text in ["{pos:[I;1,2,3]}", "{dimension:\"minecraft:overworld\"}", "{dimension:\"minecraft:overworld\",pos:[I;1,2]}", "{dimension:\"a:b\",pos:[I;1,2,3]}"] { assert s.g.read_place_tag(nbt_of(text)) is .None }
+            assert s.g.read_place_tag(nbt_of("{dimension:\"overworld\",pos:[I;1,2,3]}")) == .Some((OVERWORLD, mcblock.Pos { x: 1, y: 2, z: 3 }))
+            s.enter(w, 1)
+            let i = s.at(1)
+            mcentity.set_health(mut s.g.level.w.life.es, s.slot(1), 7.0f32)
+            s.g.players[i].tags = ["kept"]
+            s.g.players[i].saved = mcnbt.Compound.new()
+            s.g.read_life(i)
+            assert s.health(1) == 7.0f32 && s.g.players[i].tags == ["kept"]
+        })?
+    }
+}
+
+test "of damaged stacks only they are lost, and the console is told" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            let cells: Vec<mcslot.ItemStack> = Vec.filled(9, mcslot.ItemStack.new(0, 0))
+            let list = nbt_of("{a:[{Slot:0b,id:\"minecraft:diamond\",count:3},{Slot:1b,id:\"no:such_thing\",count:3},{Slot:2b},{Slot:-1b,id:\"minecraft:dirt\"},{Slot:3b,id:\"minecraft:dirt\",count:2}]}")
+            let wrong: Vec<str> = []
+            take_slots(list.get_list("a") ?? [], s.g.registries, 9, mut cells, mut wrong)
+            // What is no compound has no slot.
+            take_slots([mcnbt.Tag.Int(3), .String("x")], s.g.registries, 9, mut cells, mut wrong)
+            let has: Vec<i32> = []
+            for c in cells { has.push(if c.is_empty() { 0 } else { c.count }) }
+            assert has == [3, 0, 0, 2, 0, 0, 0, 0, 0]
+            assert wrong.len() == 2
+        })?
+    }
+}
+
+/// The lines the threads have for the log.
+fn lines_said(w: Wires) -> Vec<str> {
+    let out: Vec<str> = []
+    while w.lines.try_recv() is .Ok(line) { out.push(line) }
+    out
+}
+
+test "files and packs that cannot be written are told, and the next one is written" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-files", { folder =>
+            let poll = std.sys.Poll.open()?
+            std.sys.Fs.write("${folder}/file", std.bytes.of_str("x"))?
+            let w = Wires.new(poll.waker(std.sys.Token { raw: 1 })?, 1)
+            defer w.release()
+            // Where a file is there can be no folder.
+            assert w.files.try_send(.Text("${folder}/file/a.txt", "lost")).is_ok()
+            assert w.files.try_send(.MakePack { folder: "${folder}/file/pack", meta: "lost" }).is_ok()
+            assert w.files.try_send(.Text("${folder}/new/deep/b.txt", "kept")).is_ok()
+            assert w.files.try_send(.MakePack { folder: "${folder}/pack", meta: "meta" }).is_ok()
+            w.files.close()
+            file_worker(w)
+            let said = lines_said(w)
+            assert said.len() == 2 && said[0].contains("${folder}/file/a.txt could not be written") && said[1].contains("Cannot create pack at ${folder}/file/pack")
+            assert std.sys.Fs.read_text("${folder}/new/deep/b.txt")? == "kept" && std.sys.Fs.read_text("${folder}/pack/pack.mcmeta")? == "meta"
+            assert std.sys.Fs.read_text("${folder}/file")? == "x"
+        })?
+    }
+}
+
+/// The marks of the entities in a kept chunk; -1 for what is no entity.
+fn kept_marks(s: ChunkSource, chunk: i64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if s.kept.get_view(chunk) is .Some(k) { for t in k.rest.entities { out.push(if t is .Compound(e) { e.get_int("Mark") ?? 0 } else { -1 }) } }
+    out
+}
+
+test "an entity leaves a kept chunk and joins it without a second copy, and an unchanged one is not saved" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-kept-one", { folder =>
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                let source = ChunkSource.new(s.g.chunks.source.flat.clone())
+                let at = mcticket.pack_chunk(70, 3)
+                let .Some(a) = source.new_flat(at) else { assert false; return }
+                for text in ["{Mark:1,UUID:[I;0,0,0,1]}", "{Mark:2,UUID:[I;0,0,0,2]}", "{Mark:3}"] { a.rest.entities.push(.Compound(nbt_of(text))) }
+                a.rest.entities.push(.Int(4))
+                source.put_back(a)
+                source.leave_kept(at, [(0, 2), (0, 9)])
+                assert kept_marks(source, at) == [1, 3, -1]
+                // With a rider that is there by itself.
+                source.join_kept(at, nbt_of("{Mark:5,UUID:[I;0,0,0,5],Passengers:[{Mark:6,UUID:[I;0,0,0,1]}]}"))
+                assert kept_marks(source, at) == [3, -1, 5]
+                source.leave_kept(mcticket.pack_chunk(71, 3), [(0, 5)])
+                assert kept_marks(source, at) == [3, -1, 5] && source.kept.len() == 1
+                s.work_off(w, mut own)
+                source.save_kept(w, at, s.g.data, 0)
+                assert w.stores[0].waiting() == 0
+                let .Some(k) = source.kept.get_view(at) else { assert false; return }
+                let b: Arrived = k.to_owned()
+                b.changed = true
+                source.put_back(b)
+                source.save_kept(w, at, s.g.data, 0)
+                assert w.stores[0].waiting() > 0
+            })?
+        })?
+    }
+}
+
+test "each cause a chunk cannot be read for is told once, and all of them are asked for again" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.step(w)
+            let source = ChunkSource.new(s.g.chunks.source.flat.clone())
+            let most = MOST_CAUSES.to_i32()
+            for i in 0..=most {
+                source.coming.insert(mcticket.pack_chunk(i, 9), 1)
+                for _ in 0..2 { source.finished.push_back(Came { dim: OVERWORLD, x: i, z: 9, what: .Err("cause $i"), built: Built { starts: [], reach: [] }, new: false, points: .None }) }
+            }
+            assert source.take(w) is .None
+            assert source.faults.len() == MOST_CAUSES + 1
+            // The list of causes does not grow for ever.
+            assert source.causes.len() == 1 && source.coming_chunks().len() == MOST_CAUSES + 1
+            // Beside one that cannot be had nothing ticks.
+            assert source.hindered(mcticket.pack_chunk(most + 1, 8)) && !source.hindered(mcticket.pack_chunk(most + 2, 9))
+        })?
+    }
+}
+
+test "chunks the generator has no room for wait until it has" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        let full = Wires.new(poll.waker(std.sys.Token { raw: 1 })?, 1)
+        defer full.release()
+        let other = std.sys.Poll.open()?
+        let free = Wires.new(other.waker(std.sys.Token { raw: 1 })?, 1)
+        defer free.release()
+        let source = ChunkSource.new(.None)
+        let n: i32 = 0
+        while source.unheard.is_empty() && n < 1_000_000 { source.want(full, mcticket.pack_chunk(n, 0), 1); n += 1 }
+        assert source.unheard.len() == 1
+        assert source.take(full) is .None && source.unheard.len() == 1
+        // One it has on the disk that cannot be read any more: it is not made anew before the generator knows.
+        let lost = mcticket.pack_chunk(0, 0)
+        source.finished.push_back(Came { dim: OVERWORLD, x: 0, z: 0, what: .Ok(.None), built: Built { starts: [], reach: [] }, new: false, points: .None })
+        assert source.take(full) is .None
+        assert source.gone == [lost] && source.expects(lost)
+        assert source.take(full) is .None && source.gone == [lost]
+        // With room both are asked for.
+        assert source.take(free) is .None
+        assert source.gone.is_empty() && source.unheard.is_empty() && source.expects(lost)
+    }
+}
+
+test "a block entity that does not fit its block gives way to a new one of the block, and none is where none belongs" {
+    provide { std.sys.Host } {
+        on_stage(.Survival, { mut s, w =>
+            s.enter(w, 1)
+            let oven = s.g.level.b.dflt(mcblock.B_FURNACE)
+            let list: Vec<mctile.BlockEntity> = []
+            for (x, block) in [(4i32, mcblock.B_CHEST), (6, mcblock.B_STONE), (8, mcblock.B_FURNACE)] {
+                s.put(x, -60, 4, block)
+                if move mctile.BlockEntity.for_state(mctile.Pos { x, y: -60, z: 4 }, oven, s.g.data) is .Some(e) { list.push(e) }
+            }
+            assert list.len() == 3
+            s.g.level.w.settle_tiles(list)
+            std.test.assert_eq("in stone", s.inside(6, -60, 4, 0), "no block entity")
+            // A chest has 27 places, a furnace three.
+            s.stock(4, -60, 4, 26, "minecraft:dirt", 5)
+            std.test.assert_eq("in the chest", s.inside(4, -60, 4, 26), "5 minecraft:dirt")
+            std.test.assert_eq("in the furnace", s.inside(8, -60, 4, 0), "")
+            s.steps(w, 5)
+        })?
+    }
+}
+
+test "a chunk that goes while a player's moves tie them is saved with the player" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-tied", { folder =>
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                s.enter_saving(w, mut own, 1)
+                s.g.console_command(w, "forceload add 640 0")
+                for _ in 0..12 { s.step_saving(w, mut own) }
+                let far = mcticket.pack_chunk(40, 0)
+                assert s.g.level.w.cells.find(far) is .Some(_)
+                s.g.console_command(w, "setblock 645 -45 5 minecraft:gold_block")
+                let i = s.at(1)
+                s.g.note_move(i, far)
+                s.g.players[i].items.cells[9] = s.diamonds(5)
+                s.g.console_command(w, "forceload remove all")
+                for _ in 0..12 { s.step_saving(w, mut own) }
+                assert s.g.level.w.cells.find(far) is .None && s.g.players[i].moved.is_empty() && s.g.level.w.moves.leaving.is_empty()
+                // Both are on the disk now, though nobody saved the player.
+                s.g.console_command(w, "forceload add 640 0")
+                for _ in 0..12 { s.step_saving(w, mut own) }
+                std.test.assert_eq("block", s.block(645, -45, 5), "minecraft:gold_block")
+                let lines: Vec<mcanvil.LogLine> = []
+                let file = w.stores[0].load_player(player_id(s.g.players[i].profile.id), "Player1", mut lines)
+                assert (match file { .Ok(.Some(f)) => f.to_snbt(), .Ok(.None) => "no file", .Err(why) => why.clone() }).contains("minecraft:diamond")
+            })?
+        })?
+    }
+}
+
+test "a chunk whose saved entities cannot be read does not come without them" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-unread", { folder =>
+            let file = "${folder}/world/dimensions/minecraft/overworld/entities/r.1.0.mca"
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                // Somebody was sent where never was a chunk.
+                w.stores[0].add_entities(OVERWORLD, 40, 0, [nbt_of("{id:\"minecraft:cow\",Pos:[645.5d,-60.0d,5.5d],UUID:[I;1,2,3,4],Tags:[\"sent\"],PersistenceRequired:1b}")])
+                s.work_off(w, mut own)
+            })?
+            assert std.sys.Fs.exists(file)?
+            std.sys.Fs.rename(file, "${folder}/away")?
+            std.sys.Fs.create_dir(file)?
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                let far = mcticket.pack_chunk(40, 0)
+                s.g.console_command(w, "forceload add 640 0")
+                for _ in 0..30 { s.step_saving(w, mut own) }
+                assert s.g.level.w.cells.find(far) is .None && s.g.chunks.source.expects(far)
+                let back = try { std.sys.Fs.remove(file)?; std.sys.Fs.rename("${folder}/away", file)? }
+                assert back.is_ok()
+                for _ in 0..220 { s.step_saving(w, mut own) }
+                assert s.g.level.w.cells.find(far) is .Some(_)
+                std.test.assert_eq("sent", s.count_tagged("sent"), 1)
+            })?
+        })?
+    }
+}
+
+test "what a store cannot write when the world is closed is counted" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bmc-lost", { folder =>
+            on_saved_stage(folder, false, { mut s, w, mut own =>
+                s.work_off(w, mut own)
+                assert saves_lost(w.stores[0]).message == "Not everything could be saved: 0 saves are lost"
+                w.stores[0].add_entities(OVERWORLD, 40, 0, [nbt_of("{id:\"minecraft:cow\"}")])
+                let l = saves_lost(w.stores[0])
+                assert l.message == "Not everything could be saved: 1 saves are lost" && l.level is .Error
+            })?
+        })?
+    }
+}
+
+test "every game mode and difficulty is saved as itself" {
+    let modes: Vec<mcanvil.GameType> = [game_type(.Survival), game_type(.Creative), game_type(.Adventure), game_type(.Spectator)]
+    assert modes[0] is .Survival && modes[1] is .Creative && modes[2] is .Adventure && modes[3] is .Spectator
+    assert saved_difficulty(.Peaceful) is .Peaceful && saved_difficulty(.Easy) is .Easy && saved_difficulty(.Normal) is .Normal && saved_difficulty(.Hard) is .Hard
+}

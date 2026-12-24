@@ -3,10 +3,13 @@
 import assert from 'assert/strict'
 import crypto from 'crypto'
 import fs from 'fs'
+import path from 'path'
+import zlib from 'zlib'
 import { Bot } from '../../../tools/bot/bot.mjs'
 import * as P from '../../../tools/bot/lib/packets.mjs'
 import { Reader } from '../../../tools/bot/lib/wire.mjs'
 import { Server, sleep } from './server.mjs'
+import { readNbt } from './world_files.mjs'
 import { decodeLevelChunk, chunkBlock } from '../../../tools/bot/lib/chunks.mjs'
 
 const until = async (f, ms, what) => { const end = Date.now() + ms; while (!f()) { if (Date.now() > end) throw new Error('timed out waiting for ' + what); await sleep(5) } }
@@ -103,6 +106,14 @@ const tests = {
       'recipe_book_add', 'update_advancements', 'set_entity_data', 'update_attributes', 'set_health', 'set_experience', 'chunk_batch_start'])
     assert.deepEqual(reach.sort(), [['block_interaction_range', 4.5, 0], ['entity_interaction_range', 3, 0]])
     b.close()
+    // Whoever has a file gets the speed with their reach: `Player.readAdditionalSaveData` sets it from the abilities. And somebody
+    // new has the enchanting seed 0 till then, when a 0 that was read becomes a random one.
+    await until(() => /First left the game/.test(s.log), 5000, 'the first one gone')
+    const file = () => { const d = path.join(s.dir, 'world/players/data'); const f = fs.existsSync(d) && fs.readdirSync(d).find(n => n.endsWith('.dat')); return f && readNbt(zlib.gunzipSync(fs.readFileSync(path.join(d, f)))) }
+    await until(file, 5000, 'their file'); assert.equal(file().XpSeed, 0)
+    const c = await join(s.port, 'First'); await until(() => names(c).includes('update_attributes'), 5000, 'the attributes')
+    assert.deepEqual(attributes(c.packets.find(p => p.name === 'update_attributes').payload).sort(), [['block_interaction_range', 4.5, 0], ['entity_interaction_range', 3, 0], ['movement_speed', Math.fround(0.1), 0]])
+    c.close()
   },
   async every_chunk_of_the_view (s) {
     const b = await join(s.port, 'Viewer', 10)

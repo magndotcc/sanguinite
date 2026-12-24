@@ -1,5 +1,6 @@
 // What scenarios are made of: a server of their own, players, and a floor to stand on.
 import crypto from 'crypto'
+import fs from 'fs'
 import { Player, sleep, until, plus, text } from './player.mjs'
 import { Server } from './server.mjs'
 
@@ -29,6 +30,7 @@ export class Stage {
       p._hear = (kind, r, payload) => { if (!this.opts.deaf.includes(kind)) hear(kind, r, payload) }
       p._handle = (state, kind, decoded, entry, raw) => { if (state === 'play' && this.opts.deaf.includes(kind)) { entry.name = `lost ${kind}`; return } handle(state, kind, decoded, entry, raw) }
     }
+    if (this.opts.tapes) p.keep()
     this.players.push(p)
     await p.join()
     return p
@@ -90,6 +92,7 @@ export class Stage {
 
   async end () {
     for (const p of this.players) p.close()
+    if (this.opts.tapes) for (const p of this.players) fs.writeFileSync(`${this.opts.tapes}.${p.name}.rec.gz`, p.taped())
     return this.server.stop()
   }
 }

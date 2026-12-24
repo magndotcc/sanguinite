@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Plays survival on the running server and says what is broken. See README.md; tools/playtest runs it on a rented machine.
-//   node tools/bot/play/run.mjs --bin build/bmc --data build/bmc.dat --dir DIR [--ports 28000] [--only a,b] [--at-once 6] [--off] [--json FILE]
+//   node tools/bot/play/run.mjs --bin build/bmc --data build/bmc.dat --dir DIR [--ports 28000] [--only a,b] [--at-once 6] [--off] [--json FILE] [--tapes DIR]
 import fs from 'fs'
 import path from 'path'
 import { Stage, Waiting } from './stage.mjs'
@@ -20,11 +20,13 @@ const chosen = scenarios.filter(s => !only.length || only.includes(s.name))
 const deaf = has('--off')
 const firstPort = Number(arg('--ports', 28000)), atOnce = Number(arg('--at-once', 6))
 const dir = path.resolve(arg('--dir', 'playtest'))
+// What every player was sent, for tools/realclient to judge.
+const tapes = arg('--tapes') && path.resolve(arg('--tapes'))
 // Features that worked once: one that is missing again is a failure.
 const landed = new Set(JSON.parse(fs.readFileSync(path.join(here, 'landed.json'), 'utf8')))
 
 async function play (s, port) {
-  const stage = new Stage({ bin: path.resolve(arg('--bin')), data: path.resolve(arg('--data')), dir: path.join(dir, s.name), port, deaf: deaf ? s.off : null })
+  const stage = new Stage({ bin: path.resolve(arg('--bin')), data: path.resolve(arg('--data')), dir: path.join(dir, s.name), port, deaf: deaf ? s.off : null, tapes: deaf || !tapes ? null : path.join(tapes, s.name) })
   const began = Date.now(); let timer
   const limit = (s.limit ?? 60) * 1000
   let r
@@ -50,6 +52,7 @@ async function play (s, port) {
 }
 
 fs.mkdirSync(dir, { recursive: true })
+if (tapes) { fs.rmSync(tapes, { recursive: true, force: true }); fs.mkdirSync(tapes, { recursive: true }) }
 const results = [], left = chosen.map((s, i) => [s, i])
 const began = Date.now()
 await Promise.all(Array.from({ length: atOnce }, async () => {

@@ -28,6 +28,8 @@ import net.minecraft.world.phys.Vec3;
 /** Runs scenario files against vanilla's vehicles and decorations: mcentity's `Rig`, and what those keep to themselves. */
 public final class ObjRig {
     static ObjLevel level;
+    /// The bolt that `struck` hits things with: some look at what hit them.
+    static LightningBolt bolt;
     static PrintWriter out;
 
     public static void main(String[] a) throws Exception {
@@ -45,6 +47,7 @@ public final class ObjRig {
         RigLevel.KIND = EndRig.class;
         level = (ObjLevel) RigLevel.create();
         Rig.level = level;
+        bolt = new LightningBolt(EntityTypes.LIGHTNING_BOLT, level);
         for (var fluid : BuiltInRegistries.FLUID) for (var st : fluid.getStateDefinition().getPossibleStates()) st.getShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         for (int i = 1; i < a.length; i++) {
             Path in = Path.of(a[i]);
@@ -201,7 +204,7 @@ public final class ObjRig {
                 if (!Rig.ent(w[1]).isRemoved()) move.invoke(null, d, Rig.ent(w[1]), Rig.num(w[3]), d);
                 out.println(line);
             }
-            case "struck" -> { level.events.setLength(0); Rig.ent(w[1]).thunderHit(level, null); out.println(line); }
+            case "struck" -> { level.events.setLength(0); Rig.ent(w[1]).thunderHit(level, bolt); out.println(line); }
             case "adventure" -> { ((ServerPlayer) Rig.ent(w[1])).setGameMode(net.minecraft.world.level.GameType.ADVENTURE); out.println(line); }
             // `name N [NAME]`: a custom name, the empty one when none is given.
             case "name" -> { Rig.ent(w[1]).setCustomName(net.minecraft.network.chat.Component.literal(w.length > 2 ? w[2] : "")); out.println(line); }

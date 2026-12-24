@@ -30,7 +30,8 @@ const FIRST = {
   'data/my/function/begin.mcfunction': 'scoreboard objectives add loads dummy\nscoreboard players add all loads 1\n',
   'data/my/function/tick.mcfunction': 'scoreboard players add all ticks 1\n',
   'data/my/recipe/odd.json': { type: 'minecraft:crafting_shapeless', ingredients: ['minecraft:dirt'], result: { id: 'minecraft:diamond' } },
-  'data/my/tags/block/soft.json': { values: ['minecraft:dirt'] }
+  'data/my/tags/block/soft.json': { values: ['minecraft:dirt'] },
+  'data/my/loot_table/gift.json': { type: 'minecraft:gift', pools: [{ rolls: 1, entries: [{ type: 'minecraft:item', name: 'minecraft:apple' }] }] }
 }
 
 const tests = {
@@ -42,6 +43,9 @@ const tests = {
     const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b))
     // Whether the command teaches it is recipes.blood's; here it must know the packs' recipes, and only those.
     assert.doesNotMatch(await s.say('recipe give Rita my:odd'), /Can't find element/); assert.match(await s.say('recipe give Rita my:even'), /Can't find element/)
+    // Loot by name and written out: what vanilla's parser takes and refuses.
+    assert.doesNotMatch(await s.say('loot give Rita loot my:gift'), /Can't find|not found|HERE/); assert.match(await s.say('loot give Rita loot my:none'), /HERE/)
+    assert.match(await s.say('loot give Rita loot {pools:[{rolls:1,entries:[{type:"minecraft:nonsense"}]}]}'), /HERE|Failed to parse|nonsense/)
     b.close(); assert.equal((await s.stop()).code, 0)
   },
 

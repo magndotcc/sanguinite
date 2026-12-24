@@ -31,7 +31,7 @@ const servers = {
     prepare (dir, flat, view) { fs.writeFileSync(dir + '/server.properties', properties(flat, view)) },
     command: () => [`${ROOT}/bmc/bmc`],
     files: () => fs.readdirSync(ROOT + '/bmc').filter(f => !['run', 'version', 'last.log'].includes(f)).map(f => `${ROOT}/bmc/${f}`),
-    tickThread: true, console: true
+    tickThread: true, console: true, mobsOff: opt.mobs === 'on' ? undefined : 'gamerule spawn_mobs false' // --mobs on: as a player would run it
   },
   pumpkin: {
     terrain: true,

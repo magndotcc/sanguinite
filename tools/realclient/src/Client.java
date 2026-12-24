@@ -329,6 +329,29 @@ final class Client {
     for (String w : Main.warned()) error("vanilla warns: " + (w.length() > 120 ? w.substring(0, 120) + "..." : w), w);
   }
 
+  /** A packet the recorded client sent: what it changes in what is expected of the server. */
+  void sent(byte[] raw) {
+    if (state != State.PLAY) return;
+    Packet<?> p;
+    try {
+      p = (Packet<?>) out.codec().decode(Game.buf(raw));
+    } catch (Throwable e) {
+      throw new IllegalStateException("the recorded client sent something unreadable: " + cause(e));
+    }
+    switch (p) {
+      case ServerboundPlayerActionPacket a -> sequence = Math.max(sequence, a.getSequence());
+      case ServerboundUseItemOnPacket u -> sequence = Math.max(sequence, u.sequence());
+      case ServerboundUseItemPacket u -> sequence = Math.max(sequence, u.sequence());
+      case ServerboundContainerClosePacket c -> {
+        menu = 0;
+        menuType = null;
+      }
+      default -> {
+        // nothing the checks depend on
+      }
+    }
+  }
+
   /** The name of a packet's type, without taking it. */
   String typeOf(byte[] raw) {
     try {
@@ -1054,6 +1077,10 @@ final class Client {
     return e;
   }
 
+  private void living(World.Seen e, String kind) {
+    if (e != null && !LivingEntity.class.isAssignableFrom(Game.entityClass.get(e.type))) odd(kind, e.type.toString());
+  }
+
   static int number(Object o, String field) {
     for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
       try {
@@ -1115,7 +1142,21 @@ final class Client {
       }
       case ClientboundSetEntityMotionPacket m -> known(m.id());
       case ClientboundAddEntityMotionPacket m -> known(m.id());
-      case ClientboundAnimatePacket a -> known(a.getId());
+      case ClientboundAnimatePacket a -> {
+        World.Seen e = known(a.getId());
+        if (a.getAction() > ClientboundAnimatePacket.MAGIC_CRITICAL_HIT) odd("an animation that does not exist, the client ignores it", "" + a.getAction());
+        // The client casts to Player before it wakes one up.
+        if (e != null && a.getAction() == ClientboundAnimatePacket.WAKE_UP && e.type != EntityTypes.PLAYER) error("wakes up something that is no player, the client disconnects", e.type.toString());
+      }
+      case ClientboundSwingAnimationPacket a -> living(known(a.entityId()), "swings the arm of something that has none");
+      case ClientboundDamageEventPacket d -> known(d.entityId()); // who did it may be out of sight
+      case ClientboundProjectilePowerPacket q -> known(q.getId());
+      case ClientboundMoveMinecartPacket m -> {
+        World.Seen e = known(m.entityId());
+        if (e != null && !net.minecraft.world.entity.vehicle.minecart.AbstractMinecart.class.isAssignableFrom(Game.entityClass.get(e.type))) odd("moves something as a minecart", e.type.toString());
+      }
+      case ClientboundSoundEntityPacket q -> known(q.getId());
+      case ClientboundSetCameraPacket q -> known(number(q, "cameraId"));
       case ClientboundHurtAnimationPacket a -> known(a.id());
       case ClientboundSetEquipmentPacket q -> {
         World.Seen e = known(q.getEntity());

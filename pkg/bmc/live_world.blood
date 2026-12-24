@@ -16,6 +16,9 @@ pub struct ChunkCell {
     pub changed: bool
     /// The tick its last frame was made in, and whether light changed since.
     pub framed_at: i64
+    /// The tick it was last sent to somebody or waited for, and whether its frame is gone because nobody asked for long.
+    pub asked: i64
+    pub idle: bool
     pub stale_light: bool
     /// The same since the frame a worker is making now.
     pub stale_since_encode: bool
@@ -34,15 +37,82 @@ pub struct ChunkCell {
     pub settled: bool
     /// How long players have been near, in ticks.
     pub inhabited: i64
+    /// How many of the nine chunks around and including this one are loaded.
+    pub around: u8 = 0
+    /// Whether its blocks tick (1), or its entities too (2): `ChunkService.simulated` for loops over the cells.
+    pub simulated: u8 = 0
+    /// The sections with blocks or fluids that take random ticks, one bit each.
+    pub ticks: u64 = 0
+    /// For each section the layers that may have such blocks, one bit each: `run_random` need not look into the others.
+    /// All of them until `find_layers` has looked, which bit 16 says.
+    pub layers: Vec<u32> = []
+}
+
+const LAYERS_KNOWN: u32 = 0x1_0000
+/// Sections looked through in one tick, each some 20 microseconds.
+const LAYER_LOOKS: u32 = 6
+
+/// Looks which layers of section `s` have blocks or fluids that take random ticks.
+fn ChunkCell.find_layers(mut c: ChunkCell, s: u64, b: mcblock.Blocks) {
+    let found = LAYERS_KNOWN
+    for at in 0u64..4096 {
+        let state = c.chunk.sections[s].blocks.get(at).to_u32()
+        if found >> (at >> 8).to_u32() & 1 == 0 && ticks_at_random(b, state) { found |= 1u32 << (at >> 8).to_u32() }
+    }
+    c.layers[s] = found
+}
+
+@inline(always)
+fn ticks_at_random(b: mcblock.Blocks, state: u32) -> bool { b.is(state, mcblock.F_RANDOM_TICK) || b.is(state, mcblock.F_FLUID_RANDOM_TICK) }
+
+/// Looks again whether section `s` has something that ticks.
+fn ChunkCell.note_ticks(mut c: ChunkCell, s: u64) {
+    if c.chunk.sections[s].ticking_count() == 0 && c.chunk.sections[s].ticking_fluid_count() == 0 { c.ticks &= ~(1u64 << s) } else { c.ticks |= 1u64 << s }
 }
 
 /// The loaded chunks by position.
 pub struct Cells {
     pub all: Vec<ChunkCell>
     slots: mcticket.LongMap<u32>
+    /// The chunks of `slots` once more, by the low bits of their positions: collisions, light and random ticks ask
+    /// tens of thousands of times a tick, mostly for chunks that do not share a place here.
+    near: Vec<NearCell>
 }
 
+@derive(Copy)
+struct NearCell {
+    key: i64
+    /// `NO_CELL` for none.
+    at: u32
+}
+
+const NO_CELL: u32 = 0xffff_ffff
+const NEAR_BITS: u32 = 6
+
+fn Cells.new() -> Cells { Cells { all: [], slots: mcticket.LongMap.new(1024), near: Vec.filled(1u64 << (2 * NEAR_BITS), NearCell { key: 0, at: NO_CELL }) } }
+
+@inline(always)
+fn near_place(key: i64) -> u64 {
+    let k = key.cast_unsigned()
+    let low = (1u64 << NEAR_BITS) - 1
+    (k & low) | ((k >> 32) & low) << NEAR_BITS
+}
+
+/// Says where in `all` a chunk is.
+fn Cells.place(mut c: Cells, key: i64, at: u32) {
+    c.slots.insert(key, at)
+    c.near[near_place(key)] = NearCell { key, at }
+}
+
+fn Cells.forget(mut c: Cells, key: i64) {
+    let _ = c.slots.remove(key)
+    if c.near[near_place(key)].key == key { c.near[near_place(key)].at = NO_CELL }
+}
+
+@inline(always)
 pub fn Cells.find(c: Cells, key: i64) -> Option<u64> {
+    let n = c.near[near_place(key)]
+    if n.key == key && n.at != NO_CELL { return .Some(n.at.to_u64()) }
     let .Some(slot) = c.slots.get_cloned(key) else { return .None }
     .Some(slot.to_u64())
 }
@@ -82,20 +152,20 @@ pub struct LiveWorld {
     /// Buffers for the parts of a chunk's packet, kept for their room.
     parts: PacketParts
     pub border: mctravel.Border
-    /// Its lightning rods.
-    pub rods: PortalPlaces
+    /// Its points of interest: portals, lightning rods, beds, work stations.
+    pub points: Points
     /// Who sleeps here.
     pub sleep: SleepVote
     /// The clock its days go by, `DimensionType.defaultClock`.
     pub clock: Option<u8>
-    /// Its nether portals.
-    pub portals: PortalPlaces
     /// `emptyTime`: ticks since something last kept the level going.
     pub empty_ticks: i32
     pub kind: LevelKind
     /// Whether clients are told that it is a flat world.
     pub flat: bool
     pub cells: Cells
+    /// How many sections `find_layers` may still look through in this tick.
+    looks: u32
     pub light: mcworld.LightEngine
     facts: BlockFacts
     /// Shapes and what else movement and ray casts ask of states.
@@ -146,12 +216,12 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
     LiveWorld {
         parts: PacketParts { data: std.bytes.Bytes.new(), sections: std.bytes.Bytes.new(), light: std.bytes.Bytes.new() },
         border: mctravel.Border.new(mctravel.BorderSettings {}, WIDEST),
-        portals: PortalPlaces.new(),
-        rods: PortalPlaces.new(),
+        points: Points.new(kind.min_y >> 4, kind.height >> 4),
         sleep: SleepVote {},
         clock: .None,
         empty_ticks: 0,
-        cells: Cells { all: [], slots: mcticket.LongMap.new(1024) },
+        cells: Cells.new(),
+        looks: 0,
         light: mcworld.LightEngine.new(kind.min_y, kind.height, kind.has_skylight, light),
         kind: kind.clone(),
         flat: false,
@@ -203,6 +273,18 @@ fn LiveWorld.mark(mut w: LiveWorld, i: u64) {
     w.plan.changed(w.cells.all[i].key)
 }
 
+/// A chunk came or is about to go: it and the chunks around count each other.
+fn LiveWorld.count_around(mut w: LiveWorld, x: i32, z: i32, came: bool) {
+    let .Some(me) = w.cells.find(mcticket.pack_chunk(x, z)) else { return }
+    let n: u8 = 0
+    for dx in -1i32..=1 { for dz in -1i32..=1 {
+        let .Some(i) = w.cells.find(mcticket.pack_chunk(x + dx, z + dz)) else { continue }
+        n += 1
+        if i != me { if came { w.cells.all[i].around += 1 } else { w.cells.all[i].around -= 1 } }
+    } }
+    w.cells.all[me].around = n
+}
+
 /// Puts a finished chunk into the world, with the light it brings.
 pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
     let Arrived { chunk, rest, block_ticks, fluid_ticks, tiles, settled, changed, made, peopled, built } = move a
@@ -222,12 +304,15 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
         w.fluid_ticks.unpack(key, w.time)
     }
     let (x, z) = (c.x, c.z)
-    w.note_places(c)
-    w.cells.slots.insert(key, w.cells.all.len().to_u32())
-    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, stale_light: false, stale_since_encode: false, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
+    w.points.meet(c, w.facts)
+    w.cells.place(key, w.cells.all.len().to_u32())
+    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, asked: w.time, idle: false, stale_light: false, stale_since_encode: false, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
     if changed { w.plan.changed(key) }
+    let at = w.cells.all.len() - 1
+    w.cells.all[at].layers = Vec.filled(w.cells.all[at].chunk.section_count(), 0xffff)
+    for s in 0..w.cells.all[at].chunk.section_count() { w.cells.all[at].note_ticks(s) }
+    w.count_around(x, z, true)
     w.settle_tiles(tiles)
-    w.find_points(w.cells.all.len() - 1)
     let at = w.cells.all.len() - 1
     w.life.chunk_came(key, std.mem.take(mut w.cells.all[at].rest.entities), made, peopled)
     let owed = w.owed.get_cloned(key)
@@ -253,44 +338,23 @@ priv fn LiveWorld.join_light(mut w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i3
 
 /// Where the light on two sides of a border may not fit: the blocks on this side.
 fn LiveWorld.find_owing(w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, rows: Rows, mut owing: Vec<(i32, i32, i32)>) {
-    let bottom = w.kind.min_y - 16
+    let bottom = (w.kind.min_y >> 4) - 1
     for row in 0..w.kind.height / 16 + 2 {
         if !rows.has(row) { continue }
-        // Mostly each of the four layers has one level all over: then one height tells of all sixteen.
-        let sy = (bottom >> 4) + row
-        let even = true
-        for sky in [true, false] { even = even && w.is_even(sky, cx, sy, cz) && w.is_even(sky, cx + dx, sy, cz + dz) }
-        if even {
-            let any = false
-            for k in 0i32..16 { any = any || w.may_owe(cx, sy * 16, cz, dx, dz, k) }
-            if !any { continue }
+        let unsure = w.light.unsure_border(cx, bottom + row, cz, dx, dz)
+        for y in 0i32..16 {
+            let left = unsure[y.to_u64()]
+            while left != 0 {
+                let k = (left.trailing_zeros() / 4).to_i32()
+                owing.push((border_block(cx, dx, k), (bottom + row) * 16 + y, border_block(cz, dz, k)))
+                left &= left - 1
+            }
         }
-        for y in sy * 16..sy * 16 + 16 { for k in 0i32..16 {
-            if w.may_owe(cx, y, cz, dx, dz, k) { owing.push((border_block(cx, dx, k), y, border_block(cz, dz, k))) }
-        } }
     }
 }
 
 /// The block at place `k` along the border of chunk `c` towards `d`; along the border itself with `d` 0.
 fn border_block(c: i32, d: i32, k: i32) -> i32 { c * 16 + (if d > 0 { 15 } else if d < 0 { 0 } else { k }) }
-
-/// Whether a section's light of one kind is the same at all its heights. Without a layer it is what is above.
-priv fn LiveWorld.is_even(w: LiveWorld, sky: bool, cx: i32, sy: i32, cz: i32) -> bool {
-    match w.light.layer(sky, cx, sy, cz) {
-        .Some(l) => l.uniform_level() is .Some(_),
-        .None => true,
-    }
-}
-
-/// Not when both sides are all dark or in full daylight: then neither can owe the other anything.
-fn LiveWorld.may_owe(w: LiveWorld, cx: i32, y: i32, cz: i32, dx: i32, dz: i32, k: i32) -> bool {
-    let (x, z) = (border_block(cx, dx, k), border_block(cz, dz, k))
-    for sky in [true, false] {
-        let here = w.light.level(sky, x, y, z)
-        if here != w.light.level(sky, x + dx, y, z + dz) || (here > 0 && here < 15) { return true }
-    }
-    false
-}
 
 /// Takes a chunk out of the world; the chunk itself, with its light and ticks, if it changed.
 pub fn LiveWorld.remove_chunk(mut w: LiveWorld, key: i64) -> Option<Arrived> {
@@ -302,9 +366,10 @@ pub fn LiveWorld.remove_chunk(mut w: LiveWorld, key: i64) -> Option<Arrived> {
     let fluid_ticks = w.fluid_ticks.pack(key, w.time) ?? []
     let _ = w.block_ticks.remove_container(key)
     let _ = w.fluid_ticks.remove_container(key)
-    let _ = w.cells.slots.remove(key)
+    w.count_around(w.cells.all[i].chunk.x, w.cells.all[i].chunk.z, false)
+    w.cells.forget(key)
     let cell = w.cells.all.swap_remove(i) catch { std.NotFound => return .None }
-    if i < w.cells.all.len() { w.cells.slots.insert(w.cells.all[i].key, i.to_u32()) }
+    if i < w.cells.all.len() { w.cells.place(w.cells.all[i].key, i.to_u32()) }
     for s in 0..cell.chunk.section_count() { w.light.set_section_empty(cell.chunk.x, (cell.chunk.min_y() >> 4) + s.to_i32(), cell.chunk.z, true) }
     w.light.set_enabled(cell.chunk.x, cell.chunk.z, false)
     w.light.remove_chunk(cell.chunk.x, cell.chunk.z)
@@ -329,6 +394,13 @@ fn LiveWorld.save_of(w: LiveWorld, i: u64) -> mcsave.ChunkSave {
         game_time: w.time, inhabited_time: w.cells.all[i].inhabited, light_correct: w.cells.all[i].rest.light_correct, block_entities: tags,
         block_ticks: w.block_ticks.pack(key, w.time) ?? [], fluid_ticks: w.fluid_ticks.pack(key, w.time) ?? [],
     })
+}
+
+/// Notes a place that changed since the frame of the chunk at `i` was made. Without a frame there is nothing to correct.
+fn LiveWorld.remember_change(mut w: LiveWorld, i: u64, place: u32) {
+    if w.cells.all[i].idle { return }
+    remember_place(mut w.cells.all[i].since_frame, place)
+    remember_place(mut w.cells.all[i].since_encode, place)
 }
 
 /// Adds a place, once in a while without the repeats, so that a clock running for hours stays small.
@@ -406,12 +478,35 @@ struct Rows { bits: [u64; 4] }
 fn Rows.all() -> Rows { Rows { bits: [u64.MAX; 4] } }
 fn Rows.has(r: Rows, row: i32) -> bool { r.bits[(row >> 6).to_u64()] >> (row & 63).to_u64() & 1 != 0 }
 
+/// Blocks whose shape depends on their block entity (`odd_info`).
+const ODD_SHAPES: u64 = mcphys.BLOCK_LARGE_COLLISION | mcphys.BLOCK_MOVING_PISTON
+
 impl mcphys.BlockAccess for LiveWorld {
     fn border(w: LiveWorld) -> Option<(f64, f64, f64, f64)> { .Some(w.border.edges()) }
     fn block(w: LiveWorld, x: i32, y: i32, z: i32) -> mcphys.BlockInfo {
         let state = mcblock.World.state(w, mcblock.Pos { x, y, z })
         let info = w.states.info(state, x, y, z)
-        if info.flags & (mcphys.BLOCK_LARGE_COLLISION | mcphys.BLOCK_MOVING_PISTON) == 0 { info } else { w.odd_info(info, state, x, y, z) }
+        if info.flags & ODD_SHAPES == 0 { info } else { w.odd_info(info, state, x, y, z) }
     }
+    fn flags(w: LiveWorld, x: i32, y: i32, z: i32) -> u64 {
+        let f = w.states.flags_of(mcblock.World.state(w, mcblock.Pos { x, y, z }))
+        if f & ODD_SHAPES == 0 { f } else { mcphys.BlockAccess.block(w, x, y, z).flags }
+    }
+    fn path_type(w: LiveWorld, x: i32, y: i32, z: i32) -> u8 {
+        let state = mcblock.World.state(w, mcblock.Pos { x, y, z })
+        if w.states.flags_of(state) & ODD_SHAPES == 0 { w.states.path_of(state) } else { mcphys.BlockAccess.block(w, x, y, z).path }
+    }
+    fn may_have_fluid(w: LiveWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        for cx in x0 >> 4..=x1 >> 4 { for cz in z0 >> 4..=z1 >> 4 {
+            let .Some(i) = w.cells.find(mcticket.pack_chunk(cx, cz)) else { return true }
+            let c: view mcworld.Chunk = w.cells.all[i].chunk
+            for sy in y0 >> 4..=y1 >> 4 {
+                let s = sy - (c.min_y() >> 4)
+                if s >= 0 && s < c.section_count().to_i32() && c.sections[s.to_u64()].fluid_count() != 0 { return true }
+            }
+        } }
+        false
+    }
+    fn min_y(w: LiveWorld) -> i32 { w.kind.min_y }
     fn loaded(w: LiveWorld, x: i32, y: i32, z: i32) -> bool { w.cells.find(mcticket.pack_chunk(x >> 4, z >> 4)) is .Some(_) }
 }

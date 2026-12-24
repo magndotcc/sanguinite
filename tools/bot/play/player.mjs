@@ -1,5 +1,6 @@
 // A player of the playtest: the test client of ../bot.mjs with a body that walks and falls like vanilla's, and with
 // everything the server has said about blocks, items, entities, health and experience.
+import zlib from 'zlib'
 import { Bot } from '../bot.mjs'
 import { Reader, Writer, ProtoError, readNbt, componentText, bytesToUuid } from '../lib/wire.mjs'
 import * as P from '../lib/packets.mjs'
@@ -105,6 +106,32 @@ export class Player extends Bot {
     this.boat = null
     this.dead = false
     this.held_still = false
+  }
+
+  /// Keeps what goes to and fro for tools/realclient, which reads it as a real client does.
+  keep () {
+    this.tape = []
+    const send = this.conn.send.bind(this.conn)
+    this.conn.send = (id, w) => {
+      if (this.state === 'play') this.tape.push([1, id, w === undefined ? Buffer.alloc(0) : Buffer.isBuffer(w) ? w : w.bytes()])
+      return send(id, w)
+    }
+  }
+
+  _onPacket (pkt) {
+    this.tape?.push([0, pkt.id, pkt.payload])
+    super._onPacket(pkt)
+  }
+
+  /// The tape as a file: for each packet its way (0 from the server), the length, the number and the contents.
+  taped () {
+    const all = []
+    for (const [way, id, payload] of this.tape) {
+      const n = new Writer(); n.varint(id); const number = n.bytes()
+      const head = Buffer.alloc(5); head[0] = way; head.writeInt32BE(number.length + payload.length, 1)
+      all.push(head, number, payload)
+    }
+    return zlib.gzipSync(Buffer.concat(all), { level: 1 })
   }
 
   get id () { return this.playLogin.playerId }

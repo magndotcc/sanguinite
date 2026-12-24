@@ -211,8 +211,10 @@ By hand, from the tables above. Where bmc is behind, worst first:
 4. **Start.** Twice as long as Pumpkin, which opens a world that exists.
 5. **One player.** 14% more processor time than Calcite while walking.
 
-In one early trial, before these runs, chunks to all 200 bots stopped for at least 1.5 s after about 30 of 473 each. It did
-not come back in 15 later runs, and its cause is unknown.
+In one early trial, before these runs, chunks to all 200 bots stopped for at least 1.5 s after about 30 of 473 each. The cause
+is found and fixed (2026-12-24). A chunk that became ready for entities while a worker was packing it was never reported as
+ready. Only four chunks may owe that report; once four did, no player got chunks any more. Besides, the tick could wait on a
+full queue to the network thread while that thread slept. `pkg/bmc` has a test that slows the workers down on purpose; it failed before.
 
 ## Where time and memory go when making terrain (2026-12-24)
 
@@ -276,12 +278,12 @@ zlib levels for saving, 1,296 saved chunks, one core: level 6 takes 220 µs and 
 
 ## What is not comparable
 
-- **bmc does less in a tick.** Mobs are missing in it so far, so they are switched off in the others
-  (`gamerule spawn_mobs false`), but the others still run code that bmc does not have yet. Block entities have no
+- **bmc does less in a tick.** Mobs were missing in it when these tables were made, so they are switched off in the others
+  (`gamerule spawn_mobs false`; now in bmc too, unless `tools/bench/run` is given `--mobs on`), but the others still run code that bmc does not have yet. Block entities have no
   contents in bmc's chunks. Its size will grow with what is still to be wired in. Measure again when that is done.
 - **"Tick, ms" is not the same measure.** Pumpkin and Calcite report the time of their ticks themselves (`tick query`).
-  bmc reports nothing, so for it this is the processor time of its tick thread in every 50 ms, which leaves out time
-  spent waiting. No winner is named for it. "CPU of all threads per tick" is measured from outside, the same for all.
+  bmc did not when the tables above were made, so for it they give the processor time of its tick thread in every 50 ms,
+  which leaves out time spent waiting, and no winner is named. Since 2026-12-24 it answers `tick query` too, and `tools/bench` asks it. "CPU of all threads per tick" is measured from outside, the same for all.
 - **A server that does not keep up looks cheaper than it is.** Traffic and use per tick are left out below 19 ticks a second.
 - **Whether the generated terrain is right was not checked here**, only how fast it comes.
 - Pumpkin and Calcite are their projects' own nightly builds for x86-64-v3 processors (AVX2); bmc is built for any

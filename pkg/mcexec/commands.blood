@@ -8,15 +8,36 @@ pub struct Commands {
     /// Whether the functions are new, so that those of `#minecraft:load` run first.
     fresh: bool
     engine: Engine
+    /// What comes after the command or function that runs, the next at the end.
+    next: Vec<Next>
+}
+
+/// Something to go on with once the engine is done.
+enum Next {
+    /// Tells whoever gave the command of the exception that ended it.
+    Broken(Source)
+    /// The functions of a tag from one on, and how many there are.
+    Tag(Source, str, u64, u64)
+    /// `#minecraft:tick`.
+    Ticks(Source)
+    /// What `schedule` left for this game time.
+    Due(Source, i64)
+    /// The steps the tests are at, down to the given one.
+    Steps(u64)
+    /// The tests that are ticked in a round, from one on.
+    Tests(u32, Vec<u32>, u64)
+    /// `runTest` of the block of a test, after others were stopped.
+    BlockTest(u8, BlockPos, GameTest, u8, u64)
 }
 
 /// With the tree of `command_tree`.
 pub fn Commands.new(move tree: mccommand.Tree) -> Commands needs { std.sys.Random } fails { std.sys.IoError } {
-    Commands { state: State.new()?, programs: Programs.new(move tree)?, fresh: true, engine: Engine.new() }
+    Commands { state: State.new()?, programs: Programs.new(move tree)?, fresh: true, engine: Engine.new(), next: [] }
 }
 
 /// `performPrefixedCommand`: reads a command and runs it, telling the source what comes of it.
 pub fn Commands.run<W: World + Reading>(mut c: Commands, mut w: W, src: Source, input: str) {
+    c.finish(mut w)
     let text = if input.starts_with("/") { input[1..].clone() } else { input.clone() }
     match c.programs.command(w, text, src.level) {
         .Err(e) => tell_parse_error(mut w, src, text, e),
@@ -25,14 +46,96 @@ pub fn Commands.run<W: World + Reading>(mut c: Commands, mut w: W, src: Source, 
 }
 
 priv fn Commands.run_chain<W: World + Reading>(mut c: Commands, mut w: W, src: Source, chain: u32) {
+    c.next.push(.Broken(src))
     c.engine.push(TOP, .Start(chain, src))
     c.engine.run(mut c.state, mut w, mut c.programs)
-    if c.engine.broken is .Some(why) { tell_failure(mut w, src, why.clone()) }
+    c.work(mut w)
+}
+
+/// Whether the world asked for a pause (`World.must_wait`) and something is left to do: `resume` goes on with it. Only then are the
+/// answers of `last_result` and `counted` whole.
+pub fn Commands.paused(c: Commands) -> bool { c.engine.paused }
+
+/// Goes on where a pause stopped, until all is done or the next pause.
+pub fn Commands.resume<W: World + Reading>(mut c: Commands, mut w: W) {
+    if !c.engine.paused { return }
+    c.engine.go_on(mut c.state, mut w, mut c.programs)
+    c.work(mut w)
+}
+
+/// What `run_for_result` gives, for after a pause.
+pub fn Commands.last_result(c: Commands) -> Option<(bool, i32)> { c.state.last }
+
+/// What `run_counting` gives, for after a pause.
+pub fn Commands.counted(c: Commands) -> i32 { c.state.counted }
+
+/// Ends what still waits, so that something new can begin, though nobody resumed it.
+priv fn Commands.finish<W: World + Reading>(mut c: Commands, mut w: W) { while c.engine.paused { c.resume(mut w) } }
+
+/// Does what comes next until nothing does or the world needs a pause.
+priv fn Commands.work<W: World + Reading>(mut c: Commands, mut w: W) {
+    while !c.engine.paused {
+        let next = c.next.pop() ?? return
+        match move next {
+            .Broken(src) => if c.engine.broken is .Some(why) { tell_failure(mut w, src, why.clone()) },
+            .Tag(src, tag, at, n) => {
+                if at >= n { continue }
+                let f = if c.programs.tagged(tag) is .Some(all) { all[at] } else { 0 }
+                c.next.push(.Tag(src, tag, at + 1, n))
+                c.start(mut w, src, f)
+            },
+            .Ticks(src) => c.begin_tag(src, "minecraft:tick"),
+            .Due(src, now) => {
+                let .Some(due) = c.state.schedule.due(now) else { continue }
+                c.next.push(.Due(src, now))
+                if due.0 { c.begin_tag(src, due.1) } else if c.programs.function(due.1) is .Some(f) { c.start(mut w, src, f) }
+            },
+            .Steps(base) => {
+                let .Some(step) = c.state.step_tests(mut w, base) else { continue }
+                c.next.push(.Steps(base))
+                let src = World.server_source(w, step.1).silenced()
+                src.level = 2
+                if c.programs.function(step.0) is .Some(f) { c.start(mut w, src, f) }
+            },
+            .Tests(round, active, at) => {
+                let more = at < active.len() && c.state.tests.round == round
+                if !more {
+                    c.tests_ticked(mut w, round)
+                    continue
+                }
+                let one = active[at]
+                let base = c.state.tests.steps.len()
+                c.next.push(.Tests(round, active, at + 1))
+                c.next.push(.Steps(base))
+                c.state.tick_test(mut w, one)
+            },
+            .BlockTest(dim, p, def, rotation, base) => {
+                c.state.tests.failed.clear()
+                let src = World.server_source(w, dim)
+                c.state.start_tests(mut w, src, [new_run(move def, dim, rotation, .Some(p), 1, true)], [], 8, false)
+                c.next.push(.Steps(base))
+            },
+        }
+    }
+}
+
+/// Runs a function without arguments up to its end or a pause.
+priv fn Commands.start<W: World + Reading>(mut c: Commands, mut w: W, src: Source, f: u32) {
+    if c.programs.instantiate(w, f, .None, World.function_level(w)) is .Ok(made) {
+        c.engine.push(TOP, .Call(made, src, 0, false))
+        c.engine.run(mut c.state, mut w, mut c.programs)
+    }
+}
+
+priv fn Commands.begin_tag(mut c: Commands, src: Source, tag: str) {
+    let n = if c.programs.tagged(tag) is .Some(all) { all.len() } else { 0 }
+    if n > 0 { c.next.push(.Tag(src, tag.clone(), 0, n)) }
 }
 
 /// Runs a command and gives its result: whether it succeeded and with what, none if it can't be read or
 /// gave no result. A command block's comparator shows it.
 pub fn Commands.run_for_result<W: World + Reading>(mut c: Commands, mut w: W, src: Source, input: str) -> Option<(bool, i32)> {
+    c.finish(mut w)
     let text = if input.starts_with("/") { input[1..].clone() } else { input.clone() }
     match c.programs.command(w, text, src.level) {
         .Err(e) => {
@@ -52,6 +155,7 @@ pub fn Commands.run_for_result<W: World + Reading>(mut c: Commands, mut w: W, sr
 /// Runs a command and counts how often its source hears of a success, `BaseCommandBlock.performCommand`: `execute as @e run` can be more
 /// than one. 0 if it can't be read, which the source is told.
 pub fn Commands.run_counting<W: World + Reading>(mut c: Commands, mut w: W, src: Source, input: str) -> i32 {
+    c.finish(mut w)
     let text = if input.starts_with("/") { input[1..].clone() } else { input.clone() }
     match c.programs.command(w, text, src.level) {
         .Err(e) => {
@@ -70,15 +174,15 @@ pub fn Commands.run_counting<W: World + Reading>(mut c: Commands, mut w: W, src:
 
 /// `GameTestTicker.tick`, late in every tick in which the game runs normally: goes on with what `test run` began.
 pub fn Commands.tick_tests<W: World + Reading>(mut c: Commands, mut w: W) {
+    c.finish(mut w)
     if !c.state.tests.on { return }
     c.state.tests.ticking = true
-    let round = c.state.tests.round
-    for i in c.state.tests.active.clone() {
-        if c.state.tests.round != round { break }
-        let base = c.state.tests.steps.len()
-        c.state.tick_test(mut w, i)
-        c.go_on(mut w, base)
-    }
+    c.next.push(.Tests(c.state.tests.round, c.state.tests.active.clone(), 0))
+    c.work(mut w)
+}
+
+/// All tests had their tick.
+priv fn Commands.tests_ticked<W: World + Reading>(mut c: Commands, mut w: W, round: u32) {
     if c.state.tests.round == round {
         let left: Vec<u32> = []
         for i in c.state.tests.active { if !c.state.tests.runs[i].done { left.push(i) } }
@@ -87,52 +191,38 @@ pub fn Commands.tick_tests<W: World + Reading>(mut c: Commands, mut w: W) {
     c.state.tests.ticking = false
     if c.state.tests.halting {
         c.state.tests.halting = false
-        let base = c.state.tests.steps.len()
+        c.next.push(.Steps(c.state.tests.steps.len()))
         c.state.stop_tests(mut w)
-        c.go_on(mut w, base)
     }
 }
 
 /// Runs the test of the test instance block at `p`, whose structure was just placed: `TestInstanceBlockEntity.runTest` from where it
 /// stops the tests that run. False if there is no such test.
 pub fn Commands.run_block_test<W: World + Reading>(mut c: Commands, mut w: W, dim: u8, p: BlockPos) -> bool {
+    c.finish(mut w)
     let .Some(place) = World.test_place(w, dim, p) else { return false }
     let .Some(id) = place.id.clone() else { return false }
     let .Some(def) = World.game_test(w, id) else { return false }
     let base = c.state.tests.steps.len()
+    c.next.push(.BlockTest(dim, p, def, place.rotation, base))
+    c.next.push(.Steps(base))
     c.state.stop_tests(mut w)
-    c.go_on(mut w, base)
-    c.state.tests.failed.clear()
-    let src = World.server_source(w, dim)
-    c.state.start_tests(mut w, src, [new_run(move def, dim, place.rotation, .Some(p), 1, true)], [], 8, false)
-    c.go_on(mut w, base)
+    c.work(mut w)
     true
-}
-
-/// Does the steps the tests are at, down to the first `base`; functions that environments call run at once.
-priv fn Commands.go_on<W: World + Reading>(mut c: Commands, mut w: W, base: u64) {
-    while c.state.step_tests(mut w, base) is .Some(next) {
-        let src = World.server_source(w, next.1).silenced()
-        src.level = 2
-        if c.programs.function(next.0) is .Some(f) { c.run_function(mut w, src, f) }
-    }
 }
 
 /// Runs a function without arguments, as `ServerFunctionManager.execute` does: a macro does nothing.
 pub fn Commands.run_function<W: World + Reading>(mut c: Commands, mut w: W, src: Source, f: u32) {
-    if c.programs.instantiate(w, f, .None, World.function_level(w)) is .Ok(made) {
-        c.engine.push(TOP, .Call(made, src, 0, false))
-        c.engine.run(mut c.state, mut w, mut c.programs)
-    }
+    c.finish(mut w)
+    c.start(mut w, src, f)
+    c.work(mut w)
 }
 
 /// Runs every function of a tag, each on its own: `minecraft:tick` every tick, `minecraft:load` after loading.
 pub fn Commands.run_tag<W: World + Reading>(mut c: Commands, mut w: W, src: Source, tag: str) {
-    let n = if c.programs.tagged(tag) is .Some(all) { all.len() } else { 0 }
-    for i in 0..n {
-        let f = if c.programs.tagged(tag) is .Some(all) { all[i] } else { 0 }
-        c.run_function(mut w, src, f)
-    }
+    c.finish(mut w)
+    c.begin_tag(src, tag)
+    c.work(mut w)
 }
 
 /// Takes functions read anew, `replaceLibrary`. Nothing runs between two commands, so what was there can go.
@@ -146,20 +236,22 @@ pub fn Commands.replace(mut c: Commands, move programs: Programs) {
 pub fn Commands.tick<W: World + Reading>(mut c: Commands, mut w: W, src: Source) {
     let own = src.silenced()
     own.level = 2
+    c.finish(mut w)
     if c.fresh {
         c.fresh = false
-        c.run_tag(mut w, own, "minecraft:load")
-    }
-    c.run_tag(mut w, own, "minecraft:tick")
+        // The tick's functions are looked up once those of `load` are done.
+        c.next.push(.Ticks(own))
+        c.begin_tag(own, "minecraft:load")
+    } else { c.begin_tag(own, "minecraft:tick") }
+    c.work(mut w)
 }
 
 /// `TimerQueue.tick`: runs what `schedule` left for this game time. Vanilla does it in the overworld's tick,
 /// right after the time went on, only while the game runs normally.
 pub fn Commands.run_due<W: World + Reading>(mut c: Commands, mut w: W, src: Source, now: i64) {
+    c.finish(mut w)
     let own = src.silenced()
     own.level = 2
-    loop {
-        let .Some(next) = c.state.schedule.due(now) else { return }
-        if next.0 { c.run_tag(mut w, own, next.1) } else if c.programs.function(next.1) is .Some(f) { c.run_function(mut w, own, f) }
-    }
+    c.next.push(.Due(own, now))
+    c.work(mut w)
 }

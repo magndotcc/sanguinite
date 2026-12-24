@@ -5,7 +5,7 @@ import path from 'path'
 import { sleep } from './player.mjs'
 
 export class Server {
-  constructor ({ bin, data, dir, port }) { Object.assign(this, { bin, data, dir, port, log: '', asked: Promise.resolve() }) }
+  constructor ({ bin, data, dir, port, args = [] }) { Object.assign(this, { bin, data, dir, port, args, log: '', asked: Promise.resolve() }) }
 
   async start (props = {}, { keep = false } = {}) {
     if (!keep) {
@@ -18,7 +18,7 @@ export class Server {
       fs.writeFileSync(path.join(this.dir, 'server.properties'), Object.entries(all).map(([k, v]) => `${k}=${v}\n`).join(''))
     }
     this.log = ''; this.ended = null
-    const proc = this.proc = spawn(this.bin, [], { cwd: this.dir, env: { ...process.env, BMC_DATA: this.data } })
+    const proc = this.proc = spawn(this.bin, this.args, { cwd: this.dir, env: { ...process.env, BMC_DATA: this.data } })
     proc.on('error', e => { this.ended = { code: null, signal: e.message } })
     proc.stdin.on('error', () => {})
     this.exited = new Promise(resolve => proc.on('exit', (code, signal) => { this.ended = { code, signal }; resolve(this.ended) }))

@@ -35,6 +35,9 @@ p ssl-open-key secret1 -keypbe NONE
 p ssl-long "$(printf 'a long password, %.0s' $(seq 8))"
 p ssl-umlaut "Schlüssel"
 p ssl-rc2 secret1 -legacy
+# What most people make: signed by itself, and by OpenSSL's defaults an authority.
+o req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout $w/self.key -out $w/self.pem -days 9000 -subj "/CN=localhost"
+o pkcs12 -export -inkey $w/self.key -in $w/self.pem -name server -out ssl-self.p12 -passout pass:secret1; add ssl-self secret1
 p ssl-nomac secret1 -nomac
 o pkcs12 -export -nokeys -in $w/leaf.pem -out only-certs.p12 -passout pass:secret1; add only-certs secret1
 # The wrong password, and none.

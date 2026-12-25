@@ -81,6 +81,8 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | players using items on such mobs | 1,500, 1,000 | mcbrain | All pass |
 | gossip and prices after a cure | 1,600 | mcbrain | All pass |
 | block behaviour, 21 probes and 972 scenes (our own recording, in fixtures/mcblock) | 554,841 | mcblock | All pass; 4,050 `use` cases open a menu or need a block entity, which the server does |
+| clicks on every kind of block that answers one, in its states, by hand and with what it reacts to, in all game modes (our own recording, in fixtures/mcblock: turns0 to 3) | 236,706 | bmc | All pass (the whole set on 25 Dec; each run takes 1 in 13). Not compared: the off hand, what blocks' own loot tables give, where drops lie |
+| machines with loose items: thrown, carried by water, on ice, pushed by pistons, taken by hoppers, burning (our own recording, in fixtures/mcblock: sim-loose) | 510 machines of 100 ticks, places to the last bit; 3,728 more compared once | bmc | All pass. Not compared: machines whose items leave the chunk (after that tick), throw anything but items or hold more than 40 |
 | changing dimension and place: border, nether and end portals, gateways, waiting in portals, teleporting, chorus fruit, pearls, spreadplayers, first spawn, beds and anchors, respawning (our own recordings, in fixtures/mctravel) | 8,900 | mctravel | All pass; leashes across dimensions and paintings are not recorded |
 | vehicles: boats, old and new minecarts on and off rails, blows, hoppers, getting off, saved data (our own recordings, in fixtures/mcobject) | 3,780 | mcobject | All pass |
 | frames, paintings, cushions, knots, armour stands, mannequins, and what they save (our own recordings, in fixtures/mcobject) | 3,520 | mcobject | All pass |

@@ -1,0 +1,229 @@
+// Reading the packs' structure templates. Big packs have thousands, nearly all of an older version, and most of the data of
+// their blocks (jigsaws above all) is the same again and again. So the list of blocks is read straight from the bytes, and each
+// piece of data is brought up to date once. A file with anything unusual goes the plain way, `read_template`.
+namespace bmc
+
+/// The packs' templates in this version, and in `lines` which are damaged.
+fn unpack_templates(templates: [mcload.Template], d: mcdata.Dataset, mut lines: Vec<mcanvil.LogLine>) -> Vec<mcstruct.ReadTemplate> fails { SetupFailed } {
+    let out: Vec<mcstruct.ReadTemplate> = Vec.with_capacity(templates.len())
+    if templates.is_empty() { return out }
+    let (b, blocks) = template_blocks(d)?
+    let seen = PiecesSeen { places: Map.new(), pieces: [] }
+    for t in templates {
+        let whole = std.compress.gzip.decompress(t.bytes, MOST_TEMPLATE) catch {
+            _ => {
+                lines.push(mcanvil.LogLine.error("Couldn't load structure ${t.id}"))
+                continue
+            }
+        }
+        if seen.template_from(b, blocks, whole) is .Some(made) {
+            out.push(mcstruct.ReadTemplate { id: t.id.clone(), made })
+        } else if read_unpacked(whole, mut lines) is .Some(nbt) {
+            out.push(mcstruct.ReadTemplate { id: t.id.clone(), made: mcfeat.read_template(b, blocks, nbt) })
+        } else { lines.push(mcanvil.LogLine.error("Couldn't load structure ${t.id}")) }
+    }
+    out
+}
+
+priv fn template_blocks(d: mcdata.Dataset) -> (mcblock.Blocks, mcgen.GenBlocks) fails { SetupFailed } {
+    try { (mcblock.Blocks.new(d)?, mcgen.GenBlocks.new(d)?) } catch {
+        mcgen.Unreadable { why } => fail SetupFailed { message: "the packs' structures: ${why}" },
+        mcblock.BadBlocks { what } => fail SetupFailed { message: "the packs' structures: ${what}" },
+    }
+}
+
+/// The data of blocks met so far, by the version and the bytes, and what they are now: nothing for one that goes.
+struct PiecesSeen {
+    places: Map<Vec<u8>, u32>
+    pieces: Vec<Option<mcnbt.Compound>>
+}
+
+/// A place in a file's bytes. Everything gives nothing at the end of them or for what isn't as expected.
+priv struct BytesAt { at: u64 }
+
+priv fn BytesAt.byte(mut c: BytesAt, b: [u8]) -> Option<u8> {
+    if c.at >= b.len() { return .None }
+    c.at += 1
+    .Some(b[c.at - 1])
+}
+
+priv fn BytesAt.short(mut c: BytesAt, b: [u8]) -> Option<u64> {
+    let (high, low) = (c.byte(b)?, c.byte(b)?)
+    .Some(high.to_u64() << 8 | low.to_u64())
+}
+
+priv fn BytesAt.int(mut c: BytesAt, b: [u8]) -> Option<i32> {
+    let (high, low) = (c.short(b)?, c.short(b)?)
+    .Some((high << 16 | low).to_u32().cast_signed())
+}
+
+priv fn BytesAt.jump(mut c: BytesAt, b: [u8], far: u64) -> Option<bool> {
+    if far > b.len() - c.at { return .None }
+    c.at += far
+    .Some(true)
+}
+
+/// A name: where it begins and ends.
+priv fn BytesAt.name(mut c: BytesAt, b: [u8]) -> Option<(u64, u64)> {
+    let size = c.short(b)?
+    let from = c.at
+    let _ = c.jump(b, size)?
+    .Some((from, c.at))
+}
+
+/// Past a value of this type.
+priv fn BytesAt.skip(mut c: BytesAt, b: [u8], kind: u8, depth: u32) -> Option<bool> {
+    if depth > 200 { return .None }
+    match kind {
+        1 => c.jump(b, 1),
+        2 => c.jump(b, 2),
+        3 | 5 => c.jump(b, 4),
+        4 | 6 => c.jump(b, 8),
+        7 | 11 | 12 => {
+            let n = c.int(b)?
+            if n < 0 { return .None }
+            c.jump(b, n.to_u64() * (if kind == 7 { 1 } else if kind == 11 { 4 } else { 8 }))
+        },
+        8 => {
+            let n = c.short(b)?
+            c.jump(b, n)
+        },
+        9 => {
+            let inner = c.byte(b)?
+            let n = c.int(b)?
+            if n < 0 || (inner == 0 && n > 0) { return .None }
+            for _ in 0..n { let _ = c.skip(b, inner, depth + 1)? }
+            .Some(true)
+        },
+        10 => {
+            while true {
+                let one = c.byte(b)?
+                if one == 0 { return .Some(true) }
+                let _ = c.name(b)?
+                let _ = c.skip(b, one, depth + 1)?
+            }
+            .Some(true)
+        },
+        _ => .None,
+    }
+}
+
+/// What one block of the list says: itself, without its data, and where that lies.
+priv fn BytesAt.block(mut c: BytesAt, b: [u8]) -> Option<(mcfeat.ListedBlock, (u64, u64))> {
+    let one = mcfeat.ListedBlock { pos: mcblock.pos(0, 0, 0), state: 0, data: 0 }
+    let data = (0u64, 0u64)
+    let met: [bool; 3] = [false, false, false]
+    while true {
+        let kind = c.byte(b)?
+        if kind == 0 { break }
+        let (from, to) = c.name(b)?
+        let which: u64 = if std.bytes.eq(b[from..to], b"pos") { 0 } else if std.bytes.eq(b[from..to], b"state") { 1 } else if std.bytes.eq(b[from..to], b"nbt") { 2 } else { 3 }
+        // Nothing else belongs here. Whether it is only more or damaged, the plain way finds out.
+        if which == 3 { return .None }
+        // Twice the same name: what counts then is the reader's affair.
+        if met[which] { return .None }
+        met[which] = true
+        if which == 0 {
+            if kind != 9 || c.byte(b)? != 3 || c.int(b)? != 3 { return .None }
+            let (x, y, z) = (c.int(b)?, c.int(b)?, c.int(b)?)
+            one.pos = mcblock.pos(x, y, z)
+        } else if which == 1 {
+            if kind != 3 { return .None }
+            let state = c.int(b)?
+            if state < 0 { return .None }
+            one.state = state.to_u64()
+        } else {
+            if kind != 10 { return .None }
+            let start = c.at
+            let _ = c.skip(b, 10, 1)?
+            data = (start, c.at)
+        }
+    }
+    if !met[0] || !met[1] { return .None }
+    .Some((one, data))
+}
+
+/// A template from its unpacked bytes, or nothing if the plain way has to read it.
+fn PiecesSeen.template_from(mut p: PiecesSeen, b: mcblock.Blocks, blocks: mcgen.GenBlocks, whole: [u8]) -> Option<mcfeat.Template> {
+    let c = BytesAt { at: 0 }
+    if c.byte(whole)? != 10 { return .None }
+    let _ = c.name(whole)?
+    // The file without its blocks, but for one of each new piece of data.
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(b"\x0a\x00\x00")
+    let list: Vec<mcfeat.ListedBlock> = []
+    let fresh: Vec<(u64, u64)> = []
+    let (version, versions, lists) = (500i32, 0u32, 0u32)
+    let pieces: Vec<(u64, u64)> = []
+    while true {
+        let from = c.at
+        let kind = c.byte(whole)?
+        if kind == 0 { break }
+        let (a, z) = c.name(whole)?
+        if std.bytes.eq(whole[a..z], b"blocks") {
+            if kind != 9 || lists != 0 || c.byte(whole)? != 10 { return .None }
+            lists += 1
+            let n = c.int(whole)?
+            if n < 0 { return .None }
+            for _ in 0..n {
+                let (one, data) = c.block(whole)?
+                list.push(one)
+                pieces.push(data)
+            }
+            continue
+        }
+        if std.bytes.eq(whole[a..z], b"DataVersion") {
+            if kind != 3 || versions != 0 { return .None }
+            versions += 1
+            version = c.int(whole)?
+        } else { let _ = c.skip(whole, kind, 1)? }
+        rest.push_bytes(whole[from..c.at])
+    }
+    if c.at != whole.len() || lists == 0 { return .None }
+    let first = p.pieces.len()
+    let key: Vec<u8> = []
+    for i in 0..list.len() {
+        let (from, to) = pieces[i]
+        if from == to { continue }
+        key.clear()
+        key.push_u32_le(version.cast_unsigned())
+        key.push_bytes(whole[from..to])
+        let at = p.places.get_cloned(key) ?? {
+            let new = (first + fresh.len()).to_u32()
+            p.places.insert(key.clone(), new)
+            fresh.push((from, to))
+            new
+        }
+        list[i].data = at + 1
+    }
+    rest.push_bytes(b"\x09\x00\x06blocks\x0a")
+    rest.push_u32_be(fresh.len().to_u32())
+    for (from, to) in fresh {
+        rest.push_bytes(b"\x0a\x00\x03nbt")
+        rest.push_bytes(whole[from..to])
+        rest.push_byte(0)
+    }
+    rest.push_byte(0)
+    let notes: Vec<mcanvil.LogLine> = []
+    if read_unpacked(rest.view_of(), mut notes) is .Some(nbt) && notes.is_empty() && p.take(nbt, fresh.len()) { return .Some(mcfeat.template_of(b, blocks, nbt, list, p.pieces)) }
+    // Whatever is wrong is told the plain way; the pieces this file brought are forgotten.
+    p.pieces.truncate(first)
+    for (from, to) in fresh {
+        key.clear()
+        key.push_u32_le(version.cast_unsigned())
+        key.push_bytes(whole[from..to])
+        let _ = p.places.remove(key)
+    }
+    .None
+}
+
+/// Keeps the pieces that are up to date now.
+priv fn PiecesSeen.take(mut p: PiecesSeen, nbt: mcnbt.Compound, n: u64) -> bool {
+    let .Some(list) = nbt.get_list("blocks") else { return n == 0 }
+    if list.len() != n { return false }
+    for t in list {
+        let .Some(one) = t.as_compound() else { return false }
+        p.pieces.push(if one.get_compound("nbt") is .Some(x) { .Some(x.to_owned()) } else { .None })
+    }
+    true
+}

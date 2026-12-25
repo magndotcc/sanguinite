@@ -49,15 +49,8 @@ pub struct ChunkCell {
     pub wide: u8 = 0
     /// Whether its blocks tick (1), or its entities too (2): `ChunkService.simulated` for loops over the cells.
     pub simulated: u8 = 0
-    /// The sections with blocks or fluids that take random ticks, one bit each.
-    pub ticks: Rows = Rows.none()
     /// The sections that may have blocks of `ODD_SHAPES`; one that had some keeps its bit.
     great: Rows = Rows.none()
-    /// For each section the layers that may have such blocks, one bit each: `run_random` need not look into the others.
-    /// All of them until `find_layers` has looked, which bit 16 says.
-    pub layers: Vec<u32> = []
-    /// The same by cubes, whose places are those of `solid`: a surface fills few of them. All of them until `find_layers` has looked.
-    pub growing: Vec<u64> = []
     /// For each section its 64 cubes of 4 x 4 x 4 blocks, one bit each, y above z above x: set where every block conducts, so that
     /// mobs that would appear in the ground need not read it. Right only for the sections `solid_known` names; the others are 0.
     pub solid: Vec<u64> = []
@@ -93,31 +86,77 @@ fn ChunkCell.find_solid(mut c: ChunkCell, s: u64, b: mcspawn.Book) -> bool {
     true
 }
 
-const LAYERS_KNOWN: u32 = 0x1_0000
 /// Sections looked through in one tick, each some 20 microseconds.
 const LAYER_LOOKS: u32 = 24
 
-/// Looks which layers of section `s` have blocks or fluids that take random ticks.
-fn ChunkCell.find_layers(mut c: ChunkCell, s: u64, b: mcblock.Blocks) {
-    let found = LAYERS_KNOWN
-    let cubes: u64 = 0
+/// Where the patch of 4 x 1 x 4 blocks that a block is in has its bit in `Cells.growing`, `y` from the bottom of its section: in which
+/// of the section's four words, and where there.
+@inline(always)
+fn patch_word(y: i32) -> u64 { ((y & 15) >> 2).to_u64() }
+@inline(always)
+fn patch_bit(x: i32, y: i32, z: i32) -> u32 { ((y & 3) << 4 | (z & 12) | (x & 15) >> 2).to_u32() }
+
+/// Looks which patches of section `s` of the chunk at `i` have blocks or fluids that take random ticks.
+fn Cells.find_growing(mut c: Cells, i: u64, s: u64, b: mcblock.Blocks) {
+    let found: [u64; 4] = [0; 4]
     for at in 0u64..4096 {
-        let state = c.chunk.sections[s].blocks.get(at).to_u32()
-        if ticks_at_random(b, state) {
-            found |= 1u32 << (at >> 8).to_u32()
-            cubes |= 1u64 << cube_bit((at & 15).to_i32(), (at >> 8).to_i32(), (at >> 4 & 15).to_i32())
+        if ticks_at_random(b, c.all[i].chunk.sections[s].blocks.get(at).to_u32()) {
+            let y = (at >> 8).to_i32()
+            found[patch_word(y)] |= 1u64 << patch_bit((at & 15).to_i32(), y, (at >> 4 & 15).to_i32())
         }
     }
-    c.layers[s] = found
-    c.growing[s] = cubes
+    for k in 0u64..4 { c.growing[(i * c.rows + s) * 4 + k] = found[k] }
+    c.plots[i].known |= 1u64 << s.to_u32()
 }
 
 @inline(always)
 fn ticks_at_random(b: mcblock.Blocks, state: u32) -> bool { b.is(state, mcblock.F_RANDOM_TICK) || b.is(state, mcblock.F_FLUID_RANDOM_TICK) }
 
-/// Looks again whether section `s` has something that ticks.
-fn ChunkCell.note_ticks(mut c: ChunkCell, s: u64) {
-    if c.chunk.sections[s].ticking_count() == 0 && c.chunk.sections[s].ticking_fluid_count() == 0 { c.ticks.put(s.to_i32(), false) } else { c.ticks.put(s.to_i32(), true) }
+/// Looks again whether section `s` of the chunk at `i` has something that ticks.
+fn Cells.note_ticks(mut c: Cells, i: u64, s: u64) {
+    let some = c.all[i].chunk.sections[s].ticking_count() != 0 || c.all[i].chunk.sections[s].ticking_fluid_count() != 0
+    c.plots[i].ticks.put(s.to_i32(), some)
+}
+
+/// What `run_random` needs of every chunk in every tick, close together: with thousands of chunks it would otherwise wait for
+/// memory most of its time.
+@derive(Copy)
+pub struct Plot {
+    x: i32
+    z: i32
+    bottom: i32
+    sections: u16
+    /// The same as in its `ChunkCell`.
+    pub simulated: u8
+    /// The sections with blocks or fluids that take random ticks, one bit each.
+    pub ticks: Rows
+    /// Of the first 64 sections those that `Cells.find_growing` has looked through; the others are not looked through.
+    known: u64
+}
+
+/// Puts a chunk at the end.
+fn Cells.add(mut c: Cells, move cell: ChunkCell) {
+    let sections = cell.chunk.section_count()
+    if c.all.is_empty() {
+        // All chunks of a level are equally high.
+        c.rows = sections
+        c.plots.clear()
+        c.growing.clear()
+    }
+    c.plots.push(Plot { x: cell.chunk.x, z: cell.chunk.z, bottom: cell.chunk.min_y(), sections: sections.to_u16(), simulated: cell.simulated, ticks: Rows.none(), known: 0 })
+    for _ in 0..c.rows * 4 { c.growing.push(std.u64.MAX) }
+    c.all.push(cell)
+}
+
+/// Takes the chunk at `i` out; the last one gets its place.
+fn Cells.take(mut c: Cells, i: u64) -> Option<ChunkCell> {
+    let cell = c.all.swap_remove(i) catch { std.NotFound => return .None }
+    let _ = c.plots.swap_remove(i) catch { std.NotFound => return .None }
+    let last = c.all.len() * c.rows * 4
+    for k in 0..c.rows * 4 { c.growing[i * c.rows * 4 + k] = c.growing[last + k] }
+    c.growing.truncate(last)
+    if i < c.all.len() { c.place(c.all[i].key, i.to_u32()) }
+    .Some(cell)
 }
 
 /// Looks whether section `s` of a chunk that just came may have blocks of `ODD_SHAPES`: its palette tells.
@@ -133,6 +172,12 @@ fn ChunkCell.note_great(mut c: ChunkCell, s: u64, states: mcphys.StateTable) {
 /// The loaded chunks by position.
 pub struct Cells {
     pub all: Vec<ChunkCell>
+    /// For each of `all`, in the same order.
+    pub plots: Vec<Plot>
+    /// For each of `all` its `rows` sections, each four words, with one bit for each patch of 4 x 1 x 4 blocks (`patch_bit`): whether it
+    /// may have blocks that take random ticks. A surface fills few of them. All of them until `find_growing` has looked.
+    growing: Vec<u64>
+    rows: u64
     slots: mcticket.LongMap<u32>
     /// The chunks of `slots` once more, by the low bits of their positions: collisions, light and random ticks ask
     /// tens of thousands of times a tick, mostly for chunks that do not share a place here.
@@ -152,7 +197,7 @@ const NO_CELL: u32 = 0xffff_ffff
 const NEAR_BITS: u32 = 6
 const NEAR_MOST_BITS: u32 = 9
 
-fn Cells.new() -> Cells { Cells { all: [], slots: mcticket.LongMap.new(1024), near: Vec.filled(1u64 << (2 * NEAR_BITS), NearCell { key: 0, at: NO_CELL }), bits: NEAR_BITS } }
+fn Cells.new() -> Cells { Cells { all: [], plots: [], growing: [], rows: 0, slots: mcticket.LongMap.new(1024), near: Vec.filled(1u64 << (2 * NEAR_BITS), NearCell { key: 0, at: NO_CELL }), bits: NEAR_BITS } }
 
 @inline(always)
 fn near_place(key: i64, bits: u32) -> u64 {
@@ -261,7 +306,7 @@ pub struct LiveWorld {
     /// Where the random source of a new chunk's animals comes from; `None` without a generator: the level's own.
     pub first_random: Option<mcgen.AnyFactory> = .None
     pub cells: Cells
-    /// How many sections `find_layers` may still look through in this tick.
+    /// How many sections `find_growing` may still look through in this tick.
     looks: u32
     /// The same for `find_solid`, and how many of either a tick may take at most.
     solid_looks: u32
@@ -451,14 +496,12 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
     let (x, z) = (c.x, c.z)
     w.points.meet(c, w.facts)
     w.cells.place(key, w.cells.all.len().to_u32())
-    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, asked: w.time, idle: false, stale_light: false, stale_since_encode: false, new_biomes: false, new_biomes_since_encode: false, frame_full: 0, encode_full: 0, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
+    w.cells.add(ChunkCell { key, chunk: c, changed, framed_at: 0, asked: w.time, idle: false, stale_light: false, stale_since_encode: false, new_biomes: false, new_biomes_since_encode: false, frame_full: 0, encode_full: 0, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
     if changed { w.plan.changed(key) }
     let at = w.cells.all.len() - 1
-    w.cells.all[at].layers = Vec.filled(w.cells.all[at].chunk.section_count(), 0xffff)
-    w.cells.all[at].growing = Vec.filled(w.cells.all[at].chunk.section_count(), std.u64.MAX)
     w.cells.all[at].solid = Vec.filled(w.cells.all[at].chunk.section_count(), 0)
     for s in 0..w.cells.all[at].chunk.section_count() {
-        w.cells.all[at].note_ticks(s)
+        w.cells.note_ticks(at, s)
         w.cells.all[at].note_great(s, w.states)
     }
     w.count_around(x, z, true)
@@ -519,8 +562,7 @@ pub fn LiveWorld.remove_chunk(mut w: LiveWorld, key: i64) -> Option<Arrived> {
     let _ = w.fluid_ticks.remove_container(key)
     w.count_around(w.cells.all[i].chunk.x, w.cells.all[i].chunk.z, false)
     w.cells.forget(key)
-    let cell = w.cells.all.swap_remove(i) catch { std.NotFound => return .None }
-    if i < w.cells.all.len() { w.cells.place(w.cells.all[i].key, i.to_u32()) }
+    let .Some(cell) = move w.cells.take(i) else { return .None }
     for s in 0..cell.chunk.section_count() { w.light.set_section_empty(cell.chunk.x, (cell.chunk.min_y() >> 4) + s.to_i32(), cell.chunk.z, true) }
     w.light.set_enabled(cell.chunk.x, cell.chunk.z, false)
     w.light.remove_chunk(cell.chunk.x, cell.chunk.z)

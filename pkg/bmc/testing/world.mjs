@@ -109,7 +109,7 @@ const tests = {
     // Whoever has a file gets the speed with their reach: `Player.readAdditionalSaveData` sets it from the abilities. And somebody
     // new has the enchanting seed 0 till then, when a 0 that was read becomes a random one.
     await until(() => /First left the game/.test(s.log), 5000, 'the first one gone')
-    const file = () => { const d = path.join(s.dir, 'world/players/data'); const f = fs.existsSync(d) && fs.readdirSync(d).find(n => n.endsWith('.dat')); return f && readNbt(zlib.gunzipSync(fs.readFileSync(path.join(d, f)))) }
+    const file = () => { const d = path.join(s.dir, 'world/players/data'); const f = fs.existsSync(d) && fs.readdirSync(d).find(n => /^[0-9a-f-]{36}\.dat$/.test(n)); /* not the half-written `<uuid>-<number>.dat` */ return f && readNbt(zlib.gunzipSync(fs.readFileSync(path.join(d, f)))) }
     await until(file, 5000, 'their file'); assert.equal(file().XpSeed, 0)
     const c = await join(s.port, 'First'); await until(() => names(c).includes('update_attributes'), 5000, 'the attributes')
     assert.deepEqual(attributes(c.packets.find(p => p.name === 'update_attributes').payload).sort(), [['block_interaction_range', 4.5, 0], ['entity_interaction_range', 3, 0], ['movement_speed', Math.fround(0.1), 0]])

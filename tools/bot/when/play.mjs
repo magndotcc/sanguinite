@@ -389,6 +389,8 @@ export async function play (plan, opts) {
     spawn: e => rcon.run(`setworldspawn ${e.x} 100 ${e.z}`),
     // Only between commands, so that nobody waits for the clock in vain.
     hold: async e => { const from = performance.now(); server.proc.kill('SIGSTOP'); await sleep(e.ms); server.proc.kill('SIGCONT'); held += performance.now() - from },
+    // A player types it, and may be gone, dead or elsewhere when the answer comes; "Locating element" in the log says that it came.
+    ask: async e => { const p = online.get(e.who); if (!p?.joined) return; if (await rcon.run(`op ${e.who}`) !== null && !p.closed) await p.command(`locate ${e.what}`) },
     locate: async e => {
       const line = `execute in ${e.dim} positioned ${e.x} 64 ${e.z} run locate ${e.what}`, said = await rcon.run(line)
       if (said === null) return

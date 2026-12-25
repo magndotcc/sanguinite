@@ -14,7 +14,6 @@ New rows go into the table of who would notice; take a row out when its repair i
 | partial | In candidate 23 only: killed by an arrow, shulker bullet or splash potion that nobody alive fired (a dispenser's, or its shooter is gone), the death message shows its raw template, such as `%1$s was shot by %2$s`. 16 causes tried live on 25 Dec, the others read right | repaired after it, see "Merged after candidate 23" | players' life agent |
 | partial | A projectile that lands after its thrower went to another level: their Looting isn't counted, `player_hurt_entity` isn't triggered, mobs don't get angry at them, and a wither skull whose shooter is elsewhere does the damage of one without a shooter. (In candidate 23 such a blow names nobody at all) | `mcentity.Damage.cause` is a handle of the same level | nobody |
 | partial | Sky light can stay wrong, mostly too bright, after blocks were changed beside a chunk that isn't loaded (commands, explosions, chunks kept loaded with an edge of their own), and in the sections of air near it. Only light, no blocks are lost. A test of 24 long histories full of such changes had wrong light in 17 (up to 38,391 blocks of a world 80 by 80); with changes only where all eight chunks around are loaded, and fewer chunks going, in 1. It isn't vanilla's behaviour: there the chunks around a finished one are always in the light engine. A repair is written and is being judged | `take_chunk` and `light_settle` in `mcworld`; the engine drops layers that only a missing neighbour's blocks held | mcworld agent |
-| missing | Riders aren't told of their mount's effects (`sendActiveEffects` when they get on, `sendEffectToPassengers` for changes, `remove_mob_effect` when they get off). Their client steers the mount, so an effect it works out itself, such as jump boost on a horse, is probably missing there; not tried with a real client. Speed comes as an attribute and is told | `tell_effects` in `bmc/player_tick.blood` tells only of the player's own | mcitem agent |
 
 ### What only the owner or an operator of a server could notice
 
@@ -33,6 +32,7 @@ New rows go into the table of who would notice; take a row out when its repair i
 | partial | A mob that changes a block (an enderman taking or putting one) meets the new block in its movement only on its next tick, vanilla in the same one: up to one step (0.16 blocks) of difference for a tick, seen in 4 of 1,460 freshly drawn scenes. Nothing is lost by it | `mcentity/monsters.blood` sends `SetBlock`, which the server carries out after the mob's turn | mcentity agent |
 | partial | `/fill` and other big changes with high walls stop the server for seconds: 49 long and 380 high takes 3.6 s (5.1 s before 25 Dec 15:13; the same in oak fence 0.05 s). Every new layer sends the change of its post down the whole column, as vanilla's rule says; the steps are cheaper now, not fewer | `wall_update_shape` in `mcblock/building.blood` | mcblock agent |
 | missing | Four `debug/*` packets for developer views. A normal client never asks for them, so nobody notices | `.DebugSubscriptionRequest` in `bmc/game.blood` keeps only the tick times | nobody |
+| partial | A client that asks the server for suggestions inside a selector gets only option names and the values of `sort` and `gamemode`. Vanilla also offers `type=`, tags, teams, `,`, `]`, `=` and names selected in the world. The game's own client works these out itself and never asks, so only other programs notice. By reading, 25 Dec | `suggest_selector_prefix` in `mccommand/suggest.blood` | nobody |
 
 ### What only a data pack out of the ordinary could bring out
 
@@ -49,17 +49,34 @@ New rows go into the table of who would notice; take a row out when its repair i
 | missing | Vanilla's two log lines for jigsaws in a feature's template that have no data or data that doesn't read | `mcfeat/processors.blood` | nobody |
 | partial | A processor's position test whose `min_dist` is not below `max_dist` counts as left out. Vanilla's constructor throws, and the pack doesn't load | `read_position_test` in `mcfeat/processors.blood` | nobody |
 
+### Merged after candidate 24
+
+These are in `pkg/`, but not in that version; for candidate 24 they still count as missing.
+
+| Since (25 Dec, UTC) | What | Where |
+|---|---|---|
+| 16:20:12 | A villager that opens or closes a door, and everybody on their way there, looks for its path again at once and not a turn later: it then closes doors behind it in vanilla's tick | `after_turn` in `bmc/entity_world.blood`, `doors` in `mcbrain/common_acts.blood` |
+| 16:17 | Sniffers that burn or stand in water find ways through water; wardens' ways don't count height; whoever wades in lava keeps to its way | `seeker_of`, `surface_y` in `mcentity/nav.blood` |
+| 16:17 | At bedtime a villager goes to its bed and not first to an item lying about | order of behaviours in `mcbrain/plan.blood` |
+| 16:17 | Frogs and others that look for land from the water take soul sand and mud as a shore too | `finds_land` in `mcbrain/swim.blood` |
+| 16:17 | Zombie reinforcements judge the room by their own height, not the caller's: they also come into scaffolding below | `reinforce` in `mcentity/spawners.blood` |
+| 16:17 | Small ones: a sniffer that stops digging where it is tight is moved before it walks; love ends in the tick a child grows up; a loaded warden finds those it hates after up to two seconds; one that has dug itself in pushes its neighbours a last time | `mcentity/living.blood`, `mob.blood`, `mcbrain/saved.blood`, `warden.blood` |
+
 ### Merged after candidate 23
 
 These are in `pkg/`, but not in that version; for candidate 23 they still count as missing.
 
 | Since (25 Dec, UTC) | What | Where |
 |---|---|---|
+| 16:17:35 | Only packets that vanilla's handlers accept count against `player-idle-timeout`: none while the client is loading (but swinging, menus, commands and chat), no slot outside 0 to 8, no click out of reach, no attack by a spectator, no chat while it is hidden. And a test of what `entity-broadcast-range-percentage` does | `Game.shows_life` in `bmc/game.blood`, `bmc/idle_range_tests.blood` |
+| 15:55 | While a `/locate` is searched, the next commands of whoever typed it wait, so that their answers come in order, as in vanilla | `bmc/command_looks.blood` |
 | 15:47:08 | An arrow, shulker bullet or splash potion that nobody alive fired is named in the death message, instead of the raw template | `Game.struck_with` in `bmc/combat.blood` |
 | 15:47:08 | What strikes after its thrower went to another level is theirs: kill credit, statistics, drops for players only, their name in death messages and on the console | `bmc/far_owners.blood` |
 | 15:19:30 | The console says how villagers and mobs with a name died, as vanilla's does (`Villager.die`, `LivingEntity.die`) | `bmc/mob_deaths.blood` |
 | 15:12:59 | The lists of changed blocks for each chunk stay short even when the same places change again and again | `note_change`, test "high walls: a list of changes keeps each of them and stays short" |
 | 15:14:57 | Statistics of washing something in a cauldron are counted before its water changes, as in vanilla | `count_wash` in `mcuse/cauldrons.blood` |
+| 15:52:34 | A rider's client hears that it got off before it hears of the new place, as in vanilla; and a client that confirms a `/tp` within the same tick isn't sent there a second time | `tell_got_off` in `bmc/live_riding.blood`, `teleport_by` in `bmc/command_effects.blood` |
+| 16:25:16 | Riders hear of their mount's effects: when they get on, when one changes, every 30 s, when it ends and when they get off. Tested with effects given by command; a first form of the test, with the effect in the summoned horse's own data (`active_effects`), failed at getting on, and why was not found out; on the real server a horse summoned that way has the effect (`data get`, 16:30). Not tried with a real client | `tell_mount_effects` in `bmc/live_riding.blood` |
 
 ## How it was counted
 
@@ -178,8 +195,9 @@ same edits in a world where nothing leaves, and against a fresh calculation. Cel
   cells), and 68 of the 72 (123 wrong cells altogether). A player could therefore see a patch with wrong light, mostly too bright, but seldom.
 - Where no chunk ever leaves, some histories break the rule too. That is vanilla's: its own `LevelLightEngine`, given the same histories in Java, has exactly as many wrong cells in all 11 compared
   (16 to 3473, and one with none); in two of them sky light, block light and layers are the same after each of 441 light runs.
-- A repair is being tested and is not in. The test isn't in the repository yet either, because it would fail: `~/.cache/bmc-ws/lightx/keep/` on the development machine has it (`full.blood`, `near.blood`,
-  `new.blood`, `newnear.blood`), the comparison with vanilla (`Still.java`, `step.blood`) and all outputs.
+- Freshly made land that nobody leaves: 0 of 157 lands wrong with blocks set among loaded chunks, 72 of 151 with blocks set beside chunks that are not there yet.
+- Two repairs (w26-1544, w28-1613) mend most of this but are not in: each gets 1 to 2 of about 150 fresh lands wrong that the published version has right, and with the first the real client missed block light at
+  chunk borders (scene `caves`). The test isn't in the repository yet either, because it would fail. Test, results, seeds and how to run it: `~/.cache/bmc-ws/lightx/keep/README.md` on the development machine.
 
 ## Fixed tables that a data pack can change
 

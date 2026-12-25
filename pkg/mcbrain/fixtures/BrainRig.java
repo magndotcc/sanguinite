@@ -134,6 +134,11 @@ public final class BrainRig {
                     old.setRemoved(Entity.RemovalReason.UNLOADED_TO_CHUNK);
                     Entity e = old.getType().create(level, EntitySpawnReason.LOAD);
                     e.load(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), tag.buildResult()));
+                    // When a warden looks for those it hates is drawn from a source of the thread, another in every run: here from its own as it is now.
+                    if (e instanceof net.minecraft.world.entity.monster.warden.Warden) {
+                        long seed = Rig.seed(RigLevel.get(Entity.class, "random", e));
+                        RigLevel.put(net.minecraft.world.entity.monster.warden.AngerManagement.class, "conversionDelay", RigLevel.get(net.minecraft.world.entity.monster.warden.Warden.class, "angerManagement", e), new net.minecraft.world.level.levelgen.LegacyRandomSource(seed ^ 0x5DEECE66DL).nextInt(3));
+                    }
                     Rig.made.set(Rig.n(w[k]) - 1, e);
                     level.addFreshEntity(e);
                 }

@@ -502,8 +502,10 @@ def spawner():
     t.con(f"gamemode creative {t.N}", 0.05)
     hands.get("cow_spawn_egg")
     hands.face(10.5, 151.6, 12, at=(10.5, 9), feet=151)
+    t.con("kill @e[type=pig]", 0.05)  # one that stands before the spawner takes the click
     mark = t.poll()
-    t.play("click right; wait 0.3")
+    t.play("click right; wait 0.3; shot g5-changed")
+    print("spawner now:", t.con("data get block 10 151 12 SpawnData", 0.1).strip()[-100:], "| a click without effect, or what it makes?")
     t.check("an egg changes what it makes", t.wait(mark, "add", 12, name="cow"), [f["name"] for f in t.since(mark, "add")][:5])
     t.con("setblock 10 151 12 air", 0.05)
     t.con("kill @e[type=!player]", 0.05)

@@ -28,6 +28,11 @@ const measures = [
   ['One chunk of the flat world on the wire', 'Bytes sent', 'less', r => r.what === 'packets', r => r.chunkBytes],
   ['One chunk of the flat world on the wire', 'Bytes before compression', '', r => r.what === 'packets', r => r.chunkWhole],
   ['One chunk of the flat world on the wire', 'Layers of sky light in it (2,048 bytes each)', '', r => r.what === 'packets', r => r.skyLayers],
+  ['Three towns, 48 players who play', 'Time per tick, P50, ms', 'less', r => r.what === 'town' && !r.broke, r => r.tickP50],
+  ['Three towns, 48 players who play', 'Time per tick, P95, ms', 'less', r => r.what === 'town' && !r.broke, r => r.tickP95],
+  ['Three towns, 48 players who play', 'CPU, % of one processor', 'less', r => r.what === 'town' && !r.broke, r => r.cpuPercent],
+  ['Three towns, 48 players who play', 'Memory (RSS), MB', 'less', r => r.what === 'town' && !r.broke, r => r.memory.rss],
+  ['Three towns, 48 players who play', 'KB sent per player and second', 'less', r => r.what === 'town' && !r.broke, r => r.kbPerBotSecond],
   ['Generating normal terrain for one player, view 32', 'Chunks per second', 'more', r => r.what === 'chunks', r => r.perSecond],
   ['Generating normal terrain for one player, view 32', 'CPU per chunk, ms', 'less', r => r.what === 'chunks', r => r.cpuMsPerChunk],
   ['Generating normal terrain for one player, view 32', 'KB sent per chunk', 'less', r => r.what === 'chunks', r => r.kbPerChunk],
@@ -42,6 +47,11 @@ measures.push(
   ['1,000 cows around one player', 'Tick by its own report, ms', 'less', herd, r => r.tickMs], ['1,000 cows around one player', 'Tick by its own report, 99th percentile, ms', 'less', herd, r => r.tickP99],
   ['1,000 cows around one player', 'CPU of all threads per tick, ms', 'less', herd, r => r.cpuMsPerTick], ['1,000 cows around one player', 'Memory (PSS), MB', 'less', herd, r => r.memory.pss])
 const same = rows.every(r => r.what !== 'load' || r.broke || r.tickFrom === 'its own')
+for (const n of new Set(rows.filter(r => r.what === 'apart' && r.bots).map(r => r.bots))) {
+  const is = r => r.what === 'apart' && r.bots === n; const g = `${n} players 400 blocks from one another in normal land, at rest, mobs on`
+  measures.push([g, 'Tick by its own report, ms', 'less', is, r => r.tickMs], [g, 'Tick by its own report, 99th percentile, ms', 'less', is, r => r.tickP99], [g, 'Ticks per second (20 is right)', '', is, r => r.tps],
+    [g, 'CPU of the busiest thread per tick, ms', '', is, r => r.busiestThreadMs], [g, 'CPU of all threads per tick, ms', 'less', is, r => r.cpuMsPerTick], [g, 'Mobs and other entities', '', is, r => r.mobs], [g, 'Until all have their land, s', 'less', is, r => r.landMs / 1000], [g, 'Memory, MB', 'less', is, r => r.rssMb])
+}
 const loads = [...new Map(rows.filter(r => r.what === 'load' && !r.broke).map(r => [`${r.bots} ${r.mode}`, r])).values()].sort((a, b) => a.bots - b.bots || b.mode.localeCompare(a.mode))
 for (const { bots, mode } of loads) {
   const g = `${bots} bot${bots > 1 ? 's' : ''} ${mode === 'spread' ? 'walking away from each other' : 'walking in one crowd'}`
@@ -72,7 +82,9 @@ function conditions (g) {
   if (g === 'One chunk of the flat world on the wire') return `Median of the chunks around the spawn point; compression from 256 bytes; ${FLAT}.`
   if (g.startsWith('Generating')) return `New normal world with structures, seed 114862964781274189, view distance 32, simulation distance 10, one bot that stands still, ${spawning}.`
   if (g.startsWith('1,000 cows')) return `Summoned two blocks apart, the bot stands among them; flat world without structures, view and simulation distance 10, natural spawning off.`
+  if (g.includes('400 blocks from one another')) return `New normal world with structures, seed 114862964781274189, view and simulation distance 10; every player in creative mode in a place of their own, 205 high, with land nobody else sees; natural spawning on, normal difficulty, night; ${+(machine.options.seconds ?? 25)} s, beginning 10 s after the last one has their land.`
   if (g.startsWith('Block entities')) return `One bot that stands still; ${FLAT}.`
+  if (g === 'Three towns, 48 players who play') return `Normal land, difficulty normal, mobs on (tools/bench/town), ${Math.round(rows.find(r => r.what === 'town' && !r.broke).seconds)} s a run. A run in which players or sorters did too little is refused.`
   const r = rows.find(r => r.what === 'load' && !r.broke && g.startsWith(`${r.bots} bot`) && g.includes('crowd') === (r.mode === 'crowd'))
   return `${Math.round(r.seconds)} s, beginning 3 s after the last bot has its chunks; ${FLAT}.`
 }

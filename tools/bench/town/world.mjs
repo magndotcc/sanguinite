@@ -77,7 +77,8 @@ export function town (ox, oy, oz) {
   // A line of hoppers from a chest of mixed things; under it ten filters, each of which lets go of its own item when it holds more than 41.
   function sorter (x0, z) {
     fill(x0, -1, z, x0 + 20, -1, z + 5, 'stone')
-    const mixed = Array.from({ length: 27 }, (_, i) => [SORTED[i % 10], 64])
+    // A little of everything first: the first stack goes first, and an item takes 8 ticks.
+    const mixed = Array.from({ length: 27 }, (_, i) => [SORTED[i % 10], i < 10 ? 2 : 14])
     set(x0 + 20, 3, z, 'chest')
     for (let i = 0; i < 9; i++) {
       const x = x0 + 1 + 2 * i

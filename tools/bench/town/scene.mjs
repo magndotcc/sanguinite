@@ -138,11 +138,13 @@ export class People {
 /// Who did not play in `seconds`: one line each.
 export const idle = (people, seconds) => people.filter(p => p.closed || p.done < LEAST[p.role] * seconds / 60).map(p => `${p.name} ${p.closed ? `is gone (${p.error})` : `did ${p.done} of ${Math.ceil(LEAST[p.role] * seconds / 60)}`} ${JSON.stringify(p.faults).slice(0, 200)}`)
 
-/// What the towns' machines have done: how many of the sorters' chests hold something, of the farms' and of the furnaces'.
+/// What the towns' machines have done: how many of the sorters' chests hold something and how many of their filters still have all they
+/// were given (one whose lower hopper does not stay shut runs dry), and the same of the farms' chests and of the furnaces'.
 export async function machines (server) {
   const r = {}
-  for (const [what, places] of Object.entries({ sorted: [1, 23].flatMap(x => Array.from({ length: 9 }, (_, i) => [x + 1 + 2 * i, 0, 76])), smelted: Array.from({ length: 16 }, (_, i) => [28 + i, -2, 24]), farmed: [[66, 0, 68]] })) {
-    const lines = TOWNS.flatMap(([cx, y, cz]) => places.map(([x, dy, z]) => `execute if data block ${cx - SIZE / 2 + x} ${y + dy} ${cz - SIZE / 2 + z} Items[0]`))
+  const slices = y => [1, 23].flatMap(x => Array.from({ length: 9 }, (_, i) => [x + 1 + 2 * i, y, 76]))
+  for (const [what, places] of Object.entries({ sorted: slices(0), filters: slices(2), smelted: Array.from({ length: 16 }, (_, i) => [28 + i, -2, 24]), farmed: [[66, 0, 68]] })) {
+    const lines = TOWNS.flatMap(([cx, y, cz]) => places.map(([x, dy, z]) => `execute if data block ${cx - SIZE / 2 + x} ${y + dy} ${cz - SIZE / 2 + z} Items[${what === 'filters' ? 4 : 0}]`))
     r[what] = [(await tell(server, lines)).filter(l => /passed/i.test(l)).length, lines.length]
   }
   return r

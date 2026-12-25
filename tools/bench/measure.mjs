@@ -12,7 +12,7 @@ import { checked } from './valid.mjs'
 import * as Town from './town/scene.mjs'
 import { decodeLevelChunk } from '../bot/lib/chunks.mjs'
 
-const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, first: 1, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', walkers: 50, rest: 0, out: '/dev/stdout' }
+const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, first: 1, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', walkers: 50, apart: '25,100', rest: 0, out: '/dev/stdout' }
 for (let i = 2; i < process.argv.length; i += 2) opt[process.argv[i].slice(2)] = process.argv[i + 1]
 const ROOT = process.env.BENCH_ROOT ?? '/data/workspace/bench'
 const PORT = 25571
@@ -127,6 +127,7 @@ function status (port) {
   })
 }
 
+let started = 0
 class Server {
   constructor (name) { this.name = name; this.s = servers[name]; this.log = '' }
   // A folder with nothing of the last run in it, unless `keep`.
@@ -140,7 +141,8 @@ class Server {
     this.p = spawn('unshare', ['-m', 'sh', '-c', line, 'sh', ...this.s.command()], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8', BMC_SESSION_SERVER: 'http://127.0.0.1:1' } })
     this.p.stdin.on('error', () => {})
     this.p.stdout.on('data', d => { this.log += d }); this.p.stderr.on('data', d => { this.log += d })
-    this.gone = new Promise(resolve => this.p.on('exit', (c, sig) => { this.exit = c ?? sig; resolve() }))
+    this.asked = false; const nth = ++started
+    this.gone = new Promise(resolve => this.p.on('exit', (c, sig) => { this.exit = c ?? sig; this.keep(nth, t0); resolve() }))
     for (;;) {
       const s = await status(PORT)
       if (s) { this.info = s; break }
@@ -152,6 +154,14 @@ class Server {
     if (!mobs) { await sleep(500); this.say('gamerule spawn_mobs false') } // --mobs on: as a player would run it, all of them
   }
 
+  // Its whole log beside the results, and how it ended: a server that is gone in the middle has to say why.
+  keep (nth, t0) {
+    if (!opt.out.endsWith('.jsonl')) return
+    const dir = opt.out.replace(/\.jsonl$/, '-logs'); fs.mkdirSync(dir, { recursive: true }); const file = `${String(nth).padStart(3, '0')}-${this.name}.log`
+    fs.writeFileSync(`${dir}/${file}`, this.log)
+    put({ what: 'end', name: this.name, log: file, code: this.exit, asked: this.asked, seconds: (performance.now() - t0) / 1000, ...(this.asked ? {} : { said: this.log.split('\n').filter(l => /FATAL|ERROR|WARN|rror|panic/.test(l)).slice(-6).map(l => l.slice(0, 200)) }) })
+  }
+
   say (line) { this.p.stdin.write(line + '\n') }
   // How many entities but players there are: whether a server really has the mobs it is said to run with. null: it can't say.
   async mobs () {
@@ -161,6 +171,7 @@ class Server {
   }
   pids () { return tree(this.p.pid) }
   async stop () {
+    if (this.exit === undefined) this.asked = true
     this.p.kill('SIGTERM')
     const late = setTimeout(() => { for (const p of this.pids()) try { process.kill(p, 'SIGKILL') } catch {} }, 30000)
     await this.gone; clearTimeout(late)
@@ -315,7 +326,7 @@ async function measureTown (name, run) {
   const others = {}; for (const t of Object.keys(later)) { const ms = (later[t][0] - (every[t]?.[0] ?? 0)) / 1e6 / secs / 20; if (ms > 0.02) try { others[fs.readFileSync(`/proc/${s.p.pid}/task/${t}/comm`, 'utf8').trim() + ' ' + t] = +ms.toFixed(2) } catch {} }
   const own = k => median([...said.matchAll(k)].map(x => +x[1])); const sum = k => people.reduce((a, p) => a + p[k], 0)
   const lazy = Town.idle(people, secs); const roles = {}; for (const p of people) (roles[p.role] ??= []).push(p.done)
-  const broke = lazy.length > 2 ? `${lazy.length} players did not play: ${lazy.join('; ')}` : worked.sorted[0] < worked.sorted[1] * 0.8 ? `the sorters did not sort: ${worked.sorted.join(' of ')}` : undefined
+  const broke = lazy.length > 2 ? `${lazy.length} players did not play: ${lazy.join('; ')}` : worked.sorted[0] < worked.sorted[1] * 0.8 || worked.filters[0] < worked.filters[1] ? `the sorters did not sort: ${worked.sorted.join(' of ')} chests, ${worked.filters.join(' of ')} filters` : undefined
   put({ what: 'town', name, run, bots: all.length, ...problems(people), unfinished: ready.unfinished, fewestChunks: ready.fewest, seconds: secs, raisedSeconds: raised, mobs, kinds, worked, lazy, roles,
     cpuPercent: cpu / secs / 10, tickMs: own(/verage time per tick: ([\d.]+) ?ms/g), tickP50: own(/P50: ([\d.]+) ?ms/g), tickP95: own(/P95: ([\d.]+) ?ms/g), tickP99: own(/P99: ([\d.]+) ?ms/g), threadMs: slices.length ? slices.reduce((a, b) => a + b) / slices.length : undefined, threadP50: median(slices), threadP99: slices.length ? at(slices, 0.99) : undefined,
     memory: m, kbPerBotSecond: sum('bytes') / 1024 / people.length / secs, chunks: sum('chunks'), corrections: sum('corrections'), corrected: Object.fromEntries(people.filter(p => p.corrections).map(p => [p.name, p.corrections])), waited: Object.fromEntries(people.filter(p => p.waited).map(p => [p.name, p.waited])), others, botLagP99: lag, botCpuPercent: (bu.user + bu.system) / 1000 / secs / 10,
@@ -363,6 +374,42 @@ async function measureWalk (name, run) {
   put({ what: 'walk', name, run, bots: n, locatorBar: false, ...problems(r.bots), seconds: secs, tickMs: median(all(/verage time per tick: ([\d.]+) ?ms/g)), tickP99: median(p99), worstP99: Math.max(...p99), p99, tps: median(alive.map(b => b.tps).filter(x => x)), chunksPerSecond: chunks / secs, cpuPercent: cpu / secs / 10, corrections: alive.reduce((a, b) => a + b.during.corrections, 0), peakMb: memory(pids).peak, botLagP99: r.lag })
   await w.ask({ do: 'close' }); await s.stop()
 }
+// Players 400 blocks from one another in normal land, so that nobody shares a chunk, standing still with mobs coming: a small
+// server on an ordinary evening. The walkers of `load` start from one place on flat land and share most of theirs. Every server is
+// told the same at its console. `--apart 25,100`: how many.
+async function measureApart (name, run, n) {
+  const s = new Server(name); await s.start({ flat: false }); await sleep(3000); await s.findTick()
+  const w = new Swarm(n); await w.ask({ do: 'join', gap: 40 }); const here = await w.settled(400, 60000)
+  for (const l of ['difficulty normal', 'gamerule spawn_mobs true', 'time set 18000', 'gamemode creative @a', ...(opt.bar === 'off' ? ['gamerule locator_bar false'] : [])]) s.say(l)
+  const side = Math.ceil(Math.sqrt(n)); const t = performance.now()
+  for (let i = 0; i < n; i++) s.say(`tp B${i} ${(i % side) * 400 + 200} 205 ${Math.floor(i / side) * 400 + 200}`)
+  const there = await w.settled(Math.max(...here.bots.map(b => b.total.chunks)) + 380, 240000); const landMs = performance.now() - t
+  // Fewer players make a quick server: without all of them, or their land, there is no result.
+  const whole = (bots, when) => { const p = problems(bots); if (p.failed) throw new Error(`no result: ${p.failed} of ${n} players were gone ${when}: ${p.why.join('; ')}`) }
+  whole(there.bots, 'before it began'); if (there.unfinished && there.fewest < 800) throw new Error(`no result: a player had only ${there.fewest} chunks, of here and there together`)
+  await sleep(10000) // the light and water of new land
+  await w.ask({ do: 'mark' }); const pids = s.pids(); const c0 = cpuMs(pids); const a = Object.fromEntries(pids.map(p => [p, threadTimes(p)])); const t0 = performance.now(); const mark = s.log.length
+  const ticked = () => { const v = threadTimes(s.p.pid)[s.tick]; if (!v) throw new Error('the server stopped'); return v[0] }
+  let last = s.tick && [ticked(), t0]; let asked = 0
+  while (performance.now() - t0 < +opt.seconds * 1000) {
+    await sleep(50)
+    if (s.tick) { last = [ticked(), performance.now()] }
+    if (performance.now() - t0 > (asked + 1) * 5000) { asked++; s.say('tick query') }
+  }
+  await sleep(500); const secs = (performance.now() - t0) / 1000; const cpu = cpuMs(pids) - c0
+  // The thread that worked most, as not every server says which one is its tick's.
+  const most = Math.max(...pids.flatMap(p => Object.entries(threadTimes(p)).map(([k, v]) => (v[0] - (a[p]?.[k]?.[0] ?? 0)) / 1e6)))
+  const mobs = await s.mobs()
+  const r = await w.ask({ do: 'look' }); const said = s.log.slice(mark); const all = k => [...said.matchAll(k)].map(x => +x[1])
+  const tps = median(r.bots.filter(b => b.joined && !b.closed).map(b => b.tps).filter(x => x)); const m = memory(pids)
+  whole(r.bots, 'at the end')
+  put({
+    what: 'apart', name, run, bots: n, ...problems(r.bots), unfinished: there.unfinished, fewestChunks: there.fewest, landMs, seconds: secs, tps, tickMs: median(all(/verage time per tick: ([\d.]+) ?ms/g)), tickP99: median(all(/P99: ([\d.]+) ?ms/g)),
+    busiestThreadMs: most / secs / (tps ?? 20), threadMs: last ? (last[0] - a[s.p.pid][s.tick][0]) / 1e6 / secs / (tps ?? 20) : undefined, cpuMsPerTick: cpu / secs / (tps ?? 20), mobs, bar: opt.bar ?? 'on', botLagP99: r.lag, rssMb: m.rss
+  })
+  await w.ask({ do: 'close' }); await s.stop()
+}
+
 // Players among mobs that fight, think and breed, in normal terrain and in the nether, with saving meanwhile; then the same world
 // again from the disk. It is there for tools/size/profile, which needs to see all of this run: --only life. bmc only.
 async function measureLife (name, run) {
@@ -465,6 +512,7 @@ for (let run = +opt.first; run < +opt.first + +opt.runs; run++) {
   for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['herd', measureHerd], ['tiles', measureTiles], ['life', measureLife], ['town', measureTown]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
+  if (only.has('apart')) for (const n of opt.apart.split(',').map(Number)) for (const name of turn) await attempt('apart', name, run, () => measureApart(name, run, n))
   if (only.has('load')) {
     for (const n of opt.bots.split(',').map(Number)) for (const mode of n === 1 ? ['spread'] : opt.modes.split(',')) for (const name of turn) await attempt('load', name, run, () => measureLoad(name, run, n, mode))
   }

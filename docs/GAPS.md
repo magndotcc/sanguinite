@@ -1,6 +1,6 @@
 # What is missing for full parity
 
-Everything known to be missing stands in the three tables below, those that players notice first; written 25 Dec 04:45 UTC, each row held against the code of that hour.
+Everything known to be missing stands in the three tables below, those that players notice first; gone through row by row against the code of 25 Dec 13:00 UTC, with what each owner said of it.
 How sure the rest is: see "Calcite's checklist" below, `GOLDENS.md` for the recorded answers of vanilla, and `DIFFERENCES.md` for limits and deliberate differences.
 New rows go into the table of who would notice; take a row out when its repair is merged and tested.
 
@@ -8,13 +8,13 @@ New rows go into the table of who would notice; take a row out when its repair i
 
 | Status | What | Where | Owner |
 |---|---|---|---|
-| partial | A start with big packs takes far longer than Calcite's (25 Dec, busy machine: Dungeons and Taverns 28 to 34 s against 0.7 s, Trek 8 s against 0.6 s), the first `/locate` stops the game about as long, and Trek takes 2.5 GB. In work | `bmc/pack_structures.blood`, `Finder.open` | data pack agent |
-| partial | A large world of 1.12.2 opens slowly the first time: all chunks up to 9 away are upgraded before the first can be shown. With 640 very dense chunks the first land comes after 7.1 to 7.3 s, 100 of 117 chunks about a second later (test-1, 25 Dec; Calcite 28.2 s; before the repairs none within 20 s). The goal is 2 s | the upgrade of one chunk, `mcfix`; shared out by `Store.read_around` in `mcsave/generator.blood` | bmc agent |
-| partial | A cat that a phantom meets always hisses as a grown ordinary cat; kittens, royal cats and those of a data pack have a hiss of their own (`hiss_sound` of the sound variant). When it begs, a pack's own sound isn't heard | `mcentity/night.blood`, `kinds.blood` | mcentity (at work on it) |
-| partial | A block that should have a block entity and has none (a chest that an ocean ruin puts over suspicious gravel, or worlds that other programs wrote) gets one when it is clicked, set off or named in a command. A hopper beside it does not wake it, vanilla's does | `LiveWorld.wake_tile` in `live_tiles.blood`; `mctile` | mcstruct agent |
-| missing | Who owns a wolf, cat, parrot or another tame animal isn't told how it died | `TamableAnimal.die`; `bmc/mob_deaths.blood` | checklist agent (written, being tested) |
-| missing | A fishing bobber stays while its owner is in another level but within 32 blocks by coordinates | `FishingHook.shouldStopFishing` | mctravel agent |
-| missing | A blow by an arrow or another projectile whose thrower is in another level names nobody: no credit, no statistics, no anger at them | `mcentity.Damage.cause` is a handle of the same level | mctravel agent |
+| partial | A start with big packs takes long, and the first `/locate` stops the game about as long. Candidate 21 on test-spot while it was very busy (upper values): start with Terralith 4.9 s, Trek 14.8 s, Dungeons and Taverns 48 s; first `/locate` 6.4 s, 17 s, and no answer within 60 s. Memory with Trek 1.6 GB, with Nullscape, Terralith and Trek together 3.3 GB. Calcite starts with them in 0.6 to 0.7 s. A repair is written, not merged (13:03) | `bmc/pack_structures.blood`, `Finder.open` | data pack agent |
+| partial | A large world of 1.12.2 opens slowly the first time: all chunks up to 9 away are upgraded before the first can be shown. With 640 very dense chunks the first land comes after 6.4 to 6.9 s, 100 of 117 chunks after 7.2 to 7.7 s, with 325 to 331 MB at most (test-1, two runs, 25 Dec; Calcite 28.2 s; before the repairs none within 20 s). A further repair is being tested. The goal is 2 s | the upgrade of one chunk, `mcfix`; shared out by `Store.read_around` in `mcsave/generator.blood` | bmc agent |
+| missing | A hopper placed where it already has power is never locked. Repaired, being merged (13:09) | hopper placing | mcphys agent |
+| partial | A hopper (or comparator) beside a block that should have a block entity and has none doesn't wake it: a chest that an ocean ruin puts over suspicious gravel, or worlds that other programs wrote. Clicking it, setting it off or naming it in a command does. `mctile` asks since 03:43, the server's side is written and being tested | `missing_tile` in `bmc/tile_side.blood` | mctile agent |
+| missing | Who owns a wolf, cat, parrot or another tame animal isn't told how it died | `TamableAnimal.die`; `bmc/pet_deaths.blood`, written, merged as soon as `mcentity` is published | mctravel agent |
+| missing | A bobber goes at once when its owner goes to another level. Vanilla's stays while they hold a rod and are within 32 blocks of it by coordinates, whatever the level. Read, not tried | `gave_up` and `tick_hook` in `mcuse/fishing.blood`; vanilla's `FishingHook.shouldStopFishing` | nobody |
+| missing | A blow by an arrow, trident or another projectile that lands after its thrower went to another level names nobody: no kill credit, no statistics, no anger at them. Who strikes first and leaves then gets the credit with the mctravel agent's next merge | `mcentity.Damage.cause` is a handle of the same level | nobody |
 
 ### What only the owner or an operator of a server could notice
 
@@ -24,24 +24,24 @@ New rows go into the table of who would notice; take a row out when its repair i
 | not tested | Worlds somebody really played in | `pkg/bmc/testing/old_content.sh` | bmc agent |
 | waits for Blood | `management-server-tls-keystore` with a certificate marked as an authority's (`CA:TRUE`, as `openssl req -x509` makes them): the server doesn't start. Until then make it with `-addext basicConstraints=critical,CA:FALSE` | Blood's `tls` refuses it (`CaAsLeaf`), Java takes it; see `blood-tls-ca-certificate.md` | network agent |
 | partial | Clients hear of a world's upgrade (`world/upgrade_started`, `_progress`, `_finished`) only once it is over; vanilla tells them while it works | `mcfix` gives its notices back at the end; `bmc/start.blood` passes them on | network agent |
-| missing | `execute on attacker` finds nobody once the attacker is in another level; vanilla for up to 100 ticks | `mcentity/living.blood` forgets them in the next tick | mctravel agent |
-| missing | No console line for the death of a mob with a name or of a villager | `LivingEntity.die` | checklist agent (written, being tested) |
-| missing | Four `debug/*` packets for developer views. A normal client never asks for them, so nobody notices | `bmc/game.blood:476` | nobody |
+| missing | `execute on attacker` finds nobody once the attacker is in another level; vanilla for up to 100 ticks. `on owner` and `on origin` come with the mctravel agent's next merge | `mcentity/living.blood` forgets them in the next tick | nobody |
+| missing | No console line for the death of a villager or of a mob with a name (`Villager.die`, `LivingEntity.die`) | `bmc/mob_deaths.blood`, written, merged right after the pets' messages | checklist agent |
+| missing | Four `debug/*` packets for developer views. A normal client never asks for them, so nobody notices | `.DebugSubscriptionRequest` in `bmc/game.blood` keeps only the tick times | nobody |
 
 ### What only a data pack out of the ordinary could bring out
 
 | Status | What | Where | Owner |
 |---|---|---|---|
 | partial | Dimensions of data packs are levels of their own since 24 Dec 22:01, also with their type written out in the file since 24 Dec 22:24. Tried live in such a level: a day and a night, sleeping, maps, lodestone compasses, a raid, a dragon fight, weather, border, forced chunks, portals. Left: a type written out inside a world preset or in a world's saved settings stops the start with a message (vanilla loads it); more than 120 dimensions are refused (vanilla has no limit). Seen in the real client on 24 Dec: 105 of 105 checks, and 20 of 20 with two players and mobs | `kind_in` in `bmc/generators.blood`; the 120 come from `mcbrain.place_with` | mcpack agent |
-| partial | Block and fluid tags of packs reach the generator at the start, but after `/reload` it keeps the old ones, and the templates it had | `mcload/generation.blood`, `Chart.renew` in `bmc/treasure_maps.blood` | data pack agent |
-| partial | The range a pack gives a block's sound written out in place: read since 25 Dec 04:39, heard when a block is placed once the bmc side is merged, for steps and falls once mcentity has the patch | `mcdata` keeps only the name (`sound_type_step_sound`) | checklist agent, mcentity |
-| partial | An enchantment's own crossbow loading sounds: a `mid` sound is never played, and one written out in place isn't heard. `mcitem` reads all of it since 25 Dec 04:36; the patches for the others are with their owners | `mcitem/effects.blood` (`crossbow_charging_sounds` keeps two names), `Game.crossbow_says` in `bmc/entity_gear.blood` | checklist agent, mcuse, mcentity |
+| partial | What `/reload` brings for new land waits for a restart. Vanilla (`MinecraftServer.reloadResources`) gives its generator two things at once: the tags of all registries (blocks, fluids, biomes, structures...), and an empty cache of structure templates, so that they are read again. The entries themselves (biomes, features, noise settings) wait for a restart there too. `/place` and `/locate` already use the new ones here. The real repair: make a second `mcchunk.Maker` in the background when tags or templates differ, and let the chunk, disk and map threads, to which one is lent for the server's whole life, change over to it | `load_maker` and `run_threads` in `bmc/start.blood`, `chunk_worker` in `bmc/workers.blood`, `make_with` in `bmc/disk.blood`, `bmc/chart_work.blood` | nobody |
+| partial | The range a pack gives a block's sound written out in place: read since 25 Dec 04:39, but not yet heard. Placing blocks waits for the server's side, steps and falls for `mcentity`; both written | `sound_within` in `bmc/live_blocks.blood` | checklist agent, mcentity |
+| partial | An enchantment's own crossbow loading sounds: a `mid` sound is never played, and one written out in place isn't heard. Read since 25 Dec 04:36; the server's side is written and waits for `mcentity` | `Game.crossbow_says` in `bmc/entity_gear.blood` | checklist agent, mcentity |
 | partial | A `clamped` number inside another `clamped` one, where the inner source lies wholly outside the inner limits and the outer limits move the value again: source 9, limits 2 to 4, inside limits 5 to 10 gives 4 instead of vanilla's 5 | `mcpack` hands entries on as vanilla rewrites them, which loses it; `read_clamped` in `mcgen/providers.blood` can't tell | `mcpack` |
 | partial | A structure written out within a structure set (allowed, but it has no name): it takes its turn among the set's others and is never placed, as in vanilla. Vanilla also shapes the land around such a start and then fails to save that chunk; we leave the start out and save the chunk | `mcstruct/starts.blood` | nobody |
 | partial | A name repeated within one object of a JSON file or message: `mcpack`'s reader keeps the last one, Gson (which vanilla reads with) refuses the whole object. Where bmc reads an answer about a player's profile this only changes the wording of the kick | `parse_lenient_json`, `put_member` in `mcpack`; `is_map` in `bmc/session.blood` refers to it | nobody |
 | partial | A jigsaw in a feature's template whose `final_state` names a property or value the block doesn't have: it counts as the default, vanilla leaves the block out | `learn_finals` in `mcfeat/processors.blood` | nobody |
 | missing | Vanilla's two log lines for jigsaws in a feature's template that have no data or data that doesn't read | `mcfeat/processors.blood` | nobody |
-| partial | A processor's position test whose `min_dist` is not below `max_dist` counts as left out; vanilla's constructor throws and the file is refused | `mcfeat/processors.blood` | nobody |
+| partial | A processor's position test whose `min_dist` is not below `max_dist` counts as left out. Vanilla's constructor throws, and the pack doesn't load | `read_position_test` in `mcfeat/processors.blood` | nobody |
 
 ## How it was counted
 
@@ -61,14 +61,17 @@ Limits after a fault and deliberate differences from vanilla: see `DIFFERENCES.m
 
 ## Calcite's checklist, entry by entry
 
-Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (25 Dec 04:13 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
+Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (25 Dec 13:21 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
 "Proven" means that a recorded answer of vanilla or a test of ours comes to this entry, not that every case of it was compared.
 Since the evening of 24 Dec an entry with a gap that the running game shows counts as partly missing although its parts are tested; found by the compiler's list of what
 the server never reaches (`blood lint --dead --entry bmc.main`) and by `tools/unused/hooks.py`, which lists what the game asks but the server leaves at its default.
 
 | Covered whole by recorded answers (blocks, items, recipes, loot tables) | Proven one by one | Code is there, nothing proves it | Missing or partly missing | Not applicable (the client's, or not in the game) |
 |---|---|---|---|---|
-| 6577 | 5681 | 0 | 2 | 577 |
+| 6577 | 5683 | 0 | 0 | 577 |
+
+| Status | What | Where | Owner | Seen |
+|---|---|---|---|---|
 
 There, but unproven: nothing.
 
@@ -119,12 +122,3 @@ Rule for new code: a constant may hold only what vanilla has in code. What is in
 A pack's entries are sorted between vanilla's (path first, then namespace), so numbers of a data-driven registry are never fixed.
 
 Looked at and in order: villager trades, enchantments and their providers, loot, recipes, advancements, paintings, instruments, potions, points of interest, game events, dispenser behaviours, sulfur cube archetypes, damage types, the horns goats lose, sound variants of mobs, the sounds of blocks and the tag `sounds_wooden`, entity type tags, looks of mobs (`mcspawn/looks_data.blood` stands in only for data sets without files), biomes, structures, features.
-
-## More gaps in the management server
-
-## More gaps in data packs
-
-## Owners and attackers in another level
-
-Vanilla finds who owns, threw or struck something by their UUID in every level (`EntityReference`). Found by reading on 25 Dec; the rows below are what is still missing.
-

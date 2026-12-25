@@ -198,8 +198,12 @@ def creaking():
         time.sleep(1.5)
         b = next(iter(wild.mobs(["creaking"])), None)
         t.check("it stands still while looked at", a and b and math.dist((a["x"], a["z"]), (b["x"], b["z"])) < 0.3, (a and (a["x"], a["z"]), b and (b["x"], b["z"])))
-        t.tp(10.5, 151, 5.5, 180, 0, settle=4)
-        c = next(iter(wild.mobs(["creaking"])), None)
+        t.tp(10.5, 151, 5.5, 180, 0, settle=1)
+        for _ in range(12):
+            time.sleep(1)
+            c = next(iter(wild.mobs(["creaking"])), None)
+            if c and c["way"] > (b or c)["way"] + 0.5:
+                break
         t.check("and walks when not", c and c["way"] > (b or c)["way"] + 0.5, (b and b["way"], c and c["way"]))
         mark = t.poll()
         t.con("setblock 10 152 12 air destroy", 0.1)

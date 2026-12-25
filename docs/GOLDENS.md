@@ -71,6 +71,10 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | locator bar steps, resource pack and bug link settings, dialogs (our own recordings, in fixtures/mcsocial) | 39,285, 12,000, 6,000 | mcsocial | All pass |
 | mobs with brains tick by tick beside vanilla, with their sounds (our own recordings, in fixtures/mcbrain, as the next four) | 38 scenes, 132,170 ticks | mcbrain | All pass |
 | such mobs saved and loaded | 840 | mcbrain | All pass |
+| drawn scenes of mobs without a brain, tick by tick beside vanilla, with their random state, sounds and game events (our own recordings, in fixtures/mcentity-drawn): monsters by night, in water, in raids, riders with their mounts and leads | 210 scenes, 383,333 ticks | mcentity | All pass |
+| the same, animals: wild ones, those in water, pets, horses and cattle | 300 scenes, 551,008 ticks, half of the scenes with saving and loading | mcentity | All pass |
+| scenes of monsters whose mobs are saved, unloaded and loaded in the middle | 150 scenes, 268,678 ticks | mcentity | All pass; riders, the ridden and the leashed stay loaded |
+| every such kind saved and loaded once by itself | 78 scenes, 26,520 ticks | mcentity | All pass |
 | points of interest and gossip | 11,916, 3,000 | mcbrain | All pass |
 | players using items on such mobs | 1,500, 1,000 | mcbrain | All pass |
 | gossip and prices after a cure | 1,600 | mcbrain | All pass |

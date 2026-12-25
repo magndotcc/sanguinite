@@ -24,7 +24,7 @@ $ssh -n "$to" "mkdir -p $there/build $there/bot" &&
   rsync -az --delete --timeout=60 -e "$ssh" "$here/../" "$to:$there/bot/" &&
   { [ -z "$plan" ] || rsync -az -e "$ssh" "$plan" "$to:$there/plan.json"; } || { echo "when: $name cannot be reached" >&2; exit 3; }
 # Servers of a run whose connection was lost; under the lock nobody else's can be in this folder.
-$ssh -n "$to" "pkill -9 -f 'node .*when-$slot/' ; rm -rf $there/runs; for p in \$(pgrep -x bmc); do case \$(readlink /proc/\$p/exe) in $there/build/bmc*) kill -9 \$p;; esac; done; true"
+$ssh -n "$to" "pkill -9 -f '[n]ode .*when-$slot/' ; rm -rf $there/runs; for p in \$(pgrep -x bmc); do case \$(readlink /proc/\$p/exe) in $there/build/bmc*) kill -9 \$p;; esac; done; true"
 $ssh -n "$to" "cd $there && nice -n 10 node $there/bot/when/run.mjs --bin $there/build/bmc --data $there/build/bmc.dat --dir $there/runs --port $((28300 + slot * 200))$args"
 rc=$?
 rsync -az --delete --timeout=60 -e "$ssh" "$to:$there/runs/failed/" "$out/failed/" 2>/dev/null

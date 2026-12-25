@@ -210,6 +210,18 @@ const tests = {
     assert.equal((await s.stop()).code, 0)
   },
 
+  /** Half a million blocks in templates take some 200 MB to read. With players there from the beginning, nothing else gives that back. */
+  async what_reading_templates_took_is_given_back () {
+    const held = s => Number(/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${s.pid}/status`, 'utf8'))[1]) / 1024
+    const blocks = []; for (let k = 0; k < 20480; k++) blocks.push({ pos: [k % 32, Math.floor(k / 1024), Math.floor(k / 32) % 32], state: k * 7 % 3 % 2 })
+    const big = template({ DataVersion: 5141, size: [32, 20, 32], entities: [], palette: [{ Name: 'minecraft:stone' }, { Name: 'minecraft:dirt' }], blocks }), files = { ...TOWERS }
+    for (let k = 0; k < 25; k++) files[`data/my/structure/big_${k}.nbt`] = big
+    const bare = fresh('packs-small'); pack(bare.dir, 'towers', TOWERS); const s = fresh('packs-big'); pack(s.dir, 'towers', files)
+    await start(bare); const least = held(bare); await start(s); const much = held(s)
+    assert.ok(much < least + 40, `${Math.round(much)} MB after the start, ${Math.round(least)} MB with one small template`)
+    assert.equal((await s.stop()).code, 0); assert.equal((await bare.stop()).code, 0)
+  },
+
   /** In one function the line after `/forceload` finds the chunk, and what comes after it still runs in order. */
   async a_function_finds_what_it_forced () {
     const s = fresh('packs-forced')

@@ -1,0 +1,225 @@
+// A disk that fails once or twice while a file takes the place of another: one whole file stays, under its name or as the copy.
+namespace mcanvil
+
+fn mark(n: i32) -> mcnbt.Compound {
+    let c = mcnbt.Compound.new()
+    c.put_int("Mark", n)
+    c
+}
+
+/// The mark in a file, 0 if it isn't there, -1 if it isn't whole.
+fn mark_of(path: str) -> i32 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0 }
+    match read_gzipped(bytes.view_of(), LEVEL_QUOTA) {
+        .Ok(c) => match c.get_compound("Data") { .Some(d) => d.get_int("Mark") ?? -1, .None => c.get_int("Mark") ?? -1 },
+        .Err(_) => -1,
+    }
+}
+
+const ONE: PlayerId = PlayerId { bytes: [3u8; 16] }
+
+fn save_mark(w: WorldFolder, what: str, n: i32) -> bool needs { std.sys.Fs } {
+    let lines: Vec<LogLine> = Vec.new()
+    if what == "level" { w.save_level(.Compound(mark(n)), mut lines) } else { PlayerFiles.open(w).save(ONE, "Kim", .Compound(mark(n)), mut lines) }
+}
+
+/// `before` saves went well, then one meets a disk that refuses its write or renaming `e` and doesn't answer question `m`.
+fn faults_between(what: str, before: i32, mut wrong: Vec<str>) -> u64 needs { std.sys.Fs, std.sim.Disk } {
+    let met: u64 = 0
+    for e in 0..24u64 {
+        for m in 0..40u64 {
+            if e == 0 && m == 0 { continue }
+            sim_disk(.Reset)
+            let lines: Vec<LogLine> = Vec.new()
+            std.sys.Fs.make_dir_all("/u") catch { std.sys.IoError { .. } => return 0 }
+            let .Ok(w) = WorldFolder.open("/u", "w", mut lines) else { return 0 }
+            let w = w
+            let (main, old) = if what == "level" { (w.resource("level.dat"), w.resource("level.dat_old")) } else {
+                let p = PlayerFiles.open(w)
+                (path_join(p.folder, "${ONE.to_string()}.dat"), path_join(p.folder, "${ONE.to_string()}.dat_old"))
+            }
+            for n in 1..=before { if !save_mark(w, what, n) { wrong.push("save $n failed on a good disk") } }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: e, space: 1 << 40, meta_eio_at: m })
+            let ok = save_mark(w, what, before + 1)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 40 })
+            if !ok { met += 1 }
+            let (a, b) = (mark_of(main), mark_of(old))
+            let whole = a >= before || b >= before
+            if !whole || ok && a != before + 1 { wrong.push("$what after $before saves, write $e, question $m: said $ok, file $a, copy $b") }
+            // And the next one works, whatever was left.
+            if !save_mark(w, what, before + 2) || mark_of(main) != before + 2 { wrong.push("$what after $before saves, write $e, question $m: the next save failed, file ${mark_of(main)}") }
+            w.close()
+        }
+    }
+    met
+}
+
+fn replace_faults(what: str) -> bool {
+    let wrong: Vec<str> = []
+    let met: u64 = 0
+    provide { std.sim.SimDisk(), std.sys.SimFs } { for before in 1..3i32 { met += faults_between(what, before, mut wrong) } }
+    dbg("replace $what: $met saves refused, ${wrong.len()} wrong")
+    for i in 0..std.num.min(wrong.len(), 14) { dbg("  ${wrong[i]}") }
+    wrong.is_empty() && met > 5
+}
+
+test "level.dat stays whole whatever the disk refuses" { assert replace_faults("level") }
+test "a player's file stays whole whatever the disk refuses" { assert replace_faults("player") }
+
+// What else puts a file in another's place: `put` writes `n`, `now` gives what is there, 0 for nothing and -1 for something broken.
+priv enum Way { Plain, NoLinks, Fallback, BrokenMain, SavedData, OtherFile, Many, External }
+
+fn sixty_of(n: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..60 { b.push_byte(n.to_u8()) }
+    b.into_vec()
+}
+
+fn sixty_at(path: str) -> i32 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0 }
+    if bytes.len() != 60 { return -1 }
+    for b in bytes { if b != bytes[0] { return -1 } }
+    bytes[0].to_i32()
+}
+
+fn put_way(w: WorldFolder, way: Way, n: i32) -> bool needs { std.sys.Fs } {
+    let lines: Vec<LogLine> = Vec.new()
+    let f = "/u/w/f.dat"
+    match way {
+        .Plain | .NoLinks => {
+            let temp = temp_path("$f-", ".tmp")
+            if (try write_new_synced(temp, sixty_of(n).view_of())) is .Err(_) { return false }
+            replace_keeping(f, temp, "/u/w/f.dat_old", false, true, way is .Plain, mut lines)
+        },
+        // The broken file goes aside and the copy into its place.
+        .Fallback => safe_replace(f, "/u/w/f.dat_old", "/u/w/f.dat_corrupted", true, mut lines),
+        .BrokenMain => put_way(w, .Plain, n),
+        .SavedData => {
+            let id = SavedId.parse("minecraft:raids") ?? return false
+            let cut = false
+            SavedFiles.world(w).save_or(id, .Compound(mark(n)), mut cut) is .Ok("")
+        },
+        .OtherFile => (try replace_file("/u/w/other.json", sixty_of(n).view_of())) is .Ok(_),
+        .Many => replace_files([NewFile { path: "/u/w/a.json", bytes: sixty_of(n) }, NewFile { path: "/u/w/b.json", bytes: sixty_of(n) }]) == [true, true],
+        .External => {
+            let store = RegionStore.open("/u/w/region", .Stored, true)
+            let ok = (try store.write(0, 1, marked(n.to_u8(), 1200000).view_of(), 1, mut lines)) is .Ok(_)
+            let _ = try store.close()
+            ok
+        },
+    }
+}
+
+/// The names whose newest whole content counts.
+fn now_at(w: WorldFolder, way: Way) -> Vec<i32> needs { std.sys.Fs } {
+    match way {
+        .Plain | .NoLinks | .Fallback | .BrokenMain => [std.num.max(sixty_at("/u/w/f.dat"), sixty_at("/u/w/f.dat_old"))],
+        .SavedData => {
+            let id = SavedId.parse("minecraft:raids") ?? return [0]
+            let .Ok(path) = SavedFiles.world(w).file(id) else { return [0] }
+            [saved_mark(path)]
+        },
+        .OtherFile => [sixty_at("/u/w/other.json")],
+        .Many => [sixty_at("/u/w/a.json"), sixty_at("/u/w/b.json")],
+        .External => {
+            let lines: Vec<LogLine> = Vec.new()
+            let store = RegionStore.open("/u/w/region", .Stored, true)
+            let got: Option<Vec<u8>> = store.read(0, 1, mut lines) catch { ChunkError { .. } => .None }
+            let _ = try store.close()
+            let n: i32 = 0
+            if got is .Some(b) { n = -1; for k in 1..5i32 { let want = marked(k.to_u8(), 1200000); if b == want { n = k } } }
+            [n]
+        },
+    }
+}
+
+fn saved_mark(path: str) -> i32 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 0 }
+    match read_gzipped(bytes.view_of(), LEVEL_QUOTA) { .Ok(c) => match c.get_compound("data") { .Some(d) => d.get_int("Mark") ?? -1, .None => -1 }, .Err(_) => -1 }
+}
+
+/// Every pair of one refused write and one unanswered question.
+fn way_faults(way: Way, name: str, writes: u64, questions: u64) -> bool needs { std.sys.Fs, std.sim.Disk } {
+    let wrong: Vec<str> = []
+    let met: u64 = 0
+    for e in 0..writes {
+        for m in 0..questions {
+            if e == 0 && m == 0 { continue }
+            sim_disk(.Reset)
+            let lines: Vec<LogLine> = Vec.new()
+            std.sys.Fs.make_dir_all("/u") catch { std.sys.IoError { .. } => return false }
+            let .Ok(w) = WorldFolder.open("/u", "w", mut lines) else { return false }
+            let ready = if way is .Fallback | .BrokenMain {
+                // The file broken, its copy whole.
+                (try std.sys.Fs.write("/u/w/f.dat", [1u8, 2u8])) is .Ok(_) && (try std.sys.Fs.write("/u/w/f.dat_old", sixty_of(1))) is .Ok(_)
+            } else { put_way(w, way, 1) }
+            if !ready { wrong.push("not ready") }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: e, space: 1 << 40, meta_eio_at: m })
+            let ok = put_way(w, way, 2)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 40 })
+            if !ok { met += 1 }
+            let least = if ok && !(way is .Fallback) { 2 } else { 1 }
+            for got in now_at(w, way) { if got < least { wrong.push("write $e, question $m: said $ok, there is $got") } }
+            if way is .Fallback { w.close(); continue }
+            let again = put_way(w, way, 3)
+            for got in now_at(w, way) { if !again || got != 3 { wrong.push("write $e, question $m: the next one $again, there is $got") } }
+            w.close()
+        }
+    }
+    dbg("$name: $met refused, ${wrong.len()} wrong")
+    for i in 0..std.num.min(wrong.len(), 8) { dbg("  ${wrong[i]}") }
+    wrong.is_empty() && (met > 3 || way is .Fallback)
+}
+
+fn way_test(way: Way, name: str, writes: u64, questions: u64) -> bool { provide { std.sim.SimDisk(), std.sys.SimFs } { way_faults(way, name, writes, questions) } }
+
+test "a file with a copy stays whole whatever the disk refuses" { assert way_test(.Plain, "with second names", 24, 40) }
+test "a file with a copy stays whole without second names, whatever the disk refuses" { assert way_test(.NoLinks, "without second names", 24, 40) }
+test "a whole copy goes over a broken file whatever the disk refuses" { assert way_test(.Fallback, "copy over a broken file", 24, 40) }
+test "a whole copy stays while a broken file is replaced, whatever the disk refuses" { assert way_test(.BrokenMain, "over a broken file", 24, 40) }
+test "saved data stays whole whatever the disk refuses" { assert way_test(.SavedData, "saved data", 16, 30) }
+test "other files stay whole whatever the disk refuses" { assert way_test(.OtherFile, "one file", 16, 30) }
+test "many files stay whole whatever the disk refuses" { assert way_test(.Many, "many files", 24, 30) }
+test "an oversized chunk stays whole whatever the disk refuses" { assert way_test(.External, "oversized chunk", 24, 4) }
+
+test "a renaming refused for good leaves every whole file where it was" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let (f, old) = ("/w/f.dat", "/w/f.dat_old")
+        let lines: Vec<LogLine> = Vec.new()
+        for links in [true, false] {
+            // The new file is gone, so no try can work.
+            std.sys.Fs.write(f, sixty_of(2))?
+            std.sys.Fs.write(old, sixty_of(1))?
+            assert !replace_keeping(f, "/w/nowhere", old, false, true, links, mut lines)
+            assert sixty_at(f) == 2
+            assert !links || sixty_at(old) == 1
+            // The file broken, only the copy whole.
+            if links {
+                std.sys.Fs.write(f, [1u8, 2u8])?
+                assert !replace_keeping(f, "/w/nowhere", old, false, true, true, mut lines)
+                assert sixty_at(f) == -1 && sixty_at(old) == 1
+            }
+            // A folder with something in it in the file's place, or in the copy's.
+            let _ = try std.sys.Fs.remove(f)
+            std.sys.Fs.write(old, sixty_of(1))?
+            std.sys.Fs.make_dir_all("$f/inside")?
+            let _ = replace_keeping(f, "/w/nowhere", old, false, true, links, mut lines)
+            assert sixty_at(old) == 1
+            if fs_is_dir(f) { std.sys.Fs.remove_tree(f)? }
+            let _ = try std.sys.Fs.remove(f)
+            let _ = try std.sys.Fs.remove(old)
+            std.sys.Fs.write(f, sixty_of(2))?
+            std.sys.Fs.make_dir_all("$old/inside")?
+            assert !replace_keeping(f, "/w/nowhere", old, false, true, links, mut lines)
+            assert sixty_at(f) == 2 && fs_is_dir("$old/inside")
+            std.sys.Fs.remove_tree(old)?
+        }
+        // No second name is left behind, and one a kill leaves is swept.
+        for e in std.sys.Fs.list("/w")? { assert !e.name.ends_with(".tmp") }
+        std.sys.Fs.write("/w/level.dat-12.tmp", sixty_of(1))?
+        std.sys.Fs.make_dir_all("/w/sub")?
+        std.sys.Fs.write("/w/sub/x.dat-12.tmp", sixty_of(1))?
+        assert sweep_temps_here("/w") == 1 && sixty_at("/w/f.dat") == 2 && sixty_at("/w/sub/x.dat-12.tmp") == 1
+    }
+}

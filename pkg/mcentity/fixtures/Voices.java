@@ -123,7 +123,7 @@ public final class Voices {
                 m.getEntityData().set((EntityDataAccessor) field(m, s.field()), s.value());
                 Object set = ask(m, "getSoundSet");
                 StringBuilder b = new StringBuilder(kind + "\t" + baby + "\t" + s.number());
-                for (String n : kind.equals("wolf") ? new String[]{"ambientSound", "pantSound", "whineSound", "growlSound"} : new String[]{"strayAmbientSound", "ambientSound", "purreowSound", "purrSound"})
+                for (String n : kind.equals("wolf") ? new String[]{"ambientSound", "pantSound", "whineSound", "growlSound"} : new String[]{"strayAmbientSound", "ambientSound", "purreowSound", "purrSound", "hissSound", "begForFoodSound"})
                     b.append("\t").append(id(((Optional<?>) ask(set, n)).orElse(null)));
                 out.println(b);
             }

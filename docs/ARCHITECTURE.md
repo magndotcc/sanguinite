@@ -22,6 +22,9 @@ They talk only through bounded channels that carry owned values:
   share their neighbours. It takes finished ones in for at most 4 ms at a time (`CHUNK_TIME`), but always a quarter of those that
   wait. Without that limit they come in bursts and the 99th percentile of the tick rises.
 - A chunk the store has given up as damaged is announced with `Ports.lost`; the next `want` makes it anew.
+- `/locate` typed by a player, at the console or over RCON is searched by a maker, with the generator it has anyway, while the game
+  goes on; the command runs when the answer is there (`bmc/command_looks.blood`). Vanilla's server stands still meanwhile. In
+  functions, command blocks and after an `execute` that picks entities the order of commands matters, so there the tick waits.
 
 ## Rules that keep it fast
 1. A packet for many players is encoded, and compressed, once; the bytes are shared.
@@ -29,6 +32,7 @@ They talk only through bounded channels that carry owned values:
 3. Work is proportional to what changed, never to world size or player count squared.
 4. Uncompressed below the threshold (256). Encryption is the last step, on the net thread, through `mccrypt.AesNative`.
 5. A tick that overruns does not try to catch up forever: like vanilla, it skips ahead and logs it.
+6. With `idle-memory-to-disk` (off by default) `mcrest` puts what is loaded at the start into one stretch of memory, writes it to a file and lets go of it while the server is paused. After a failure the server goes on as if the setting were off.
 
 ## Rules that keep it alive
 1. A Blood trap stops the server for everybody: `mctrap` catches it, writes a crash report, saves the world and stops in

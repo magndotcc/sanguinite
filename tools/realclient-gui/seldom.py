@@ -240,7 +240,8 @@ def riding():
         t.play("tap shift 0.3; wait 0.5")
         t.check(f"{kind}: getting off", t.wait(mark, "riders", 2, lambda f: not me(f)), t.since(mark, "riders")[-2:])
         t.check(f"{kind}: the player stands apart", not t.ask_or_none(f"entity @s[name={t.N}]", f"as @e[type={kind},limit=1] on passengers"))
-    t.con("kill @e[type=!player]", 0.1)
+    t.con("kill @e[type=!player]", 1.5)
+    t.con("kill @e[type=!player]", 0.3)  # what the dead dropped too: a wild horse rears at whoever clicks it with pork in the hand
     t.con(f"clear {t.N}", 0.1)
     t.con("summon horse 12.5 151 5.5 {Temper:100}", 0.4)
     mark = t.poll()

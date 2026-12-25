@@ -38,6 +38,8 @@ Time in which the tool itself holds the server still doesn't count. Who is cut o
 The same seed gives the same plan. The first failure of each kind is played again (`--repeat` times), and then made smaller by itself: fewer starts,
 fewer events, ordinary settings, shorter waits, as long as the same fault still comes in one of the repeats. `failed/` (in
 `~/.cache/bmc-ws/when-out/SLOT/`) has plan, story, server log and crash reports of each, and `seed-N-small.json` is the smallest plan.
+A plan written by hand may stop a start with `"how": "kill"` (kill -9, which is then no fault): the next start shows what the disk had. With `"goes_on": true` the
+next start is played also after a fault, such as an ERROR line; without it the plan ends there, and nothing was looked for.
 `--keep-worlds` adds the world as each stop left it. Put the plan of a repaired fault into `known.json`.
 
 The machine's load isn't drawn, so a rare fault may need more repeats. Never tested here: a server killed in the middle

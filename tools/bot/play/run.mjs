@@ -88,7 +88,8 @@ if (tapes) { fs.rmSync(tapes, { recursive: true, force: true }); fs.mkdirSync(ta
 const again = [], kept = path.join(dir, 'first')
 fs.rmSync(kept, { recursive: true, force: true })
 // What keeps this program itself busy would disturb the others, who count ticks: those play after them, one by one.
-const results = [], order = chosen.map((s, i) => [s, i]), left = order.filter(([s]) => !s.alone), last = order.filter(([s]) => s.alone)
+// The longest begin first, or the last of them would play alone for minutes while the other places stand empty.
+const results = [], order = chosen.map((s, i) => [s, i]), left = order.filter(([s]) => !s.alone).sort(([a], [b]) => (b.limit ?? 60) - (a.limit ?? 60)), last = order.filter(([s]) => s.alone)
 const began = Date.now()
 const work = async left => {
   for (let next; (next = left.shift());) {

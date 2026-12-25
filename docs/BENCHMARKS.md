@@ -607,6 +607,37 @@ First numbers, test-1, three runs of 30 s by turns, candidate 20 (LTO full) and 
   were made before the repair, without the carts' check and with a sorter chest that brought its kinds one after another.
 - The host took 2 to 9 % of the processors' time meanwhile.
 
+After the repair of the hoppers (all 54 sorter filters stay whole), and with an index of who is saved in which chunk (`write_homes` no longer asks every
+entity for every chunk). test-1, by turns, 60 s a run, LTO full, the same source but for the index, about 4,900 entities:
+
+| | without the index | with it |
+|---|---|---|
+| Processor time of the server thread per tick, ms | 55.1 / 62.5 / 52.7 | 53.7 / 58.0 / 49.5 |
+| Time per tick, P50, ms | 54.7 / 63.2 / 52.3 | 54.1 / 58.4 / 48.7 |
+| Time per tick, P95, ms | 67.0 / 80.1 / 64.8 | 65.7 / 74.1 / 60.1 |
+
+- **What the index saves can't be told from this.** It was cheaper in all three rounds (1.4, 4.5 and 3.2 ms), but the same program with the index, measured
+  six times that afternoon, lay between 49.5 and 58.0 ms. The host took 1.5 to 8.5 % of the processors' time, most of it in the second round.
+- The goal selector that copies no goals and the team lookup that is skipped without teams, measured together in the same way: without 55.6 / 55.3 / 53.2,
+  with 57.8 / 50.7 / 52.3 ms. No gain can be shown.
+- One round is left out: one server was stopped by mistake, and in the other run (P50 63.2, P95 81.6) the host took 11.5 %.
+- The repair of the hoppers shows no visible difference against the first numbers above; those were 30 s runs of an older build, so this is no exact comparison.
+
+bmc with the repaired hoppers and the index against Calcite's nightly of 24 December, on **test-3** (a machine of the same kind, so don't compare with the tables above),
+three rounds of 30 s by turns, about 4,600 entities:
+
+| Round | 1 | 2 | 3 |
+|---|---|---|---|
+| Time per tick, P50, ms: bmc / Calcite | 64.8 / 121 | 52.2 / 113 | 49.1 / 100 |
+| Time per tick, P95, ms: bmc / Calcite | 90.8 / 152 | 64.8 / 153 | 58.1 / 128 |
+| Memory (RSS), GB: bmc / Calcite | 1.18 / 1.76 | 1.19 / 1.76 | 1.19 / 1.77 |
+| Players below the minimum: bmc / Calcite | 0 / 14 | 0 / 13 | 0 / 5 |
+| Processor time the host took, %: bmc / Calcite | 21 / 14 | 7 / 12 | 3.4 / 3.6 |
+
+- **All three runs of Calcite are refused**, as in the first comparison: 5 to 14 of its 48 players did less than the minimum, so its numbers stand for less work.
+- Round 3 is the cleanest: the host took little, and as much from both. Round 1 says least.
+- bmc is now at the edge of 20 ticks a second when the host leaves it alone (50 ms), and has nothing to spare.
+
 Where bmc's tick went (build without LTO, test-big, 6,380 samples): entities 37 %, random ticks 15 %, natural spawning 15 %, saving 8 %, chunk tickets
 and loading 8 %, tracking 3 %, packets 3 %.
 
@@ -706,6 +737,16 @@ setting off and on. Three rounds with all three servers side by side: new world 
 | One player, 30 s after the login, resident | 147.7 (146.9-150.3) | 149.0 (148.9-152.1) | 154.4 (152.9-154.9) |
 | 145 s after they left, resident | 80.5 (79.0-80.8) | 81.0 (80.4-81.2) | 53.1 (52.2-54.3) |
 | Login of the first player, ms | 246 (242-335) | 269 (263-276) | 247 (236-279) |
+
+Again with the merged server (state of 13:20 UTC, matching `start.dat`, same machine and way, only off and on, side by side):
+
+| | setting off | setting on |
+|---|---:|---:|
+| Nobody came yet, 145 s after the start, resident | 54.9 (54.5-55.2) | 25.5 (25.2-26.2) |
+| The same, own | 46.8 (46.3-46.9) | 14.7 (14.5-15.1) |
+| One player, 30 s after the login, resident | 144.9 (142.3-145.4) | 150.0 (148.4-152.4) |
+| 145 s after they left, resident | 72.9 (72.6-74.1) | 45.1 (44.5-45.3) |
+| Login of the first player, ms | 270 (233-272) | 287 (270-308) |
 
 Reading everything back took 9 to 14 ms. With the setting off the server has the same threads, open files and signal handlers as
 without the change, and starts as fast: ready after 113 against 110 ms in a new world, 108 against 112 ms in a kept one (medians of

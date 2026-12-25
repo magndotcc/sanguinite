@@ -30,6 +30,9 @@ pub struct ChunkCell {
     pub since_frame: Vec<u32>
     /// The same since the frame a worker is making now.
     pub since_encode: Vec<u32>
+    /// When each of the two is tidied next (`note_change`).
+    frame_full: u64
+    encode_full: u64
     /// As in `Arrived`.
     pub made: bool
     pub built: Built
@@ -53,20 +56,60 @@ pub struct ChunkCell {
     /// For each section the layers that may have such blocks, one bit each: `run_random` need not look into the others.
     /// All of them until `find_layers` has looked, which bit 16 says.
     pub layers: Vec<u32> = []
+    /// The same by cubes, whose places are those of `solid`: a surface fills few of them. All of them until `find_layers` has looked.
+    pub growing: Vec<u64> = []
+    /// For each section its 64 cubes of 4 x 4 x 4 blocks, one bit each, y above z above x: set where every block conducts, so that
+    /// mobs that would appear in the ground need not read it. Right only for the sections `solid_known` names; the others are 0.
+    pub solid: Vec<u64> = []
+    pub solid_known: u64 = 0
+}
+
+/// Sections looked through for `ChunkCell.solid` in one tick, each some 10 microseconds.
+const SOLID_LOOKS: u32 = 32
+
+/// The place of a block's cube in `ChunkCell.solid`, `y` from the bottom of its section.
+@inline(always)
+fn cube_bit(x: i32, y: i32, z: i32) -> u32 { ((y & 12) << 2 | (z & 12) | (x & 15) >> 2).to_u32() }
+
+/// Looks which cubes of section `s` conduct everywhere; whether that took looking at its blocks.
+fn ChunkCell.find_solid(mut c: ChunkCell, s: u64, b: mcspawn.Book) -> bool {
+    c.solid_known |= 1u64 << s.to_u32()
+    let n = if c.chunk.sections[s].blocks.is_single() { 1 } else { c.chunk.sections[s].blocks.palette_len() }
+    if !c.chunk.sections[s].blocks.is_direct() {
+        // Air above, or stone all through.
+        let conducting: u64 = 0
+        for k in 0..n { if b.conducts(c.chunk.sections[s].blocks.palette_entry(k).to_u32()) { conducting += 1 } }
+        if conducting == 0 || conducting == n {
+            c.solid[s] = if conducting == 0 { 0 } else { std.u64.MAX }
+            return false
+        }
+    }
+    let found = std.u64.MAX
+    for at in 0u64..4096 {
+        let bit = cube_bit((at & 15).to_i32(), (at >> 8).to_i32(), (at >> 4 & 15).to_i32())
+        if found >> bit & 1 != 0 && !b.conducts(c.chunk.sections[s].blocks.get(at).to_u32()) { found &= ~(1u64 << bit) }
+    }
+    c.solid[s] = found
+    true
 }
 
 const LAYERS_KNOWN: u32 = 0x1_0000
 /// Sections looked through in one tick, each some 20 microseconds.
-const LAYER_LOOKS: u32 = 6
+const LAYER_LOOKS: u32 = 24
 
 /// Looks which layers of section `s` have blocks or fluids that take random ticks.
 fn ChunkCell.find_layers(mut c: ChunkCell, s: u64, b: mcblock.Blocks) {
     let found = LAYERS_KNOWN
+    let cubes: u64 = 0
     for at in 0u64..4096 {
         let state = c.chunk.sections[s].blocks.get(at).to_u32()
-        if found >> (at >> 8).to_u32() & 1 == 0 && ticks_at_random(b, state) { found |= 1u32 << (at >> 8).to_u32() }
+        if ticks_at_random(b, state) {
+            found |= 1u32 << (at >> 8).to_u32()
+            cubes |= 1u64 << cube_bit((at & 15).to_i32(), (at >> 8).to_i32(), (at >> 4 & 15).to_i32())
+        }
     }
     c.layers[s] = found
+    c.growing[s] = cubes
 }
 
 @inline(always)
@@ -94,6 +137,8 @@ pub struct Cells {
     /// The chunks of `slots` once more, by the low bits of their positions: collisions, light and random ticks ask
     /// tens of thousands of times a tick, mostly for chunks that do not share a place here.
     near: Vec<NearCell>
+    /// Its sides are two to so many, more once half of its places could be taken.
+    bits: u32
 }
 
 @derive(Copy)
@@ -105,30 +150,40 @@ struct NearCell {
 
 const NO_CELL: u32 = 0xffff_ffff
 const NEAR_BITS: u32 = 6
+const NEAR_MOST_BITS: u32 = 9
 
-fn Cells.new() -> Cells { Cells { all: [], slots: mcticket.LongMap.new(1024), near: Vec.filled(1u64 << (2 * NEAR_BITS), NearCell { key: 0, at: NO_CELL }) } }
+fn Cells.new() -> Cells { Cells { all: [], slots: mcticket.LongMap.new(1024), near: Vec.filled(1u64 << (2 * NEAR_BITS), NearCell { key: 0, at: NO_CELL }), bits: NEAR_BITS } }
 
 @inline(always)
-fn near_place(key: i64) -> u64 {
+fn near_place(key: i64, bits: u32) -> u64 {
     let k = key.cast_unsigned()
-    let low = (1u64 << NEAR_BITS) - 1
-    (k & low) | ((k >> 32) & low) << NEAR_BITS
+    let low = (1u64 << bits) - 1
+    (k & low) | ((k >> 32) & low) << bits
 }
 
 /// Says where in `all` a chunk is.
 fn Cells.place(mut c: Cells, key: i64, at: u32) {
     c.slots.insert(key, at)
-    c.near[near_place(key)] = NearCell { key, at }
+    c.near[near_place(key, c.bits)] = NearCell { key, at }
+    if c.slots.len() > c.near.len() / 2 && c.bits < NEAR_MOST_BITS { c.widen() }
+}
+
+/// Gives `near` four times the places.
+fn Cells.widen(mut c: Cells) {
+    c.bits += 1
+    c.near = Vec.filled(1u64 << (2 * c.bits), NearCell { key: 0, at: NO_CELL })
+    for key in c.slots.keys_order() { if c.slots.get_cloned(key) is .Some(at) { c.near[near_place(key, c.bits)] = NearCell { key, at } } }
 }
 
 fn Cells.forget(mut c: Cells, key: i64) {
     let _ = c.slots.remove(key)
-    if c.near[near_place(key)].key == key { c.near[near_place(key)].at = NO_CELL }
+    let i = near_place(key, c.bits)
+    if c.near[i].key == key { c.near[i].at = NO_CELL }
 }
 
 @inline(always)
 pub fn Cells.find(c: Cells, key: i64) -> Option<u64> {
-    let n = c.near[near_place(key)]
+    let n = c.near[near_place(key, c.bits)]
     if n.key == key && n.at != NO_CELL { return .Some(n.at.to_u64()) }
     let .Some(slot) = c.slots.get_cloned(key) else { return .None }
     .Some(slot.to_u64())
@@ -208,6 +263,11 @@ pub struct LiveWorld {
     pub cells: Cells
     /// How many sections `find_layers` may still look through in this tick.
     looks: u32
+    /// The same for `find_solid`, and how many of either a tick may take at most.
+    solid_looks: u32
+    look_budget: u32
+    /// `Nature.book_age` when `ChunkCell.solid` was last known to be right.
+    solid_age: u32
     pub light: mcworld.LightEngine
     facts: BlockFacts
     /// Shapes and what else movement and ray casts ask of states.
@@ -230,7 +290,9 @@ pub struct LiveWorld {
     owed: mcticket.LongMap<Rows>
     pub ticking: bool
     /// Positions written this tick, and what players near them notice.
-    pub touched: Vec<mcblock.Pos>
+    /// Each as chunk, section and place in it, `x << 8 | z << 4 | y`: sorted, those of a section are together.
+    pub touched: Vec<(i64, i32, u32)>
+    touched_full: u64
     pub effects: Vec<Effect>
     /// The player who acts now, who has seen and heard it already; 0 for nobody.
     pub actor: u64
@@ -285,6 +347,9 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
         empty_ticks: 0,
         cells: Cells.new(),
         looks: 0,
+        solid_looks: 0,
+        look_budget: SOLID_LOOKS,
+        solid_age: 0,
         light: mcworld.LightEngine.new(kind.min_y, kind.height, kind.has_skylight, light),
         kind: kind.clone(),
         flat: false,
@@ -304,6 +369,7 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
         owed: mcticket.LongMap.new(16),
         ticking: false,
         touched: [],
+        touched_full: 0,
         effects: [],
         actor: 0,
         hand: mcuse.HandWork.new(),
@@ -385,10 +451,12 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
     let (x, z) = (c.x, c.z)
     w.points.meet(c, w.facts)
     w.cells.place(key, w.cells.all.len().to_u32())
-    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, asked: w.time, idle: false, stale_light: false, stale_since_encode: false, new_biomes: false, new_biomes_since_encode: false, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
+    w.cells.all.push(ChunkCell { key, chunk: c, changed, framed_at: 0, asked: w.time, idle: false, stale_light: false, stale_since_encode: false, new_biomes: false, new_biomes_since_encode: false, frame_full: 0, encode_full: 0, since_frame: [], since_encode: [], made, built, tiles: [], inhabited: rest.inhabited_time, rest, settled })
     if changed { w.plan.changed(key) }
     let at = w.cells.all.len() - 1
     w.cells.all[at].layers = Vec.filled(w.cells.all[at].chunk.section_count(), 0xffff)
+    w.cells.all[at].growing = Vec.filled(w.cells.all[at].chunk.section_count(), std.u64.MAX)
+    w.cells.all[at].solid = Vec.filled(w.cells.all[at].chunk.section_count(), 0)
     for s in 0..w.cells.all[at].chunk.section_count() {
         w.cells.all[at].note_ticks(s)
         w.cells.all[at].note_great(s, w.states)
@@ -401,35 +469,34 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
     if owed is .Some(_) { let _ = w.owed.remove(key) }
     for (dx, dz) in [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)] {
         let .Some(i) = w.cells.find(mcticket.pack_chunk(x + dx, z + dz)) else { continue }
-        // One was made and the other read: whether blocks changed while the other was not there is not known.
-        if made != w.cells.all[i].made { w.borders.push((x, z, dx, dz, Rows.all())) } else if owed is .Some(rows) { w.borders.push((x, z, dx, dz, rows)) }
+        // Whether light changed beside one that was read while it was not there is not known, not after a restart.
+        if !made || !w.cells.all[i].made { w.borders.push((x, z, dx, dz, Rows.all())) } else if owed is .Some(rows) { w.borders.push((x, z, dx, dz, rows)) }
     }
 }
 
 /// Works out again the light on both sides of the border between a chunk and its neighbour in the
-/// direction `dx`, `dz`, in some sections. A chunk comes with the light it has beside untouched neighbours; this is for
-/// where light changed at the border while one of the two was not there.
+/// direction `dx`, `dz`, in some sections, where it does not belong together. A chunk comes with the light it has beside
+/// untouched neighbours; this is for where light changed at the border while one of the two was not there.
 priv fn LiveWorld.join_light(mut w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, rows: Rows) {
     let owing: Vec<(i32, i32, i32)> = []
     w.find_owing(cx, cz, dx, dz, rows, mut owing)
-    for (x, y, z) in owing {
-        w.light.check_block(x, y, z)
-        w.light.check_block(x + dx, y, z + dz)
-    }
+    for (x, y, z) in owing { w.light.check_block(x, y, z) }
 }
 
-/// Where the light on two sides of a border may not fit: the blocks on this side.
+/// The blocks on both sides of a border whose light is not what is around them gives.
 fn LiveWorld.find_owing(w: LiveWorld, cx: i32, cz: i32, dx: i32, dz: i32, rows: Rows, mut owing: Vec<(i32, i32, i32)>) {
     let bottom = (w.kind.min_y >> 4) - 1
     for row in 0..w.kind.height / 16 + 2 {
         if !rows.has(row) { continue }
-        let unsure = w.light.unsure_border(cx, bottom + row, cz, dx, dz)
-        for y in 0i32..16 {
-            let left = unsure[y.to_u64()]
-            while left != 0 {
-                let k = (left.trailing_zeros() / 4).to_i32()
-                owing.push((border_block(cx, dx, k), (bottom + row) * 16 + y, border_block(cz, dz, k)))
-                left &= left - 1
+        let (ours, theirs) = w.light.wrong_border(w.cells, cx, bottom + row, cz, dx, dz)
+        for (wrong, x, z, d, e) in [(ours, cx, cz, dx, dz), (theirs, cx + dx, cz + dz, -dx, -dz)] {
+            for y in 0i32..16 {
+                let left = wrong[y.to_u64()]
+                while left != 0 {
+                    let k = (left.trailing_zeros() / 4).to_i32()
+                    owing.push((border_block(x, d, k), (bottom + row) * 16 + y, border_block(z, e, k)))
+                    left &= left - 1
+                }
             }
         }
     }
@@ -483,17 +550,26 @@ fn LiveWorld.save_of(w: LiveWorld, i: u64) -> mcsave.ChunkSave {
 /// Notes a place that changed since the frame of the chunk at `i` was made. Without a frame there is nothing to correct.
 fn LiveWorld.remember_change(mut w: LiveWorld, i: u64, place: u32) {
     if w.cells.all[i].idle { return }
-    remember_place(mut w.cells.all[i].since_frame, place)
-    remember_place(mut w.cells.all[i].since_encode, place)
+    note_change(mut w.cells.all[i].since_frame, mut w.cells.all[i].frame_full, place)
+    note_change(mut w.cells.all[i].since_encode, mut w.cells.all[i].encode_full, place)
 }
 
-/// Adds a place, once in a while without the repeats, so that a clock running for hours stays small.
-fn remember_place(mut places: Vec<u32>, place: u32) {
-    if places.len() > 0 && places.len() % 4096 == 0 {
-        places.sort()
-        places.dedup()
+/// How many changes are noted before the first look for repeats.
+const TIDY_FROM: u64 = 4096
+
+/// Notes a change in a list whose order and repeats don't matter. Every time it has grown to twice what was left after the last
+/// look, the repeats go: a clock running for hours stays small, and so does a tick in which a few blocks change a million times.
+fn note_change<T: std.Copy + std.Eq + std.Ord>(mut list: Vec<T>, mut full: u64, move what: T) {
+    if list.len() >= std.num.max(full, TIDY_FROM) {
+        list.sort_unstable()
+        list.dedup()
+        full = list.len() * 2
     }
-    places.push(place)
+    list.push(what)
+}
+
+fn LiveWorld.touch(mut w: LiveWorld, p: mcblock.Pos) {
+    note_change(mut w.touched, mut w.touched_full, (mcticket.pack_chunk(p.x >> 4, p.z >> 4), p.y >> 4, ((p.x & 15) << 8 | (p.z & 15) << 4 | (p.y & 15)).to_u32()))
 }
 
 /// `chunk_now` for a frame: what changes from now on is not in it.

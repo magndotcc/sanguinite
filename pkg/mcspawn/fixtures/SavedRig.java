@@ -180,6 +180,20 @@ final class SavedRig {
         record(out, 60);
     }
 
+    /** Mobs as vanilla saved them in the middle of drawn scenes (`TYPE SNBT` a line, from `N` lines of mcentity's recordings). */
+    static Map<EntityType<?>, List<CompoundTag>> given;
+    static void recordDrawn(PrintWriter out) throws Exception {
+        r.setSeed(4242);
+        given = new LinkedHashMap<>();
+        for (String l : java.nio.file.Files.readAllLines(java.nio.file.Path.of(System.getProperty("user.home"), ".cache/bmc-ref/fixtures/mcspawn/drawn_in.txt"))) {
+            int at = l.indexOf(' ');
+            given.computeIfAbsent(BuiltInRegistries.ENTITY_TYPE.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(l.substring(0, at))), x -> new ArrayList<>()).add(TagParser.parseCompoundFully(l.substring(at + 1)));
+        }
+        all = new ArrayList<>(given.keySet());
+        record(out, 0);
+        given = null;
+    }
+
     static void record(PrintWriter out, int each) throws Exception {
         SpawnLevel level = SpawnRig.level;
         // A happy ghast tells those who see it that it stands still: nobody.
@@ -188,13 +202,13 @@ final class SavedRig {
         Reach.put(net.minecraft.server.level.ServerChunkCache.class, "chunkMap", level.getChunkSource(), seen);
         int n = 0, thrown = 0;
         Set<EntityType<?>> silent = new HashSet<>();
-        for (EntityType<?> t : all) for (int k = 0; k < each; k++) {
+        for (EntityType<?> t : all) for (int k = 0; k < (given == null ? each : given.get(t).size()); k++) {
             long seed = r.nextLong();
             level.fresh(seed);
             level.gameTime = r.nextInt(3) == 0 ? 0 : r.nextInt(100000);
-            CompoundTag in = make(k);
+            CompoundTag in = given == null ? make(k) : given.get(t).get(k);
             in.putString("id", BuiltInRegistries.ENTITY_TYPE.getKey(t).toString());
-            if (k > 20 && r.nextInt(3) == 0) {
+            if (given == null && k > 20 && r.nextInt(3) == 0) {
                 CompoundTag rider = make(r.nextInt(3));
                 rider.putString("id", new String[] {"minecraft:pig", "minecraft:zombie", "minecraft:item", "minecraft:unheard_of"}[r.nextInt(4)]);
                 in.put("Passengers", list(rider));

@@ -1,7 +1,7 @@
 """Footsteps, the protected spawn point, half beds, things on the cursor on the way to another level, /locate in every level, and a world
 made with a big data pack (its zip in DIR/packs). For scenes.py (`t` is that module)."""
-import json, os, re, shutil, time
-import explore, f3read, hands, journeys, realms, seldom
+import json, os, random, re, shutil, time
+import explore, f3read, hands, journeys, realms, seldom, wild
 
 t = None
 NETHER, END = "execute in minecraft:the_nether run", "execute in minecraft:the_end run"
@@ -193,11 +193,8 @@ def locate():
     journeys.back()
 
 
-def terralith():
-    """A world made with a big pack: the client joins it, its biomes and structures are there, and a restart keeps them."""
-    pack = f"{t.D}/packs/terralith.zip"
-    if not os.path.exists(pack):
-        raise t.Missing(f"{pack} is not there")
+def anew(prepare, *settings):
+    """Stops everything and starts the server on a new world; `prepare` puts something in it before."""
     t.con("stop", 1)
     for _ in range(80):
         if "server runs as" not in t.rc("status"):
@@ -205,10 +202,17 @@ def terralith():
         time.sleep(0.5)
     t.rc("stop", "client")
     t.rc("fresh")
-    os.makedirs(f"{t.RUN}/world/datapacks")
-    shutil.copy(pack, f"{t.RUN}/world/datapacks/")
+    prepare()
     began = time.time()
-    print(t.rc("server").strip(), f"after {time.time() - began:.1f} s")
+    print(t.rc("server", *settings).strip(), f"after {time.time() - began:.1f} s")
+
+
+def terralith():
+    """A world made with a big pack: the client joins it, its biomes and structures are there, and a restart keeps them."""
+    pack = f"{t.D}/packs/terralith.zip"
+    if not os.path.exists(pack):
+        raise t.Missing(f"{pack} is not there")
+    anew(lambda: (os.makedirs(f"{t.RUN}/world/datapacks"), shutil.copy(pack, f"{t.RUN}/world/datapacks/")))
     t.join()
     t.check("the pack is on", "terralith" in t.con("datapack list enabled", 0.5))
     t.con(f"gamemode spectator {t.N}", 0.1)
@@ -283,44 +287,243 @@ def caves():
     journeys.back()
 
 
+ROCK = '{"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:stone","height":127}],"biome":"minecraft:plains"}'
+
+
 def hollow():
-    """A roofed hollow in the air, whole sections of nothing: a block is set at the edge of what is loaded, the chunk beside it comes back
-    from the disk only then, and must still be dark."""
-    seldom.begin("spectator")
-    cx, cz = 250, 250  # the chunk that stays loaded; the hollow is over the six to the east of it
-    x0, x1, z0, z1, low, high = cx * 16 + 8, (cx + 7) * 16 + 8, (cz - 1) * 16 - 3, (cz + 2) * 16 + 2, 159, 224
-    t.tp((x0 + x1) // 2, 190, cz * 16 + 8, 0, 0, settle=9)
-    for a in range(x0, x1 + 1, 16):  # in parts, a command fills no more than 32768 blocks
-        b = min(a + 15, x1)
-        for box in (f"{a} {low} {z0} {b} {low} {z1}", f"{a} {high} {z0} {b} {high} {z1}", f"{a} {low} {z0} {b} {high} {z0}", f"{a} {low} {z1} {b} {high} {z1}"):
-            t.con(f"fill {box} stone", 0.05)
-    for x in (x0, x1):
-        t.con(f"fill {x} {low} {z0} {x} {high} {z1} stone", 0.05)
-    time.sleep(3)
-    lit_right("hollow: before, as changed here")
-    middle = [(c * 16 + 8, y, cz * 16 + 8) for c in range(cx + 1, cx + 7) for y in (168, 184, 200)]
-    told = lambda: {(x >> 4) - cx: [t.sent(x, y, z).get("sky") for (a, y, z) in middle if a == x] for x in sorted({m[0] for m in middle})}
-    t.tp(100, 200, 100, 0, 0, settle=1)
-    t.con(f"forceload add {cx * 16 + 8} {cz * 16 + 8}", 1)
-    loaded = lambda c: t.ask(f"loaded {c * 16 + 8} 184 {cz * 16 + 8}")
+    """A closed hollow in the rock that was never lit: one block is set at the edge of what is loaded, the chunk beside it comes back from the
+    disk only then, and must still be dark. The dark is not saved, and the ground ends with a section, so the lowest saved light is bright."""
+    anew(lambda: None, "level-type=minecraft:flat", "generate-structures=false", f"generator-settings={ROCK}")
+    t.join()
+    for line in ("gamerule spawn_mobs false", "time set noon", f"gamemode spectator {t.N}"):
+        t.con(line, 0.2)
+    cx, z = 60, 968
+    x0, x1 = (cx + 1) * 16 + 8, (cx + 7) * 16 + 7
+    t.tp((x0 + x1) // 2, 100, z, settle=9)
+    t.told("hollow: the ground is as asked for", f"block {x0} 63 {z} stone")
+    for x in range(x0, x1 + 1, 16):
+        t.con(f"fill {x} -48 960 {x + 15} 31 975 air", 0.1)
+    time.sleep(1)
+    t.told("hollow: it is there", f"block {x1} 0 {z} air")
+    t.con(f"forceload add {cx * 16 + 8} {z}", 0.5)
+    t.tp(-1000, 100, z, settle=1)
+    loaded = lambda c: t.ask(f"loaded {c * 16 + 8} 0 {z}")
     for _ in range(45):
         time.sleep(1)
         if not loaded(cx + 6):
             break
-    last = [c for c in range(cx, cx + 7) if loaded(c)]
-    t.need("hollow: a part of it is loaded, the rest is not", last and max(last) < cx + 6, last)
-    edge = max(last)
-    t.con(f"setblock {edge * 16 + 15} 184 {cz * 16 + 8} stone", 2)  # one only: more of them could set right what the first did
-    t.tp((edge + 1) * 16 + 8, 190, cz * 16 + 8, 90, 0, settle=8)
-    sky = told()
-    t.check("hollow: all of it is dark", all(v == [0, 0, 0] for v in sky.values()), sky)
-    lit_right("hollow: after its neighbour came back")
-    t.play("shot em-hollow")
-    t.tp(100, 200, 100, 0, 0, settle=1)
+    edge = cx
+    while edge < cx + 7 and loaded(edge + 1):
+        edge += 1
+    t.need("hollow: a part of it is loaded, the rest is not", cx < edge < cx + 6, edge - cx)
+    time.sleep(1)
+    t.con(f"setblock {edge * 16 + 15} -8 {z} stone", 1)  # one only: more of them could set right what the first did
+
+    def dark(name):
+        t.tp((edge + 1) * 16 + 8, -8, z, 90, 0, settle=8)
+        cells = {(x, y): t.sent(x, y, z) for x in range((cx + 2) * 16 + 8, x1, 16) for y in (-40, -24, -8, 8, 24)}
+        bad = {k: (v.get("sky"), v.get("block")) for k, v in cells.items() if (v.get("sky"), v.get("block")) != (0, 0)}
+        t.check(f"{name}: all of it is dark", not bad, bad)
+        lit_right(name)
+        t.play("shot em-" + name.replace(" ", "-").replace(":", ""))
+    dark("hollow: after its neighbour came back")
+    t.tp(-1000, 100, z, settle=1)
     t.con("forceload remove all", 0.5)
     t.bounce()
-    t.tp((edge + 1) * 16 + 8, 190, cz * 16 + 8, 90, 0, settle=8)
-    sky = told()
-    t.check("hollow: after a restart all of it is dark", all(v == [0, 0, 0] for v in sky.values()), sky)
-    lit_right("hollow: after a restart")
+    dark("hollow: after a restart")
+
+
+MONSTERS = "zombie skeleton creeper spider witch enderman zombie_villager husk stray drowned bogged parched cave_spider silverfish phantom".split()  # no slimes: those come in flat worlds by day too
+
+
+def flat_noon():
+    """A flat world at noon: no monster appears where a player arrives. At midnight they do."""
+    anew(lambda: None, "level-type=minecraft:flat", "generate-structures=false")
+    for line in ("time set noon", "gamerule advance_time false", "weather clear", "difficulty normal"):
+        t.con(line, 0.2)
+    mark = t.poll()
+    t.join()
+    came = lambda: sorted((f["name"], round(f["x"]), round(f["y"]), round(f["z"])) if "x" in f else (f["name"],) for f in t.since(mark, "add") if f["name"] in MONSTERS)
+    names = " ".join(MONSTERS)
+    known = lambda: [n for n in MONSTERS if t.ask(f"entity @e[type={n}]")]
+    t.con("effect give @a resistance 600 4", 0.05)
+    time.sleep(10)
+    t.check("noon: none where they join", not came() and not known(), (came()[:6], known()))
+    t.play("shot en-flat")
+    for k, (x, z) in enumerate(((1000, 0), (0, 1500), (-2000, -700), (3000, 3000))):
+        mark = t.poll()
+        t.con(f"tp {t.N} {x} -60 {z}", 12)
+        t.check(f"noon: none at new place {k + 1}", not came() and not known(), (came()[:6], known()))
+    mark = t.poll()
+    t.con("time set midnight", 25)
+    t.check("midnight: monsters come", came() or known(), f"none of {names} in 25 s")
+    t.play("shot eo-flat-midnight")
+
+
+def leather():
+    """Leather boots carry the player over powder snow, and any piece of leather keeps the frost off; without they sink in and freeze."""
+    seldom.begin()
+    t.con("fill 6 151 6 14 153 14 powder_snow", 0.1)
+    frost = lambda: int(re.sub(r"\D", "", t.con(f"data get entity {t.N} TicksFrozen", 0.15).partition("entity data:")[2]) or 0)
+    wear = lambda slot, item: t.con(f"item replace entity {t.N} armor.{slot} with {item}", 0.2)
+
+    def over(name):
+        """Walks over the snow for a second: the heights the client was at, and how often the server put it back."""
+        t.tp(10.5, 154.05, 7.5, 0, 0, settle=0.7)
+        mark = t.poll()
+        t.play("down w; wait 1; up w; wait 0.5; shot ep-" + name)
+        return [f["y"] for f in t.since(mark, "at")], len(t.since(mark, "put")), t.last("at")["y"]
+    ys, back, y = over("bare")
+    t.check("barefoot: the player sinks in", y < 153.5, y)
+    wear("feet", "leather_boots")
+    said = len(t.log())
+    ys, back, y = over("boots")
+    time.sleep(5)  # long enough to be thrown out for floating
+    t.check("leather boots: they walk on top", ys and min(ys) > 153.9, (min(ys, default=None), y))
+    t.check("leather boots: the server doesn't put them back", back == 0, back)
+    t.check("leather boots: the server knows that they stand on something", "standing on air" not in t.log()[said:], [x for x in t.log()[said:].splitlines() if "standing on air" in x][:1])
+    t.told("leather boots: the server has them on top too", f"entity @a[name={t.N},x=0,dx=20,y=153.9,dy=3,z=0,dz=20]")
+    wear("feet", "air")
+    for slot, item in (("head", "leather_helmet"), ("chest", "leather_chestplate"), ("legs", "leather_leggings")):
+        wear(slot, item)
+        t.tp(10.5, 151, 10.5, 0, 0, settle=4)
+        t.check(f"{item}: no frost after 4 seconds in the snow", frost() == 0, frost())
+        wear(slot, "air")
+    t.con("effect clear @a", 0.05)
+    tick = lambda: int(re.search(r"(\d+)\D*$", t.con("time query gametime", 0.15).strip())[1])
+    t.tp(2.5, 151, 2.5, 0, 0, settle=5)
+    t.check("out of the snow: the frost goes", frost() == 0, frost())
+    t.tp(10.5, 151, 10.5, 0, 0, settle=0.5)
+    a, begin = frost(), tick()
+    time.sleep(3)
+    b, end = frost(), tick()
+    t.check("without leather: the frost grows by one a tick", abs((b - a) - (end - begin)) <= 6 and b > a, (b - a, end - begin))
+    before = hands.health()
+    time.sleep(9)
+    t.check("without leather: and hurts at last", hands.health() < before and frost() >= 140, (before, hands.health(), frost()))
+    t.play("shot eq-frozen")
+    seldom.end()
+
+
+def mourned():
+    """A tame wolf dies: its owner is told, beside it, and also while they are in the Nether."""
+    seldom.begin()
+    owner = explore.uuid_of_player()
+    t.con("forceload add 10 10", 0.3)
+    for name, how, where in (("Rex", "damage @e[type=wolf,limit=1] 100 minecraft:cactus", None), ("Bello", "damage @e[type=wolf,limit=1] 100 minecraft:cactus", f"{NETHER} tp {t.N} 8.5 101 8.5"), ("Fido", "kill @e[type=wolf]", f"{NETHER} tp {t.N} 8.5 101 8.5")):
+        t.tp(10.5, 151, 5.5, 0, 10)
+        t.con(f"summon wolf 10.5 151 10.5 {{Owner:[I; {owner}],Sitting:1b,PersistenceRequired:1b,CustomName:'{name}'}}", 0.4)
+        if where:
+            for line in ("forceload add 8 8", "fill 6 100 6 10 100 10 stone", "fill 6 101 6 10 103 10 air"):
+                t.con(f"{NETHER} {line}", 1)
+            t.con(where, 4)
+            t.told(f"{name}: the owner is in the Nether", f"entity @a[name={t.N},distance=..50]", "in minecraft:the_nether positioned 8 101 8")
+        t.told(f"{name}: the wolf is alive", "entity @e[type=wolf,distance=..9]", "in minecraft:overworld positioned 10 151 10")
+        mark = t.poll()
+        said = t.con(f"execute in minecraft:overworld positioned 10 151 10 run {how}", 1)
+        told = [x for x in realms.chats(mark) if name in str(x) and "death" in str(x) or name in str(x) and "died" in str(x) or name in str(x) and "pricked" in str(x)]
+        t.check(f"{name}: its owner is told of its death", len(told) == 1, (realms.chats(mark)[-4:], said.strip()[-120:]))
+        t.play(f"shot er-{name.lower()}")
+        t.con(f"execute in minecraft:overworld run tp {t.N} 10.5 151 5.5", 3)
+    t.con(f"{NETHER} forceload remove all", 0.1)
+    t.con("forceload remove all", 0.1)
+    seldom.end()
+
+
+def old_world():
+    """Worlds of older versions, in DIR/old: a real client joins, sees the village and its people, plays, and finds it again after a restart."""
+    olds = sorted(os.listdir(f"{t.D}/old")) if os.path.isdir(f"{t.D}/old") else []
+    if not olds:
+        raise t.Missing(f"{t.D}/old holds no worlds")
+    for name in olds:
+        anew(lambda: shutil.copytree(f"{t.D}/old/{name}", f"{t.RUN}/world"), "view-distance=6")
+        t.join()
+        for line in (f"gamemode creative {t.N}", "time set noon", "gamerule spawn_mobs false"):
+            t.con(line, 0.2)
+        people = [f"entity @e[type=villager,tag=v{i}]" for i in range(3)]
+        goods = {}
+        for when in ("", " again"):
+            t.tp(12, 72, -6, 0, 30, settle=5)
+            t.check(f"{name}{when}: the piston's gold block is there", t.ask("block 2 66 7 gold_block"))
+            t.check(f"{name}{when}: three villagers live", all(t.ask(p) for p in people), [t.ask(p) for p in people])
+            t.check(f"{name}{when}: and the client sees them", len(wild.mobs(["villager"])) >= 3, len(wild.mobs(["villager"])))
+            trades = [t.con(f"data get entity @e[type=villager,tag=v{i},limit=1] Offers", 0.15).partition("entity data:")[2].strip() for i in range(3)]
+            t.check(f"{name}{when}: with trades" + (", the same" if goods else ""), all("bread" in x for x in trades) and goods.get("trades", trades) == trades, [x[:90] for x in trades])
+            goods["trades"] = trades
+            lit_right(f"{name}{when}", 20)
+            t.play(f"shot es-{name}{when.strip()}")
+            if not when:
+                t.con("setblock 12 80 -4 chest", 0.1)
+                t.con("item replace block 12 80 -4 container.3 with emerald 9", 0.1)
+                t.give("diamond", 5)
+                t.bounce()
+        t.told(f"{name}: the chest set there is kept", "items block 12 80 -4 container.3 emerald[count=9]")
+        t.check(f"{name}: and the player's things", t.server_has("diamond") == 5, t.server_has("diamond"))
+        t.check(f"{name}: no fault in the server's log", not re.search(r"panick|trap:|cannot be|Failed to|ERROR", t.log()), [x for x in t.log().splitlines() if re.search(r"panick|trap:|cannot be|Failed to|ERROR", x)][:3])
+
+
+def many_ways():
+    """The player hops to and fro, so that chunks go and come again and again, while blocks change at the borders of what is loaded; now and
+    then all light the client gets is judged."""
+    seldom.begin("spectator")
+    random.seed(5)
+    x0, z0 = 5000, 5000
+    t.tp(x0, 110, z0, settle=8)
+    done = 0
+    for k in range(24):
+        at = x0 + random.choice((-260, -180, -120, 120, 180, 260)) if k % 2 == 0 else x0
+        t.tp(at, 110, z0 + random.choice((-40, 0, 40)), -90, 20, settle=0.6)
+        for _ in range(14):
+            cx, cz = (x0 >> 4) + random.randint(-11, 11), (z0 >> 4) + random.randint(-4, 4)
+            x, z = cx * 16 + random.choice((0, 15, 0, 15, 7)), cz * 16 + random.choice((0, 15, 8))
+            low = random.randint(-40, 60)
+            high = low + random.choice((0, 3, 12, 60))
+            said = t.con(f"fill {x} {low} {z} {x + random.choice((0, 1))} {high} {z} {random.choice(('air', 'air', 'stone', 'glass', 'glowstone'))}", 0.03)
+            done += "uccessfully" in said
+        time.sleep(random.choice((0.5, 2, 4)))
+        if k % 6 == 5:
+            t.tp(-3000, 110, z0, settle=6)  # all of it goes, and is sent anew
+            t.tp(x0, 110, z0, 0, 30, settle=7)
+            lit_right(f"after {k + 1} ways")
+    t.check("blocks were changed at the borders", done > 60, done)
+    t.bounce()
+    t.tp(x0, 110, z0, 0, 30, settle=7)
+    lit_right("after a restart")
     journeys.back()
+
+HIGH = {"ambient_light": 0, "coordinate_scale": 1, "has_ceiling": False, "has_skylight": True, "has_ender_dragon_fight": False, "height": 4064, "logical_height": 4064, "min_y": -2032,
+        "infiniburn": "#minecraft:infiniburn_overworld", "monster_spawn_block_light_limit": 0, "monster_spawn_light_level": 7, "attributes": {}, "timelines": "#minecraft:in_overworld", "default_clock": "minecraft:overworld"}
+
+
+def highest():
+    """The highest world a pack may ask for, 254 sections: joining, a night on the ground with monsters, its top and bottom, light, a restart."""
+    anew(lambda: wild.write_pack({"pack.mcmeta": wild.PACK["pack.mcmeta"], "data/minecraft/dimension_type/overworld.json": HIGH}), "view-distance=4")
+    mark = t.poll()
+    t.join()
+    for line in ("difficulty normal", "gamerule advance_time false", "time set midnight", f"effect give {t.N} resistance 600 4"):
+        t.con(line, 0.2)
+    time.sleep(20)  # animals and monsters are looked for all the time now
+    alive = lambda: "highest-lives" in t.con("say highest-lives", 1)
+    t.check("highest: the server lives after a night with monsters", alive() and not t.since(mark, "left"), t.log()[-300:])
+    mobs = [f["name"] for f in t.since(mark, "add") if f["name"] in MONSTERS]
+    t.check("highest: monsters came", mobs, "none in 20 s")
+    t.play("shot et-night")
+    t.con(f"gamemode creative {t.N}", 0.1)
+    t.con("time set noon", 0.1)
+    t.con(f"tp {t.N} 8.5 2020 8.5", 3)
+    t.con("fill 4 2015 4 12 2015 12 stone", 0.1)
+    t.tp(8.5, 2016, 8.5, 0, 40, settle=2)
+    t.con("setblock 8 2031 8 gold_block", 0.1)
+    t.con("setblock 8 -2032 8 diamond_block", 0.1)
+    t.told("highest: the uppermost block can be set", "block 8 2031 8 gold_block")
+    t.told("highest: the lowest too", "block 8 -2032 8 diamond_block")
+    p = t.last("at")
+    t.check("highest: the player stands up there", abs(p["y"] - 2016) < 0.1, p)
+    t.play("shot eu-top")
+    t.bounce()
+    t.told("highest: after a restart the uppermost block is there", "block 8 2031 8 gold_block")
+    t.told("highest: the lowest too, after it", "block 8 -2032 8 diamond_block")
+    p = t.last("at")
+    t.check("highest: and the player where they were", abs(p["y"] - 2016) < 0.1, p)
+    lit_right("highest", 20)
+    t.check("highest: no fault in the server's log", not re.search(r"panick|trap", t.log()), t.log()[-200:])

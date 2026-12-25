@@ -230,7 +230,10 @@ export class Player extends Bot {
 
   _hear (name, r, payload) {
     switch (name) {
-      case 'level_chunk_with_light': this.world.set(`${r.i32()},${r.i32()}`, { payload, changed: new Map() }); break
+      case 'level_chunk_with_light': this.world.set(`${r.i32()},${r.i32()}`, { payload, changed: new Map(), lights: [] }); break
+      case 'light_update': this.world.get(`${r.varint()},${r.varint()}`)?.lights.push(payload); break
+      // Whose lead somebody is on, 0 for nobody's.
+      case 'set_entity_link': { const e = this.entities.get(r.i32()); if (e) e.tied = r.i32(); break }
       case 'forget_level_chunk': { const v = r.i64(); this.world.delete(`${Number(BigInt.asIntN(32, v))},${Number(v >> 32n)}`); break }
       case 'block_update': { const p = r.instruction(); this._change(p, r.varint()); break }
       case 'section_blocks_update': {

@@ -11,7 +11,7 @@ tools/playtest --off                    # each without the packets it checks: ev
 ```
 
 It copies server and scenarios to the least busy rented machine that can run the program (`BMC_HOST=NAME` picks one),
-runs them there on ports 28000 to 28099, and takes about a minute. Of servers nothing runs on this machine. It ends with
+runs them there on ports 28000 to 28099, and takes about four minutes; the longest scenarios start first. Of servers nothing runs on this machine. It ends with
 `passed / failed / waiting`; the exit status is 1 when something failed. The details are in `$PLAYTEST_OUT/last.json`
 (`~/.cache/bmc-ws/playtest-out`).
 
@@ -43,9 +43,10 @@ Once a scenario passes, add it to `landed.json`: from then on it fails where it 
 | `stage.mjs` | What scenarios are made of: `floor`, `bring`, `give`, `summon`, `sign`, and the asserts |
 | `player.mjs` | A client with a body: walks, falls, digs, uses menus, and knows blocks, items, entities and health |
 | `server.mjs` | Starts, stops and asks the server; `run` types at its console |
+| `light.mjs` | Judges all light a player holds: no daylight from nowhere, none missing, at chunk borders neither. In a thread of its own |
 | `saved.mjs` | Writes the mobs a scenario's `saved` list names into the world before the server starts |
 | `ids.mjs`, `ids-26.4.1.json` | Names and numbers, from vanilla's reports by `gen-ids.mjs` |
-| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `social`, `maps`, `journeys`, `raids`, `nether`, `trials`, `monument`, `household` (four for an hour of the game), `career`, `fresh` (twelve new worlds side by side on three processors, joined at once or after they stood empty for up to 15 s; plays after all others, since it keeps the bots busy, and is never played a second time when it fails), `long` (ten minutes, only when named or with `--long`) |
+| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `social`, `maps`, `journeys`, `raids`, `nether`, `trials`, `monument`, `household` (four for an hour of the game), `career`, `machines` (an item sorter), `partings` (what the dead still held, a pet's death, a lead through a portal), `cold` (powder snow), `caves` (light after digging, leaving and coming back), `seeking` (`/locate` in all dimensions), `fresh` (twelve new worlds side by side on three processors, joined at once or after they stood empty for up to 15 s; plays after all others, since it keeps the bots busy, and is never played a second time when it fails), `long` (ten minutes, only when named or with `--long`) |
 
 ## Writing one
 

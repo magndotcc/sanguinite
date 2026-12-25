@@ -169,8 +169,44 @@ async function anytime (format) {
   await p.leave(); assert.equal((await s.stop()).code, 0)
 }
 
+/** Block entities that work by themselves until the autosave has run by itself: no save-all, and nobody on the server. */
+async function tiles (format) {
+  let s = await open(`killed-tiles-${format ?? 'vanilla'}`, format)
+  // Each in a chunk of its own, so that nothing else has its chunk saved.
+  const B = {
+    furnace: 'furnace{Items:[{Slot:0b,id:"minecraft:raw_iron",count:1},{Slot:1b,id:"minecraft:oak_planks",count:1}]}',
+    brewing: 'brewing_stand{Items:[{Slot:0b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":"minecraft:water"}},{Slot:3b,id:"minecraft:nether_wart",count:1},{Slot:4b,id:"minecraft:blaze_powder",count:1}]}',
+    campfire: 'campfire{Items:[{Slot:0b,id:"minecraft:beef",count:1}],CookingTimes:[I;0,0,0,0],CookingTotalTimes:[I;100,0,0,0]}',
+    hopper: 'hopper[facing=down]{Items:[{Slot:0b,id:"minecraft:stone",count:3}]}', filled: 'hopper[facing=down]', jukebox: 'jukebox',
+    dropper: 'dropper[facing=up]{Items:[{Slot:0b,id:"minecraft:stone",count:3}]}', crafter: 'crafter[orientation=up_north]{Items:[{Slot:0b,id:"minecraft:oak_log",count:2}]}',
+    command: 'command_block{Command:"time query gametime"}', shelf: 'chiseled_bookshelf', pot: 'decorated_pot'
+  }
+  const names = Object.keys(B), at = n => `${names.indexOf(n) % 4 * 16 + 5} -60 ${Math.floor(names.indexOf(n) / 4) * 16 + 5}`
+  const beside = (n, y = -60) => { const [x, , z] = at(n).split(' ').map(Number); return y === -60 ? `${x + 1} -60 ${z}` : `${x} ${y} ${z}` }
+  const look = async () => { const all = {}; for (const n of names) all[n] = (await s.say(`data get block ${at(n)}`)).replace(/^.*has the following block data: /s, '').trim(); return all }
+  await s.all([['forceload add 0 0 63 47', /./], ['tick freeze', /./], [`setblock ${beside('hopper', -61)} barrel`, /Changed/], ...names.map(n => [`setblock ${at(n)} ${B[n]}`, /Changed/]), ['save-all flush', /Saved/]])
+  const before = await look()
+  // From here on nothing is saved until the autosave.
+  await s.all([['save-off', /./], ['tick unfreeze', /./], ...['dropper', 'crafter', 'command'].map(n => [`setblock ${beside(n)} redstone_block`, /Changed/]),
+    [`item replace block ${at('filled')} container.0 with stone 7`, /Replaced/], [`item replace block ${at('jukebox')} container.0 with music_disc_cat`, /Replaced/],
+    [`item replace block ${at('shelf')} container.2 with book`, /Replaced/], [`item replace block ${at('pot')} container.0 with stick 3`, /Replaced/], ['tick rate 100', /./]])
+  await until_(async () => /minecraft:awkward/.test(await s.say(`data get block ${at('brewing')}`)), 30000, 'the potion')
+  await s.all([['tick freeze', /./], ['save-on', /./]])
+  const after = await look()
+  assert.deepEqual(names.filter(n => before[n] === after[n]), [], 'nothing happened to these')
+  // The autosave comes after 300 seconds of ticks: at one tick a second 300 of them, which then go by quickly.
+  await s.all([['tick rate 1', /./], ['tick rate 100', /./]]); await sleep(5000)
+  s = await again(s, format)
+  await s.say('tick freeze'); const kept = await look()
+  // It ran for some ticks before it was frozen.
+  const still = t => t.replace(/(ticks_since_song_started|TransferCooldown): -?\d+L?/g, '$1')
+  assert.deepEqual(names.filter(n => still(kept[n]) !== still(after[n])).map(n => `${n}: ${after[n]} | ${kept[n]}`), [])
+  assert.match(kept.jukebox, /ticks_since_song_started/, 'the song goes on')
+  assert.equal((await s.stop()).code, 0)
+}
+
 const tests = {}
-for (const format of [undefined, 'compact']) for (const f of [riding, chest, anytime]) tests[f.name + (format ? '_compact' : '')] = () => f(format)
+for (const format of [undefined, 'compact']) for (const f of [riding, chest, anytime, tiles]) tests[f.name + (format ? '_compact' : '')] = () => f(format)
 for (const format of [undefined, 'compact']) tests['riding_later' + (format ? '_compact' : '')] = () => riding(format, true)
 const moves = { taken, put, lifted, thrown, taken_and_left: leaving(taken), put_and_left: leaving(put) }
 for (const format of [undefined, 'compact']) {

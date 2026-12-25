@@ -39,17 +39,26 @@ struct ChunkFolder {
 /// What a half-made chunk had that the generator doesn't hand back.
 struct Kept { opaque: Vec<u8>, inhabited_time: i64 }
 
-/// A dimension's files. Each kind has its own lock, held only while a file is read or written.
+/// Into how many parts a dimension's region files are divided. Each has a lock of its own, held also while the disk is waited
+/// for: so several threads can wait at once, for which the disk needs hardly longer than for one, and chunks can be read
+/// meanwhile.
+const PARTS: u64 = 8
+
+/// The part a chunk's region is in. Regions beside each other are in different ones.
+fn part_of(x: i32, z: i32) -> u64 { ((x >> 5 & 1) | (z >> 5 & 3) << 1).to_u64() }
+
+/// A dimension's files. Each kind has its own locks, one for each part, held only while a file is read or written.
 struct Level {
     spec: LevelSpec
     /// Where bytes that can't be read are kept.
     damaged: str
     saved: mcanvil.SavedFiles
-    chunks: std.sync.Mutex<ChunkFolder>
-    entities: std.sync.Mutex<mcanvil.RegionStore>
-    poi: std.sync.Mutex<mcanvil.RegionStore>
+    chunks: Vec<std.sync.Mutex<ChunkFolder>>
+    entities: Vec<std.sync.Mutex<mcanvil.RegionStore>>
+    poi: Vec<std.sync.Mutex<mcanvil.RegionStore>>
     known: std.sync.Mutex<Known>
     recent: std.sync.Mutex<Recent>
+    fresh: std.sync.Mutex<Upgrades>
     /// Regions with old chunks, by place.
     olds: std.sync.Mutex<std.Map<i64, Option<OldRegion>>>
     kept: std.sync.Mutex<std.Map<i64, Kept>>
@@ -95,6 +104,21 @@ pub struct Store {
     reads: std.sync.Atomic<u64>
 }
 
+fn Store.level(s: Store, i: u64) -> view Level { s.levels[i] }
+
+/// The files a chunk's region is among.
+fn Level.chunks_at(l: Level, x: i32, z: i32) -> view std.sync.Mutex<ChunkFolder> { l.chunks[part_of(x, z)] }
+fn Level.entities_at(l: Level, x: i32, z: i32) -> view std.sync.Mutex<mcanvil.RegionStore> { l.entities[part_of(x, z)] }
+fn Level.poi_at(l: Level, x: i32, z: i32) -> view std.sync.Mutex<mcanvil.RegionStore> { l.poi[part_of(x, z)] }
+
+/// The files of one part, which keeps its share of them open.
+fn part_store(folder: str, damaged: str, options: StoreOptions) -> mcanvil.RegionStore {
+    let r = mcanvil.RegionStore.open(folder, options.compression, options.sync)
+    r.damaged = damaged.clone()
+    r.most_open = mcanvil.OPEN_REGIONS / PARTS
+    r
+}
+
 /// Opens the files of `levels` in a world's folder, which `open_world` gave. Fails if a
 /// dimension's name leads out of the folder.
 pub fn Store.new(move folder: mcanvil.WorldFolder, move names: Names, options: StoreOptions, specs: Vec<LevelSpec>, key: std.crypto.SipKey) -> Result<Store, str> needs { std.sys.Fs } {
@@ -105,23 +129,28 @@ pub fn Store.new(move folder: mcanvil.WorldFolder, move names: Names, options: S
         let home = folders[i].clone()
         let damaged = mcanvil.path_join(home, "damaged")
         let regions = mcanvil.path_join(home, "region")
-        let vanilla = mcanvil.RegionStore.open(regions, options.compression, options.sync)
-        vanilla.damaged = damaged.clone()
-        let chunks = ChunkFolder { vanilla, compact: CompactFolder { folder: regions, sync: options.sync, open: [], count: 0, unsynced: [], made: .None } }
-        let entities = mcanvil.RegionStore.open(mcanvil.path_join(home, "entities"), options.compression, options.sync)
-        entities.damaged = mcanvil.path_join(damaged, "entities")
-        let poi = mcanvil.RegionStore.open(mcanvil.path_join(home, "poi"), options.compression, options.sync)
-        poi.damaged = mcanvil.path_join(damaged, "poi")
+        let chunks: Vec<std.sync.Mutex<ChunkFolder>> = Vec.new_linear()
+        let entities: Vec<std.sync.Mutex<mcanvil.RegionStore>> = Vec.new_linear()
+        let poi: Vec<std.sync.Mutex<mcanvil.RegionStore>> = Vec.new_linear()
+        for _ in 0..PARTS {
+            chunks.push_linear(std.sync.Mutex.new(ChunkFolder {
+                vanilla: part_store(regions, damaged, options),
+                compact: CompactFolder { folder: regions.clone(), sync: options.sync, open: [], count: 0, unsynced: [], made: .None },
+            }))
+            entities.push_linear(std.sync.Mutex.new(part_store(mcanvil.path_join(home, "entities"), mcanvil.path_join(damaged, "entities"), options)))
+            poi.push_linear(std.sync.Mutex.new(part_store(mcanvil.path_join(home, "poi"), mcanvil.path_join(damaged, "poi"), options)))
+        }
         levels.push_linear(Level {
             spec: specs[i].clone(),
             damaged,
             saved: mcanvil.SavedFiles.at(mcanvil.path_join(home, "data")),
-            chunks: std.sync.Mutex.new(move chunks),
-            entities: std.sync.Mutex.new(move entities),
-            poi: std.sync.Mutex.new(move poi),
+            chunks,
+            entities,
+            poi,
             known: std.sync.Mutex.new(Known.new()),
             olds: std.sync.Mutex.new(std.Map.new()),
             recent: std.sync.Mutex.new(Recent { next: 0, list: [] }),
+            fresh: std.sync.Mutex.new(Upgrades.new()),
             kept: std.sync.Mutex.new(std.Map.new()),
         })
     }
@@ -325,7 +354,10 @@ pub fn Store.put_level(s: Store, level: mcanvil.LevelData, now: i64) {
 
 /// Frees chunks that were read for a load that didn't come, and names kept for writing. To be called now and then, every half minute or so.
 pub fn Store.let_go(s: Store) {
-    for i in 0..s.levels.len_linear() { s.levels[i].recent.with({ mut r => r.let_go() }) }
+    for i in 0..s.levels.len_linear() {
+        s.levels[i].recent.with({ mut r => r.let_go() })
+        s.levels[i].fresh.with({ mut f => f.let_go() })
+    }
     let _ = s.spare_names.with({ mut all => std.mem.take(mut all) })
 }
 
@@ -370,14 +402,18 @@ const LET_READ_NS: u64 = 500_000_000
 /// Whether something was written or can be. Those that failed are tried again when `now`, in nanoseconds, is their time.
 fn Store.write(s: Store, mut w: Worker, now: u64, most: u64, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let batch: Vec<Taken> = Vec.new_linear()
-    let group: Vec<u32> = []
+    let groups: Vec<Vec<u32>> = []
     s.queue.with({ mut q =>
         if q.next(now, false) is .Some(slot) {
             let key = q.slots[slot.to_u64()].key
-            let all = q.with_group(slot)
-            if all.len() > 1 { group = all.clone() }
-            for one in all { if move q.take_slot(one) is .Some(t) { batch.push_linear(move t) } }
-            if all.len() == 1 && key.kind is .Chunk | .Entities | .Poi | .Player | .Stats | .Advancements {
+            let taken = q.with_groups(slot, most)
+            let by: Vec<((u8, u8, i64, i64), u32)> = []
+            for all in taken { for one in all { by.push((q.slots[one.to_u64()].key.place(), one)) } }
+            by.sort()
+            for (_, one) in by { if move q.take_slot(one) is .Some(t) { batch.push_linear(move t) } }
+            let single = by.len() == 1
+            if !single { groups = taken }
+            if single && key.kind is .Chunk | .Entities | .Poi | .Player | .Stats | .Advancements {
                 if most > MOST_AT_ONCE { q.take_region(key, most, mut batch) }
                 while batch.len_linear() < most && most <= MOST_AT_ONCE {
                     let .Some(more) = q.take_near(key) else { break }
@@ -393,15 +429,19 @@ fn Store.write(s: Store, mut w: Worker, now: u64, most: u64, mut lines: Vec<mcan
     }
     let _ = s.busy.fetch_add(n, .AcqRel)
     let before = lines.len()
-    let written = s.write_batch(mut w, batch.view_linear(), !group.is_empty(), mut lines)
+    let written = s.write_batch(mut w, batch.view_linear(), groups.len(), mut lines)
     let end = std.sys.Clock.now()
     let failed: u64 = 0
     let i: u64 = 0
+    let left: Vec<u32> = []
     batch.drain_with({ move t =>
         let Taken { at, key: _, held } = move t
         let ok = written[i]
         i += 1
-        if !ok { failed += 1 }
+        if !ok {
+            failed += 1
+            left.push(at)
+        }
         let old = s.queue.with({ mut q =>
             let old = q.done(at, ok, end)
             s.count.store(q.len(), .Release)
@@ -410,7 +450,16 @@ fn Store.write(s: Store, mut w: Worker, now: u64, most: u64, mut lines: Vec<mcan
         drop_held(move old)
         std.sync.Shared.release(move held)
     })
-    if failed == n && !group.is_empty() { s.queue.with({ mut q => q.still_together(group) }) }
+    if failed > 0 && !groups.is_empty() {
+        s.queue.with({ mut q =>
+            for g in groups {
+                let rest: Vec<u32> = []
+                for one in g { if left.contains(one) { rest.push(one) } }
+                // Of several groups some may be written: what is left of one stays together.
+                if rest.len() > 1 && (rest.len() == g.len() || groups.len() > 1) { q.still_together(rest) }
+            }
+        })
+    }
     let _ = s.busy.fetch_sub(n, .AcqRel)
     if failed > 0 {
         s.trouble.store(true, .Release)

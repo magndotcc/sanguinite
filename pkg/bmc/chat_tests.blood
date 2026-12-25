@@ -156,3 +156,102 @@ test "keys are read from the documents authlib reads" {
     assert certificate_keys(b"{\"playerCertificateKeys\":[]}")?.is_empty()
     assert (try certificate_keys(b"{\"playerCertificateKeys\":[{\"publicKey\":\"AAAA\"}]}")).is_err()
 }
+
+fn talk(text: str) -> mcproto.PlayServerbound {
+    .Chat(mcproto.ServerboundChat { message: text.clone(), time_stamp: 0, salt: 0, signature: .None, last_seen: mcproto.LastSeenUpdate { offset: 0, acknowledged: [0, 0, 0], checksum: 0 } })
+}
+
+/// How many logged lines hold `what`.
+fn Stage.noted(s: Stage, what: str) -> u64 {
+    let n: u64 = 0
+    for l in s.logged { if l.contains(what) { n += 1 } }
+    n
+}
+
+test "who hid chat, or all but the game's own lines, is sent no more than that" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.with_op(w)
+        let two = s.at(2)
+        // What Player2 is shown of: somebody's chat, the console's, a line of the game, one above the hotbar.
+        for (shown, want) in [(mcproto.ChatVisibility.Full, "1 1 1 1"), (mcproto.ChatVisibility.System, "0 0 1 1"), (mcproto.ChatVisibility.Hidden, "0 0 0 1")] {
+            s.g.players[two].info.chat_visibility = shown.clone()
+            s.heard.clear()
+            s.say(w, 1, talk("good morning"))
+            s.step(w)
+            let chat = s.count(2, mcplay.ID_PLAYER_CHAT)
+            std.test.assert_eq("the speaker sees it", s.count(1, mcplay.ID_PLAYER_CHAT), 1)
+            s.heard.clear()
+            let _ = s.g.console_command(w, "say good evening")
+            s.step(w)
+            let console = s.count(2, mcplay.ID_DISGUISED_CHAT)
+            let _ = s.run(w, "tellraw Player2 \"a line\"")
+            let line = s.count(2, mcplay.ID_SYSTEM_CHAT)
+            let _ = s.run(w, "title Player2 actionbar \"above\"")
+            let above = s.count(2, mcplay.ID_SYSTEM_CHAT) + s.count(2, mcplay.ID_SET_ACTION_BAR_TEXT)
+            std.test.assert_eq("shown to Player2", "$chat $console $line $above", want)
+        }
+        // Who hid chat cannot talk either, and is told so in spite of it.
+        s.logged.clear()
+        s.heard.clear()
+        s.say(w, 2, talk("can you hear me"))
+        s.step(w)
+        assert s.told(2).contains("chat.disabled.options")
+        std.test.assert_eq("heard by the other", s.count(1, mcplay.ID_PLAYER_CHAT), 0)
+        std.test.assert_eq("logged", s.noted("can you hear me"), 0)
+    })? }
+}
+
+test "a signature for an argument that the command does not have refuses the command" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.with_op(w)
+        for (name, heard) in [("message", 1u64), ("massage", 0u64)] {
+            s.heard.clear()
+            s.logged.clear()
+            let given = mcproto.ArgumentSignature { name: name.clone(), signature: numbered_signature(1) }
+            s.say(w, 1, .ChatCommandSigned(mcproto.ServerboundChatCommandSigned { command: "msg Player2 hello", time_stamp: 0, salt: 0, argument_signatures: [given], last_seen: mcproto.LastSeenUpdate { offset: 0, acknowledged: [0, 0, 0], checksum: 0 } }))
+            s.step(w)
+            std.test.assert_eq("whispered with $name", s.count(2, mcplay.ID_PLAYER_CHAT), heard)
+            std.test.assert_eq("refused with $name", s.told(1).contains("chat.disabled.invalid_command_signature"), heard == 0)
+            std.test.assert_eq("noted with $name", s.noted("Failed to update secure chat state for Player1"), 1 - heard)
+        }
+    })? }
+}
+
+test "a signed message that took more than five minutes is sent, but not called secure" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var_non_empty("BMC_FIXTURES") ?? ""
+        if dir.is_empty() {
+            dbg("signed chat skipped: set BMC_FIXTURES, and record it with pkg/bmc/testing/ChatTrace.java")
+            return
+        }
+        // The first key of the trace and the first message signed with it.
+        let key: Vec<str> = []
+        let first: Vec<str> = []
+        for line in std.sys.Fs.read_text("${dir}/bmc/chat.tsv")?.lines() {
+            if key.is_empty() && line.starts_with("chain\t") { key = line.split("\t") } else if first.is_empty() && !key.is_empty() && line.starts_with("message\t") { first = line.split("\t") }
+        }
+        let services: Vec<mccrypt.RsaPublicKey> = []
+        if mccrypt.RsaPublicKey.from_der(std.enc.hex_decode_vec(key[1])?) is .Some(k) { services.push(k) }
+        let sender = hex_id(key[2])?
+        let session = mcproto.ChatSession { session_id: hex_id(key[3])?, expires_at: std.num.parse_i64(key[4])?, key: std.enc.hex_decode_vec(key[5])?, key_signature: std.enc.hex_decode_vec(key[6])? }
+        let sent_at = std.num.parse_i64(first[3])?
+        let given = ChatMessage { sender, index: 0, signature: std.enc.hex_decode_vec(first[1])?, content: std.bytes.to_str(std.enc.hex_decode_vec(first[2])?)?, time_ms: sent_at, salt: std.num.parse_i64(first[4])?, seen: signature_list(first[5])? }
+        on_stage(.Survival, { mut s, w =>
+            s.with_op(w)
+            let one = s.at(1)
+            for (late, expired) in [(300_000i64, 0u64), (300_001i64, 1u64)] {
+                s.g.players[one].chat.chain = checked_chain(services, sender, session)
+                assert s.g.players[one].chat.chain is .Some(_)
+                s.g.wall_ms = sent_at + late
+                s.logged.clear()
+                s.heard.clear()
+                let m = s.g.unpack_message(w, one, given) catch { ChatRefused { key } => { std.test.assert_eq("refused", key, ""); return } }
+                s.g.broadcast_chat(w, m, ChatFrom { kind: CHAT_TYPE_CHAT, name: s.g.players[one].name_nbt.clone() }, "Player1")
+                s.step(w)
+                std.test.assert_eq("warned $late ms later", s.noted("Received expired chat"), expired)
+                std.test.assert_eq("called not secure $late ms later", s.noted("[Not Secure]"), expired)
+                std.test.assert_eq("sent $late ms later", s.count(2, mcplay.ID_PLAYER_CHAT), 1)
+            }
+        })?
+    }
+}

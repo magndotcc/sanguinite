@@ -191,6 +191,7 @@ def creaking():
     f = t.wait(mark, "add", 25, name="creaking")
     if t.check("a creaking comes", f, "none within 25 s"):
         t.con("gamerule spawn_monsters false", 0.05)
+        t.con("tp @e[type=creaking] 10.5 151 14.5", 0.05)  # looks count from less than 12 blocks away only
         time.sleep(1)
         t.play(f"con execute as {t.N} at @s facing entity @e[type=creaking,limit=1] eyes run tp @s ~ ~ ~ ~ ~; wait 0.5; shot k9-creaking")
         a = next(iter(wild.mobs(["creaking"])), None)

@@ -40,6 +40,8 @@ final class Matrix {
     /** What `Boards` does before a click, and what it adds to the answer. */
     static java.util.function.Consumer<ServerPlayer> first;
     static java.util.function.Supplier<String> also;
+    /** What `Breaks` does instead of the click. */
+    static java.util.function.Consumer<ServerPlayer> act;
 
     static int item(String s) {
         Integer n = items.get(s);
@@ -106,7 +108,7 @@ final class Matrix {
         level.events.setLength(0);
         UseLevel.felt = new ArrayList<>();
         UseLevel.bolts.clear();
-        for (int t = 0; t < times; t++)
+        if (act != null) act.accept(p); else for (int t = 0; t < times; t++)
         if (b == null) p.connection.handleUseItem(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, 1, 20.0f, 30.0f));
         else p.connection.handleUseItemOn(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, new BlockHitResult(new Vec3(1 + fx, 64.0 + up + fy, 2 + fz), face, at, false), 1));
         StringBuilder s = new StringBuilder();

@@ -6,9 +6,15 @@ dimensions, `/forceload`, `/save-all`, `/save-off`, `/reload`, a stop at any mom
 moments in which the whole server stands still; on one to eight busy processors, with drawn view distances, world types and settings.
 
     tools/bot/when/run.sh [FOLDER] [--seeds 1-100] [--at-once 24] [--repeat 3] [--minutes 30] [--no-shrink]
-    tools/bot/when/run.sh [FOLDER] --plan FILE.json [--repeat 10]     # a plan again
+    tools/bot/when/run.sh [FOLDER] --plan FILE.json [--repeat 10]     # a plan again, or each of a list of them
     tools/bot/when/run.sh [FOLDER] --check                            # can every condition fail?
 
+**Before a candidate is published** both must say `nothing went wrong`; `known.json` has the plans that found faults before:
+
+    tools/bot/when/run.sh FOLDER --plan $PWD/tools/bot/when/known.json --repeat 8 --at-once 16
+    tools/bot/when/run.sh FOLDER --seeds 1-120 --at-once 16 --minutes 30
+
+Give a `timeout` around it at least ten minutes more than `--minutes`, or the summary is lost. Take new seeds each time.
 It runs on test-spot (`BMC_HOST=NAME` for another), never here. Several runs at once need `WHEN_SLOT=2` and so on.
 
 ## What must always hold
@@ -28,6 +34,7 @@ Time in which the tool itself holds the server still doesn't count. Who is cut o
 The same seed gives the same plan. The first failure of each kind is played again (`--repeat` times), and then made smaller by itself: fewer starts,
 fewer events, ordinary settings, shorter waits, as long as the same fault still comes in one of the repeats. `failed/` (in
 `~/.cache/bmc-ws/when-out/SLOT/`) has plan, story, server log and crash reports of each, and `seed-N-small.json` is the smallest plan.
+`--keep-worlds` adds the world as each stop left it. Put the plan of a repaired fault into `known.json`.
 
 The machine's load isn't drawn, so a rare fault may need more repeats. Never tested here: a server killed in the middle
 (`pkg/bmc/testing/killed*.mjs` do that), several worlds formats, and what players build with their hands.

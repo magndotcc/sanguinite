@@ -82,6 +82,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | lightning, pistons that push these entities, the ender dragon, the same among players nothing can harm, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 220, 300 | mcobject | All pass |
 | special spawners: phantoms, patrols, cats, village sieges, wandering traders | 2,100 | mcspawn | All pass |
 | what every type of damage does to an armor stand (the lines of fixtures/mcentity/harm.txt that mcentity leaves to us) | 163 | mcobject | All pass |
+| deaths of 90 kinds of mobs: what falls of what they wore, held and carried, what stays, experience and the random state after it (our own recording, in fixtures/mcentity) | 3,240 | bmc, with mcentity and mcbrain | All pass |
 
 `chunk_nbt` proves little: all 265 inputs carry the old key `Status`, so vanilla's answer is "no chunk" for each.
 `chunk_nbt_current` is the real test. `pkg/mcanvil/tools/chunk_goldens.mjs` records it with the vanilla oracle.

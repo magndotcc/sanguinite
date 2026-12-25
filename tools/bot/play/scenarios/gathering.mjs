@@ -7,10 +7,10 @@ import { isAir, blockName, stateOf } from '../ids.mjs'
 /// block has had its time (`ServerPlayerGameMode.tick` with `hasDelayedDestroy`).
 async function lasts (s, p, at, timeout) {
   await p.lookAt({ x: at.x + 0.5, y: at.y + 0.5, z: at.z + 0.5 })
-  const began = await s.server.tick()
+  const began = p.now // asking the console would add the time its answer takes
   p.startDig(at); await sleep(50); p.endDig(at)
   await p.sees(at, 'air', timeout, `${p.stackOf('wooden_pickaxe') ? 'a tool' : 'a hand'} breaks the block`)
-  return await s.server.tick() - began
+  return p.now - began
 }
 
 /// `ticks` is ceil(1 / progress), progress being speed / hardness / (30 with the right tool, else 100).

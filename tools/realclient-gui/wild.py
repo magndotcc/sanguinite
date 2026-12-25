@@ -261,12 +261,14 @@ def reload():
     t.play(f"click right; wait 0.8; at {x:.0f} 496; click; wait 0.2; at 576 279; click; wait 0.5; shot 43-recipe; tap esc; wait 0.3")
     made = t.wait(mark, "box", 1, at=0, id=t.ITEM["diamond"])
     t.check("its recipe works in the client", made and made["n"] == 3, "nothing in the result slot")
+    t.con("gamerule random_tick_speed 0", 0.05)  # else the grass beside may spread to it first, and that drops dirt
     t.con("setblock 8 150 10 dirt")
     t.con("setblock 8 151 10 air")
     t.tp(8.5, 151, 12.5, 180, 45)
     mark = t.poll()
     t.play("hold left; wait 1.6; release left; wait 0.4")
     t.told("dirt is dug", "block 8 150 10 air")
+    t.con("gamerule random_tick_speed 3", 0.05)
     new = {f["id"] for f in t.since(mark, "add")}
     fell = [m["data"].get("8", {}).get("id") for m in mobs(["item"]) if m["id"] in new]
     t.check("its loot table drops a diamond", fell == [t.ITEM["diamond"]], f"items that fell: {fell}")

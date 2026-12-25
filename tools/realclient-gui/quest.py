@@ -297,8 +297,8 @@ def shown():
         t.play(f"wait 0.75; shot s{5 + k}-{what}-bursts; wait 1.5; shot s{5 + k}-{what}-after")
         print("       ", what, "level events", [f["event"] for f in t.since(mark, "level")], "clouds", len(t.since(mark, "add", name="area_effect_cloud")), flush=True)
         t.con("kill @e[type=!player]", 0.1)
-    t.con('summon firework_rocket 10.5 153 14.5 ' + SHOWN["firework_rocket"][0].replace("LifeTime:200", "LifeTime:6"), 0.05)
     mark = t.poll()
+    t.con('summon firework_rocket 10.5 153 14.5 ' + SHOWN["firework_rocket"][0].replace("LifeTime:200", "LifeTime:6"), 0.05)
     t.play("look 0 -20; wait 0.35; shot s8-star; wait 0.25; shot s9-star-later")
     t.check("the rocket bursts at the client", t.wait(mark, "event", 2, event=17), t.since(mark, "event")[-3:])
 

@@ -2,8 +2,9 @@
 // Every cell is the median of the runs with the lowest and highest in brackets. With a document given, the
 // part between its two "measured" marks is replaced. What bmc loses at comes first.
 import fs from 'fs'
+import { checked } from './valid.mjs'
 
-const rows = process.argv[2].split(',').flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)))
+const rows = process.argv[2].split(',').flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => checked(JSON.parse(l))))
 const machine = rows.find(r => r.what === 'machine'); const servers = [...new Map(rows.filter(r => r.what === 'server').map(r => [r.name, r])).values()]
 const names = [...new Set(servers.map(s => s.name))]; const US = 'bmc'
 const median = v => { const s = [...v].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2 }
@@ -58,7 +59,7 @@ for (const { bots, mode } of loads) {
     [g, 'KB per second per bot, of servers that keep up', 'less', keeps, r => r.kbPerBotSecond],
     [g, 'Packets per second per bot, of servers that keep up', '', keeps, r => r.framesPerBotSecond],
     [g, 'Entities but players at the end', '', is, r => r.mobs],
-    [g, 'Bots thrown out', 'less', is, r => r.failed])
+    [g, 'Bots thrown out', '', is, r => r.failed])
 }
 
 // What holds for the numbers of a table, written above it: a number without its conditions says nothing.
@@ -102,8 +103,9 @@ const slow = loads.flatMap(({ bots, mode }) => names.flatMap(n => {
 }))
 const limits = loads.map(({ bots, mode }) => { const v = rows.filter(r => load(bots, mode)(r) && !r.broke); return [bots, mode, Math.max(...v.map(r => r.botCpuPercent)), Math.max(...v.map(r => r.botLagP99))] })
 const stolen = rows.map(r => r.stolenPercent).filter(x => x !== undefined)
-const broke = rows.filter(r => r.broke || r.unfinished || r.failed)
+const broke = rows.filter(r => r.broke)
 const text = [
+  ...(broke.length ? [`**${broke.length} results are no measurements and are left out of the tables:** ${broke.map(r => `${r.name}, ${r.what}${r.bots ? ` with ${r.bots} players` : ''}, run ${r.run}`).join('; ')}. See "What went wrong".`, ''] : []),
   `All: offline mode, peaceful, compression from 256 bytes, 1,000 places, processors 0 to 3 for the server and 4 to 7 for the bots, ${spawning}. Measured ${machine.time.slice(0, 16).replace('T', ' ')} UTC on ${machine.cpu}, server on 4 processors, ${Math.round(machine.memoryMb / 1024)} GB, Linux ${machine.kernel}; ${Math.max(...rows.map(r => r.run ?? 1))} runs each, ${rows.filter(r => r.what === 'machine').at(-1).options.seconds} s per load.`,
   '', '| Server | Version | Files, MB |', '|---|---|---|',
   ...servers.map(s => `| ${s.name} | ${s.version} (says ${s.says?.name}, protocol ${s.says?.protocol}) | ${s.files.map(([f, b]) => `${f} ${digits(b / MB)}`).join(', ')} |`),
@@ -116,7 +118,7 @@ const text = [
   ...limits.map(([n, m, c, l]) => `| ${n} | ${m} | ${digits(c)} | ${digits(l)} |`),
   ...(stolen.length ? ['', `The host took ${digits(median(stolen))}% (${digits(Math.min(...stolen))}–${digits(Math.max(...stolen))}) of this rented machine's processor time for others while it measured, which moves every time and rate in here.`] : []),
   '', '### What went wrong', '',
-  ...slow, ...(broke.length ? broke.map(r => `- ${r.name}, ${r.what}${r.bots ? ` with ${r.bots} bots${r.mode ? ' ' + r.mode : ''}` : ''}, run ${r.run}: ${(r.broke ?? (r.failed ? `${r.failed} bots failed: ${r.why?.join('; ')}` : `chunks stopped coming or were late: the bot with the fewest had ${r.fewestChunks}`)).replace(/\s+/g, ' ').slice(0, 220)}`) : slow.length ? [] : ['- nothing'])
+  ...slow, ...(broke.length ? broke.map(r => `- ${r.name}, ${r.what}${r.bots ? ` with ${r.bots} bots${r.mode ? ' ' + r.mode : ''}` : ''}, run ${r.run}: ${r.broke.replace(/\s+/g, ' ').slice(0, 220)}`) : slow.length ? [] : ['- nothing'])
 ].join('\n')
 
 console.log(text)
@@ -125,3 +127,4 @@ if (process.argv[3]) {
   if (!doc.includes(a) || !doc.includes(b)) { console.error('the document has no marks for the measured part'); process.exit(1) }
   fs.writeFileSync(process.argv[3], doc.slice(0, doc.indexOf(a) + a.length) + '\n' + text + '\n' + doc.slice(doc.indexOf(b)))
 }
+if (broke.length) { console.error(`\n!!!! ${broke.length} results are NO measurements, see "What went wrong"`); process.exitCode = 2 }

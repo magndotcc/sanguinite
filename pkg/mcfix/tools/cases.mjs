@@ -367,4 +367,79 @@ blockEntities("trial-spawner-merge", 4060, [
 for (const v of [99, 102, 105, 500, 704, 705, 1000, 1343, 1450])
   add("spawn-egg-ids", { type: "player", snbt: `{DataVersion:${v},Inventory:[${["Pig", "minecraft:pig", "pig", "minecraft:Pig", "EntityHorse", "minecraft:horse", "Nothing", "minecraft:nothing", "", "WitherBoss", "minecraft:wither"].map((id, i) => `{Slot:${i}b,Count:1b,id:"minecraft:spawn_egg",tag:{EntityTag:{id:"${id}"}}}`)},{Slot:20b,Count:1b,Damage:90s,id:"minecraft:spawn_egg"},{Slot:21b,Count:1b,Damage:90s,id:"minecraft:spawn_egg",tag:{EntityTag:{}}}]}` });
 
+// Block numbers of any kind of number, as 1.12.2 writes `carried` and `carriedData` as shorts.
+const pos = `Pos:[0d,64d,0d]`;
+for (const n of ["35", "35s", "35b", "35L", "35.7f", "35.7d", "-1b", `"wool"`, `"minecraft:wool"`, "[I;35]"]) {
+  const numbered = [
+    `{id:"minecraft:enderman",${pos},carried:${n},carriedData:4s}`,
+    `{id:"minecraft:arrow",${pos},inTile:${n},inData:4b}`,
+    `{id:"minecraft:spectral_arrow",${pos},inTile:${n},inData:4b}`,
+    `{id:"minecraft:falling_block",${pos},Block:${n},Data:4b}`,
+    `{id:"minecraft:falling_block",${pos},TileID:${n},Data:4s}`,
+    `{id:"minecraft:falling_block",${pos},Tile:${n},Data:4L}`,
+    `{id:"minecraft:minecart",${pos},DisplayTile:${n},DisplayData:4,CustomDisplayTile:1b}`,
+    `{id:"minecraft:snowball",${pos},inTile:${n}}`,
+  ];
+  entities("block-number-kinds", 1343, numbered);
+  add("block-number-kinds-chunk", { type: "chunk", snbt: level({ v: 1343, nbt: `Sections:[],Entities:[${numbered}]` }) });
+  add("block-number-kinds-piston", { type: "chunk", snbt: level({ v: 1343, nbt: `Sections:[],TileEntities:[{id:"minecraft:piston",x:1,y:2,z:3,blockId:${n},blockData:4s}]` }) });
+}
+
+// Block states in entities and block entities that items, spawners and hives hold.
+const held = (v) => {
+  const old = v < 1451;
+  const state = old ? null : v < 5006 ? `{Name:"minecraft:cauldron",Properties:{level:"2"}}` : `{id:"minecraft:cauldron"}`;
+  const states = old
+    ? [`{id:"minecraft:falling_block",Block:"minecraft:wool",Data:4b}`, `{id:"minecraft:enderman",carried:2s,carriedData:0s}`, `{id:"minecraft:minecart",DisplayTile:"minecraft:grass",DisplayData:0}`]
+    : [
+        `{id:"minecraft:falling_block",BlockState:${state},TileEntityData:{id:"minecraft:jigsaw",final_state:"minecraft:grass"}}`,
+        `{id:"minecraft:enderman",carriedBlockState:${state}}`,
+        `{id:"minecraft:arrow",inBlockState:${state}}`,
+        `{id:"minecraft:minecart",DisplayState:${state},Passengers:[{id:"minecraft:enderman",carriedBlockState:${state}}]}`,
+        `{id:"minecraft:tnt",block_state:${state}}`,
+        `{id:"minecraft:block_display",block_state:${state}}`,
+        `{id:"minecraft:area_effect_cloud",Particle:{type:"minecraft:block",block_state:${state}}}`,
+        `{id:"minecraft:nothing",block_state:${state}}`,
+        `{block_state:${state}}`,
+      ];
+  const blocks = old
+    ? [`{id:"minecraft:piston",blockId:2,blockData:0}`]
+    : [`{id:"minecraft:piston",blockState:${state}}`, `{id:"minecraft:jigsaw",final_state:"minecraft:grass"}`, `{blockState:${state}}`];
+  return { states, blocks };
+};
+const inItem = (v, key, id, data) => (v < 3820
+  ? `{id:"minecraft:${id}",Count:1b,tag:{${key === "minecraft:entity_data" ? "EntityTag" : "BlockEntityTag"}:${data},custom:{EntityTag:${data}}}}`
+  : `{id:"minecraft:${id}",count:1,components:{"${key}":${data},"minecraft:custom_data":{"minecraft:entity_data":${data}}}}`);
+for (const v of [1343, 1500, 2586, 2700, 3700, 3820, 4189, 4440, 5005, 5006]) {
+  const { states, blocks } = held(v);
+  const eggs = [...states.map((s) => inItem(v, "minecraft:entity_data", "pig_spawn_egg", s)), ...blocks.map((b) => inItem(v, "minecraft:block_entity_data", "chest", b))];
+  items(`states-in-items-${v}`, v, eggs);
+  add(`states-in-player-items-${v}`, { type: "player", snbt: `{DataVersion:${v},Inventory:[${eggs.map((e, i) => `{Slot:${i}b,${e.slice(1)}`)}]}` });
+  const chest = `{id:"minecraft:chest",x:1,y:2,z:3,Items:[${eggs.map((e, i) => `{Slot:${i}b,${e.slice(1)}`)}]}`;
+  const mob = (s) => (v < 2832 ? s : `{entity:${s}}`);
+  const entry = (s) => (v < 2832 ? `{Entity:${s},Weight:2}` : `{data:{entity:${s}},weight:2}`);
+  const spawners = states.map((s, i) => `SpawnData:${mob(s)},SpawnPotentials:[${entry(states[(i + 1) % states.length])}]`);
+  const tiles = [chest, ...spawners.map((s, i) => `{id:"minecraft:mob_spawner",x:${i},y:3,z:3,${s}}`)];
+  if (v < 2844) add(`states-in-tiles-${v}`, { type: "chunk", snbt: level({ v, nbt: `Sections:[],TileEntities:[${tiles}]` }) });
+  else blockEntities(`states-in-tiles-${v}`, v, tiles);
+  entities(`states-in-spawner-minecarts-${v}`, v, spawners.map((s) => `{id:"minecraft:spawner_minecart",${pos},${s}}`));
+}
+
+// What a spawner's mob holds, in a block, a minecart and an item.
+for (const v of [1343, 1451, 1500, 2586, 2831]) {
+  const sword = v < 1451 ? `{id:"minecraft:iron_sword",Count:1b,Damage:0s}` : `{id:"minecraft:iron_sword",Count:1b,tag:{Damage:0}}`;
+  const zombie = `{id:"minecraft:zombie",HandItems:[${sword},{}],ArmorItems:[{},{},{},${sword}]}`;
+  for (const [name, mob] of [["plain", zombie], ["named", zombie.replace("HandItems", `CustomName:"",HandItems`)], ["ridden", `{id:"minecraft:chicken",Passengers:[${zombie}]}`]]) {
+    const s = `SpawnData:${mob},SpawnPotentials:[{Entity:${mob},Weight:2}]`;
+    entities(`armed-spawner-mobs-${name}-${v}`, v, [
+      `{id:"minecraft:spawner_minecart",${pos},${s}}`,
+      `{id:"minecraft:spawner_minecart",${pos},CustomName:"",${s}}`,
+      `{id:"minecraft:minecart",${pos},Passengers:[{id:"minecraft:spawner_minecart",${s}}]}`,
+      `{id:"minecraft:item",${pos},Item:{id:"minecraft:mob_spawner",Count:1b,tag:{BlockEntityTag:{id:"minecraft:mob_spawner",${s}}}}}`,
+      `{id:"minecraft:item",${pos},Item:{id:"minecraft:pig_spawn_egg",Count:1b,tag:{EntityTag:${mob}}}}`,
+    ]);
+    if (v < 2831) add(`armed-spawner-mobs-block-${name}-${v}`, { type: "chunk", snbt: level({ v, nbt: `Sections:[],TileEntities:[{id:"minecraft:mob_spawner",x:1,y:2,z:3,${s}}]` }) });
+  }
+}
+
 console.log(out.join("\n"));

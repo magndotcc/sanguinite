@@ -47,7 +47,9 @@ pub struct ChunkCell {
     /// Whether its blocks tick (1), or its entities too (2): `ChunkService.simulated` for loops over the cells.
     pub simulated: u8 = 0
     /// The sections with blocks or fluids that take random ticks, one bit each.
-    pub ticks: u64 = 0
+    pub ticks: Rows = Rows.none()
+    /// The sections that may have blocks of `ODD_SHAPES`; one that had some keeps its bit.
+    great: Rows = Rows.none()
     /// For each section the layers that may have such blocks, one bit each: `run_random` need not look into the others.
     /// All of them until `find_layers` has looked, which bit 16 says.
     pub layers: Vec<u32> = []
@@ -72,7 +74,17 @@ fn ticks_at_random(b: mcblock.Blocks, state: u32) -> bool { b.is(state, mcblock.
 
 /// Looks again whether section `s` has something that ticks.
 fn ChunkCell.note_ticks(mut c: ChunkCell, s: u64) {
-    if c.chunk.sections[s].ticking_count() == 0 && c.chunk.sections[s].ticking_fluid_count() == 0 { c.ticks &= ~(1u64 << s) } else { c.ticks |= 1u64 << s }
+    if c.chunk.sections[s].ticking_count() == 0 && c.chunk.sections[s].ticking_fluid_count() == 0 { c.ticks.put(s.to_i32(), false) } else { c.ticks.put(s.to_i32(), true) }
+}
+
+/// Looks whether section `s` of a chunk that just came may have blocks of `ODD_SHAPES`: its palette tells.
+fn ChunkCell.note_great(mut c: ChunkCell, s: u64, states: mcphys.StateTable) {
+    let b: view mcworld.BlockPalette = c.chunk.sections[s].blocks
+    let great = !b.is_single() && !b.words_are_indices()
+    if b.is_single() { great = states.flags_of(b.get(0).to_u32()) & ODD_SHAPES != 0 } else if !great {
+        for i in 0..b.palette_len() { if states.flags_of(b.palette_entry(i).to_u32()) & ODD_SHAPES != 0 { great = true } }
+    }
+    if great { c.great.put(s.to_i32(), true) }
 }
 
 /// The loaded chunks by position.
@@ -212,6 +224,8 @@ pub struct LiveWorld {
     pub time: i64
     /// Borders whose light has to be worked out again: a chunk, the way to its neighbour, and in which sections.
     borders: Vec<(i32, i32, i32, i32, Rows)>
+    /// Sections whose light `settle_light` changed, for the next `run_light` to tell of.
+    lit: Vec<mcworld.LightChange>
     /// The sections of chunks that are not there at whose sides light changed.
     owed: mcticket.LongMap<Rows>
     pub ticking: bool
@@ -286,6 +300,7 @@ pub fn LiveWorld.new(kind: LevelKind, facts: BlockFacts, move light: mcworld.Lig
         place_seed: (seed & 0xFFFF_FFFF).to_u32().cast_signed(),
         time: 0,
         borders: [],
+        lit: [],
         owed: mcticket.LongMap.new(16),
         ticking: false,
         touched: [],
@@ -374,7 +389,10 @@ pub fn LiveWorld.add_chunk(mut w: LiveWorld, move a: Arrived) {
     if changed { w.plan.changed(key) }
     let at = w.cells.all.len() - 1
     w.cells.all[at].layers = Vec.filled(w.cells.all[at].chunk.section_count(), 0xffff)
-    for s in 0..w.cells.all[at].chunk.section_count() { w.cells.all[at].note_ticks(s) }
+    for s in 0..w.cells.all[at].chunk.section_count() {
+        w.cells.all[at].note_ticks(s)
+        w.cells.all[at].note_great(s, w.states)
+    }
     w.count_around(x, z, true)
     w.settle_tiles(tiles)
     let at = w.cells.all.len() - 1
@@ -526,6 +544,24 @@ fn LiveWorld.work_off_light(mut w: LiveWorld) { if w.light.has_work() { let _ = 
 /// Light that spread since the last call; each changed section once.
 pub fn LiveWorld.run_light(mut w: LiveWorld, mut out: Vec<mcworld.LightChange>) {
     out.clear()
+    w.spread_light(mut out)
+    if w.lit.is_empty() { return }
+    for c in w.lit { out.push(c) }
+    w.lit.clear()
+    out.sort_unstable()
+    out.dedup()
+}
+
+/// Has the light of every change so far in its place, and what it reached counted as changed. A chunk that goes or is saved
+/// takes its light along, and blocks also change after a tick's `run_light`. `run_light` tells of it later.
+fn LiveWorld.settle_light(mut w: LiveWorld) {
+    if !w.light.has_work() && w.borders.is_empty() { return }
+    let now: Vec<mcworld.LightChange> = []
+    w.spread_light(mut now)
+    for c in now { w.lit.push(c) }
+}
+
+priv fn LiveWorld.spread_light(mut w: LiveWorld, mut out: Vec<mcworld.LightChange>) {
     if w.light.has_work() { let _ = w.light.run(w.cells) }
     if !w.borders.is_empty() {
         // Only now the light the chunks brought is in the engine.
@@ -541,16 +577,25 @@ priv fn LiveWorld.owe(mut w: LiveWorld, c: mcworld.LightChange) {
     let row = c.y - (w.kind.min_y >> 4) + 1
     if row < 0 || row >= 256 { return }
     let key = mcticket.pack_chunk(c.x, c.z)
-    let rows = w.owed.get_cloned(key) ?? Rows { bits: [0; 4] }
-    rows.bits[(row >> 6).to_u64()] |= 1u64 << (row & 63).to_u64()
+    let rows = w.owed.get_cloned(key) ?? Rows.none()
+    rows.put(row, true)
     w.owed.insert(key, rows)
 }
 
-/// Some of a level's sections, from the one below its lowest.
+/// Some of a level's sections, one bit each: a level may have 254, and light one more at each end.
 @derive(Copy)
-struct Rows { bits: [u64; 4] }
+pub struct Rows { bits: [u64; 4] }
 
+fn Rows.none() -> Rows { Rows { bits: [0; 4] } }
 fn Rows.all() -> Rows { Rows { bits: [u64.MAX; 4] } }
+/// Rows no level has are left out.
+fn Rows.put(mut r: Rows, row: i32, on: bool) {
+    if row < 0 || row >= 256 { return }
+    let (word, bit) = ((row >> 6).to_u64(), 1u64 << (row & 63).to_u64())
+    if on { r.bits[word] |= bit } else { r.bits[word] &= ~bit }
+}
+fn Rows.add(mut r: Rows, more: Rows) { for w in 0u64..4 { r.bits[w] |= more.bits[w] } }
+@inline(always)
 fn Rows.has(r: Rows, row: i32) -> bool { r.bits[(row >> 6).to_u64()] >> (row & 63).to_u64() & 1 != 0 }
 
 /// Blocks whose shape depends on their block entity (`odd_info`).
@@ -578,6 +623,20 @@ impl mcphys.BlockAccess for LiveWorld {
             for sy in y0 >> 4..=y1 >> 4 {
                 let s = sy - (c.min_y() >> 4)
                 if s >= 0 && s < c.section_count().to_i32() && c.sections[s.to_u64()].fluid_count() != 0 { return true }
+            }
+        } }
+        false
+    }
+    fn may_have_large(w: LiveWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        // Always asked for a small box, but one at the end of the numbers may go round.
+        if x1 < x0 || y1 < y0 || z1 < z0 { return true }
+        for cx in x0 >> 4..=x1 >> 4 { for cz in z0 >> 4..=z1 >> 4 {
+            // Where no chunk is there is nothing to run into.
+            let .Some(i) = w.cells.find(mcticket.pack_chunk(cx, cz)) else { continue }
+            let bottom = w.cells.all[i].chunk.min_y() >> 4
+            for sy in y0 >> 4..=y1 >> 4 {
+                let s = sy - bottom
+                if s >= 0 && s < 256 && w.cells.all[i].great.has(s) { return true }
             }
         } }
         false

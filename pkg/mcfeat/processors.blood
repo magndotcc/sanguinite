@@ -1,0 +1,591 @@
+// Ported from Calcite (MIT)
+// Structure processors for the templates that features place. `mcstruct` has its own, over the tables it packs.
+namespace mcfeat
+
+/// `StructureProcessor.CODEC`. The one that does nothing (`nop`) is left out when a list is read.
+pub enum Processor {
+    /// `block_rot`: the chance that a block stays, and the blocks it is about if not all.
+    Rot(f32, Option<BlockSet>)
+    /// `protected_blocks`: blocks that aren't replaced.
+    Protected(BlockSet)
+    Rules(Vec<ProcessorRule>)
+    /// `capped`: at the end runs the one processor over the blocks in a random order, until so many have changed.
+    Capped(mcgen.IntProvider, Vec<Processor>)
+    /// `block_ignore`: drops these blocks.
+    Ignore(Vec<u32>)
+    /// `block_age`, with its mossiness.
+    Age(f32)
+    /// `blackstone_replace`.
+    Blacken
+    /// `gravity`: onto a height map, and so far above it.
+    Fall(u8, i32)
+    /// `lava_submerged_block`.
+    Submerge
+    /// `jigsaw_replacement`, with the states the `final_state`s in its templates stand for (`learn_finals`).
+    Unjig(Map<str, u32>)
+}
+
+/// `ProcessorRule`.
+pub struct ProcessorRule {
+    input: RuleTest,
+    place: RuleTest,
+    position: PositionTest,
+    state: u32,
+    data: DataChange,
+}
+
+/// `PosRuleTest`.
+enum PositionTest {
+    Always
+    /// `linear_pos`: by the distance to where the template is placed.
+    Linear(ChanceRamp)
+    /// `axis_aligned_linear_pos`: the same along one axis, 0 to 2 for x to z.
+    Along(u8, ChanceRamp)
+}
+
+/// A chance that goes from one value to another over a range of distances.
+@derive(Copy)
+struct ChanceRamp { min_chance: f32, max_chance: f32, min_dist: i32, max_dist: i32 }
+
+/// `RuleBlockEntityModifier`.
+enum DataChange {
+    /// `passthrough`.
+    Keep
+    /// `append_loot`, with the table.
+    Loot(str)
+    /// `append_static`.
+    Merge(mcnbt.Compound)
+    Clear
+}
+
+fn read_processors(mut c: Reader, node: std.json.DocNode) -> Vec<Processor> fails { mcgen.Unreadable } {
+    if node.is_str() {
+        let text = open_entry(mut c, "worldgen/processor_list", mcgen.read_id(node)?)?
+        let doc = parse_entry(text)?
+        let list = read_processors(mut c, doc.root())?
+        c.depth -= 1
+        return list
+    }
+    let list = if node.is_array() { node } else { list_of(node, "processors")? }
+    let out: Vec<Processor> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if read_processor(mut c, list.at(i) ?? continue)? is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// A processor, or none for the one that does nothing.
+fn read_processor(mut c: Reader, node: std.json.DocNode) -> Option<Processor> fails { mcgen.Unreadable } {
+    let kind = mcgen.read_id(mcgen.field_of(node, "processor_type")?)?
+    match kind {
+        "minecraft:nop" => return .None
+        "minecraft:block_rot" => {
+            let only: Option<BlockSet> = .None
+            if node.get("rottable_blocks") is .Some(v) { only = .Some(read_block_set(mut c, v)?) }
+            return .Some(.Rot(read_chance(node, "integrity")?, only))
+        }
+        "minecraft:protected_blocks" => return .Some(.Protected(read_block_set(mut c, mcgen.field_of(node, "value")?)?))
+        "minecraft:rule" => {
+            let list = list_of(node, "rules")?
+            let rules: Vec<ProcessorRule> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { rules.push(read_processor_rule(mut c, list.at(i) ?? continue)?) }
+            return .Some(.Rules(rules))
+        }
+        "minecraft:capped" => {
+            let limit = mcgen.read_int_provider_in(mcgen.field_of(node, "limit")?, 1, i32.MAX)?
+            let with: Vec<Processor> = []
+            c.depth += 1
+            if c.depth > MAX_DEPTH { return unread("processors nested too deeply")? }
+            if read_processor(mut c, mcgen.field_of(node, "delegate")?)? is .Some(p) { with.push(p.clone()) }
+            c.depth -= 1
+            return .Some(.Capped(limit, with))
+        }
+        "minecraft:block_ignore" => {
+            let blocks: Vec<u32> = []
+            for s in read_states(c, node, "blocks")? { blocks.push(c.b.block(s)) }
+            return .Some(.Ignore(blocks))
+        }
+        "minecraft:block_age" => return .Some(.Age(mcgen.read_f32(mcgen.field_of(node, "mossiness")?)?))
+        "minecraft:blackstone_replace" => return .Some(.Blacken)
+        "minecraft:gravity" => {
+            let map = if node.get("heightmap") is .Some(m) { mcgen.read_name(m, MAP_NAMES)? } else { WORLD_SURFACE_WG }
+            return .Some(.Fall(map, int_or(node, "offset", 0)?))
+        }
+        "minecraft:lava_submerged_block" => return .Some(.Submerge)
+        "minecraft:jigsaw_replacement" => return .Some(.Unjig(Map.new()))
+        _ => {}
+    }
+    unread("unknown structure processor `$kind`")?
+}
+
+fn read_processor_rule(mut c: Reader, node: std.json.DocNode) -> ProcessorRule fails { mcgen.Unreadable } {
+    let input = read_rule_test(mut c, mcgen.field_of(node, "input_predicate")?)?
+    let place = read_rule_test(mut c, mcgen.field_of(node, "location_predicate")?)?
+    // Vanilla takes these two for left out when they don't read (`lenientOptionalFieldOf`).
+    let position: PositionTest = .Always
+    if node.get("position_predicate") is .Some(p) { position = read_position_test(p) catch { mcgen.Unreadable { .. } => .Always } }
+    let data: DataChange = .Keep
+    if node.get("block_entity_modifier") is .Some(m) { data = read_data_change(m) catch { mcgen.Unreadable { .. } => .Keep } }
+    ProcessorRule { input, place, position, state: read_state(c, mcgen.field_of(node, "output_state")?)?, data }
+}
+
+fn read_position_test(node: std.json.DocNode) -> PositionTest fails { mcgen.Unreadable } {
+    let kind = mcgen.read_id(mcgen.field_of(node, "predicate_type")?)?
+    if kind == "minecraft:always_true" { return .Always }
+    let ramp = ChanceRamp {
+        min_chance: f32_or(node, "min_chance", 0.0)?, max_chance: f32_or(node, "max_chance", 0.0)?,
+        min_dist: int_or(node, "min_dist", 0)?, max_dist: int_or(node, "max_dist", 0)?,
+    }
+    if kind == "minecraft:linear_pos" || kind == "minecraft:axis_aligned_linear_pos" {
+        // Vanilla's constructor throws, which nothing catches: the pack doesn't load there. Here the test counts as left out.
+        if ramp.min_dist >= ramp.max_dist { return unread("Invalid range: [${ramp.min_dist},${ramp.max_dist}]")? }
+        if kind == "minecraft:linear_pos" { return .Linear(ramp) }
+        return .Along(if node.get("axis") is .Some(a) { mcgen.read_name(a, ["x", "y", "z"])? } else { 1 }, ramp)
+    }
+    unread("unknown position test `$kind`")?
+}
+
+fn f32_or(node: std.json.DocNode, key: str, other: f32) -> f32 fails { mcgen.Unreadable } {
+    if node.get(key) is .Some(v) { mcgen.read_f32(v)? } else { other }
+}
+
+fn read_data_change(node: std.json.DocNode) -> DataChange fails { mcgen.Unreadable } {
+    let kind = mcgen.read_type(node)?
+    match kind {
+        "passthrough" => return .Keep
+        "clear" => return .Clear
+        "append_loot" => return .Loot(mcgen.read_id(mcgen.field_of(node, "loot_table")?)?)
+        "append_static" => {
+            // `CompoundTag.CODEC` knows no SNBT.
+            if json_tag(mcgen.field_of(node, "data")?, 0)? is .Compound(tag) { return .Merge(tag.clone()) }
+            return unread("data that is no compound")?
+        }
+        _ => {}
+    }
+    unread("unknown block entity modifier `$kind`")?
+}
+
+/// JSON as NBT, as `JsonOps` converts it: whole numbers get the smallest kind that holds them.
+fn json_tag(node: std.json.DocNode, deep: u32) -> mcnbt.Tag fails { mcgen.Unreadable } {
+    if deep > MAX_DEPTH { return unread("data nested too deeply")? }
+    if node.as_bool() is .Some(v) { return .Byte(if v { 1 } else { 0 }) }
+    if node.is_str() { return .String(node.as_str() ?? "") }
+    if node.is_number() {
+        let whole = true
+        for ch in node.raw_bytes() { if ch == '.' || ch == 'e' || ch == 'E' { whole = false } }
+        if whole && node.as_i64() is .Some(v) {
+            if v >= -128 && v <= 127 { return .Byte(v.to_i8()) }
+            if v >= -32768 && v <= 32767 { return .Short(v.to_i16()) }
+            return if v >= i32.MIN.to_i64() && v <= i32.MAX.to_i64() { .Int(v.to_i32()) } else { .Long(v) }
+        }
+        let v = node.as_f64() ?? 0.0
+        return if v.to_f32().to_f64() == v { .Float(v.to_f32()) } else { .Double(v) }
+    }
+    if node.is_array() {
+        let items: Vec<mcnbt.Tag> = []
+        for i in 0..node.len() { items.push(json_tag(node.at(i) ?? continue, deep + 1)?) }
+        return .List(items)
+    }
+    let out = mcnbt.Compound.new()
+    if node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) { out.put(f.key_str(), json_tag(f.value, deep + 1)?) }
+    }
+    .Compound(out)
+}
+
+/// `Mth.getSeed`.
+@overflow(wrap)
+fn pos_seed(p: mcblock.Pos) -> i64 {
+    let s = (p.x * 3129871).to_i64() ^ (p.z.to_i64() * 116129781) ^ p.y.to_i64()
+    (s * s * 42317861 + s * 11) >> 16
+}
+
+/// `processBlockInfos`: a template's blocks run through the processors, without those they drop.
+fn processed(mut d: Decorator, t: Template, which: u64, at: mcblock.Pos, list: Vec<Processor>, how: PlaceSettings) -> Vec<ProcessedBlock> {
+    let out: Vec<ProcessedBlock> = Vec.with_capacity(t.palettes[which].len())
+    // How high each block is in the template: what a cap runs later may need it.
+    let ups: Vec<i32> = []
+    let capped = false
+    for q in list { if q is .Capped(_, _) { capped = true } }
+    for b in t.palettes[which] {
+        let here = transform_pos(b.pos, how.mirror, how.rotation, 0, 0).off(at.x, at.y, at.z)
+        // What a cap counts must not depend on the area.
+        if !capped && how.box is .Some(limit) {
+            if !limit.has(here) { continue }
+        }
+        let one = ProcessedBlock { pos: here, state: b.state, nbt: b.nbt.clone() }
+        let kept = true
+        for q in list {
+            if !run_processor(mut d, q, at, b.pos.y, mut one) {
+                kept = false
+                break
+            }
+        }
+        if kept {
+            out.push(one)
+            if capped { ups.push(b.pos.y) }
+        }
+    }
+    for q in list { if q is .Capped(most, with) { run_capped(mut d, most, with, at, ups, mut out) } }
+    out
+}
+
+/// `StructureProcessor.processBlock`: false when it drops the block. `from` is where the template is placed, `up` the
+/// block's height in it.
+fn run_processor(mut d: Decorator, q: Processor, from: mcblock.Pos, up: i32, mut b: ProcessedBlock) -> bool {
+    match q {
+        .Rot(chance, only) => {
+            let about = if only is .Some(set) { set.has(d.l.b.block(b.state)) } else { true }
+            if about && !(d.float() <= chance) { return false }
+        }
+        .Protected(set) => if set.has(d.l.b.block(d.at(b.pos))) { return false }
+        .Rules(rules) => run_rules(d, rules, from, mut b)
+        .Ignore(blocks) => if blocks.contains(d.l.b.block(b.state)) { return false }
+        .Age(moss) => b.state = aged(mut d, b.state, moss)
+        .Blacken => b.state = blackened(d.l.b, b.state)
+        .Fall(map, offset) => b.pos = mcblock.pos(b.pos.x, fallen(d.l.w.height_at(map, b.pos.x, b.pos.z), offset, up), b.pos.z)
+        .Submerge => if d.l.b.of(d.at(b.pos), mcblock.B_LAVA) && !d.l.b.is(b.state, mcblock.F_FULL_COLLISION) { b.state = d.l.b.dflt(mcblock.B_LAVA) }
+        .Unjig(finals) => return replace_jigsaw(finals, d.l.b, mut b)
+        // Has its turn when all blocks are through.
+        .Capped(_, _) => {}
+    }
+    true
+}
+
+/// How far from 0 a pack's offset may bring a block: beyond every world, and no sum with it overflows.
+const FAR_AWAY: i64 = 1 << 24
+
+/// `GravityProcessor`: the height it moves a block to. A pack may ask for any offset.
+fn fallen(ground: i32, offset: i32, up: i32) -> i32 { std.num.clamp(ground.to_i64() + offset.to_i64() + up.to_i64(), -FAR_AWAY, FAR_AWAY).to_i32() }
+
+/// `RuleProcessor`: the first rule that holds.
+fn run_rules(d: Decorator, rules: Vec<ProcessorRule>, from: mcblock.Pos, mut b: ProcessedBlock) {
+    let r = mcgen.LegacyRand.from_seed(pos_seed(b.pos).to_u64())
+    for rule in rules {
+        if !rule_passes(rule.input, d.l.b, mut r, b.state, b.pos.y) || !rule_passes(rule.place, d.l.b, mut r, d.at(b.pos), b.pos.y) { continue }
+        if !position_passes(rule.position, b.pos, from, mut r) { continue }
+        b.state = rule.state
+        match rule.data {
+            .Keep => {}
+            .Clear => b.nbt = .Some(mcnbt.Compound.new())
+            .Loot(table) => {
+                let tag = b.nbt.clone() ?? mcnbt.Compound.new()
+                tag.put_string("LootTable", table)
+                tag.put_long("LootTableSeed", r.next_i64())
+                b.nbt = .Some(tag)
+            }
+            .Merge(more) => {
+                let tag = b.nbt.clone() ?? mcnbt.Compound.new()
+                merge_tags(mut tag, more)
+                b.nbt = .Some(tag)
+            }
+        }
+        return
+    }
+}
+
+/// `PosRuleTest.test`.
+fn position_passes(t: PositionTest, p: mcblock.Pos, from: mcblock.Pos, mut r: mcgen.LegacyRand) -> bool {
+    match t {
+        .Always => true
+        .Linear(ramp) => ramp_passes(ramp, (p.x - from.x).abs() + (p.y - from.y).abs() + (p.z - from.z).abs(), mut r)
+        .Along(axis, ramp) => ramp_passes(ramp, (if axis == 0 { p.x - from.x } else if axis == 1 { p.y - from.y } else { p.z - from.z }).abs(), mut r)
+    }
+}
+
+fn ramp_passes(t: ChanceRamp, dist: i32, mut r: mcgen.LegacyRand) -> bool {
+    let roll = r.next_f32()
+    let at = (dist.to_f32() - t.min_dist.to_f32()) / (t.max_dist.to_f32() - t.min_dist.to_f32())
+    let chance = if at < 0.0 { t.min_chance } else if at > 1.0 { t.max_chance } else { t.min_chance + at * (t.max_chance - t.min_chance) }
+    roll <= chance
+}
+
+/// `CompoundTag.merge`.
+fn merge_tags(mut into: mcnbt.Compound, from: mcnbt.Compound) {
+    for e in from.entries() {
+        if e.value is .Compound(more) && into.get_compound(e.key) is .Some(old) {
+            let inner = old.to_owned()
+            merge_tags(mut inner, more)
+            into.put_compound(e.key, inner)
+        } else { into.put(e.key, e.value.clone()) }
+    }
+}
+
+/// `CappedProcessor.finalizeProcessing`: runs blocks in a shuffled order, from the world's seed at the template's
+/// place, through a processor until as many as `limit` says have changed.
+fn run_capped(mut d: Decorator, limit: mcgen.IntProvider, with: Vec<Processor>, from: mcblock.Pos, ups: Vec<i32>, mut out: Vec<ProcessedBlock>) {
+    if out.len() == 0 || with.len() == 0 { return }
+    let world = mcgen.LegacyRand.from_seed(d.l.w.seed)
+    let split = world.fork_positional()
+    let random = split.at(from.x, from.y, from.z)
+    let most = limit.sample(mut random) catch { mcgen.Thrown { .. } => return }
+    if most < 1 { return }
+    let order: Vec<u64> = Vec.with_capacity(out.len())
+    for i in 0..out.len() { order.push(i) }
+    let left = order.len()
+    while left > 1 {
+        order.swap(left - 1, random.next_bounded_i32(left.to_i32()).to_u64())
+        left -= 1
+    }
+    let changed: i32 = 0
+    for i in order {
+        if changed >= most { return }
+        let one = ProcessedBlock { pos: out[i].pos, state: out[i].state, nbt: out[i].nbt.clone() }
+        if !run_processor(mut d, with[0], from, ups[i], mut one) { continue }
+        if one.state != out[i].state || one.pos != out[i].pos || !same_data(one.nbt, out[i].nbt) {
+            changed += 1
+            out[i] = one
+        }
+    }
+}
+
+/// Whether two blocks' data are equal; the order of a compound's entries doesn't count.
+fn same_data(a: Option<mcnbt.Compound>, b: Option<mcnbt.Compound>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => equal_tags(.Compound(x.clone()), .Compound(y.clone()))
+        _ => false
+    }
+}
+
+fn equal_tags(a: mcnbt.Tag, b: mcnbt.Tag) -> bool {
+    match (a, b) {
+        (.Compound(x), .Compound(y)) => {
+            if x.entries().len() != y.entries().len() { return false }
+            for e in x.entries() {
+                let other = y.get(e.key) ?? return false
+                if !equal_tags(e.value, other) { return false }
+            }
+            true
+        }
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !equal_tags(x[i], y[i]) { return false } }
+            true
+        }
+        _ => a.to_snbt() == b.to_snbt()
+    }
+}
+
+/// `placeInWorld` with the feature's own random for everything.
+fn place_template(f: Features, mut d: Decorator, t: Template, p: mcblock.Pos, list: Vec<Processor>, how: PlaceSettings) -> bool {
+    if t.palettes.len() == 0 { return false }
+    let which = d.int(t.palettes.len().to_i32()).to_u64()
+    if t.palettes[which].len() == 0 && t.entities.len() == 0 || t.size.x < 1 || t.size.y < 1 || t.size.z < 1 { return false }
+    let blocks = processed(mut d, t, which, p, list, how)
+    for i in 0..blocks.len() {
+        if blocks[i].nbt is .Some(tag) {
+            // The world makes the block entity from the state, whatever the data say.
+            let kind = entity_type(d.l.b, blocks[i].state)
+            if kind.len() == 0 || tag.get_string("id") == .Some(kind) { continue }
+            let own = tag.clone()
+            own.put_string("id", kind)
+            blocks[i].nbt = .Some(own)
+        }
+    }
+    let r = d.r
+    place_blocks(f.turns, mut d, mut blocks, how, mut r)
+    d.r = r
+    true
+}
+
+/// `BlockAgeProcessor`, with the feature's own random, as the settings carry it.
+fn aged(mut d: Decorator, state: u32, moss: f32) -> u32 {
+    let block = d.l.b.block(state)
+    if block == mcblock.B_STONE_BRICKS || block == mcblock.B_STONE || block == mcblock.B_CHISELED_STONE_BRICKS {
+        if d.float() >= 0.5 { return state }
+        // Both lists are made, each with its stairs turned at random, before the pick.
+        let plain = random_stairs(mut d, mcblock.B_STONE_BRICK_STAIRS)
+        let mossy = random_stairs(mut d, mcblock.B_MOSSY_STONE_BRICK_STAIRS)
+        let green = d.float() < moss
+        let first = d.int(2) == 0
+        return if green { if first { d.l.b.dflt(mcblock.B_MOSSY_STONE_BRICKS) } else { mossy } } else if first { d.l.b.dflt(mcblock.B_CRACKED_STONE_BRICKS) } else { plain }
+    }
+    if d.l.b.tag(state, mcblock.T_STAIRS) {
+        if d.float() >= 0.5 { return state }
+        let green = d.float() < moss
+        let first = d.int(2) == 0
+        if green { return if first { d.l.b.copy_properties(state, d.l.b.dflt(mcblock.B_MOSSY_STONE_BRICK_STAIRS)) } else { d.l.b.dflt(mcblock.B_MOSSY_STONE_BRICK_SLAB) } }
+        return d.l.b.dflt(if first { mcblock.B_STONE_SLAB } else { mcblock.B_STONE_BRICK_SLAB })
+    }
+    if d.l.b.tag(state, mcblock.T_SLABS) { return if d.float() < moss { d.l.b.copy_properties(state, d.l.b.dflt(mcblock.B_MOSSY_STONE_BRICK_SLAB)) } else { state } }
+    if d.l.b.tag(state, mcblock.T_WALLS) { return if d.float() < moss { d.l.b.copy_properties(state, d.l.b.dflt(mcblock.B_MOSSY_STONE_BRICK_WALL)) } else { state } }
+    if block == mcblock.B_OBSIDIAN && d.float() < 0.15 { return d.l.b.dflt(mcblock.B_CRYING_OBSIDIAN) }
+    state
+}
+
+/// `getRandomFacingStairs`.
+fn random_stairs(mut d: Decorator, block: u32) -> u32 {
+    let dir = mcblock.HORIZONTAL[d.int(4).to_u64()]
+    let half = d.int(2).to_u32()
+    d.l.b.with_ix(d.l.b.with_dir(d.l.b.dflt(block), mcblock.P_FACING, dir), mcblock.P_HALF, half)
+}
+
+/// `BlackstoneReplaceProcessor`.
+fn blackened(b: mcblock.Blocks, state: u32) -> u32 {
+    let to = match b.block(state) {
+        mcblock.B_COBBLESTONE | mcblock.B_MOSSY_COBBLESTONE => mcblock.B_BLACKSTONE
+        mcblock.B_STONE => mcblock.B_POLISHED_BLACKSTONE
+        mcblock.B_STONE_BRICKS | mcblock.B_MOSSY_STONE_BRICKS => mcblock.B_POLISHED_BLACKSTONE_BRICKS
+        mcblock.B_COBBLESTONE_STAIRS | mcblock.B_MOSSY_COBBLESTONE_STAIRS => mcblock.B_BLACKSTONE_STAIRS
+        mcblock.B_STONE_STAIRS => mcblock.B_POLISHED_BLACKSTONE_STAIRS
+        mcblock.B_STONE_BRICK_STAIRS | mcblock.B_MOSSY_STONE_BRICK_STAIRS => mcblock.B_POLISHED_BLACKSTONE_BRICK_STAIRS
+        mcblock.B_COBBLESTONE_SLAB | mcblock.B_MOSSY_COBBLESTONE_SLAB => mcblock.B_BLACKSTONE_SLAB
+        mcblock.B_SMOOTH_STONE_SLAB | mcblock.B_STONE_SLAB => mcblock.B_POLISHED_BLACKSTONE_SLAB
+        mcblock.B_STONE_BRICK_SLAB | mcblock.B_MOSSY_STONE_BRICK_SLAB => mcblock.B_POLISHED_BLACKSTONE_BRICK_SLAB
+        mcblock.B_STONE_BRICK_WALL | mcblock.B_MOSSY_STONE_BRICK_WALL => mcblock.B_POLISHED_BLACKSTONE_BRICK_WALL
+        mcblock.B_COBBLESTONE_WALL | mcblock.B_MOSSY_COBBLESTONE_WALL => mcblock.B_BLACKSTONE_WALL
+        mcblock.B_CHISELED_STONE_BRICKS => mcblock.B_CHISELED_POLISHED_BLACKSTONE
+        mcblock.B_CRACKED_STONE_BRICKS => mcblock.B_CRACKED_POLISHED_BLACKSTONE_BRICKS
+        mcblock.B_IRON_BARS => mcblock.B_IRON_CHAIN
+        _ => return state
+    }
+    let s = b.dflt(to)
+    for prop in [mcblock.P_FACING, mcblock.P_HALF, mcblock.P_TYPE] {
+        if b.has(s, prop) && b.has(state, prop) { s = b.with_ix(s, prop, b.ix(state, prop)) }
+    }
+    s
+}
+
+/// `JigsawReplacementProcessor`: false if nothing is left of the block.
+fn replace_jigsaw(finals: Map<str, u32>, b: mcblock.Blocks, mut one: ProcessedBlock) -> bool {
+    if !b.of(one.state, mcblock.B_JIGSAW) || one.nbt.is_none() { return true }
+    let text: str = "minecraft:air"
+    if one.nbt is .Some(tag) && tag.get_string("final_state") is .Some(s) { text = s.to_owned() }
+    let state = finals.get_cloned_str(text) ?? return false
+    one.state = state
+    one.nbt = .None
+    !b.of(state, mcblock.B_STRUCTURE_VOID)
+}
+
+/// Reads the states that the jigsaws of these templates turn into, where a list replaces them. One that is no state stays
+/// out, and its block is dropped.
+fn learn_finals(c: Reader, templates: [Template], mut list: Vec<Processor>) {
+    if !replaces_jigsaws(list) { return }
+    let finals: Map<str, u32> = Map.new()
+    keep_final(c, "minecraft:air", mut finals)
+    for t in templates {
+        for all in t.palettes {
+            for b in all { if b.nbt is .Some(tag) && tag.get_string("final_state") is .Some(s) { keep_final(c, s.to_owned(), mut finals) } }
+        }
+    }
+    for q in list {
+        if q is .Rules(rules) {
+            for r in rules { if r.data is .Merge(tag) && tag.get_string("final_state") is .Some(s) { keep_final(c, s.to_owned(), mut finals) } }
+        }
+    }
+    give_finals(mut list, finals)
+}
+
+fn replaces_jigsaws(list: Vec<Processor>) -> bool {
+    for q in list {
+        match q {
+            .Unjig(_) => return true
+            .Capped(_, with) => if replaces_jigsaws(with) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn give_finals(mut list: Vec<Processor>, finals: Map<str, u32>) {
+    for i in 0..list.len() {
+        let new: Option<Processor> = match list[i] {
+            .Unjig(_) => .Some(.Unjig(finals.clone()))
+            .Capped(most, with) => {
+                let inner = with.clone()
+                give_finals(mut inner, finals)
+                .Some(.Capped(most.clone(), inner))
+            }
+            _ => .None
+        }
+        if new is .Some(q) { list[i] = q.clone() }
+    }
+}
+
+fn keep_final(c: Reader, text: str, mut into: Map<str, u32>) {
+    if into.get_cloned_str(text) is .Some(_) { return }
+    let state = state_of_text(c, text) catch { mcgen.Unreadable { .. } => return }
+    into.insert(text.clone(), state)
+}
+
+/// `BlockStateParser`: `oak_stairs[facing=east,half=top]`.
+fn state_of_text(c: Reader, text: str) -> u32 fails { mcgen.Unreadable } {
+    let open = text.find("[") ?? text.len()
+    let json: str = "{\"id\":"
+    json_text(mut json, text[..open])
+    json.push(",\"properties\":{")
+    if open < text.len() {
+        if !text.ends_with("]") { return unread("no `]` in `$text`")? }
+        let first = true
+        let inner: str = text[open + 1..text.len() - 1].clone()
+        for part in inner.split(",") {
+            let eq = part.find("=") ?? return unread("no value in `$text`")?
+            if !first { json.push(",") }
+            first = false
+            json_text(mut json, part[..eq].trim())
+            json.push(":")
+            json_text(mut json, part[eq + 1..].trim())
+        }
+    }
+    json.push("}}")
+    read_state(c, parse_entry(json)?.root())?
+}
+
+/// The block entity type a block makes, whatever its data say; empty for a block that has none.
+fn entity_type(b: mcblock.Blocks, s: u32) -> str {
+    let name = match b.kind(s) {
+        mcblock.K_CHEST | mcblock.K_COPPER_CHEST => "chest"
+        mcblock.K_TRAPPED_CHEST => "trapped_chest"
+        mcblock.K_BARREL => "barrel"
+        mcblock.K_HOPPER => "hopper"
+        mcblock.K_CRAFTER => "crafter"
+        mcblock.K_DISPENSER => "dispenser"
+        mcblock.K_DROPPER => "dropper"
+        mcblock.K_SHULKER_BOX => "shulker_box"
+        mcblock.K_DECORATED_POT => "decorated_pot"
+        mcblock.K_BRUSHABLE => "brushable_block"
+        mcblock.K_SPAWNER => "mob_spawner"
+        mcblock.K_TRIAL_SPAWNER => "trial_spawner"
+        mcblock.K_VAULT => "vault"
+        mcblock.K_FURNACE => "furnace"
+        mcblock.K_SMOKER => "smoker"
+        mcblock.K_BLAST_FURNACE => "blast_furnace"
+        mcblock.K_BREWING_STAND => "brewing_stand"
+        mcblock.K_LECTERN => "lectern"
+        mcblock.K_CAMPFIRE => "campfire"
+        mcblock.K_BEEHIVE => "beehive"
+        mcblock.K_JUKEBOX => "jukebox"
+        mcblock.K_CHISELED_BOOK_SHELF => "chiseled_bookshelf"
+        mcblock.K_SHELF => "shelf"
+        mcblock.K_BEACON => "beacon"
+        mcblock.K_BELL => "bell"
+        mcblock.K_COMPARATOR => "comparator"
+        mcblock.K_CONDUIT => "conduit"
+        mcblock.K_COPPER_GOLEM_STATUE => "copper_golem_statue"
+        mcblock.K_CREAKING_HEART => "creaking_heart"
+        mcblock.K_DAYLIGHT_DETECTOR => "daylight_detector"
+        mcblock.K_ENCHANTING_TABLE => "enchanting_table"
+        mcblock.K_END_GATEWAY => "end_gateway"
+        mcblock.K_END_PORTAL => "end_portal"
+        mcblock.K_ENDER_CHEST => "ender_chest"
+        mcblock.K_JIGSAW => "jigsaw"
+        mcblock.K_STRUCTURE => "structure_block"
+        mcblock.K_COMMAND => "command_block"
+        mcblock.K_MOVING_PISTON => "piston"
+        mcblock.K_POTENT_SULFUR => "potent_sulfur"
+        mcblock.K_SCULK_CATALYST => "sculk_catalyst"
+        mcblock.K_SCULK_SENSOR => "sculk_sensor"
+        mcblock.K_CALIBRATED_SCULK_SENSOR => "calibrated_sculk_sensor"
+        mcblock.K_SCULK_SHRIEKER => "sculk_shrieker"
+        mcblock.K_TEST => "test_block"
+        mcblock.K_TEST_INSTANCE => "test_instance_block"
+        mcblock.K_BANNER | mcblock.K_WALL_BANNER => "banner"
+        mcblock.K_STANDING_SIGN | mcblock.K_WALL_SIGN => "sign"
+        mcblock.K_CEILING_HANGING_SIGN | mcblock.K_WALL_HANGING_SIGN => "hanging_sign"
+        mcblock.K_SKULL | mcblock.K_WALL_SKULL | mcblock.K_PLAYER_HEAD | mcblock.K_PLAYER_WALL_HEAD | mcblock.K_WITHER_SKULL | mcblock.K_WITHER_WALL_SKULL | mcblock.K_PIGLIN_WALL_SKULL => "skull"
+        _ => return ""
+    }
+    "minecraft:$name"
+}

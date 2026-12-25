@@ -253,6 +253,12 @@ const tests = {
     assert.ok(came > 0, 'no new chunk'); b.close()
     console.log(`${came} new chunks took ${most} kB`)
     assert.ok(most < 60000, `memory grew ${most} kB for ${came} chunks`)
+  },
+  /** The chunks looked at for the spawn point have gone to the disk by then, and must come back. */
+  async a_first_player_who_comes_late (s) {
+    const normal = await new Server('world-late-normal').start({ props: { 'level-type': 'minecraft:normal', 'level-seed': '5' } }); await sleep(6000)
+    for (const one of [s, normal]) { const b = await join(one.port, 'Late'); await until(() => names(b).includes('chunk_batch_finished'), 20000, 'chunks'); b.close(); assert.doesNotMatch(one.log, /cannot be made/) }
+    assert.equal((await normal.stop()).code, 0)
   }
 }
 

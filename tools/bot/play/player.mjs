@@ -172,6 +172,10 @@ export class Player extends Bot {
 
   get id () { return this.playLogin.playerId }
 
+  /// The server's time in ticks: what it said last, once a second, and the own ticks since. Unlike a count of the own ticks alone
+  /// it does not fall behind for good when this program is held up.
+  get now () { return this.gameTime + Math.min(19, (this.ticks ?? 0) - this.timeAt) }
+
   async join () {
     await this.login()
     await until(() => this.at && this.block(this.feet()) !== undefined, this.patience ?? 20000, () => `${this.name} joined, but the chunk they stand in never came`)
@@ -332,7 +336,7 @@ export class Player extends Bot {
       case 'container_set_data': { const id = r.varint(), key = r.i16(), v = r.i16(); if (this.window?.id === id) this.window.data[key] = v; break }
       case 'set_player_inventory': { const cell = r.varint(); this.cells[cell] = readStack(r); break }
       case 'set_cursor_item': this.cursor = readStack(r); break
-      case 'set_time': this.gameTime = Number(P.decodeSetTime(payload).gameTime); for (const c of P.decodeSetTime(payload).clocks) this.clocks.set(c.clock, Number(c.totalTicks)); break
+      case 'set_time': this.gameTime = Number(P.decodeSetTime(payload).gameTime); this.timeAt = this.ticks ?? 0; for (const c of P.decodeSetTime(payload).clocks) this.clocks.set(c.clock, Number(c.totalTicks)); break
       case 'set_held_slot': this.held = r.varint(); break
       case 'open_screen': { const id = r.varint(), type = ids.menuName(r.varint()); this.window = { id, type, title: componentText(readNbt(r)), own: [], data: {}, size: null }; break }
       case 'container_close': this.window = null; break

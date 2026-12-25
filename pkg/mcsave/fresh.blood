@@ -1,0 +1,140 @@
+// Chunks of older versions, upgraded. That takes some ten times as long as reading one, and before an old chunk can be
+// used all those around it are asked for: for their status, their biomes, and at last for themselves, by several threads.
+// So each is upgraded once and its new bytes stay for a while.
+namespace mcsave
+
+/// How many bytes of upgraded chunks are kept in each dimension.
+const MOST_FRESH: u64 = 64 << 20
+/// So many calls of `let_go` later a chunk nobody asked for goes.
+const FRESH_ROUNDS: u32 = 4
+
+/// `hash` and `len` are of the old bytes: only for the same ones does it count.
+struct FreshChunk { hash: u64, len: u64, used: u64, round: u32, bytes: Vec<u8> }
+
+struct Upgrades {
+    all: std.Map<i64, FreshChunk>
+    /// Chunks a thread is upgrading.
+    busy: Vec<i64>
+    size: u64
+    count: u64
+    round: u32
+    /// How many were upgraded.
+    made: u64
+}
+
+fn Upgrades.new() -> Upgrades { Upgrades { all: std.Map.new(), busy: [], size: 0, count: 0, round: 0, made: 0 } }
+
+enum FreshAnswer {
+    /// The new bytes, as `encode_chunk` made them.
+    There(Vec<u8>)
+    /// Another thread is at it: ask again.
+    Soon
+    /// Upgrade it, and call `Upgrades.done` whatever comes of it.
+    Yours
+}
+
+fn Upgrades.ask(mut f: Upgrades, at: i64, hash: u64, len: u64) -> FreshAnswer {
+    if f.busy.contains(at) { return .Soon }
+    f.count += 1
+    let (count, round) = (f.count, f.round)
+    if f.all.get_view(at) is .Some(c) && c.hash == hash && c.len == len {
+        let bytes = c.bytes.clone()
+        if f.all.index_of_opt(at) is .Some(i) {
+            f.all.with_value_mut(i, { mut c =>
+                c.used = count
+                c.round = round
+            })
+        }
+        return .There(bytes)
+    }
+    f.drop_one(at)
+    f.busy.push(at)
+    .Yours
+}
+
+fn Upgrades.done(mut f: Upgrades, at: i64, hash: u64, len: u64, move bytes: Option<Vec<u8>>) {
+    f.busy.retain({ b => b != at })
+    f.made += 1
+    let .Some(new) = move bytes else { return }
+    if new.len() > MOST_FRESH { return }
+    while f.size + new.len() > MOST_FRESH {
+        let oldest: u64 = 0
+        let kept = f.all.values_view()
+        for i in 1..kept.len() { if kept[i].used < kept[oldest].used { oldest = i } }
+        let k = f.all.keys_view()[oldest]
+        f.drop_one(k)
+    }
+    f.size += new.len()
+    f.count += 1
+    f.all.insert(at, FreshChunk { hash, len, used: f.count, round: f.round, bytes: new })
+}
+
+fn Upgrades.drop_one(mut f: Upgrades, at: i64) { if f.all.remove(at) is .Some(c) { f.size -= c.bytes.len() } }
+
+/// Drops those nobody asked for in a while.
+fn Upgrades.let_go(mut f: Upgrades) {
+    f.round += 1
+    if f.all.is_empty() { return }
+    let old: Vec<i64> = []
+    let kept = f.all.values_view()
+    for i in 0..kept.len() { if kept[i].round + FRESH_ROUNDS <= f.round { old.push(f.all.keys_view()[i]) } }
+    for k in old { f.drop_one(k) }
+    if f.all.is_empty() { f.all = std.Map.new() }
+}
+
+/// Upgrades a chunk of another version, or takes what was made of it a moment ago.
+fn Store.upgraded(s: Store, level: Level, nbt: [u8], x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Result<Result<Option<mcanvil.SavedChunk>, mcanvil.ChunkError>, str> needs { std.sys.Clock } {
+    let spec: view LevelSpec = level.spec
+    let at = mcticket.pack_chunk(x, z)
+    let hash = std.hash.xxh64(nbt, 0)
+    loop {
+        match move level.fresh.with({ mut f => f.ask(at, hash, nbt.len()) }) {
+            .There(bytes) => {
+                if fresh_root(bytes) is .Some(root) { return .Ok((try s.parsed_in(spec, root, x, z, mut lines))) }
+                // It was made here, so this can't be. Then it's upgraded like any other.
+                level.fresh.with({ mut f => f.drop_one(at) })
+            },
+            .Soon => std.sys.Clock.sleep(std.time.millis(1)),
+            .Yours => break,
+        }
+    }
+    let kept: Option<Vec<u8>> = .None
+    let got = s.upgrade_now(spec, nbt, x, z, mut kept, mut lines)
+    level.fresh.with({ mut f => f.done(at, hash, nbt.len(), std.mem.replace(mut kept, .None)) })
+    got
+}
+
+fn Store.upgrade_now(s: Store, spec: LevelSpec, nbt: [u8], x: i32, z: i32, mut kept: Option<Vec<u8>>, mut lines: Vec<mcanvil.LogLine>) -> Result<Result<Option<mcanvil.SavedChunk>, mcanvil.ChunkError>, str> {
+    let root = compound_of(nbt) catch { e => return .Ok(.Err(e)) }
+    let from = mcanvil.data_version(root)
+    if from >= mcanvil.DATA_VERSION { return s.upgraded_tag(spec, root, x, z, mut lines) }
+    let before = lines.len()
+    let new = s.fixed(spec, root, from, mut lines) catch { e => return .Ok(.Err(e)) }
+    // What the upgrade says is said each time, so such a chunk isn't kept.
+    if lines.len() == before {
+        let bytes = std.bytes.Bytes.new()
+        if (try mcnbt.write_file(.Compound(new.clone()), mcnbt.WriteOptions {}, mut bytes)) is .Ok(_) { kept = .Some(mcanvil.encode_chunk(bytes.view_of(), .Lz4)) }
+    }
+    .Ok((try s.parsed_in(spec, new, x, z, mut lines)))
+}
+
+/// What `encode_chunk` packed, or none.
+fn fresh_root(bytes: Vec<u8>) -> Option<mcnbt.Compound> {
+    let out: Vec<u8> = []
+    // Behind the length and the kind of compression.
+    let _ = (try mcanvil.decompress_block_stream(bytes[5..], mcanvil.CHUNK_QUOTA, mut out)).ok()?
+    (try compound_of(out.view_of())).ok()
+}
+
+/// A chunk's tag upgraded to this version, `from` an older one.
+fn Store.fixed(s: Store, spec: LevelSpec, root: mcnbt.Compound, from: i32, mut lines: Vec<mcanvil.LogLine>) -> mcnbt.Compound fails { mcanvil.ChunkError } {
+    let context = mcfix.ChunkContext { dimension: "${spec.ns}:${spec.path}", generator: if spec.generator.is_some() { spec.generator.clone() } else { s.names.generator.clone() } }
+    match mcfix.upgrade_chunk_nbt(root, from, context, mut lines) {
+        .Ok(c) => c,
+        .Err(why) => fail mcanvil.ChunkError { exception: "ReportedException", message: "Updated chunk: $why" },
+    }
+}
+
+fn Store.parsed_in(s: Store, spec: LevelSpec, root: mcnbt.Compound, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> Option<mcanvil.SavedChunk> fails { mcanvil.ChunkError } {
+    parsed(s.names, root, x, z, spec.dimension, spec.min_section, spec.sections, mut lines)?
+}

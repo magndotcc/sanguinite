@@ -256,7 +256,16 @@ in between. All three servers now report their own tick time, so it counts as wo
 
 1. **Ticks with many players who walk away from each other.** 500 players: 31.8 ms against Calcite's 18.4; 200: 7.7 against 5.2.
    The processor time of all threads is about the same (46 and 43 ms a tick with 500), less with 200 (12.7 and 15.4). In the
-   morning of the same day bmc needed 12.0 ms with 500 (one run, further down), so much of it is new. Its cause was not known when this was written.
+   morning of the same day bmc needed 12.0 ms with 500 (one run, further down), so much of it is new. The cause was the locator bar: the same
+   program without it needed 15.7 ms with 500 and 5.2 with 200. **Made cheaper on 25 Dec**, with the same packets in the same order; old and new
+   program by turns on one machine, three runs each, median (all runs), no player lost:
+
+   | Players apart | Tick before | Tick now | Slowest 1% before | Slowest 1% now | Processor time a tick before | now |
+   |---|---|---|---|---|---|---|
+   | 500 | 34.3 ms (33.9 to 37.1) | 18.0 ms (17.8 to 23.2) | 78.7 ms | 39.3 ms | 45.8 ms | 30.2 ms |
+   | 200 | 9.4 ms (8.4 to 10.1) | 6.7 ms (6.0 to 6.7) | 25.7 ms | 12.6 ms | 14.8 ms | 12.3 ms |
+
+   Calcite was not run again beside these, so its 18.4 and 5.2 ms above are from another hour. The tables above still show the program from before.
 2. **Memory with few players on the move.** One walking player: 133 MB, Calcite 98, Pumpkin 129.
 3. **200 players who join at once** have all their chunks after 1.4 s, with Calcite after 1.2 s. They are in the world sooner, though.
 4. **Terrain** costs 14% more processor time per chunk than Calcite's, with overlapping runs, and 10% more bytes.
@@ -355,6 +364,21 @@ Middle of three runs, one run each for 50 and 500; Calcite's column is from tabl
   10.7 ms with the old list, 9.5 and 10.0 with the new one; tick thread 10.25 and 10.5 against 9.58 and 9.75 (7 % less). Start: 132 and 130 ms
   with a new world, 126 and 127 with a kept one. New terrain at view distance 32: 583 and 569 chunks a second, 5.99 and 6.10 ms of processor
   time each (means of three runs that overlap, so perhaps chance: both lists hold `mcgen`, `mcfeat` and `mcchunk` whole). The program grows from 19,805,712 to 20,734,336 bytes.
+- **A changed chunk goes out once** (25 Dec). A chunk whose light, blocks or biomes changed after its packet was made ahead used to go out as it was, with
+  corrections right behind it. Now the packet is made anew, once for everybody in that tick. Light updates per player while 20 join on normal
+  land (`test-spot`): 337 before, 161 after, 3.4 to 0.5 MB unpacked; of those, about 190 came together with their chunk before and 20 do now. Flying: 607 and
+  533, where nearly all come later. About half of all change nothing, which vanilla's rule makes too: it names every section
+  around a block whose light is written. On flat land there are none. What a join costs did not change measurably (200 bots, `test-1`, full link-time
+  optimisation, by turns, three runs each; the older build is of 24 Dec 20:26, so other changes are in it too): 4.75, 5.2 and 5.7 ms of processor time before,
+  5.15, 5.2 and 6.1 after; with chunks made before 2.55, 2.85 and 2.75, and 2.7, 2.85 and 2.95. The host took up to 5% for others in the last run.
+- **A walking mob's move** (25 Dec, `tools/pkgtest mcphys bench`, `test-3`, medians of two rounds): 325 and 333 ns before, 314 and 313 with a leaner walk
+  over the blocks around, 195 and 194 where the world can say that no fence, wall or moving piston is near (`BlockAccess.may_have_large`; the server keeps
+  one bit per section for it). On the server that is little: 200 walking bots with mobs, the same source with and without the bits, full link-time optimisation, by
+  turns on `test-1`, three runs each: tick thread 9.0, 9.4 and 10.1 ms with them, 9.7, 9.65 and 10.1 without. The runs overlap, and the host took 1 to 6 %
+  for others, so 3 % is a guess and no proof.
+- **A blast beside a great body** (25 Dec, the same benchmark and machine): what a body is exposed to is worked out from lines to every half block of it. The blocks between
+  are now looked up once for all lines (`mcphys/blast_shade.blood`): beside the dragon 1.8 and 1.9 ms instead of 3.15, beside a body of 32 blocks 19 and 20
+  instead of 37 and 38, beside a ravager 24 microseconds instead of 32 and 34. Small bodies are done as before.
 - **What joining costs, taken apart** (200 bots, full link-time optimisation, two runs each): builds of 08:31 and 09:19 took 3.5 to
   3.9 and 6.0 to 6.6 ms for each join, but 2.9 to 3.3 and 4.2 to 4.3 when somebody had been there before and every chunk was made
   (`--only joinmade`). So about half of that step is the flat world's chunks, made once by the real generator.

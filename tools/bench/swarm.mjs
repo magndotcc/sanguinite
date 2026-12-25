@@ -30,6 +30,7 @@ class LightBot {
     this.at = null; this.home = null; this.age = 0
     this.joined = false; this.closed = false; this.error = null
     this.time0 = null; this.time1 = null
+    this.kinds = new Float64Array(1024) // by packet: how many, and how many bytes; the last pair is of compressed ones, which stay unread
   }
 
   connect () {
@@ -76,19 +77,20 @@ class LightBot {
   }
 
   frame (b, p, end) {
-    this.frames++
+    this.frames++; const whole = end - p
     if (this.compress) {
       if (b[p] === 0) p++
       else {
         this.bigBytes += end - p
         // In play, everything that matters is short, but for the first packet of all.
-        if (this.state === 'play' && this.login) return
+        if (this.state === 'play' && this.login) { this.kinds[1022]++; this.kinds[1023] += whole; return }
         while (b[p++] >= 128);
         b = zlib.inflateSync(b.subarray(p, end)); p = 0; end = b.length
       }
     }
     let id = b[p++]
     if (id >= 128) id = (id & 127) | b[p++] << 7
+    if (this.state === 'play') { this.kinds[id * 2]++; this.kinds[id * 2 + 1] += whole }
     this.packet(id, b, p, end)
   }
 
@@ -183,11 +185,11 @@ parentPort.on('message', async m => {
     await Promise.all(all)
   }
   if (m.do === 'mode') mode = m.mode
-  if (m.do === 'mark') { lags = []; for (const b of bots) { b.time0 = null; b.before = b.count() } }
+  if (m.do === 'mark') { lags = []; for (const b of bots) { b.time0 = null; b.kinds.fill(0); b.before = b.count() } }
   if (m.do === 'close') { for (const b of bots) { b.closed = true; b.socket?.destroy() } parentPort.postMessage({ id: m.id }); process.exit(0) }
   lags.sort((a, b) => a - b)
   parentPort.postMessage({
-    id: m.id, lagP99: lags[Math.floor(lags.length * 0.99)] ?? 0,
+    id: m.id, lagP99: lags[Math.floor(lags.length * 0.99)] ?? 0, kinds: bots.reduce((a, b) => a.map((v, i) => v + b.kinds[i]), new Float64Array(1024)),
     bots: bots.map(b => {
       const c = b.count(); const o = b.before ?? {}
       const during = Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v - (o[k] ?? 0)]))

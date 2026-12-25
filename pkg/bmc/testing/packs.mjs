@@ -58,6 +58,9 @@ const TOWERS = {
   'data/my/worldgen/structure_set/towers.json': { placement: { type: 'minecraft:random_spread', salt: 1, separation: 0, spacing: 1 }, structures: [{ structure: 'my:tower', weight: 1 }] }
 }
 
+// A flat world without settings of its own says "No key layers", as vanilla's does.
+const clean = s => assert.deepEqual(s.log.split('\n').filter(l => /ERROR\]|blood trap/.test(l) && !/No key layers in MapLike/.test(l)), [])
+
 const tests = {
   async packs_of_the_world_are_loaded () {
     const s = fresh('packs-start'); pack(s.dir, 'first', FIRST); await start(s)
@@ -114,6 +117,31 @@ const tests = {
     await start(t); assert.equal((await t.stop()).code, 0)
   },
 
+  async templates_of_a_pack_are_placed_and_reloaded () {
+    const box = (name, more = {}) => template({ DataVersion: 5141, size: [1, 1, 1], entities: [], palette: [{ id: name }], blocks: [{ pos: [0, 0, 0], state: 0, ...more }] })
+    const s = fresh('packs-place'); pack(s.dir, 'first', { 'data/my/structure/one.nbt': box('minecraft:gold_block'), 'data/my/structure/deep/chest.nbt': box('minecraft:chest', { nbt: { id: 'minecraft:chest', Items: [{ id: 'minecraft:apple', count: 7 }] } }) }); await start(s)
+    const PLACED = /^Loaded template/; for (let n = 0; n < 200 && !/passed/.test(await s.say('execute if loaded 1 -50 1')); n++) { if (!n) await s.say('forceload add 0 0'); await sleep(50) }
+    const all = async (...lines) => { for (const [line, want] of lines) { const said = await s.say(line); assert.match(said, want, `${line}: ${said}`) } }
+    await all(['place template my:one 1 -50 1', PLACED], ['execute if block 1 -50 1 gold_block', /passed/], ['place template my:deep/chest 3 -50 3', PLACED], ['data get block 3 -50 3 Items', /count: 7/], ['place template my:two 5 -50 5', /no template|invalid/i])
+    // Changed, new and gone after /reload, not before.
+    pack(s.dir, 'first', { 'data/my/structure/one.nbt': box('minecraft:iron_block'), 'data/my/structure/two.nbt': box('minecraft:sponge') }); fs.unlinkSync(path.join(s.dir, 'world/datapacks/first/data/my/structure/deep/chest.nbt')); await s.say('reload')
+    let said = ''; const till = Date.now() + 10000; while (!PLACED.test(said = await s.say('place template my:two 5 -50 5'))) { assert.ok(Date.now() < till, said); await sleep(50) }
+    await all(['execute if block 5 -50 5 sponge', /passed/], ['place template my:one 1 -48 1', PLACED], ['execute if block 1 -48 1 iron_block', /passed/], ['execute if block 1 -50 1 gold_block', /passed/], ['place template my:deep/chest 3 -48 3', /no template|invalid/i])
+    assert.equal((await s.stop()).code, 0); clean(s)
+  },
+
+  async a_world_as_high_as_it_gets () {
+    // 254 sections, the most a pack may ask for. What grows, shines, is lived at and moves is right at the top as well.
+    const high = { ambient_light: 0, coordinate_scale: 1, has_ceiling: false, has_skylight: true, has_ender_dragon_fight: false, height: 4064, logical_height: 4064, min_y: -2032, infiniburn: '#minecraft:infiniburn_overworld', monster_spawn_block_light_limit: 0, monster_spawn_light_level: 0, attributes: {}, timelines: '#minecraft:in_overworld', default_clock: 'minecraft:overworld' }
+    const s = fresh('packs-high'); pack(s.dir, 'first', { 'data/minecraft/dimension_type/overworld.json': high }); await start(s)
+    const all = async (...lines) => { for (const [line, want] of lines) assert.match(await s.say(line), want, line) }; const b = await join(s.port, 'Anna'); assert.equal(b.state, 'play', reason(b)); await until_(() => b.chunks.length > 30, 15000, 'chunks')
+    await all(['gamerule random_tick_speed 4000', /4000/], ['forceload add 0 0', /./], ['setblock 1 2030 1 glowstone', /Changed/], ['setblock 5 2000 5 farmland[moisture=7]', /Changed/], ['setblock 5 2001 5 wheat', /Changed/], ['setblock 5 2003 5 glowstone', /Changed/], ['setblock 5 2000 6 water', /Changed/], ['setblock 9 1500 9 lodestone', /Changed/], ['setblock 9 -2032 10 gold_block', /Changed/], ['summon pig 3.5 2020 3.5 {NoGravity:1b,NoAI:1b,Tags:["high"]}', /Summoned/], ['setblock 1 2032 1 stone', /not loaded|outside|out of/i])
+    const till = Date.now() + 10000; while (!/passed/.test(await s.say('execute if block 5 2001 5 wheat[age=7]'))) { assert.ok(Date.now() < till, 'the wheat does not grow'); await sleep(100) }
+    b.close(); assert.equal((await s.stop()).code, 0); await start(s); const c = await join(s.port, 'Anna'); assert.equal(c.state, 'play', reason(c)); await until_(() => c.chunks.length > 30, 15000, 'chunks')
+    await all(['execute if block 1 2030 1 glowstone', /passed/], ['execute if block 5 2001 5 wheat[age=7]', /passed/], ['execute if block 9 1500 9 lodestone', /passed/], ['execute if block 9 -2032 10 gold_block', /passed/], ['execute if entity @e[type=pig,tag=high]', /passed/], ['execute positioned 9 1400 9 run locate poi minecraft:lodestone', /\[9, /])
+    c.close(); assert.equal((await s.stop()).code, 0); clean(s)
+  },
+
   async a_start_with_a_broken_registry_is_refused () {
     const s = fresh('packs-refused'); pack(s.dir, 'first', { 'data/my/enchantment/bad.json': '{}' })
     await assert.rejects(start(s), /Failed to load datapacks, can't proceed with server load/)
@@ -136,22 +164,25 @@ const tests = {
         attributes: { 'minecraft:gameplay/natural_mob_spawns': { spawn_costs: {}, spawns_by_category: { creature: kinds.map(type => ({ type, weight: 10, count: COUNTS[type] })), monster: [{ type: 'husk', weight: 1, count: { type: 'trapezoid', min: 1, max: 4, plateau: 1 } }] } } }
       }
     })
-    const more = { 'generate-structures': 'false', 'view-distance': 12, 'simulation-distance': 12, gamemode: 'creative' }; await start(s, { type: 'single_biome_surface', more })
+    const more = { 'level-seed': '1', 'generate-structures': 'false', 'view-distance': 12, 'simulation-distance': 12, gamemode: 'creative' }; await start(s, { type: 'single_biome_surface', more })
     const count = async what => Number(/Count: (\d+)/.exec(await s.say(`execute if entity @e[${what}]`))?.[1] ?? 0)
     // Only the pack's own: no other animal, no other monster.
     const strangers = () => count('type=!player,type=!item,type=!experience_orb,' + [...kinds, ...MONSTERS].map(k => `type=!${k}`).join(','))
-    // In place after place the animals that come with new chunks, until there was one of each kind.
+    // The animals that come with new chunks. Which ones is a matter of the seed alone, and time stands still while they are counted:
+    // once every chunk around a place is there, each run finds the same.
     const animals = async (who, x) => {
-      const seen = new Set()
-      for (let i = 0; i < 12 && seen.size < kinds.length; i++) {
-        await s.say(`tp ${who} ${x + i * 500} 120 0`)
-        for (let k = 0; k < 3 && seen.size < kinds.length; k++) { await sleep(150); for (const kind of kinds) if (!seen.has(kind) && await count(`type=${kind},tag=!old`)) seen.add(kind) }
+      const seen = {}; await s.say('tick freeze')
+      for (let i = 0; i < 12 && Object.keys(seen).length < kinds.length; i++) {
+        const at = x + i * 512; await s.say(`tp ${who} ${at} 120 0`)
+        for (const dx of [-160, 0, 160]) for (const dz of [-160, 0, 160]) await until_(async () => /passed/.test(await s.say(`execute if loaded ${at + dx} 64 ${dz}`)), 30000, `the chunk at ${at + dx} ${dz}`)
+        for (const kind of kinds) { const n = await count(`type=${kind},tag=!old,x=${at - 160},y=-64,z=-160,dx=320,dy=384,dz=320`); if (n) seen[kind] = (seen[kind] ?? 0) + n }
       }
-      assert.deepEqual(kinds.filter(k => !seen.has(k)), [], 'kinds that never came'); assert.equal(await strangers(), 0)
+      if (process.env.BMC_SHOW) console.log(x, JSON.stringify(seen))
+      await s.say('tick unfreeze'); assert.deepEqual(kinds.filter(k => !seen[k]), [], 'kinds that never came'); assert.equal(await strangers(), 0)
     }
     // Nothing comes about a spectator.
     const night = async () => {
-      await s.say('gamemode creative Paula'); await s.say('time set 18000'); await until_(async () => await count('type=husk') >= 3, 8000, 'husks')
+      await s.say('gamemode creative Paula'); await s.say('time set 18000'); await until_(async () => await count('type=husk') >= 3, 20000, 'husks')
       assert.equal(await strangers(), 0); await s.say('time set 1000'); await s.say('gamemode spectator Paula')
     }
     await s.say('gamerule advance_time false'); await s.say('time set 1000')

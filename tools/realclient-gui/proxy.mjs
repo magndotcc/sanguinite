@@ -347,10 +347,15 @@ net.createServer(client => {
   const see = { s2c: reader('s2c', session), c2s: reader('c2s', session) }
   const watch = (side, d) => { try { see[side](d) } catch (e) { fact('unread', { name: side, why: String(e.message) }); see[side] = () => {} } }
   const later = to => { // passes bytes on, `delay` ms later and never out of turn
-    let due = 0
+    const queue = [] // one timer for all: timers of their own fire out of turn when a millisecond passes between two of them
+    const run = () => {
+      while (queue.length && queue[0].due <= Date.now()) { const { d } = queue.shift(); if (!to.destroyed) to.write(d) }
+      if (queue.length) setTimeout(run, Math.max(1, queue[0].due - Date.now()))
+    }
     return d => {
-      due = Math.max(due, Date.now() + delay)
-      if (due <= Date.now()) to.write(d); else setTimeout(() => to.destroyed || to.write(d), due - Date.now())
+      if (!delay && !queue.length) return to.write(d)
+      queue.push({ due: Math.max(queue.at(-1)?.due ?? 0, Date.now() + delay), d })
+      if (queue.length === 1) setTimeout(run, delay)
     }
   }
   const down = later(client); const up = later(server)

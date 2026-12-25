@@ -8,13 +8,15 @@ import { Worker } from 'worker_threads'
 import { Writer, Reader } from '../bot/lib/wire.mjs'
 import * as P from '../bot/lib/packets.mjs'
 import { Bot } from '../bot/bot.mjs'
+import { checked } from './valid.mjs'
+import * as Town from './town/scene.mjs'
 import { decodeLevelChunk } from '../bot/lib/chunks.mjs'
 
 const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, first: 1, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', walkers: 50, rest: 0, out: '/dev/stdout' }
 for (let i = 2; i < process.argv.length; i += 2) opt[process.argv[i].slice(2)] = process.argv[i + 1]
 const ROOT = process.env.BENCH_ROOT ?? '/data/workspace/bench'
 const PORT = 25571
-const SERVER_CPUS = '0-3'; const BOT_WORKERS = 4 // the bots have processors 4 to 7
+const SERVER_CPUS = process.env.BENCH_CPUS ?? '0-3'; const BOT_WORKERS = 4 // the bots have processors 4 to 7
 const SEED = '114862964781274189'
 const VIEW = 10
 const HZ = 100
@@ -128,7 +130,7 @@ function status (port) {
 class Server {
   constructor (name) { this.name = name; this.s = servers[name]; this.log = '' }
   // A folder with nothing of the last run in it, unless `keep`.
-  async start ({ flat = true, view = VIEW, keep = false } = {}) {
+  async start ({ flat = true, view = VIEW, keep = false, mobs = opt.mobs === 'on' } = {}) {
     const dir = this.dir = `${ROOT}/${this.name}/run`
     if (!keep) { fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true }); this.s.prepare(dir, flat, view) }
     const hidden = Object.keys(servers).filter(n => n !== this.name).map(n => `${ROOT}/${n}`).concat(`${ROOT}/tool`, '/data/home').filter(d => fs.existsSync(d))
@@ -146,7 +148,8 @@ class Server {
       await sleep(2)
     }
     this.startMs = performance.now() - t0
-    if (opt.mobs !== 'on') { await sleep(500); this.say('gamerule spawn_mobs false') } // --mobs on: as a player would run it, all of them
+    if (opt.bar === 'off') { await sleep(500); this.say('gamerule locator_bar false') } // without the locator bar, to see what it costs
+    if (!mobs) { await sleep(500); this.say('gamerule spawn_mobs false') } // --mobs on: as a player would run it, all of them
   }
 
   say (line) { this.p.stdin.write(line + '\n') }
@@ -186,7 +189,7 @@ class Swarm {
       w.on('message', f); w.once('error', reject)
       w.postMessage({ ...m, id, first, stride: this.workers.length })
     })))
-    return { bots: got.flatMap(g => g.bots ?? []), lag: Math.max(...got.map(g => g.lagP99 ?? 0)) }
+    return { bots: got.flatMap(g => g.bots ?? []), lag: Math.max(...got.map(g => g.lagP99 ?? 0)), kinds: got.reduce((a, g) => g.kinds ? a.map((v, i) => v + g.kinds[i]) : a, new Float64Array(1024)) }
   }
 
   // Every bot has the `want` chunks its view holds and none came for 1.5 s. A server that sends nothing for
@@ -211,8 +214,11 @@ const out = fs.openSync(opt.out, 'a')
 const cpuLine = () => fs.readFileSync('/proc/stat', 'utf8').split('\n')[0].split(/\s+/).slice(1, 9).map(Number)
 let line0 = cpuLine()
 function stolen () { const now = cpuLine(); const d = now.map((v, i) => v - line0[i]); line0 = now; return d[7] / Math.max(1, d.reduce((a, b) => a + b)) * 100 }
-const put = r => {
-  if (r.run) r.stolenPercent = stolen()
+let refused = 0 // how many results are none: then this ends with exit code 2
+const put = raw => {
+  if (raw.run) raw.stolenPercent = stolen()
+  const r = checked(raw)
+  if (r.broke) { refused++; process.stderr.write(`\n!!!! ${r.name}, ${r.what}${r.bots ? ` with ${r.bots} players` : ''}, run ${r.run}: ${r.broke}\n\n`) }
   fs.writeSync(out, JSON.stringify(r) + '\n'); process.stderr.write(JSON.stringify(r).slice(0, 260) + '\n') }
 const only = new Set(opt.only.split(','))
 const problems = bots => { const e = bots.filter(b => b.error); return e.length ? { failed: e.length, why: [...new Set(e.map(b => b.error))].slice(0, 3) } : { failed: 0 } }
@@ -243,6 +249,11 @@ async function measureJoin (name, run, made = false) {
   put({ what: made ? 'joinmade' : 'join', name, run, bots: n, ...problems(done.bots), joinsPerSecond: ok.length / (last - first) * 1000, joinMsMedian: median(ok.map(b => b.joinMs)), allChunksMs: done.last - first, unfinished: done.unfinished, fewestChunks: done.fewest, longestPauseMs: done.pause, chunksEach: median(done.bots.map(b => b.total.chunks)), kbEach: median(done.bots.map(b => b.total.bytes)) / 1024, cpuMsPerJoin: (cpuMs(s.pids()) - c0) / n, peakMb: memory(s.pids()).peak })
   await w.ask({ do: 'close' }); if (host) await host.ask({ do: 'close' }); await s.stop()
 }
+// What each player is sent in a second, by packet: how many and how many bytes of it.
+function kinds (k, per) {
+  const names = Object.fromEntries(Object.entries(P.ID.play.s2c).map(([n, id]) => [id, n]))
+  return Object.fromEntries(Array.from({ length: 512 }, (_, i) => [i === 511 ? 'compressed' : names[i] ?? i, [+(k[i * 2] / per).toFixed(2), Math.round(k[i * 2 + 1] / per)]]).filter(([, [n]]) => n > 0).sort((a, b) => b[1][1] - a[1][1]))
+}
 async function measureLoad (name, run, n, mode) {
   const s = new Server(name); await s.start(); await sleep(2000); await s.findTick()
   const w = new Swarm(n)
@@ -251,7 +262,7 @@ async function measureLoad (name, run, n, mode) {
   await w.ask({ do: 'mode', mode }); await sleep(3000)
   await w.ask({ do: 'mark' })
   const seconds = +opt.seconds; const own = []; const slices = []
-  const pids = s.pids(); const c0 = cpuMs(pids); const b0 = process.cpuUsage(); const t0 = performance.now()
+  const every = threadTimes(s.p.pid); const pids = s.pids(); const c0 = cpuMs(pids); const b0 = process.cpuUsage(); const t0 = performance.now()
   let last = s.tick && [threadTimes(s.p.pid)[s.tick][0], t0]
   const mark = s.log.length
   let asked = 0
@@ -260,6 +271,8 @@ async function measureLoad (name, run, n, mode) {
     if (s.tick) { const now = [threadTimes(s.p.pid)[s.tick][0], performance.now()]; slices.push((now[0] - last[0]) / 1e6 / (now[1] - last[1]) * 50); last = now }
     if (s.s.console && performance.now() - t0 > (asked + 1) * 5000) { asked++; s.say('tick query') }
   }
+  const later = threadTimes(s.p.pid); const others = new Map()
+  for (const t of Object.keys(later)) { let n = 'gone'; try { n = fs.readFileSync(`/proc/${s.p.pid}/task/${t}/comm`, 'utf8').trim() } catch {} const ms = (later[t][0] - (every[t]?.[0] ?? 0)) / 1e6 / seconds / 20; if (ms > 0.02) others.set(n + ' ' + t, +ms.toFixed(2)) }
   const c1 = cpuMs(pids); const t1 = performance.now(); const bu = process.cpuUsage(b0); const m = memory(pids)
   const r = await w.ask({ do: 'look' })
   const said = s.log.slice(mark); const mobs = await s.mobs()
@@ -276,9 +289,38 @@ async function measureLoad (name, run, n, mode) {
     threadMs: slices.length ? slices.reduce((a, b) => a + b) / slices.length : undefined, threadP99: slices.length ? at(slices, 0.99) : undefined,
     memory: m, kbPerBotSecond: alive.length ? sum('bytes') / 1024 / alive.length / secs : null, framesPerBotSecond: sum('frames') / alive.length / secs,
     chunksPerBotSecond: sum('chunks') / alive.length / secs, corrections: sum('corrections'), spawnY: alive[0]?.at.y,
+    kinds: kinds(r.kinds, alive.length * secs), bar: opt.bar ?? 'on', others: Object.fromEntries(others),
     botLagP99: r.lag, botCpuPercent: (bu.user + bu.system) / 1000 / (t1 - t0) * 100
   })
   await w.ask({ do: 'close' }); await s.stop()
+}
+// Players who live on a server: three towns with their machines, people far out and in the air (town/). Everybody has something to do,
+// and the result counts only when they did it and the machines ran.
+async function measureTown (name, run) {
+  const s = new Server(name); await s.start({ flat: false, mobs: true }); await sleep(1000); await s.findTick()
+  const t0 = performance.now(); const world = await Town.raise(s); const raised = (performance.now() - t0) / 1000
+  const all = Town.cast(); const w = new Town.People(all, { port: PORT, view: VIEW, seed: 26401 })
+  await w.ask('join'); await Town.equip(s, all); await sleep(3000); const ready = await w.settled(400)
+  await world.release(); await Town.lift(s, all); await sleep(300); await w.ask('begin'); await sleep(+(opt.warm ?? 20) * 1000); await w.ask('zero')
+  if (opt.signal) process.kill(s.p.pid, opt.signal) // for a profiler that waits for it
+  const seconds = +opt.seconds; const pids = s.pids(); const every = threadTimes(s.p.pid); const c0 = cpuMs(pids); const b0 = process.cpuUsage(); const mark = s.log.length
+  const slices = []; const began = performance.now(); let last = s.tick && [every[s.tick][0], began]; let asked = 0
+  while (performance.now() - began < seconds * 1000) {
+    await sleep(50)
+    if (s.tick) { const now = [threadTimes(s.p.pid)[s.tick][0], performance.now()]; slices.push((now[0] - last[0]) / 1e6 / (now[1] - last[1]) * 50); last = now }
+    if (performance.now() - began > (asked + 1) * 5000) { asked++; s.say('tick query') }
+  }
+  const secs = (performance.now() - began) / 1000; const cpu = cpuMs(pids) - c0; const bu = process.cpuUsage(b0); const later = threadTimes(s.p.pid); const m = memory(pids)
+  const { people, lag } = await w.ask('look'); const said = s.log.slice(mark); const mobs = await s.mobs(); const worked = await Town.machines(s); const kinds = opt.count && await Town.census(s, opt.count.split(','))
+  const others = {}; for (const t of Object.keys(later)) { const ms = (later[t][0] - (every[t]?.[0] ?? 0)) / 1e6 / secs / 20; if (ms > 0.02) try { others[fs.readFileSync(`/proc/${s.p.pid}/task/${t}/comm`, 'utf8').trim() + ' ' + t] = +ms.toFixed(2) } catch {} }
+  const own = k => median([...said.matchAll(k)].map(x => +x[1])); const sum = k => people.reduce((a, p) => a + p[k], 0)
+  const lazy = Town.idle(people, secs); const roles = {}; for (const p of people) (roles[p.role] ??= []).push(p.done)
+  const broke = lazy.length > 2 ? `${lazy.length} players did not play: ${lazy.join('; ')}` : worked.sorted[0] < worked.sorted[1] * 0.8 ? `the sorters did not sort: ${worked.sorted.join(' of ')}` : undefined
+  put({ what: 'town', name, run, bots: all.length, ...problems(people), unfinished: ready.unfinished, fewestChunks: ready.fewest, seconds: secs, raisedSeconds: raised, mobs, kinds, worked, lazy, roles,
+    cpuPercent: cpu / secs / 10, tickMs: own(/verage time per tick: ([\d.]+) ?ms/g), tickP50: own(/P50: ([\d.]+) ?ms/g), tickP95: own(/P95: ([\d.]+) ?ms/g), tickP99: own(/P99: ([\d.]+) ?ms/g), threadMs: slices.length ? slices.reduce((a, b) => a + b) / slices.length : undefined, threadP50: median(slices), threadP99: slices.length ? at(slices, 0.99) : undefined,
+    memory: m, kbPerBotSecond: sum('bytes') / 1024 / people.length / secs, chunks: sum('chunks'), corrections: sum('corrections'), corrected: Object.fromEntries(people.filter(p => p.corrections).map(p => [p.name, p.corrections])), waited: Object.fromEntries(people.filter(p => p.waited).map(p => [p.name, p.waited])), others, botLagP99: lag, botCpuPercent: (bu.user + bu.system) / 1000 / secs / 10,
+    faults: Object.fromEntries(people.filter(p => Object.keys(p.faults).length).map(p => [p.name, p.faults])), extra: Object.fromEntries(people.map(p => [p.name, p.extra])), broken: [...new Set(people.flatMap(p => p.broken))].slice(0, 5), broke })
+  await w.ask('close').catch(() => {}); await s.stop()
 }
 async function measureChunks (name, run) { // one player with the widest view, in terrain nobody has seen
   if (!servers[name].terrain) { put({ what: 'chunks', name, run, skipped: 'its world is flat' }); return }
@@ -367,6 +409,9 @@ async function measureTiles (name, run) {
   for (const [kind, lines] of Object.entries(TILES)) {
     const s = new Server(name); await s.start(); await sleep(500); await s.findTick()
     const w = new Swarm(1); await w.ask({ do: 'join', gap: 0 }); await w.settled()
+    // Since 25 Dec 2026: the chunks have to be there before the blocks, which else sometimes met "That position is not loaded". These 64
+    // chunks stay loaded in every kind, `nothing` too, so results from before cannot be compared with those from after.
+    s.say('forceload add -64 -64 63 63'); await sleep(4000)
     const before = s.log.length; for (const l of lines) s.say(l)
     await sleep(6000)
     // Every line has to have worked, or this would measure an empty world.
@@ -417,11 +462,12 @@ const attempt = async (what, name, run, f) => { try { await f() } catch (e) { pu
 for (let run = +opt.first; run < +opt.first + +opt.runs; run++) {
   // The servers take turns, so that a change of the machine's mood hits all of them.
   const turn = names.map((_, i) => names[(i + run - 1) % names.length])
-  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['herd', measureHerd], ['tiles', measureTiles], ['life', measureLife]]) {
+  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['herd', measureHerd], ['tiles', measureTiles], ['life', measureLife], ['town', measureTown]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
   if (only.has('load')) {
     for (const n of opt.bots.split(',').map(Number)) for (const mode of n === 1 ? ['spread'] : opt.modes.split(',')) for (const name of turn) await attempt('load', name, run, () => measureLoad(name, run, n, mode))
   }
 }
-process.exit(0)
+if (refused) process.stderr.write(`\n!!!! ${refused} of the results above are NO measurements\n`)
+process.exit(refused ? 2 : 0)

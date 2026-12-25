@@ -65,6 +65,8 @@ export async function play (plan, opts) {
       const late = (async () => { while (!done) { await sleep(500); if (now() - from > (SPOILT ? 8000 : 60000) && !done && !stopping && !me.gone) { fault('no-answer', `/${line} has no answer after 60 s`); return null } } return null })()
       const say = await Promise.race([spoil === 'no-answer' && line.startsWith('save-all') ? new Promise(() => {}) : this.send(2, line), late])
       done = true
+      const took = now() - from
+      if (took > 1000) note(`SLOW ${Math.round(took)} ms for /${line.slice(0, 60)}${say === null ? ' (no answer before the end)' : ''}`)
       return say
     }
   }
@@ -190,6 +192,7 @@ export async function play (plan, opts) {
     where () { const p = this.lastPosition; return p ? `${this.dim} ${p.x.toFixed(1)} ${p.y.toFixed(1)} ${p.z.toFixed(1)}` : 'nowhere yet' }
     /** Notes where they are, for when they come back. */
     keep () {
+      if (this.unsure) return last.delete(this.name)
       // Who is cut off right after a walk may have steps on the way that the server never reads.
       if (now() - (this.walked ?? -1e9) < 5000) return last.delete(this.name)
       if (this.lastPosition && this.settled && !this.dead) last.set(this.name, { dim: this.dim, x: this.lastPosition.x, z: this.lastPosition.z })
@@ -199,7 +202,7 @@ export async function play (plan, opts) {
   async function join (name, view, stay) {
     const old = online.get(name)
     if (old) { old.keep(); old.away2 = true; old.mine = true; old.turn++; clearInterval(old.clock) }
-    const p = new Player(name, view), from = now(), inBoot = boot
+    const p = new Player(name, view), rival = old && !old.joined ? old : null, from = now(), inBoot = boot
     online.set(name, p)
     note(`${name} comes`)
     const gone = () => stopping || p.mine || boot !== inBoot
@@ -211,6 +214,8 @@ export async function play (plan, opts) {
     while (!p.joined) {
       await sleep(20)
       if (gone()) return
+      // Two on their way in at once: whoever the server hears last stays, and the other is told.
+      if (rival && p.closed && /duplicate_login/.test(JSON.stringify(p.disconnectReason?.text ?? ''))) { rival.close(); online.delete(name); return note(`${name}: the first of the two stays`) }
       if (p.closed || p.loginDisconnect) { fault('thrown-out', `${name} is refused: ${JSON.stringify(p.loginDisconnect?.text ?? p.disconnectReason ?? p.connectionError?.message)}`); return }
       if (now() - from > IN_TIME) { fault('late-join', `${name} is not in after 30 s; they are at ${p.state}`); return }
     }
@@ -298,6 +303,8 @@ export async function play (plan, opts) {
       }
       if (now() - from > IN_TIME) { if (t.sure || t.kind === 'block') fault(`lost-${t.kind}`, `${id} is not at ${t.dim} ${t.x} ${t.y} ${t.z} after 30 s: ${said}`); break }
       await sleep(200)
+      // Somebody else who looked here, or an event, may have let go of the chunk meanwhile.
+      if (!gone()) await force('add', t)
     }
     if (!forcedAt(t) && !gone()) await force('remove', t)
   }
@@ -335,9 +342,11 @@ export async function play (plan, opts) {
       const p = online.get(e.who); if (!p?.joined || p.heading) return
       const from = now(); p.turn++; p.settled = false
       last.delete(e.who)
-      const before = p.moved
+      const before = p.moved, n = p.trips = (p.trips ?? 0) + 1
       const said = await rcon.run(`execute in ${e.dim} run tp ${e.who} ${e.x} ${DIMS[e.dim]} ${e.z}`)
-      if (said === null) return
+      // Told nothing, nobody knows where they are; and of two at once the later counts.
+      if (said === null) { p.unsure = true; last.delete(e.who); return }
+      if (n !== p.trips || p.unsure) return
       if (!/^Teleported/.test(said)) return note(`${e.who} is not teleported: ${said}`)
       last.set(e.who, { dim: e.dim, x: e.x, z: e.z })
       while (p.moved === before || p.dim !== e.dim) { if (p.mine || p.closed || stopping) return; if (now() - from > IN_TIME) return fault('late-chunks', `${e.who} is not told of their teleport after 30 s`); await sleep(20) }
@@ -404,6 +413,7 @@ export async function play (plan, opts) {
   fs.writeFileSync(path.join(opts.dir, 'server.properties'), Object.entries(props).map(([k, v]) => `${k}=${v}\n`).join(''))
   process.on('exit', () => { try { server?.proc.kill('SIGKILL') } catch {} })
   const settle = async list => { for (const x of await Promise.allSettled(list)) if (x.status === 'rejected') fault('tool', String(x.reason?.stack ?? x.reason)) }
+  let left = 0
   for (const b of plan.boots) {
     if (!await start()) return { faults, story }
     const work = []
@@ -419,6 +429,7 @@ export async function play (plan, opts) {
     if (b.stop.patient) await settle(work)
     await stop(b.stop.how)
     await settle(work)
+    if (opts.worlds) fs.cpSync(path.join(opts.dir, 'world'), path.join(opts.dir, `world-${++left}`), { recursive: true })
     if (faults.length) return { faults, story }
   }
   // Everything is looked for on a server started once more, and everybody comes back.
@@ -433,7 +444,7 @@ export async function play (plan, opts) {
 if (process.argv[1]?.endsWith('play.mjs')) {
   const arg = k => { const i = process.argv.indexOf(`--${k}`); return i < 0 ? undefined : process.argv[i + 1] }
   const plan = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
-  const r = await play(plan, { bin: path.resolve(arg('bin')), data: path.resolve(arg('data')), dir: path.resolve(arg('dir')), port: Number(arg('port')), spoil: arg('spoil'), cpus: arg('cpus')?.split(',') }).catch(e => ({ faults: [{ kind: 'tool', text: e.stack, at: 0 }], story: [] }))
+  const r = await play(plan, { bin: path.resolve(arg('bin')), data: path.resolve(arg('data')), dir: path.resolve(arg('dir')), port: Number(arg('port')), spoil: arg('spoil'), worlds: process.argv.includes('--keep-worlds'), cpus: arg('cpus')?.split(',') }).catch(e => ({ faults: [{ kind: 'tool', text: e.stack, at: 0 }], story: [] }))
   fs.writeFileSync(process.argv[2].replace(/\.json$/, '.out.json'), JSON.stringify(r))
   process.exit(0)
 }

@@ -499,6 +499,11 @@ public final class Rig {
             log(ENTITY, hash(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath()), (int) Math.floor(e.getX()), (int) Math.floor(e.getY()), (int) Math.floor(e.getZ()), extra);
             if (loose) {
                 if (e instanceof net.minecraft.world.entity.item.ItemEntity) {
+                    // The sideways speed it is born with comes from its own source too, unless the thrower gave it one.
+                    if (e.getDeltaMovement().y == 0.2) {
+                        var own = new LegacyRandomSource(e.getId() * 1000L + 500);
+                        e.setDeltaMovement(own.nextDouble() * 0.2 - 0.1, 0.2, own.nextDouble() * 0.2 - 0.1);
+                    }
                     entities.add(e);
                     Placed p = new Placed(e, this);
                     placedIn.put(e, p);
@@ -544,6 +549,8 @@ public final class Rig {
             // Those that come into being meanwhile wait for the next tick.
             for (Entity e : new ArrayList<>(entities)) {
                 if (e.isRemoved()) continue;
+                // Nobody knows the seed of an entity's own source, which pushes it out of a block: here it goes by its number and the tick.
+                put(Entity.class, e, "random", new LegacyRandomSource(e.getId() * 1000L + time));
                 e.commonTick();
                 e.tick();
             }

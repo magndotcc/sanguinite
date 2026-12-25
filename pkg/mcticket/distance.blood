@@ -5,7 +5,8 @@ pub const PLAYER_TICKET_LEVEL: i32 = 31
 pub const MAX_CHUNK_COORDINATE: i32 = 2097061
 pub const SPAWN_DISTANCE: i32 = 8
 pub const PLAYER_DISTANCE: i32 = 32
-const SURE_SPAWN_DISTANCE: i32 = 5
+/// Of a player in this chunk or one as far away as this, the middle of a chunk is less than 128 blocks away: 88 on each axis.
+pub const SURE_SPAWN_DISTANCE: i32 = 5
 const NOT_SIMULATED: i32 = 33
 const MAX_IN_EXECUTION: u64 = 4
 const QUEUE_LEVELS: i32 = 46
@@ -15,15 +16,20 @@ const NEAR_NONE: i32 = -1
 /// What `NearLevels.get` gives for a chunk whose level must be read from its table.
 const NEAR_UNKNOWN: i32 = -2
 
-const NEAR_SLOTS: u64 = 16384
+/// The table's sides are two to so many: at first, and at most.
+const NEAR_BITS: u32 = 7
+const NEAR_MOST_BITS: u32 = 9
 const NEAR_TAG: u64 = 0x3FFFFFFFFFFFF
 
-fn near_slot(chunk: i64) -> u64 {
-    let x = unpack_chunk_x(chunk)
-    let z = unpack_chunk_z(chunk)
-    (((z & 127) << 7) | (x & 127)).to_u64()
+@inline(always)
+fn near_slot(chunk: i64, bits: u32) -> u64 {
+    let side = (1u32 << bits) - 1
+    let x = unpack_chunk_x(chunk).cast_unsigned() & side
+    let z = unpack_chunk_z(chunk).cast_unsigned() & side
+    ((z << bits) | x).to_u64()
 }
 
+/// Which chunk of those that share a place it is; more than that needs, so that the table can grow.
 fn near_tag(chunk: i64) -> u64 {
     let x = unpack_chunk_x(chunk)
     let z = unpack_chunk_z(chunk)
@@ -32,36 +38,46 @@ fn near_tag(chunk: i64) -> u64 {
     xx | (zz << 25)
 }
 
-/// A tracker's levels as a 128×128 direct table keyed on chunk coordinates, with a fallback
-/// set for chunks whose slot is displaced; order still lives in the tracker's own table.
+/// A tracker's levels as a direct table of 128×128 places by chunk coordinates, and beside it those whose place another chunk
+/// has. With many of these the table grows, up to 512×512: that is for many players far from one another. The order of the
+/// chunks lives in the tracker's own table.
 pub struct NearLevels {
     pub slots: Vec<u64>
-    pub displaced: LongMap<u8>
+    bits: u32
+    pub displaced: LongMap<i32>
 }
 
 pub fn NearLevels.new() -> NearLevels {
-    NearLevels { slots: Vec.new(), displaced: LongMap.new(16) }
+    NearLevels { slots: Vec.new(), bits: NEAR_BITS, displaced: LongMap.new(16) }
 }
 
 pub fn NearLevels.get(n: NearLevels, chunk: i64) -> i32 {
     if n.slots.is_empty() {
         return NEAR_NONE
     }
-    let s = n.slots[near_slot(chunk)]
+    let s = n.slots[near_slot(chunk, n.bits)]
     if s != 0u64 && (s & NEAR_TAG) == near_tag(chunk) {
         return (s >> 50).to_i32() - 1
     }
     if n.displaced.is_empty() {
         return NEAR_NONE
     }
-    NEAR_UNKNOWN
+    let level = n.displaced.get_cloned(chunk) ?? NEAR_NONE
+    if level < NEAR_NONE { NEAR_UNKNOWN } else { level }
 }
 
 pub fn NearLevels.set(mut n: NearLevels, chunk: i64, level: i32) {
     if n.slots.is_empty() {
-        n.slots = Vec.filled(NEAR_SLOTS, 0u64)
+        n.slots = Vec.filled(1u64 << (2 * n.bits), 0u64)
     }
-    let at = near_slot(chunk)
+    if n.put(chunk, level) && n.displaced.len() > n.slots.len() / 16 && n.bits < NEAR_MOST_BITS {
+        n.grow()
+    }
+}
+
+/// Whether it found no place in the table.
+fn NearLevels.put(mut n: NearLevels, chunk: i64, level: i32) -> bool {
+    let at = near_slot(chunk, n.bits)
     let tag = near_tag(chunk)
     let s = n.slots[at]
     if s == 0u64 || (s & NEAR_TAG) == tag {
@@ -71,18 +87,42 @@ pub fn NearLevels.set(mut n: NearLevels, chunk: i64, level: i32) {
             if !n.displaced.is_empty() {
                 let _ = n.displaced.remove(chunk)
             }
-            return
+            return false
         }
         n.slots[at] = 0u64
     }
-    n.displaced.insert(chunk, 1u8)
+    n.displaced.insert(chunk, if level >= 0 { level } else { NEAR_UNKNOWN })
+    true
+}
+
+/// Four times the places.
+fn NearLevels.grow(mut n: NearLevels) {
+    let old = std.mem.take(mut n.slots)
+    let side = (1u64 << n.bits) - 1
+    let bits = n.bits
+    n.bits += 1
+    n.slots = Vec.filled(1u64 << (2 * n.bits), 0u64)
+    for at in 0..old.len() {
+        let s = old[at]
+        if s == 0u64 { continue }
+        // The place has the low bits of the coordinates, the tag all but the lowest seven.
+        let bit = n.bits - 1
+        let x = (at & side) | ((s & 0x1FFFFFF) << 7 & (1u64 << bit))
+        let z = (at >> bits) | ((s >> 25 & 0x1FFFFFF) << 7 & (1u64 << bit))
+        n.slots[z << n.bits | x] = s
+    }
+    let left = std.mem.replace(mut n.displaced, LongMap.new(16))
+    for chunk in left.keys_order() {
+        let level = left.get_cloned(chunk) ?? NEAR_UNKNOWN
+        if level < 0 { n.displaced.insert(chunk, level) } else { let _ = n.put(chunk, level) }
+    }
 }
 
 pub fn NearLevels.remove(mut n: NearLevels, chunk: i64) {
     if n.slots.is_empty() {
         return
     }
-    let at = near_slot(chunk)
+    let at = near_slot(chunk, n.bits)
     let s = n.slots[at]
     if s != 0u64 && (s & NEAR_TAG) == near_tag(chunk) {
         n.slots[at] = 0u64
@@ -1088,6 +1128,21 @@ pub fn DistanceManager.simulation_levels(dm: DistanceManager) -> Vec<(i64, i32)>
 
 pub fn DistanceManager.spawn_distances(dm: DistanceManager) -> Vec<(i64, i32)> {
     map_pairs(dm.spawn_levels.chunks)
+}
+
+/// The same into a list that keeps its room.
+pub fn DistanceManager.spawn_distances_into(dm: DistanceManager, mut out: Vec<(i64, i32)>) { dm.spawn_levels.chunks.pairs_order_into(mut out) }
+
+/// Whether the players it knows are these, each in this chunk, and no others.
+pub fn DistanceManager.tracks_only(dm: DistanceManager, all: [(i64, i32)]) -> bool {
+    let n: u64 = 0
+    for k in dm.players.at.keys_order() { if dm.players.at.get_view(k) is .Some(list) { n += list.len() } }
+    if n != all.len() { return false }
+    for (chunk, player) in all {
+        let there = if dm.players.at.get_view(chunk) is .Some(list) { list.contains(player) } else { false }
+        if !there { return false }
+    }
+    true
 }
 
 pub fn DistanceManager.player_distances(dm: DistanceManager) -> Vec<(i64, i32)> {

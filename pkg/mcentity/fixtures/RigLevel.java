@@ -241,6 +241,9 @@ public class RigLevel extends FakeLevel {
     @Override public boolean addFreshEntity(Entity e) {
         // The bolt of a skeleton horse's trap: mcobject's, and only to be seen. It takes an id and a seed all the same.
         if (e instanceof net.minecraft.world.entity.LightningBolt) return true;
+        // Vanilla walks effects by hashes that differ at every start; here in the order they came, as we do.
+        if (Rig.drawn && e instanceof net.minecraft.world.entity.LivingEntity l && !(get(net.minecraft.world.entity.LivingEntity.class, "activeEffects", l) instanceof LinkedHashMap))
+            put(net.minecraft.world.entity.LivingEntity.class, "activeEffects", l, new LinkedHashMap<>((Map<?, ?>) get(net.minecraft.world.entity.LivingEntity.class, "activeEffects", l)));
         Seat s = new Seat();
         s.e = e;
         e.setLevelCallback(new EntityInLevelCallback() {
@@ -350,9 +353,19 @@ public class RigLevel extends FakeLevel {
     @Override public void broadcastDamageEvent(Entity e, DamageSource s) { event("D " + e.getId() + " " + access.lookupOrThrow(Registries.DAMAGE_TYPE).getId(s.type())); }
     @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int limit) {
         if (getBlockState(pos) == state) return false;
+        BlockState old = getBlockState(pos);
         put(pos.getX(), pos.getY(), pos.getZ(), state);
+        if (Rig.drawn) reshaped(pos, old, state);
         event("B " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + Block.getId(state));
         return true;
+    }
+    /** `ServerLevel.sendBlockUpdated`, for whoever is on their way. */
+    void reshaped(BlockPos at, BlockState old, BlockState now) {
+        getPathTypeCache().invalidate(at);
+        if (!net.minecraft.world.phys.shapes.Shapes.joinIsNotEmpty(old.getCollisionShape(this, at), now.getCollisionShape(this, at), net.minecraft.world.phys.shapes.BooleanOp.NOT_SAME)) return;
+        var todo = new ArrayList<net.minecraft.world.entity.ai.navigation.PathNavigation>();
+        for (Entity e : entities) if (e instanceof net.minecraft.world.entity.Mob m && m.getNavigation().shouldRecomputePath(at)) todo.add(m.getNavigation());
+        for (var nav : todo) nav.recomputePath();
     }
     /** No structure is anywhere: cats and others ask when they spawn. */
     @Override public net.minecraft.world.level.StructureManager structureManager() {

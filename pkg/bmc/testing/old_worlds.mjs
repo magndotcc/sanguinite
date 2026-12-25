@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Worlds as older versions saved them, opened by the real server and played in: node pkg/bmc/testing/old_worlds.mjs [test ...]
+// Run it twice: as it is (worlds made with structures switched off), and with STRUCTURES=1.
 // Each holds the same: a gold block, a chest, a sign, a pig with a name, a player with things, a score, a changed rule and a
 // block in the nether. They are written here by hand, in the form of their version, from what is known of it; no file is vanilla's.
 import assert from 'assert/strict'
@@ -9,6 +10,9 @@ import path from 'path'
 import zlib from 'zlib'
 import { join, reason, runTests, until_ } from './client.mjs'
 import { Server } from './server.mjs'
+
+/** STRUCTURES=1: worlds with structures, whose generator has all of theirs; without, it is another way through the server. */
+const STRUCTURES = Number(process.env.STRUCTURES ?? 0)
 
 // ---- NBT ----
 const tag = (t, v) => ({ t, v }); const byte = v => tag(1, v), short = v => tag(2, v), int = v => tag(3, v), long = v => tag(4, BigInt(v)), float = v => tag(5, v), double = v => tag(6, v)
@@ -70,7 +74,7 @@ const versions = {
       dat(path.join(world, 'playerdata', uuid(ID) + '.dat'), { DataVersion: int(number), UUIDMost: long(ID.readBigInt64BE(0)), UUIDLeast: long(ID.readBigInt64BE(8)), Pos: [double(1.5), double(64), double(1.5)], Motion: [double(0), double(0), double(0)], Rotation: [float(90), float(0)], Dimension: int(0), Health: float(13), foodLevel: int(15), foodSaturationLevel: float(2), XpLevel: int(12), XpTotal: int(200), XpP: float(0.5), playerGameType: int(0), OnGround: byte(1), SelectedItemSlot: int(2),
         Inventory: [item('minecraft:log', 32, 0, 2), item('minecraft:iron_pickaxe', 1, 1, 7, { ench: [{ id: short(32), lvl: short(3) }] }), item('minecraft:diamond_helmet', 1, 103, 0)], EnderItems: [item('minecraft:emerald', 9, 4)] })
       dat(path.join(world, 'data/scoreboard.dat'), { data: { Objectives: [{ Name: 'points', DisplayName: 'Points', CriteriaName: 'dummy', RenderType: 'integer' }], PlayerScores: [{ Name: 'Anna', Objective: 'points', Score: int(42), Locked: byte(0) }], Teams: [] } })
-      dat(path.join(world, 'level.dat'), { Data: { DataVersion: int(number), Version: { Id: int(number), Name: '1.12.2', Snapshot: byte(0) }, version: int(19133), LevelName: 'old', generatorName: 'default', generatorVersion: int(1), generatorOptions: '', RandomSeed: long(1234), MapFeatures: byte(0), initialized: byte(1), GameType: int(0), hardcore: byte(0), allowCommands: byte(0), Difficulty: byte(2), DifficultyLocked: byte(0), SpawnX: int(2), SpawnY: int(64), SpawnZ: int(2), Time: long(5000), DayTime: long(6000), LastPlayed: long(1500000000000n), raining: byte(0), thundering: byte(0), rainTime: int(90000), thunderTime: int(90000), clearWeatherTime: int(0), GameRules: { keepInventory: 'true', doMobSpawning: 'false', randomTickSpeed: '3' } } })
+      dat(path.join(world, 'level.dat'), { Data: { DataVersion: int(number), Version: { Id: int(number), Name: '1.12.2', Snapshot: byte(0) }, version: int(19133), LevelName: 'old', generatorName: 'default', generatorVersion: int(1), generatorOptions: '', RandomSeed: long(1234), MapFeatures: byte(STRUCTURES), initialized: byte(1), GameType: int(0), hardcore: byte(0), allowCommands: byte(0), Difficulty: byte(2), DifficultyLocked: byte(0), SpawnX: int(2), SpawnY: int(64), SpawnZ: int(2), Time: long(5000), DayTime: long(6000), LastPlayed: long(1500000000000n), raining: byte(0), thundering: byte(0), rainTime: int(90000), thunderTime: int(90000), clearWeatherTime: int(0), GameRules: { keepInventory: 'true', doMobSpawning: 'false', randomTickSpeed: '3' } } })
     }, log: 'birch_log'
   },
   '1.16.5': {
@@ -88,7 +92,7 @@ const versions = {
       dat(path.join(world, 'data/scoreboard.dat'), { DataVersion: int(number), data: { Objectives: [{ Name: 'points', DisplayName: '{"text":"Points"}', CriteriaName: 'dummy', RenderType: 'integer' }], PlayerScores: [{ Name: 'Anna', Objective: 'points', Score: int(42), Locked: byte(0) }], Teams: [] } })
       const noise = (settings, source) => ({ type: 'minecraft:noise', seed: long(1234), settings, biome_source: source })
       dat(path.join(world, 'level.dat'), { Data: { DataVersion: int(number), Version: { Id: int(number), Name: '1.16.5', Snapshot: byte(0) }, version: int(19133), LevelName: 'old', initialized: byte(1), GameType: int(0), hardcore: byte(0), allowCommands: byte(0), Difficulty: byte(2), DifficultyLocked: byte(0), SpawnX: int(2), SpawnY: int(64), SpawnZ: int(2), SpawnAngle: float(0), Time: long(5000), DayTime: long(6000), LastPlayed: long(1600000000000n), raining: byte(0), thundering: byte(0), rainTime: int(90000), thunderTime: int(90000), clearWeatherTime: int(0), GameRules: { keepInventory: 'true', doMobSpawning: 'false', randomTickSpeed: '3' }, DataPacks: { Enabled: ['vanilla'], Disabled: [] },
-        WorldGenSettings: { seed: long(1234), generate_features: byte(0), bonus_chest: byte(0), dimensions: { 'minecraft:overworld': { type: 'minecraft:overworld', generator: noise('minecraft:overworld', { type: 'minecraft:vanilla_layered', seed: long(1234), large_biomes: byte(0) }) }, 'minecraft:the_nether': { type: 'minecraft:the_nether', generator: noise('minecraft:nether', { type: 'minecraft:multi_noise', seed: long(1234), preset: 'minecraft:nether' }) }, 'minecraft:the_end': { type: 'minecraft:the_end', generator: noise('minecraft:end', { type: 'minecraft:the_end', seed: long(1234) }) } } } } })
+        WorldGenSettings: { seed: long(1234), generate_features: byte(STRUCTURES), bonus_chest: byte(0), dimensions: { 'minecraft:overworld': { type: 'minecraft:overworld', generator: noise('minecraft:overworld', { type: 'minecraft:vanilla_layered', seed: long(1234), large_biomes: byte(0) }) }, 'minecraft:the_nether': { type: 'minecraft:the_nether', generator: noise('minecraft:nether', { type: 'minecraft:multi_noise', seed: long(1234), preset: 'minecraft:nether' }) }, 'minecraft:the_end': { type: 'minecraft:the_end', generator: noise('minecraft:end', { type: 'minecraft:the_end', seed: long(1234) }) } } } } })
     }, log: 'birch_log'
   },
   '1.21.4': {
@@ -108,7 +112,7 @@ const versions = {
       dat(path.join(world, 'data/scoreboard.dat'), { DataVersion: int(number), data: { Objectives: [{ Name: 'points', DisplayName: '{"text":"Points"}', CriteriaName: 'dummy', RenderType: 'integer', display_auto_update: byte(0) }], PlayerScores: [{ Name: 'Anna', Objective: 'points', Score: int(42), Locked: byte(0) }], Teams: [], DisplaySlots: {} } })
       const noise = (settings, biome_source) => ({ type: 'minecraft:noise', settings, biome_source })
       dat(path.join(world, 'level.dat'), { Data: { DataVersion: int(number), Version: { Id: int(number), Name: '1.21.4', Series: 'main', Snapshot: byte(0) }, version: int(19133), LevelName: 'old', initialized: byte(1), GameType: int(0), hardcore: byte(0), allowCommands: byte(0), Difficulty: byte(2), DifficultyLocked: byte(0), SpawnX: int(2), SpawnY: int(64), SpawnZ: int(2), SpawnAngle: float(0), Time: long(5000), DayTime: long(6000), LastPlayed: long(1700000000000n), raining: byte(0), thundering: byte(0), rainTime: int(90000), thunderTime: int(90000), clearWeatherTime: int(0), GameRules: { keepInventory: 'true', doMobSpawning: 'false', randomTickSpeed: '3' }, DataPacks: { Enabled: ['vanilla'], Disabled: [] }, WasModded: byte(0), ServerBrands: ['vanilla'],
-        WorldGenSettings: { seed: long(1234), generate_features: byte(0), bonus_chest: byte(0), dimensions: { 'minecraft:overworld': { type: 'minecraft:overworld', generator: noise('minecraft:overworld', { type: 'minecraft:multi_noise', preset: 'minecraft:overworld' }) }, 'minecraft:the_nether': { type: 'minecraft:the_nether', generator: noise('minecraft:nether', { type: 'minecraft:multi_noise', preset: 'minecraft:nether' }) }, 'minecraft:the_end': { type: 'minecraft:the_end', generator: noise('minecraft:end', { type: 'minecraft:the_end' }) } } } } })
+        WorldGenSettings: { seed: long(1234), generate_features: byte(STRUCTURES), bonus_chest: byte(0), dimensions: { 'minecraft:overworld': { type: 'minecraft:overworld', generator: noise('minecraft:overworld', { type: 'minecraft:multi_noise', preset: 'minecraft:overworld' }) }, 'minecraft:the_nether': { type: 'minecraft:the_nether', generator: noise('minecraft:nether', { type: 'minecraft:multi_noise', preset: 'minecraft:nether' }) }, 'minecraft:the_end': { type: 'minecraft:the_end', generator: noise('minecraft:end', { type: 'minecraft:the_end' }) } } } } })
     }, log: 'birch_log'
   }
 }

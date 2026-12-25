@@ -75,6 +75,8 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | the same, animals: wild ones, those in water, pets, horses and cattle | 300 scenes, 551,008 ticks, half of the scenes with saving and loading | mcentity | All pass |
 | scenes of monsters whose mobs are saved, unloaded and loaded in the middle | 150 scenes, 268,678 ticks | mcentity | All pass; riders, the ridden and the leashed stay loaded |
 | every such kind saved and loaded once by itself | 78 scenes, 26,520 ticks | mcentity | All pass |
+| scenes out of about 2,400 more drawn ones that once showed a fault: nightfinds (monsters), wildfinds (animals) | 14 scenes, 22,024 ticks | mcentity | All pass |
+| drawn scenes on uneven ground and among scaffolding: roughs, scaffolds, plates, and a creeper's potion cloud: cloud | 19 scenes, 28,409 ticks | mcentity | All pass |
 | points of interest and gossip | 11,916, 3,000 | mcbrain | All pass |
 | players using items on such mobs | 1,500, 1,000 | mcbrain | All pass |
 | gossip and prices after a cure | 1,600 | mcbrain | All pass |

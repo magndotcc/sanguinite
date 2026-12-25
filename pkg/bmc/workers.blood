@@ -56,6 +56,8 @@ pub enum Job {
     Draw(Box<Drawing>)
     /// Give freed memory back to the system.
     GiveBack
+    /// Write what was loaded at the start into a file, see asleep.blood.
+    PutAside
 }
 
 /// What a worker tells the tick.
@@ -116,6 +118,19 @@ pub struct Wires {
     pub world_closed: std.sync.Atomic<bool>
     /// A tick trapped or took too long: the world is saved and the server ends with an error.
     pub crashed: std.sync.Atomic<bool>
+    /// How far that file is, `ASIDE_...`.
+    pub aside: std.sync.Atomic<u8>
+    /// Whether what was loaded may be let go at all, whether some of it is away, and how many connections are past the
+    /// server list. Who lets go says so and then looks for connections; the net thread tells of those and then looks whether
+    /// it is away, before it goes on with a login. So one of them sees the other.
+    pub rests: bool
+    pub away: std.sync.Atomic<bool>
+    pub guests: std.sync.Atomic<u64>
+    /// When the first of them was seen.
+    pub came_ms: std.sync.Atomic<u64>
+    /// Jobs in workers' hands, and those in `jobs` that only tidy up memory. For `is_calm`, which must not take the second for work.
+    pub at_work: std.sync.Atomic<u64>
+    pub tidying: std.sync.Atomic<u64>
     /// How far saving it came then, `LEFT_...`.
     pub left: std.sync.Atomic<u8>
     /// Whether the next job of a chunk worker traps, for tests, and what the server was told to do so (`BMC_TEST_TRAP`).
@@ -170,6 +185,13 @@ pub fn Wires.with_disk(move waker: std.sys.Waker, makers: u64, move stores: Vec<
         due_ns: std.sync.Atomic.new(0),
         world_closed: std.sync.Atomic.new(false),
         crashed: std.sync.Atomic.new(false),
+        aside: std.sync.Atomic.new(ASIDE_NOT),
+        rests: false,
+        away: std.sync.Atomic.new(false),
+        guests: std.sync.Atomic.new(0),
+        came_ms: std.sync.Atomic.new(0),
+        at_work: std.sync.Atomic.new(0),
+        tidying: std.sync.Atomic.new(0),
         left: std.sync.Atomic.new(LEFT_PLAYERS),
         trap_worker: std.sync.Atomic.new(false),
         trap_test: (0, 0),
@@ -256,7 +278,7 @@ pub fn Wires.release(move w: Wires) needs { std.sys.Fs } {
 
 /// Lets go of the channels and gives back the store, which is still to be closed.
 pub fn Wires.take_apart(move w: Wires) -> Vec<mcsave.Store> {
-    let Wires { events, commands, spare, auth, answers, jobs, done, files, found, templates, reloaded, stores, formats: _, came, unsaved, flushed, keys, errands, errands_done, making, waker, lines, lost_lines: _, stopping: _, due_ns: _, world_closed: _, crashed: _, left: _, trap_worker: _, trap_test: _, trap_again: _, hands: _, runner: _, about: _ } = move w
+    let Wires { events, commands, spare, auth, answers, jobs, done, files, found, templates, reloaded, stores, formats: _, came, unsaved, flushed, keys, errands, errands_done, making, waker, lines, lost_lines: _, stopping: _, due_ns: _, world_closed: _, crashed: _, aside: _, rests: _, away: _, guests: _, came_ms: _, at_work: _, tidying: _, left: _, trap_worker: _, trap_test: _, trap_again: _, hands: _, runner: _, about: _ } = move w
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move found)
     std.sync.Channel.release(move templates)
@@ -291,14 +313,15 @@ pub fn auth_worker(w: Wires, timeout_ms: u64) needs { std.sys.Process } {
 }
 
 /// Does chunk work until the queue closes. `threshold` is the server's compression threshold.
-pub fn chunk_worker(w: Wires, m: mcchunk.Maker, threshold: i32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Allocator } {
+pub fn chunk_worker(w: Wires, m: mcchunk.Maker, threshold: i32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Allocator, mcrest.Stretch } {
     // `run_threads` has counted it in: the tick may ask before this thread runs.
     defer { let _ = w.hands.fetch_sub(1, std.sync.Ordering.AcqRel) }
     let reader = Reader.new()
     defer reader.end()
     let enc = mcwire.Encoder.new()
     if threshold >= 0 { enc.set_compression(threshold.to_u64()) }
-    while (try w.jobs.recv()).ok() is .Some(job) {
+    let busy = false
+    while w.next_job(mut busy) is .Some(job) {
         if w.trap_worker.load(std.sync.Ordering.Relaxed) { trap_on_purpose() }
         match move job {
             .Frame { key, id, body } => {
@@ -327,6 +350,7 @@ pub fn chunk_worker(w: Wires, m: mcchunk.Maker, threshold: i32) needs { std.sys.
                 if w.done.send(.Drawn { id: q.id, map: Box.new(q.map) }).is_err() { return }
             },
             .GiveBack => give_back_memory(),
+            .PutAside => w.put_aside(),
         }
     }
 }

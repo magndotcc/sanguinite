@@ -914,7 +914,7 @@ MORE += [handmade.signs, handmade.jigsaw, handmade.golems, handmade.earned, hand
 MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.arrives, seldom.allay, seldom.offended, seldom.jockeys, seldom.riding, seldom.pace, seldom.strides, seldom.homecoming, seldom.haggling, seldom.newborn, seldom.homemade, returns.boosted, returns.aboard, returns.below, returns.turning, returns.mounted, returns.ended, returns.benches, returns.pets, returns.pets_restart, returns.pets_later, returns.aloft, returns.rolled_burning, returns.rolled_flying, returns.abed, returns.bursting_dust]
 MORE += [returns.crated, returns.hopping, returns.afoot, returns.shouldered, returns.spilled, returns.settled, returns.rolled_leaving, dims.dims, dims.dims_gates, dims.dims_kept, dims.dims_shared]
 MORE += [kept.rebuilt, kept.reload_below, kept.grudges, kept.pets_nether, kept.pets_dead, kept.crossing, kept.reborn]
-MORE += [steps.footsteps, steps.trodden, steps.half_bed, steps.on_cursor, steps.locate, steps.terralith, steps.caves, steps.hollow]
+MORE += [steps.footsteps, steps.trodden, steps.half_bed, steps.on_cursor, steps.locate, steps.terralith, steps.caves, steps.hollow, steps.flat_noon, steps.leather, steps.mourned, steps.old_world, steps.many_ways, steps.highest]
 SCENES = {s.__name__: s for s in TOUR + MORE}
 steps.t = kept.t = dims.t = returns.t = quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 

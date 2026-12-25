@@ -1,0 +1,374 @@
+// Clients that send anything at any time: while dead, riding, asleep, in the credits or between two levels, several packets in
+// one tick, with windows whose block, cart or donkey has just gone. Whatever they do, no item is made or lost, and somebody who
+// has nothing to do with it is left alone. `item_count_tests.blood` does the same for every menu, bundles, leaving and restarts;
+// here things are really crafted, players ride, sleep and see the credits, and orders come between two packets of one tick.
+//   BMC_FUZZ_SECONDS=600 BMC_FUZZ_SEED=7 tools/pkgtest bmc test -k "whatever two clients send"
+namespace bmc
+
+/// What is counted: how much of what each is. Emeralds and coal turn into blocks and back, and into nothing else that can be
+/// made of what is here; the rest cannot be used up.
+const HOSTILE_WORTH: [(str, u64, i64); 8] = [
+    ("minecraft:emerald", 0, 1), ("minecraft:emerald_block", 0, 9), ("minecraft:coal", 1, 1), ("minecraft:coal_block", 1, 9),
+    ("minecraft:nether_star", 2, 1), ("minecraft:saddle", 3, 1), ("minecraft:diamond_horse_armor", 4, 1), ("minecraft:music_disc_cat", 5, 1),
+]
+const HOSTILE_SORTS: [str; 6] = ["emeralds", "coal", "stars", "saddles", "horse armour", "discs"]
+
+/// The blocks with windows, in every level at the same place over its ground.
+const HOSTILE_BLOCKS: [(str, i32, i32); 17] = [
+    ("chest", 2, 0), ("barrel", 2, 2), ("chest[type=left]", 0, 3), ("chest[type=right]", 1, 3), ("hopper", -2, 0), ("dropper", -2, 2), ("furnace", 0, -2),
+    ("crafting_table", 2, -2), ("ender_chest", -2, -2), ("jukebox", 3, 0), ("crafter", 3, 2), ("brewing_stand", 3, -2), ("anvil", -3, 0),
+    ("grindstone[face=floor]", -3, 2), ("smithing_table", -3, -2), ("beacon", 0, -3), ("loom", 1, -3),
+]
+
+const LEVEL_NAMES: [str; 3] = ["overworld", "the_nether", "the_end"]
+
+fn hostile_ground(dim: u8) -> i32 { if dim == OVERWORLD { -60 } else { 4 } }
+
+struct Hostile {
+    d: Dice
+    /// Weight and sort by item id.
+    worth: Vec<(i32, u64, i64)>
+    last: Vec<str>
+    /// How many ticks somebody was in each of these states: a test in which nobody was shows nothing.
+    slept: u64 = 0
+    won: u64 = 0
+    rode: u64 = 0
+    dead: u64 = 0
+    /// What the dead lost as in vanilla.
+    lost_by_dying: i64 = 0
+}
+
+/// In whichever level they are.
+fn Stage.lies_dead_now(mut s: Stage, i: u64) -> bool {
+    let old = s.g.visit(s.g.players[i].dim)
+    let dead = s.g.lies_dead(i) || s.g.body_slot(i) is .None
+    let _ = s.g.visit(old)
+    dead
+}
+
+fn Hostile.note(mut h: Hostile, what: str) {
+    if h.last.len() > 60 { let _ = h.last.remove(0) catch { std.NotFound => return } }
+    h.last.push(what.clone())
+}
+
+fn Hostile.add(h: Hostile, stack: mcslot.ItemStack, mut into: [i64; 6]) {
+    if stack.is_empty() { return }
+    for (id, sort, much) in h.worth { if id == stack.item_id { into[sort] += much * stack.count.to_i64() } }
+}
+
+fn Hostile.add_block(h: Hostile, s: Stage, x: i32, y: i32, z: i32, mut into: [i64; 6]) {
+    let name = s.block(x, y, z)
+    if name == "minecraft:emerald_block" { into[0] += 9 } else if name == "minecraft:coal_block" { into[1] += 9 }
+}
+
+/// The same one by one, to say what went where.
+fn Hostile.places(h: Hostile, s: Stage) -> Vec<str> {
+    let out: Vec<str> = []
+    s.all_stacks({ place, x => for (id, _, _) in h.worth { if id == x.item_id { out.push("$place: ${x.count} ${mcdata.item_name(s.g.data, x.item_id.to_u32())}") } } })
+    out
+}
+
+/// What a menu itself holds: the cursor, and what lies in a station until it closes.
+fn Hostile.add_menu(h: Hostile, m: mcitem.Menu, mut into: [i64; 6]) {
+    h.add(m.carried, mut into)
+    if m.kind.world_backed() || m.kind is .Merchant { return }
+    for s in m.own { h.add(s, mut into) }
+}
+
+/// Everything there is of what is counted: with players, in blocks, on the ground, on mounts and in carts, in all levels.
+fn Hostile.all(h: Hostile, mut s: Stage) -> [i64; 6] {
+    let n: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    for p in s.g.players {
+        for c in p.items.cells { h.add(c, mut n) }
+        for c in p.window.ender { h.add(c, mut n) }
+        h.add_menu(p.menu, mut n)
+        if p.window.own is .Some(m) { h.add_menu(m, mut n) }
+    }
+    let old = s.g.dim
+    for dim in [OVERWORLD, NETHER, THE_END] {
+        let _ = s.g.visit(dim)
+        for (_, x, z) in HOSTILE_BLOCKS {
+            let .Some(e) = s.g.level.w.tiles.get(mctile.Pos { x, y: hostile_ground(dim), z }) else { continue }
+            for k in 0u64..27 { if e.item(k) is .Some(one) { h.add(one, mut n) } }
+        }
+        // Emeralds and coal that somebody has put down, on or in the place of a block.
+        for (_, x, z) in HOSTILE_BLOCKS { for up in 0i32..2 { h.add_block(s, x, hostile_ground(dim) + up, z, mut n) } }
+        for z in [0i32, -1] { for up in 0i32..2 { h.add_block(s, 5, hostile_ground(dim) + up, z, mut n) } }
+        for who in s.g.level.w.life.es.order {
+            let .Some(i) = s.g.level.w.life.es.slot(who) else { continue }
+            let t = s.g.level.w.life.es.hot[i].type_id
+            if t == mcentity.PLAYER_TYPE_ID || s.g.level.w.life.es.hot[i].removed != 0 { continue }
+            if t == mcentity.TYPE_ITEM {
+                h.add(s.g.level.w.life.stack(s.g.level.w.life.es.cold[i].simple.stack), mut n)
+                continue
+            }
+            if s.g.level.w.life.objects.find(who) is .Some(k) { for one in s.g.level.w.life.objects.list[k].items { h.add(one, mut n) } }
+            if !mcentity.is_living(s.g.level.w.life.es, i) || !mcentity.still_alive(s.g.level.w.life.es, i) { continue }
+            for slot in 0u64..8 { h.add(s.g.level.w.life.stack(s.g.level.w.life.es.cold[i].living.equipment[slot]), mut n) }
+            if mcentity.is_horse(t) { for one in s.g.mount_chest(who, 15) { h.add(one, mut n) } }
+        }
+    }
+    let _ = s.g.visit(old)
+    n
+}
+
+fn one_click(id: i32, state: i32, slot: i16, button: i8, mode: i32) -> mcproto.PlayServerbound {
+    .ContainerClick(mcproto.ServerboundContainerClick { container_id: id, state_id: state, slot, button, input: mode, changed_slots: [], carried: mcproto.HashedStack { item: .None, count: 0, types: [], hashes: [], removed: [] } })
+}
+
+/// A click into the open window as clients make them, now and then as they never do.
+fn Hostile.click(mut h: Hostile, g: Game, i: u64) -> Vec<mcproto.PlayServerbound> {
+    let slots = g.players[i].menu.own.len() + 38
+    let slot = if h.d.one_in(12) { -999i16 } else if h.d.one_in(2000) { h.d.int().to_i16() } else { h.d.below(slots).to_i16() }
+    let id = if h.d.one_in(15) { h.d.below(101).to_i32() } else { g.players[i].menu.id }
+    let state = if h.d.one_in(4) { h.d.int() } else { g.players[i].menu.state_id }
+    let mode = [0u64, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 5, 5, 6][h.d.below(14)].to_i32()
+    let button = match mode { 2 => if h.d.one_in(4) { 40i8 } else { h.d.below(10).to_i8() }, 0 | 1 | 4 => h.d.below(2).to_i8(), _ => h.d.below(11).to_i8() }
+    // For these vanilla throws out who has no slot under the click.
+    if slot == -999 && (mode == 2 || mode == 3 || mode == 6) && !h.d.one_in(200) { slot = h.d.below(slots).to_i16() }
+    h.note("clicks slot $slot, mode $mode, button $button, window $id")
+    if mode != 5 || h.d.one_in(4) { return [one_click(id, state, slot, button, mode)] }
+    // A stack is spread over slots: begin, some slots, end.
+    let way = h.d.below(2).to_i8() * 4
+    let out = [one_click(id, state, -999i16, way, mode)]
+    for _ in 0..1 + h.d.below(4) { out.push(one_click(id, state, h.d.below(slots).to_i16(), way + 1, mode)) }
+    if !h.d.one_in(8) { out.push(one_click(id, state, -999i16, way + 2, mode)) }
+    out
+}
+
+/// What player `who` sends next.
+fn Hostile.packets(mut h: Hostile, g: Game, i: u64) -> Vec<mcproto.PlayServerbound> {
+    let kind = h.d.below(42)
+    if kind < 16 { return h.click(g, i) }
+    let ground = hostile_ground(g.players[i].dim)
+    let place = HOSTILE_BLOCKS[h.d.below(17)]
+    let pos = mcwire.BlockPos { x: place.1, y: ground, z: place.2 }
+    let held = g.players[i].items.cells[g.players[i].cell_of(0)].item_id
+    let is_block = held == (mcdata.item_find(g.data, "minecraft:emerald_block") ?? 0).to_i32() || held == (mcdata.item_find(g.data, "minecraft:coal_block") ?? 0).to_i32()
+    let menu = g.players[i].menu.id
+    let p: mcproto.PlayServerbound = match kind {
+        // A block that is put down is no item any more: that is not asked here.
+        16 | 17 | 18 | 19 | 20 => if is_block { .SetCarriedItem(mcproto.ServerboundSetCarriedItem { slot: h.d.below(9).to_i16() }) } else {
+            h.note("uses ${place.0}, holding $held")
+            .UseItemOn(mcproto.ServerboundUseItemOn { hand: 0, pos, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 5 })
+        },
+        21 | 22 | 23 => .Interact(mcproto.ServerboundInteract { entity_id: h.d.someone(g), hand: h.d.below(2).to_i32(), look: mcproto.InteractLook { x: 0.0, y: 0.5, z: 0.0 }, using_secondary_action: h.d.one_in(2) }),
+        24 => .Attack(mcproto.ServerboundAttack { entity_id: h.d.one_to_hit(g, g.players[i].entity) }),
+        // The bed.
+        40 | 41 => if is_block || g.players[i].dim != OVERWORLD { .Punch(mcproto.ServerboundPunch {}) } else { .UseItemOn(mcproto.ServerboundUseItemOn { hand: 0, pos: mcwire.BlockPos { x: 5, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 5 }) },
+        25 => .PlayerCommand(mcproto.ServerboundPlayerCommand { entity_id: g.players[i].entity, action: 5, data: 0 }),
+        26 => .PlayerCommand(mcproto.ServerboundPlayerCommand { entity_id: g.players[i].entity, action: h.d.below(7).to_i32(), data: h.d.int() }),
+        27 | 28 => .PlaceRecipe(mcproto.ServerboundPlaceRecipe { container_id: menu, recipe: h.any_recipe(g), use_max: h.d.one_in(2) }),
+        29 => .ContainerClose(mcproto.ServerboundContainerClose { container_id: if h.d.one_in(2) { menu } else { h.d.int() } }),
+        30 | 31 => .PlayerAction(mcproto.ServerboundPlayerAction { action: [3i32, 4, 6, 5, 7][h.d.below(5)], pos, direction: 1, sequence: 5 }),
+        32 => .SetCarriedItem(mcproto.ServerboundSetCarriedItem { slot: h.d.below(9).to_i16() }),
+        34 => .UseItem(mcproto.ServerboundUseItem { hand: h.d.below(2).to_i32(), sequence: 5, y_rot: 0.0f32, x_rot: 0.0f32 }),
+        35 => .ContainerButtonClick(mcproto.ServerboundContainerButtonClick { container_id: menu, button_id: h.d.int() }),
+        36 => .PickItemFromBlock(mcproto.ServerboundPickItemFromBlock { pos, include_data: h.d.one_in(2) }),
+        37 => .PlayerInput(mcproto.ServerboundPlayerInput { flags: if h.d.one_in(2) { 32 } else { 0 } }),
+        // An answer nobody waits for throws them out.
+        38 => if g.players[i].motion.awaiting is .None && !h.d.one_in(200) { .PlayerLoaded(mcproto.ServerboundPlayerLoaded {}) } else { .AcceptTeleportation(mcproto.ServerboundAcceptTeleportation { teleport_id: g.players[i].motion.teleport, x: g.players[i].at.x, y: g.players[i].at.y, z: g.players[i].at.z, y_rot: 0.0f32, x_rot: 0.0f32 }) },
+        _ => match h.d.below(8) {
+            0 => .SetBeacon(mcproto.ServerboundSetBeacon { primary: .Some(mcproto.EffectId { id: 0 }), secondary: .None }),
+            1 => .RenameItem(mcproto.ServerboundRenameItem { name: "x" }),
+            2 => .SelectTrade(mcproto.ServerboundSelectTrade { item: h.d.below(4).to_i32() }),
+            3 => .ContainerSlotStateChanged(mcproto.ServerboundContainerSlotStateChanged { slot_id: h.d.below(10).to_i32(), container_id: menu, new_state: h.d.one_in(2) }),
+            4 => .SetCreativeModeSlot(mcproto.ServerboundSetCreativeModeSlot { slot: h.d.below(46).to_i16(), stack: [0] }),
+            5 => .BundleItemSelected(mcproto.ServerboundBundleItemSelected { slot_id: h.d.below(46).to_i32(), selected_item_index: h.d.int() }),
+            6 => .PickItemFromEntity(mcproto.ServerboundPickItemFromEntity { entity_id: h.d.someone(g), include_data: h.d.one_in(2) }),
+            _ => .EditBook(mcproto.ServerboundEditBook { slot: h.d.below(41).to_i32(), pages: ["x"], title: .Some("t") }),
+        },
+    }
+    h.note("packet $kind")
+    [p]
+}
+
+/// The number of a body, cart or boat of this level: who hits an item or themselves is thrown out.
+fn Dice.one_to_hit(mut d: Dice, g: Game, me: i32) -> i32 {
+    for _ in 0..20 {
+        let id = d.someone(g)
+        let .Some(h) = g.level.w.life.es.by_entity_id(id) else { continue }
+        if g.level.w.life.es.slot(h) is .Some(i) { if g.level.w.life.es.hot[i].type_id != mcentity.TYPE_ITEM && id != me { return id } }
+    }
+    0
+}
+
+/// A recipe that what is here can be put into, or any number.
+fn Hostile.any_recipe(mut h: Hostile, g: Game) -> i32 {
+    if h.d.one_in(3) { return h.d.int() }
+    let name = ["minecraft:emerald_block", "minecraft:emerald", "minecraft:coal_block", "minecraft:coal"][h.d.below(4)]
+    if g.item_rules.recipes.find_name(name) is .Some(r) { r.to_i32() } else { h.d.below(1500).to_i32() }
+}
+
+/// What happens to a player, their window or their mount in the middle of it.
+fn Hostile.order(mut h: Hostile, who: u64) -> str {
+    let dim = h.d.below(3)
+    let y = hostile_ground(dim.to_u8())
+    let there = "execute in minecraft:${LEVEL_NAMES[dim]}"
+    let block = HOSTILE_BLOCKS[h.d.below(17)]
+    let kind = ["chest_minecart", "hopper_minecart", "oak_chest_boat", "donkey"][h.d.below(4)]
+    match h.d.below(18) {
+        13 => "time set 14000",
+        // Into the bed, if it is night; the portal out of the End shows the credits, once.
+        14 | 15 => "execute in minecraft:overworld run tp Player$who 5.5 -60 1.5",
+        16 => "execute in minecraft:the_end run tp Player$who -5.5 4.1 0.5",
+        0 | 1 | 2 => "$there run tp Player$who 0.5 $y 0.5",
+        3 | 4 => "$there positioned 0 $y 0 run kill @e[type=$kind,distance=..60,limit=1]",
+        5 | 6 => "$there run summon $kind ${h.d.below(3).to_i32() - 1}.5 $y 1.5${if kind == "donkey" { " {Tame:1b,ChestedHorse:1b}" } else { "" }}",
+        7 => "$there run setblock ${block.1} $y ${block.2} air destroy",
+        8 => "$there run setblock ${block.1} $y ${block.2} ${block.0} keep",
+        9 => "kill Player$who",
+        10 => "execute at Player$who run ride Player$who mount @e[type=$kind,distance=..60,limit=1]",
+        11 => "ride Player$who dismount",
+        12 => "gamemode ${if h.d.one_in(3) { "spectator" } else { "survival" }} Player$who",
+        _ => "execute as Player$who at @s run tp @s ~${h.d.below(3).to_i32() * 6 - 6} ~ ~",
+    }
+}
+
+/// One game until something is wrong or `until`; what was wrong, and what came before it.
+fn Stage.withstands(mut s: Stage, w: Wires, mut h: Hostile, turns: u64, until: u64) -> Option<str> needs { std.sys.Clock, std.sys.Stdio, mctrap.Traps, std.test.Asserts } {
+    s.calm()
+    for conn in [1u64, 2, 3] { s.enter(w, conn) }
+    for line in ["gamerule spawn_mobs false", "gamerule respawn_radius 0", "gamerule natural_health_regeneration true", "gamerule max_command_chain_length 100"] { s.type(w, line) }
+    for name in LEVEL_NAMES {
+        let y = if name == "overworld" { -60i32 } else { 4i32 }
+        s.type(w, "execute in minecraft:$name run forceload add -32 -32 47 47")
+        s.steps(w, 3)
+        for (block, x, z) in HOSTILE_BLOCKS { s.type(w, "execute in minecraft:$name run setblock $x $y $z $block") }
+        for (kind, more) in [("chest_minecart", ""), ("donkey", " {Tame:1b,ChestedHorse:1b}"), ("oak_chest_boat", "")] { s.type(w, "execute in minecraft:$name run summon $kind 0.5 $y 1.5$more") }
+    }
+    for line in ["setblock 5 -60 0 minecraft:red_bed[facing=north,part=foot]", "setblock 5 -60 -1 minecraft:red_bed[facing=north,part=head]", "execute in minecraft:the_end run setblock -6 4 0 minecraft:end_portal"] { s.type(w, line) }
+    s.g.rules.spawn_protection = 0
+    for conn in [1u64, 2] {
+        for (cell, name, count) in [(0u64, "minecraft:emerald", 64i32), (1, "minecraft:emerald_block", 7), (2, "minecraft:coal", 40), (3, "minecraft:nether_star", 5), (9, "minecraft:saddle", 1), (10, "minecraft:diamond_horse_armor", 1), (11, "minecraft:music_disc_cat", 1), (12, "minecraft:coal_block", 3)] { s.hold(conn, cell, name, count) }
+        s.stand(conn, 0.5, -60.0, 0.5)
+    }
+    // Who has nothing to do with it.
+    s.hold(3, 0, "minecraft:emerald", 11)
+    s.stand(3, 40.5, -60.0, 40.5)
+    s.steps(w, 5)
+    let first = h.all(mut s)
+    let wrong_for: u64 = 0
+    // The dead lose what is still in their cells when they come back, as in vanilla: what was on the cursor when their window
+    // closed, and everything of who died as a spectator and is none any more. Per player, how much that would be.
+    let doomed: [Option<[i64; 6]>; 2] = [.None, .None]
+    let was = h.places(s)
+    for _ in 0..turns {
+        if std.sys.Clock.now() > until { return .None }
+        h.d.turns += 1
+        // While something is missing nobody does anything: what is on its way arrives, what is lost stays lost.
+        if wrong_for == 0 {
+            // Asking for the next life is all they do in that tick, and until it has begun.
+            let asks: [bool; 2] = [false, false]
+            for conn in [1u64, 2] {
+                let i = s.at(conn)
+                asks[conn - 1] = s.g.players[i].trip.returning || (s.g.players[i].trip.won || doomed[conn - 1] is .Some(_)) && h.d.one_in(12)
+                if asks[conn - 1] {
+                    h.note("Player$conn asks for the next life")
+                    s.say(w, conn, .ClientCommand(mcproto.ServerboundClientCommand { action: 0 }))
+                }
+            }
+            for _ in 0..1 + h.d.below(6) {
+                let who = 1 + h.d.below(2)
+                if asks[who - 1] { continue }
+                if h.d.one_in(9) {
+                    let line = h.order(who)
+                    h.note(line)
+                    let _ = w.events.send(.Console { line })
+                    continue
+                }
+                h.note("Player$who:")
+                for p in move h.packets(s.g, s.at(who)) { s.say(w, who, p) }
+            }
+        }
+        if mctrap.caught(mut s, { mut s => s.stay_all(w) }) { return .Some("a trap") }
+        for conn in [1u64, 2, 3] { if s.g.find(conn) is .None || s.g.players[s.at(conn)].dropped { return if conn == 3 { .Some("the third was thrown out") } else {
+            h.d.gone += 1
+            if h.d.gone <= 12 { std.sys.Stdio.eprintln("thrown out after ${h.d.turns} ticks: ${std.text.join(h.last[std.num.max(h.last.len(), 14) - 14..].to_vec(), " | ")}") }
+            Option<str>.None
+        } } }
+        for conn in [1u64, 2] {
+            let i = s.at(conn)
+            if s.g.players[i].sleeping is .Some(_) { h.slept += 1 }
+            if s.g.players[i].trip.won { h.won += 1 }
+            if s.g.players[i].ride.seat != mcentity.NO_HANDLE { h.rode += 1 }
+            if s.lies_dead_now(i) { h.dead += 1 }
+        }
+        for conn in [1u64, 2] {
+            let i = s.at(conn)
+            let dead = !s.g.players[i].trip.away && s.lies_dead_now(i)
+            if !dead && doomed[conn - 1] is .Some(had) && !s.g.players[i].is_spectator() {
+                for k in 0u64..6 {
+                    first[k] -= had[k]
+                    h.lost_by_dying += had[k]
+                }
+            }
+            if !dead { doomed[conn - 1] = .None } else {
+                let had: [i64; 6] = [0, 0, 0, 0, 0, 0]
+                for c in s.g.players[i].items.cells { h.add(c, mut had) }
+                doomed[conn - 1] = .Some(had)
+            }
+        }
+        let now = h.all(mut s)
+        let wrong = ""
+        for k in 0u64..6 { if now[k] != first[k] { wrong = "$wrong${HOSTILE_SORTS[k]}: ${first[k]} became ${now[k]}; " } }
+        let places = h.places(s)
+        if wrong == "" { wrong_for = 0 } else {
+            if wrong_for == 0 {
+                h.note("!! $wrong")
+                for x in was { if !places.contains(x) { h.note("  - $x") } }
+                for x in places { if !was.contains(x) { h.note("  + $x") } }
+                for conn in [1u64, 2] {
+                    let i = s.at(conn)
+                    let p: view Player = s.g.players[i]
+                    h.note("  Player$conn in ${p.dim} at ${p.at.x} ${p.at.y} ${p.at.z}: away ${p.trip.away}, won ${p.trip.won}, mode ${p.mode}")
+                }
+            }
+            wrong_for += 1
+            if wrong_for > 5 { return .Some(wrong) }
+        }
+        was = places
+        // As their client does, both answer where they were put.
+        for conn in [1u64, 2] {
+            let i = s.at(conn)
+            if s.g.players[i].trip.changing && h.d.one_in(3) { s.stand(conn, 0.5, hostile_ground(s.g.players[i].dim).to_f64(), 0.5) }
+            if h.d.one_in(30) { s.g.players[i].motion.load_timer = 0 }
+        }
+    }
+    let i = s.at(3)
+    if s.g.players[i].items.cells[0].count != 11 || s.g.players[i].at.x != 40.5 || s.g.players[i].at.z != 40.5 || s.g.players[i].dim != OVERWORLD { return .Some("the third was disturbed") }
+    .None
+}
+
+/// A tick in which all three answer keep-alives.
+fn Stage.stay_all(mut s: Stage, w: Wires) needs { std.sys.Clock } {
+    s.step(w)
+    for conn in [1u64, 2, 3] { if s.g.find(conn) is .Some(i) { if s.g.players[i].alive_pending { s.say(w, conn, .KeepAlive(mcproto.ServerboundKeepAlive { challenge: s.g.players[i].alive_ms.to_i64() })) } } }
+    s.heard.clear()
+}
+
+test "whatever two clients send, dead, riding, travelling or with a window whose chest has gone, no item is made or lost" {
+    provide { std.sys.Host, mctrap.Traps } {
+        mctrap.catch_traps()
+        let until = std.sys.Clock.now() + setting("BMC_FUZZ_SECONDS", 6) * 1_000_000_000
+        let h = Hostile { d: Dice { r: std.rand.seeded(setting("BMC_FUZZ_SEED", 1)), turns: 0, gone: 0 }, worth: [], last: [] }
+        let (games, bad) = (0u64, 0u64)
+        while std.sys.Clock.now() < until && bad < 6 {
+            games += 1
+            on_stage(.Survival, { mut s, w =>
+                assert s.opened()
+                h.worth.clear()
+                h.last.clear()
+                for (name, sort, much) in HOSTILE_WORTH { h.worth.push(((mcdata.item_find(s.g.data, name) ?? 0).to_i32(), sort, much)) }
+                if s.withstands(w, mut h, 400, until) is .Some(text) {
+                    bad += 1
+                    std.sys.Stdio.eprintln("FOUND in game $games: $text")
+                    for one in h.last { std.sys.Stdio.eprintln("    $one") }
+                }
+            })?
+        }
+        std.sys.Stdio.eprintln("hostile: $games games, ${h.d.turns} ticks, ${h.d.gone} thrown out, $bad wrong; ticks asleep ${h.slept}, in the credits ${h.won}, riding ${h.rode}, dead ${h.dead}; ${h.lost_by_dying} lost by dying as in vanilla")
+        assert bad == 0 && h.d.turns > 100 && h.rode > 0 && h.dead > 0
+    }
+}
+

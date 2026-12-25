@@ -152,19 +152,23 @@ def hunt():
 def guard():
     """Armour, shield and totem."""
     stage()
+    t.con(f"effect clear {t.N}", 0.1)  # the totem of a run before still heals
     get("iron_chestplate")
     face(10.5, 153, 20)
     t.play("click right; wait 0.4")
     t.told("armour is put on by a click", f"items entity {t.N} armor.chest iron_chestplate")
+    t.con("gamerule natural_health_regeneration false", 0.2)  # who is full of food heals before one has looked
     before = health()
     t.con(f"damage {t.N} 4 minecraft:mob_attack", 0.4)
     t.check("armour takes its part", abs(before - health() - 3.36) < 0.05, f"{before} -> {health()}, 3.36 less expected")
+    t.con("gamerule natural_health_regeneration true", 0.1)
     t.heal()
     get("shield")
     face(10.5, 152.5, 14.5)
     battle.one("skeleton", z=14.5, more='{equipment:{head:{id:"stone"},mainhand:{id:"bow"}}}')
-    mark = t.poll()
-    t.play("hold right; wait 7; shot 60-shield")
+    t.play("hold right; wait 0.8")
+    mark = t.poll()  # what flew before the shield was up doesn't count
+    t.play("wait 7; shot 60-shield")
     hits = [f for f in t.since(mark, "hurt") if f["id"] in t.mine() and f["by"] == "arrow"]
     flew = len(t.since(mark, "add", name="arrow"))
     t.check("the shield stops arrows", flew and heard(mark, "shield.block") and not hits, f"{flew} arrows, {len(hits)} hurt")

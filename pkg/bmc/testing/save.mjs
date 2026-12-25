@@ -76,9 +76,13 @@ async function warned (name) {
 
 const tests = {
   async the_dead_who_come_back_hear_of_it () {
-    const s = await new Server('dead-again').start(); const a = await join(s.port, 'Anna'); assert.equal(a.state, 'play', reason(a)); const at = s.log.length; s.type('kill Anna'); await until_(() => /Killed Anna/.test(s.log.slice(at)), 5000, 'the kill'); await sleep(1500)
+    const s = await new Server('dead-again').start(); const lives = b => b.packets.filter(p => p.name === 'set_health').map(p => Buffer.from(p.payload).readFloatBE(0))
+    const a = await join(s.port, 'Anna', { tweak: b => { b.record = true } }); assert.equal(a.state, 'play', reason(a))
+    // "Killed Anna" is said of somebody whose client has not loaded yet, too, whom nothing can hurt (`isInvulnerableTo`): under load they lived on.
+    for (let n = 0; n < 40 && lives(a).at(-1) !== 0; n++) { s.type('kill Anna'); await sleep(250) }
+    assert.equal(lives(a).at(-1), 0, 'Anna is dead'); await sleep(1500)
     a.close(); assert.equal((await s.stop()).code, 0); await s.start({ keep: true })
-    const b = await join(s.port, 'Anna', { tweak: b => { b.record = true } }); const health = () => b.packets.filter(p => p.name === 'set_health').map(p => Buffer.from(p.payload).readFloatBE(0)); await until_(() => health().length, 5000, 'health'); await sleep(300)
+    const b = await join(s.port, 'Anna', { tweak: b => { b.record = true } }); const health = () => lives(b); await until_(() => health().length, 5000, 'health'); await sleep(300)
     assert.deepEqual(health(), [0]); b.close(); assert.equal((await s.stop()).code, 0)
   },
 
@@ -129,7 +133,7 @@ const tests = {
     await sleep(200); b.close?.(); await until_(() => /left the game/.test(s.log), 3000)
     assert.equal((await s.stop()).code, 0); assert.match(s.log, /Saving players[\s\S]*Saving worlds/)
     const t = await again(s); await unchanged(t)
-    const c = await player(t, 'Rita'); const login = t.log.match(/Rita.* logged in with entity id \d+ at \(([-\d.]+), ([-\d.]+), ([-\d.]+)\)/)
+    const c = await player(t, 'Rita'); await until_(() => /Rita.* logged in with entity id/.test(t.log), 3000, 'the line about her login'); const login = t.log.match(/Rita.* logged in with entity id \d+ at \(([-\d.]+), ([-\d.]+), ([-\d.]+)\)/)
     assert.deepEqual(login.slice(1).map(Number), [40.5, -60, 24.5])
     assert.match(await t.say('clear Rita diamond 0'), /3/); c.close?.()
     assert.equal((await t.stop('console')).code, 0)

@@ -1,0 +1,221 @@
+// What was loaded at the start is only read, and hardly any of it while nobody plays. With `idle-memory-to-disk` it then lies
+// in a file without a name in the server's folder, and the system may use its memory for something else. mcrest says how.
+//
+// A worker writes the file and reads it back; nothing depends on it yet, and a disk that takes too long for that is not used.
+// Only the tick thread lets go, once the whole world was saved and is on the disk without anything having happened since, and only while the server is paused (`pause-when-empty-seconds`): then no tick changes the world, and
+// console, RCON, management port and players reach it by `Wires.events` alone. None of those is taken before everything was
+// fetched again. So the world is what was saved for as long as something is away, and a disk that fails then takes nothing with it.
+namespace bmc
+
+/// The file isn't written, is being written, is there, or can't be had.
+const ASIDE_NOT: u8 = 0
+const ASIDE_WRITING: u8 = 1
+const ASIDE_THERE: u8 = 2
+const ASIDE_NEVER: u8 = 3
+
+/// So many quiet ticks after the last one that had something to do, the file is written: later than the last of `TRIMS`.
+const FILE_AFTER: u64 = 1240
+/// And so many ticks later, and again and again while it stays quiet, everything is let go that is in memory again.
+const LET_GO_AFTER: u64 = 20
+const LET_GO_EVERY: u64 = 2400
+/// The disk must give everything back within this time, or it isn't used: whoever comes first waits that long.
+const READ_BACK_MS: u64 = 500
+/// Once somebody had to wait longer than this, nothing is let go any more: the disk is slow at times, or memory is short.
+const FETCH_AT_MOST_MS: u64 = 1000
+
+pub struct Asleep {
+    /// Whether there is anything to let go: it was asked for, and the system can.
+    pub able: bool
+    /// Ticks since something went on.
+    calm: u64
+    /// `FILE_AFTER`, and whether fetching is to fail once something was let go; other values for tests.
+    after: u64
+    fails: bool
+    /// The world is being saved for this, and `Wires.flushed` still has to say whether it is on the disk.
+    saving: bool
+    /// Nothing has happened since that save began, and it is on the disk.
+    saved: bool
+    /// When it began.
+    save_ms: u64
+    /// The next tick is the first one after everything was fetched.
+    woke: bool
+}
+
+pub fn Asleep.new() -> Asleep { Asleep { able: false, calm: 0, after: FILE_AFTER, fails: false, saving: false, saved: false, save_ms: 0, woke: false } }
+
+/// `BMC_TEST_REST=STEP:TICKS`, for tests: the step of mcrest that fails, 0 for none, 11 for fetching when somebody comes, 12 for a
+/// disk that is too slow, and
+/// after how many quiet ticks the file is written.
+fn Asleep.test(mut a: Asleep, asked: str) needs { mcrest.Stretch } {
+    let parts = asked.split(":")
+    if parts.len() != 2 { return }
+    let step = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    a.after = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => FILE_AFTER }
+    a.fails = step == 11
+    if step != 11 && step < 13 { mcrest.Stretch.fail_at(step.to_i32()) }
+}
+
+/// Whether nothing goes on but the tick: nobody here or on their way, no chunk in memory, being made or being saved.
+fn Game.is_calm(g: Game, w: Wires) -> bool {
+    if !g.players.is_empty() || !g.arrivals.is_empty() || g.finishing > 0 || g.waits_for_chunks() { return false }
+    if w.guests.load(std.sync.Ordering.SeqCst) > 0 || w.events.len() > 0 || w.at_work.load(std.sync.Ordering.SeqCst) > 0 || w.jobs.len() > w.tidying.load(std.sync.Ordering.SeqCst) || w.files.len() > 0 || w.errands.len() > 0 { return false }
+    if w.done.len() > 0 || w.came.len() > 0 || w.errands_done.len() > 0 { return false }
+    if !g.level.w.cells.all.is_empty() || !g.chunks.is_empty() { return false }
+    for k in 0..g.parked.len() { if !g.parked[k].world.cells.all.is_empty() || !g.parked[k].chunks.is_empty() { return false } }
+    !w.saves() || g.asleep.saving || w.stores[0].waiting() == 0
+}
+
+/// Has a worker tidy up memory. That is no work that `is_calm` waits for. False when the queue is full.
+fn Wires.tidy_up(w: Wires, move job: Job) -> bool {
+    let _ = w.tidying.fetch_add(1, std.sync.Ordering.SeqCst)
+    let sent = w.jobs.try_send(move job).is_ok()
+    if !sent { let _ = w.tidying.fetch_sub(1, std.sync.Ordering.SeqCst) }
+    sent
+}
+
+/// The next job for a worker who has done the last one, and says so. `busy`: whether that one was work. Between taking a job
+/// and saying so it is counted nowhere for a moment. That does no harm: a job is seen in the tick that sent it or in the next
+/// one, and hundreds of quiet ticks must come first before anything is let go.
+fn Wires.next_job(w: Wires, mut busy: bool) -> Option<Job> {
+    if busy { let _ = w.at_work.fetch_sub(1, std.sync.Ordering.SeqCst) }
+    busy = false
+    let .Some(job) = (try w.jobs.recv()).ok() else { return .None }
+    if job is .GiveBack | .PutAside { let _ = w.tidying.fetch_sub(1, std.sync.Ordering.SeqCst) } else {
+        busy = true
+        let _ = w.at_work.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    .Some(job)
+}
+
+/// Whether the server is paused, as `is_paused` found in this tick: the world stands still.
+fn Game.stands_still(g: Game) -> bool { g.rules.pause_ticks > 0 && g.empty_ticks >= g.rules.pause_ticks }
+
+/// After each tick, which took `took_us`.
+fn Game.rest(mut g: Game, w: Wires, took_us: u64) needs { std.sys.Clock, mcrest.Stretch } {
+    if std.mem.replace(mut g.asleep.woke, false) { w.log_as("INFO", "idle-memory-to-disk: the first tick after that took ${tenths(took_us)} ms") }
+    if !g.asleep.able { return }
+    let still = g.is_calm(w) && g.stands_still()
+    if g.asleep.saving && w.flushed.len() > 0 {
+        let whole = g.hear_of_save(w)
+        g.asleep.saved = whole && still && g.asleep.calm > 0
+        if !whole { g.asleep.calm = 0 }
+    }
+    if !still {
+        g.asleep.calm = 0
+        g.asleep.saved = false
+        g.wake(w)
+        return
+    }
+    g.asleep.calm += 1
+    let k = g.asleep.calm
+    let at = w.aside.load(std.sync.Ordering.Acquire)
+    if at == ASIDE_NEVER {
+        g.asleep.able = false
+        return
+    }
+    if at == ASIDE_NOT {
+        if k >= g.asleep.after {
+            w.aside.store(ASIDE_WRITING, std.sync.Ordering.Release)
+            if !w.tidy_up(.PutAside) { w.aside.store(ASIDE_NOT, std.sync.Ordering.Release) }
+        }
+        return
+    }
+    if at != ASIDE_THERE || k < g.asleep.after + LET_GO_AFTER { return }
+    let first = !w.away.load(std.sync.Ordering.Relaxed)
+    if !first && k % LET_GO_EVERY != 0 { return }
+    // From the beginning of that save until `wake` nothing changes the world. What is away already was let go under the same rule.
+    if first && !g.asleep.saved {
+        if !g.asleep.saving { g.begin_save(w) }
+        return
+    }
+    w.away.store(true, std.sync.Ordering.SeqCst)
+    if w.guests.load(std.sync.Ordering.SeqCst) > 0 {
+        g.wake(w)
+        return
+    }
+    if mcrest.let_go() is .None {
+        w.log_as("WARN", "idle-memory-to-disk: letting go failed, so it is not tried again")
+        g.asleep.able = false
+        g.wake(w)
+        return
+    }
+    if first {
+        let f = mcrest.facts()
+        w.log_as("INFO", "idle-memory-to-disk: let go in ${tenths(f.let_go)} ms; ${f.kept} pages have changed and stay")
+    }
+    if g.asleep.fails { mcrest.Stretch.fail_at(10) }
+}
+
+/// Saves everything, and goes on: `Wires.flushed` says when it is on the disk. Not where nothing is to be saved now (`save-off`).
+fn Game.begin_save(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if !w.saves() {
+        g.asleep.saved = true
+        return
+    }
+    if g.level.w.plan.off {
+        g.asleep.calm = 0
+        return
+    }
+    g.asleep.save_ms = std.sys.Clock.now() / 1_000_000
+    g.queue_everything(w)
+    // There is room for one word to the thread that saves. This one, to save all and say so, does for the other as well.
+    for _ in 0..4 {
+        let _ = w.unsaved.try_recv()
+        g.asleep.saving = w.unsaved.try_send(false).is_ok()
+        if g.asleep.saving { return }
+    }
+}
+
+/// The answer to `begin_save`: whether the disk has everything.
+fn Game.hear_of_save(mut g: Game, w: Wires) -> bool needs { std.sys.Clock } {
+    let whole = (try w.flushed.recv()).ok() ?? false
+    g.asleep.saving = false
+    let took = std.sys.Clock.now() / 1_000_000 - g.asleep.save_ms
+    if whole { w.log_as("INFO", "idle-memory-to-disk: the world is on the disk after ${took} ms") }
+    else { w.log_as("ERROR", "Not everything could be saved: ${w.stores[0].waiting()} saves wait for the disk") }
+    whole
+}
+
+/// Milliseconds with one decimal.
+fn tenths(us: u64) -> str { "${us / 1000}.${us / 100 % 10}" }
+
+/// Has all of it in memory again, or ends the server: what there is of the world was saved before it was let go.
+/// It then ends at once, with code 74 and without another save: a service manager starts it again, and that has all of its tables.
+fn Game.wake(mut g: Game, w: Wires) needs { std.sys.Clock, mcrest.Stretch } {
+    if !w.away.load(std.sync.Ordering.Relaxed) { return }
+    let guest = w.guests.load(std.sync.Ordering.SeqCst) > 0
+    let came = w.came_ms.load(std.sync.Ordering.Relaxed)
+    let began = std.sys.Clock.now() / 1_000_000
+    if !mcrest.fetch() { mcrest.Stretch.end() }
+    w.away.store(false, std.sync.Ordering.SeqCst)
+    g.asleep.saved = false
+    g.asleep.woke = true
+    let f = mcrest.facts()
+    let who = if guest { "a login was seen ${began.saturating_sub(came)} ms before" } else { "for a command or a job" }
+    w.log_as("INFO", "idle-memory-to-disk: fetched in ${tenths(f.fetch)} ms, waiting ${f.faults} times for the disk; ${who}")
+    if f.fetch > FETCH_AT_MOST_MS * 1000 {
+        w.log_as("WARN", "idle-memory-to-disk: that took too long, so everything stays in memory until the next start")
+        g.asleep.able = false
+    }
+}
+
+/// A worker's part.
+fn Wires.put_aside(w: Wires) needs { std.sys.Clock, mcrest.Stretch } {
+    let came = mcrest.put_aside(".", READ_BACK_MS)
+    let f = mcrest.facts()
+    match came {
+        .There => {
+            w.log_as("INFO", "idle-memory-to-disk: written in ${tenths(f.write)} ms, on the disk after ${tenths(f.sync)} ms more, read back in ${tenths(f.read)} ms, mapped in ${tenths(f.map)} ms (nobody waited longer than ${tenths(f.held)} ms)")
+            w.aside.store(ASIDE_THERE, std.sync.Ordering.Release)
+        },
+        .No => {
+            w.log_as("WARN", "idle-memory-to-disk: no file could be written in the server's folder, so everything stays in memory")
+            w.aside.store(ASIDE_NEVER, std.sync.Ordering.Release)
+        },
+        .Slow => {
+            w.log_as("WARN", "idle-memory-to-disk: the disk needs ${tenths(f.read)} ms to give everything back and may take ${READ_BACK_MS}, so everything stays in memory")
+            w.aside.store(ASIDE_NEVER, std.sync.Ordering.Release)
+        },
+        .Lost => mcrest.Stretch.end(),
+    }
+}

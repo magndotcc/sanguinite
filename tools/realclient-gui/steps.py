@@ -556,6 +556,8 @@ def sent_off():
             t.check(f"{what}: the client is told that they got off", t.since(mark, "respawn") if level != "overworld" else t.wait(mark, "riders", 2, lambda f: not mine(f)), t.since(mark, "riders"))
             t.check(f"{what}: the server says so too", not t.ask_or_none(f"entity @s[name={t.N}]", "as @e[tag=mount] on passengers"))
             p = t.last("put")
+            if p.get("relatives", 0) & 7:  # only a step from where they are: then the first place the client says it is at counts (from
+                p = next(iter(t.since(mark, "at")), p)  # a boat the feet are below the floor's top, so they fall on through it, as in vanilla)
             t.check(f"{what}: they are there", abs(p["x"] - x) < 0.1 and abs(p["z"] - z) < 0.1 and abs(p["y"] - y) < 1.6, p)
             mark = t.poll()
             t.play("down w; wait 0.6; up w; wait 0.3")
@@ -620,4 +622,45 @@ def in_order():
             t.check(f"{name}, {who}: answered in the order they were typed", None not in places and places == sorted(places), (places, said[-6:]))
             t.check(f"{name}, {who}: the game goes on meanwhile", "keep up" not in t.log()[size:], "it fell behind")
             t.con("scoreboard objectives remove tour_order", 0.1)
+    seldom.end()
+
+
+def mount_effects():
+    """Effects of a horse the player rides: told to them when given, when mounting one that has them and when they end; jump boost lifts it higher."""
+    seldom.begin()
+    t.con("fill 0 151 0 20 158 20 air", 0.1)
+    t.con(f"summon horse 10.5 151 10.5 {{Tame:1b,PersistenceRequired:1b,Rotation:[0f,0f],Tags:[\"mount\"],{seldom.SADDLE}}}", 0.4)
+    t.con("attribute @e[tag=mount,limit=1] jump_strength base set 0.7", 0.1)
+    t.con("attribute @e[tag=mount,limit=1] movement_speed base set 0.0001", 0.1)
+    mark = t.poll()
+    t.con(f"ride {t.N} mount @e[tag=mount,limit=1]", 0.6)
+    on = next((f["on"] for f in t.since(mark, "riders") if any(p in f["ids"] for p in t.mine())), None)
+    t.need("mount: the player rides", on, t.since(mark, "riders"))
+
+    def jump(name):
+        best = 0
+        for _ in range(3):
+            t.con("tp @e[tag=mount,limit=1] 10.5 151 10.5 0 0", 0.6)
+            mark = t.poll()
+            t.play("down space; wait 0.75; up space; wait 1.3")
+            best = max([best] + [f["y"] - 151 for f in t.since(mark, "vehicle") if "y" in f])
+        print(f"mount: jumps {best:.2f} high {name}")
+        return best
+    plain = jump("without")
+    mark = t.poll()
+    t.con("effect give @e[tag=mount] jump_boost 60 3", 0.6)
+    told = [f for f in t.since(mark, "effect") if f["id"] == on]
+    t.check("mount: the client is told of its jump boost", any(f["effect"] == "jump_boost" and f["level"] == 3 for f in told), t.since(mark, "effect"))
+    high = jump("with jump boost IV")
+    t.check("mount: and it jumps higher by it", high > plain + 0.5, (plain, high))
+    t.play("shot ew-mount")
+    mark = t.poll()
+    t.con(f"ride {t.N} dismount", 0.6)
+    t.check("mount: getting off, the effect is taken back", [f for f in t.since(mark, "uneffect") if f["id"] == on], t.since(mark, "uneffect"))
+    mark = t.poll()
+    t.con(f"ride {t.N} mount @e[tag=mount,limit=1]", 0.6)
+    t.check("mount: getting on, it is told anew", [f for f in t.since(mark, "effect") if f["id"] == on and f["effect"] == "jump_boost"], t.since(mark, "effect"))
+    mark = t.poll()
+    t.con("effect clear @e[tag=mount]", 0.6)
+    t.check("mount: its end is told too", [f for f in t.since(mark, "uneffect") if f["id"] == on], t.since(mark, "uneffect"))
     seldom.end()

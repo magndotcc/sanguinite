@@ -60,7 +60,7 @@ const cell = (x, y, z) => (y & 15) << 8 | (z & 15) << 4 | x & 15
 // In chunk 0,0, on stone up to y 63.
 const GOLD = [3, 64, 3], CHEST = [5, 64, 5], SIGN = [7, 64, 7], WOOL = [9, 64, 9], STAIR = [11, 64, 11]
 
-const versions = {
+export const versions = {
   '1.12.2': {
     make (world) {
       const number = 1343; const sections = home => { const b = Buffer.alloc(4096), d = Buffer.alloc(2048), low = Buffer.alloc(4096, 1), full = Buffer.alloc(2048, 255), none = Buffer.alloc(2048); const all = [0, 1, 2, 3].map(y => ({ Y: byte(y), Blocks: bytes(low), Data: bytes(none), BlockLight: bytes(none), SkyLight: bytes(none) }))
@@ -117,13 +117,17 @@ const versions = {
   }
 }
 
-async function plays (version) {
-  const v = versions[version], s = new Server('old-' + version); fs.rmSync(s.dir, { recursive: true, force: true }); v.make(path.join(s.dir, 'world')); const wrong = []
+/** `named`: what `level-name` says, from the server's folder; `ready` puts the world where that is and gives its folder; `after` looks at it after each start; `begin` comes before the first. */
+export async function plays (version, { id = 'old-' + version, named, ready = dir => path.join(dir, 'world'), after = () => [], begin } = {}) {
+  const v = versions[version], s = new Server(id); fs.rmSync(s.dir, { recursive: true, force: true }); const world = ready(s.dir); v.make(world); const wrong = []; const before = named && filesIn(world)
+  if (named) fs.mkdirSync(s.dir, { recursive: true })
+  if (named) fs.appendFileSync(path.join(s.dir, 'server.properties'), `level-name=${named(s.dir)}\n`)
   const says = async (line, want, what = line) => { const at = s.log.length; s.type(line); await until_(() => /\n/.test(s.log.slice(at)), 5000, `an answer to ${line}`); await until_(() => want.test(s.log.slice(at)), 1500, '').catch(() => wrong.push(`${what}: ${s.log.slice(at).trim().slice(0, 500)}, not ${want}`)) }
   const p = q => q.join(' ')
   for (const start of ['first', 'second']) {
     if (start === 'first') { for (const [k, x] of Object.entries({ 'server-ip': '127.0.0.1', 'online-mode': 'false', 'white-list': 'false' })) fs.appendFileSync(path.join(s.dir, 'server.properties'), `${k}=${x}\n`) }
     if (start === 'first') { const { freePort } = await import('./server.mjs'); fs.appendFileSync(path.join(s.dir, 'server.properties'), `server-port=${await freePort()}\n`) }
+    if (begin && start === 'first') wrong.push(...await begin(s, world))
     await s.start({ keep: true }); const b = await join(s.port, 'Anna'); assert.equal(b.state, 'play', reason(b)); await until_(() => b.chunks.length > 40, 20000, 'chunks')
     await says('seed', /\[1234\]/); await says('data get entity Anna Pos', /\[1\.5d, 64\.0d, 1\.5d\]/)
     await says(`execute if block ${p(GOLD)} gold_block`, /Test passed/); await says(`execute if block ${p(WOOL)} red_wool`, /Test passed/); await says(`execute if block ${p(STAIR)} oak_stairs[facing=south,half=bottom]`, /Test passed/); await says(`execute if block ${p(SIGN)} oak_sign[rotation=8]`, /Test passed/); await says('execute if block 2 63 2 stone', /Test passed/); await says('execute if block 40 63 40 stone', /Test passed/)
@@ -133,10 +137,14 @@ async function plays (version) {
     await says('data get entity Anna Inventory', new RegExp(`${v.log}.*iron_pickaxe`)); await says('data get entity Anna Inventory[1].components', /efficiency": 3/); await says('data get entity Anna equipment.head.id', /diamond_helmet/); await says('data get entity Anna EnderItems', /emerald/); await says('data get entity Anna XpLevel', /12/); await says('data get entity Anna SelectedItemSlot', /: 2/)
     await says('scoreboard players get Anna points', /Anna has 42/); await says('gamerule keep_inventory', /true/); await says('gamerule spawn_mobs', /false/)
     await says('execute in minecraft:the_nether run forceload add 0 0', start === 'first' ? /to be force loaded/ : /No chunks were marked/); await says(`execute in minecraft:the_nether if block ${p(GOLD)} gold_block`, /Test passed/, 'the nether')
-    b.close(); assert.equal((await s.stop()).code, 0)
+    b.close(); assert.equal((await s.stop()).code, 0); if (named) wrong.push(...after({ start, dir: s.dir, world, before }))
     for (const l of s.log.split('\n')) if (/(WARN|ERROR)\]/.test(l) && !/OFFLINE|no attempt to authenticate|start\.dat|Failed to delete directory/.test(l)) wrong.push(`${start} log: ${l.slice(0, 300)}`)
   }
   if (wrong.length) throw new Error(`${wrong.length} wrong:\n${wrong.join('\n')}`.replaceAll('\n', '\n  | '))
 }
 
-runTests(Object.fromEntries(Object.keys(versions).map(v => ['a_world_of_' + v, () => plays(v)])), { limit: 60000 })
+/** The names of all files in a folder and the folders in it. */
+export const filesIn = dir => fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? filesIn(path.join(dir, e.name)) : [e.name]) : []
+
+// Not when old_names.mjs takes the worlds from here.
+if (fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename)) runTests(Object.fromEntries(Object.keys(versions).map(v => ['a_world_of_' + v, () => plays(v)])), { limit: 60000 })

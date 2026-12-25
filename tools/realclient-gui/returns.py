@@ -629,6 +629,8 @@ def afoot():
     t.bounce()
     t.check("horse on foot: there is one", count("horse") == 1, count("horse"))
     now = {k: seldom.told("horse", k) for k in asked}
+    if float(now["Health"].rstrip("f") or 0) - 11 in (1, 2):  # a horse heals a point about every 45 seconds by itself
+        now["Health"] = before["Health"]
     t.check("horse on foot: just as it was", now == before, {k: (before[k], now[k]) for k in asked if now[k] != before[k]})
     t.con("data merge entity @e[type=horse,limit=1] {NoAI:0b}", 0.05)
     x, _, z = seldom.place("horse")

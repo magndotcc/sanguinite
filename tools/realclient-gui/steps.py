@@ -224,6 +224,7 @@ def terralith():
         while not re.search("nearest|ould not", said := t.log()[before:]) and time.time() < began + 60:
             time.sleep(0.2)
         print(f"/locate biome {biome}: {time.time() - began:.1f} s")
+        t.check(f"/locate {biome}: the game goes on meanwhile", "keep up" not in t.log()[before:], [x for x in t.log()[before:].splitlines() if "keep up" in x])
         m = re.search(r"at \[(-?\d+), (-?\d+), (-?\d+)\]", said)
         if not t.check(f"{biome} is found", m, said[-140:]):
             continue
@@ -242,11 +243,11 @@ def terralith():
 AIR = "0 19478 19479"  # air, void_air, cave_air
 
 
-def lit_right(name, least=100):
+def lit_right(name, least=100, limit=60):
     """All light of the chunks the client has just been sent is possible: no stray daylight, no missing light, at chunk borders neither."""
     mark = t.poll()
     t.rc("ask", f"audit {AIR}")
-    f = t.wait(mark, "audit", 60) or {}
+    f = t.wait(mark, "audit", limit) or {}
     print("light", name, {k: v for k, v in f.items() if k not in ("t", "k", "some")})
     if t.check(f"{name}: enough chunks to judge", f.get("chunks", 0) >= least, f):
         t.check(f"{name}: all light is right", f["stray"] == f["dark"] == 0, (f["stray"], f["dark"], f["some"]))
@@ -448,6 +449,7 @@ def old_world():
             t.check(f"{name}{when}: three villagers live", all(t.ask(p) for p in people), [t.ask(p) for p in people])
             t.check(f"{name}{when}: and the client sees them", len(wild.mobs(["villager"])) >= 3, len(wild.mobs(["villager"])))
             trades = [t.con(f"data get entity @e[type=villager,tag=v{i},limit=1] Offers", 0.15).partition("entity data:")[2].strip() for i in range(3)]
+            trades = [re.sub(r"(, )?(uses|demand): -?\d+", "", x) for x in trades]  # who works at noon fills up again
             t.check(f"{name}{when}: with trades" + (", the same" if goods else ""), all("bread" in x for x in trades) and goods.get("trades", trades) == trades, [x[:90] for x in trades])
             goods["trades"] = trades
             lit_right(f"{name}{when}", 20)
@@ -525,5 +527,70 @@ def highest():
     t.told("highest: the lowest too, after it", "block 8 -2032 8 diamond_block")
     p = t.last("at")
     t.check("highest: and the player where they were", abs(p["y"] - 2016) < 0.1, p)
-    lit_right("highest", 20)
+    lit_right("highest", 20, 240)  # 254 sections a chunk
     t.check("highest: no fault in the server's log", not re.search(r"panick|trap", t.log()), t.log()[-200:])
+
+
+def sent_off():
+    """Who rides gets off when /tp sends them somewhere, near, far, or to another level, is there, and can walk; their mount stays."""
+    seldom.begin()
+    t.con("execute in minecraft:overworld run forceload add 14 12", 0.2)
+    t.con(f"{NETHER} forceload add 8 8", 1)
+    for line in ("fill 4 100 4 12 100 16 stone", "fill 4 101 4 12 104 16 air"):
+        t.con(f"{NETHER} {line}", 0.3)
+    mine = lambda f: any(p in f["ids"] for p in t.mine())
+    for kind, more in (("oak_boat", ""), ("minecart", ""), ("horse", "Tame:1b,NoAI:1b,")):
+        for name, line, (x, y, z), level in (("near", f"tp {t.N} 5.5 151 5.5", (5.5, 151, 5.5), "overworld"), ("by steps", f"execute as {t.N} at @s run tp @s ~-6 ~ ~", (8.5, 151, 12.5), "overworld"),
+                                             ("far", f"tp {t.N} 400.5 200 400.5", (400.5, 200, 400.5), "overworld"), ("Nether", f"{NETHER} tp {t.N} 8.5 101 8.5", (8.5, 101, 8.5), "the_nether")):
+            what = f"{kind}, {name}"
+            t.con("kill @e[type=!player]", 0.1)
+            t.con(f"execute in minecraft:overworld run tp {t.N} 14.5 151 10.5 0 0", 2 if name != "near" else 0.5)
+            t.con(f"summon {kind} 14.5 151 12.5 {{{more}Tags:[\"mount\"]}}", 0.4)
+            mark = t.poll()
+            t.con(f"ride {t.N} mount @e[tag=mount,limit=1]", 0.5)
+            if not t.check(f"{what}: rides at first", t.wait(mark, "riders", 2, mine), t.since(mark, "riders")):
+                continue
+            t.con(f"effect give {t.N} slow_falling 20 0 true", 0.1)
+            mark = t.poll()
+            t.con(line, 1.5 if level == "overworld" else 4)
+            t.check(f"{what}: the client is told that they got off", t.since(mark, "respawn") if level != "overworld" else t.wait(mark, "riders", 2, lambda f: not mine(f)), t.since(mark, "riders"))
+            t.check(f"{what}: the server says so too", not t.ask_or_none(f"entity @s[name={t.N}]", "as @e[tag=mount] on passengers"))
+            p = t.last("put")
+            t.check(f"{what}: they are there", abs(p["x"] - x) < 0.1 and abs(p["z"] - z) < 0.1 and abs(p["y"] - y) < 1.6, p)
+            mark = t.poll()
+            t.play("down w; wait 0.6; up w; wait 0.3")
+            ways = t.since(mark, "at")
+            t.check(f"{what}: and can walk", len({(round(f["x"], 2), round(f["z"], 2)) for f in ways}) > 2 and not t.since(mark, "put"), (len(ways), t.since(mark, "put")))
+            t.told(f"{what}: the mount stays", "entity @e[tag=mount,distance=..3]", "in minecraft:overworld positioned 14.5 151 12.5")
+        t.play(f"shot ev-{kind}")
+    t.con(f"execute in minecraft:overworld run tp {t.N} 10.5 151 5.5", 3)
+    t.con(f"{NETHER} forceload remove all", 0.1)
+    t.con("execute in minecraft:overworld run forceload remove all", 0.1)
+    seldom.end()
+
+
+def pack_sounds():
+    """The sound a data pack writes out for steps on stone, with a range of its own, is heard from others and not sent to who walks."""
+    seldom.begin()
+    wild.write_pack({"pack.mcmeta": wild.PACK["pack.mcmeta"], "data/minecraft/block_sound_set/stone.json": {"place_sound": {"sound_id": "tour:clonk", "range": 33.0}, "step_sound": {"sound_id": "tour:tap", "range": 40.0}}})
+    t.bounce()
+    t.con("fill 5 150 5 16 150 16 stone", 0.1)
+    t.tp(10.5, 151, 2.5, 0, 10)
+    t.with_second()
+    t.con("tp Second 13.5 151 10.5", 0.3)
+    mark = t.poll()
+    t.bot("circle 10.5 151 10.5")
+    time.sleep(3)
+    names = [str(f["name"]) for f in t.since(mark, "sound")]
+    t.check("pack sounds: others' steps on stone sound as the pack says", 4 <= names.count("tour:tap") <= 20, sorted(set(names)))
+    t.check("pack sounds: and not as before", "minecraft:block.stone.step" not in names and "block.stone.step" not in names, sorted(set(names)))
+    t.bot("quit")
+    t.second = None
+    t.tp(10.5, 151, 6.5, 0, 60)
+    t.give("stone", 3)
+    t.hold("stone")
+    mark = t.poll()
+    t.play("click right; wait 0.5; tap s 0.3; wait 0.3")
+    t.check("pack sounds: a stone was placed", t.have("stone") == 2, t.have("stone"))
+    t.check("pack sounds: who does it is not sent it", not [f for f in t.since(mark, "sound") if "tour:" in str(f["name"])], t.since(mark, "sound"))
+    seldom.end()

@@ -1,0 +1,195 @@
+// `/locate` typed by a player, at the console or over RCON: a search takes longer than a tick may, so a thread that makes chunks
+// does it, and the command runs when the answer is there. Vanilla's server stands still for it. In functions, command blocks
+// and after an `execute` that picks entities the order of commands matters, and there the game waits as vanilla's does.
+// Whoever asked gets the answers to what they type in order, too: their next commands wait for the search, nobody else's do.
+namespace bmc
+
+/// A structure or a biome that `/locate` looks for.
+pub struct Sought { kind: mcexec.Nearest, dim: u8, wanted: Vec<str>, from: mcexec.BlockPos, min_y: i32, height: i32 }
+
+/// A command whose answer a worker looks for.
+struct AsideLook { id: u32, who: (u8, u64), since: u64, src: mcexec.Source, line: str, rcon: Option<(u64, i32)> }
+
+/// A command that waits until the search of whoever gave it is done.
+struct HeldCommand { who: (u8, u64), by: mcexec.Sender, line: str, signed: Vec<SignedArgument>, rcon: Option<(u64, i32)> }
+
+pub struct Looks {
+    /// Whether the running command may leave its search to a worker; what it looks for; whether what it says now is dropped,
+    /// since it runs again.
+    aside: bool = false
+    asked: Option<Sought> = .None
+    hushed: bool = false
+    /// Who asked over RCON.
+    rcon: Option<(u64, i32)> = .None
+    waiting: Vec<AsideLook> = []
+    held: Vec<HeldCommand> = []
+    /// While the game catches up with what is held, searches aren't left to workers.
+    here: bool = false
+    found: Vec<(u32, Looked)> = []
+    /// `Locating element ...`, for the log: it comes after what the command says.
+    timed: Option<str> = .None
+    last: u32 = 0
+}
+
+/// More searches than this don't wait at one time.
+const MOST_LOOKS: u64 = 16
+
+/// So many commands of one source wait at most for its search, and so long. Then the game does it all itself, as vanilla's does.
+const MOST_KEPT_BACK: u64 = 64
+const LONGEST_LOOK_MS: u64 = 60_000
+
+/// Whether a line is `locate ...`, maybe after `execute` with nothing but `in` and numbers for `positioned`.
+fn is_look(line: str) -> bool {
+    let words: Vec<str> = []
+    for word in line.split(" ") { words.push(word.clone()); if words.len() > 32 { break } }
+    let at = 0u64
+    if words[0] == "execute" {
+        at = 1
+        while at < words.len() && words[at] != "run" {
+            if words[at] == "in" { at += 2; continue }
+            if words[at] != "positioned" || at + 3 >= words.len() { return false }
+            for k in 1u64..4 { if !words[at + k].starts_with("~") && (try std.num.parse_f64(words[at + k])) is .Err(_) { return false } }
+            at += 4
+        }
+        at += 1
+    }
+    at + 1 < words.len() && words[at] == "locate" && (words[at + 1] == "structure" || words[at + 1] == "biome")
+}
+
+/// Where it is, and how many milliseconds the search took.
+pub struct Looked { at: Option<(mcexec.BlockPos, str)>, ms: u64 }
+
+/// The search itself, on whichever thread.
+fn look_in(m: mcchunk.Maker, q: Sought) -> Looked needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let at = search_in(m, q)
+    Looked { at, ms: (std.sys.Clock.now() - began) / 1_000_000 }
+}
+
+priv fn search_in(m: mcchunk.Maker, q: Sought) -> Option<(mcexec.BlockPos, str)> {
+    let dim = q.dim.to_u64()
+    if dim >= m.worlds.len() { return .None }
+    let worker = mcstruct.StartWorker.new()
+    let found: Result<Option<(mcexec.BlockPos, str)>, mcgen.Thrown> = try {
+        if q.kind == .Biome { biome_near(m, mut worker, dim, q.wanted, q.from, q.min_y, q.height)? } else { structure_near(m, mut worker, dim, q.wanted, q.from)? }
+    }
+    match move found { .Ok(at) => at, .Err(_) => .None }
+}
+
+/// In a command's pause: searches, or notes the search for `run_looking`, which drops what the command says without an answer.
+fn Game.look_for(mut g: Game, m: mcchunk.Maker, q: Sought) needs { std.sys.Clock } {
+    if g.looks.aside {
+        g.looks.asked = .Some(q.clone())
+        g.looks.hushed = true
+        g.after.located = .Some(Looked { at: .None, ms: 0 })
+    } else { g.after.located = .Some(look_in(m, q)) }
+}
+
+/// Runs a line for `src`, with its search left to a worker if it is one.
+fn Game.run_looking(mut g: Game, w: Wires, src: mcexec.Source, line: str) needs { std.sys.Clock } {
+    let text = mcnbt.from_utf8(line)
+    g.looks.aside = !g.looks.here && g.looks.waiting.len() < MOST_LOOKS && w.hands.load(std.sync.Ordering.Acquire) > 0 && is_look(line)
+    g.with_engine(w, { mut c, mut g => c.run(mut g, src, text) })
+    g.looks.aside = false
+    g.looks.hushed = false
+    let .Some(q) = move std.mem.replace(mut g.looks.asked, .None) else { return }
+    g.looks.last = g.looks.last.wrapping_add(1)
+    let id = g.looks.last
+    if w.jobs.try_send(.Locate { id, what: Box.new(q) }).is_ok() {
+        g.looks.waiting.push(AsideLook { id, who: asker(src.to, g.looks.rcon), since: g.now_ms, src: src.clone(), line: line.clone(), rcon: std.mem.replace(mut g.looks.rcon, .None) })
+        return
+    }
+    // The workers have too much to do.
+    g.with_engine(w, { mut c, mut g => c.run(mut g, src, text) })
+}
+
+/// `LocateCommand.showLocateResult`'s line for the log.
+fn Game.time_look(mut g: Game, id: str, tag: bool, found: Option<(mcexec.BlockPos, str)>, ms: u64) {
+    g.log_look()
+    if found is .Some(f) { g.looks.timed = .Some("Locating element ${if tag { "#${id} (${f.1})" } else { id.clone() }} took ${ms} ms") }
+}
+
+fn Game.log_look(mut g: Game) { if std.mem.replace(mut g.looks.timed, .None) is .Some(line) { g.after.lines.push(("INFO", line)) } }
+
+/// Runs the commands whose answers have come. Once a tick.
+fn Game.finish_looks(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if g.looks.found.is_empty() { return }
+    let old = g.visit(OVERWORLD)
+    for (id, answer) in std.mem.take(mut g.looks.found) {
+        let .Some(k) = g.looks.waiting.find_index({ l => l.id == id }) else { continue }
+        g.finish_look(w, k, .Some(answer.clone()))
+    }
+    g.leave_for(old)
+}
+
+/// Runs a waiting command, with its answer or, without one, with a search of its own.
+priv fn Game.finish_look(mut g: Game, w: Wires, k: u64, move answer: Option<Looked>) needs { std.sys.Clock } {
+    let AsideLook { src, line, rcon, .. } = g.looks.waiting.remove(k) catch { std.NotFound => return }
+    if src.to is .Player(conn) { if g.find(conn) is .None { return } }
+    let text = mcnbt.from_utf8(line)
+    g.rcon_text.clear()
+    g.after.located = answer
+    g.with_engine(w, { mut c, mut g => c.run(mut g, src, text) })
+    g.after.located = .None
+    if rcon is .Some((client, request)) { let _ = w.tell_net(.RconReply { client, request, text: std.mem.take(mut g.rcon_text) }) }
+}
+
+/// Who gives a command: the console, one RCON connection or one player.
+fn asker(by: mcexec.Sender, rcon: Option<(u64, i32)>) -> (u8, u64) {
+    match by {
+        .Player(conn) => (1, conn),
+        .Rcon => (2, if rcon is .Some((client, _)) { client } else { 0 }),
+        _ => (0, 0),
+    }
+}
+
+/// Keeps a command back while a search of the same source, or a command kept before it, waits. False when it is to run now.
+fn Game.hold_command(mut g: Game, w: Wires, by: mcexec.Sender, line: str, signed: [SignedArgument], rcon: Option<(u64, i32)>) -> bool needs { std.sys.Clock } {
+    let who = asker(by, rcon)
+    let held: u64 = 0
+    for h in g.looks.held { if h.who == who { held += 1 } }
+    if held == 0 && !g.looks.waiting.any({ l => l.who == who }) { return false }
+    if held >= MOST_KEPT_BACK {
+        g.catch_up_with(w, who)
+        return false
+    }
+    g.looks.held.push(HeldCommand { who, by, line: line.clone(), signed: signed.to_vec(), rcon })
+    true
+}
+
+/// Does a source's search here and now, and then all that waited for it.
+priv fn Game.catch_up_with(mut g: Game, w: Wires, who: (u8, u64)) needs { std.sys.Clock } {
+    let old = g.dim
+    g.looks.here = true
+    let _ = g.visit(OVERWORLD)
+    while g.looks.waiting.find_index({ l => l.who == who }) is .Some(k) { g.finish_look(w, k, .None) }
+    while g.looks.held.find_index({ h => h.who == who }) is .Some(k) { g.run_held(w, k) }
+    g.looks.here = false
+    g.leave_for(old)
+}
+
+/// Runs the commands whose sources wait for nothing any more, in the order they came. At the start of a tick, where commands
+/// are taken from the net thread: they may change the world.
+fn Game.release_commands(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let late: Option<(u8, u64)> = .None
+    for l in g.looks.waiting { if g.now_ms >= l.since.saturating_add(LONGEST_LOOK_MS) { late = .Some(l.who); break } }
+    if late is .Some(who) { g.catch_up_with(w, who) }
+    let k: u64 = 0
+    while k < g.looks.held.len() {
+        let who = g.looks.held[k].who
+        if g.looks.waiting.any({ l => l.who == who }) { k += 1 } else { g.run_held(w, k) }
+    }
+}
+
+priv fn Game.run_held(mut g: Game, w: Wires, k: u64) needs { std.sys.Clock } {
+    let HeldCommand { by, line, signed, rcon, .. } = g.looks.held.remove(k) catch { std.NotFound => return }
+    if by is .Player(conn) {
+        let .Some(i) = g.find(conn) else { return }
+        if g.players[i].dropped { return }
+        let _ = g.visit(g.players[i].dim)
+        g.doing.who = g.players[i].entity
+    } else { let _ = g.visit(OVERWORLD) }
+    if rcon is .Some((client, request)) { g.answer_rcon(w, client, request, line) } else { g.perform_command(w, by, line, signed) }
+    if by is .Player(_) { g.send_effects() }
+    hear_blocks(mut g.level, g.data)
+}

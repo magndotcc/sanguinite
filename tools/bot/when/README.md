@@ -9,7 +9,8 @@ moments in which the whole server stands still; on one to eight busy processors,
     tools/bot/when/run.sh [FOLDER] --plan FILE.json [--repeat 10]     # a plan again, or each of a list of them
     tools/bot/when/run.sh [FOLDER] --check                            # can every condition fail?
 
-**Before a candidate is published** all three must say `nothing went wrong`; `known.json` has the plans that found faults before:
+**Before a candidate is published** all three must say `nothing went wrong`; `known.json` has the plans that found faults before, and some made for a known danger
+(`/locate` on the chunk threads while the server stops or whoever asked is gone):
 
     tools/bot/when/run.sh FOLDER --plan $PWD/tools/bot/when/known.json --repeat 8 --at-once 16
     tools/bot/when/run.sh FOLDER --seeds 1-120 --at-once 16 --minutes 30

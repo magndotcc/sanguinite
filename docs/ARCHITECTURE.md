@@ -25,6 +25,7 @@ They talk only through bounded channels that carry owned values:
 - `/locate` typed by a player, at the console or over RCON is searched by a maker, with the generator it has anyway, while the game
   goes on; the command runs when the answer is there (`bmc/command_looks.blood`). Vanilla's server stands still meanwhile. In
   functions, command blocks and after an `execute` that picks entities the order of commands matters, so there the tick waits.
+  The next commands of whoever asked (the console, an RCON connection, a player) are held back until then, so that their answers come in order.
 
 ## Rules that keep it fast
 1. A packet for many players is encoded, and compressed, once; the bytes are shared.

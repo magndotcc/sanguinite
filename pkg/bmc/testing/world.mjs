@@ -56,6 +56,8 @@ function held (b) {
 // `minecraft:attribute` in vanilla's registries report.
 const attributeNames = { 8: 'block_interaction_range', 13: 'entity_interaction_range', 26: 'movement_speed' }
 /** Name, base and number of modifiers of each attribute in an update_attributes packet. */
+/** The attributes `b` was sent of their own player: a slime that comes by has some too. */
+const ownAttributes = b => { const me = new Reader(b.packets.find(p => p.name === 'login').payload).i32(); return b.packets.filter(p => p.name === 'update_attributes' && new Reader(p.payload).varint() === me).map(p => attributes(p.payload)) }
 function attributes (payload) {
   const r = new Reader(payload); r.varint()
   const out = []
@@ -85,7 +87,7 @@ const tests = {
     const got = names(b).filter(n => n !== 'level_chunk_with_light')
     // The first chunks may go out some ticks after the join. Between them and the join only two things may stand: vanilla's
     // 20-tick time sync, which has no clocks, and the speed, an attribute their first `doTick` asked for.
-    const [reach, speed] = b.packets.filter(p => p.name === 'update_attributes').map(p => attributes(p.payload))
+    const [reach, speed] = ownAttributes(b)
     const late = got.splice(28, got.indexOf('chunk_batch_start') - 28)
     if (late.includes('set_time')) assert.equal(b.packets.filter(p => p.name === 'set_time')[1].decoded.clocks.length, 0)
     if (late.includes('update_attributes')) assert.deepEqual(speed, [['movement_speed', Math.fround(0.1), 0]])
@@ -111,8 +113,8 @@ const tests = {
     await until(() => /First left the game/.test(s.log), 5000, 'the first one gone')
     const file = () => { const d = path.join(s.dir, 'world/players/data'); const f = fs.existsSync(d) && fs.readdirSync(d).find(n => /^[0-9a-f-]{36}\.dat$/.test(n)); /* not the half-written `<uuid>-<number>.dat` */ return f && readNbt(zlib.gunzipSync(fs.readFileSync(path.join(d, f)))) }
     await until(file, 5000, 'their file'); assert.equal(file().XpSeed, 0)
-    const c = await join(s.port, 'First'); await until(() => names(c).includes('update_attributes'), 5000, 'the attributes')
-    assert.deepEqual(attributes(c.packets.find(p => p.name === 'update_attributes').payload).sort(), [['block_interaction_range', 4.5, 0], ['entity_interaction_range', 3, 0], ['movement_speed', Math.fround(0.1), 0]])
+    const c = await join(s.port, 'First'); await until(() => ownAttributes(c).length > 0, 5000, 'the attributes')
+    assert.deepEqual(ownAttributes(c)[0].sort(), [['block_interaction_range', 4.5, 0], ['entity_interaction_range', 3, 0], ['movement_speed', Math.fround(0.1), 0]])
     c.close()
   },
   async every_chunk_of_the_view (s) {

@@ -22,6 +22,9 @@ It runs on test-spot (`BMC_HOST=NAME` for another), never here. Several runs at 
 Plans of seeds from 10000 on have more: `/locate` at any moment in every level, and most of them a data pack with a level of its own, `when:land`,
 in which things are placed and looked for too, and with functions that must still run after a `/reload`.
 
+`order.mjs FOLDER PORT EMPTY_DIR`, started by hand on the rented machine, asks one thing: do lines sent right after a long `/locate` run after it, at the console
+and over RCON? Candidate 23 fails it, 24 passes. It deletes EMPTY_DIR first. What a player types is not covered.
+
 ## What must always hold
 - Everybody who joins is in within 30 s and has the nine chunks around them; also after a teleport, a walk and a death.
 - The rest of their view comes, never standing still for 30 s.

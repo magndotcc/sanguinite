@@ -49,32 +49,37 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 ## Numbers
 
-Medians of three runs on one rented machine (4 processors for the server, 4 for the test clients), 24 December 2026, 20:35 to
-22:30 UTC. Sanguinite: the build of 19:37 UTC with full link-time optimisation; Pumpkin: nightly of 24 December (a8c53eb);
-Calcite: nightly of 24 December (0eab04c). Offline mode, peaceful, natural spawning switched off in all three; flat world and view
-distance 10 unless stated.
+Measured on 25 December 2026, 16:11 to 16:31 UTC, on two rented machines of one kind (4 processors for the server, 4 for the test
+clients); the servers of one row always on the same machine, by turns. Sanguinite: the build of 15:20 UTC with full link-time
+optimisation. The published version has one more change, to the order of commands after `/locate`, and was measured only with 200 players
+joining. Pumpkin: nightly of 24 December (a8c53eb); Calcite: nightly of 24 December (0eab04c). Offline mode, peaceful, natural
+spawning off, flat world and view distance 10 unless stated. Medians of three runs, or of fewer where the row says so.
 
 | | Sanguinite | Pumpkin | Calcite |
 |---|---:|---:|---:|
-| Program and data files, MB | **25.4** | 227 | 132 |
-| Memory with nobody online, MB | **47** | 85 | 65 |
-| Memory with one player walking, MB | 133 | 129 | **98** |
-| 200 bots joining at once, joins per second | **451** | 135 | 278 |
-| ... until the last one has every chunk, ms | 1,415 | 2,467 | **1,173** |
-| New terrain, view distance 32, chunks per second | **543** * | 141 | 528 * |
-| ... processor time per chunk, ms | 6.3 * | 15.4 | **5.6** * |
-| ... peak memory, MB | **539** | 562 | 608 |
-| 1,000 cows around one player, ms per tick | **5.5** | 10.9 | 8.6 |
-| 200 players walking apart, ms per tick | 7.7 | 25.4 | **5.2** |
-| 500 players walking apart, ms per tick | 31.8 | 203 (did not keep up) | **18.4** |
-| ... processor time of all threads per tick, ms | 46 * | not counted | **43** * |
+| Program and data files, MB | **26.8** | 227 | 132 |
+| Memory with nobody online, MB | **50** | 86 | 66 |
+| Memory with one player walking, MB (one run) | 135 | – | **101** |
+| 200 bots joining at once, joins per second | **655** | 144 | 280 |
+| ... until the last one has every chunk, ms | 1,358 | 2,377 | **1,135** |
+| New terrain, view distance 32, chunks per second | **615** | 144 | 531 |
+| ... processor time per chunk, ms | 5.8 | 15.3 | **5.5** |
+| ... peak memory, MB | **539** | 567 | 613 |
+| 1,000 cows around one player, ms per tick | **4.6** | 11.1 | 8.1 |
+| 50 players in one crowd, ms per tick (two runs) | 1.9 * | – | **1.6** * |
+| 200 players walking apart, ms per tick | **4.8** | – | 5.4 |
+| 500 players walking apart, ms per tick | **11.1** | – | 17.7 |
+| ... processor time of all threads per tick, ms | **22** | – | 39 |
+| 48 players living in three towns, ms per tick (two runs) | 46.5 | – | refused |
 
 \* The runs of these two overlap, so the difference may be chance. Milliseconds per tick are what each server reports itself; a
-tick may take 50.
+tick may take 50. "–" was not measured this time: Pumpkin's nightly of that day can no longer be downloaded, and only one of the machines had it.
+On 24 December it needed 129 MB with one player walking, 25.4 ms with 200 walking apart, and did not keep up with 500 (203 ms).
 
-**What the table does not show.** In it all players start at one place of a flat world. With players living 400 blocks apart on normal
-land, with mobs, Sanguinite is much slower: a first single run gave 50 ms per tick with 25 such players and 121 with 50, with the
-test clients on the same processors. This is being worked on; the other servers have not been measured in that scene yet.
+**Players who live on the server.** The last row is the nearest to a real server: normal land, mobs on, players who mine, build, trade
+and fight, with farms, item sorters and redstone. Sanguinite stays under 50 ms there, but with little to spare: one tick in twenty takes 58 ms
+or more. Both of Calcite's runs (109 and 118 ms) were refused by the test's own rule, because 5 and 14 of its 48 players did less than the
+minimum. So they are no fair comparison.
 
 How it was measured, and everything where Sanguinite is behind: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

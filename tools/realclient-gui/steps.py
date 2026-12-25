@@ -594,3 +594,30 @@ def pack_sounds():
     t.check("pack sounds: a stone was placed", t.have("stone") == 2, t.have("stone"))
     t.check("pack sounds: who does it is not sent it", not [f for f in t.since(mark, "sound") if "tour:" in str(f["name"])], t.since(mark, "sound"))
     seldom.end()
+
+
+def in_order():
+    """Commands typed after a long /locate are answered after it, from the console and from the player's chat, and the game goes on meanwhile."""
+    seldom.begin()
+    for name, line, answer in (("a far biome", "locate biome minecraft:mushroom_fields", "mushroom_fields"), ("what is not there", "locate biome minecraft:the_void", "the_void"), ("a structure", "locate structure minecraft:mansion", "mansion")):
+        for who in ("console", "chat"):
+            size = len(t.log())
+            word = f"tour-{name.split()[-1]}-{who}"
+            tell = "say" if who == "console" else "tellraw @a"  # what the console says stands in the log, what the player is told in their packets
+            lines = (f'{tell} "{word}-1"', f"execute positioned 9000 100 {9000 if who == 'chat' else -9000} run {line}", f'{tell} "{word}-2"', "scoreboard objectives add tour_order dummy", f'{tell} "{word}-3"')
+            mark = t.poll()
+            if who == "console":
+                for x in lines:
+                    t.con(x, 0)
+                t.wait_log(f"{word}-3", 60)
+                said = t.log()[size:].splitlines()
+            else:
+                t.play("; ".join(f"cmd /{x}" for x in lines))
+                t.wait(mark, "chat", 60, lambda f: f"{word}-3" in f["text"])
+                said = [f["text"] for f in t.since(mark, "chat")]
+            at = lambda s: next((i for i, x in enumerate(said) if s in x), None)
+            places = [at(f"{word}-1"), at("commands.locate") if who == "chat" else at(answer), at(f"{word}-2"), at(f"{word}-3")]
+            t.check(f"{name}, {who}: answered in the order they were typed", None not in places and places == sorted(places), (places, said[-6:]))
+            t.check(f"{name}, {who}: the game goes on meanwhile", "keep up" not in t.log()[size:], "it fell behind")
+            t.con("scoreboard objectives remove tour_order", 0.1)
+    seldom.end()

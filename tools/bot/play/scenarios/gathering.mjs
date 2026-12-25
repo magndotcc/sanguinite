@@ -5,12 +5,31 @@ import { isAir, blockName, stateOf } from '../ids.mjs'
 
 /// How many server ticks a block lasts: the client says at once that it is done, and the server then waits until the
 /// block has had its time (`ServerPlayerGameMode.tick` with `hasDelayedDestroy`).
+/// Undefined when this program itself halted at either end: then nobody knows how long it was.
 async function lasts (s, p, at, timeout) {
   await p.lookAt({ x: at.x + 0.5, y: at.y + 0.5, z: at.z + 0.5 })
-  const began = p.now // asking the console would add the time its answer takes
-  p.startDig(at); await sleep(50); p.endDig(at)
-  await p.sees(at, 'air', timeout, `${p.stackOf('wooden_pickaxe') ? 'a tool' : 'a hand'} breaks the block`)
-  return p.now - began
+  let clock = Date.now()
+  const halts = [], watch = setInterval(() => { const now = Date.now(); if (now - clock > 60) halts.push(now); clock = now }, 10)
+  try {
+    // Asking the console would add the time its answer takes. Between two of the server's times the bot can only count
+    // itself, so both ends are measured from a time that the server has just sent.
+    await told(p)
+    const began = p.gameTime, start = Date.now()
+    p.startDig(at); await sleep(50); p.endDig(at)
+    const sent = Date.now()
+    await p.sees(at, 'air', timeout, `${p.stackOf('wooden_pickaxe') ? 'a tool' : 'a hand'} breaks the block`)
+    const seen = Date.now()
+    await told(p)
+    const got = Math.round(p.gameTime - (Date.now() - seen) / 50 - began)
+    await sleep(30)
+    return halts.some(t => (t > start - 50 && t < sent + 50) || t > seen - 100) ? undefined : got
+  } finally { clearInterval(watch) }
+}
+
+/// Waits for the server's next time: one comes every 20 ticks.
+async function told (p) {
+  const last = p.gameTime
+  await until(() => p.gameTime !== last, 5000, () => `the server sends its time every second, but ${p.name} has none after ${last}`)
 }
 
 /// `ticks` is ceil(1 / progress), progress being speed / hardness / (30 with the right tool, else 100).
@@ -103,14 +122,17 @@ async function mines (s, rounds, after) {
   const p = await s.join(), o = await s.floor(8, 8)
   await s.bring(p, o)
   const at = plus(o, 2, 0, 0)
-  const said = []
+  const said = [], dug = {}
   const round = async (block, tool, ticks, gives) => {
     await s.set(at, block); await p.sees(at, block)
     if (tool) await p.hold(tool); else await p.empty()
     const had = gives ? p.count(gives) : 0
     const got = await lasts(s, p, at, ticks * 50 + 4000)
-    took(`${block} with ${tool ?? 'an empty hand'}`, got, ticks)
-    said.push(`${block} ${got}`)
+    if (tool) dug[tool] = (dug[tool] ?? 0) + 1
+    if (got !== undefined) {
+      took(`${block} with ${tool ?? 'an empty hand'}`, got, ticks)
+      said.push(`${block} ${got}`)
+    }
     const lies = () => p.near('item', 4, at).map(e => `${e.data[8]?.count} ${e.data[8]?.name}`).join(', ') || 'nothing'
     if (!gives) {
       const later = await s.server.tick() + 15
@@ -123,19 +145,22 @@ async function mines (s, rounds, after) {
       await p.has(gives, had + 1)
       await p.walk(o.x + 0.5, o.z + 0.5)
     }
+    return got !== undefined
   }
   for (const [block, tool, ticks, gives] of rounds) {
     if (tool && !p.count(tool)) await s.give(p, tool)
-    await round(block, tool, ticks, gives)
+    let tries = 1
+    while (!await round(block, tool, ticks, gives)) assert(++tries <= 4, `this program halted in each of 4 measurements of ${block}: the machine is too busy to say how long it lasts`)
+    if (tries > 1) said.push(`(measured ${tries} times: this program halted)`)
   }
-  await after?.(p)
+  await after?.(p, dug)
   return `ticks: ${said.join(', ')}`
 }
 const mining_by_hand = s => mines(s, [['dirt', null, 15, 'dirt'], /* 1 / 0.5 / 30 */ ['stone', null, 150, null] /* 1 / 1.5 / 100 */])
 const mining = s => mines(s, [
   ['stone', 'wooden_pickaxe', 23, 'cobblestone'], // 2 / 1.5 / 30
   ['iron_ore', 'wooden_pickaxe', 150, null] // 2 / 3 / 100: wood is too soft
-], p => until(() => p.stackOf('wooden_pickaxe')?.parts.damage === 2, 3000, () => `two blocks wear the wooden pickaxe by 2, not ${p.stackOf('wooden_pickaxe')?.parts.damage}`))
+], (p, { wooden_pickaxe: n }) => until(() => p.stackOf('wooden_pickaxe')?.parts.damage === n, 3000, () => `${n} blocks wear the wooden pickaxe by ${n}, not ${p.stackOf('wooden_pickaxe')?.parts.damage}`))
 const mining_ore = s => mines(s, [
   ['iron_ore', 'stone_pickaxe', 23, 'raw_iron'], // 4 / 3 / 30
   ['diamond_ore', 'stone_pickaxe', 75, null], // 4 / 3 / 100

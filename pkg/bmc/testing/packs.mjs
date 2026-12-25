@@ -6,6 +6,7 @@ import zlib from 'zlib'
 import { Server, freePort, sleep } from './server.mjs'
 import { join, reason, runTests, until_ } from './client.mjs'
 import { Rcon } from './rcon.mjs'
+import { enter } from './field.mjs'
 
 const META = '{"pack":{"description":"a pack","min_format":129,"max_format":129}}'
 const pack = (dir, name, files) => {
@@ -118,6 +119,51 @@ const tests = {
     await assert.rejects(start(s), /Failed to load datapacks, can't proceed with server load/)
     // The folder is not locked any more, and --safeMode leaves the packs out.
     await start(s, { args: ['--safeMode'] }); assert.match(await s.say('datapack list enabled'), /1 data pack/); assert.equal((await s.stop()).code, 0)
+  },
+
+  async a_packs_biome_brings_its_animals_and_monsters () {
+    // One kind of animal for each form a number may have in a pack, and one monster.
+    const COUNTS = {
+      pig: { type: 'minecraft:constant', value: 2 }, sheep: { type: 'minecraft:uniform', min_inclusive: 1, max_inclusive: 3 }, cow: { type: 'minecraft:biased_to_bottom', min_inclusive: 1, max_inclusive: 4 },
+      chicken: { type: 'very_biased_to_bottom', min_inclusive: 1, max_inclusive: 5 }, horse: { type: 'clamped', source: { type: 'uniform', min_inclusive: -2, max_inclusive: 9 }, min_inclusive: 1, max_inclusive: 3 },
+      donkey: { type: 'clamped_normal', mean: 2, deviation: 1.5, min_inclusive: 1, max_inclusive: 4 }, llama: { type: 'trapezoid', min: 1, max: 5, plateau: 1 },
+      rabbit: { type: 'weighted_list', distribution: [{ data: 1, weight: 1 }, { data: { type: 'uniform', min_inclusive: 2, max_inclusive: 4 }, weight: 2 }] }
+    }
+    const kinds = Object.keys(COUNTS); const MONSTERS = ['husk', 'camel_husk', 'parched']
+    const s = fresh('packs-biome'); pack(s.dir, 'plains', {
+      'data/minecraft/worldgen/biome/plains.json': {
+        has_precipitation: true, temperature: 0.8, downfall: 0.4, effects: { water_color: '#3f76e4' }, carvers: [], features: [],
+        attributes: { 'minecraft:gameplay/natural_mob_spawns': { spawn_costs: {}, spawns_by_category: { creature: kinds.map(type => ({ type, weight: 10, count: COUNTS[type] })), monster: [{ type: 'husk', weight: 1, count: { type: 'trapezoid', min: 1, max: 4, plateau: 1 } }] } } }
+      }
+    })
+    const more = { 'generate-structures': 'false', 'view-distance': 12, 'simulation-distance': 12, gamemode: 'creative' }; await start(s, { type: 'single_biome_surface', more })
+    const count = async what => Number(/Count: (\d+)/.exec(await s.say(`execute if entity @e[${what}]`))?.[1] ?? 0)
+    // Only the pack's own: no other animal, no other monster.
+    const strangers = () => count('type=!player,type=!item,type=!experience_orb,' + [...kinds, ...MONSTERS].map(k => `type=!${k}`).join(','))
+    // In place after place the animals that come with new chunks, until there was one of each kind.
+    const animals = async (who, x) => {
+      const seen = new Set()
+      for (let i = 0; i < 12 && seen.size < kinds.length; i++) {
+        await s.say(`tp ${who} ${x + i * 500} 120 0`)
+        for (let k = 0; k < 3 && seen.size < kinds.length; k++) { await sleep(150); for (const kind of kinds) if (!seen.has(kind) && await count(`type=${kind},tag=!old`)) seen.add(kind) }
+      }
+      assert.deepEqual(kinds.filter(k => !seen.has(k)), [], 'kinds that never came'); assert.equal(await strangers(), 0)
+    }
+    // Nothing comes about a spectator.
+    const night = async () => {
+      await s.say('gamemode creative Paula'); await s.say('time set 18000'); await until_(async () => await count('type=husk') >= 3, 8000, 'husks')
+      assert.equal(await strangers(), 0); await s.say('time set 1000'); await s.say('gamemode spectator Paula')
+    }
+    await s.say('gamerule advance_time false'); await s.say('time set 1000')
+    const a = await join(s.port, 'Paula'); assert.equal(a.state, 'play', reason(a)); await s.say('gamemode spectator Paula')
+    await animals('Paula', 1000); await night()
+    for (const m of MONSTERS) await s.say(`kill @e[type=${m}]`)
+    await s.say('tick freeze'); await sleep(200); await s.say('execute at Paula run tag @e[type=!player,type=!item,distance=..150] add old'); const old = await count('tag=old'); assert.ok(old > 0, 'nobody to keep')
+    a.close(); assert.equal((await s.stop()).code, 0)
+    await start(s); const b = await join(s.port, 'Paula'); assert.equal(b.state, 'play', reason(b))
+    await until_(async () => await count('tag=old') >= old, 6000, `the ${old} of before`).catch(async e => { throw new Error(`${e.message}, ${await count('tag=old')} are there`) })
+    assert.equal(await count('tag=old'), old); await animals('Paula', -9000); await night()
+    b.close(); assert.equal((await s.stop()).code, 0)
   },
 
   async structures_of_a_pack_are_built () {
@@ -288,11 +334,83 @@ const tests = {
     b.close(); assert.equal((await s.stop()).code, 0)
   },
 
-  /** Until there are levels for them, the log says so. */
-  async a_new_dimension_of_a_pack_is_told_in_the_log () {
-    const s = fresh('packs-dimension'); pack(s.dir, 'first', { 'data/my/dimension/hall.json': { type: 'minecraft:overworld', generator: { type: 'minecraft:flat', settings: { biome: 'minecraft:plains', layers: [{ block: 'minecraft:stone', height: 3 }] } } } }); await start(s)
-    assert.match(s.log, /WARN.*dimension my:hall is ignored/); assert.doesNotMatch(s.log, /dimension minecraft:.* is ignored/)
-    assert.equal((await s.stop()).code, 0)
+  /** Dimensions of a pack beside the three: commands, players, saving, a kill, and the pack gone and back. */
+  async dimensions_of_a_pack () {
+    const flat = (type, block) => ({ type, generator: { type: 'minecraft:flat', settings: { biome: 'minecraft:plains', layers: [{ block, height: 3 }] } } })
+    const s = fresh('packs-dimensions'); pack(s.dir, 'first', {
+      'data/my/dimension_type/deep.json': { ambient_light: 0, attributes: {}, coordinate_scale: 2, has_ceiling: false, has_ender_dragon_fight: false, has_skylight: true, min_y: -320, height: 640, logical_height: 640,
+        infiniburn: '#minecraft:infiniburn_overworld', monster_spawn_block_light_limit: 0, monster_spawn_light_level: 7 },
+      'data/my/dimension/hall.json': flat('my:deep', 'minecraft:gold_block'),
+      'data/my/dimension/far/noise.json': { type: 'minecraft:overworld', generator: { type: 'minecraft:noise', settings: 'minecraft:overworld', biome_source: { type: 'minecraft:multi_noise', preset: 'minecraft:overworld' } } }
+    }); await start(s)
+    const at = async (level, line) => await s.say(`execute in ${level} run ${line}`), is = async (level, what, want = /passed/) => assert.match(await at(level, `execute if block ${what}`), want, `${level} ${what}`)
+    const opened = async () => { for (const l of ['my:hall', 'my:far/noise']) await until_(async () => /passed/.test(await at(l, 'execute if loaded 1 0 1')), 15000, l) }
+    for (const l of ['my:hall', 'my:far/noise']) assert.match(await at(l, 'forceload add 0 0'), /chunk/, l)
+    await opened()
+    await is('my:hall', '1 -320 1 gold_block'); await is('my:hall', '1 -317 1 air'); await is('my:far/noise', '1 -64 1 bedrock'); await is('minecraft:overworld', '1 -61 1 grass_block', /passed|not loaded|failed/)
+    assert.match(await at('my:hall', 'setblock 1 319 1 diamond_block'), /Changed/); assert.match(await at('my:far/noise', 'setblock 1 200 1 emerald_block'), /Changed/)
+    assert.match(await at('my:hall', 'summon armor_stand 3 -316 3 {Tags:["kept"]}'), /Summoned/)
+    // A player hears of all of them, goes there, and is there again after a restart.
+    let b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b))
+    const there = async level => await until_(async () => /passed/.test(await s.say(`execute as Rita at Rita if dimension ${level}`)), 8000, level)
+    await there('minecraft:overworld'); await at('my:hall', 'tp Rita 5 -316 5'); await there('my:hall')
+    assert.match(await s.say('execute as Rita at Rita if block ~ -320 ~ gold_block'), /passed/)
+    await s.say('gamemode creative Rita'); await at('my:hall', 'spawnpoint Rita 7 -317 7')
+    const gone = async () => { b.close(); await until_(async () => /failed/.test(await s.say('execute if entity @a')), 5000, 'Rita to go') }
+    await gone(); assert.equal((await s.stop()).code, 0)
+    const folder = l => path.join(s.dir, 'world/dimensions', l), regions = l => fs.readdirSync(path.join(folder(l), 'region')).filter(f => f.endsWith('.mca')).map(f => fs.statSync(path.join(folder(l), 'region', f)).size)
+    assert(regions('my/hall').length && regions('my/far/noise').length)
+    const kept = async () => {
+      await opened(); await is('my:hall', '1 319 1 diamond_block'); await is('my:far/noise', '1 200 1 emerald_block'); await is('my:hall', '1 -320 1 gold_block')
+      await until_(async () => /passed/.test(await at('my:hall', 'execute positioned 3 -316 3 if entity @e[tag=kept,distance=..3]')), 5000, 'the armor stand')
+    }
+    await start(s, { keep: true }); await kept(); b = await join(s.port, 'Rita'); await there('my:hall')
+    // Killed: what was saved is there.
+    assert.match(await at('my:far/noise', 'setblock 2 201 2 emerald_block'), /Changed/); assert.match(await s.say('save-all flush'), /Saved/)
+    s.proc.kill('SIGKILL'); await s.exited; b.close(); await start(s, { keep: true }); await kept(); await is('my:far/noise', '2 201 2 emerald_block'); assert.equal((await s.stop()).code, 0)
+    // Without the pack: no such dimension, whoever was there comes to the overworld, and the folders stay as they are.
+    const all = d => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => path.join(e.parentPath ?? e.path, e.name)).sort().map(f => f + ' ' + fs.readFileSync(f).toString('base64').length + ' ' + fs.statSync(f).mtimeMs).join('\n')
+    const before = all(folder('my')), home = path.join(s.dir, 'world/datapacks/first'), away = path.join(s.dir, 'first-away')
+    fs.renameSync(home, away); await start(s, { keep: true })
+    assert.match(await at('my:hall', 'seed'), /Unknown dimension/); b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b)); await there('minecraft:overworld'); await gone(); assert.equal((await s.stop()).code, 0)
+    assert.equal(all(folder('my')), before)
+    // And back.
+    fs.renameSync(away, home); await start(s, { keep: true }); await s.say('datapack enable "file/first"'); assert.equal((await s.stop()).code, 0)
+    await start(s, { keep: true }); await kept()
+    // Where they come back to was kept while the level was away.
+    b = await join(s.port, 'Rita'); await until_(async () => /my:hall/.test(await s.say('data get entity Rita respawn')), 5000, 'their spawn in the hall'); await gone(); assert.equal((await s.stop()).code, 0)
+  },
+
+  /** Portals, the border, weather and a new life in a dimension of a pack; /reload adds none, and a damaged one stops the start. */
+  async life_in_a_dimension_of_a_pack () {
+    const flat = { type: 'minecraft:overworld', generator: { type: 'minecraft:flat', settings: { biome: 'minecraft:plains', layers: [{ block: 'minecraft:gold_block', height: 3 }] } } }
+    const s = fresh('packs-life'); pack(s.dir, 'first', { 'data/my/dimension/hall.json': flat }); await start(s)
+    const at = async (level, line) => await s.say(`execute in ${level} run ${line}`), yes = async (level, what) => /passed/.test(await at(level, `execute if ${what}`))
+    // Only at the start, as in vanilla.
+    pack(s.dir, 'first', { 'data/my/dimension/later.json': flat }); await s.say('reload'); await sleep(1500); assert.match(await at('my:later', 'seed'), /Unknown dimension/)
+    // Each level has a border of its own; the weather is the world's.
+    await at('my:hall', 'worldborder set 1000'); assert.match(await at('my:hall', 'worldborder get'), /1000 /); assert.match(await at('minecraft:overworld', 'worldborder get'), /59999968/)
+    await at('my:hall', 'weather rain'); for (const l of ['my:hall', 'minecraft:overworld']) await until_(() => yes(l, 'predicate {type:"minecraft:weather_check",raining:true}'), 8000, `rain in ${l}`)
+    const p = await enter(s, 'Rita'), inside = async level => { await until_(() => String(p.dimension).includes(level), 8000, level); await until_(async () => /passed/.test(await s.say(`execute as Rita at Rita if dimension ${level}`)), 3000, level) }
+    await s.say('gamerule immediate_respawn false'); await s.say('gamemode creative Rita'); await at('my:hall', 'forceload add 0 0'); await until_(() => yes('my:hall', 'loaded 8 0 8'), 8000, 'the hall')
+    const hall = async () => { await at('my:hall', 'tp Rita 8.5 -61 8.5'); await inside('my:hall'); await sleep(1000) }
+    await hall(); await at('my:hall', 'spawnpoint Rita 8 -61 8')
+    // Killed, they come back where their spawn is.
+    await at('minecraft:overworld', 'tp Rita 0 -60 0'); await inside('minecraft:overworld'); await s.say('kill Rita'); await until_(() => p.dead, 3000, 'the end'); await p.respawn(); await inside('my:hall'); await sleep(1000)
+    // A nether portal leads to the Nether, one to the End there.
+    await at('my:hall', 'fill 2 -62 2 5 -58 2 obsidian'); await at('my:hall', 'fill 3 -61 2 4 -59 2 nether_portal[axis=x] strict'); assert(await yes('my:hall', 'block 3 -60 2 nether_portal'))
+    await at('my:hall', 'tp Rita 4.0 -61 2.5'); await inside('minecraft:the_nether')
+    await hall(); await at('my:hall', 'setblock 8 -61 8 end_portal'); await inside('minecraft:the_end')
+    p.close(); assert.equal((await s.stop()).code, 0)
+    await start(s, { keep: true }); assert.match(await at('my:hall', 'worldborder get'), /1000 /); assert.match(await at('minecraft:overworld', 'worldborder get'), /59999968/); assert.match(await at('my:later', 'seed'), /Seed/)
+    await until_(() => yes('my:hall', 'loaded 8 0 8'), 8000, 'what was forced'); assert.equal((await s.stop()).code, 0)
+    // Damaged: the start stops with a reason, and nothing in the level's folder is touched.
+    const region = path.join(s.dir, 'world/dimensions/my/hall/region'), sizes = () => fs.readdirSync(region).map(f => f + fs.statSync(path.join(region, f)).mtimeMs).join()
+    const before = sizes(); assert(before)
+    for (const bad of ['{', { type: 'my:nowhere', generator: flat.generator }, { type: 'minecraft:overworld', generator: { type: 'minecraft:nothing' } }]) {
+      pack(s.dir, 'first', { 'data/my/dimension/hall.json': bad }); await assert.rejects(start(s, { keep: true }), /Failed to load datapacks|my:hall|my:nowhere/); assert.equal(sizes(), before)
+    }
+    pack(s.dir, 'first', { 'data/my/dimension/hall.json': flat }); await start(s, { keep: true }); assert.match(await at('my:hall', 'seed'), /Seed/); assert.equal((await s.stop()).code, 0)
   },
 
   async a_pack_can_be_made () {
@@ -323,4 +441,4 @@ const tests = {
     assert.doesNotMatch(bare.log, /ERROR/); assert.equal((await bare.stop()).code, 0)
   }
 }
-await runTests(tests)
+await runTests(tests, { limit: 60000 })

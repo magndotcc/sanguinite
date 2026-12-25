@@ -55,7 +55,8 @@ async function enchant (s) {
   await p.put('iron_sword', 0); await p.put('lapis_lazuli', 1, 5)
   // The seed decides what is offered; an offer below its place in the list is none (0), so the third may be missing.
   const seed = Number(/(-?\d+)\s*$/.exec(await s.must(`data get entity ${p.name} XpSeed`))?.[1] ?? NaN)
-  assert(Number.isInteger(seed) && seed !== 0, `the seed of the enchantments is ${seed}: every new player would be offered the same`)
+  // 0 is right for somebody new: vanilla rolls it only when it reads a saved player (Player.readAdditionalSaveData).
+  assert(Number.isInteger(seed), 'the server does not know the seed of the enchantments')
   const costs = offersWithoutShelves(seed), best = costs.findLastIndex(c => c > 0)
   const d = await until(() => costs.every((c, i) => p.window.data[i] === c && (p.window.data[4 + i] >= 0) === c > 0) && p.window.data, 3000, () => `for the seed ${seed} the offers cost ${costs}, here: ${JSON.stringify(p.window.data)}`)
   const clue = [d[4 + best], d[7 + best]], price = best + 1

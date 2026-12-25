@@ -51,21 +51,24 @@ async function water (s) {
   await p.sees(plus(o, 2, -1, 0), 'air', 2000, 'the water is in the bucket')
   await s.set(plus(o, 2, -1, 0), 'stone'); await p.sees(plus(o, 2, -1, 0), 'stone')
   p.held_still = true // the water would push them
-  const began = await s.server.tick()
+  // The world stands still and goes on tick by tick, so that a busy machine does not blur the count.
+  await s.must('tick freeze')
+  const step = async n => { const to = await s.server.tick() + n; await s.must(`tick step ${n}`); await until(async () => await s.server.tick() === to, 5000, `the world does not go on by ${n} ticks`); await sleep(150) }
   await p.useItem({ x: spring.x + 0.5, y: spring.y, z: spring.z + 0.5 })
   await p.sees(spring, stateOf('water', { level: 0 }), 2000, 'the bucket is emptied')
   await p.has('bucket', 1); await p.has('water_bucket', 0)
-  for (const n of [1, 4, 7]) await p.sees(plus(spring, 0, 0, n), stateOf('water', { level: n }), 4000, `water runs ${n} blocks`)
-  const ran = await s.server.tick() - began
-  assert(ran >= 32 && ran <= 42, `water needs 5 ticks for a block, 35 for seven, here ${ran}`)
-  await sleep(600)
+  for (let n = 1; n <= 7; n++) {
+    await step(4); assert(isAir(p.block(plus(spring, 0, 0, n))), `water needs 5 ticks for a block, but block ${n} is wet after ${n * 5 - 1}`)
+    await step(1); await p.sees(plus(spring, 0, 0, n), stateOf('water', { level: n }), 2000, `water runs ${n} blocks in ${n * 5} ticks`)
+  }
+  await step(10); await s.must('tick unfreeze')
   assert(isAir(p.block(plus(spring, 0, 0, 8))), 'water runs further than 7 blocks')
   // Two springs make a third between them.
   await s.set(plus(spring, 0, 0, 2), 'water')
   await p.sees(plus(spring, 0, 0, 1), stateOf('water', { level: 0 }), 3000, 'a new spring between two')
   await p.hold('bucket'); await p.useItem({ x: spring.x + 0.5, y: spring.y + 0.5, z: spring.z + 0.5 })
   await p.has('water_bucket', 1, 3000, 'the spring is taken up again')
-  return `seven blocks in ${ran} ticks`
+  return 'seven blocks in exactly 35 ticks'
 }
 
 async function boat (s) {

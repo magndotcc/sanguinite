@@ -79,6 +79,10 @@ public final class Uses {
         for (int part = 0; part < 4; part++) { int n = part; GROUPS.put("holders" + n, () -> Matrix.holders(n)); }
         GROUPS.put("signs", Boards::signs);
         GROUPS.put("shelves", Boards::shelves);
+        GROUPS.put("brawls", Brawls::brawls);
+        GROUPS.put("farms", Farms::farms);
+        GROUPS.put("loaded", Extremes::loaded);
+        GROUPS.put("hitdecor", Extremes::hitdecor);
     }
 
     public static void main(String[] a) throws Exception {

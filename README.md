@@ -39,7 +39,7 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 | Maps, treasure and explorer maps | | |
 | Advancements, also from data packs; statistics | | |
 | Redstone, pistons, fluids, TNT, dropped items, spawners, bee hives, hopper minecarts, structure blocks | | |
-| Data packs with their structures, and `/reload`; dialogs, the locator bar, also for mobs, required resource packs | | Dimensions that a data pack adds (they are ignored so far) |
+| Data packs with their structures and dimensions, and `/reload`; dialogs, the locator bar, also for mobs, required resource packs | | A dimension type written out inside a pack's dimension file (refused so far); more than 120 dimensions |
 | Rain, snow, day and night | | |
 | Saving, in vanilla's format or a compact one of its own; worlds of older versions; the world is saved even after a crash | | |
 | Vanilla's management server with TLS | | |
@@ -49,25 +49,32 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 ## Numbers
 
-Medians on one rented machine (4 processors for the server), measured on 2026-12-23. **Not a fair fight yet:** the
-others already did more in each tick, and mobs were switched off in all three. The table is a day old; Sanguinite has gained much
-since. Measured on 2026-12-24 on another rented machine, with the code of that afternoon:
-
-- Memory: about 53 MB with nobody online, 121 MB with one player in terrain that exists, 153 MB a minute after new terrain was made
-  and up to about 245 MB while it is being made.
-- New terrain, two runs each in turns with Calcite: 496 and 502 chunks per second (Calcite 513 and 474), peak memory 551 MB
-  (607 and 611), but more processor time per chunk: 6.7 to 6.8 ms (5.4 to 5.7). Both servers make the same 4,761 chunks.
-
-The table of 2026-12-23:
+Medians of three runs on one rented machine (4 processors for the server, 4 for the test clients), 24 December 2026, 20:35 to
+22:30 UTC. Sanguinite: the build of 19:37 UTC with full link-time optimisation; Pumpkin: nightly of 24 December (a8c53eb);
+Calcite: nightly of 24 December (0eab04c). Offline mode, peaceful, natural spawning switched off in all three; flat world and view
+distance 10 unless stated.
 
 | | Sanguinite | Pumpkin | Calcite |
 |---|---:|---:|---:|
-| Program and data files, MB | **13.3** | 227 | 132 |
-| Memory with nobody online, MB | **34** | 84 | 67 |
-| 200 bots joining at once, joins per second | **771** | 118 | 275 |
-| Start in an empty folder, ms | 79 | **38** | 187 |
-| New terrain, chunks per second | 159 | 130 | **462** |
-| Peak memory while generating, MB | 802 | **564** | 614 |
+| Program and data files, MB | **25.4** | 227 | 132 |
+| Memory with nobody online, MB | **47** | 85 | 65 |
+| Memory with one player walking, MB | 133 | 129 | **98** |
+| 200 bots joining at once, joins per second | **451** | 135 | 278 |
+| ... until the last one has every chunk, ms | 1,415 | 2,467 | **1,173** |
+| New terrain, view distance 32, chunks per second | **543** * | 141 | 528 * |
+| ... processor time per chunk, ms | 6.3 * | 15.4 | **5.6** * |
+| ... peak memory, MB | **539** | 562 | 608 |
+| 1,000 cows around one player, ms per tick | **5.5** | 10.9 | 8.6 |
+| 200 players walking apart, ms per tick | 7.7 | 25.4 | **5.2** |
+| 500 players walking apart, ms per tick | 31.8 | 203 (did not keep up) | **18.4** |
+| ... processor time of all threads per tick, ms | 46 * | not counted | **43** * |
+
+\* The runs of these two overlap, so the difference may be chance. Milliseconds per tick are what each server reports itself; a
+tick may take 50.
+
+**What the table does not show.** In it all players start at one place of a flat world. With players living 400 blocks apart on normal
+land, with mobs, Sanguinite is much slower: a first single run gave 50 ms per tick with 25 such players and 121 with 50, with the
+test clients on the same processors. This is being worked on; the other servers have not been measured in that scene yet.
 
 How it was measured, and everything where Sanguinite is behind: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

@@ -33,6 +33,8 @@ priv struct Noted {
     dirty: bool
     /// The file could not be read and is not to be written over.
     sealed: bool
+    /// Only the file told of them: the chunk was not there, or could not be read. Once it comes its blocks count.
+    unsure: bool = false
 }
 
 @derive(Copy)
@@ -52,6 +54,8 @@ pub struct SavedPoints {
     /// The check changed something.
     changed: bool
     sealed: bool
+    /// The blocks were not there to be looked at.
+    unsure: bool = false
 }
 
 fn SavedPoints.none() -> SavedPoints { SavedPoints { list: [], there: 0, changed: false, sealed: false } }
@@ -81,17 +85,37 @@ priv fn Points.touch(mut p: Points, chunk: i64, sections: u64) {
 /// What a worker read. What is known already is newer.
 fn Points.take_in(mut p: Points, chunk: i64, move saved: SavedPoints) {
     let _ = p.asked.remove(chunk)
-    if p.known.contains(chunk) { return }
+    if p.known.get_cloned(chunk) is .Some(n) {
+        if n.unsure && !saved.unsure { p.make_sure(chunk, n, saved) }
+        return
+    }
     for q in saved.list { let _ = p.pois.add_with(q.kind, q.x, q.y, q.z, q.free) }
-    p.known.insert(chunk, Noted { there: saved.there, dirty: false, sealed: saved.sealed })
+    p.known.insert(chunk, Noted { there: saved.there, dirty: false, sealed: saved.sealed, unsure: saved.unsure })
     if saved.changed { p.touch(chunk, 0) }
+}
+
+/// The chunk of which only the file was known has come. Points that are still there keep their tickets.
+priv fn Points.make_sure(mut p: Points, chunk: i64, n: Noted, saved: SavedPoints) {
+    let old: Vec<mcbrain.Poi> = []
+    p.pois.in_chunk(mcticket.unpack_chunk_x(chunk), mcticket.unpack_chunk_z(chunk), mut old)
+    let changed = saved.changed
+    for q in old { if !saved.list.any({ r => r.x == q.x && r.y == q.y && r.z == q.z && r.kind == q.kind }) {
+        p.pois.remove(q.x, q.y, q.z)
+        changed = true
+    } }
+    for r in saved.list { if !old.any({ q => r.x == q.x && r.y == q.y && r.z == q.z && r.kind == q.kind }) {
+        let _ = p.pois.add_with(r.kind, r.x, r.y, r.z, r.free)
+        changed = true
+    } }
+    p.known.insert(chunk, Noted { there: n.there | saved.there, dirty: n.dirty, sealed: n.sealed || saved.sealed, unsure: false })
+    if changed { p.touch(chunk, 0) }
 }
 
 /// A chunk comes into the world. One that was read has told its points before; those of a new one are looked for.
 fn Points.meet(mut p: Points, c: mcworld.Chunk, facts: BlockFacts) {
     let key = mcticket.pack_chunk(c.x, c.z)
-    if p.known.contains(key) { return }
-    p.take_in(key, check_points(.None, c, facts))
+    if p.known.get_cloned(key) is .Some(n) && !n.unsure { return }
+    p.take_in(key, check_points(.None, false, c, facts))
 }
 
 /// Whether a section can have points at all, by its palette.
@@ -103,15 +127,15 @@ priv fn may_have(blocks: mcworld.BlockPalette, facts: BlockFacts) -> bool {
 }
 
 /// The points of a chunk: what was saved where that is valid, else what the blocks say. A point found where one was saved
-/// keeps that one's kind and tickets, as in vanilla.
-fn check_points(saved: Option<mcanvil.PoiChunk>, c: mcworld.Chunk, facts: BlockFacts) -> SavedPoints {
+/// keeps that one's kind and tickets, as in vanilla. With `doubt` nothing saved is valid.
+fn check_points(saved: Option<mcanvil.PoiChunk>, doubt: bool, c: mcworld.Chunk, facts: BlockFacts) -> SavedPoints {
     let out = SavedPoints.none()
     let bottom = c.min_y() >> 4
     for s in 0..c.section_count() {
         let old: Vec<mcanvil.PoiRecord> = []
         let there = false
         let valid = saved_section(saved, s, mut old, mut there)
-        if valid && add_saved(mut out, old, c.x, bottom + s.to_i32(), c.z) {
+        if valid && !doubt && add_saved(mut out, old, c.x, bottom + s.to_i32(), c.z) {
             out.there |= section_bit(s.to_i32())
             continue
         }
@@ -227,21 +251,23 @@ priv fn Points.to_save(p: Points, x: i32, z: i32, there: u64) -> mcanvil.PoiChun
 
 // --- On a worker ---
 
-/// The points of a chunk that was read. Those of one that is not there are none.
-fn Wires.points_of(w: Wires, dim: u8, x: i32, z: i32, what: Result<Option<mcsave.LoadedChunk>, str>, mut lines: Vec<mcanvil.LogLine>) -> SavedPoints needs { std.sys.Fs } {
+/// The points of a chunk that was read or made. Of one that is not there only the file tells. `doubt`: the file is about blocks
+/// that may have been others, so that its points have to be found again.
+fn Wires.points_of(w: Wires, dim: u8, x: i32, z: i32, what: Result<Option<mcsave.LoadedChunk>, str>, doubt: bool, mut lines: Vec<mcanvil.LogLine>) -> SavedPoints needs { std.sys.Fs } {
     let sealed = false
     let saved: Option<mcanvil.PoiChunk> = match move w.stores[0].load_poi(dim, x, z, mut lines) {
         .Ok(found) => found,
         .Err(_) => { sealed = true; .None },
     }
-    let out = w.checked_or_not(saved, what, x, z)
+    let out = w.checked_or_not(saved, doubt, what, x, z)
     out.sealed = sealed
+    out.unsure = !(what is .Ok(.Some(_)))
     out
 }
 
-priv fn Wires.checked_or_not(w: Wires, saved: Option<mcanvil.PoiChunk>, what: Result<Option<mcsave.LoadedChunk>, str>, x: i32, z: i32) -> SavedPoints {
+priv fn Wires.checked_or_not(w: Wires, saved: Option<mcanvil.PoiChunk>, doubt: bool, what: Result<Option<mcsave.LoadedChunk>, str>, x: i32, z: i32) -> SavedPoints {
     match what {
-        .Ok(.Some(c)) => check_points(saved, c.chunk, w.formats[0].facts),
+        .Ok(.Some(c)) => check_points(saved, doubt, c.chunk, w.formats[0].facts),
         _ => match saved { .Some(all) => unchecked(all, x, z), .None => SavedPoints.none() },
     }
 }
@@ -266,7 +292,7 @@ fn Wires.read_points(w: Wires, mut own: mcsave.Worker, dim: u8, x: i32, z: i32) 
         .Refused { why } => .Err(why),
         _ => .Ok(.None),
     }
-    let points = w.points_of(dim, x, z, what, mut lines)
+    let points = w.points_of(dim, x, z, what, false, mut lines)
     w.log_lines(mut lines)
     let _ = w.came.send(Box.new(Came { dim, x, z, what: .Ok(.None), built: Built { starts: [], reach: [] }, new: false, points: .Some(points), alone: true }))
 }

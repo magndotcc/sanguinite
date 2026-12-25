@@ -14,7 +14,7 @@ import net.minecraft.world.level.storage.TagValueInput;
 
 /**
  * Clicks on signs that say something, from all sides, and on shelves and bookshelves that hold something, in rows too.
- * `pkg/bmc/boards_tests.blood` does the same in the running server. `I`, `B` and `R` lines are as in `Matrix`; then
+ * `pkg/bmc/sign_shelf_tests.blood` does the same in the running server. `I`, `B` and `R` lines are as in `Matrix`; then
  * `D n snbt` what a sign says,
  * `S item block text editing x z face way result` a click on a sign by a player at x, 64, z; `editing`: somebody else writes on it,
  * `H block count clicked way face across up holds.. | hotbar.. | result` a click on one of `count` shelves in a row, whose

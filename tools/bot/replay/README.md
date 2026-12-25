@@ -30,6 +30,8 @@ when it comes (sight, hand, voice, doors) or in the push a fallen item got count
 those that differ in what goes on with living players (falling, recipes earned, effects running out, full turns). The run says how many those were.
 So do small sideways pushes that mobs get from players beside them, the place of a thrown item within the few ticks it may have flown,
 and the random iron weapon of a zombie. Of attributes only the order is not compared: vanilla's follows the addresses of objects.
+The recorder keeps no log lines. Of the server's only one kind is compared, the warning "Failed to validate" about loot that does not fit its command:
+by vanilla's source there is one when a command is refused for that, and none otherwise.
 The setup differs from an ordinary server's in three things: `spawn_mobs` is off except in scenes about that rule, since the recording's
 world was made without generation; the players' waypoint range starts at 0, as in the recording; and it rains where a player
 mounts a zombie, or the sun would burn it.

@@ -51,7 +51,7 @@ async function career (s) {
       p.look(at.z < o.z ? 180 : 0, 0); p.startDig(at); p.endDig(at)
       await p.sees(at, 'air', ticks * 10 + 4000, `${name} breaks under ${tool ?? 'the hand'}`)
     }
-    const lying = () => p.lying(gives, 14)
+    const lying = () => p.lying(gives, 40) // the widest vein has 17 blocks, and things roll
     await until(async () => {
       if (p.count(gives) - had >= least && !lying().length) return true
       const e = lying()[0]

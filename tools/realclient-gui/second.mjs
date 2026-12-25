@@ -13,7 +13,7 @@ const load = f => import(pathToFileURL(path.resolve(dir, f)))
 const { Bot } = await load('bot.mjs')
 const P = await load('lib/packets.mjs')
 const { Writer } = await load('lib/wire.mjs')
-const bot = new Bot({ host: '127.0.0.1', port: Number(port), name: 'Second', viewDistance: 4, record: false })
+const bot = new Bot({ host: '127.0.0.1', port: Number(port), name: 'Second', viewDistance: Number(process.env.VIEW ?? 4), record: false })
 await bot.login()
 console.log('joined')
 let circle = null; let t = 0; let sequence = 0

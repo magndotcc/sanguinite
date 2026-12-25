@@ -144,6 +144,8 @@ public class UseLevel extends RigLevel {
     /** What a player is sent. */
     /** Whether the screen for a sign's text is written down: only `Boards` asks for it. */
     static boolean editors;
+    /** Every game event with its block and who caused it, for `Matrix`. */
+    static List<String> felt;
     static void sent(int to, Packet<?> p) {
         if (editors && p instanceof ClientboundOpenSignEditorPacket s) log("E " + s.slot().name().toLowerCase(java.util.Locale.ROOT));
         switch (p) {
@@ -208,7 +210,14 @@ public class UseLevel extends RigLevel {
     }
     @Override public void playSound(Entity except, double x, double y, double z, SoundEvent sound, SoundSource source, float volume, float pitch) { playSeededSound(except, x, y, z, sound, source, volume, pitch, 0); }
     @Override public void playSound(Entity except, double x, double y, double z, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch) { playSeededSound(except, x, y, z, sound, source, volume, pitch, 0); }
+    /** The level events that a player caused and is not sent, while `felt` is written. */
+    static final List<Integer> hushed = new ArrayList<>();
+    @Override public void levelEvent(Entity source, int type, BlockPos pos, int data) {
+        if (felt != null && source instanceof Player) hushed.add(type);
+        super.levelEvent(source, type, pos, data);
+    }
     @Override public void gameEvent(Holder<GameEvent> event, Vec3 pos, GameEvent.Context context) {
+        if (felt != null) felt.add("g" + event.unwrapKey().get().identifier().getPath() + "," + net.minecraft.util.Mth.floor(pos.x) + "," + net.minecraft.util.Mth.floor(pos.y) + "," + net.minecraft.util.Mth.floor(pos.z) + "," + (context.sourceEntity() == null ? "nobody" : context.sourceEntity() instanceof Player ? "player" : BuiltInRegistries.ENTITY_TYPE.getKey(context.sourceEntity().getType()).getPath()));
         log("Q " + event.unwrapKey().get().identifier().getPath() + " " + Rig.d(pos.x) + " " + Rig.d(pos.y) + " " + Rig.d(pos.z) + " " + id(context.sourceEntity()));
     }
     @Override public <T extends ParticleOptions> int sendParticles(T p, double x, double y, double z, int n, double a, double b, double c, double s) {

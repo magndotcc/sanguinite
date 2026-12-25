@@ -61,6 +61,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | generated registry entries against vanilla's codecs (our own recording) | 17,611 | mcpack | All pass |
 | every form a pack may give each field of biomes, carvers, structures, structure sets, pools and processor lists, right and wrong, against vanilla's codecs (our own recording, mcstruct's `tools/FormCases.java`, in fixtures/mcpack) | 10,875 | mcpack | All pass |
 | what vanilla has read of 2,999 of them, loaded as one pack: every number drawn, lists, tags, elements as they are saved (the same recording, in fixtures/mcstruct) | 2,999 | mcstruct | All pass; of 215 processor lists only that they are read, of biomes the climate and the number of carvers |
+| the same pack loaded by the server from its folder up to the generator: each entry is handed on as vanilla writes it, and structures, carvers and features are taken | 2,999 | bmc (`form_packs_tests`) | All pass |
 | packs that replace, add, remove or break files, with vanilla's log lines (our own recording, in fixtures/mcload) | 140 cases, 212 steps | mcload | All pass |
 | loot named or written out in commands, in every context (our own recording, in fixtures/mcload) | 8,550 | mcload | All pass |
 | management server: calls, connections, addresses, settings (our own recordings, in fixtures/mcmanage) | 2,156, 7,209, 6,000, 4,013 | mcmanage | All pass |

@@ -104,6 +104,7 @@ final class Matrix {
         String before = Play.hex(p.getInventory().getItem(0));
         level.written.clear();
         level.events.setLength(0);
+        UseLevel.felt = new ArrayList<>();
         UseLevel.bolts.clear();
         for (int t = 0; t < times; t++)
         if (b == null) p.connection.handleUseItem(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, 1, 20.0f, 30.0f));
@@ -135,10 +136,20 @@ final class Matrix {
                 case "L", "G" -> told.merge("l" + w[1], 1, Integer::sum);
                 case "W" -> { if (w[2].equals("swing")) told.merge("pswing", 1, Integer::sum); }
                 case "E" -> told.merge("psign," + w[1], 1, Integer::sum);
-                case "Q" -> told.merge("g" + w[1], 1, Integer::sum);
                 default -> {}
             }
         }
+        for (int type : UseLevel.hushed) {
+            told.merge("l" + type, -1, (x, y) -> x + y == 0 ? null : x + y);
+            told.merge("l" + type + ",hidden", 1, Integer::sum);
+        }
+        UseLevel.hushed.clear();
+        for (String line : UseLevel.felt) {
+            // From the usual height, wherever the player is.
+            String[] w = line.split(",");
+            told.merge(w[0] + "," + w[1] + "," + (Integer.parseInt(w[2]) - up) + "," + w[3] + "," + w[4], 1, Integer::sum);
+        }
+        UseLevel.felt = null;
         if (also != null) s.append(also.get());
         for (Entity e : level.entities) if (e != p) told.merge("e" + BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath(), 1, Integer::sum);
         if (p.isUsingItem()) told.put("using", p.getUseItemRemainingTicks());

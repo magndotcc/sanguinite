@@ -278,3 +278,221 @@ test "chunks read for nobody are let go, those just read are not" {
     match r.take(3, 3) { .Some(c) => assert c.rest.inhabited_time == 5, .None => assert false }
     assert r.list.len() == 1 && r.find(2, 2) is .Some(_)
 }
+
+test "a chunk the world gives back before its first mobs came stays half made, whenever the generator saves it as whole" {
+    provide { std.sys.Host } {
+        let g = game()?
+        let st = structures_for(g)?
+        let library = mcstruct.load(std.sys.Fs.read(fixture("mcstruct/structures.dat"))?.view_of(), g.d) catch { _ => fail bad("a bad structures.dat") }
+        std.r#test.with_temp_dir("mcsave-unpeopled", { dir => with_store(g, dir, SMALL, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            // The generator first, then the world; and the generator once more.
+            s.put_chunk(0, made_up(3, 4, 7, FULL))
+            assert s.saved_status(mut w, 0, 3, 4, mut lines) == mcchunk.SAVED_FULL
+            s.put_unpeopled(0, made_up(3, 4, 8, mcchunk.SAVED_FEATURES.to_u32()))
+            for flushed in [false, true] {
+                std.test.assert_eq("given back", s.saved_status(mut w, 0, 3, 4, mut lines), mcchunk.SAVED_FEATURES)
+                let .Some(c) = s.load_half(library, st, g.facts.tables(), mut w, 0, 3, 4, mut lines) else { fail bad("not there") }
+                let c = c
+                c.status = mcchunk.SAVED_FULL
+                s.save_half(library, st, mut w, 0, c, mut lines)
+                std.test.assert_eq("still", s.saved_status(mut w, 0, 3, 4, mut lines), mcchunk.SAVED_FEATURES)
+                if !flushed { assert s.flush(mut w, mut lines) }
+            }
+            // It came again and got them.
+            s.put_chunk(0, made_up(3, 4, 9, FULL))
+            std.test.assert_eq("whole", s.saved_status(mut w, 0, 3, 4, mut lines), mcchunk.SAVED_FULL)
+            assert lines.is_empty()
+        })? })?
+    }
+}
+
+test "what the generator saves late goes over nothing the world has saved in the meantime" {
+    provide { std.sys.Host } {
+        let g = game()?
+        std.r#test.with_temp_dir("mcsave-late", { dir => with_store(g, dir, SMALL, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            for flushed in [false, true] {
+                let x = if flushed { 5 } else { 3 }
+                // The generator has asked and found nothing; before it saves, the world does.
+                assert s.saved_status(mut w, 0, x, 4, mut lines) == mcchunk.SAVED_NOTHING
+                s.put_chunk(0, made_up(x, 4, 9, FULL))
+                if flushed { assert s.flush(mut w, mut lines) }
+                assert !s.put_state(0, made_up(x, 4, 7, FULL), .FromGenerator)
+                assert !s.put_state(0, made_up(x, 4, 7, mcchunk.SAVED_FEATURES.to_u32()), .FromGenerator)
+                let .Found(c) = s.load_saved(mut w, 0, x, 4, mut lines) else { fail bad("not there") }
+                std.test.assert_eq("the world's", c.rest.inhabited_time, 9)
+                // The same with one that waits for its first mobs, although a whole one is on the disk.
+                s.put_unpeopled(0, made_up(x, 4, 8, mcchunk.SAVED_FEATURES.to_u32()))
+                assert !s.put_state(0, made_up(x, 4, 7, FULL), .FromGenerator)
+                assert s.flush(mut w, mut lines)
+                std.test.assert_eq("half", s.saved_status(mut w, 0, x, 4, mut lines), mcchunk.SAVED_FEATURES)
+            }
+            // What nobody else saved is the generator's to save.
+            assert s.put_state(0, made_up(6, 4, 7, FULL), .FromGenerator)
+            assert lines.is_empty()
+        })? })?
+    }
+}
+
+/// How many chunks `both_save` saves, in one row over two regions.
+const BOTH: i32 = 160
+
+/// The generator's thread: saves every chunk as whole, as it made it.
+fn save_late(s: view Store, library: mcstruct.Library, st: Structures, all: std.sync.Mutex<Vec<mcchunk.SavedChunk>>, at: std.sync.Atomic<i32>, wrong: std.sync.Mutex<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    for x in 0..BOTH {
+        let .Some(c) = all.with({ mut a => (try a.pop()).ok() }) else { break }
+        at.store(x, .Release)
+        s.save_half(library, st, mut w, 0, c, mut lines)
+    }
+    at.store(BOTH, .Release)
+    if !lines.is_empty() { wrong.with({ mut e => e = messages(lines) }) }
+}
+
+/// The world's: saves the chunk the generator is at, each a little later than the last, every third as one that waits for its
+/// first mobs.
+fn save_meanwhile(s: view Store, ours: std.sync.Mutex<Vec<ChunkSave>>, at: std.sync.Atomic<i32>) needs { std.sys.Clock } {
+    for x in 0..BOTH {
+        let .Some(save) = ours.with({ mut a => (try a.pop()).ok() }) else { break }
+        while at.load(.Acquire) < x {}
+        let from = std.sys.Clock.now()
+        while std.sys.Clock.now() < from + (x % 40).to_u64() * 10_000 {}
+        if x % 3 == 0 { s.put_unpeopled(0, save) } else { s.put_chunk(0, save) }
+    }
+}
+
+/// And one that writes what waits.
+fn write_meanwhile(s: view Store, at: std.sync.Atomic<i32>, wrong: std.sync.Mutex<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let w = Worker.new()
+    let lines: Vec<mcanvil.LogLine> = []
+    while at.load(.Acquire) < BOTH {
+        let _ = s.flush(mut w, mut lines)
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+    if !lines.is_empty() { wrong.with({ mut e => e = messages(lines) }) }
+}
+
+fn both_save(g: Game, format: Format, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { TestFailed } {
+    let st = structures_for(g)?
+    let library = mcstruct.load(std.sys.Fs.read(fixture("mcstruct/structures.dat"))?.view_of(), g.d) catch { _ => fail bad("a bad structures.dat") }
+    for again in [false, true] {
+        with_store(g, dir, StoreOptions { sync: false, format }, { s =>
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            if !again {
+                // What the generator has made: whole, with another stamp than the world's.
+                let made: Vec<mcchunk.SavedChunk> = []
+                for x in 0..BOTH {
+                    let x = BOTH - 1 - x
+                    s.put_chunk(0, made_up(x, 4, 7, mcchunk.SAVED_FEATURES.to_u32()))
+                    let .Some(c) = s.load_half(library, st, g.facts.tables(), mut w, 0, x, 4, mut lines) else { fail bad("chunk $x is not there") }
+                    let c = c
+                    c.status = mcchunk.SAVED_FULL
+                    made.push(c)
+                }
+                let all = std.sync.Mutex.new(made)
+                let late: Vec<ChunkSave> = []
+                for x in 0..BOTH { late.push(made_up(BOTH - 1 - x, 4, 9, if (BOTH - 1 - x) % 3 == 0 { mcchunk.SAVED_FEATURES.to_u32() } else { FULL })) }
+                let ours = std.sync.Mutex.new(late)
+                let at: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+                let wrong = std.sync.Mutex.new("")
+                scope {
+                    let a = fork { save_late(s, library, st, all, at, wrong) }
+                    let b = fork { save_meanwhile(s, ours, at) }
+                    let c = fork { write_meanwhile(s, at, wrong) }
+                    a.join_ok()
+                    b.join_ok()
+                    c.join_ok()
+                }
+                let left = std.sync.Mutex.into_inner(move all)
+                let why = std.sync.Mutex.into_inner(move wrong)
+                let unsaved = std.sync.Mutex.into_inner(move ours)
+                assert left.is_empty() && unsaved.is_empty()
+                if why != "" { fail bad(why) }
+                assert s.flush(mut w, mut lines)
+            }
+            // At once, and as the next start reads it.
+            for x in 0..BOTH {
+                let .Found(c) = s.load_saved(mut w, 0, x, 4, mut lines) else { fail bad("chunk $x is gone") }
+                if c.rest.inhabited_time != 9 { fail bad("chunk $x is the generator's") }
+                let level = s.saved_status(mut w, 0, x, 4, mut lines)
+                if level != (if x % 3 == 0 { mcchunk.SAVED_FEATURES } else { mcchunk.SAVED_FULL }) { fail bad("chunk $x is saved as $level") }
+            }
+            assert lines.is_empty()
+        })?
+    }
+}
+
+test "the world and the generator save the same chunks at the same time, and the world's stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = game()?
+        std.r#test.with_temp_dir("mcsave-both", { dir =>
+            both_save(g, .Vanilla, "$dir/a")?
+            both_save(g, .Compact, "$dir/b")?
+        })?
+    }
+}
+
+/// Makes chunks 0 and 2 of a row, lets the world give them back before their first mobs came, has the generator let go of
+/// everything, and then makes the one between them, for whose light it reads both again. Why that failed, or nothing.
+fn between_given_back(g: Game, m: mcchunk.Maker, s: view Store, st: Structures) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { TestFailed } {
+    let library: view mcstruct.Library = held_in(m.library) ?? fail bad("no structures")
+    let ports = mcchunk.Ports.new(4)
+    ports.saves = true
+    let wrong: str = ""
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { mcchunk.plan_chunks(ports, m) })
+        for i in 0u64..4 { tasks.push_linear(fork { own_desk(ports, m, s, st, g.facts.tables(), 1 + i) }) }
+        let lines: Vec<mcanvil.LogLine> = []
+        for round in [[20i32, 22], [21, 23]] {
+            for x in round { if !ports.want(0, x, 28, .Full, 0) { wrong = "a wish was lost" } }
+            for _ in 0..2 {
+                let .Some(made) = ports.wait() else { break }
+                let mcchunk.Made { x, z, outcome, .. } = move made
+                match move outcome {
+                    .Full { chunk, rest } => match move s.made_chunk(library, st, g.d, g.facts.tables(), 0, move chunk, move rest, mut lines) {
+                        .Ok(c) => {
+                            let save = again(g, c)
+                            save.rest.status = mcchunk.SAVED_FEATURES.to_u32()
+                            save.rest.light_correct = false
+                            s.put_unpeopled(0, move save)
+                        },
+                        .Err(why) => wrong = why.clone(),
+                    },
+                    .Failed { why } => wrong = "$x $z: $why",
+                    _ => wrong = "$x $z came as saved",
+                }
+            }
+            // After a failure the generator would never be done with saving.
+            if wrong != "" { break }
+            // Now it holds no blocks any more and asks the store for all of them.
+            let _ = ports.flush()
+            let _ = ports.wait()
+        }
+        if !lines.is_empty() { wrong = lines[0].message.clone() }
+        ports.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    ports.release()
+    wrong
+}
+
+test "a chunk is made beside ones the world gave back before their first mobs came" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = game()?
+        let m = vanilla_maker(g, "minecraft:overworld") ?? fail bad("no maker: are the fixtures mcgen/mcgen.dat and mcstruct/structures.dat there?")
+        let st = structures_for(g)?
+        std.r#test.with_temp_dir("mcsave-beside", { dir => with_store(g, dir, SMALL, { s =>
+            std.test.assert_eq("why it failed", between_given_back(g, m, s, st)?, "")
+            // For the world and after the next start they still wait for their first mobs.
+            let w = Worker.new()
+            let lines: Vec<mcanvil.LogLine> = []
+            for x in 20i32..24 { std.test.assert_eq("chunk $x", s.saved_status(mut w, 0, x, 28, mut lines), mcchunk.SAVED_FEATURES) }
+        })? })?
+    }
+}

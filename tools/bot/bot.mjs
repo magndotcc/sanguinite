@@ -422,7 +422,7 @@ export class Bot {
     this.uuid = bytesToUuid(uuid)
     this._send('login', 'hello', P.hello(this.name, uuid))
     if (!this.autoAckLogin) return
-    await this.waitFor(() => this.joined || this.loginDisconnect || this.connectionError, 6000)
+    await this.waitFor(() => this.joined || this.loginDisconnect || this.connectionError, this.patience ?? 6000)
     if (this.protocolError) throw this.protocolError
     if (this.loginDisconnect) throw new Error('login disconnected: ' + (this.loginDisconnect.text || JSON.stringify(this.loginDisconnect.reason)))
     if (this.encryptionRequested) throw new Error('server requested encryption (online-mode)')

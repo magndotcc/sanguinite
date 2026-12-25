@@ -196,6 +196,11 @@ public final class Rig {
         }
 
         @Override
+        public net.minecraft.util.RandomSource getRandomSequence(net.minecraft.resources.Identifier key) {
+            return new LegacyRandomSource(1L);
+        }
+
+        @Override
         public boolean isUnderSpawnProtection(ServerLevel level, BlockPos pos, Player player) {
             return false;
         }
@@ -223,6 +228,7 @@ public final class Rig {
         @Override
         public LootTable getLootTable(ResourceKey<LootTable> id) {
             level.log(LOOT, hash(id.identifier().getPath()));
+            if (level.loose) return Works.MORE.lookupOrThrow(Registries.LOOT_TABLE).get(id).map(Holder.Reference::value).orElse(LootTable.EMPTY);
             return LootTable.EMPTY;
         }
     }
@@ -357,6 +363,12 @@ public final class Rig {
         boolean asksHeight;
         /** All block entities tick, sensors hear, and recipes are there (Works). */
         boolean works;
+        /** Things on the ground live too: they get ids, move, and hoppers, plates and each other find them (Loose). */
+        boolean loose;
+        /** Something other than an item came into being, which does not live here. */
+        boolean strange;
+        int ids, entries;
+        java.util.Map<Entity, Placed> placedIn;
 
         private SimLevel() {
             super(null, null, null, null, null, null, null, false);
@@ -424,7 +436,7 @@ public final class Rig {
         @Override public boolean areEntitiesLoaded(long k) { return true; }
         @Override public boolean mayInteract(Entity e, BlockPos p) { return true; }
         @Override public net.minecraft.world.item.crafting.RecipeManager recipeAccess() { return works ? Works.RECIPES : Kit.RECIPES; }
-        @Override public int getNextEntityId() { return 1; }
+        @Override public int getNextEntityId() { return loose ? ++ids : 1; }
         @Override public LevelData getLevelData() { return DATA; }
         /** Asked for right before a piglin leaves a portal; its spawning is not a block's work. */
         @Override public boolean anyPlayerCloseEnoughForSpawning(BlockPos p) {
@@ -485,7 +497,57 @@ public final class Rig {
                 default -> 0;
             };
             log(ENTITY, hash(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath()), (int) Math.floor(e.getX()), (int) Math.floor(e.getY()), (int) Math.floor(e.getZ()), extra);
+            if (loose) {
+                if (e instanceof net.minecraft.world.entity.item.ItemEntity) {
+                    entities.add(e);
+                    Placed p = new Placed(e, this);
+                    placedIn.put(e, p);
+                    e.setLevelCallback(p);
+                } else strange = true;
+            }
             return true;
+        }
+
+        /** Which section an entity is in and since when: vanilla finds entities section by section, the oldest there first. */
+        static final class Placed implements net.minecraft.world.level.entity.EntityInLevelCallback {
+            final Entity who;
+            final SimLevel level;
+            long section;
+            int entry;
+            Placed(Entity e, SimLevel l) {
+                who = e;
+                level = l;
+                section = net.minecraft.core.SectionPos.asLong(e.blockPosition());
+                entry = ++l.entries;
+            }
+            @Override public void onMove() {
+                long now = net.minecraft.core.SectionPos.asLong(who.blockPosition());
+                if (now != section) {
+                    section = now;
+                    entry = ++level.entries;
+                }
+            }
+            @Override public void onRemove(Entity.RemovalReason reason) { level.placedIn.remove(who); }
+        }
+
+        /** Those in the box, in vanilla's order. */
+        private List<Entity> within(AABB bb) {
+            List<Placed> found = new ArrayList<>();
+            for (Placed p : placedIn.values()) if (!p.who.isRemoved() && p.who.getBoundingBox().intersects(bb)) found.add(p);
+            found.sort((a, b) -> a.section != b.section ? Long.compare(a.section, b.section) : Integer.compare(a.entry, b.entry));
+            List<Entity> out = new ArrayList<>();
+            for (Placed p : found) out.add(p.who);
+            return out;
+        }
+
+        private void tickThings() {
+            // Those that come into being meanwhile wait for the next tick.
+            for (Entity e : new ArrayList<>(entities)) {
+                if (e.isRemoved()) continue;
+                e.commonTick();
+                e.tick();
+            }
+            entities.removeIf(Entity::isRemoved);
         }
 
         /** Set while an entity touches a block. */
@@ -500,9 +562,24 @@ public final class Rig {
             return crowd > 0 && StackWalker.getInstance().walk(f -> f.limit(8).anyMatch(k -> PRESSED.contains(k.getClassName())));
         }
 
-        @Override public List<Entity> getEntities(Entity except, AABB bb, Predicate<? super Entity> sel) { return pressed() ? java.util.Collections.nCopies(crowd, Presser.ONE) : List.of(); }
+        @Override public List<Entity> getEntities(Entity except, AABB bb, Predicate<? super Entity> sel) {
+            if (loose) {
+                List<Entity> out = within(bb);
+                out.removeIf(e -> e == except || !sel.test(e));
+                return out;
+            }
+            return pressed() ? java.util.Collections.nCopies(crowd, Presser.ONE) : List.of();
+        }
         @SuppressWarnings("unchecked")
         @Override public <T extends Entity> List<T> getEntities(EntityTypeTest<Entity, T> type, AABB bb, Predicate<? super T> sel) {
+            if (loose) {
+                List<T> out = new ArrayList<>();
+                for (Entity e : within(bb)) {
+                    T t = type.tryCast(e);
+                    if (t != null && sel.test(t)) out.add(t);
+                }
+                return out;
+            }
             if (pressed()) {
                 return java.util.Collections.nCopies(crowd, (T) Presser.ONE);
             }
@@ -517,7 +594,9 @@ public final class Rig {
             boolean wet = calculator != null && calculator.getBlockExplosionResistance(null, this, p, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState()).isPresent();
             log(EXPLODE, p.getX(), p.getY(), p.getZ(), Float.floatToRawIntBits(r), (fire ? 1 : 0) | (wet ? 2 : 0));
         }
-        @Override public <T extends Entity> void getEntities(EntityTypeTest<Entity, T> type, AABB bb, Predicate<? super T> sel, List<? super T> out, int max) { }
+        @Override public <T extends Entity> void getEntities(EntityTypeTest<Entity, T> type, AABB bb, Predicate<? super T> sel, List<? super T> out, int max) {
+            if (loose) for (T t : getEntities(type, bb, sel)) if (out.size() < max) out.add(t);
+        }
         @Override public <T extends net.minecraft.core.particles.ParticleOptions> int sendParticles(T particle, double x, double y, double z, int count, double xd, double yd, double zd, double speed) { return 0; }
         @Override public net.minecraft.server.level.ServerPlayer getRandomPlayer() { return null; }
 
@@ -540,6 +619,7 @@ public final class Rig {
             });
             runEvents();
             put(ServerLevel.class, this, "handlingTick", false);
+            if (loose) tickThings();
             if (!works) {
                 blockEntityTickers.removeIf(t -> !t.getType().equals("minecraft:piston"));
                 pendingTickers().removeIf(t -> !t.getType().equals("minecraft:piston"));
@@ -636,6 +716,7 @@ public final class Rig {
         l.events = new IntArrayList();
         l.chunks = new Long2ObjectOpenHashMap<>();
         l.entities = new ArrayList<>();
+        l.placedIn = new java.util.IdentityHashMap<>();
         l.time = env.time;
         l.bt = new Ticks<>(l, BTICK);
         l.ft = new Ticks<>(l, FTICK);
@@ -654,6 +735,7 @@ public final class Rig {
         l.srv.loot = new LootLog(Counts.ALL);
         l.srv.loot.level = l;
         put(MinecraftServer.class, l.srv, "playerList", make(Players.class));
+        put(MinecraftServer.class, l.srv, "debugSubscribers", new net.minecraft.util.debug.ServerDebugSubscribers(l.srv));
         put(Level.class, l, "random", new LegacyRandomSource(seed));
         put(Level.class, l, "soundSeedGenerator", new LegacyRandomSource(1L));
         put(Level.class, l, "neighborUpdater", new CollectingNeighborUpdater(l, 1000000));

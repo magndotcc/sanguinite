@@ -11,9 +11,9 @@
 #include <stdint.h>
 
 /* What a step came to. */
-enum { OK = 0, OFF = 1, FAILED = 2 };
+enum { OK = 0, OFF = 1, FAILED = 2, SLOW = 3 };
 /* The steps, for tests that make one fail. */
-enum { S_RESERVE = 1, S_OPEN, S_WRITE, S_SYNC, S_VIEW, S_PROTECT, S_LOOK, S_MAP, S_LET_GO, S_FETCH, STEPS };
+enum { S_RESERVE = 1, S_OPEN, S_WRITE, S_SYNC, S_VIEW, S_PROTECT, S_LOOK, S_MAP, S_LET_GO, S_FETCH, S_SLOW = 12 };
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBC__)
 #include <dlfcn.h>
@@ -25,7 +25,9 @@ enum { S_RESERVE = 1, S_OPEN, S_WRITE, S_SYNC, S_VIEW, S_PROTECT, S_LOOK, S_MAP,
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MADV_POPULATE_WRITE
@@ -180,6 +182,13 @@ static void lost(int s, siginfo_t *i, void *u) {
     hand_on(&before_bus, s, i, u);
 }
 
+/* What the last of each took, in microseconds; how many pages the last fetch read from the disk, and how many stayed. */
+enum { F_WRITE, F_SYNC, F_READ, F_MAP, F_HELD, F_LET_GO, F_FETCH, F_FAULTS, F_KEPT, FACTS };
+static uint64_t facts_[FACTS];
+static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000; }
+static uint64_t disk_faults(void) { struct rusage u; return getrusage(RUSAGE_THREAD, &u) ? 0 : (uint64_t)u.ru_majflt; }
+void mcrest_facts(uint64_t *out, size_t len) { for (size_t i = 0; i < len; i++) out[i] = i < FACTS ? facts_[i] : 0; }
+
 static uint64_t pages;
 static int file = -1, look = -1;
 static char *view;
@@ -278,11 +287,14 @@ static int hold(uint64_t i, uint64_t n) {
 int mcrest_fetch(void) {
     if (file < 0) return OK;
     int good = !fails(S_FETCH);
+    uint64_t began = now_us(), faults = disk_faults();
     for (uint64_t i = 0, j; i < pages && good; i = j) {
         j = run_of(i);
         if (empty[i]) continue;
         while (madvise((void *)(base + i * PAGE), (j - i) * PAGE, MADV_POPULATE_WRITE)) if (errno != EINTR && errno != EAGAIN) { good = 0; break; }
     }
+    facts_[F_FETCH] = now_us() - began;
+    facts_[F_FAULTS] = disk_faults() - faults;
     return good ? OK : FAILED;
 }
 
@@ -292,9 +304,28 @@ static int give_up(void) {
     return FAILED;
 }
 
+/* How long the disk takes to give all of it back, not from the system's cache, in microseconds. */
+static uint64_t read_back(void) {
+    static char part[1 << 18];
+    uint64_t began = now_us();
+    posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED);
+    for (uint64_t i = 0, j; i < pages; i = j) {
+        j = run_of(i);
+        if (empty[i]) continue;
+        for (uint64_t at = i * PAGE; at < j * PAGE;) {
+            uint64_t n = j * PAGE - at < sizeof part ? j * PAGE - at : sizeof part;
+            ssize_t got = pread(file, part, n, (off_t)at);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return UINT64_MAX;
+            at += (uint64_t)got;
+        }
+    }
+    return now_us() - began;
+}
+
 /* Puts the stretch into a file without a name in `folder`, which ends with a 0, and maps it from there. No page is let go
-   yet. After a failure nothing is mapped, or `mcrest_fetch` is still needed once. */
-int mcrest_put_aside(const uint8_t *folder, size_t len) {
+   yet. SLOW, and nothing is mapped, when the disk takes longer than `most` microseconds to give it back. After a failure nothing is mapped, or `mcrest_fetch` is still needed once. */
+int mcrest_put_aside(const uint8_t *folder, size_t len, uint64_t most) {
     if (base == 1ull << 63 || atomic_load(&loading)) return OFF;
     if (given_up) return FAILED;
     if (file >= 0) return OK;
@@ -311,13 +342,24 @@ int mcrest_put_aside(const uint8_t *folder, size_t len) {
     mcrest_sweep();
     file = fails(S_OPEN) ? -1 : open((const char *)folder, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     look = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    uint64_t t0 = now_us();
     int good = file >= 0 && look >= 0 && !ftruncate(file, (off_t)(pages * PAGE));
     for (uint64_t i = 0, j; i < pages && good; i = j) {
         j = run_of(i);
         if (!empty[i]) good = put(i, j);
     }
+    uint64_t t1 = now_us();
     /* A full disk or a broken one often says so only now. */
     good = good && !fails(S_SYNC) && !fsync(file);
+    facts_[F_WRITE] = t1 - t0;
+    facts_[F_SYNC] = now_us() - t1;
+    if (good) {
+        facts_[F_READ] = read_back();
+        if (facts_[F_READ] == UINT64_MAX) good = 0;
+        else if (fails(S_SLOW) || facts_[F_READ] > most) { forget_file(); return SLOW; }
+    }
+    t0 = now_us();
+    facts_[F_HELD] = 0;
     if (good) {
         view = fails(S_VIEW) ? MAP_FAILED : mmap(0, pages * PAGE, PROT_READ, MAP_SHARED, file, 0);
         if (view == MAP_FAILED) { view = 0; good = 0; }
@@ -327,15 +369,18 @@ int mcrest_put_aside(const uint8_t *folder, size_t len) {
         uint64_t n = pages - i < PIECE ? pages - i : PIECE;
         /* Once before, so that hardly any page is read or written while others wait. */
         for (uint64_t k = i; k < i + n && good; k++) if (!empty[k] && !same(k)) good = put(k, k + 1);
+        t1 = now_us();
         if (!good || !hold(i, n)) return give_up();
         for (uint64_t k = i; k < i + n && good; k++) if (!empty[k] && !same(k)) good = put(k, k + 1);
         void *at = (void *)(base + i * PAGE);
         good = good && !(fails(S_MAP) && i) && mmap(at, n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file, (off_t)(i * PAGE)) != MAP_FAILED;
         if (!good) mprotect(at, n * PAGE, PROT_READ | PROT_WRITE);
         atomic_store(&held, 0);
+        if (now_us() - t1 > facts_[F_HELD]) facts_[F_HELD] = now_us() - t1;
         if (!good) return give_up();
     }
     madvise(view, pages * PAGE, MADV_DONTNEED);
+    facts_[F_MAP] = now_us() - t0;
     return OK;
 }
 
@@ -345,6 +390,7 @@ int mcrest_let_go(uint64_t *kept, size_t len) {
     *kept = 0;
     if (file < 0 || given_up) return OFF;
     int good = 1;
+    uint64_t began = now_us();
     for (uint64_t i = 0; i < pages && good; i += PIECE) {
         uint64_t n = pages - i < PIECE ? pages - i : PIECE, facts[PIECE];
         if (!hold(i, n)) return FAILED;
@@ -359,6 +405,8 @@ int mcrest_let_go(uint64_t *kept, size_t len) {
         atomic_store(&held, 0);
     }
     madvise(view, pages * PAGE, MADV_DONTNEED);
+    facts_[F_LET_GO] = now_us() - began;
+    facts_[F_KEPT] = *kept;
     return good ? OK : FAILED;
 }
 
@@ -373,7 +421,8 @@ int mcrest_open(void) { return OFF; }
 void mcrest_apart(int32_t on) { (void)on; }
 uint64_t mcrest_loaded(void) { return 0; }
 uint64_t mcrest_sweep(void) { return 0; }
-int mcrest_put_aside(const uint8_t *folder, size_t len) { (void)folder, (void)len; return OFF; }
+int mcrest_put_aside(const uint8_t *folder, size_t len, uint64_t most) { (void)folder, (void)len, (void)most; return OFF; }
+void mcrest_facts(uint64_t *out, size_t len) { for (size_t i = 0; i < len; i++) out[i] = 0; }
 int mcrest_let_go(uint64_t *kept, size_t len) { if (len) *kept = 0; return OFF; }
 int mcrest_fetch(void) { return OK; }
 void mcrest_fail_at(int32_t step) { (void)step; }

@@ -79,11 +79,11 @@ def offended():
     hands.face(10.5, 151.5, 9.5, at=(10.5, 7.5))
     mark = t.poll()
     t.con('summon piglin 10.5 151 14.5 {IsImmuneToZombification:1b,CannotHunt:1b,equipment:{mainhand:{id:"minecraft:golden_sword",count:1}}}', 5)
-    mine = lambda: [f for f in t.since(mark, "hurt") if f["id"] in t.players()]
+    mine = lambda: [f for f in t.since(mark, "hurt") if f["id"] in t.mine()]
     t.check("a piglin leaves a player in gold alone", not mine(), mine()[:1])
     t.play("hold left; wait 1.8; release left; wait 0.2; shot w3-piglin")
     t.need("the gold is broken", t.ask_or_none("block 10 151 9 air"))
-    t.check("then it attacks", t.wait(mark, "hurt", 12, lambda f: f["id"] in t.players()), told("piglin", "Pos"))
+    t.check("then it attacks", t.wait(mark, "hurt", 12, lambda f: f["id"] in t.mine()), told("piglin", "Pos"))
     t.con("kill @e[type=!player]", 0.3)
     t.con(f"clear {t.N}", 0.1)
     t.heal()
@@ -99,7 +99,7 @@ def offended():
             break
     t.play("shot w4-warden")
     t.check("the warden is struck", t.since(mark, "attack"), "no attack was sent")
-    t.check("it hits back", t.wait(mark, "hurt", 14, lambda f: f["id"] in t.players()), told("warden", "anger")[:150])
+    t.check("it hits back", t.wait(mark, "hurt", 14, lambda f: f["id"] in t.mine()), told("warden", "anger")[:150])
     t.con("kill @e[type=!player]", 0.05)
     t.heal()
     end()
@@ -128,7 +128,7 @@ def jockeys():
                 break
             time.sleep(0.5)
         t.check("they move together", at and abs(at["x"] - 10.5) + abs(at["z"] - 16.5) > 0.5, at and (at["x"], at["z"]))
-        t.check("the player is hurt", t.wait(mark, "hurt", 20, lambda f: f["id"] in t.players()), told(beast, "Pos"))
+        t.check("the player is hurt", t.wait(mark, "hurt", 20, lambda f: f["id"] in t.mine()), told(beast, "Pos"))
         mark = t.poll()
         t.con(f"kill @e[type={beast}]", 0.05)
         t.check("the beast's death parts them", t.wait(mark, "riders", 3, lambda f: f["on"] == b["id"] and not f["ids"]) or t.wait(mark, "gone", 3, lambda f: b["id"] in f["ids"]))
@@ -184,7 +184,7 @@ def riding():
         t.con(line, 0.05)
     rides = (("horse", 12.5, "Tame:1b," + SADDLE, None, 152.2), ("pig", 15.5, SADDLE, "carrot_on_a_stick", 151.5),
              ("strider", 4.5, SADDLE, "warped_fungus_on_a_stick", 151.8), ("camel", 9.5, "Tame:1b," + SADDLE, None, 152.2))
-    me = lambda f: any(p in f["ids"] for p in t.players())
+    me = lambda f: any(p in f["ids"] for p in t.mine())
     for kind, x, data, stick, high in rides:
         t.con("kill @e[type=!player]", 0.1)
         t.con(f"clear {t.N}", 0.1)
@@ -214,7 +214,7 @@ def riding():
             worn = t.con(f"data get entity {t.N} SelectedItem", 0.1)
             t.check(f"{kind}: the stick wears off by urging", "damage" in worn, worn[-120:])
         if kind == "strider":
-            t.check("strider: lava does not burn the rider", not [f for f in t.since(mark, "hurt") if f["id"] in t.players()] and not t.ask_or_none(f"entity @a[name={t.N},nbt={{Fire:300s}}]"))
+            t.check("strider: lava does not burn the rider", not [f for f in t.since(mark, "hurt") if f["id"] in t.mine()] and not t.ask_or_none(f"entity @a[name={t.N},nbt={{Fire:300s}}]"))
         if kind in ("horse", "camel"):
             t.con(f"tp @e[type={kind},limit=1] {x} 151 5.5 0 0", 0.5)
             low, jump = place(kind), t.poll()

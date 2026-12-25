@@ -38,7 +38,37 @@ import net.minecraft.world.level.block.state.BlockState;
 final class Works {
     static final int WORKS = 23;
     static final BlockPos C = Sim.C;
+    /** Everything a data pack may change while the server runs. */
+    static net.minecraft.core.RegistryAccess MORE;
     static final RecipeManager RECIPES = recipes();
+    /**
+     * With things on the ground (Loose), a file of its own, "MCW2": after what the containers hold come the things that lie there at
+     * first (item, count, place and motion as six doubles); each tick begins with the state of the level's random source and ends
+     * with the things there, in the order they came (item, count, place as three doubles).
+     */
+    static boolean loose;
+    static Consumer<Rig.SimLevel> thrown = l -> {};
+    static final int MANY = 40;
+
+    static void two(IntArrayList o, long v) {
+        o.add((int) v);
+        o.add((int) (v >> 32));
+    }
+
+    static void things(Rig.SimLevel l, IntArrayList o, boolean motion) {
+        int at = o.size(), n = 0;
+        o.add(0);
+        for (var e : l.entities) {
+            if (e.isRemoved() || !(e instanceof net.minecraft.world.entity.item.ItemEntity i)) continue;
+            n++;
+            o.add(BuiltInRegistries.ITEM.getId(i.getItem().getItem()));
+            o.add(i.getItem().getCount());
+            for (double d : new double[] {i.getX(), i.getY(), i.getZ()}) two(o, Double.doubleToRawLongBits(d));
+            var m = i.getDeltaMovement();
+            if (motion) for (double d : new double[] {m.x, m.y, m.z}) two(o, Double.doubleToRawLongBits(d));
+        }
+        o.set(at, n);
+    }
     static final List<Block> TILES = new ArrayList<>();
     static final List<String> NAMES = new ArrayList<>();
     static final Map<String, Integer> SKIPPED = new TreeMap<>();
@@ -48,6 +78,7 @@ final class Works {
         List<HolderLookup.RegistryLookup<?>> known = new ArrayList<>();
         Rig.registries.listRegistries().forEach(known::add);
         var more = RegistryDataLoader.load(Rig.files, known, RegistryDataLoader.RELOADABLE_REGISTRIES, Runnable::run).join();
+        MORE = more;
         return new RecipeManager(more);
     }
 
@@ -87,10 +118,18 @@ final class Works {
         c.begin(seed);
         c.placed.clear();
         c.l.works = true;
+        c.l.loose = loose;
         Rig.put(ServerLevel.class, c.l, "gameEventDispatcher", new net.minecraft.world.level.gameevent.GameEventDispatcher(c.l));
         Map<BlockPos, BlockState> all = new LinkedHashMap<>();
         build.accept(all);
         all.values().removeIf(BlockState::isAir);
+        if (loose) {
+            var rest = Loose.settled(all);
+            if (rest != all) {
+                all.clear();
+                all.putAll(rest);
+            }
+        }
         Machines.lay(c, all);
         List<BlockPos> boxes = new ArrayList<>();
         boolean feels = false;
@@ -120,13 +159,21 @@ final class Works {
         holds(c, boxes, held);
         o.add(held.size() / 4);
         o.addAll(held);
+        if (loose) {
+            c.l.entities.clear();
+            c.l.placedIn.clear();
+            c.l.ids = 0;
+            thrown.accept(c.l);
+            things(c.l, o, true);
+        }
         int moved = 0, last = holds(c, boxes, null);
         try {
             c.go();
             for (int i = 0; i < ticks; i++) {
                 c.l.events.clear();
+                if (loose) two(o, c.l.rngState());
                 if (i % every == 0 && i / every < changes) c.l.setBlock(C, i / every % 2 == 0 ? on : off, 3, 512);
-                if (lucky(c, boxes)) return skip("a dropper chooses by chance");
+                if (!loose && lucky(c, boxes)) return skip("a dropper chooses by chance");
                 c.l.gameTick();
                 var changed = new TreeMap<Integer, Integer>();
                 IntArrayList v = c.l.events;
@@ -137,7 +184,7 @@ final class Works {
                         changed.put(Sim.packed(p), Block.getId(c.l.getBlockState(p)));
                     }
                     // A thing on the ground is not part of this world: hoppers would take it, sensors hear it land. Those by hand throw nothing to theirs.
-                    if (v.getInt(j) == Rig.ENTITY && feels && name.startsWith("random")) return skip("things near hoppers or sensors");
+                    if (!loose && v.getInt(j) == Rig.ENTITY && feels && name.startsWith("random")) return skip("things near hoppers or sensors");
                 }
                 if (v.size() > Machines.MOST) return skip("too much at once");
                 moved += changed.size();
@@ -155,6 +202,12 @@ final class Works {
                     o.addAll(held);
                 }
                 last = h;
+                if (loose) {
+                    if (c.l.strange) return skip("something else than an item");
+                    if (c.l.entities.size() > MANY) return skip("too many things");
+                    for (var e : c.l.entities) if (Math.abs(e.getX() - 8.5) > 7 || Math.abs(e.getZ() - 8.5) > 7 || e.getY() < 52) return skip("a thing leaves its chunk");
+                    things(c.l, o, false);
+                }
             }
         } catch (RuntimeException | StackOverflowError | ExceptionInInitializerError t) {
             Sim.failed(on.getBlock(), t);

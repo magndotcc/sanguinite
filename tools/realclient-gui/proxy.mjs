@@ -62,11 +62,16 @@ function lightData (r) {
   const layers = [0, 0].map(() => { const out = []; for (let n = r.count(64); n > 0; n--) out.push(r.byteArray(2048)); return out })
   return { sky: [masks[0], masks[2], layers[0]], block: [masks[1], masks[3], layers[1]] }
 }
+/** A number out of a compound, however the reader of NBT gives it. */
+const number = (tag, key) => { let v = tag?.value ?? tag; v = v instanceof Map ? v.get(key) : v?.[key]; v = v?.value ?? v; return v === undefined || v === null ? undefined : Number(v) }
 const bit = (m, i) => (m[i >> 3] >> (i & 7)) & 1
 
 /** What one client has been told: decides which facts a packet makes. */
 class Session {
-  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.damages = []; this.size = new Map(); this.minY = -64; this.mobs = new Map() }
+  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.damages = []; this.size = new Map(); this.floors = []; this.minY = -64; this.mobs = new Map() }
+
+  /** The lowest height of the level the client is in: by its dimension type, whose data comes along when it is not vanilla's own. */
+  floor (spawn) { const f = this.floors[spawn.dimensionType]; this.minY = f?.minY ?? (f?.id.startsWith('minecraft:overworld') ? -64 : 0) }
 
   /** Something moved: how far in all, the fastest in blocks a tick, and how far its body looks away from where it walks. */
   step (m, x, y, z, ticks) {
@@ -117,8 +122,8 @@ class Session {
       if (name === 'level_chunk_with_light' || this.came.length > 400) { fact('came', { names: this.came }); this.came = null }
     }
     switch (name) {
-      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.mobs.clear(); this.chunks.clear(); this.lights.clear(); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
-      case 'respawn': { const d = P.decodeRespawn(p); this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.minY = d.spawn.dimension.endsWith('overworld') ? -64 : 0; return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
+      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.floor(d.spawn); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
+      case 'respawn': { const d = P.decodeRespawn(p); this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.floor(d.spawn); return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
       case 'player_position': { const d = P.decodePlayerPosition(p); return fact('put', { x: d.x, y: d.y, z: d.z, relatives: d.relatives }) }
       case 'set_health': return fact('health', P.decodeSetHealth(p))
       case 'update_attributes': {
@@ -212,6 +217,9 @@ class Session {
       }
       case 'system_chat': { const d = P.decodeSystemChat(p); return fact('chat', { text: d.text, bar: d.overlay }) }
       case 'set_time': { const d = P.decodeSetTime(p); return fact('time', { game: Number(d.gameTime), clocks: d.clocks.map(c => [c.clock, Number(c.totalTicks) + c.partialTick, c.rate]) }) }
+      case 'initialize_border': { const x = r.f64(); const z = r.f64(); r.f64(); return fact('border', { x, z, size: r.f64() }) }
+      case 'set_border_size': return fact('border', { size: r.f64() })
+      case 'set_border_lerp_size': r.f64(); return fact('border', { size: r.f64() })
       case 'game_event': return fact('game', P.decodeGameEvent(p))
       case 'set_entity_data': {
         const id = r.varint(); const m = this.mobs.get(id)
@@ -322,7 +330,7 @@ function reader (side, session) {
         if (name === 'resource_pack') { h.i64(); h.i64(); fact('answer', { action: ['loaded', 'declined', 'failed', 'accepted', 'downloaded', 'invalid', 'reloadfailed', 'discarded'][h.varint()] }) }
         if (name === 'server_links') fact('links', { text: p.toString('latin1').match(/https?:[!-~]+/g) ?? [] })
         if (name === 'disconnect') fact('kicked', { text: p.toString('latin1').replace(/[^ -~]+/g, ' ') })
-        if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:damage_type') session.damages = d.entries.map(e => e.id.replace('minecraft:', '')); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
+        if (name === 'registry_data') { const d = P.decodeRegistryData(p); if (d.registry === 'minecraft:damage_type') session.damages = d.entries.map(e => e.id.replace('minecraft:', '')); if (d.registry === 'minecraft:dimension_type') session.floors = d.entries.map(e => ({ id: e.id, minY: number(e.data, 'min_y') })); if (d.registry === 'minecraft:worldgen/biome') session.biomes = d.entries.map(e => e.id) }
         continue
       }
       if (name === 'start_configuration' || name === 'configuration_acknowledged') phase = 'configuration'

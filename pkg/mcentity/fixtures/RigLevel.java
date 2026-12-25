@@ -59,6 +59,8 @@ public class RigLevel extends FakeLevel {
     @Override public BlockPos findNearestMapStructure(net.minecraft.tags.TagKey<net.minecraft.world.level.levelgen.structure.Structure> tag, BlockPos from, int radius, boolean reference) { return treasure; }
     /** Whether every entity's numbers and flags in its synced data are written too. */
     public boolean data;
+    /** Whether base values, ages, owners and entries of registries are written down too. */
+    public boolean traits;
     public static class Hive extends net.minecraft.world.level.block.entity.BeehiveBlockEntity {
         int in;
         Hive(RigLevel l, BlockPos p, int in) { super(p, net.minecraft.world.level.block.Blocks.BEEHIVE.defaultBlockState()); this.in = in; setLevel(l); }

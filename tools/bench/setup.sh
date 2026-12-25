@@ -14,8 +14,11 @@ get() { # FILE URL SHA256
 }
 case $name in
 pumpkin)
-  get server https://github.com/Pumpkin-MC/Pumpkin/releases/download/nightly/pumpkin-X64-v3-Linux 8bc8595750f2eab404f4d20bb458c24656a480f87207181d31b6259a3d40e7b8
-  chmod +x server; echo "nightly of 2026-12-23, commit 782b55b, x86-64-v3" > ../version
+  get server https://github.com/Pumpkin-MC/Pumpkin/releases/download/nightly/pumpkin-X64-v3-Linux f12a5afc014e1fcf46140d6b4ac8113e4eb601bd64f813744cd74f6906bc06df
+  chmod +x server; v="nightly of 2026-12-24, commit a8c53eb, x86-64-v3"
+  # The flat world is made by the version that opens it.
+  [ "$(cat ../version 2>/dev/null)" = "$v" ] || rm -rf ../flat-world
+  echo "$v" > ../version
   # It needs a newer glibc than Debian 13 has: Debian's own package, unpacked beside it.
   get libc.deb https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.43-9_amd64.deb 3fc8ff537fff1ef5f01e2d4a8d1002f912c06f3e53ef959996422da554eb70b9
   rm -rf x ../glibc; mkdir ../glibc; dpkg-deb -x libc.deb x
@@ -39,8 +42,8 @@ P
   fi ;;
 calcite)
   [ "${BENCH_CALCITE_EULA:-}" = accepted ] || { echo "Calcite needs a person's agreement to Minecraft's EULA: see tools/bench/setup.sh" >&2; exit 3; }
-  get c.tgz https://github.com/ellipog/calcite/releases/download/nightly-2026-12-23/calcite-linux-x64.tar.gz c3348541d80a47bec38993f1919efb04288adb5565da07bf27ea0a6ae7c9a664
-  rm -rf ../app; mkdir ../app; tar xzf c.tgz --strip-components=1 -C ../app; echo "nightly of 2026-12-23, commit 1675d8b, x86-64-v3" > ../version
+  get c.tgz https://github.com/ellipog/calcite/releases/download/nightly-2026-12-24/calcite-linux-x64.tar.gz c4a07ad5d288ccfcf74cb559d51ec5e3dd0280cb09db90a99ce3bf8ac2ce5aec
+  rm -rf ../app; mkdir ../app; tar xzf c.tgz --strip-components=1 -C ../app; echo "nightly of 2026-12-24, commit 0eab04c, x86-64-v3" > ../version
   # The one start with a network, for the data; the home folder is hidden from it.
   if [ ! -d ../first/cache ]; then
     rm -rf ../first; mkdir ../first; cd ../first

@@ -1,0 +1,436 @@
+// Counts items: some players with a known set of things click at random, rightly and wrongly, through every menu there is, at
+// the same time, while blocks break, carts and donkeys die, players die, leave and come back. Nothing may be there twice,
+// and nothing may be gone. The things are such that no recipe, fuel, trade or station takes them, so the sum stays the same.
+//   BMC_FUZZ_SECONDS=600 BMC_FUZZ_SEED=7 tools/pkgtest bmc test -k "items stay as many"
+//   BMC_FUZZ_ONLY=12 plays only game 12 of that seed, BMC_FUZZ_LOUD=1 tells every step.
+namespace bmc
+
+/// What is counted: `item` or `item[components]`, and how many at most in one stack.
+const COUNTED: [(str, i32); 10] = [
+    ("trial_key", 64), ("trial_key[custom_data={n:1}]", 64), ("nautilus_shell", 64), ("poisonous_potato", 64), ("written_book[written_book_content={title:\"T\",author:\"A\",pages:[\"p\"]}]", 16),
+    ("music_disc_13", 1), ("music_disc_cat[custom_data={n:2}]", 1), ("bundle", 1),
+    ("bundle[bundle_contents=[{id:\"trial_key\",count:20},{id:\"nautilus_shell\",count:9}]]", 1),
+    ("shulker_box[container=[{slot:3,item:{id:\"trial_key\",count:40}},{slot:5,item:{id:\"music_disc_13\",count:1}}]]", 1),
+]
+const COUNTED_NAMES: [str; 7] = ["trial_key", "nautilus_shell", "poisonous_potato", "written_book", "music_disc_13", "music_disc_cat", "bundle"]
+
+/// Blocks with something behind them, each at its own place; see `stand_at`.
+const STATIONS: [str; 29] = [
+    "chest[facing=south]", "chest[facing=south,type=right]", "trapped_chest[facing=south]", "barrel", "shulker_box", "ender_chest", "dropper", "dispenser", "crafter", "furnace", "smoker",
+    "blast_furnace", "brewing_stand", "anvil", "grindstone[face=floor]", "stonecutter", "loom", "smithing_table", "enchanting_table", "cartography_table", "crafting_table", "beacon",
+    "decorated_pot", "oak_shelf", "chiseled_bookshelf", "jukebox", "lectern", "barrel", "chest[facing=south]",
+]
+const TOWER: u64 = 27
+const CART_CHEST: u64 = 28
+/// Those that carry something, with their data.
+const CARRIERS: [str; 8] = [
+    "id:\"donkey\",ChestedHorse:1b,Tame:1b,NoAI:1b,PersistenceRequired:1b", "id:\"llama\",ChestedHorse:1b,Strength:3,Tame:1b,NoAI:1b,PersistenceRequired:1b", "id:\"oak_chest_boat\"", "id:\"chest_minecart\"", "id:\"hopper_minecart\"",
+    "id:\"armor_stand\",ShowArms:1b", "id:\"allay\",NoAI:1b,PersistenceRequired:1b", "id:\"villager\",NoAI:1b,PersistenceRequired:1b,VillagerData:{profession:\"farmer\",level:2,type:\"plains\"},Offers:{Recipes:[{buy:{id:\"dragon_egg\",count:1},sell:{id:\"bread\",count:3},maxUses:9}]}",
+]
+
+/// Where a station is. Two rows, two blocks apart.
+fn station_place(n: u64) -> (i32, i32, i32) {
+    if n == TOWER { return (-14, -60, 6) }
+    if n == CART_CHEST { return (0, -59, -4) }
+    if n < 14 { (n.to_i32() * 2 - 14, -60, 2) } else { (n.to_i32() * 2 - 40, -60, 6) }
+}
+fn carrier_place(n: u64) -> (i32, i32) { if n == 4 { (0, -4) } else { (n.to_i32() * 4 - 14, -4) } }
+
+/// Which items count, by their number.
+struct Counted { ids: Vec<i32> }
+
+fn Counted.new(d: mcdata.Dataset) -> Counted {
+    let ids: Vec<i32> = []
+    for name in COUNTED_NAMES { ids.push((mcdata.item_find(d, "minecraft:$name") ?? 0).to_i32()) }
+    Counted { ids }
+}
+
+/// A number that two heaps of items share only when they are the same: kinds, components and counts.
+@overflow(wrap)
+fn Counted.mass(c: Counted, s: mcslot.ItemStack) -> u64 {
+    if s.is_empty() { return 0 }
+    let sum = 0u64
+    if c.ids.contains(s.item_id) {
+        let mix = (s.item_id.to_u64() + 7) * 0x9E3779B97F4A7C15u64
+        let p = s.hashed_patch()
+        // What is in a bundle or a box counts by itself, below.
+        for (id, hash) in p.added { if id != 53 && id != 78 { mix = (mix ^ hash.cast_unsigned().to_u64() ^ (id.to_u64() << 40)) * 0xBF58476D1CE4E5B9u64 } }
+        mix ^= mix >> 29
+        sum = mix * s.count.cast_unsigned().to_u64()
+    }
+    for e in s.patch_ref().entries() {
+        match e.value {
+            .Some(.BundleContents(list)) => for x in list { sum += c.mass(x) * s.count.cast_unsigned().to_u64() },
+            .Some(.Container(list)) => for x in list { sum += c.mass(x.item) * s.count.cast_unsigned().to_u64() },
+            _ => {},
+        }
+    }
+    sum
+}
+
+@overflow(wrap)
+fn Stage.total(s: Stage, c: Counted) -> u64 {
+    let sum = 0u64
+    s.all_stacks({ _, x => sum = sum.wrapping_add(c.mass(x)) })
+    sum
+}
+
+fn Stage.inventory_of_all(s: Stage) -> Vec<str> {
+    let out: Vec<str> = []
+    s.all_stacks({ place, x => out.push("$place: ${x.count} ${mcdata.item_name(s.g.data, x.item_id.to_u32())} ${x.hashed_patch().added.len()}") })
+    out
+}
+
+/// One game of counting: its dice, who is away with how much, and what was done.
+struct Count {
+    d: Dice
+    c: Counted
+    whole: u64
+    away: Vec<(u64, u64)>
+    done: Vec<str>
+    was: Vec<str>
+    loud: bool
+    clicks: u64
+    ticks: u64
+    /// Slots gone over in a drag that some player began.
+    dragging: i32
+    /// Nothing on disk, and `/reload` now and then; else a world on disk, players who leave, and restarts.
+    roams: bool
+}
+
+fn Count.new(d: mcdata.Dataset, seed: u64, roams: bool) -> Count needs { std.sys.Env } {
+    Count { d: Dice { r: std.rand.seeded(seed), turns: 0, gone: 0 }, c: Counted.new(d), whole: 0, away: [], done: [], was: [], loud: setting("BMC_FUZZ_LOUD", 0) != 0, clicks: 0, ticks: 0, dragging: 0, roams }
+}
+
+fn Count.note(mut n: Count, move what: str) {
+    if n.loud { n.done.push(what) } else {
+        if n.done.len() > 60 { n.done.clear() }
+        n.done.push(what)
+    }
+}
+
+/// One step, and the count after it. What is wrong, if something is.
+fn Count.step(mut n: Count, mut s: Stage, w: Wires, mut own: mcsave.Worker) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if n.roams { s.step(w) } else { s.step_saving(w, mut own) }
+    n.ticks += 1
+    for i in 0..s.g.players.len() {
+        if s.g.players[i].alive_pending { s.say(w, s.g.players[i].conn, .KeepAlive(mcproto.ServerboundKeepAlive { challenge: s.g.players[i].alive_ms.to_i64() })) }
+    }
+    s.heard.clear()
+    n.look(s)
+}
+
+fn Count.look(mut n: Count, s: Stage) -> Option<str> {
+    if s.g.refused > 0 { n.whole = n.whole.wrapping_add(1) }
+    let sum = s.total(n.c)
+    for (_, a) in n.away { sum = sum.wrapping_add(a) }
+    if sum == n.whole {
+        if n.loud { n.was = s.inventory_of_all() }
+        return .None
+    }
+    let text = "after ${n.ticks} ticks:"
+    let from = if n.done.len() > 14 { n.done.len() - 14 } else { 0 }
+    for k in from..n.done.len() { text.push("\n    ${n.done[k]}") }
+    if n.loud {
+        let now = s.inventory_of_all()
+        for x in n.was { if !now.contains(x) { text.push("\n  - $x") } }
+        for x in now { if !n.was.contains(x) { text.push("\n  + $x") } }
+    }
+    .Some(text)
+}
+
+fn Dice.click(mut d: Dice, s: Stage, i: u64) -> mcproto.ServerboundContainerClick {
+    let m: view mcitem.Menu = s.g.players[i].menu
+    let slot = if d.one_in(12) { -999i16 } else if d.one_in(60) { d.int().to_i16() } else { d.below(m.slot_count().to_u64() + 1).to_i16() }
+    // 0 pick up, 1 quick move, 2 swap, 3 clone, 4 throw, 5 drag, 6 pick up all.
+    let input = [0i32, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 5, 5, 6][d.below(14)]
+    let button = if d.one_in(40) { d.int().to_i8() } else if input == 2 { if d.one_in(4) { 40i8 } else { d.below(9).to_i8() } } else { d.below(2).to_i8() }
+    mcproto.ServerboundContainerClick {
+        container_id: if d.one_in(40) { d.int() } else { m.id }, state_id: if d.one_in(4) { d.int() } else { m.current_state() }, slot, button, input,
+        changed_slots: if d.one_in(3) { [mcproto.ContainerChangedSlot { slot, stack: d.mark() }] } else { [] }, carried: d.mark(),
+    }
+}
+
+/// Clicks of one player, all within one tick now and then; a drag comes with its beginning and its end, mostly.
+fn Count.clicks_of(mut n: Count, mut s: Stage, w: Wires, conn: u64) {
+    let i = s.at(conn)
+    if n.d.one_in(4) {
+        let kind = n.d.below(2).to_i8()
+        let slots = s.g.players[i].menu.slot_count().to_u64()
+        let (id, state) = (s.g.players[i].menu.id, s.g.players[i].menu.current_state())
+        let many = 1 + n.d.below(6)
+        for k in 0..many + 2 {
+            if n.d.one_in(15) { continue }
+            let part = if k == 0 { 0i8 } else if k == many + 1 { 2i8 } else { 1i8 }
+            let slot = if part == 1 { n.d.below(slots).to_i16() } else { -999i16 }
+            n.clicks += 1
+            n.note("$conn drags in ${id}: slot $slot button ${kind * 4 + part}")
+            s.say(w, conn, .ContainerClick(mcproto.ServerboundContainerClick { container_id: id, state_id: state, slot, button: kind * 4 + part, input: 5, changed_slots: [], carried: n.d.mark() }))
+        }
+        return
+    }
+    for _ in 0..1 + n.d.below(4) {
+        let c = n.d.click(s, i)
+        n.clicks += 1
+        n.note("$conn clicks in ${c.container_id}: slot ${c.slot} button ${c.button} input ${c.input}")
+        s.say(w, conn, .ContainerClick(c))
+    }
+}
+
+/// Builds one station anew when it is gone.
+fn Stage.put_station(mut s: Stage, w: Wires, n: u64) needs { std.sys.Clock } {
+    let (x, y, z) = station_place(n)
+    if s.block(x, y, z) != "minecraft:air" { return }
+    s.g.console_command(w, "setblock $x $y $z minecraft:${STATIONS[n]}")
+    if n == 1 { s.g.console_command(w, "setblock ${x + 1} $y $z minecraft:chest[facing=south,type=left]") }
+    if n == TOWER {
+        s.g.console_command(w, "setblock $x ${y + 1} $z minecraft:hopper[facing=down]")
+        s.g.console_command(w, "setblock $x ${y + 2} $z minecraft:barrel")
+    }
+}
+
+fn Stage.put_carrier(mut s: Stage, n: u64) {
+    let (x, z) = carrier_place(n)
+    let _ = s.bring("{${CARRIERS[n]},Pos:[$x.5d,-60.0d,$z.5d],Tags:[\"c$n\"]}")
+}
+
+/// The entity number of a carrier, if it is there.
+fn Stage.carrier(s: Stage, n: u64) -> Option<i32> {
+    let es: view mcentity.Entities = s.g.level.w.life.es
+    let tag = "c$n"
+    for h in es.order {
+        let .Some(i) = es.slot(h) else { continue }
+        if s.g.level.w.life.keeps.find(h) is .Some(k) { if s.g.level.w.life.keeps.all[k].tags.contains(tag) { return .Some(es.hot[i].entity_id) } }
+    }
+    .None
+}
+
+/// One thing somebody does.
+fn Count.act(mut n: Count, mut s: Stage, w: Wires, conn: u64) needs { std.sys.Clock } {
+    let i = s.at(conn)
+    if n.d.one_in(25) {
+        // The ground of the other levels is their lowest four blocks.
+        let (level, y) = [("overworld", -60i32), ("the_nether", 4), ("the_end", 4)][n.d.below(3)]
+        n.note("$conn goes to $level")
+        s.g.console_command(w, "execute in $level run tp Player$conn ${n.d.below(20).to_i32() - 10} $y 0")
+        return
+    }
+    let what = n.d.below(100)
+    if what < 55 { n.clicks_of(mut s, w, conn) }
+    else if what < 71 {
+        let at = n.d.below(STATIONS.len)
+        let (x, y, z) = station_place(at)
+        let low = if at == TOWER { n.d.below(3).to_i32() } else { 0 }
+        let sneaks = n.d.one_in(8)
+        n.note("$conn at ${STATIONS[at]}, sneaking $sneaks")
+        s.g.console_command(w, "tp Player$conn $x.5 -60 ${z + 1}.5 180 30")
+        s.say(w, conn, .PlayerInput(mcproto.ServerboundPlayerInput { flags: if sneaks { 32u8 } else { 0u8 } }))
+        s.say(w, conn, .UseItemOn(mcproto.ServerboundUseItemOn { hand: n.d.below(2).to_i32(), pos: mcwire.BlockPos { x, y: y + low, z }, direction: if n.d.one_in(3) { 1 } else { 3 }, cursor_x: n.d.r.unit_f32(), cursor_y: n.d.r.unit_f32(), cursor_z: 1.0f32, inside: false, border: false, sequence: 5 }))
+    } else if what < 80 {
+        let at = n.d.below(CARRIERS.len)
+        let .Some(e) = s.carrier(at) else { return }
+        let (x, z) = carrier_place(at)
+        let sneaks = n.d.one_in(2)
+        n.note("$conn with ${CARRIERS[at][0..14]}, sneaking $sneaks")
+        s.g.console_command(w, "tp Player$conn $x.5 -60 ${z + 2}.5 180 30")
+        s.say(w, conn, .PlayerInput(mcproto.ServerboundPlayerInput { flags: if sneaks { 32u8 } else { 0u8 } }))
+        if n.d.one_in(5) { s.say(w, conn, .Attack(mcproto.ServerboundAttack { entity_id: e })) }
+        else { s.say(w, conn, .Interact(mcproto.ServerboundInteract { entity_id: e, hand: n.d.below(2).to_i32(), look: mcproto.InteractLook { x: 0.0, y: n.d.r.unit() * 1.8, z: 0.2 }, using_secondary_action: sneaks })) }
+    } else if what < 84 {
+        n.note("$conn closes")
+        s.say(w, conn, .ContainerClose(mcproto.ServerboundContainerClose { container_id: if n.d.one_in(5) { 0 } else { s.g.players[i].menu.id } }))
+    } else if what < 88 {
+        let kind = [3i32, 4, 6][n.d.below(3)]
+        n.note("$conn hand action $kind")
+        s.say(w, conn, action(kind, 0, 0, 0, 5))
+    } else if what < 90 {
+        n.note("$conn takes another cell in hand")
+        s.say(w, conn, .SetCarriedItem(mcproto.ServerboundSetCarriedItem { slot: n.d.below(9).to_i16() }))
+    } else if what < 94 {
+        match n.d.below(7) {
+            0 => s.say(w, conn, .ContainerButtonClick(mcproto.ServerboundContainerButtonClick { container_id: s.g.players[i].menu.id, button_id: if n.d.one_in(3) { n.d.int() } else { n.d.below(4).to_i32() } })),
+            1 => s.say(w, conn, .RenameItem(mcproto.ServerboundRenameItem { name: n.d.word() })),
+            2 => s.say(w, conn, .SelectTrade(mcproto.ServerboundSelectTrade { item: n.d.below(3).to_i32() - 1 })),
+            3 => s.say(w, conn, .ContainerSlotStateChanged(mcproto.ServerboundContainerSlotStateChanged { slot_id: n.d.below(10).to_i32(), container_id: s.g.players[i].menu.id, new_state: n.d.one_in(2) })),
+            4 | 5 => s.say(w, conn, .BundleItemSelected(mcproto.ServerboundBundleItemSelected { slot_id: n.d.below(60).to_i32(), selected_item_index: n.d.below(5).to_i32() - 1 })),
+            _ => s.say(w, conn, .PlaceRecipe(mcproto.ServerboundPlaceRecipe { container_id: s.g.players[i].menu.id, recipe: n.d.below(1500).to_i32(), use_max: n.d.one_in(2) })),
+        }
+        n.note("$conn asks something of the menu")
+    } else if what < 95 {
+        n.note("$conn opens what they ride")
+        s.say(w, conn, .PlayerCommand(mcproto.ServerboundPlayerCommand { entity_id: 0, action: OPEN_RIDDEN, data: 0 }))
+    } else if what < 97 {
+        // With a bundle its things fly out. A potato would be eaten.
+        let held = s.g.players[i].items.cells[s.g.players[i].cell_of(0)].item_id
+        if held == n.c.ids[3] { return }
+        n.note("$conn uses what is in the hand")
+        s.say(w, conn, .UseItem(mcproto.ServerboundUseItem { hand: 0, sequence: 5, y_rot: 180.0f32, x_rot: 30.0f32 }))
+    } else if what < 99 {
+        let at = n.d.below(STATIONS.len)
+        let (x, y, z) = station_place(at)
+        let half = if at == 1 { n.d.below(2).to_i32() } else { 0 }
+        let up = if at == TOWER { n.d.below(3).to_i32() } else { 0 }
+        let how = if n.d.one_in(2) { "air destroy" } else { "air" }
+        n.note("${STATIONS[at]} is taken away: $half $up $how")
+        s.g.console_command(w, "setblock ${x + half} ${y + up} $z $how")
+    } else {
+        if n.d.one_in(2) {
+            // Frames and stands lose what they hold when a command ends them; the others drop it.
+            let at = n.d.below(5)
+            n.note("the end of ${CARRIERS[at][0..14]}")
+            s.g.console_command(w, "kill @e[tag=c$at]")
+        } else {
+            n.note("$conn dies")
+            s.g.console_command(w, "kill Player$conn")
+        }
+    }
+}
+
+/// Everybody clicks and does things for some ticks. What is wrong, if something is.
+fn Count.play(mut n: Count, mut s: Stage, w: Wires, mut own: mcsave.Worker, players: u64, turns: u64, until: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    for t in 0..turns {
+        if std.sys.Clock.now() > until { return .None }
+        for conn in 1..players + 1 {
+            let .Some(i) = s.g.find(conn) else {
+                if !n.d.one_in(10) { continue }
+                n.note("$conn comes back")
+                s.enter_saving(w, mut own, conn)
+                n.ticks += 12
+                let left: Vec<(u64, u64)> = []
+                for (who, much) in n.away { if who != conn { left.push((who, much)) } }
+                n.away = left
+                if n.look(s) is .Some(text) { return .Some(text) }
+                continue
+            }
+            if !n.roams && (s.g.players[i].dropped || n.d.one_in(250)) {
+                // First what is on its way to them, so that only their leaving is in between.
+                if n.step(mut s, w, mut own) is .Some(text) { return .Some(text) }
+                n.note("$conn leaves, thrown out ${s.g.players[s.at(conn)].dropped}")
+                let _ = w.events.send(.Left { conn, reason: "" })
+                s.step_saving(w, mut own)
+                n.ticks += 1
+                let here = s.total(n.c)
+                for (_, a) in n.away { here = here.wrapping_add(a) }
+                n.away.push((conn, n.whole.wrapping_sub(here)))
+                continue
+            }
+            if n.d.one_in(3) { n.act(mut s, w, conn) }
+        }
+        if t % 20 == 19 {
+            for conn in 1..players + 1 { if s.g.find(conn) is .Some(_) { s.say(w, conn, .ClientCommand(mcproto.ServerboundClientCommand { action: 0 })) } }
+            for k in 0..STATIONS.len { s.put_station(w, k) }
+            for k in 0..CARRIERS.len { if s.carrier(k) is .None { if n.d.one_in(4) { s.put_carrier(k) } } }
+        }
+        if n.step(mut s, w, mut own) is .Some(text) { return .Some(text) }
+    }
+    .None
+}
+
+/// Gives the players their things and builds the place.
+fn Count.begin(mut n: Count, mut s: Stage, w: Wires, mut own: mcsave.Worker, players: u64) needs { std.sys.Fs, std.sys.Clock } {
+    s.g.console_command(w, "gamerule spawn_mobs false")
+    // What lies in a chunk that nobody is near would not be counted.
+    for level in ["overworld", "the_nether", "the_end"] { s.g.console_command(w, "execute in $level run forceload add -32 -32 31 31") }
+    for _ in 0..5 { if n.roams { s.step(w) } else { s.step_saving(w, mut own) } }
+    for conn in 1..players + 1 {
+        s.g.console_command(w, "gamemode survival Player$conn")
+        for k in 0u64..COUNTED.len {
+            let (what, most) = COUNTED[k]
+            let many = if most == 1 { 1u64 } else { 1 + n.d.below(most.to_u64()) }
+            s.g.console_command(w, "item replace entity Player$conn container.${(k * 3 + conn) % 36} with $what $many")
+            if n.d.one_in(2) { s.g.console_command(w, "item replace entity Player$conn enderchest.$k with $what $many") }
+        }
+    }
+    for k in 0..STATIONS.len { s.put_station(w, k) }
+    for k in 0..CARRIERS.len { s.put_carrier(k) }
+    if n.roams { s.step(w) } else { s.step_saving(w, mut own) }
+    n.whole = s.total(n.c)
+}
+
+/// One world with some players who travel, while packs are loaded anew with their windows open.
+fn count_roaming(seed: u64, players: u64, turns: u64, until: u64, mut clicks: u64, mut ticks: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { SetupFailed, std.sys.IoError } {
+    let wrong: Option<str> = .None
+    std.r#test.with_temp_dir("bmc-count", { folder =>
+        put_demo(folder, [])?
+        let places = demo_places(folder)
+        let loaded = load_demo(places)?
+        let n = Count.new(loaded.data.clone(), seed, true)
+        on_stage(.Survival, { mut s, w =>
+            let own = mcsave.Worker.new()
+            assert s.opened()
+            for conn in 1..players + 1 { s.enter(w, conn) }
+            n.begin(mut s, w, mut own, players)
+            for part in 0u64..4 {
+                n.note("reload")
+                s.take_demo(w, loaded, places)
+                if n.look(s) is .Some(text) { wrong = .Some(text); break }
+                wrong = n.play(mut s, w, mut own, players, turns / 4, until)
+                if wrong is .Some(_) { break }
+            }
+        })?
+        clicks += n.clicks
+        ticks += n.ticks
+    })?
+    wrong
+}
+
+/// One world with some players: begun, played, and stopped and started again with windows open, twice.
+fn count_items(seed: u64, players: u64, turns: u64, until: u64, mut clicks: u64, mut ticks: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Env } fails { SetupFailed, std.sys.IoError } {
+    let wrong: Option<str> = .None
+    let d = load_dataset_at("pkg/mcdata/testdata/bmc.dat")?
+    let n = Count.new(d, seed, false)
+    std.r#test.with_temp_dir("bmc-count", { folder =>
+        for part in 0u64..3 {
+            if wrong is .Some(_) || std.sys.Clock.now() > until { break }
+            on_lucky_saved_levels(folder, seed % 2 == 0, true, (seed * 10 + part).cast_signed(), { mut s, w, mut own =>
+                for conn in 1..players + 1 { s.enter_saving(w, mut own, conn) }
+                if part == 0 {
+                    n.begin(mut s, w, mut own, players)
+                } else {
+                    n.away.clear()
+                    n.note("the server stopped and started")
+                    if n.look(s) is .Some(text) { wrong = .Some(text); return }
+                }
+                wrong = n.play(mut s, w, mut own, players, turns, until)
+            })?
+        }
+    })?
+    clicks += n.clicks
+    ticks += n.ticks
+    wrong
+}
+
+test "items stay as many as they were, whoever clicks wherever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mctrap.Traps } {
+        mctrap.catch_traps()
+        let until = std.sys.Clock.now() + setting("BMC_FUZZ_SECONDS", 8) * 1_000_000_000
+        let seed = setting("BMC_FUZZ_SEED", 1)
+        let only = setting("BMC_FUZZ_ONLY", 0)
+        let (clicks, ticks, faults, games) = (0u64, 0u64, 0u64, 0u64)
+        while std.sys.Clock.now() < until {
+            games += 1
+            if only != 0 && games != only {
+                if games > only { break }
+                continue
+            }
+            let one = seed * 1_000_000 + games
+            let found = if games % 3 == 0 {
+                try { count_roaming(one, 2 + games % 2, 400, until, mut clicks, mut ticks)? } catch {
+                    SetupFailed { message } => .Some(message.clone()),
+                    std.sys.IoError { .. } => .Some("a file could not be read or written"),
+                }
+            } else {
+                try { count_items(one, 2 + games % 3, 400, until, mut clicks, mut ticks)? } catch {
+                    SetupFailed { message } => .Some(message.clone()),
+                    std.sys.IoError { .. } => .Some("a file could not be read or written"),
+                }
+            }
+            if found is .Some(text) {
+                faults += 1
+                std.sys.Stdio.eprintln("FOUND in game $games of seed $seed, $text")
+            }
+        }
+        std.sys.Stdio.eprintln("counted: $games games, $ticks ticks, $clicks clicks, $faults faults")
+        assert ticks > 0 && faults == 0
+    }
+}

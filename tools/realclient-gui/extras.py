@@ -179,7 +179,11 @@ def door():
     t.tp(10.5, 151, 8.5, 0, 5)
     mark = t.poll()
     t.con('summon zombie 10.5 151 13.5 {CanBreakDoors:1b,equipment:{head:{id:"stone"}}}', 0.1)
-    crack = t.wait(mark, "crack", 20, lambda f: f["stage"] >= 3)
+    for _ in range(4):  # it cannot see the player through the door and would only stroll about: a blow makes it come
+        t.con(f"damage @e[type=zombie,limit=1] 1 minecraft:player_attack by {t.N}", 0.1)
+        if t.wait(mark, "crack", 5):
+            break
+    crack = t.wait(mark, "crack", 10, lambda f: f["stage"] >= 3)
     t.check("the door cracks", crack, t.since(mark, "crack")[:3])
     t.play("shot i9-door")
     t.check("blows are heard", t.wait(mark, "level", 2, event=1019))

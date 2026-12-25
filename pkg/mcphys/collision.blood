@@ -220,12 +220,20 @@ pub fn box_is_thin(b: Aabb) -> bool {
 // `BlockCollisions`: adds the collision shape of every block that `b` meets, or stops at the first.
 priv fn gather_blocks<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, mut out: Vec<Collider>, first_only: bool) -> bool {
     let thin = box_is_thin(b)
-    let x0 = floor(b.min_x - 1.0e-7) - 1
-    let x1 = floor(b.max_x + 1.0e-7) + 1
-    let y0 = floor(b.min_y - 1.0e-7) - 1
-    let y1 = floor(b.max_y + 1.0e-7) + 1
-    let z0 = floor(b.min_z - 1.0e-7) - 1
-    let z1 = floor(b.max_z + 1.0e-7) + 1
+    // As in `Cursor3D` all of this wraps, the number of steps too: a box that goes on for ever has few steps or none.
+    let x0 = floor(b.min_x - 1.0e-7).wrapping_sub(1)
+    let y0 = floor(b.min_y - 1.0e-7).wrapping_sub(1)
+    let z0 = floor(b.min_z - 1.0e-7).wrapping_sub(1)
+    let x1 = floor(b.max_x + 1.0e-7).wrapping_add(1)
+    let y1 = floor(b.max_y + 1.0e-7).wrapping_add(1)
+    let z1 = floor(b.max_z + 1.0e-7).wrapping_add(1)
+    let w = x1.wrapping_sub(x0).wrapping_add(1)
+    let h = y1.wrapping_sub(y0).wrapping_add(1)
+    let d = z1.wrapping_sub(z0).wrapping_add(1)
+    // Nearly every search is small, and one comparison tells: no size below 0 and none of 32 or more.
+    if (w | h | d).cast_unsigned() >= 32 {
+        if gather_far(shapes, blocks, b, mover, thin, FarBox { x0, y0, z0, w, h, d, end: w.wrapping_mul(h).wrapping_mul(d) }, x1, z1, mut out, first_only) is .Some(any) { return any }
+    }
     for z in z0..=z1 {
         let ez: i32 = if z == z0 || z == z1 { 1 } else { 0 }
         for y in y0..=y1 {
@@ -276,6 +284,114 @@ priv fn gather_blocks<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mo
         }
     }
     return out.len() > 0
+}
+
+/// A box of more blocks than this is looked at chunk by chunk, where the world knows its chunks.
+const MANY_BLOCKS: f64 = 32768.0
+
+/// `Cursor3D`'s fields for a box that may be endless: any of the sizes and `end`, the number of steps, may have wrapped.
+struct FarBox {
+    x0: i32
+    y0: i32
+    z0: i32
+    w: i32
+    h: i32
+    d: i32
+    end: i32
+}
+
+/// `gather_blocks` for a box of any size: only blocks in `columns` are looked at, those `Cursor3D` would come to
+/// before its `end`. Step `index` is at x = index % w, y = index / w % h, z = index / w / h, which is turned round here.
+priv fn gather_columns<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, thin: bool, r: FarBox, columns: Vec<(i32, i32, i32, i32)>, mut out: Vec<Collider>, first_only: bool) -> bool {
+    if r.end <= 0 { return out.len() > 0 }
+    let wide = r.w.to_i64().abs()
+    let tall = r.h.to_i64().abs()
+    let end = r.end.to_i64()
+    // A quotient by a size below 0 is below 0, and so is the rest of that.
+    let y_way: i64 = if r.w < 0 { -1 } else { 1 }
+    let z_way: i64 = if r.h < 0 { -y_way } else { y_way }
+    for i in 0..columns.len() {
+        let (cx, cz, low, high) = columns[i]
+        for z in cz << 4..=(cz << 4) + 15 {
+            let oz = z.wrapping_sub(r.z0)
+            let layer = oz.to_i64() * z_way
+            if layer < 0 || layer * tall > end { continue }
+            for y in low..=high {
+                let oy = y.wrapping_sub(r.y0)
+                let row = oy.to_i64() * y_way
+                let before = layer * tall + row
+                if row < 0 || row >= tall || before >= end || before * wide >= end { continue }
+                let left = end - before * wide
+                let ends: i32 = (if oy == 0 || oy == r.h.wrapping_sub(1) { 1i32 } else { 0 }) + (if oz == 0 || oz == r.d.wrapping_sub(1) { 1i32 } else { 0 })
+                for x in cx << 4..=(cx << 4) + 15 {
+                    let ox = x.wrapping_sub(r.x0)
+                    if ox < 0 || ox.to_i64() >= wide || ox.to_i64() >= left { continue }
+                    let edges = if ox == 0 || ox == r.w.wrapping_sub(1) { ends + 1 } else { ends }
+                    if edges != 3 && gather_block(shapes, blocks, b, mover, thin, x, y, z, edges, mut out, first_only) { return true }
+                }
+            }
+        }
+    }
+    return out.len() > 0
+}
+
+/// `gather_blocks` for a box that isn't small: by chunks where the world knows them, by `Cursor3D`'s own count where a size
+/// or the count wrapped; `.None` when it is only great and may be walked like any other.
+@inline(never)
+priv fn gather_far<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, thin: bool, r: FarBox, x1: i32, z1: i32, mut out: Vec<Collider>, first_only: bool) -> Option<bool> {
+    let FarBox { x0, y0, z0, w, h, d, end } = r
+    if w <= 0 || h <= 0 || d <= 0 || w.to_f64() * h.to_f64() * d.to_f64() > MANY_BLOCKS {
+        let columns: Vec<(i32, i32, i32, i32)> = []
+        // An axis that went round may lie anywhere.
+        let (cx0, cx1) = if x1 < x0 { (i32.MIN >> 4, i32.MAX >> 4) } else { (x0 >> 4, x1 >> 4) }
+        let (cz0, cz1) = if z1 < z0 { (i32.MIN >> 4, i32.MAX >> 4) } else { (z0 >> 4, z1 >> 4) }
+        if blocks.columns(cx0, cz0, cx1, cz1, mut columns) {
+            return .Some(gather_columns(shapes, blocks, b, mover, thin, r, columns, mut out, first_only))
+        }
+        // Below 0 vanilla goes on until the count has gone round, four thousand million steps that no server lives
+        // through in time: here there are none then.
+        for index in 0i32..end {
+            let slice = index / w
+            let (x, y, z) = (index % w, slice % h, slice / h)
+            let edges: i32 = (if x == 0 || x == w.wrapping_sub(1) { 1i32 } else { 0 }) + (if y == 0 || y == h.wrapping_sub(1) { 1i32 } else { 0 }) + (if z == 0 || z == d.wrapping_sub(1) { 1i32 } else { 0 })
+            if edges != 3 && gather_block(shapes, blocks, b, mover, thin, x0.wrapping_add(x), y0.wrapping_add(y), z0.wrapping_add(z), edges, mut out, first_only) { return .Some(true) }
+        }
+        return .Some(out.len() > 0)
+    }
+    return .None
+}
+
+/// One block of `gather_blocks`, `edges` of whose sides are the outermost of the search; true when the search is over.
+@inline(always)
+priv fn gather_block<B: BlockAccess>(shapes: ShapeTable, blocks: B, b: Aabb, mover: Mover, thin: bool, x: i32, y: i32, z: i32, edges: i32, mut out: Vec<Collider>, first_only: bool) -> bool {
+    let f = blocks.flags(x, y, z)
+    if f & BLOCK_NO_COLLISION != 0 || edges == 1 && f & BLOCK_LARGE_COLLISION == 0 || edges == 2 && f & BLOCK_MOVING_PISTON == 0 { return false }
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let pz = z.to_f64()
+    let shape = UNIT_SHAPE
+    let ox = 0.0
+    let oy = 0.0
+    let oz = 0.0
+    if mover.hiding && (mover.hidden[0] == (x, y, z) || mover.hidden[1] == (x, y, z)) { return false }
+    if f & BLOCK_FULL_CUBE == 0 {
+        let info = blocks.block(x, y, z)
+        shape = collision_shape_of(blocks, info, x, y, z, mover)
+        if shape == EMPTY_SHAPE { return false }
+        ox = info.offset_x
+        oy = info.offset_y
+        oz = info.offset_z
+    }
+    if shape == UNIT_SHAPE {
+        if b.min_x < px + 1.0 && b.max_x > px && b.min_y < py + 1.0 && b.max_y > py && b.min_z < pz + 1.0 && b.max_z > pz {
+            if first_only { return true }
+            out.push(Collider { ax: px, ay: py, az: pz, bx: px + 1.0, by: py + 1.0, bz: pz + 1.0 })
+        }
+    } else if !thin && shape_meets(shapes, shape, ox, oy, oz, px, py, pz, b) {
+        if first_only { return true }
+        out.push(Collider { ax: ox, ay: oy, az: oz, bx: px, by: py, bz: pz, shape: shape, kind: COLLIDER_SHAPE })
+    }
+    return false
 }
 
 /// Replaces the gathered colliders with the collision shape of every block `b` meets.

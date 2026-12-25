@@ -10,7 +10,7 @@ import * as P from '../bot/lib/packets.mjs'
 import { Bot } from '../bot/bot.mjs'
 import { decodeLevelChunk } from '../bot/lib/chunks.mjs'
 
-const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', walkers: 50, rest: 0, out: '/dev/stdout' }
+const opt = { servers: 'bmc,pumpkin,calcite', runs: 3, first: 1, bots: '1,50,200,500', seconds: 25, only: 'start,idle,join,packets,load,chunks', modes: 'spread,crowd', walkers: 50, rest: 0, out: '/dev/stdout' }
 for (let i = 2; i < process.argv.length; i += 2) opt[process.argv[i].slice(2)] = process.argv[i + 1]
 const ROOT = process.env.BENCH_ROOT ?? '/data/workspace/bench'
 const PORT = 25571
@@ -31,7 +31,7 @@ const servers = {
     prepare (dir, flat, view) { fs.writeFileSync(dir + '/server.properties', properties(flat, view)) },
     command: () => [`${ROOT}/bmc/bmc`],
     files: () => fs.readdirSync(ROOT + '/bmc').filter(f => !['run', 'version', 'last.log'].includes(f)).map(f => `${ROOT}/bmc/${f}`),
-    tickThread: true, console: true, mobsOff: opt.mobs === 'on' ? undefined : 'gamerule spawn_mobs false' // --mobs on: as a player would run it
+    tickThread: true, console: true
   },
   pumpkin: {
     terrain: true,
@@ -64,7 +64,7 @@ enabled = false
       if (flat) fs.cpSync(`${ROOT}/pumpkin/flat-world`, dir + '/world', { recursive: true })
     },
     command: () => [`${ROOT}/pumpkin/glibc/ld-linux-x86-64.so.2`, '--library-path', `${ROOT}/pumpkin/glibc`, `${ROOT}/pumpkin/dl/server`],
-    files: () => [`${ROOT}/pumpkin/dl/server`], console: true, mobsOff: 'gamerule spawn_mobs false'
+    files: () => [`${ROOT}/pumpkin/dl/server`], console: true
   },
   calcite: {
     terrain: true,
@@ -76,7 +76,7 @@ enabled = false
     },
     command: () => [`${ROOT}/calcite/app/calcite`],
     files: () => ['calcite', 'libwasmtime.so'].map(f => `${ROOT}/calcite/app/${f}`).concat(fs.readdirSync(`${ROOT}/calcite/first/cache`).map(f => `${ROOT}/calcite/first/cache/${f}`)),
-    console: true, mobsOff: 'gamerule spawn_mobs false'
+    console: true
   }
 }
 
@@ -146,10 +146,16 @@ class Server {
       await sleep(2)
     }
     this.startMs = performance.now() - t0
-    if (this.s.mobsOff) { await sleep(500); this.say(this.s.mobsOff) }
+    if (opt.mobs !== 'on') { await sleep(500); this.say('gamerule spawn_mobs false') } // --mobs on: as a player would run it, all of them
   }
 
   say (line) { this.p.stdin.write(line + '\n') }
+  // How many entities but players there are: whether a server really has the mobs it is said to run with. null: it can't say.
+  async mobs () {
+    const from = this.log.length; this.say('execute if entity @e[type=!player]')
+    for (let i = 0; i < 40; i++) { await sleep(50); const said = this.log.slice(from); const m = said.match(/[Tt]est passed[^\n]*?[Cc]ount:? *(\d+)/); if (m) return +m[1]; if (/[Tt]est failed/.test(said)) return 0 }
+    return null
+  }
   pids () { return tree(this.p.pid) }
   async stop () {
     this.p.kill('SIGTERM')
@@ -256,14 +262,14 @@ async function measureLoad (name, run, n, mode) {
   }
   const c1 = cpuMs(pids); const t1 = performance.now(); const bu = process.cpuUsage(b0); const m = memory(pids)
   const r = await w.ask({ do: 'look' })
-  const said = s.log.slice(mark)
+  const said = s.log.slice(mark); const mobs = await s.mobs()
   for (const x of said.matchAll(/verage time per tick: ([\d.]+) ?ms/g)) own.push(+x[1])
   const p99 = [...said.matchAll(/P99: ([\d.]+) ?ms/g)].map(x => +x[1])
   const secs = (t1 - t0) / 1000; const alive = r.bots.filter(b => b.joined && !b.closed)
   const sum = k => alive.reduce((a, b) => a + b.during[k], 0)
   const tps = median(alive.map(b => b.tps).filter(x => x))
   put({
-    what: 'load', name, run, bots: n, mode, unfinished: ready.unfinished, fewestChunks: ready.fewest, seconds: secs, ...problems(r.bots),
+    what: 'load', name, run, bots: n, mode, mobs, unfinished: ready.unfinished, fewestChunks: ready.fewest, seconds: secs, ...problems(r.bots),
     cpuPercent: (c1 - c0) / (t1 - t0) * 100, tps, cpuMsPerTick: (c1 - c0) / secs / (tps ?? 20),
     tickMs: own.length ? median(own) : slices.length ? slices.reduce((a, b) => a + b) / slices.length : null,
     tickP99: p99.length ? median(p99) : slices.length ? at(slices, 0.99) : null, tickFrom: own.length ? 'its own' : 'thread',
@@ -282,6 +288,20 @@ async function measureChunks (name, run) { // one player with the widest view, i
   put({ what: 'chunks', name, run, ...problems(r.bots), chunks: b.total.chunks, seconds: (done.last - b.started) / 1000, perSecond: b.total.chunks / (done.last - b.started) * 1000, kbPerChunk: b.total.bytes / 1024 / b.total.chunks, cpuMsPerChunk: (cpuMs(s.pids()) - c0) / b.total.chunks, peakMb: memory(s.pids()).peak, unfinished: done.unfinished, fewestChunks: done.fewest })
   // With --rest N: what it holds N seconds later, the player standing still.
   if (+opt.rest) { await sleep(+opt.rest * 1000); const m = memory(s.pids()); put({ what: 'rest', name, run, seconds: +opt.rest, rssMb: m.rss, ownMb: m.own }) }
+  await w.ask({ do: 'close' }); await s.stop()
+}
+// A herd of 1,000 cows around one player, all of them awake, without natural spawning: what a mob costs.
+async function measureHerd (name, run) {
+  const s = new Server(name); await s.start(); await sleep(1500); s.say('gamerule spawn_mobs false'); await s.findTick()
+  const w = new Swarm(1); await w.ask({ do: 'join', gap: 0 }); await w.settled()
+  for (let i = 0; i < 1000; i++) { s.say(`summon cow ${(i % 32) * 2 - 31}.5 -60 ${(i >> 5) * 2 - 31}.5`); if (i % 50 === 49) await sleep(50) }
+  await sleep(5000)
+  const pids = s.pids(); const mark = s.log.length; const time = () => s.tick ? threadTimes(s.p.pid)[s.tick][0] : 0
+  const c0 = cpuMs(pids); const h0 = time(); const t0 = performance.now()
+  for (let i = 1; i <= +opt.seconds / 5; i++) { await sleep(t0 + i * 5000 - performance.now()); s.say('tick query') }
+  const secs = (performance.now() - t0) / 1000; const cpu = cpuMs(pids) - c0; const thread = time() - h0; await sleep(300)
+  const said = s.log.slice(mark); const all = k => [...said.matchAll(k)].map(x => +x[1]); const mobs = await s.mobs()
+  put({ what: 'herd', name, run, mobs, seconds: secs, tickMs: median(all(/verage time per tick: ([\d.]+) ?ms/g)), tickP99: median(all(/P99: ([\d.]+) ?ms/g)), threadMs: s.tick ? thread / 1e6 / secs / 20 : undefined, cpuMsPerTick: cpu / secs / 20, memory: memory(pids), ...(mobs >= 900 ? {} : { broke: `only ${mobs} of 1,000 cows are there` }) })
   await w.ask({ do: 'close' }); await s.stop()
 }
 // Players in the air above terrain nobody has seen, each walking its own way: the makers of chunks and the tick want
@@ -393,10 +413,11 @@ for (const name of names) {
   put({ what: 'server', name, version: fs.existsSync(`${ROOT}/${name}/version`) ? fs.readFileSync(`${ROOT}/${name}/version`, 'utf8').trim() : '', says: info.version, files, bytes: files.reduce((a, f) => a + f[1], 0) })
 }
 const attempt = async (what, name, run, f) => { try { await f() } catch (e) { put({ what, name, run, broke: e.message.slice(0, 600) }); try { execSync(`pkill -9 -f ${ROOT}/${name}/`) } catch {} await sleep(1000) } }
-for (let run = 1; run <= +opt.runs; run++) {
+// `--first 2 --runs 1` is the second of several runs that are measured one by one: whose turn it is goes by the number.
+for (let run = +opt.first; run < +opt.first + +opt.runs; run++) {
   // The servers take turns, so that a change of the machine's mood hits all of them.
   const turn = names.map((_, i) => names[(i + run - 1) % names.length])
-  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['tiles', measureTiles], ['life', measureLife]]) {
+  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['herd', measureHerd], ['tiles', measureTiles], ['life', measureLife]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
   if (only.has('load')) {

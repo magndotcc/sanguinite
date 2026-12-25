@@ -4,6 +4,7 @@ import { execFile, execFileSync } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
+import zlib from 'zlib'
 import { fileURLToPath } from 'url'
 import { promisify } from 'util'
 import * as P from '../../../tools/bot/lib/packets.mjs'
@@ -74,6 +75,53 @@ async function warned (name) {
 }
 
 const tests = {
+  async the_dead_who_come_back_hear_of_it () {
+    const s = await new Server('dead-again').start(); const a = await join(s.port, 'Anna'); assert.equal(a.state, 'play', reason(a)); const at = s.log.length; s.type('kill Anna'); await until_(() => /Killed Anna/.test(s.log.slice(at)), 5000, 'the kill'); await sleep(1500)
+    a.close(); assert.equal((await s.stop()).code, 0); await s.start({ keep: true })
+    const b = await join(s.port, 'Anna', { tweak: b => { b.record = true } }); const health = () => b.packets.filter(p => p.name === 'set_health').map(p => Buffer.from(p.payload).readFloatBE(0)); await until_(() => health().length, 5000, 'health'); await sleep(300)
+    assert.deepEqual(health(), [0]); b.close(); assert.equal((await s.stop()).code, 0)
+  },
+
+  async a_whole_world_brought_to_this_version () {
+    // 5140: older ones had other keys, so that ours would not be real with a lower number.
+    const FROM = 5140, NOW = 5141, KEY = Buffer.from('\x03\x00\x0bDataVersion', 'latin1'); const s = new Server('force-upgrade'); const props = { 'level-type': 'minecraft:normal', 'level-seed': '5' }
+    const base = path.join(s.dir, 'world/dimensions/minecraft'); const files = () => fs.readdirSync(base, { recursive: true }).filter(f => /(region|entities|poi)\/r\..*\.mca$/.test(f) && fs.statSync(path.join(base, f)).size > 8192).sort()
+    /** Every chunk in the files: its file and place, version and whether height maps are saved; `to` writes another version into it. */
+    const chunks = to => files().flatMap(f => {
+      const file = path.join(base, f), b = fs.readFileSync(file), all = []
+      for (let i = 0; i < 1024; i++) {
+        const at = (b.readUInt32BE(4 * i) >>> 8) * 4096; if (!at) continue
+        const room = b[4 * i + 3] * 4096, n = b.readUInt32BE(at); assert.equal(b[at + 4], 2, 'zlib'); const nbt = zlib.inflateSync(b.subarray(at + 5, at + 4 + n)); const v = nbt.indexOf(KEY) + KEY.length; assert.ok(v >= KEY.length, f)
+        all.push(`${f} ${i} ${nbt.readInt32BE(v)}${nbt.includes('Heightmaps') ? ' maps' : ''}`)
+        if (to) { nbt.writeInt32BE(to, v); const packed = zlib.deflateSync(nbt, { level: 9 }); assert.ok(packed.length + 5 <= room, 'it does not fit'); b.writeUInt32BE(packed.length + 1, at); packed.copy(b, at + 5) }
+      }
+      if (to) fs.writeFileSync(file, b); return all
+    })
+    const says = async (line, re) => { const at = s.log.length; s.type(line); await until_(() => re.test(s.log.slice(at)), 5000, `${re} for ${line} in ${s.log.slice(at)}`) }
+    const there = async () => {
+      const b = await join(s.port, 'Anna'); assert.equal(b.state, 'play', reason(b)); await until_(() => b.chunks.length > 20, 10000, 'chunks')
+      await says('execute at Anna if block ~ ~5 ~ minecraft:gold_block run say gold', /gold$/m); await says('execute if entity @e[tag=kept] run say stand', /stand$/m); b.close(); assert.equal((await s.stop()).code, 0)
+    }
+    await s.start({ props }); const a = await join(s.port, 'Anna'); await until_(() => a.chunks.length > 100, 20000, 'chunks')
+    await says('execute at Anna run setblock ~ ~5 ~ minecraft:gold_block', /Changed the block/); await says('execute at Anna run summon minecraft:armor_stand ~ ~ ~ {Tags:["kept"]}', /Summoned/); a.close(); assert.equal((await s.stop()).code, 0)
+    const places = l => l.map(x => x.split(' ').slice(0, 2).join(' ')); const first = chunks(FROM); assert.ok(first.length > 100 && first.every(x => x.includes(' ' + NOW)), first[0]); assert.ok(chunks().every(x => x.includes(' ' + FROM)))
+    // Without the option old chunks stay as they are until they are needed.
+    await s.start({ keep: true }); assert.equal((await s.stop()).code, 0); assert.ok(chunks().some(x => x.includes(' ' + FROM)))
+    const told = [/Forcing world upgrade!/, /Upgrading entities/, /Upgrading POIs/, /Upgrading blocks/, /World optimization finished after \d+ seconds/, /\d+ chunks were written anew, \d+ left as they were, 0 failed/]
+    const inOrder = () => { let at = 0; for (const re of told) { const m = re.exec(s.log.slice(at)); assert.ok(m, `${re} in ${s.log}`); at += m.index } }
+    await s.start({ keep: true, args: ['--forceUpgrade'] }); inOrder(); assert.equal((await s.stop()).code, 0)
+    const after = chunks(); assert.deepEqual(places(after), places(first)); assert.ok(after.every(x => x.includes(' ' + NOW))); assert.ok(after.some(x => x.endsWith(' maps')))
+    await s.start({ keep: true, args: ['--forceUpgrade'] }); assert.match(s.log, / 0 chunks were written anew/); await there()
+    // Region files made anew, without height maps and light: they are smaller, nothing is lost and nothing left lying about.
+    const size = () => files().filter(f => f.includes('region/')).reduce((n, f) => n + fs.statSync(path.join(base, f)).size, 0); const big = size()
+    await s.start({ keep: true, args: ['--recreateRegionFiles', '--eraseCache'] }); inOrder(); assert.equal((await s.stop()).code, 0)
+    const bare = chunks(); assert.ok(bare.length >= after.length); assert.ok(bare.filter(x => x.endsWith(' maps')).length < 60, 'height maps'); assert.ok(size() < big, `${size()} of ${big} bytes`); assert.ok(!fs.readdirSync(base, { recursive: true }).some(f => /new_/.test(f)))
+    await s.start({ keep: true }); await there()
+    // A signal ends it in order, and the next start goes on.
+    chunks(FROM); s.start({ keep: true, args: ['--forceUpgrade'] }).catch(() => {}); await until_(() => /Forcing/.test(s.log), 10000, 'the start'); assert.equal((await s.stop()).code, 0); assert.doesNotMatch(s.log, /blood trap/)
+    await s.start({ keep: true, args: ['--forceUpgrade'] }); await there()
+  },
+
   async a_stop_keeps_everything () {
     const s = await open('save-stop'); await change(s)
     const b = await player(s, 'Rita')
@@ -279,4 +327,5 @@ const tests = {
   }
 }
 if (process.env.BMC_WARNED) { console.log(JSON.stringify(await warned('save-full'))); process.exit(0) }
-await runTests(tests, { limit: 60000 })
+// Rewriting a whole world keeps the disk so busy that the others beside it wait too long for their answers.
+await runTests(tests, { limit: 60000, alone: ['a_whole_world_brought_to_this_version'] })

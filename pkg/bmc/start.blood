@@ -2,7 +2,7 @@
 namespace bmc
 
 /// Runs the server until it is told to stop.
-pub fn serve() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { SetupFailed, std.sys.IoError } {
+pub fn serve(options: Options, convert: Option<(mcstore.WorldFormat, str)>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { SetupFailed, std.sys.IoError } {
     let began = std.sys.Clock.now()
     std.sys.Process.ignore_sigpipe()
     share_heaps()
@@ -11,7 +11,7 @@ pub fn serve() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, s
     // generator starts some already.
     let signals = std.sys.Signals.open([.Int, .Term])?
     let failure: Option<str> = try {
-        serve_until(signals, began)?
+        serve_until(options, convert, signals, began)?
         Option<str>.None
     } catch {
         SetupFailed { message } => .Some(message),
@@ -23,13 +23,21 @@ pub fn serve() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, s
 }
 
 /// Loads everything and serves until a signal or the console ends it.
-priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { SetupFailed, std.sys.IoError } {
+priv fn serve_until(options: Options, convert: Option<(mcstore.WorldFormat, str)>, signals: std.sys.SignalWatcher, began: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, Allocator, mccrypt.AesNative, mcsave.DiskSpace, mctrap.Traps } fails { SetupFailed, std.sys.IoError } {
     log_line("Starting bmc for Minecraft ${GAME_VERSION}")
-    let settings = load_server_settings()?
-    if settings.convert is .Some((to, target)) {
-        convert_to(settings.props.level_name, to, target, load_dataset_at(settings.data_path)?)?
+    options.write_pid()?
+    for name in options.without_effect { log_at("WARN", "--${name} has no effect here") }
+    for word in options.others { if word != "nogui" { log_at("WARN", "${word} is no option and is left aside") } }
+    let settings = load_server_settings(options)?
+    if options.init_settings {
+        log_line("Initialized 'server.properties'")
         return
     }
+    if convert is .Some((to, target)) {
+        convert_to(settings.world, to, target, load_dataset_at(settings.data_path)?)?
+        return
+    }
+    settings.crew = crew_of(settings)?
     // As in vanilla before anything of the world: its clients hear of an upgrade.
     let manage = Manage.open(settings.props)?
     let opened: Result<Net, str> = try { Result<Net, str>.Ok(open_net(settings)?) } catch {
@@ -66,11 +74,29 @@ priv fn serve_until(signals: std.sys.SignalWatcher, began: u64) needs { std.sys.
     if ran? is .Some(message) { fail SetupFailed { message: message.clone() } }
 }
 
+/// The threads for these settings. To be asked before the first one starts: with too few allowed the server would stand still
+/// while it loads, without a word.
+fn crew_of(settings: ServerSettings) -> Crew needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { SetupFailed } {
+    let wanted = chunk_threads(settings.chunk_threads, std.os.cpu_count())
+    let memory = memory_limit()
+    // Who asks for a number gets it, if the threads are there.
+    let makers = if settings.chunk_threads > 0 { wanted } else { std.num.min(wanted, makers_for(memory)) }
+    let logins = if settings.props.online_mode { AUTH_WORKERS } else { 0 }
+    let more: u64 = if settings.props.online_mode && !settings.discovery_url.is_empty() { 1 } else { 0 }
+    let room = std.tasks.Tasks.carrier_limit()
+    let .Some(crew) = Crew.of(room, makers, logins, more) else {
+        fail SetupFailed { message: "the system allows too few threads: the server needs a limit of at least ${least_limit(makers, logins, more)} processes (ulimit -u, or the container's limit), and of that it can run $room at once" }
+    }
+    if memory < MEMORY_WITHOUT_MAKERS { log_at("WARN", "Only ${memory / 1_000_000} MB of memory are allowed. The system may end the server without a warning once somebody plays") }
+    if crew.makers < wanted { log_at("INFO", "${crew.makers} of $wanted threads make chunks, as the system allows no more threads or memory") }
+    crew
+}
+
 /// The world's folder, which says which data packs are on, and then the game's port, open as in vanilla before the rest is
 /// loaded: only the server list is answered until then.
 priv fn open_world_and_port(settings: ServerSettings, door: Door) -> OpenedFolder needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { SetupFailed } {
     let notes: Vec<mcfix.UpgradeNote> = []
-    let opened: Result<OpenedFolder, SetupFailed> = try open_folder(settings.props, settings.compact, "", mut notes)
+    let opened: Result<OpenedFolder, SetupFailed> = try open_folder(settings.props, settings.compact, settings.universe, settings.folder, settings.wishes, mut notes)
     for n in notes { door.tell(match n { .Started => .UpgradeStarted, .Progress(f) => .UpgradeProgress(f), .Finished => .UpgradeFinished, .Failed(why) => .UpgradeFailed(why.clone()) }) }
     let folder = move opened?
     let port: Result<(), SetupFailed> = try door.open(settings.props)
@@ -146,14 +172,16 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
             rules.flat = false
         }
         // Chunks of older versions are brought up to date by what makes their own level.
-        for dim in 0u8..3 { stores[0].made_by(dim, generator_name(m.worlds[dim.to_u64()])) }
+        for dim in 0..m.worlds.len() { stores[0].made_by(dim.to_u8(), generator_name(m.worlds[dim])) }
+        if settings.upgrade.all && !upgrade_world(stores[0], settings.upgrade, signals) { return }
         rules.origin = origin_of(m)?
+        rules.demo = settings.wishes.demo
+        rules.bonus_chest = plan.bonus_chest
         rules.sea_level = m.worlds[0].gen.settings.sea_level
         level.w.spawn_height = spawn_height_of(m.worlds[0])
         level.w.first_mobs = !m.worlds[0].gen.settings.no_mobs
         level.w.first_random = .Some(first_random_of(m.worlds[0].gen))
     }
-    for id in strange_dimensions(plan, generation.dimensions) { log_at("WARN", "The dimension ${id} is ignored: this server has no levels besides the three of vanilla yet. What is saved of it stays as it is.") }
     let sources = slot_sources(data)
     let (laid, laid_biomes) = (generation.clone(), biomes_of(generation, world))
     if !settings.props.online_mode {
@@ -165,9 +193,10 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
     // Creative players choose the numbers of maps they ask for, so they must not know this.
     game.maps.asked = std.SecureMap.with_key(std.crypto.SipKey.random() catch { _ => fail SetupFailed { message: "the system has no random numbers" } })
     game.registries = items
-    game.names.known = load_names()
+    game.names.file = in_universe(settings.universe, "usercache.json")
+    game.names.known = load_names(game.names.file)
     game.packs = .Some(PackState {
-        packs, features, world, generation, tags, sources, places: pack_places(settings.data_path, settings.props.level_name), level: settings.props.function_permission_level.to_u8(),
+        packs, features, world, generation, tags, sources, places: pack_places(settings.data_path, settings.world), level: settings.props.function_permission_level.to_u8(),
         threshold: settings.props.network_compression_threshold, bug_link: bug_link(settings.props), seen: mcexec.Packs { all: [], chosen: [] }, fresh: [],
     })
     game.lend_effects()
@@ -181,10 +210,10 @@ priv fn serve_world(mut stores: Vec<mcsave.Store>, move opened: OpenedWorld, set
     // Everything that is read from JSON is read.
     game.pack_data()
     let lines: Vec<mcanvil.LogLine> = []
-    game.restore(stores[0], settings.props.level_name, formats.kinds, about, mut lines)
+    game.restore(stores[0], settings.world, formats.kinds, about, mut lines)
     print_lines(mut lines)
-    for dim in 0..3 {
-        let old = game.visit(dim.to_u8())
+    for dim in 0u8..game.level_count() {
+        let old = game.visit(dim)
         game.level.w.border.limit = settings.props.max_world_size
         let _ = game.visit(old)
     }
@@ -313,7 +342,7 @@ fn open_level(d: mcdata.Dataset, kind: LevelKind, air: mcenv.Environment, flat: 
     (level, ChunkSource.new(if flat { .Some(flat_chunk(d, facts)?) } else { .None }))
 }
 
-/// The nether and the end, whose chunks the threads make.
+/// All levels but the overworld, whose chunks the threads make.
 fn Game.open_other_levels(mut g: Game, environment: mcenv.EnvData, m: mcchunk.Maker, stems: Vec<Stem>) needs { std.sys.Clock } fails { SetupFailed } {
     if m.library is .Some(l) {
         g.nature.learn_structures(l, g.data)
@@ -321,10 +350,11 @@ fn Game.open_other_levels(mut g: Game, environment: mcenv.EnvData, m: mcchunk.Ma
         g.level.w.work.asked.learn(g.data, l)
     }
     let told = mctile.Facts.new(g.data)
-    for dim in NETHER..=THE_END {
-        let kind = LevelKind.of(g.data, dim, stems[dim.to_u64()].name, stems[dim.to_u64()].kind)?
+    for n in 1..stems.len() {
+        let dim = n.to_u8()
+        let kind = LevelKind.of(g.data, dim, stems[n].name, stems[n].kind)?
         let of = environment.type_named(kind.kind) ?? fail SetupFailed { message: "the data file has no environment for ${kind.kind}" }
-        let air = mcenv.Environment.new(environment, of, false)
+        let air = mcenv.Environment.new(environment, of, environment.types[of.to_u64()].has_weather(dim == THE_END))
         let light = g.level.w.facts.light_tables(g.data)?
         let world = LiveWorld.new(kind, BlockFacts.empty(), light, mcphys.StateTable.empty(), std.sys.Clock.now().cast_signed().wrapping_add(dim.to_i64()), Climate.new(g.data, air)?, EntityStore.new(g.data, std.sys.Clock.now().cast_signed().wrapping_sub(dim.to_i64())), told)
         world.climate.sea_level = m.worlds[dim.to_u64()].gen.settings.sea_level
@@ -356,7 +386,7 @@ priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settin
     net.ctx.ready = true
     net.verify = settings.session_verify.clone()
     net.asks = !settings.session_discovered || settings.discovery_url.is_empty()
-    let makers: u64 = if maker is .Some(_) { chunk_threads(settings.chunk_threads, std.os.cpu_count()) } else { 0 }
+    let makers: u64 = if maker is .Some(_) { settings.crew.makers } else { 0 }
     let waker = net.poll.waker(std.sys.Token { raw: TOKEN_WAKER })?
     let .Some(manage) = door.take_manage() else {
         waker.release()
@@ -383,7 +413,7 @@ priv fn run_threads(mut stores: Vec<mcsave.Store>, move formats: Formats, settin
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let ticks = fork { if games.try_recv() is .Ok(game) { run_ticks(wires, game) } }
         if settings.props.online_mode {
-            for _ in 0..AUTH_WORKERS { tasks.push_linear(fork { auth_worker(wires, settings.session_timeout_ms) }) }
+            for _ in 0..settings.crew.logins { tasks.push_linear(fork { auth_worker(wires, settings.session_timeout_ms) }) }
         }
         if settings.props.online_mode && !settings.discovery_url.is_empty() {
             tasks.push_linear(fork { key_worker(wires, settings.discovery_url, settings.session_discovered, settings.session_timeout_ms) })

@@ -7,8 +7,10 @@ const HEALTH = 9 // entity data of the living
 
 /// Hits until the health told for `e` changes; the attack is at full strength.
 async function strike (p, e) {
-  await p.lookAt({ x: e.x, y: e.y + 0.9, z: e.z })
   await sleep(1000) // a sword needs 12.5 ticks
+  // Hits push it back, and one from too far away counts for nothing: go after it.
+  if (Math.hypot(e.x - p.at.x, e.z - p.at.z) > 3.5) await p.walk(e.x, e.z, { within: 2.5, timeout: 5000 })
+  await p.lookAt({ x: e.x, y: e.y + 0.9, z: e.z })
   const before = e.data[HEALTH]
   p.hit(e)
   await until(() => e.data[HEALTH] !== before || !p.entities.has(e.id), 2000, `a hit does nothing to the ${e.type}`)

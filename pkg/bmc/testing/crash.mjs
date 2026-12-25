@@ -49,7 +49,7 @@ async function crash (kind, format, old = []) {
   const took = /\[(\d\d):(\d\d):(\d\d)\] \[ERROR\]: Encountered/.exec(s.log); assert.ok(took, 'no word of the trap')
   const dir = path.join(s.dir, 'crash-reports'); const files = fs.readdirSync(dir); assert.equal(files.length, 1)
   const text = fs.readFileSync(path.join(dir, files[0]), 'utf8')
-  assert.match(text, /Description: Exception in server tick loop\n\n.*\nblood trap: bounds_check in bmc\.trap_on_purpose.*index 7 out of bounds for len 0\nbacktrace:\n +#0 \S/s)
+  assert.match(text, /Description: Exception in server tick loop\n\n.*\nblood trap: bounds_check in (?:bmc:)?bmc\.trap_on_purpose.*index 7 out of bounds for len 0\nbacktrace:\n +#0 \S/s)
   if (kind === 'worker') assert.match(text, /Thread: not the tick's/); else assert.match(text, /Dimension: minecraft:overworld\n\tTick: \d+, at /)
   if (kind === 'entity') assert.match(text, /Entity: minecraft:[a-z_]+ at -?[\d.]+, /)
   if (kind === 'packet') assert.match(text, /Player: Rita/)

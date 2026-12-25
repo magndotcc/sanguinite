@@ -38,6 +38,8 @@ priv struct LightSlot {
     y: i32
     /// Its last block or neighbour went; it goes too when the next run ends.
     leaving: bool
+    /// Kept for a chunk beside it that isn't there, though no block is near (`light_held`).
+    held: bool
     /// Place among the working sections of the current run.
     work: u32
 }
@@ -136,6 +138,16 @@ pub struct LightEngine {
     priv notes: bool
     /// A chunk is coming with its light (`chunk_coming`).
     priv arriving: bool
+    /// Chunks come and go here with light of their own: one without all its neighbours keeps its layers (`light_held`).
+    priv holds: bool
+    /// Chunks that came since the last run.
+    priv joined: Vec<(i32, i32)>
+    /// A chunk came with its light since the changes were last taken.
+    priv mending: bool
+    /// Chunks that went since the last run.
+    priv left: Vec<(i32, i32)>
+    /// Sections that got a layer because a chunk came: their borders are looked at once.
+    priv started: Vec<u32>
     /// Working sections whose room is kept from run to run.
     priv kept: u64
 }
@@ -184,6 +196,11 @@ pub fn LightEngine.new(min_y: i32, height: i32, sky: bool, move tables: LightTab
         changes: Set.new(),
         notes: true,
         arriving: false,
+        holds: false,
+        joined: [],
+        mending: false,
+        left: [],
+        started: [],
         kept: LIGHT_WORK_KEPT,
     }
 }
@@ -200,7 +217,10 @@ pub fn LightEngine.note_no_changes(mut e: LightEngine) {
 /// Say `true` before handing over a chunk that brings its light, `false` when its sections are in. Such a chunk changes
 /// nobody's light, so the sections it starts, its neighbours' too, are not noted. Vanilla notes them, but does so before
 /// anybody can have a chunk beside them. What a neighbour lost since it came is noted all the same.
-pub fn LightEngine.chunk_coming(mut e: LightEngine, on: bool) { e.arriving = on }
+pub fn LightEngine.chunk_coming(mut e: LightEngine, on: bool) {
+    e.arriving = on
+    e.holds = true
+}
 
 /// Lets go of the scratch space of runs, a few megabytes after a large one, and of the room for chunks
 /// that are gone. The next run makes anew what it needs; light and what is queued stay as they are.
@@ -342,7 +362,7 @@ priv fn light_start_section(mut e: LightEngine, c: u64, y: i32) {
         e.slot_info[had.to_u64()].leaving = false
         return
     }
-    let info = LightSlot { column: c.to_u32(), y, leaving: false, work: LIGHT_UNKNOWN }
+    let info = LightSlot { column: c.to_u32(), y, leaving: false, held: false, work: LIGHT_UNKNOWN }
     let s: u64 = e.slot_info.len()
     let fresh = true
     if e.free_slots.try_pop() is .Some(free) {
@@ -370,6 +390,7 @@ priv fn light_start_section(mut e: LightEngine, c: u64, y: i32) {
         if kind == 0 || e.sky { light_note(mut e, x, y, z, tell, kind == 1) }
     }
     e.slots[place] = s.to_u32()
+    if e.arriving { e.started.push(s.to_u32()) }
     if e.lowest > y { e.lowest = y }
     if light_top(e, c) < y + 1 { e.columns[c].top = y + 1 }
 }
@@ -387,7 +408,10 @@ priv fn light_first_layer(mut e: LightEngine, c: u64, x: i32, y: i32, z: i32, ki
     if top != e.lowest && y < top {
         for up in y + 1..top {
             let s = light_slot(e, c, up)
-            if s != LIGHT_NO_SLOT { return light_repeat_first(e.layers[s.to_u64() * 2 + 1]) }
+            if s == LIGHT_NO_SLOT { continue }
+            // Light a chunk brought in this moment is not in its place yet, and what is there is of no use.
+            if e.holds && e.kinds[1].queued.get_view(light_section_key(x, up, z)) is .Some(q) && !q.taken { return light_repeat_first(q.layer) }
+            return light_repeat_first(e.layers[s.to_u64() * 2 + 1])
         }
     }
     LightLayer.filled(if (e.columns[c].flags & LIGHT_COL_ON) != 0 { 15 } else { 0 })
@@ -406,6 +430,11 @@ pub fn LightEngine.set_sources(mut e: LightEngine, cx: i32, cz: i32, move source
     let c = light_make_column(mut e, cx, cz)
     e.columns[c].flags |= LIGHT_COL_CHUNK
     e.columns[c].sources = sources
+    if e.holds {
+        e.joined.push((cx, cz))
+        e.mending = true
+        e.kinds[0].unsettled = true
+    }
 }
 
 /// The sky sources of a chunk that is there.
@@ -421,7 +450,49 @@ pub fn LightEngine.remove_chunk(mut e: LightEngine, cx: i32, cz: i32) {
     let .Some(c) = light_column(e, cx, cz) else { return }
     e.columns[c].flags &= ~(LIGHT_COL_CHUNK | LIGHT_COL_LOST)
     e.columns[c].sources = SkySources { floor: e.min_y - 1, lowest: [] }
+    if e.holds {
+        light_let_go(mut e, c)
+        e.left.push((cx, cz))
+    }
     light_drop_column(mut e, c)
+}
+
+/// Sections of a column that no block is near lose their layers with the next run.
+priv fn light_let_go(mut e: LightEngine, c: u64) {
+    for r in 0..e.rows {
+        let s = e.slots[c * e.rows + r]
+        if s == LIGHT_NO_SLOT || e.states[c * e.rows + r] != 0 || e.slot_info[s.to_u64()].leaving { continue }
+        e.slot_info[s.to_u64()].leaving = true
+        e.leaving.push(s)
+        e.kinds[0].unsettled = true
+        e.kinds[1].unsettled = true
+    }
+}
+
+/// Whether a column and the eight around it have their chunks.
+priv fn light_surrounded(e: LightEngine, cx: i32, cz: i32) -> bool {
+    for dx in -1i32..=1 { for dz in -1i32..=1 {
+        let .Some(c) = light_column(e, cx + dx, cz + dz) else { return false }
+        if (e.columns[c].flags & LIGHT_COL_CHUNK) == 0 { return false }
+    } }
+    true
+}
+
+/// Whether a section keeps its layers though no block is near any more, because a chunk beside it went, or it came with them
+/// while one was not there: vanilla always has the blocks of those, and without layers changes of light would pass it by.
+/// Where only a block was taken away the layers go, as in vanilla.
+priv fn light_held(e: LightEngine, s: u64) -> bool {
+    if !e.holds { return false }
+    let info = e.slot_info[s]
+    let c = info.column.to_u64()
+    let (x, z) = (e.columns[c].x, e.columns[c].z)
+    if (e.columns[c].flags & LIGHT_COL_CHUNK) == 0 || e.states[c * e.rows + (info.y - e.min_section + 2).to_u64()] != 0 { return false }
+    if !info.held {
+        let beside = false
+        for (a, b) in e.left { if a >= x - 1 && a <= x + 1 && b >= z - 1 && b <= z + 1 { beside = true } }
+        if !beside { return false }
+    }
+    !light_surrounded(e, x, z)
 }
 
 /// Tells whether a section holds only air, vanilla's `updateSectionStatus`. Sections outside the
@@ -828,6 +899,7 @@ pub fn LightEngine.has_work(e: LightEngine) -> bool {
 pub fn LightEngine.take_changes(mut e: LightEngine, mut out: Vec<LightChange>) {
     for c in e.changes.items_view() { out.push(c) }
     e.changes.clear()
+    e.mending = false
 }
 
 /// Appends a chunk's whole light as `level_chunk_with_light` and `light_update` send it: four bit
@@ -928,12 +1000,16 @@ pub fn LightEngine.take_chunk(mut e: LightEngine, mut c: Chunk) {
     // The last section with sky light of its own, from the top down, and whether that is dark: then it isn't in a saved chunk.
     let above: Option<i32> = .None
     let dark = false
+    let start: Vec<i32> = []
     for i in 0..c.section_count() + 2 {
         let row = c.section_count() + 1 - i
         let y = e.min_section - 1 + row.to_i32()
         let block = c.swap_light(false, row, LightSection.zero().as_implied())
-        if !block.is_implied() { e.queue_layer(false, c.x, y, c.z, .Some(light_from_section(block))) }
+        // Layers of its own, though perhaps for blocks of a chunk that is not there.
+        let own = !block.is_implied()
+        if own { e.queue_layer(false, c.x, y, c.z, .Some(light_from_section(block))) }
         let sky = c.swap_light(true, row, LightSection.zero().as_implied())
+        if e.arriving && (own || !sky.is_implied()) && light_slot_at(e, c.x, y, c.z) == LIGHT_NO_SLOT { start.push(y) }
         if !e.sky { continue }
         if !sky.is_implied() {
             above = .Some(y)
@@ -942,14 +1018,20 @@ pub fn LightEngine.take_chunk(mut e: LightEngine, mut c: Chunk) {
         } else if !light_only_air_near(c, row) {
             // It had a layer for its own blocks: a dark one.
             dark = true
-        } else if light_slot_at(e, c.x, y, c.z) != LIGHT_NO_SLOT && !dark {
+            e.queue_layer(true, c.x, y, c.z, .Some(LightLayer.filled(0)))
+        } else if own || light_slot_at(e, c.x, y, c.z) != LIGHT_NO_SLOT {
             // A block set in the chunk beside while this one was not there has made a layer here, in the dark: vanilla makes it from
             // the one above, and has both chunks there.
-            let l = LightLayer.filled(15)
-            if above is .Some(a) && e.kinds[1].queued.get_view(light_section_key(c.x, a, c.z)) is .Some(q) { l = light_repeat_first(q.layer) }
+            let l = LightLayer.filled(if dark { 0 } else { 15 })
+            if !dark && above is .Some(a) && e.kinds[1].queued.get_view(light_section_key(c.x, a, c.z)) is .Some(q) { l = light_repeat_first(q.layer) }
             e.queue_layer(true, c.x, y, c.z, .Some(l))
         }
     }
+    if light_column(e, c.x, c.z) is .Some(col) { for y in start {
+        light_start_section(mut e, col, y)
+        let s = light_slot(e, col, y)
+        if s != LIGHT_NO_SLOT { e.slot_info[s.to_u64()].held = true }
+    } }
 }
 
 /// Whether a section and those over and under it hold only air; row 0 is just below the world.

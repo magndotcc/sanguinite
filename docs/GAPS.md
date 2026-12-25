@@ -13,7 +13,7 @@ New rows go into the table of who would notice; take a row out when its repair i
 | missing | A bobber goes at once when its owner goes to another level. Vanilla's stays while they hold a rod and are within 32 blocks of it by coordinates, whatever the level. Read, not tried | `gave_up` and `tick_hook` in `mcuse/fishing.blood`; vanilla's `FishingHook.shouldStopFishing` | nobody |
 | partial | In candidate 23 only: killed by an arrow, shulker bullet or splash potion that nobody alive fired (a dispenser's, or its shooter is gone), the death message shows its raw template, such as `%1$s was shot by %2$s`. 16 causes tried live on 25 Dec, the others read right | repaired after it, see "Merged after candidate 23" | players' life agent |
 | partial | A projectile that lands after its thrower went to another level: their Looting isn't counted, `player_hurt_entity` isn't triggered, mobs don't get angry at them, and a wither skull whose shooter is elsewhere does the damage of one without a shooter. (In candidate 23 such a blow names nobody at all) | `mcentity.Damage.cause` is a handle of the same level | nobody |
-| partial | Sky light can stay wrong, mostly too bright, after blocks were changed beside a chunk that isn't loaded (commands, explosions, chunks kept loaded with an edge of their own), and in the sections of air near it. Only light, no blocks are lost. A test of 24 long histories full of such changes had wrong light in 17 (up to 38,391 blocks of a world 80 by 80); with changes only where all eight chunks around are loaded, and fewer chunks going, in 1. It isn't vanilla's behaviour: there the chunks around a finished one are always in the light engine. A repair is written and is being judged | `take_chunk` and `light_settle` in `mcworld`; the engine drops layers that only a missing neighbour's blocks held | mcworld agent |
+| partial | Sky light can be one step too dark at a chunk border high above the ground where a chunk arrives whose neighbour has light layers and it has none (seen once in 330 fresh test lands: a void world 640 high, seed 116, 32 blocks). It is right again when the chunk has been away. And in a few long histories light stays wrong where vanilla's own engine leaves the same or more wrong, see below | `light_check_sides` in `mcworld/light_run.blood`; notes in `~/.cache/bmc-ws/mem/light-repair/README.md` | nobody |
 
 ### What only the owner or an operator of a server could notice
 
@@ -176,28 +176,23 @@ Checked 25 Dec (14:27 UTC) with eight random worlds (overworld, Nether, a dimens
 - **A block with a flat underside in the lowest row of a section** (slab, stonecutter) lets the sky through when the section below holds only air while the chunk is read (`ChunkSkyLightSources.findLowestSourceY`). Set a block in that section later, and a fresh calculation says otherwise than the light in the world, which stays. One chunk, 59 places one level too bright; the place fits this, the history of it was not run through vanilla.
 - **A moving piston without its block entity** is what `/clone` of one leaves, by vanilla's code too (`MovingPistonBlock.newBlockEntity` gives none). One was found in these worlds; that it came from a `/clone` is likely, not proven.
 
-### Wrong light where chunks come and go (25 Dec, open)
-Different from the cases above: here vanilla would have the right light. An independent test plays random histories (5 by 5 chunks, 90 rounds of unloading, saving, loading and
-setting blocks) through the server's own `LiveWorld` and `mcsave.Store`, in both save formats, and holds every light value at the end against vanilla's rule for that block, against the
-same edits in a world where nothing leaves, and against a fresh calculation. Cells whose light breaks the rule, in four histories each:
+### Light where chunks come and go (repaired 25 Dec, one case open)
+An independent test plays random histories (5 by 5 chunks, 90 rounds of unloading, saving, loading and setting blocks) through the server's own `LiveWorld` and `mcsave.Store` and holds every
+light value at the end against vanilla's rule for that block, against the same edits in a world where nothing leaves, and against a fresh calculation. Lands or histories with wrong light:
 
-| World | Public version (cand21b) | Today (mcworld of 25 Dec 14:01) |
+| Test | Until version 25 | Now |
 |---|---|---|
-| Caves | 30368, 78359, 129199, 41062 | 0, 318, 6338, 69 |
-| Large hollows | 17880, 89758, 37188, 48331 | 16, 16, 144, 0 |
-| Large hollows, 640 high | 29915, 97190, 102265, 139227 | 1371, 3557, 5677, 3312 |
-| The End | 124067, 288333, 124904, 83646 | 4807, 19917, 0, 2795 |
-| The Nether | 441, 204, 777, 444 | 0, 0, 0, 0 |
-| Platforms in the void, 640 high | 403468, 239967, 569064, 190531 | 528, 21555, 30775, 38391 |
+| Chunks go and come back, blocks set anywhere | 52 of 72 | 2 of 192 |
+| The same, blocks set only among loaded chunks | 4 of 72 | 2 of 192 |
+| Fresh land that nobody leaves, blocks set anywhere | 72 of 151 | 0 of 165 |
+| The same, blocks set only among loaded chunks | 0 of 157 | 1 of 165 |
 
-- 17 of the 24 histories go wrong today, 24 of 24 in the public version. On 72 further histories: 52 wrong, 437,136 cells.
-- These histories are harsher than a server: they set blocks beside chunks that are away. With blocks set only where all eight neighbours are loaded, 23 of the 24 are right (the End, seed 1, has 1188 wrong
-  cells), and 68 of the 72 (123 wrong cells altogether). A player could therefore see a patch with wrong light, mostly too bright, but seldom.
-- Where no chunk ever leaves, some histories break the rule too. That is vanilla's: its own `LevelLightEngine`, given the same histories in Java, has exactly as many wrong cells in all 11 compared
-  (16 to 3473, and one with none); in two of them sky light, block light and layers are the same after each of 441 light runs.
-- Freshly made land that nobody leaves: 0 of 157 lands wrong with blocks set among loaded chunks, 72 of 151 with blocks set beside chunks that are not there yet.
-- Two repairs (w26-1544, w28-1613) mend most of this but are not in: each gets 1 to 2 of about 150 fresh lands wrong that the published version has right, and with the first the real client missed block light at
-  chunk borders (scene `caves`). The test isn't in the repository yet either, because it would fail. Test, results, seeds and how to run it: `~/.cache/bmc-ws/lightx/keep/README.md` on the development machine.
+- The four in the first two rows: vanilla's own engine leaves the same number wrong in two (48 and 442 blocks) and many more in the third (3,314, here 96); in the fourth (47 blocks) a fresh
+  calculation comes to the same.
+- The one in the last row is the open case in the first table.
+- The Nether isn't in the comparison with vanilla's engine.
+- The real client looked at fresh caves three times, 269 chunks at each of ten looks: no wrong light.
+- An arriving chunk costs about 0.4 microseconds more (17.4 instead of 17.0).
 
 ## Fixed tables that a data pack can change
 

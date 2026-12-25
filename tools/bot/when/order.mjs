@@ -1,9 +1,10 @@
 // order.mjs FOLDER PORT DIR: do commands sent right after a long /locate run after it, as in vanilla?
 import net from 'node:net'; import fs from 'node:fs'; import path from 'node:path'; import { spawn } from 'node:child_process'
+import { nobodyAsked } from '../play/nobody.mjs'
 const [folder, port, dir] = [process.argv[2], +process.argv[3], process.argv[4]]
 fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true })
 fs.writeFileSync(path.join(dir, 'server.properties'), `server-ip=127.0.0.1\nserver-port=${port}\nonline-mode=false\nenable-rcon=true\nrcon.port=${port + 1}\nrcon.password=when\nlevel-seed=626\npause-when-empty-seconds=${process.argv[5] ?? -1}\n`)
-const p = spawn(`${folder}/bmc`, [], { cwd: dir, env: { ...process.env, BMC_DATA: `${folder}/bmc.dat` } }); let log = ''
+const p = spawn(`${folder}/bmc`, [], { cwd: dir, env: { ...process.env, ...nobodyAsked(), BMC_DATA: `${folder}/bmc.dat` } }); let log = ''
 p.stdout.on('data', d => { log += d }); p.stderr.on('data', d => { log += d })
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 for (let i = 0; i < 100 && !/RCON running/.test(log); i++) await sleep(200)

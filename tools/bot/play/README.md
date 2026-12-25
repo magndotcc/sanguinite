@@ -45,7 +45,7 @@ Once a scenario passes, add it to `landed.json`: from then on it fails where it 
 | `server.mjs` | Starts, stops and asks the server; `run` types at its console |
 | `saved.mjs` | Writes the mobs a scenario's `saved` list names into the world before the server starts |
 | `ids.mjs`, `ids-26.4.1.json` | Names and numbers, from vanilla's reports by `gen-ids.mjs` |
-| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `social`, `maps`, `journeys`, `raids`, `nether`, `trials`, `monument`, `household` (four for an hour of the game), `career`, `long` (ten minutes, only when named or with `--long`) |
+| `scenarios/*.mjs` | `gathering`, `body`, `fighting`, `outdoors`, `people`, `keeping`, `social`, `maps`, `journeys`, `raids`, `nether`, `trials`, `monument`, `household` (four for an hour of the game), `career`, `fresh` (twelve new worlds side by side on three processors, joined at once or after they stood empty for up to 15 s; never played a second time when it fails), `long` (ten minutes, only when named or with `--long`) |
 
 ## Writing one
 

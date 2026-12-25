@@ -11,7 +11,8 @@ process.on('exit', () => { for (const proc of running) proc.kill('SIGKILL') })
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(130))
 
 export class Server {
-  constructor ({ bin, data, dir, port, args = [] }) { Object.assign(this, { bin, data, dir, port, args, log: '', asked: Promise.resolve() }) }
+  /// `cpus`: the processors it may use, as `taskset` takes them.
+  constructor ({ bin, data, dir, port, args = [], cpus }) { Object.assign(this, { bin, data, dir, port, args, cpus, log: '', asked: Promise.resolve() }) }
 
   async start (props = {}, { keep = false } = {}) {
     if (!keep) {
@@ -24,7 +25,7 @@ export class Server {
       fs.writeFileSync(path.join(this.dir, 'server.properties'), Object.entries(all).map(([k, v]) => `${k}=${v}\n`).join(''))
     }
     this.log = ''; this.ended = null
-    const proc = this.proc = spawn(this.bin, this.args, { cwd: this.dir, env: { ...process.env, ...nobodyAsked(this.args), BMC_DATA: this.data, ...this.env } })
+    const proc = this.proc = spawn(...(this.cpus ? ['taskset', ['-c', this.cpus, this.bin, ...this.args]] : [this.bin, this.args]), { cwd: this.dir, env: { ...process.env, ...nobodyAsked(this.args), BMC_DATA: this.data, ...this.env } })
     running.add(proc); proc.on('exit', () => running.delete(proc))
     proc.on('error', e => { this.ended = { code: null, signal: e.message } })
     proc.stdin.on('error', () => {})

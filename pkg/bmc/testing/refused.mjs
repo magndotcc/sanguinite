@@ -2,10 +2,12 @@
 // What the server refuses to start with, and says so in one line; and the doors of RCON and the query protocol:
 //   node pkg/bmc/testing/refused.mjs [test ...]
 import assert from 'assert/strict'
+import { spawnSync } from 'child_process'
 import dgram from 'dgram'
 import fs from 'fs'
 import net from 'net'
 import path from 'path'
+import zlib from 'zlib'
 import * as P from '../../../tools/bot/lib/packets.mjs'
 import { join, reason, runTests, status, until_ } from './client.mjs'
 import { Rcon } from './rcon.mjs'
@@ -53,6 +55,8 @@ const tests = {
     ]
     for (const [props, want] of all) await refused(JSON.stringify(props), want, { props })
     for (const n of ['1', '9']) { const s = await new Server('refused-level').start({ props: { 'region-file-compression-level': n } }); assert.equal((await s.stop()).code, 0) }
+    for (const n of ['many', '-1', '100000', '99999999999999999999999']) await refused('chunk-threads=' + n, /chunk-threads must be 0 to \d+, not /, { props: { 'chunk-threads': n } })
+    for (const [args, want] of [[['--prot', '25565'], /unknown option --prot/], [['--session-server'], /--session-server needs a value/], [['--port', 'x'], /--port: x is not a number/], [['--port', '70000'], /server-port 70000 is not a port/], [['--world', 'a', '--world', 'b'], /--world is given twice/]]) await refused(args.join(' '), want, { args })
     for (const ms of ['soon', '99999999999999999999999']) await refused('--session-timeout-ms ' + ms, /session timeout must be 100 to 25000 ms/, { args: ['--session-timeout-ms', ms] })
   },
 
@@ -108,9 +112,69 @@ const tests = {
     const t = await refused('nowhere', /data file not found: bmc\.dat /, { before: dir => { fs.copyFileSync(bin, path.join(dir, 'bmc')); return { bin: path.join(dir, 'bmc'), env: { BMC_DATA: '' } } } }); fs.rmSync(t.dir, { recursive: true, force: true }); fs.rmSync(bin)
   },
 
-  async an_icon_that_is_none () {
-    const s = new Server('refused-icon'); await folder(s); fs.mkdirSync(path.join(s.dir, 'server-icon.png'))
-    await s.start({ keep: true }); assert.equal((await status(s.port)).favicon, undefined); assert.equal((await s.stop()).code, 0)
+  async vanillas_command_line () {
+    // As many start scripts have it: `nogui` is accepted, and the port and the folders are others.
+    const s = new Server('refused-options'); await folder(s); const [port, other] = [await freePort(), await freePort()]; fs.mkdirSync(path.join(s.dir, 'all'))
+    fs.appendFileSync(path.join(s.dir, 'server.properties'), `white-list=false\nlevel-name=Named\nenable-query=true\nquery.port=${other}\n`)
+    await s.start({ keep: true, args: ['--universe', 'all/worlds', '--world', 'home', '--port', String(port), '--pidFile', 'number', 'nogui'] })
+    assert.equal(fs.readFileSync(path.join(s.dir, 'number'), 'latin1'), String(s.proc.pid)); assert.doesNotMatch(s.log, /WARN\]: .*(nogui|option)/)
+    const b = await join(port, 'Anna'); assert.equal(b.state, 'play', reason(b)); b.close()
+    const from = s.log.length; s.type('save-all flush'); await until_(() => /Saved the game/.test(s.log.slice(from)), 5000, 'a save')
+    assert.equal((await s.stop()).code, 0)
+    const at = f => path.join(s.dir, 'all/worlds', f); assert.equal(JSON.parse(fs.readFileSync(at('usercache.json')))[0].name, 'Anna'); assert.ok(fs.existsSync(at('home/level.dat')))
+    assert.ok(zlib.gunzipSync(fs.readFileSync(at('home/level.dat'))).includes(Buffer.from('\0\x05Named', 'latin1')), 'the name of the world')
+    for (const f of ['usercache.json', 'world', 'Named', 'home']) assert.ok(!fs.existsSync(path.join(s.dir, f)), f)
+    assert.deepEqual(fs.readdirSync(s.dir).sort().filter(f => !/\.(json|properties)$/.test(f)), ['all', 'number'])
+  },
+
+  async bonus_chest_and_demo () {
+    const says = async (s, line, re) => { const at = s.log.length; s.type(line); await until_(() => re.test(s.log.slice(at)), 5000, `${re} for ${line} in ${s.log.slice(at)}`); return re.exec(s.log.slice(at)) }
+    /** Takes the chests away in the chunk of the spawn point and says how many there were. */
+    const chests = async s => {
+      const b = await join(s.port, 'Anna', { tweak: b => { b.record = true } }); assert.equal(b.state, 'play', reason(b)); await until_(() => b.chunks.length > 8, 10000, 'chunks')
+      const p = Buffer.from(b.packets.find(p => p.name === 'set_default_spawn_position').payload); const at = p.readBigInt64BE(p.indexOf('minecraft:overworld') + 19); const [x, z] = [Number(at >> 38n) & ~15, Number(BigInt.asIntN(64, at << 26n) >> 38n) & ~15]
+      let n = 0; for (const [low, high] of [[-60, 60], [61, 180]]) { const [, k] = await says(s, `fill ${x} ${low} ${z} ${x + 15} ${high} ${z + 15} minecraft:air replace minecraft:chest`, /(?:filled (\d+) block|No blocks were filled)/); n += Number(k || 0) }
+      const events = b.packets.filter(p => p.name === 'game_event').map(p => Buffer.from(p.payload)).filter(p => p[0] === 5).map(p => p.readFloatBE(1)); b.close(); return { n, events }
+    }
+    const normal = { 'level-type': 'minecraft:normal', 'level-seed': '5', 'generate-structures': 'false' }
+    for (const [args, want, seed] of [[['--bonusChest'], 1, '5'], [[], 0, '5'], [['--demo'], 1, '-343522682']]) {
+      const s = await new Server('refused-bonus').start({ props: normal, args }); const [, is] = await says(s, 'seed', /Seed: \[(-?\d+)\]/); assert.equal(is, seed)
+      assert.equal((await chests(s)).n, want, args.join()); assert.equal((await s.stop()).code, 0)
+      // Only a new world gets one, and it stays that of the demo; the days are told only with the option.
+      const t = await new Server('refused-bonus').start({ args, keep: true }); const [, still] = await says(t, 'seed', /Seed: \[(-?\d+)\]/); assert.equal(still, seed); await sleep(500); const again = await chests(t); assert.equal(again.n, 0); assert.equal((await t.stop()).code, 0)
+    }
+    const s = await new Server('refused-demo').start({ args: ['--demo'] }); const b = await join(s.port, 'Mona', { tweak: b => { b.record = true } }); await sleep(1600)
+    const told = b.packets.filter(p => p.name === 'game_event').map(p => Buffer.from(p.payload)).filter(p => p[0] === 5).map(p => p.readFloatBE(1)); assert.ok(told.includes(0), `${told}`)
+    b.close(); assert.equal((await s.stop()).code, 0)
+  },
+
+  async settings_alone_and_help () {
+    const s = new Server('refused-init'); fs.rmSync(s.dir, { recursive: true, force: true }); fs.mkdirSync(s.dir, { recursive: true })
+    const run = (...args) => spawnSync(process.env.BMC_BIN || path.join(ROOT, 'build/bmc'), args, { cwd: s.dir, encoding: 'utf8', timeout: 20000, env: { ...process.env, BMC_DATA: path.join(ROOT, 'build/bmc.dat') } })
+    const help = run('--help'); assert.equal(help.status, 0); assert.match(help.stderr, /--universe FOLDER/); assert.deepEqual(fs.readdirSync(s.dir), [])
+    const init = run('--initSettings'); assert.equal(init.status, 0, init.stdout + init.stderr); assert.match(init.stdout, /Initialized 'server\.properties'/); assert.deepEqual(fs.readdirSync(s.dir), ['server.properties'])
+    assert.match(fs.readFileSync(path.join(s.dir, 'server.properties'), 'utf8'), /^level-name=world$/m)
+  },
+
+  async icons () {
+    const png = (w, h, more = 0) => { const b = Buffer.alloc(57 + more); Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(b); b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20); b[24] = 8; b[25] = 6; return b }
+    const good = png(64, 64); const uri = 'data:image/png;base64,' + good.toString('base64')
+    // The world's own icon is taken when there is no file server-icon.png, and only then.
+    for (const [what, files, sent, said] of [
+      ['a folder', { 'server-icon.png': null }, undefined], ['the server\'s', { 'server-icon.png': good, 'world/icon.png': png(1, 1) }, uri], ['the world\'s', { 'world/icon.png': good }, uri],
+      ['the world\'s beside a folder', { 'server-icon.png': null, 'world/icon.png': good }, uri], ['too large', { 'server-icon.png': png(128, 128), 'world/icon.png': good }, undefined, /ERROR\]: Couldn't load server icon server-icon\.png: Invalid world icon size \[128, 128\], but expected \[64, 64\]/],
+      ['a photo', { 'world/icon.png': Buffer.from('ffd8ffe000104a464946', 'hex') }, undefined, /Couldn't load server icon world\/icon\.png: Bad PNG Signature/], ['nothing in it', { 'server-icon.png': Buffer.alloc(0) }, undefined, /server-icon\.png: it is cut short/]
+    ]) {
+      const s = new Server('refused-icon'); await folder(s); fs.mkdirSync(path.join(s.dir, 'world'))
+      for (const [f, b] of Object.entries(files)) { if (b) fs.writeFileSync(path.join(s.dir, f), b); else fs.mkdirSync(path.join(s.dir, f)) }
+      await s.start({ keep: true }); assert.equal((await status(s.port)).favicon, sent, what); if (said) assert.match(s.log, said, what); else assert.doesNotMatch(s.log, /icon/, what); assert.equal((await s.stop()).code, 0)
+    }
+    // The longest that fits, and one that does not, where vanilla gives no answer.
+    for (const [more, fits] of [[23900, true], [25000, false]]) {
+      const s = await new Server('refused-icon').start({ files: { 'server-icon.png': png(64, 64, more) } }); assert.equal(/server icon server-icon\.png is too big/.test(s.log), !fits)
+      const got = await status(s.port).then(a => a.favicon.length > 30000, () => false); assert.equal(got, fits, `${more} bytes`)
+      const b = await join(s.port, 'Anna'); assert.equal(b.state, 'play', reason(b)); b.close(); assert.equal((await s.stop()).code, 0)
+    }
   },
 
   async doors_that_cannot_open_are_only_a_warning () {

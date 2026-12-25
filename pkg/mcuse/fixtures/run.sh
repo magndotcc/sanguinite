@@ -4,7 +4,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${BMC_FIXTURES:-$HOME/.cache/bmc-ref/fixtures}/mcuse
-ws=$HOME/.cache/bmc-ws/mcuse-rig
+ws=${RIG_WS:-$HOME/.cache/bmc-ws/mcuse-rig}
 cls=$ws/classes
 java=$here/../../../tools/java
 cp=$(cat /tmp/mc-oracle/classpath.txt)

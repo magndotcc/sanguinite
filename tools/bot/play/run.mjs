@@ -48,7 +48,7 @@ async function play (s, port, tape = s.name) {
     r = { status: 'PASS', say: await Promise.race([scene.run(stage, async () => { await stage.begin(s.props, s.saved); return s.run(stage) }), late]) }
   } catch (e) {
     if (e instanceof Waiting) r = landed.has(s.name) ? { status: 'FAIL', say: `${e.feature} is gone again: ${e.message}` } : { status: 'WAIT', feature: e.feature, say: e.message }
-    else r = { status: 'FAIL', say: e.message, stack: e.stack }
+    else r = { status: 'FAIL', say: e.message, stack: e.stack, final: e.final }
   }
   clearTimeout(timer)
   const kicked = stage.players.map(p => p.disconnectReason).find(Boolean)
@@ -92,7 +92,7 @@ const began = Date.now()
 await Promise.all(Array.from({ length: atOnce }, async () => {
   for (let next; (next = left.shift());) {
     const r = await play(next[0], firstPort + next[1] % 100)
-    if (!deaf && r.status === 'FAIL' && r.behind && !r.lost) { again.push([next, r]); keep(r); console.log(`slow ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.say}; it plays again at the end`); continue }
+    if (!deaf && r.status === 'FAIL' && r.behind && !r.lost && !r.final) { again.push([next, r]); keep(r); console.log(`slow ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.say}; it plays again at the end`); continue }
     results.push(r)
     if (deaf) { r.right = r.status !== 'PASS'; console.log(`${r.right ? 'ok  ' : 'BAD '} ${r.name} ${r.right ? 'notices' : 'passes'} without ${next[0].off.join(', ')}${r.right ? `: ${r.say}`.slice(0, 200) : ''}`) } else console.log(`${r.status} ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.status === 'WAIT' ? `waiting for ${r.feature}: ` : ''}${r.say}`)
   }

@@ -457,7 +457,14 @@ class Play {
     if (why || (this.hurt && /Health|HurtTime|run data get entity @[as]$|health/.test(r.text))) { this.skip(why ?? 'health of players who were hurt by the world, a block or hunger: the recording has no such ticks'); return }
     const bad = []
     if (r.who === 'rcon') this.check(bad, 'RCON', r.tell.filter(t => t[0] === 'rcon').map(t => plain(parse(t[1]))).join(''), answer)
-    const log = lines.map(l => l.replace(/^\[[^\]]*\] \[[^\]]*\]: /, ''))
+    // `ValidationWrapper.validateStandAlone` logs once why loot does not fit its command. The recorder keeps no log lines: that there is
+    // one when the command is refused for it, and none else, is compared here; the words are compared by mcload's tests.
+    const warned = l => /^\[[^\]]*\] \[[^\]]*WARN\]: Failed to validate /.test(l)
+    const refused = r.tell.some(t => t[1].includes('argument.resource.validation_failed'))
+    this.check(bad, 'warnings about loot', refused ? '1' : '0', String(lines.filter(warned).length))
+    let inside = false
+    const rest = lines.filter(l => { inside = warned(l) || (inside && !l.startsWith('[')); return !inside })
+    const log = rest.map(l => l.replace(/^\[[^\]]*\] \[[^\]]*\]: /, ''))
     const console = r.tell.filter(t => t[0] === 'server').map(t => plain(parse(t[1]))).join('\n').split('\n').filter(Boolean)
     this.check(bad, 'console', console.join('\n'), log.filter(l => l && !noise(l, r)).join('\n'))
     this.bots.forEach((b, n) => {

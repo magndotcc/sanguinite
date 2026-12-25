@@ -33,7 +33,7 @@ import net.minecraft.world.level.block.state.BlockState;
  */
 public final class Sim {
     static final int SET = 0, DESTROY = 1, SHAPE = 2, NEIGHBOR = 3, TICK = 4, RANDOM = 5, SURVIVE = 6, SIGNAL = 7, PRECIP = 8;
-    static final String[] OPS = {"set", "destroy", "shape", "neighbor", "tick", "random", "survive", "signal", "precip", "place", "use", "item", "attack", "break", "blast", "step", "fall", "inside", "shot", "pour", "call", "scene", "machine", "works"};
+    static final String[] OPS = {"set", "destroy", "shape", "neighbor", "tick", "random", "survive", "signal", "precip", "place", "use", "item", "attack", "break", "blast", "step", "fall", "inside", "shot", "pour", "call", "scene", "machine", "works", "loose"};
     static final int MAX_EVENTS = 6000;
     static final BlockPos C = new BlockPos(8, 64, 8);
     static final Direction[] DIRS = Direction.values();
@@ -374,7 +374,7 @@ public final class Sim {
             long t0 = System.nanoTime();
             Path to = Path.of(a[1], "sim-" + name + ".bin");
             try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(to), 1 << 20)) {
-                if (op != Works.WORKS) header(out);
+                if (op != Works.WORKS && op != Loose.LOOSE) header(out);
                 if (op == Extra.SCENE) {
                     Extra.scenes();
                     for (int i = 0; i < Extra.DONE.size(); i++) {
@@ -387,6 +387,12 @@ public final class Sim {
                     Machines.parts();
                     kept = Works.record(out, each, Long.getLong("salt", 0), err);
                     Files.write(Path.of(a[1], "sim-works.txt"), Works.NAMES);
+                }
+                if (op == Loose.LOOSE) {
+                    Machines.parts();
+                    Works.NAMES.clear();
+                    kept = Loose.record(out, each, Long.getLong("salt", 0), err);
+                    Files.write(Path.of(a[1], "sim-loose.txt"), Works.NAMES);
                 }
                 if (op == Machines.MACHINE) {
                     // Written one by one: they are long. PER_BLOCK times 25 random ones.

@@ -1,0 +1,33 @@
+# When things happen
+
+Most tests join at once, do their work and stop. Here the *when* is drawn: how long a server stands empty (0 to 90 s, also past
+`pause-when-empty-seconds`), who comes, leaves, is cut off or comes back in the middle of coming, teleports far away and between
+dimensions, `/forceload`, `/save-all`, `/save-off`, `/reload`, a stop at any moment and a restart, ticks sprinted up to an autosave,
+moments in which the whole server stands still; on one to eight busy processors, with drawn view distances, world types and settings.
+
+    tools/bot/when/run.sh [FOLDER] [--seeds 1-100] [--at-once 24] [--repeat 3] [--minutes 30] [--no-shrink]
+    tools/bot/when/run.sh [FOLDER] --plan FILE.json [--repeat 10]     # a plan again
+    tools/bot/when/run.sh [FOLDER] --check                            # can every condition fail?
+
+It runs on test-spot (`BMC_HOST=NAME` for another), never here. Several runs at once need `WHEN_SLOT=2` and so on.
+
+## What must always hold
+- Everybody who joins is in within 30 s and has the nine chunks around them; also after a teleport, a walk and a death.
+- The rest of their view comes, never standing still for 30 s.
+- Nobody loses the connection who didn't leave. Who left comes back to the same place.
+- No line of level ERROR, no crash.
+- Barrels, armor stands, items given to players and entries in a storage that the server confirmed are there later, exactly once: at
+  drawn moments, and all of them after one more start at the end. What had no answer before a stop may be there or not, but not twice.
+- An armor stand in a chunk that stays loaded is found every quarter of a second.
+- Every command has its answer within 60 s.
+- The server ends by itself within 120 s, with exit code 0.
+
+Time in which the tool itself holds the server still doesn't count. Who is cut off within 5 s of a walk isn't looked for at an exact place.
+
+## A failure
+The same seed gives the same plan. The first failure of each kind is played again (`--repeat` times), and then made smaller by itself: fewer starts,
+fewer events, ordinary settings, shorter waits, as long as the same fault still comes in one of the repeats. `failed/` (in
+`~/.cache/bmc-ws/when-out/SLOT/`) has plan, story, server log and crash reports of each, and `seed-N-small.json` is the smallest plan.
+
+The machine's load isn't drawn, so a rare fault may need more repeats. Never tested here: a server killed in the middle
+(`pkg/bmc/testing/killed*.mjs` do that), several worlds formats, and what players build with their hands.

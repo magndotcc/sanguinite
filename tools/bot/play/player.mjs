@@ -174,7 +174,7 @@ export class Player extends Bot {
 
   async join () {
     await this.login()
-    await until(() => this.at && this.block(this.feet()) !== undefined, 20000, () => `${this.name} joined, but the chunk they stand in never came`)
+    await until(() => this.at && this.block(this.feet()) !== undefined, this.patience ?? 20000, () => `${this.name} joined, but the chunk they stand in never came`)
     this.clock = Date.now()
     const beat = () => {
       if (this.closed) return

@@ -150,6 +150,7 @@ public final class Rig {
                         case "gifts" -> { level.gifts = n(kv[1]) != 0; level.env = null; }
                         case "bees" -> { level.bees = n(kv[1]) != 0; level.env = null; }
                         case "data" -> level.data = n(kv[1]) != 0;
+                        case "traits" -> level.traits = n(kv[1]) != 0;
                         case "dark" -> level.dark = n(kv[1]);
                         case "regen" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.NATURAL_HEALTH_REGENERATION, n(kv[1]) != 0, null);
                         case "keep" -> level.rules.set(net.minecraft.world.level.gamerules.GameRules.KEEP_INVENTORY, n(kv[1]) != 0, null);
@@ -313,6 +314,32 @@ public final class Rig {
         if (!level.entities.contains(e)) level.addFreshEntity(e);
     }
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void data(Entity e, int f, int to) {
+        var item = ((net.minecraft.network.syncher.SynchedEntityData.DataItem) ((Object[]) RigLevel.get(net.minecraft.network.syncher.SynchedEntityData.class, "itemsById", e.getEntityData()))[f]);
+        Object was = item.getValue();
+        Object now = was instanceof Byte ? (Object) (byte) to : was instanceof Integer ? (Object) to : was instanceof Boolean ? (Object) (to != 0) : was instanceof net.minecraft.core.Holder h ? registry(h).asHolderIdMap().byId(to) : null;
+        if (now == null) throw new IllegalArgumentException("field " + f + " of " + e + " cannot be " + to);
+        e.getEntityData().set(item.getAccessor(), now);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static net.minecraft.core.Registry<Object> registry(net.minecraft.core.Holder h) {
+        return (net.minecraft.core.Registry<Object>) level.registryAccess().lookupOrThrow((ResourceKey) ResourceKey.createRegistryKey(((ResourceKey<?>) h.unwrapKey().get()).registry()));
+    }
+
+    /** `BreedGoal.breed` without the walk to each other; foxes have their own. */
+    static void breed(net.minecraft.world.entity.animal.Animal a, net.minecraft.world.entity.animal.Animal b) throws Exception {
+        if (!(a instanceof net.minecraft.world.entity.animal.fox.Fox)) { a.spawnChildFromBreeding(level, b); return; }
+        var c = Class.forName("net.minecraft.world.entity.animal.fox.Fox$FoxBreedGoal").getDeclaredConstructors()[0];
+        c.setAccessible(true);
+        Object g = c.newInstance(a, 1.0);
+        RigLevel.put(net.minecraft.world.entity.ai.goal.BreedGoal.class, "partner", g, b);
+        var m = g.getClass().getDeclaredMethod("breed");
+        m.setAccessible(true);
+        m.invoke(g);
+    }
+
     static void player(String[] w) throws Exception {
         ServerPlayer p = new ServerPlayer(level.getServer(), level, new GameProfile(new UUID(1, made.size()), "p" + made.size()), ClientInformation.createDefault());
         p.connection = (ServerGamePacketListenerImpl) FakeLevel.allocate2(Net.class);
@@ -344,7 +371,7 @@ public final class Rig {
                 case "pos" -> { String[] p = v.split(","); e.setPos(num(p[0]), num(p[1]), num(p[2])); }
                 case "rot" -> { String[] p = v.split(","); e.setYRot((float) num(p[0])); e.setXRot((float) num(p[1])); }
                 case "baby" -> { if (e instanceof Mob m) m.setBaby(true); }
-                case "seed" -> ((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", e.getRandom())).set(n(v));
+                case "seed" -> ((java.util.concurrent.atomic.AtomicLong) RigLevel.get(LegacyRandomSource.class, "seed", e.getRandom())).set(Long.parseLong(v));
                 case "leash" -> ((net.minecraft.world.entity.Leashable) e).setLeashedTo(ent(v), false);
                 case "sleep" -> { String[] p = v.split(","); l.startSleeping(new BlockPos(n(p[0]), n(p[1]), n(p[2]))); }
                 case "wake" -> ((ServerPlayer) e).stopSleepInBed(false, false);
@@ -465,7 +492,11 @@ public final class Rig {
                 case "lock" -> { var lock = AgeableMob.class.getDeclaredMethod("setAgeLockedData"); lock.setAccessible(true); lock.invoke(e); }
                 case "ignite" -> ((net.minecraft.world.entity.monster.Creeper) e).ignite();
                 case "charge" -> { var f = net.minecraft.world.entity.monster.Creeper.class.getDeclaredField("DATA_IS_POWERED"); f.setAccessible(true); @SuppressWarnings("unchecked") var a = (net.minecraft.network.syncher.EntityDataAccessor<Boolean>) f.get(null); e.getEntityData().set(a, true); }
-                case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(null);
+                // With a player's number: in love because they fed it.
+                case "love" -> ((net.minecraft.world.entity.animal.Animal) e).setInLove(v.isEmpty() ? null : (ServerPlayer) ent(v));
+                // A synced value by its number: a byte, an integer, or an entry of a registry by its ID.
+                case "data" -> { String[] p = v.split(","); data(e, n(p[0]), n(p[1])); }
+                case "breed" -> breed((net.minecraft.world.entity.animal.Animal) e, (net.minecraft.world.entity.animal.Animal) ent(v));
                 case "awake" -> ((net.minecraft.world.entity.boss.wither.WitherBoss) e).makeInvulnerable();
                 case "boost" -> ((net.minecraft.world.entity.ItemSteerable) e).boost();
                 case "input" -> ((ServerPlayer) e).setLastClientInput(new net.minecraft.world.entity.player.Input((n(v) & 1) != 0, (n(v) & 2) != 0, false, false, false, false, false));
@@ -576,6 +607,18 @@ public final class Rig {
                     else if (x instanceof Boolean b) q.append(' ').append(i).append('=').append(b ? 1 : 0);
                     else if (x instanceof Long) q.append(' ').append(i).append('=').append(x);
                 }
+                out.println(q);
+            }
+            if (level.traits && l != null) {
+                // What the lines above leave out: base values, and values that are entries of a registry.
+                StringBuilder q = new StringBuilder("A ").append(e.getId());
+                for (var at : java.util.List.of(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH, net.minecraft.world.entity.ai.attributes.Attributes.JUMP_STRENGTH, net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED)) q.append(' ').append(l.getAttributes().hasAttribute(at) ? d(l.getAttributes().getBaseValue(at)) : "none");
+                q.append(' ').append(e instanceof AgeableMob m ? m.getAge() : 0);
+                q.append(' ').append(e instanceof Mob m && m.isPersistenceRequired() ? 1 : 0);
+                Entity by = e instanceof net.minecraft.world.entity.OwnableEntity o ? o.getOwner() : null;
+                q.append(' ').append(by == null ? 0 : by.getId());
+                Object[] items = (Object[]) RigLevel.get(net.minecraft.network.syncher.SynchedEntityData.class, "itemsById", e.getEntityData());
+                for (int i = 16; i < items.length; i++) if (((net.minecraft.network.syncher.SynchedEntityData.DataItem<?>) items[i]).getValue() instanceof net.minecraft.core.Holder<?> h) q.append(' ').append(i).append('=').append(registry(h).getId(h.value()));
                 out.println(q);
             }
             if (System.getenv("GOALS") != null && e instanceof Mob m) out.println("G " + e.getId() + running(m, "goalSelector") + " |" + running(m, "targetSelector") + " | target " + (m.getTarget() == null ? 0 : m.getTarget().getId()) + " seed " + Long.toHexString(seed(RigLevel.get(Entity.class, "random", e))) + (m.getBrain() == null ? "" : " " + m.getBrain().getRunningBehaviors()) + way(m));

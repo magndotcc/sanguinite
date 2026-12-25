@@ -45,7 +45,6 @@ A hook that keeps its default does nothing or gives a fixed value. About 30 of t
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Loot function `set_name`/`set_lore`: selectors and scores in the text are not resolved | `mcitem/scene.blood:263` | checklist agent (mctext, mcdata), in work | low |
 
 ## Serverbound play packets
 
@@ -100,7 +99,7 @@ Not applicable: chests of 1, 2, 4 and 5 rows, which no block of vanilla opens. E
 
 ## Entity types and how they appear
 
-Every type can be in the world and has its own behaviour.
+Every type can be in the world and has its own behaviour. Different on purpose: an entity stops at 2,000,000,000 blocks from the origin on each axis (`mcentity.move_to`), where vanilla lets a speed beyond measure carry it on until numbers of blocks wrap. Worlds end at 30 million.
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
@@ -144,15 +143,14 @@ All count, and they are saved.
 
 | # | What | Status | Owner |
 |---|---|---|---|
-| 5 | Selectors and scores in names given by loot tables | missing | checklist agent |
 | 8 | Text filtering | missing | network agent |
 | 9 | Four `debug/*` packets | missing | nobody |
 
 ## What nothing runs
 
-Marks at every function and branch of `pkg/bmc` (code of 24 Dec 13:27), counted over the whole suite, all live scripts, the playtest and the bots: **2910 of 3225 functions and 5423 of 7931 branches** were reached. Merges after 13:27 are not in these figures.
+Marks at every function and branch of `pkg/bmc` (code of 25 Dec 01:12), counted over the whole suite, all live scripts, the playtest and the bots: **3537 of 3606 functions and 7827 of 9485 branches** were reached. Merges after 01:12 are not in these figures. Of the 1686 places on the list, 213 can't be reached on a healthy server as far as reading shows; most of the others are guards for things that are always there, but that has not been shown for each.
 
-What was not reached, with file and line, is in `~/.cache/bmc-ws/cover/never-final.tsv`, by agent in `for/` beside it. `daily.sh` there counts again; `tool/mark.py` sets the marks and `tool/clang.pl` turns them into counters. It runs on the rented machines and needs others in `~/.cache/bmc-ws/hosts` once these are gone.
+What was not reached, with file and line, is in `~/.cache/bmc-ws/cover/never.tsv`, by agent in `for5/` beside it; `unreachable.md` says which were looked at. `daily.sh` there counts again; `tool/mark.py` sets the marks and `tool/clang.pl` turns them into counters. It runs on the rented machines and needs others in `~/.cache/bmc-ws/hosts` once these are gone.
 
 ## Not looked at
 
@@ -164,22 +162,20 @@ Limits after a fault and deliberate differences from vanilla: see `DIFFERENCES.m
 
 ## Calcite's checklist, entry by entry
 
-Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (24 Dec 20:30 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
+Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (24 Dec 22:13 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
 "Proven" means that a recorded answer of vanilla or a test of ours comes to this entry, not that every case of it was compared.
 Since the evening of 24 Dec an entry with a gap that the running game shows counts as partly missing although its parts are tested; found by the compiler's list of what
 the server never reaches (`blood lint --dead --entry bmc.main`) and by `tools/unused/hooks.py`, which lists what the game asks but the server leaves at its default.
 
 | Covered whole by recorded answers (blocks, items, recipes, loot tables) | Proven one by one | Code is there, nothing proves it | Missing or partly missing | Not applicable (the client's, or not in the game) |
 |---|---|---|---|---|
-| 6577 | 5252 | 41 | 7 | 960 |
+| 6577 | 5260 | 39 | 4 | 957 |
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | A sculk shrieker broken while it shrieks for the fourth time calls no warden | `bmc/tile_side.blood`: `spawn_warden` | mctile agent | low |
-| missing | Loot: `set_name` and `set_lore` with `entity` do not look up selectors, scores and data; what block loot asks of who broke the block (tags, scores, data, slots, effects, team) is never true. Only packs do either | `bmc/tile_loot.blood`, `bmc/conditions.blood` | checklist agent | low |
-| missing | A structure file put into the world's `generated` folder while the server runs is found only after `/reload` or a restart; vanilla finds it when it is first asked for | `bmc/templates.blood`: `TemplateStore.find` | mcslot agent | low |
+| partial | Loot tables of packs that ask about entities (tags, scores, data, slots, effects, team, texts with selectors): gifts of mobs with a brain (hero of the village, a piglin that barters) get no answers; while a command runs, numbers from command storage are those from before it, and texts with selectors stay as written | `bmc/loot_answers.blood`: `brief_loot`, `brief_kept` | checklist agent | low |
 
-There, but unproven: 40 sounds that no test names: each was looked up, and each is played by our code (by name, or out of data or names put together), or is made by the client; the placed feature `dark_oak_checked`.
+There, but unproven: 39 sounds that no test names: each was looked up, and each is played by our code (by name, or out of data or names put together), or is made by the client.
 
 ## Memory: what is left to save
 
@@ -236,7 +232,8 @@ Looked at and in order: villager trades, enchantments and their providers, loot,
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| missing | Dimensions a data pack adds (`data/<namespace>/dimension/*.json`): commands say "Unknown dimension"; the log names each one at the start. A dimension whose type is written out in its own file instead of named stops the start with a message (vanilla takes it) | `WorldPlan.stems` in `bmc/generators.blood` makes exactly three levels and wants a type's name | mcpack agent, working on it since 24 Dec 17:50 | medium: any pack with a world of its own |
+| partial | An enchantment's own crossbow loading sounds: a `mid` sound is never played, and a sound written out in place (`{sound_id: ..}`) isn't read. A mob's crossbow is silent when the sound isn't in the game's own list | `mcitem/effects.blood` (`crossbow_charging_sounds` keeps two names), `Game.crossbow_says` in `bmc/entity_gear.blood` | `mcitem`, `mcuse` | by reading, 25 Dec |
+| partial | Dimensions of data packs are levels of their own since 24 Dec 22:01, also with their type written out in the file since 24 Dec 22:24. Tried live in such a level: a day and a night, sleeping, maps, lodestone compasses, a raid, a dragon fight, weather, border, forced chunks, portals. Left: a type written out inside a world preset or in a world's saved settings stops the start with a message (vanilla loads it); more than 120 dimensions are refused (vanilla has no limit); not yet seen in the real client | `kind_in` in `bmc/generators.blood`; the 120 come from `mcbrain.place_with` | mcpack agent | low |
 | partial | A `clamped` number inside another `clamped` one, where the inner source lies wholly outside the inner limits and the outer limits move the value again: source 9, limits 2 to 4, inside limits 5 to 10 gives 4 instead of vanilla's 5 | `mcpack` hands entries on as vanilla rewrites them, which loses it; `read_clamped` in `mcgen/providers.blood` can't tell | `mcpack` | by reading, 24 Dec |
 | partial | A structure written out within a structure set (allowed, but it has no name): it takes its turn among the set's others and is never placed, as in vanilla. Vanilla also shapes the land around such a start and then fails to save that chunk; we leave the start out and save the chunk | `mcstruct/starts.blood` | nobody | low |
 | partial | A name repeated within one object of a JSON file or message: `mcpack`'s reader keeps the last one, Gson (which vanilla reads with) refuses the whole object. Where bmc reads an answer about a player's profile this only changes the wording of the kick | `parse_lenient_json`, `put_member` in `mcpack`; `is_map` in `bmc/session.blood` refers to it | nobody | low |

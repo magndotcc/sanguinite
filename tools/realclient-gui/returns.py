@@ -8,7 +8,7 @@ NETHER = "execute in minecraft:the_nether run"
 
 
 def own(f):
-    return f["id"] in t.players()
+    return f["id"] in t.mine()
 
 
 def die(name):
@@ -76,7 +76,7 @@ def aboard():
     t.con(f"ride {t.N} mount @e[type=oak_boat,limit=1]", 0.6)
     on = lambda who: t.ask_or_none(f"entity @s[{who}]", "as @e[type=oak_boat] on passengers")
     t.need("vehicle: the player sits in it", on(f"name={t.N}"))
-    me = lambda f: any(p in f["ids"] for p in t.players())
+    me = lambda f: any(p in f["ids"] for p in t.mine())
     bounce("vehicle", lambda mark: t.check("vehicle: the client is told that it sits in it", t.wait(mark, "riders", 8, me), t.since(mark, "riders")[-3:]))
     t.check("vehicle: the server has them aboard", on(f"name={t.N}"))
     t.check("vehicle: the pig too", on("type=pig"))
@@ -215,7 +215,7 @@ def held_over(kind, data, y=151):
     on = lambda: t.ask_or_none(f"entity @s[name={t.N}]", f"as @e[type={kind}] on passengers")
     if not t.check(f"{kind}: the player sits on it", on()):
         return
-    me = lambda f: any(p in f["ids"] for p in t.players())
+    me = lambda f: any(p in f["ids"] for p in t.mine())
     bounce(kind, lambda mark: t.check(f"{kind}: the client is told that it sits on it", t.wait(mark, "riders", 8, me), t.since(mark, "riders")[-3:]))
     t.check(f"{kind}: the server has the player on it", on())
     t.check(f"{kind}: there is one", count(kind) == 1, count(kind))
@@ -253,7 +253,12 @@ def ended():
     begin = t.poll()
     t.con(f"{journeys.IN_END} run tp {t.N} 100 50 0 90 0")
     t.need("End: the client goes there", t.wait(begin, "respawn", 8, lambda f: f["dim"].endswith("the_end")))
-    t.con(f"{journeys.IN_END} positioned 20 0 0 positioned over motion_blocking run tp {t.N} ~ ~1 ~ 90 -15", 1)
+    for _ in range(20):  # refused till the chunk there is loaded; from the platform the far crystals are out of sight
+        t.con(f"{journeys.IN_END} positioned 20 0 0 positioned over motion_blocking run tp {t.N} ~ ~1 ~ 90 -15", 0.7)
+        near = t.ask_or_none(f"entity @a[name={t.N},x=19,dx=2,y=0,dy=250,z=-1,dz=2]", IN_END)
+        if near:
+            break
+    t.need("End: the client is put near the middle", near, t.last("put"))
     t.need("End: the dragon is there", t.wait(begin, "add", 20, name="ender_dragon"))
     t.con(f"damage @e[type=ender_dragon,limit=1] 80 minecraft:player_attack by {t.N}", 0.5)
     hurt = lambda: float((re.search(r"([\d.]+)f", t.con("data get entity @e[type=ender_dragon,limit=1] Health", 0.1).rpartition("data:")[2]) or [0, 0])[1])
@@ -582,4 +587,172 @@ def bursting_dust():
             t.rc("stop", "client")
             time.sleep(1)
             t.join()
+    seldom.end()
+
+
+def crated():
+    """In a chest boat with things in it over a restart: the player still sits there, and its chest is whole."""
+    seldom.begin()
+    things = '{id:"minecraft:emerald",count:5,Slot:3b}'
+    held_over("oak_chest_boat", f"{{Items:[{things}]}}")
+    kept = seldom.told("oak_chest_boat", "Items")
+    t.check("oak_chest_boat: it keeps its things", "emerald" in kept and "5" in kept, kept)
+    mark = t.poll()
+    t.play("tap e; wait 0.8; shot ca-chest-boat")
+    t.check("oak_chest_boat: its rider's key opens it", t.wait(mark, "open", 2) and t.wait(mark, "box", 1, id=t.ITEM["emerald"], n=5), t.since(mark, "box")[:2])
+    t.play("tap esc; wait 0.4; tap shift 0.3; wait 0.5")
+    seldom.end()
+
+
+def hopping():
+    """A hopper minecart over a restart: it keeps its things and still takes in what falls on it."""
+    seldom.begin()
+    t.con('summon hopper_minecart 10.5 151 10.5 {Items:[{id:"minecraft:coal",count:9,Slot:0b}]}', 0.4)
+    t.bounce()
+    t.check("hopper cart: there is one", count("hopper_minecart") == 1, count("hopper_minecart"))
+    kept = seldom.told("hopper_minecart", "Items")
+    t.check("hopper cart: it keeps its things", "coal" in kept and "9" in kept, kept)
+    t.con('summon item 10.5 152 10.5 {Item:{id:"minecraft:emerald",count:2}}', 2)
+    kept = seldom.told("hopper_minecart", "Items")
+    t.check("hopper cart: it takes in what falls on it", "emerald" in kept, kept)
+    seldom.end()
+
+
+def afoot():
+    """A tame, saddled horse beside its owner over a restart: whole, and it lets them mount by a click."""
+    seldom.begin()
+    owner = explore.uuid_of_player()
+    t.con(f"summon horse 10.5 151 10.5 {{Tame:1b,Owner:[I; {owner}],PersistenceRequired:1b,NoAI:1b,Variant:3,Health:11f,{seldom.SADDLE}}}", 0.4)
+    asked = ("Tame", "Owner", "Variant", "Health", "equipment", "attributes")
+    before = {k: seldom.told("horse", k) for k in asked}
+    t.need("horse on foot: it is tame", before["Tame"] == "1b" and owner in before["Owner"], before)
+    t.bounce()
+    t.check("horse on foot: there is one", count("horse") == 1, count("horse"))
+    now = {k: seldom.told("horse", k) for k in asked}
+    t.check("horse on foot: just as it was", now == before, {k: (before[k], now[k]) for k in asked if now[k] != before[k]})
+    t.con("data merge entity @e[type=horse,limit=1] {NoAI:0b}", 0.05)
+    x, _, z = seldom.place("horse")
+    hands.face(x, 152.2, z, at=(x, z - 2.4))
+    mark = t.poll()
+    t.play("click right; wait 0.6; shot cb-horse-after")
+    t.check("horse on foot: a click mounts it", t.wait(mark, "riders", 2, lambda f: any(p in f["ids"] for p in t.mine())), t.since(mark, "riders"))
+    t.play("tap shift 0.3; wait 0.5")
+    seldom.end()
+
+
+def shouldered():
+    """A parrot on the shoulder over a restart: it still sits there, and is its owner's when it flies off."""
+    seldom.begin()
+    owner = explore.uuid_of_player()
+    on = lambda: "parrot" in t.con(f"data get entity {t.N} ShoulderEntityLeft", 0.1).partition("entity data:")[2]
+    t.tp(10.5, 151, 10.5, 0, 0)
+    t.con(f"summon parrot 11.5 151 11.5 {{Owner:[I; {owner}],Variant:1,Sitting:0b,PersistenceRequired:1b}}", 0.1)
+    for turn in range(16):  # it settles when its flight happens to touch its owner
+        for _ in range(8):
+            time.sleep(0.6)
+            if on():
+                break
+        if on():
+            break
+        t.tp(3.5 if turn % 2 == 0 else 17.5, 151, 10.5, 0, 0)
+    t.need("parrot: it settles on the shoulder", on(), "not within 80 s")
+    mark = t.bounce()
+    t.check("parrot: it is still on the shoulder", on(), t.con(f"data get entity {t.N} ShoulderEntityLeft", 0.1).strip()[-120:])
+    t.check("parrot: and nowhere else", count("parrot") == 0, count("parrot"))
+    t.play("tap f5; wait 0.5; shot cc-shoulder; tap f5; tap f5; wait 0.2")
+    mark = t.poll()
+    t.play("tap space; wait 1")
+    t.check("parrot: a jump makes it leave", t.wait(mark, "add", 3, name="parrot"), "it did not come")
+    t.check("parrot: it is one, and its owner's", count("parrot") == 1 and owner in seldom.told("parrot", "Owner"), (count("parrot"), seldom.told("parrot", "Owner")))
+    t.check("parrot: of the same colour", seldom.told("parrot", "Variant") == "1", seldom.told("parrot", "Variant"))
+    seldom.end()
+
+
+def spilled():
+    """`/kill` on a vehicle with a chest: what was in it lies there and can be picked up; the vehicle itself is not dropped."""
+    seldom.begin()
+    for kind in ("chest_minecart", "hopper_minecart", "oak_chest_boat"):
+        t.con("kill @e[type=item]", 0.05)
+        t.con(f"clear {t.N}", 0.1)
+        t.tp(3.5, 151, 3.5, -45, 10, settle=0.3)
+        t.con(f'summon {kind} 10.5 151 10.5 {{Items:[{{id:"minecraft:diamond",count:3,Slot:0b}},{{id:"minecraft:bread",count:2,Slot:4b}}]}}', 0.3)
+        t.need(f"{kind}: it is there with its things", "diamond" in seldom.told(kind, "Items"), seldom.told(kind, "Items"))
+        said = t.con(f"kill @e[type={kind}]", 0.6)
+        t.check(f"{kind}: it is gone", count(kind) == 0, said.strip()[-100:])
+        t.check(f"{kind}: its things lie there", count("item") == 2, f"{count('item')} items lie there")
+        t.play(f"shot cd-{kind}")
+        t.con(f"tp @e[type=item] {t.N}", 1)  # they jump off to all sides
+        for item, n in (("diamond", 3), ("bread", 2)):
+            t.check(f"{kind}: {item} can be picked up", *has(item, n))
+        t.check(f"{kind}: `/kill` drops no vehicle", t.have(kind) == 0, t.inventory())
+    seldom.end()
+
+
+def settled():
+    """What commands set for the whole server, over a restart, as a player sees it; and a tag that was taken away stays away."""
+    seldom.begin()
+    asks = (("gamerule random_tick_speed 717", "gamerule random_tick_speed", "717"), ("worldborder set 4873", "worldborder get", "4873"),
+            ("execute in minecraft:the_nether run worldborder set 321", "execute in minecraft:the_nether run worldborder get", "321"),
+            ("scoreboard players set Berta kept 41", "scoreboard players get Berta kept", "41"), ("bossbar set a:b value 43", "bossbar get a:b value", "43"),
+            ("data merge storage a:b {x:47}", "data get storage a:b x", "47"), ("team add reds", "team list", "reds"), ("forceload add 1600 1600", "forceload query 1600 1600", "is marked"))
+    for line in ("difficulty hard", 'scoreboard objectives add kept dummy "Kept"', "scoreboard objectives setdisplay sidebar kept", 'bossbar add a:b "Held"', f"bossbar set a:b players {t.N}", "bossbar set a:b max 50",
+                 "gamerule advance_time false", "gamerule advance_weather false", "time set 5000", "weather thunder 100000", f"tag {t.N} add one", f"tag {t.N} add two"):
+        t.con(line, 0.05)
+    answer = lambda line: t.con(line, 0.15).strip()[-160:]
+    for line, ask, says in asks:
+        t.con(line, 0.1)
+        t.need(f"settings: {ask}", says in answer(ask), answer(ask))
+    t.bounce()
+    t.con(f"tag {t.N} remove one", 0.1)
+    mark = t.bounce()
+    for _, ask, says in asks:
+        t.check(f"settings, after it: {ask}", says in answer(ask), answer(ask))
+    left = answer(f"tag {t.N} list")
+    t.check("settings: the tag taken away is gone, the other is there", "two" in left and "one" not in left.split("tags:")[-1], left)
+    t.check("settings: the client sees the border", (t.since(mark, "border") or [{}])[0].get("size") == 4873, t.since(mark, "border"))
+    t.check("settings: the client sees the bar", t.since(mark, "boss", op=0), "no bar was sent")
+    t.check("settings: the client sees the storm", t.since(mark, "game", event=1) or t.since(mark, "game", event=7), t.since(mark, "game")[-4:])
+    clock = t.con("time query day", 0.1).strip()[-80:]
+    t.check("settings: the time stands still", "5000" in clock, clock)
+    t.play("wait 1; shot ce-settings")
+    said = answer("difficulty")  # `/difficulty` changes the world alone: at each start vanilla takes the one of server.properties, here none, so easy
+    t.check("settings: the difficulty is the one of server.properties again", "Easy" in said, said)
+    for line in ("worldborder set 59999968", "execute in minecraft:the_nether run worldborder set 59999968", "scoreboard objectives remove kept", "bossbar remove a:b", "team remove reds", "forceload remove all",
+                 "gamerule random_tick_speed 3", "gamerule advance_time true", "gamerule advance_weather true", "weather clear", "time set noon", "difficulty normal"):
+        t.con(line, 0.05)
+    seldom.end()
+
+
+def rolled_leaving():
+    """Leaving while the credits roll: the effects of now are kept, not those of when the player came. In a world of its own."""
+    seldom.begin()
+    t.con(f"effect give {t.N} haste 600", 0.2)
+    t.rc("stop", "client")
+    time.sleep(1)
+    t.join()
+    t.con(f"effect clear {t.N}", 0.1)
+    t.con(f"effect give {t.N} speed 600 1", 0.1)
+    t.con(f"attribute {t.N} luck base set 5", 0.1)
+    t.con(f"{journeys.IN_END} run tp {t.N} 40.5 90 0.5 90 0", 4)
+    for line in ("fill 36 88 -4 44 88 5 obsidian", "fill 36 89 -4 44 93 5 air", "setblock 38 89 0 end_portal"):
+        t.con(f"{journeys.IN_END} run {line}", 0.05)
+    mark = t.poll()
+    t.con(f"{journeys.IN_END} run tp {t.N} 38.5 89.1 0.5 90 0")
+    t.need("leaving in the credits: they come", t.wait(mark, "game", 5, event=4))
+    t.play("wait 1")
+    t.rc("stop", "client")
+    time.sleep(1)
+    mark = t.poll()
+    t.rc("client", port=t.VIA)
+    t.need("leaving in the credits: joining again", t.wait(mark, "join", 70), "no join")
+    time.sleep(5)
+    left = t.con(f"data get entity {t.N} active_effects", 0.1).partition("entity data:")[2]
+    t.check("leaving in the credits: the effect of now is kept", "minecraft:speed" in left, left.strip()[:160])
+    t.check("leaving in the credits: the old one does not come back", "minecraft:haste" not in left, left.strip()[:160])
+    luck = t.con(f"attribute {t.N} luck base get", 0.1).strip()[-80:]
+    t.check("leaving in the credits: the attribute is kept", "5.0" in luck, luck)
+    mark = t.poll()
+    t.play("shot cf-after-credits")
+    journeys.back()
+    t.con(f"attribute {t.N} luck base set 0", 0.05)
     seldom.end()

@@ -340,6 +340,22 @@ const tests = {
     p = await enter(u, 'Pam'); assert.equal(await u.has('Pam', 'diamond'), 7); await p.leave(); assert.equal((await u.stop()).code, 0)
   },
 
+  /** The files of the points of interest can't be read: the world works by its blocks, and what is in the files is left as it is. Vanilla (PoiManager over SimpleRegionStorage) writes over it. */
+  async points_unreadable () {
+    const s = await field('points')
+    await s.all([['setblock 4 -60 4 bell', /Changed/]]); assert.match(await s.say('execute positioned 4 -60 4 run locate poi minecraft:meeting'), /meeting/); await s.end()
+    const dir = fs.globSync(path.join(s.dir, 'world/**/poi')).find(d => fs.readdirSync(d).some(f => f.endsWith('.mca'))); assert.ok(dir)
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.mca')).map(f => path.join(dir, f)), before = files.map(f => fs.readFileSync(f)); assert.ok(before.some(b => b.length > 0))
+    for (const f of files) fs.chmodSync(f, 0)
+    const t = await open('seldom-points', undefined, true); await until_(async () => yes(await t.say('execute if block 4 -60 4 bell')), 5000, 'the chunk')
+    await until_(async () => /\[4, -60, 4\]|4, .*, 4/.test(await t.say('execute positioned 4 -60 4 run locate poi minecraft:meeting')), 4000, 'the bell by its block')
+    // The disk is well again: only that they weren't read keeps them from being written now.
+    for (const f of files) fs.chmodSync(f, 0o644)
+    assert.match(await t.say('setblock 6 -60 4 bell'), /Changed/); await t.say('save-all flush'); assert.equal((await t.stop()).code, 0)
+    files.forEach((f, i) => assert.ok(fs.readFileSync(f).equals(before[i]), path.basename(f) + ' was written'))
+    const u = await open('seldom-points', undefined, true); await until_(async () => /\[4, -60, 4\]|4, .*, 4/.test(await u.say('execute positioned 4 -60 4 run locate poi minecraft:meeting')), 4000, 'the bell'); assert.equal((await u.stop()).code, 0)
+  },
+
   /** A chest and a cart with a treasure map in their table open once a worker has found where it leads; in the Nether nothing is found and vanilla's table drops the map (ExplorationMapFunction, chests/shipwreck_map). */
   async maps_in_containers () {
     const s = await open('seldom-boxes', undefined, false, { 'level-type': 'minecraft:normal', 'level-seed': '42', gamemode: 'creative' })

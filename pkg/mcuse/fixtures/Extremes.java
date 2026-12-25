@@ -99,6 +99,40 @@ final class Extremes {
         }
     }
 
+    /** Enchantments on what is shot or thrown, and on the weapon as well. */
+    static void loaded() {
+        for (String e : new String[] {"flame:1", "power:5,punch:2,piercing:3", "flame:1,channeling:1"}) for (GameType mode : new GameType[] {GameType.SURVIVAL, GameType.CREATIVE}) {
+            for (String weapon : new String[] {"bow", "bow[enchantments={flame:1}]", "bow[enchantments={power:3}]", "crossbow", "crossbow[enchantments={multishot:1}]", "crossbow[enchantments={flame:1}]"})
+                for (String ammo : new String[] {"arrow", "spectral_arrow", "tipped_arrow", "firework_rocket"}) {
+                    if (ammo.startsWith("fire") && weapon.startsWith("bow")) continue;
+                    ServerPlayer p = one("load " + weapon + "/" + ammo + "/" + e + "/" + mode.getName(), mode, InteractionHand.MAIN_HAND, weapon);
+                    Play.give(p, 40, "minecraft:" + ammo + "[enchantments={" + e + "}]*5");
+                    round(p, InteractionHand.MAIN_HAND, 26);
+                }
+            for (String item : new String[] {"egg", "snowball", "ender_pearl", "experience_bottle", "wind_charge", "splash_potion[potion_contents={potion:poison},", "lingering_potion[potion_contents={potion:healing},", "trident", "fishing_rod"}) {
+                ServerPlayer p = one("throw " + item.replaceAll("\\[.*", "") + "/" + e + "/" + mode.getName(), mode, InteractionHand.MAIN_HAND, item + (item.endsWith(",") ? "" : "[") + "enchantments={" + e + "}]");
+                round(p, InteractionHand.MAIN_HAND, 12);
+            }
+            ServerPlayer p = one("set rocket/" + e + "/" + mode.getName(), mode, InteractionHand.MAIN_HAND, "firework_rocket[enchantments={" + e + "}]*3");
+            Play.settle(p);
+            Play.useOn(p, InteractionHand.MAIN_HAND, 1, 63, 2, net.minecraft.core.Direction.UP, 0.4, 1.0, 0.6);
+            Play.hold(p, 3);
+        }
+    }
+
+    /** Blows at what hangs on a block or lies there, where the player may and where they may not. */
+    static void hitdecor() {
+        for (String kind : new String[] {"item_frame", "painting", "leash_knot", "cushion"}) for (GameType mode : GameType.values()) for (String item : new String[] {"stick", "diamond_sword", "iron_axe", "mace"})
+            for (String where : new String[] {"", "0,64,2", "1,64,2"}) {
+                ServerPlayer p = one("hit " + kind + "/" + item + "/" + mode.getName() + "/" + where, mode, InteractionHand.MAIN_HAND, item);
+                var e = Play.spawn("minecraft:" + kind, 0.9, 64.0, 2.0);
+                if (!where.isEmpty()) Play.world("shielded=" + where);
+                Play.settle(p);
+                Play.attack(p, e);
+                Play.hold(p, 1);
+            }
+    }
+
     static void warded() {
         String[] kept = {LOW, "-1.0f", "0.0f", "1.0f", HUGE};
         for (String base : kept) for (String factor : kept) for (String what : new String[] {

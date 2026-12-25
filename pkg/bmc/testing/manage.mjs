@@ -165,11 +165,12 @@ const tests = {
   async settings_and_rules () {
     const s = await open('manage-settings'), m = await new Manager(s.at).open()
     const b = await join(s.port, 'Rita'); assert.equal(b.state, 'play', reason(b))
-    for (const [name, value, key, text] of [['max_players', 7, 'max-players', '7'], ['motd', 'New words', 'motd', 'New words'], ['view_distance', 4, 'view-distance', '4'], ['simulation_distance', 3, 'simulation-distance', '3'],
+    const changed = [['max_players', 7, 'max-players', '7'], ['motd', 'New words', 'motd', 'New words'], ['view_distance', 4, 'view-distance', '4'], ['simulation_distance', 3, 'simulation-distance', '3'],
       ['difficulty', 'hard', 'difficulty', 'hard'], ['allow_flight', true, 'allow-flight', 'true'], ['spawn_protection_radius', 2, 'spawn-protection', '2'], ['player_idle_timeout', 5, 'player-idle-timeout', '5'],
       ['pause_when_empty_seconds', 30, 'pause-when-empty-seconds', '30'], ['entity_broadcast_range', 50, 'entity-broadcast-range-percentage', '50'], ['use_allowlist', false, 'white-list', 'false'],
       ['enforce_allowlist', true, 'enforce-whitelist', 'true'], ['status_heartbeat_interval', 7, 'status-heartbeat-interval', '7'], ['operator_user_permission_level', 3, 'op-permission-level', '3'],
-      ['hide_online_players', true, 'hide-online-players', 'true'], ['accept_transfers', true, 'accepts-transfers', 'true']]) {
+      ['hide_online_players', true, 'hide-online-players', 'true'], ['accept_transfers', true, 'accepts-transfers', 'true']]
+    for (const [name, value, key, text] of changed) {
       const param = await m.ask(`serversettings/${name}/set`, [value])
       assert.deepEqual(param, value, name); assert.deepEqual(await m.ask(`serversettings/${name}`), value, name)
       await until_(() => setting(s, key) === text, 3000, `${key}=${text} in server.properties`)
@@ -185,7 +186,9 @@ const tests = {
     b.close(); assert.equal((await s.stop()).code, 0)
     // They are still so the next time.
     await s.start({ keep: true }); const again = await new Manager(s.at).open()
-    assert.equal(await again.ask('serversettings/max_players'), 7); assert.equal(await again.ask('serversettings/motd'), 'New words')
+    for (const [name, value] of [...changed, ['game_mode', 'creative'], ['force_game_mode', true], ['status_replies', false]]) assert.deepEqual(await again.ask(`serversettings/${name}`), value, `${name} after a restart`)
+    const rules = await again.ask('gamerules')
+    for (const [key, value] of [['keep_inventory', true], ['random_tick_speed', 9]]) assert.equal(rules.find(r => r.key === `minecraft:${key}`).value, value, `${key} after a restart`)
     assert.equal((await s.stop()).code, 0)
   },
 

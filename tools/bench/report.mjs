@@ -4,7 +4,7 @@
 import fs from 'fs'
 
 const rows = process.argv[2].split(',').flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)))
-const machine = rows.find(r => r.what === 'machine'); const servers = rows.filter(r => r.what === 'server')
+const machine = rows.find(r => r.what === 'machine'); const servers = [...new Map(rows.filter(r => r.what === 'server').map(r => [r.name, r])).values()]
 const names = [...new Set(servers.map(s => s.name))]; const US = 'bmc'
 const median = v => { const s = [...v].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2 }
 const digits = x => x === 0 ? '0' : Math.abs(x) >= 100 ? Math.round(x).toLocaleString('en-US') : Math.abs(x) >= 10 ? x.toFixed(1) : x.toFixed(2)
@@ -36,6 +36,11 @@ for (const kind of new Set(rows.filter(r => r.what === 'tiles' && r.kind).map(r 
   const is = r => r.what === 'tiles' && r.kind === kind; const g = 'Block entities near one player: 2,000 hoppers in chains, 500 furnaces, 200 spawners, 300 hives'
   measures.push([g, `Tick with ${kind}, ms`, '', is, r => r.tickMs], [g, `Tick with ${kind}, 99th percentile, ms`, '', is, r => r.tickP99], [g, `CPU of all threads per tick with ${kind}, ms`, '', is, r => r.cpuMsPerTick])
 }
+const herd = r => r.what === 'herd'
+measures.push(
+  ['1,000 cows around one player', 'Tick by its own report, ms', 'less', herd, r => r.tickMs], ['1,000 cows around one player', 'Tick by its own report, 99th percentile, ms', 'less', herd, r => r.tickP99],
+  ['1,000 cows around one player', 'CPU of all threads per tick, ms', 'less', herd, r => r.cpuMsPerTick], ['1,000 cows around one player', 'Memory (PSS), MB', 'less', herd, r => r.memory.pss])
+const same = rows.every(r => r.what !== 'load' || r.broke || r.tickFrom === 'its own')
 const loads = [...new Map(rows.filter(r => r.what === 'load' && !r.broke).map(r => [`${r.bots} ${r.mode}`, r])).values()].sort((a, b) => a.bots - b.bots || b.mode.localeCompare(a.mode))
 for (const { bots, mode } of loads) {
   const g = `${bots} bot${bots > 1 ? 's' : ''} ${mode === 'spread' ? 'walking away from each other' : 'walking in one crowd'}`
@@ -45,20 +50,37 @@ for (const { bots, mode } of loads) {
   measures.push(
     [g, 'CPU, % of one processor', 'less', is, r => r.cpuPercent],
     [g, 'CPU of all threads per tick, ms', 'less', keeps, r => r.cpuMsPerTick],
-    [g, 'Tick, ms (not the same measure, see below)', '', is, r => r.tickMs],
-    [g, 'Tick, 99th percentile, ms (same)', '', is, r => r.tickP99],
+    // Only when every server timed its own ticks can one of them be called better.
+    [g, same ? 'Tick by its own report, ms' : 'Tick, ms (not the same measure, see below)', same ? 'less' : '', is, r => r.tickMs],
+    [g, same ? 'Tick by its own report, 99th percentile, ms' : 'Tick, 99th percentile, ms (same)', same ? 'less' : '', is, r => r.tickP99],
     [g, 'Ticks per second', 'tps', is, r => r.tps],
     [g, 'Memory (PSS), MB', 'less', is, r => r.memory.pss],
     [g, 'KB per second per bot, of servers that keep up', 'less', keeps, r => r.kbPerBotSecond],
     [g, 'Packets per second per bot, of servers that keep up', '', keeps, r => r.framesPerBotSecond],
+    [g, 'Entities but players at the end', '', is, r => r.mobs],
     [g, 'Bots thrown out', 'less', is, r => r.failed])
+}
+
+// What holds for the numbers of a table, written above it: a number without its conditions says nothing.
+const spawning = machine.options.mobs === 'on' ? 'natural spawning on (peaceful: animals only)' : 'natural spawning off'
+const FLAT = `flat world without structures, view and simulation distance 10, ${spawning}`
+function conditions (g) {
+  if (g === 'Size and start') return `Until a status ping is answered, in a new folder and again in the same one; ${FLAT}. Pumpkin gets its flat world ready-made. bmc answers before its world is loaded, so this is not how soon players can join.`
+  if (g === 'Nobody online') return `15 s, beginning 10 s after the start; ${FLAT}.`
+  if (g === '200 bots join at once') return `200 connections in the same moment, 3 s after the start, into a new world; ${FLAT}.`
+  if (g === 'One chunk of the flat world on the wire') return `Median of the chunks around the spawn point; compression from 256 bytes; ${FLAT}.`
+  if (g.startsWith('Generating')) return `New normal world with structures, seed 114862964781274189, view distance 32, simulation distance 10, one bot that stands still, ${spawning}.`
+  if (g.startsWith('1,000 cows')) return `Summoned two blocks apart, the bot stands among them; flat world without structures, view and simulation distance 10, natural spawning off.`
+  if (g.startsWith('Block entities')) return `One bot that stands still; ${FLAT}.`
+  const r = rows.find(r => r.what === 'load' && !r.broke && g.startsWith(`${r.bots} bot`) && g.includes('crowd') === (r.mode === 'crowd'))
+  return `${Math.round(r.seconds)} s, beginning 3 s after the last bot has its chunks; ${FLAT}.`
 }
 
 const lost = []; const won = []; let group; const body = []
 for (const [g, label, better, is, value] of measures) {
   const of = Object.fromEntries(names.map(n => [n, rows.filter(r => r.name === n && !r.broke && !r.skipped && is(r)).map(value).filter(x => x !== null && x !== undefined && Number.isFinite(x))]))
   if (!names.some(n => of[n].length)) continue
-  if (g !== group) { body.push('', `### ${g}`, '', `| | ${names.join(' | ')} |`, `|---|${names.map(() => '---:|').join('')}`); group = g }
+  if (g !== group) { body.push('', `### ${g}`, '', conditions(g), '', `| | ${names.join(' | ')} |`, `|---|${names.map(() => '---:|').join('')}`); group = g }
   const show = v => !v.length ? '–' : v.length === 1 || Math.min(...v) === Math.max(...v) ? digits(median(v)) : `${digits(median(v))} (${digits(Math.min(...v))}–${digits(Math.max(...v))})`
   body.push(`| ${label} | ${names.map(n => show(of[n])).join(' | ')} |`)
   if (!better || !of[US]?.length) continue
@@ -82,7 +104,7 @@ const limits = loads.map(({ bots, mode }) => { const v = rows.filter(r => load(b
 const stolen = rows.map(r => r.stolenPercent).filter(x => x !== undefined)
 const broke = rows.filter(r => r.broke || r.unfinished || r.failed)
 const text = [
-  `Measured ${machine.time.slice(0, 16).replace('T', ' ')} UTC on ${machine.cpu}, server on 4 processors, ${Math.round(machine.memoryMb / 1024)} GB, Linux ${machine.kernel}; ${machine.options.runs} runs each, ${rows.filter(r => r.what === 'machine').at(-1).options.seconds} s per load.`,
+  `All: offline mode, peaceful, compression from 256 bytes, 1,000 places, processors 0 to 3 for the server and 4 to 7 for the bots, ${spawning}. Measured ${machine.time.slice(0, 16).replace('T', ' ')} UTC on ${machine.cpu}, server on 4 processors, ${Math.round(machine.memoryMb / 1024)} GB, Linux ${machine.kernel}; ${Math.max(...rows.map(r => r.run ?? 1))} runs each, ${rows.filter(r => r.what === 'machine').at(-1).options.seconds} s per load.`,
   '', '| Server | Version | Files, MB |', '|---|---|---|',
   ...servers.map(s => `| ${s.name} | ${s.version} (says ${s.says?.name}, protocol ${s.says?.protocol}) | ${s.files.map(([f, b]) => `${f} ${digits(b / MB)}`).join(', ')} |`),
   '', '### Where bmc is behind', '',

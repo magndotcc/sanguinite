@@ -14,7 +14,7 @@ import bisect, functools, json, math, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import battle, explore, extras, f3read, handmade, hands, journeys, looks, novel, quest, realms, returns, seldom, wild
+import battle, dims, explore, extras, f3read, handmade, hands, journeys, kept, looks, novel, quest, realms, returns, seldom, wild
 
 D = os.path.abspath(sys.argv[1])
 RUN, N = f"{D}/run", "BmcTester"
@@ -912,8 +912,10 @@ MORE += [extras.pack, extras.siege, extras.trap, extras.ink, extras.door, extras
 MORE += [novel.sparks, novel.eyes, novel.rods, novel.books, novel.picks, novel.carried, novel.seek, novel.creaking, novel.shriek, novel.counts]
 MORE += [handmade.signs, handmade.jigsaw, handmade.golems, handmade.earned, handmade.bred, handmade.refused, handmade.bundle, handmade.vehicles]
 MORE += [quest.journey, quest.chosen, quest.carved, quest.shown, quest.named, quest.strangers, looks.bottles, looks.clouds, looks.tipped, looks.rockets, seldom.arrives, seldom.allay, seldom.offended, seldom.jockeys, seldom.riding, seldom.pace, seldom.strides, seldom.homecoming, seldom.haggling, seldom.newborn, seldom.homemade, returns.boosted, returns.aboard, returns.below, returns.turning, returns.mounted, returns.ended, returns.benches, returns.pets, returns.pets_restart, returns.pets_later, returns.aloft, returns.rolled_burning, returns.rolled_flying, returns.abed, returns.bursting_dust]
+MORE += [returns.crated, returns.hopping, returns.afoot, returns.shouldered, returns.spilled, returns.settled, returns.rolled_leaving, dims.dims, dims.dims_gates, dims.dims_kept, dims.dims_shared]
+MORE += [kept.rebuilt, kept.reload_below, kept.grudges, kept.pets_nether, kept.pets_dead, kept.crossing, kept.reborn]
 SCENES = {s.__name__: s for s in TOUR + MORE}
-returns.t = quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
+kept.t = dims.t = returns.t = quest.t = seldom.t = looks.t = handmade.t = novel.t = extras.t = explore.t = wild.t = battle.t = hands.t = realms.t = journeys.t = sys.modules[__name__]
 
 
 def ending():

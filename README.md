@@ -13,6 +13,10 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 > animals, trade with villagers, sleep, die and respawn, visit the Nether and the End, and find it all again after a restart.
 > Some things are still missing or wrong, see below, and faults that stop the server turn up now and then.
 >
+> **Danger for old worlds:** if `level-name` in `server.properties` (or `--world`) ends with a slash, as in `level-name=world/`,
+> the server **deletes a world saved before 26.3 while it upgrades it**. Write the name without a slash at the end, and without
+> `.` or `..` as its last part. Every version up to now has this fault; the repair is written and comes with the next one.
+>
 > **Back up an existing world before you open it here.** Test worlds of 1.12.2, 1.15 and 1.21.4 kept everything, also
 > after the server was killed, but no world that somebody really played on has been tried yet.
 >

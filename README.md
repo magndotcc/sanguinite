@@ -51,8 +51,8 @@ The goal is everything vanilla does, in a server that is smaller and faster than
 
 Measured on 25 December 2026, 16:11 to 16:31 UTC, on two rented machines of one kind (4 processors for the server, 4 for the test
 clients); the servers of one row always on the same machine, by turns. Sanguinite: the build of 15:20 UTC with full link-time
-optimisation. The published version has one more change, to the order of commands after `/locate`, and was measured only with 200 players
-joining. Pumpkin: nightly of 24 December (a8c53eb); Calcite: nightly of 24 December (0eab04c). Offline mode, peaceful, natural
+optimisation. The published version is a little newer (the order of commands after `/locate`, small repairs) and was measured only with 200
+players joining. Pumpkin: nightly of 24 December (a8c53eb); Calcite: nightly of 24 December (0eab04c). Offline mode, peaceful, natural
 spawning off, flat world and view distance 10 unless stated. Medians of three runs, or of fewer where the row says so.
 
 | | Sanguinite | Pumpkin | Calcite |

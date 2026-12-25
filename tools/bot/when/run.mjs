@@ -28,7 +28,7 @@ const play = (plan, keep, spoil) => slot(async n => {
   const at = path.join(dir, `s${n}`), file = path.join(dir, `s${n}.json`), out = path.join(dir, `s${n}.out.json`)
   fs.writeFileSync(file, JSON.stringify(plan)); fs.rmSync(out, { force: true })
   const all = os.cpus().length, first = Math.floor(Math.random() * all), cpus = Array.from({ length: Math.min(plan.cpus, all) }, (_, i) => (first + i) % all)
-  const c = spawn(process.execPath, [path.join(HERE, 'play.mjs'), file, '--bin', arg('bin'), '--data', arg('data'), '--dir', at, '--port', String(firstPort + n * 2), '--cpus', cpus.join(','), ...(spoil ? ['--spoil', spoil] : [])], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const c = spawn(process.execPath, [path.join(HERE, 'play.mjs'), file, '--bin', arg('bin'), '--data', arg('data'), '--dir', at, '--port', String(firstPort + n * 2), '--cpus', cpus.join(','), ...(spoil ? ['--spoil', spoil] : []), ...(has('keep-worlds') ? ['--keep-worlds'] : [])], { stdio: ['ignore', 'ignore', 'pipe'] })
   let err = ''; c.stderr.on('data', d => { err += d })
   const late = setTimeout(() => c.kill('SIGKILL'), lasts(plan) + 900000)
   await new Promise(resolve => c.on('exit', resolve)); clearTimeout(late)
@@ -46,6 +46,7 @@ function save (name, plan, r, at) {
   fs.writeFileSync(path.join(to, 'plan.json'), JSON.stringify(plan))
   fs.writeFileSync(path.join(to, 'story.txt'), `${say(plan)}\n\n${r.faults.map(f => `${f.kind}: ${f.text}`).join('\n')}\n\n${r.story.join('\n')}\n`)
   try { fs.copyFileSync(path.join(at, 'whole.log'), path.join(to, 'server.log')) } catch {}
+  if (has('keep-worlds')) for (const f of fs.readdirSync(at)) if (f.startsWith('world')) fs.cpSync(path.join(at, f), path.join(to, f), { recursive: true })
   try { for (const f of fs.readdirSync(path.join(at, 'crash-reports'))) fs.copyFileSync(path.join(at, 'crash-reports', f), path.join(to, f)) } catch {}
 }
 
@@ -99,10 +100,13 @@ if (has('check')) {
   process.exit(told.every(t => t.ok) ? 0 : 1)
 }
 if (arg('plan')) {
-  const plan = JSON.parse(fs.readFileSync(arg('plan'), 'utf8'))
-  const all = await Promise.all(Array.from({ length: repeat }, (_, i) => play(plan, `again-${i}`)))
-  for (const r of all) for (const k of new Set(r.faults.map(kindOf))) known.set(k, [...(known.get(k) ?? []), 'x'])
-  console.log(`${say(plan)}\n${all.filter(r => r.faults.length).length} of ${repeat} fail`)
+  // One plan, or a list of them to compare.
+  const given = [JSON.parse(fs.readFileSync(arg('plan'), 'utf8'))].flat()
+  await Promise.all(given.map(async (plan, k) => {
+    const all = await Promise.all(Array.from({ length: repeat }, (_, i) => play(plan, `again-${plan.name ?? k}-${i}`))), bad = all.filter(r => r.faults.length)
+    for (const r of bad) for (const f of new Set(r.faults.map(kindOf))) known.set(f, [...(known.get(f) ?? []), plan.name ?? String(k)])
+    console.log(`${given.length > 1 ? '' : say(plan) + '\n'}${plan.name ?? 'the plan'}: ${bad.length} of ${repeat} fail${bad.length ? `: ${bad[0].faults[0].text.slice(0, 200)}` : ''}`)
+  }))
 } else {
   const [a, b] = arg('seeds', '1-100').split('-').map(Number)
   let next = a

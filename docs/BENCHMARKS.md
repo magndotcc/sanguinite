@@ -256,7 +256,26 @@ in between. All three servers now report their own tick time, so it counts as wo
 
 1. **Ticks with many players who walk away from each other.** 500 players: 31.8 ms against Calcite's 18.4; 200: 7.7 against 5.2.
    The processor time of all threads is about the same (46 and 43 ms a tick with 500), less with 200 (12.7 and 15.4). In the
-   morning of the same day bmc needed 12.0 ms with 500 (one run, further down), so much of it is new. Its cause was not known when this was written.
+   morning of the same day bmc needed 12.0 ms with 500 (one run, further down), so much of it is new. The cause was the locator bar: the same
+   program without it needed 15.7 ms with 500 and 5.2 with 200. **Made cheaper on 25 Dec**, with the same packets in the same order; old and new
+   program by turns on one machine, three runs each, median (all runs), no player lost:
+
+   | Players apart | Tick before | Tick now | Slowest 1% before | Slowest 1% now | Processor time a tick before | now |
+   |---|---|---|---|---|---|---|
+   | 500 | 34.3 ms (33.9 to 37.1) | 18.0 ms (17.8 to 23.2) | 78.7 ms | 39.3 ms | 45.8 ms | 30.2 ms |
+   | 200 | 9.4 ms (8.4 to 10.1) | 6.7 ms (6.0 to 6.7) | 25.7 ms | 12.6 ms | 14.8 ms | 12.3 ms |
+
+   **A small second step the same day**, for those who cross two block edges in one tick, measured with Calcite by turns, four runs each, no player
+   lost. Machine and hour differ from the table above, so compare only within this one. The program with the second step also has other changes
+   of about an hour and a half, and most of the difference is theirs: the bar's share of all processor time went from 15.9% to 13.5% only:
+
+   | Players apart | First step | Second step | Calcite |
+   |---|---|---|---|
+   | 500, tick | 15.0 ms (13.7 to 16.0) | 12.4 ms (11.6 to 14.5) | 19.1 ms (17.0 to 21.2) |
+   | 500, slowest 1% | 27.5 ms | 19.6 ms | 36.9 ms |
+   | 200, tick | 4.8 ms (4.1 to 5.0) | 4.5 ms (3.8 to 5.0) | 5.0 ms (3.9 to 6.6) |
+
+   With 200 the three are too close to tell apart. The tables above still show the program from before both.
 2. **Memory with few players on the move.** One walking player: 133 MB, Calcite 98, Pumpkin 129.
 3. **200 players who join at once** have all their chunks after 1.4 s, with Calcite after 1.2 s. They are in the world sooner, though.
 4. **Terrain** costs 14% more processor time per chunk than Calcite's, with overlapping runs, and 10% more bytes.
@@ -355,6 +374,21 @@ Middle of three runs, one run each for 50 and 500; Calcite's column is from tabl
   10.7 ms with the old list, 9.5 and 10.0 with the new one; tick thread 10.25 and 10.5 against 9.58 and 9.75 (7 % less). Start: 132 and 130 ms
   with a new world, 126 and 127 with a kept one. New terrain at view distance 32: 583 and 569 chunks a second, 5.99 and 6.10 ms of processor
   time each (means of three runs that overlap, so perhaps chance: both lists hold `mcgen`, `mcfeat` and `mcchunk` whole). The program grows from 19,805,712 to 20,734,336 bytes.
+- **A changed chunk goes out once** (25 Dec). A chunk whose light, blocks or biomes changed after its packet was made ahead used to go out as it was, with
+  corrections right behind it. Now the packet is made anew, once for everybody in that tick. Light updates per player while 20 join on normal
+  land (`test-spot`): 337 before, 161 after, 3.4 to 0.5 MB unpacked; of those, about 190 came together with their chunk before and 20 do now. Flying: 607 and
+  533, where nearly all come later. About half of all change nothing, which vanilla's rule makes too: it names every section
+  around a block whose light is written. On flat land there are none. What a join costs did not change measurably (200 bots, `test-1`, full link-time
+  optimisation, by turns, three runs each; the older build is of 24 Dec 20:26, so other changes are in it too): 4.75, 5.2 and 5.7 ms of processor time before,
+  5.15, 5.2 and 6.1 after; with chunks made before 2.55, 2.85 and 2.75, and 2.7, 2.85 and 2.95. The host took up to 5% for others in the last run.
+- **A walking mob's move** (25 Dec, `tools/pkgtest mcphys bench`, `test-3`, medians of two rounds): 325 and 333 ns before, 314 and 313 with a leaner walk
+  over the blocks around, 195 and 194 where the world can say that no fence, wall or moving piston is near (`BlockAccess.may_have_large`; the server keeps
+  one bit per section for it). On the server that is little: 200 walking bots with mobs, the same source with and without the bits, full link-time optimisation, by
+  turns on `test-1`, three runs each: tick thread 9.0, 9.4 and 10.1 ms with them, 9.7, 9.65 and 10.1 without. The runs overlap, and the host took 1 to 6 %
+  for others, so 3 % is a guess and no proof.
+- **A blast beside a great body** (25 Dec, the same benchmark and machine): what a body is exposed to is worked out from lines to every half block of it. The blocks between
+  are now looked up once for all lines (`mcphys/blast_shade.blood`): beside the dragon 1.8 and 1.9 ms instead of 3.15, beside a body of 32 blocks 19 and 20
+  instead of 37 and 38, beside a ravager 24 microseconds instead of 32 and 34. Small bodies are done as before.
 - **What joining costs, taken apart** (200 bots, full link-time optimisation, two runs each): builds of 08:31 and 09:19 took 3.5 to
   3.9 and 6.0 to 6.6 ms for each join, but 2.9 to 3.3 and 4.2 to 4.3 when somebody had been there before and every chunk was made
   (`--only joinmade`). So about half of that step is the flat world's chunks, made once by the real generator.
@@ -434,6 +468,21 @@ that arrives with its light no longer counts as changed light of its neighbours,
 
 bmc needs 13% more processor time, makes chunks 10% faster and needs 12% less memory at its peak. Against its own state of 18:00, in turns
 with 1.2 to 2.3% taken away: 6.01 ms (5.98-6.02) instead of 6.34 (6.24-6.40).
+
+The state of 2026-12-25, about 13:00, four runs each in turns on both measuring machines, median (lowest-highest). Most runs had 0.2 to
+1.2% taken away; on `test-1` the last run of each had 1.6 and 1.9%:
+
+| | bmc, `test-1` | Calcite, `test-1` | bmc, `test-3` | Calcite, `test-3` |
+|---|---:|---:|---:|---:|
+| CPU per chunk sent, ms | 5.71 (5.50-5.97) | 5.30 (5.22-5.81) | 4.59 (4.51-4.64) | 4.45 (4.33-4.58) |
+| Chunks sent per second | 632 (587-656) | 553 (484-567) | 750 (738-766) | 629 (615-641) |
+| KB sent per chunk | 5.54 (5.53-5.56) | 5.49 (5.48-5.52) | 5.56 (5.56-5.59) | 5.52 (5.48-5.54) |
+| Peak memory, MB | 536 (534-538) | 610 (604-615) | 535 (533-539) | 613 (611-615) |
+
+bmc needs 8% and 3% more processor time, makes chunks 14% and 19% faster and needs 12% less memory at its peak. When the host took 4 to 7%
+away, both needed the same (6.20 and 6.09 ms, 4.92 and 5.01, 6.23 and 6.19): Calcite loses more by that, so such runs don't show a tie.
+Three savings in terrain since 21:20, 2 to 5% each in a benchmark of terrain alone, don't show in the whole server: 6.21 against 6.22 ms,
+5.94 against 5.98, 6.03 against 6.02, in turns.
 
 The benchmark divides by the 3,725 chunks the player is sent, which form a circle. Servers finish more than that: vanilla's
 tickets spread in a square, so 69 x 69 = 4,761 chunks are finished. Counted in the world each server had saved after a run:
@@ -534,6 +583,33 @@ had moved part of it to the swap file, which was in use later that hour. That is
 have been ending. The kernel's log shows no crash, and four more starts with their logs kept were normal.
 The next measurement should count `VmSwap` too. The goal of 120 MB with one player is missed on known terrain by 1 MB, on new terrain by 33.
 
+## A server people live on: `town` (2026-12-25)
+
+`tools/bench/run --only town`: 48 players on normal land, difficulty normal, mobs on. Three towns with twelve players each (they mine, build, trade
+with villagers, sort chests, breed cows, harvest, fight at a spawner, walk about), eight people alone 1,500 to 3,000 blocks out, four with elytra
+between the towns, one of them always into new land. In every town: 10 villagers, 60 animals in pens, 18 slices of item sorters, 16 furnaces with
+hoppers, 56 item frames, redstone clocks, a dark mob farm with water, carts that go through a nether portal. Console commands build it, the same ones for
+every server. What everybody did is counted by what the server confirmed; when more than two players did less than a minimum, or the
+sorters did not work, the run is refused.
+
+First numbers, test-1, three runs of 30 s by turns, candidate 20 (LTO full) and Calcite's nightly of 24 December, about 4,650 entities:
+
+| | bmc | Calcite (all three runs refused) |
+|---|---|---|
+| Time per tick, P50, ms | 57 / 64 / 55 | 121 / 113 / 104 |
+| Time per tick, P95, ms | 68 / 79 / 69 | 153 / 144 / 128 |
+| Memory (RSS), GB | 1.18 / 1.20 / 1.19 | 1.78 / 1.75 / 1.76 |
+
+- **Neither reaches 20 ticks a second.** bmc runs at about 17, Calcite at about 9.
+- **Calcite's players did less** (4 to 13 of 48 below the minimum: miners and builders wait for its answers), so its numbers stand for less work and are no fair
+  measurement; with as much work they would hardly be better.
+- **bmc had a fault then that made its sorters work too much:** a hopper put down beside power was never locked. The scene found it. These runs
+  were made before the repair, without the carts' check and with a sorter chest that brought its kinds one after another.
+- The host took 2 to 9 % of the processors' time meanwhile.
+
+Where bmc's tick went (build without LTO, test-big, 6,380 samples): entities 37 %, random ticks 15 %, natural spawning 15 %, saving 8 %, chunk tickets
+and loading 8 %, tracking 3 %, packets 3 %.
+
 ## How it is measured
 
 - One rented machine, `test-1`, that does nothing else meanwhile, under a lock that all measurements share. The
@@ -614,3 +690,59 @@ cache folder. Both were agreed to for these measurements. Calcite's folder with 
 deleted when the measurements end, as it was after these, so a later run has to fetch it again, and needs that agreement. `BENCH_KEEP=1`
 keeps the folder between runs that belong together. Pumpkin asks for neither; it is never built from source here,
 because its build downloads Mojang's server.
+
+
+## Idle memory with `idle-memory-to-disk` (2026-12-25, 01:39 state)
+
+The setting is an experiment and off by default. It writes what was loaded at the start into a file while the server is
+paused, and lets go of that memory. `BMC_LTO=full` builds of the same state on `test-3`, without the change and with it,
+setting off and on. Three rounds with all three servers side by side: new world with seed 1, view 10, `pause-when-empty-seconds`
+60. MB, median (lowest-highest); "own" is `RssAnon`, the rest of `VmRSS` is mostly the program's code.
+
+| | without the change | setting off | setting on |
+|---|---:|---:|---:|
+| Nobody came yet, 145 s after the start, resident | 61.1 (60.3-61.2) | 61.7 (60.4-61.7) | 31.9 (31.8-32.2) |
+| The same, own | 47.0 (46.8-47.5) | 47.4 (46.3-47.5) | 15.0 (14.9-15.1) |
+| One player, 30 s after the login, resident | 147.7 (146.9-150.3) | 149.0 (148.9-152.1) | 154.4 (152.9-154.9) |
+| 145 s after they left, resident | 80.5 (79.0-80.8) | 81.0 (80.4-81.2) | 53.1 (52.2-54.3) |
+| Login of the first player, ms | 246 (242-335) | 269 (263-276) | 247 (236-279) |
+
+Reading everything back took 9 to 14 ms. With the setting off the server has the same threads, open files and signal handlers as
+without the change, and starts as fast: ready after 113 against 110 ms in a new world, 108 against 112 ms in a kept one (medians of
+15 starts by turns). What always runs: one comparison more for each `free`, and two counters of the workers' jobs.
+
+With little memory the first who comes waits longer: 0.43 to 0.6 s in a group that was short of memory, 1.6 to 3.6 s with a busy
+disk as well (`test-1`, 20 players at once, 24 Dec).
+
+The setting needs a disk that gives the file (about 36 MB) back within 500 ms. Otherwise it switches itself off until the next
+start, says so in the log, and everything stays in memory.
+While `/forceload` keeps chunks loaded, nothing is let go either.
+
+Don't switch it on where a limit without swap is close to what the server needs. At a memory limit without swap that is too small
+(below about 180 MB with 20 players) the server can stand still for a minute instead of being killed. Seen with and without this
+setting, more often with it (3 of 10 against 1 of 10 runs, few runs). The setting's own data was back in memory by then; the system
+kept throwing out and rereading the program's code.
+
+A standstill of 29 s was seen once in a soak test with the setting on. It was not reproduced; its cause is unknown, possibly the same.
+
+In the last soak (190 minutes on `test-big` from 02:28 UTC, 25 Dec, one server with the setting and one without, side by side)
+the side with the setting on had 265 cycles of people coming and going, 521 logins, 134 rests, 27 hard kills and 34 stops. No block
+was lost in 121,055 checks, and no login or status ping failed. Once the disk was too slow (635 ms) and the server stayed in memory
+until its next start, as it should; three times nothing was let go because the test had force-loaded a chunk. On the side with the
+setting off `save-all flush` got no answer in time in three cases (five errors with the logins that timed out with them).
+The cause was very probably the machine's disk: around the last case a 4 KB fsync took 0.5 to 2.5 s for over a minute (normally
+3 ms). The two earlier cases have no such measurement.
+
+### Saving beside a slow disk
+
+`save-all flush` holds the tick until the disk has everything, as vanilla's does (its server thread waits until every open region
+file is forced to the disk), so on a slow disk the server stands still for that long and players may lose their connection. The
+autosave and plain `save-all` only queue what is to be written. Measured on `test-2` with one player on a normal world, every
+fsync and rename made 400 ms longer and every write 40 ms, longest time without a tick as the console sees it:
+
+| | normal disk | slowed disk |
+|---|---:|---:|
+| Play without the autosave, 211 s | 106 ms | 106 ms |
+| Around the autosave after five minutes, 75 s | 116 ms | 109 ms |
+| `save-all`, 22 s | 103 ms | 104 ms |
+| `save-all flush` | 102 ms | 8383 ms |

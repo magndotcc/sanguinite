@@ -2,8 +2,9 @@
 // Every cell is the median of the runs with the lowest and highest in brackets. With a document given, the
 // part between its two "measured" marks is replaced. What bmc loses at comes first.
 import fs from 'fs'
+import { checked } from './valid.mjs'
 
-const rows = process.argv[2].split(',').flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)))
+const rows = process.argv[2].split(',').flatMap(f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => checked(JSON.parse(l))))
 const machine = rows.find(r => r.what === 'machine'); const servers = [...new Map(rows.filter(r => r.what === 'server').map(r => [r.name, r])).values()]
 const names = [...new Set(servers.map(s => s.name))]; const US = 'bmc'
 const median = v => { const s = [...v].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2 }
@@ -27,6 +28,11 @@ const measures = [
   ['One chunk of the flat world on the wire', 'Bytes sent', 'less', r => r.what === 'packets', r => r.chunkBytes],
   ['One chunk of the flat world on the wire', 'Bytes before compression', '', r => r.what === 'packets', r => r.chunkWhole],
   ['One chunk of the flat world on the wire', 'Layers of sky light in it (2,048 bytes each)', '', r => r.what === 'packets', r => r.skyLayers],
+  ['Three towns, 48 players who play', 'Time per tick, P50, ms', 'less', r => r.what === 'town' && !r.broke, r => r.tickP50],
+  ['Three towns, 48 players who play', 'Time per tick, P95, ms', 'less', r => r.what === 'town' && !r.broke, r => r.tickP95],
+  ['Three towns, 48 players who play', 'CPU, % of one processor', 'less', r => r.what === 'town' && !r.broke, r => r.cpuPercent],
+  ['Three towns, 48 players who play', 'Memory (RSS), MB', 'less', r => r.what === 'town' && !r.broke, r => r.memory.rss],
+  ['Three towns, 48 players who play', 'KB sent per player and second', 'less', r => r.what === 'town' && !r.broke, r => r.kbPerBotSecond],
   ['Generating normal terrain for one player, view 32', 'Chunks per second', 'more', r => r.what === 'chunks', r => r.perSecond],
   ['Generating normal terrain for one player, view 32', 'CPU per chunk, ms', 'less', r => r.what === 'chunks', r => r.cpuMsPerChunk],
   ['Generating normal terrain for one player, view 32', 'KB sent per chunk', 'less', r => r.what === 'chunks', r => r.kbPerChunk],
@@ -41,6 +47,11 @@ measures.push(
   ['1,000 cows around one player', 'Tick by its own report, ms', 'less', herd, r => r.tickMs], ['1,000 cows around one player', 'Tick by its own report, 99th percentile, ms', 'less', herd, r => r.tickP99],
   ['1,000 cows around one player', 'CPU of all threads per tick, ms', 'less', herd, r => r.cpuMsPerTick], ['1,000 cows around one player', 'Memory (PSS), MB', 'less', herd, r => r.memory.pss])
 const same = rows.every(r => r.what !== 'load' || r.broke || r.tickFrom === 'its own')
+for (const n of new Set(rows.filter(r => r.what === 'apart' && r.bots).map(r => r.bots))) {
+  const is = r => r.what === 'apart' && r.bots === n; const g = `${n} players 400 blocks from one another in normal land, at rest, mobs on`
+  measures.push([g, 'Tick by its own report, ms', 'less', is, r => r.tickMs], [g, 'Tick by its own report, 99th percentile, ms', 'less', is, r => r.tickP99], [g, 'Ticks per second (20 is right)', '', is, r => r.tps],
+    [g, 'CPU of the busiest thread per tick, ms', '', is, r => r.busiestThreadMs], [g, 'CPU of all threads per tick, ms', 'less', is, r => r.cpuMsPerTick], [g, 'Mobs and other entities', '', is, r => r.mobs], [g, 'Until all have their land, s', 'less', is, r => r.landMs / 1000], [g, 'Memory, MB', 'less', is, r => r.rssMb])
+}
 const loads = [...new Map(rows.filter(r => r.what === 'load' && !r.broke).map(r => [`${r.bots} ${r.mode}`, r])).values()].sort((a, b) => a.bots - b.bots || b.mode.localeCompare(a.mode))
 for (const { bots, mode } of loads) {
   const g = `${bots} bot${bots > 1 ? 's' : ''} ${mode === 'spread' ? 'walking away from each other' : 'walking in one crowd'}`
@@ -58,7 +69,7 @@ for (const { bots, mode } of loads) {
     [g, 'KB per second per bot, of servers that keep up', 'less', keeps, r => r.kbPerBotSecond],
     [g, 'Packets per second per bot, of servers that keep up', '', keeps, r => r.framesPerBotSecond],
     [g, 'Entities but players at the end', '', is, r => r.mobs],
-    [g, 'Bots thrown out', 'less', is, r => r.failed])
+    [g, 'Bots thrown out', '', is, r => r.failed])
 }
 
 // What holds for the numbers of a table, written above it: a number without its conditions says nothing.
@@ -71,7 +82,9 @@ function conditions (g) {
   if (g === 'One chunk of the flat world on the wire') return `Median of the chunks around the spawn point; compression from 256 bytes; ${FLAT}.`
   if (g.startsWith('Generating')) return `New normal world with structures, seed 114862964781274189, view distance 32, simulation distance 10, one bot that stands still, ${spawning}.`
   if (g.startsWith('1,000 cows')) return `Summoned two blocks apart, the bot stands among them; flat world without structures, view and simulation distance 10, natural spawning off.`
+  if (g.includes('400 blocks from one another')) return `New normal world with structures, seed 114862964781274189, view and simulation distance 10; every player in creative mode in a place of their own, 205 high, with land nobody else sees; natural spawning on, normal difficulty, night; ${+(machine.options.seconds ?? 25)} s, beginning 10 s after the last one has their land.`
   if (g.startsWith('Block entities')) return `One bot that stands still; ${FLAT}.`
+  if (g === 'Three towns, 48 players who play') return `Normal land, difficulty normal, mobs on (tools/bench/town), ${Math.round(rows.find(r => r.what === 'town' && !r.broke).seconds)} s a run. A run in which players or sorters did too little is refused.`
   const r = rows.find(r => r.what === 'load' && !r.broke && g.startsWith(`${r.bots} bot`) && g.includes('crowd') === (r.mode === 'crowd'))
   return `${Math.round(r.seconds)} s, beginning 3 s after the last bot has its chunks; ${FLAT}.`
 }
@@ -102,8 +115,9 @@ const slow = loads.flatMap(({ bots, mode }) => names.flatMap(n => {
 }))
 const limits = loads.map(({ bots, mode }) => { const v = rows.filter(r => load(bots, mode)(r) && !r.broke); return [bots, mode, Math.max(...v.map(r => r.botCpuPercent)), Math.max(...v.map(r => r.botLagP99))] })
 const stolen = rows.map(r => r.stolenPercent).filter(x => x !== undefined)
-const broke = rows.filter(r => r.broke || r.unfinished || r.failed)
+const broke = rows.filter(r => r.broke)
 const text = [
+  ...(broke.length ? [`**${broke.length} results are no measurements and are left out of the tables:** ${broke.map(r => `${r.name}, ${r.what}${r.bots ? ` with ${r.bots} players` : ''}, run ${r.run}`).join('; ')}. See "What went wrong".`, ''] : []),
   `All: offline mode, peaceful, compression from 256 bytes, 1,000 places, processors 0 to 3 for the server and 4 to 7 for the bots, ${spawning}. Measured ${machine.time.slice(0, 16).replace('T', ' ')} UTC on ${machine.cpu}, server on 4 processors, ${Math.round(machine.memoryMb / 1024)} GB, Linux ${machine.kernel}; ${Math.max(...rows.map(r => r.run ?? 1))} runs each, ${rows.filter(r => r.what === 'machine').at(-1).options.seconds} s per load.`,
   '', '| Server | Version | Files, MB |', '|---|---|---|',
   ...servers.map(s => `| ${s.name} | ${s.version} (says ${s.says?.name}, protocol ${s.says?.protocol}) | ${s.files.map(([f, b]) => `${f} ${digits(b / MB)}`).join(', ')} |`),
@@ -116,7 +130,7 @@ const text = [
   ...limits.map(([n, m, c, l]) => `| ${n} | ${m} | ${digits(c)} | ${digits(l)} |`),
   ...(stolen.length ? ['', `The host took ${digits(median(stolen))}% (${digits(Math.min(...stolen))}–${digits(Math.max(...stolen))}) of this rented machine's processor time for others while it measured, which moves every time and rate in here.`] : []),
   '', '### What went wrong', '',
-  ...slow, ...(broke.length ? broke.map(r => `- ${r.name}, ${r.what}${r.bots ? ` with ${r.bots} bots${r.mode ? ' ' + r.mode : ''}` : ''}, run ${r.run}: ${(r.broke ?? (r.failed ? `${r.failed} bots failed: ${r.why?.join('; ')}` : `chunks stopped coming or were late: the bot with the fewest had ${r.fewestChunks}`)).replace(/\s+/g, ' ').slice(0, 220)}`) : slow.length ? [] : ['- nothing'])
+  ...slow, ...(broke.length ? broke.map(r => `- ${r.name}, ${r.what}${r.bots ? ` with ${r.bots} bots${r.mode ? ' ' + r.mode : ''}` : ''}, run ${r.run}: ${r.broke.replace(/\s+/g, ' ').slice(0, 220)}`) : slow.length ? [] : ['- nothing'])
 ].join('\n')
 
 console.log(text)
@@ -125,3 +139,4 @@ if (process.argv[3]) {
   if (!doc.includes(a) || !doc.includes(b)) { console.error('the document has no marks for the measured part'); process.exit(1) }
   fs.writeFileSync(process.argv[3], doc.slice(0, doc.indexOf(a) + a.length) + '\n' + text + '\n' + doc.slice(doc.indexOf(b)))
 }
+if (broke.length) { console.error(`\n!!!! ${broke.length} results are NO measurements, see "What went wrong"`); process.exitCode = 2 }

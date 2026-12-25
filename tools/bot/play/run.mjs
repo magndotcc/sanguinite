@@ -87,16 +87,19 @@ if (tapes) { fs.rmSync(tapes, { recursive: true, force: true }); fs.mkdirSync(ta
 // rare: its reason, log and world stay in DIR/first until the next run, and what its players were sent is judged too.
 const again = [], kept = path.join(dir, 'first')
 fs.rmSync(kept, { recursive: true, force: true })
-const results = [], left = chosen.map((s, i) => [s, i])
+// What keeps this program itself busy would disturb the others, who count ticks: those play after them, one by one.
+const results = [], order = chosen.map((s, i) => [s, i]), left = order.filter(([s]) => !s.alone), last = order.filter(([s]) => s.alone)
 const began = Date.now()
-await Promise.all(Array.from({ length: atOnce }, async () => {
+const work = async left => {
   for (let next; (next = left.shift());) {
     const r = await play(next[0], firstPort + next[1] % 100)
     if (!deaf && r.status === 'FAIL' && r.behind && !r.lost && !r.final) { again.push([next, r]); keep(r); console.log(`slow ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.say}; it plays again at the end`); continue }
     results.push(r)
     if (deaf) { r.right = r.status !== 'PASS'; console.log(`${r.right ? 'ok  ' : 'BAD '} ${r.name} ${r.right ? 'notices' : 'passes'} without ${next[0].off.join(', ')}${r.right ? `: ${r.say}`.slice(0, 200) : ''}`) } else console.log(`${r.status} ${r.name} (${(r.ms / 1000).toFixed(1)} s): ${r.status === 'WAIT' ? `waiting for ${r.feature}: ` : ''}${r.say}`)
   }
-}))
+}
+await Promise.all(Array.from({ length: atOnce }, () => work(left)))
+await work(last)
 for (const [[s, i], first] of again) {
   const r = await play(s, firstPort + i % 100, `${s.name}~2`)
   r.first = first.say

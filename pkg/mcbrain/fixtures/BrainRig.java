@@ -112,7 +112,36 @@ public final class BrainRig {
             }
             case "zombify" -> { level.zombify = Rig.n(w[1]) != 0; level.env = null; Rig.out.println(line); }
             case "case" -> { BrainLevel.noises.setLength(0); SHOWN.clear(); bolts.clear(); level.zombify = false; level.env = null; Rig.command(line); level.sweep(); }
-            case "trade" -> { Villager v = (Villager) Rig.ent(w[1]); v.notifyTrade(v.getOffers().get(Rig.n(w[2]))); Rig.out.println(line); }
+            case "trade" -> { Villager v = (Villager) Rig.ent(w[1]); if (level.entities.contains(v) && Rig.n(w[2]) < v.getOffers().size()) v.notifyTrade(v.getOffers().get(Rig.n(w[2]))); Rig.out.println(line); }
+            // `serve WHO PLAYER`: a player clicks on a villager; everything of `mobInteract` but the screen.
+            case "serve" -> {
+                Villager v = (Villager) Rig.ent(w[1]);
+                var p = (net.minecraft.world.entity.player.Player) Rig.ent(w[2]);
+                if (level.entities.contains(v) && v.isAlive() && !v.isTrading() && !v.isSleeping()) {
+                    if (v.isBaby() || v.getOffers().isEmpty()) privately(Villager.class, "setUnhappy", v);
+                    else { privately(Villager.class, "updateSpecialPrices", v, p); v.setTradingPlayer(p); }
+                }
+                Rig.out.println(line);
+            }
+            // `save WHO ...`: each is written to NBT, taken out of the world and read back, as when its chunk goes and comes.
+            case "save" -> {
+                Rig.out.println(line);
+                for (int k = 1; k < w.length; k++) {
+                    Entity old = Rig.ent(w[k]);
+                    if (!level.entities.contains(old)) continue;
+                    var tag = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess());
+                    old.saveWithoutId(tag);
+                    old.setRemoved(Entity.RemovalReason.UNLOADED_TO_CHUNK);
+                    Entity e = old.getType().create(level, EntitySpawnReason.LOAD);
+                    e.load(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), tag.buildResult()));
+                    Rig.made.set(Rig.n(w[k]) - 1, e);
+                    level.addFreshEntity(e);
+                }
+            }
+            // `pay WHO PLAYER`: the player clicks on a piglin with what they hold.
+            case "pay" -> { Rig.ent(w[1]).interact((net.minecraft.world.entity.player.Player) Rig.ent(w[2]), net.minecraft.world.InteractionHand.MAIN_HAND, Vec3.ZERO); Rig.out.println(line); }
+            // `theft PLAYER 0|1`: a player opens a chest, or breaks gold where piglins see it.
+            case "theft" -> { net.minecraft.world.entity.monster.piglin.PiglinAi.angerNearbyPiglins(level, (net.minecraft.world.entity.player.Player) Rig.ent(w[1]), !w[2].equals("0")); Rig.out.println(line); }
             // `summon X Y Z`: what a shrieker there does at its fourth warning.
             case "summon" -> {
                 var came = net.minecraft.util.SpawnUtil.trySpawnMob(EntityTypes.WARDEN, EntitySpawnReason.TRIGGERED, level, new BlockPos(Rig.n(w[1]), Rig.n(w[2]), Rig.n(w[3])), 20, 5, 6, net.minecraft.util.SpawnUtil.Strategy.ON_TOP_OF_COLLIDER, false);
@@ -145,10 +174,35 @@ public final class BrainRig {
                 Rig.out.println(line);
                 for (int i = 0; i < Rig.n(w[1]); i++) { level.events.setLength(0); level.tickAll(); Rig.dump(); for (Entity e : level.entities) dump(e); Rig.out.print(BrainLevel.noises); BrainLevel.noises.setLength(0); }
             }
+            // `run N K`: N ticks, of which every Kth and the last are written whole. Of the others only `t`, the level's
+            // random source, with what happened, what was offered and what items came to lie there.
+            case "run" -> {
+                Rig.out.println(line);
+                int n = Rig.n(w[1]), each = Rig.n(w[2]);
+                for (int i = 1; i <= n; i++) {
+                    level.events.setLength(0);
+                    level.tickAll();
+                    if (i % each == 0 || i == n) { Rig.dump(); for (Entity e : level.entities) dump(e); Rig.out.print(BrainLevel.noises); BrainLevel.noises.setLength(0); continue; }
+                    Rig.out.println("t " + Long.toHexString(Rig.seed(level.getRandom())));
+                    Rig.out.print(level.events);
+                    for (Entity e : level.entities) {
+                        if (e instanceof net.minecraft.world.entity.item.ItemEntity t && t.tickCount <= 1) Rig.out.println("S " + e.getId() + " " + stack(t.getItem()));
+                        if (e instanceof Villager v) offers(v);
+                    }
+                    BrainLevel.noises.setLength(0);
+                }
+            }
             case "look" -> { Rig.out.println(line); level.tiles.values().stream().filter(t -> t instanceof net.minecraft.world.level.block.entity.ChestBlockEntity).sorted(Comparator.comparing(BlockEntity::getBlockPos)).forEach(BrainRig::contents); }
             case "show" -> { Rig.command(line); for (Entity e : level.entities) dump(e); }
             default -> Rig.command(line);
         }
+    }
+
+    /** Calls a method of its own, found by name. */
+    static void privately(Class<?> c, String name, Object on, Object... with) {
+        try { for (var m : c.getDeclaredMethods()) if (m.getName().equals(name) && m.getParameterCount() == with.length) { m.setAccessible(true); m.invoke(on, with); return; } }
+        catch (ReflectiveOperationException e) { throw new IllegalStateException(name, e); }
+        throw new IllegalStateException(name);
     }
 
     static final Map<String, LightningBolt> bolts = new HashMap<>();

@@ -7,7 +7,7 @@
 import assert from 'assert/strict'
 import fs from 'fs'
 import net from 'net'
-import { spawn } from 'child_process'
+import { execFileSync, spawn } from 'child_process'
 import { fileURLToPath } from 'url'
 import os from 'os'
 import path from 'path'
@@ -133,6 +133,33 @@ const tests = {
     assert.equal(late.state, 'play'); assert.ok(took < 5000, `${took} ms`); assert.ok(!here.closed, 'a player was dropped'); assert.match(s.log.slice(quiet), /Saved the game/); assert.deepEqual(said, [])
     for (const c of all) c.destroy()
     await s.stop()
+  },
+
+  async crowd_from_one_place () {
+    // One address may hold 1024 connections. More are closed at once, and whoever comes from elsewhere notices nothing.
+    const MOST = 1024, s = await start('flood-one-place'), here = await join(s.port, 'Here', { from: '127.0.6.1' }), all = [], gone = () => all.filter(c => c.gone).length
+    for (let i = 0; i < MOST + 100; i++) { all.push(raw(s.port, '127.0.5.1')); if (i % 50 === 49) await sleep(10) }
+    await until_(() => gone() >= 100, 3000, 'the refusals').catch(() => {}); console.log(`one place: ${gone()} of ${all.length} refused`); assert.equal(gone(), 100)
+    const late = await join(s.port, 'Late', { from: '127.0.5.2' }); assert.equal(late.state, 'play', reason(late)); assert.ok(!here.closed, reason(here))
+    // One goes, one may come.
+    all.find(c => !c.gone).destroy(); await sleep(200); const next = raw(s.port, '127.0.5.1'), over = raw(s.port, '127.0.5.1'); await until_(() => next.gone || over.gone, 2000, 'the one too many'); await sleep(200); assert.equal(Number(next.gone) + Number(over.gone), 1)
+    for (const c of [...all, next, over]) c.destroy(); await sleep(300)
+    const back = await join(s.port, 'Back', { from: '127.0.5.1' }); assert.equal(back.state, 'play', reason(back)); assert.equal((await s.stop()).code, 0)
+  },
+
+  async no_files_left () {
+    // The system gives the server no more files while only players are connected: it must not spin, players stay, and who knocked gets in once there are some.
+    const s = await start('flood-no-files'), here = await join(s.port, 'Here'), limit = to => execFileSync('prlimit', ['--pid', String(s.pid), `--nofile=${to}`])
+    s.type('save-all flush'); await until_(() => /Saved the game/.test(s.log), 8000, 'the first save'); await sleep(500)
+    const was = /open files\s+(\S+)/i.exec(fs.readFileSync(`/proc/${s.pid}/limits`, 'utf8'))[1], used = new Set(fs.readdirSync(`/proc/${s.pid}/fd`).map(Number)); let free = 0; while (used.has(free)) free++
+    const cpu = () => { const f = fs.readFileSync(`/proc/${s.pid}/stat`, 'utf8').split(') ')[1].split(' '); return (Number(f[11]) + Number(f[12])) * 10 }
+    await sleep(1000); const calm0 = cpu(); await sleep(3000); const calm = cpu() - calm0
+    limit(`${free}:`); const quiet = s.log.length, from = cpu(); let answer = null; const asked = status(s.port).then(r => { answer = r }, e => { answer = e }); here.packets.length = 0
+    await sleep(3000); const busy = cpu() - from; console.log(`no files left above ${free}: ${busy} ms of processor time in 3 s, ${calm} before`)
+    assert.equal(answer, null, 'it was served without a file'); assert.ok(!here.closed, reason(here)); assert.ok(here.packets.some(p => p.name === 'set_time'), 'the world stands still'); assert.ok(busy < calm + 600, `${busy} ms in 3 s, ${calm} before`)
+    limit(`${was}:`); const at = performance.now(); await Promise.race([asked, sleep(4000)]); console.log(`answered ${(performance.now() - at).toFixed(0)} ms after there were files again`); assert.ok(answer?.version, String(answer))
+    const late = await join(s.port, 'Late', { from: '127.0.4.1' }); assert.equal(late.state, 'play', reason(late)); assert.ok(!here.closed, reason(here)); assert.doesNotMatch(s.log.slice(quiet), /ERROR/)
+    assert.equal((await s.stop()).code, 0)
   },
 
   async full_house () {

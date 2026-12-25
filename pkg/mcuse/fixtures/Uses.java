@@ -83,6 +83,7 @@ public final class Uses {
         GROUPS.put("farms", Farms::farms);
         GROUPS.put("loaded", Extremes::loaded);
         GROUPS.put("hitdecor", Extremes::hitdecor);
+        for (int part = 0; part < 4; part++) { int n = part; GROUPS.put("breaks" + n, () -> Breaks.breaks(n)); }
     }
 
     public static void main(String[] a) throws Exception {

@@ -39,6 +39,15 @@ const tests = {
     b.close(); await s.stop()
   },
 
+  async slow_ticks () {
+    // Ticks of 400 ms: after three of them they are later together than one may be, and by the end twenty times that. It goes on, and says so.
+    const s = await new Server('settings-slow').start({ env: { BMC_TEST_TRAP: 'slow:40' }, props: { 'max-tick-time': '1000' } })
+    const b = await join(s.port, 'Load'); await sleep(12000)
+    assert.equal(s.code, undefined, s.log.slice(-1500)); assert.ok(!s.log.includes('FATAL'))
+    assert.match(s.log, /WARN\]: Can't keep up! Is the server overloaded\? Running \d+ms or \d+ ticks behind/)
+    assert.ok(!b.closed); b.close(); assert.equal((await s.stop()).code, 0)
+  },
+
   async max_tick_time () {
     // One tick takes three seconds.
     const s = await new Server('settings-watchdog').start({ env: { BMC_TEST_TRAP: 'stall:40' }, props: { 'max-tick-time': '1000' } })
@@ -50,6 +59,7 @@ const tests = {
     const dir = path.join(s.dir, 'crash-reports'); const files = fs.readdirSync(dir); assert.equal(files.length, 1)
     assert.match(files[0], /^crash-\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d-server\.txt$/)
     const text = fs.readFileSync(path.join(dir, files[0]), 'utf8')
+    assert.match(text, /No tick ended: for 1\.\d\d seconds/)
     assert.match(text, /^---- Minecraft Crash Report ----/); assert.match(text, /Description: Watching Server/); assert.match(text, /Threads: \n\t\t\d+ \(/)
     // The tick did end, so the world was saved all the same.
     assert.ok(!s.log.includes('The world was not saved')); assert.match(s.log, /Saving chunks for level/)

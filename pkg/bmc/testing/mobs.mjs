@@ -50,7 +50,11 @@ const told = (b, from) => {
 const tests = {
   async two_players_see_the_same_monsters_come_and_walk () {
     const [s, a, b] = await night('mobs-two')
-    await until_(() => crowd(a).size >= 15 && crowd(b).size >= 15, 20000, '15 monsters')
+    // There are 70 at most in all the chunks together, wherever chance puts them: again until some are near.
+    for (let i = 0; i < 30; i++) {
+      await until_(() => crowd(a).size >= 8 && crowd(b).size >= 8, 5000, '8 monsters').catch(() => {}); if (crowd(a).size >= 8 && near(a).size >= 3) break
+      await s.say('kill @e[type=!player]'); await until_(() => crowd(a).size < 8, 3000, 'their end').catch(() => {})
+    }
     // Standing still they have the same ones, by number, name and kind.
     await s.say('tick freeze'); await sleep(400)
     await agree(a, b); const mine = near(a); const theirs = crowd(b)
@@ -97,6 +101,15 @@ const tests = {
     assert.deepEqual(come(a.packets.slice(from)).filter(e => !known.has(e.entityId)), [])
     // The same place fills up with the rule back.
     await s.say('gamerule spawn_mobs true'); await until_(() => crowd(a).size >= 5, 20000, 'monsters after all')
+    assert.equal((await s.stop()).code, 0)
+  },
+  /** The light of new land is there before anybody is chosen for it. Slimes come by day too. */
+  async nobody_comes_at_noon_where_somebody_arrives () {
+    const [s, a] = await night('mobs-noon'); await s.say('gamerule spawn_patrols false'); await s.say('time set noon')
+    for (const x of [3000, 6000, 9000]) {
+      await s.say('kill @e[type=!player]'); await s.say(`tp Anna ${x}.5 -60 0.5`); await until_(async () => /passed/.test(await s.say(`execute if loaded ${x + 64} -60 64`)), 9000, 'new land'); await sleep(1000)
+      assert.match(await s.say(`execute positioned ${x} -60 0 if entity @e[type=!player,type=!slime,distance=..200]`), /failed/, `at ${x}`)
+    }
     assert.equal((await s.stop()).code, 0)
   }
 }

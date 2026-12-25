@@ -12,7 +12,31 @@ export function dice (seed) {
 }
 
 const NAMES = ['Ada', 'Ben', 'Cid', 'Dot']
-export const DIMS = { 'minecraft:overworld': 200, 'minecraft:the_nether': 140, 'minecraft:the_end': 100 }
+export const DIMS = { 'minecraft:overworld': 200, 'minecraft:the_nether': 140, 'minecraft:the_end': 100, 'when:land': 200 }
+
+/** The first seed whose plans have more: a data pack with a level of its own, and `/locate`. Plans of smaller seeds stay as they were. */
+export const MORE_FROM = 10000
+const TO_FIND = {
+  'minecraft:overworld': ['structure #minecraft:village', 'structure minecraft:trial_chambers', 'structure minecraft:mineshaft', 'structure minecraft:ancient_city', 'structure minecraft:monument', 'structure minecraft:stronghold', 'structure minecraft:mansion', 'biome minecraft:desert', 'biome minecraft:cherry_grove', 'biome minecraft:mushroom_fields'],
+  'minecraft:the_nether': ['structure minecraft:fortress', 'structure minecraft:bastion_remnant', 'structure minecraft:nether_fossil', 'biome minecraft:warped_forest', 'biome minecraft:soul_sand_valley'],
+  'minecraft:the_end': ['structure minecraft:end_city', 'biome minecraft:end_highlands', 'biome minecraft:small_end_islands']
+}
+/** `/locate`, sometimes several at once, and work in the pack's level, at drawn moments. */
+function addMore (plan) {
+  const d = dice(plan.seed ^ 0x5bd1e995)
+  plan.pack = d.chance(0.6)
+  if (plan.pack) TO_FIND['when:land'] = TO_FIND['minecraft:overworld']
+  const levels = Object.keys(TO_FIND).filter(l => plan.pack || l !== 'when:land')
+  let last = 0
+  for (const b of plan.boots) for (let n = d.whole(2, 7); n > 0; n--) {
+    const at = d.whole(0, b.events.length), dim = d.one(levels), far = d.one([500, 5000, 200000])
+    const e = plan.pack && d.chance(0.35)
+      ? { do: d.one(['block_far', 'stand_far']), id: `p${++last}`, dim: 'when:land', x: d.whole(-far, far), z: d.whole(-far, far), stays: d.chance(0.4) }
+      : { do: 'locate', dim, what: d.one(TO_FIND[dim]), x: d.whole(-far, far), z: d.whole(-far, far) }
+    b.events.splice(at, 0, { wait: d.one([0, 0, 40, 500, 3000]), ...e })
+  }
+  return plan
+}
 
 const gap = d => d.weighed([[35, () => d.whole(0, 200)], [30, () => d.whole(200, 2000)], [27, () => d.whole(2000, 9000)], [8, () => d.whole(9000, 40000)]])()
 
@@ -95,7 +119,8 @@ export function draw (seed) {
     }
     boots.push({ events, stop: { wait: gap(d), how: d.weighed([[4, 'console'], [3, 'term'], [2, 'rcon']]) } })
   }
-  return { seed, cpus: d.weighed([[2, 1], [3, 2], [3, 4], [2, 8]]), props, boots }
+  const plan = { seed, cpus: d.weighed([[2, 1], [3, 2], [3, 4], [2, 8]]), props, boots }
+  return seed >= MORE_FROM ? addMore(plan) : plan
 }
 
 export const size = p => p.boots.reduce((s, b) => s + b.events.length + 1, 0)

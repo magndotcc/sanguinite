@@ -230,6 +230,15 @@ def fishing():
     t.con("fill 5 146 8 16 149 19 air", 0.05)
 
 
+def once():
+    """A right click that uses the item once. A client that stands still for a moment takes one click for two uses, which pour and take up again."""
+    for _ in range(4):
+        mark = t.poll()
+        t.play("click right; wait 0.4")
+        if len(t.since(mark, "use_item")) % 2 or not t.since(mark, "use_item"):
+            return
+
+
 def buckets():
     stage()
     for full, block, z in (("water_bucket", "water", 8), ("lava_bucket", "lava", 12)):
@@ -237,10 +246,10 @@ def buckets():
         t.con(f"setblock 10 150 {z} air", 0.05)  # a pit, so that nothing flows about
         get(full)
         face(10.5, 150.1, z + 0.5, at=(10.5, z - 0.6))
-        t.play("click right; wait 0.4")
+        once()
         t.told(f"{full} pours", f"block 10 150 {z} {block}[level=0]")
         t.check("the bucket is empty", t.have("bucket") == 1 and not t.have(full), t.inventory())
-        t.play("click right; wait 0.4")
+        once()
         t.told(f"the {block} is taken up again", f"block 10 150 {z} air")
         t.check(f"{full} is full again", t.have(full) == 1, t.inventory())
         t.con(f"clear {t.N}", 0.2)

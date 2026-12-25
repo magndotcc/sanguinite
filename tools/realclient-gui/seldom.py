@@ -275,9 +275,9 @@ def pace():
         mark = t.poll()
         t.play(f"down {keys}; wait {seconds}; shot x0-{keys.replace(' ', '-')}; up {keys}; wait 0.3")
         at = t.since(mark, "at")
-        way = [f for f in at if f["t"] > at[0]["t"] + 1000 and f["t"] < at[0]["t"] + seconds * 1000]
+        way = [f for f in at if 20 < f["tick"] - at[0]["tick"] < seconds * 20]  # by the client's ticks: on a busy machine it stutters
         t.need("the player runs", len(way) > 20, len(at))
-        return (way[-1]["z"] - way[0]["z"]) / (way[-1]["t"] - way[0]["t"]) * 1000
+        return (way[-1]["z"] - way[0]["z"]) / (way[-1]["tick"] - way[0]["tick"]) * 20
 
     def both(when, times=1.0):
         for what, keys, want in (("walking", "w", WALK), ("sprinting", "ctrl w", RUN)):
@@ -290,7 +290,9 @@ def pace():
     both("with speed", 1.2)
     t.con(f"effect clear {t.N}", 0.3)
     both("when speed is over")
-    t.con(f"effect give {t.N} hunger 2 255", 2.5)  # half hungry: at 6 and below nobody sprints
+    mark = t.poll()
+    t.con(f"effect give {t.N} hunger 20 255", 0.1)  # half hungry: at 6 and below nobody sprints; saturation left from before goes first
+    t.need("the player gets hungry", t.wait(mark, "health", 15, lambda f: f["food"] <= 14), t.last("health"))
     t.con(f"effect clear {t.N}", 0.1)
     hands.get("bread", 8)
     t.con(f"tp {t.N} 10.5 151 1.5 0 0", 0.5)

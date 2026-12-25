@@ -4,6 +4,7 @@
 //   NAMES=file  names.py's list, to say `zombie` instead of 156
 //   stdin       `mobs` adds a fact with every living thing the client knows and all it was told of each;
 //               `cell X Y Z` adds a fact with the biome and the light the client was sent for that block
+//               `audit AIR ..` checks all light of the chunks the client has, given the states that are air; with `spoil` it breaks two cells first
 //   x,z ...     prints, in order, every packet about the chunks of these block columns (kind:longs=height for the heightmaps)
 import fs from 'node:fs'
 import net from 'node:net'
@@ -68,7 +69,7 @@ const bit = (m, i) => (m[i >> 3] >> (i & 7)) & 1
 
 /** What one client has been told: decides which facts a packet makes. */
 class Session {
-  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.damages = []; this.size = new Map(); this.floors = []; this.minY = -64; this.mobs = new Map() }
+  constructor () { this.chunks = new Map(); this.lights = new Map(); this.biomes = []; this.damages = []; this.size = new Map(); this.floors = []; this.changed = []; this.minY = -64; this.mobs = new Map() }
 
   /** The lowest height of the level the client is in: by its dimension type, whose data comes along when it is not vanilla's own. */
   floor (spawn) { const f = this.floors[spawn.dimensionType]; this.minY = f?.minY ?? (f?.id.startsWith('minecraft:overworld') ? -64 : 0) }
@@ -114,6 +115,66 @@ class Session {
     fact('cell', { x, y, z, biome: this.biomes[biome] ?? biome, sky: light('sky'), block: light('block') })
   }
 
+  /** Is all light the client was sent possible? Every lit cell needs a brighter neighbour (or sky above), and between two cells of air a step
+   *  costs one, no more: so stray daylight and missing light are both found, without knowing how much each block swallows. Only for levels with
+   *  a sky. Near blocks changed since then nothing is judged: the client works those out itself. */
+  async audit (airs, spoil) { // bit by bit, so that the connection goes on meanwhile
+    const maps = new Map(); let H = 0; const held = new Map([...this.lights].map(([k, l]) => [k, [...l]])); const { minY } = this; const all = [...this.changed]
+    const rest = () => new Promise(resolve => setImmediate(resolve))
+    for (const [key, raw] of [...this.chunks]) {
+      await rest()
+      const c = decodeLevelChunk(raw); const S = c.sections.length; H = S * 16
+      const m = { air: new Uint8Array(H * 256), sky: new Uint8Array(H * 256), block: new Uint8Array(H * 256) }
+      const lights = held.get(key).reverse()
+      const layer = (kind, i) => { for (const l of lights) { const [mask, empty, layers] = l[kind]; if (bit(mask, i)) { let n = 0; for (let j = 0; j < i; j++) n += bit(mask, j); return layers[n] } if (bit(empty, i)) return 0 } return null }
+      let row = null // the lowest row of the section above, for sections without sky data
+      const above = layer('sky', S + 1); if (above) row = above.subarray(0, 128)
+      if (above === 0) row = new Uint8Array(128)
+      for (let i = S - 1; i >= 0; i--) {
+        const sky = layer('sky', i + 1); const block = layer('block', i + 1); const o = i * 4096; const blocks = c.sections[i].blocks
+        for (let at = 0; at < 4096; at++) {
+          m.air[o + at] = airs.includes(blocks.valueAt(at)) ? 1 : 0
+          m.sky[o + at] = sky === 0 ? 0 : sky ? sky[at >> 1] >> (at & 1) * 4 & 15 : row ? row[(at & 255) >> 1] >> (at & 1) * 4 & 15 : 15
+          m.block[o + at] = block ? block[at >> 1] >> (at & 1) * 4 & 15 : 0
+        }
+        if (sky === 0) row = new Uint8Array(128); else if (sky) row = sky.subarray(0, 128)
+      }
+      maps.set(key, m)
+    }
+    if (spoil) { // does this notice anything? one dark cell at a chunk's border is given daylight, one lit cell loses its light
+      const m = [...maps.values()][maps.size >> 1]; const first = f => { for (let i = 512; i < H * 256 - 512; i++) if ((i & 15) === 15 && f(i)) return i }
+      m.sky[first(i => m.air[i] && !m.sky[i])] = 15; m.sky[first(i => m.air[i] && m.sky[i] === 15 && m.sky[i - 256] === 15 && m.air[i - 1])] = 0
+    }
+    const out = { stray: 0, dark: 0, border: 0, skipped: 0, cells: 0, dim: 0, chunks: 0, some: [] }
+    for (const [key, m] of maps) {
+      await rest()
+      const [cx, cz] = key.split(',').map(Number); const side = [[-1, 0], [1, 0], [0, -1], [0, 1]].map(([a, b]) => maps.get(`${cx + a},${cz + b}`))
+      if (side.some(v => !v)) continue
+      out.chunks++
+      const changed = all.filter(([x, , z]) => Math.abs((x >> 4) - cx) <= 1 && Math.abs((z >> 4) - cz) <= 1)
+      for (let y = 0; y < H; y++) for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
+        const at = y << 8 | z << 4 | x; const air = m.air[at]
+        const round = [x > 0 ? [m, at - 1] : [side[0], at + 15], x < 15 ? [m, at + 1] : [side[1], at - 15], z > 0 ? [m, at - 16] : [side[2], at + 240], z < 15 ? [m, at + 16] : [side[3], at - 240]]
+        if (y > 0) round.push([m, at - 256]); if (y < H - 1) round.push([m, at + 256])
+        for (const kind of ['sky', 'block']) {
+          const v = m[kind][at]; if (kind === 'block' && !air) continue
+          out.cells++; if (kind === 'sky' && v > 0 && v < 15) out.dim++
+          let most = 0; let open = 0
+          for (const [n, i] of round) { const w = n[kind][i]; if (w > most) most = w; if (n.air[i] && w > open) open = w }
+          const top = kind === 'sky' && (y === H - 1 || m.sky[at + 256] === 15)
+          const stray = v > 0 && most <= v && !(v === 15 && top)
+          const dark = air && (v < open - 1 || (kind === 'sky' && v < 15 && y < H - 1 && m.air[at + 256] && m.sky[at + 256] === 15))
+          if (!stray && !dark) continue
+          const [X, Y, Z] = [cx * 16 + x, y + minY, cz * 16 + z]
+          if (changed.some(([a, b, c]) => Math.abs(a - X) + Math.abs(b - Y) + Math.abs(c - Z) <= 16)) { out.skipped++; continue }
+          out[stray ? 'stray' : 'dark']++; if (x === 0 || x === 15 || z === 0 || z === 15) out.border++
+          if (out.some.length < 12) out.some.push([kind, stray ? 'stray' : 'dark', X, Y, Z, v, most])
+        }
+      }
+    }
+    fact('audit', out)
+  }
+
   toClient (name, p) {
     const r = new Reader(p)
     if (name === 'login') this.came = []
@@ -122,8 +183,8 @@ class Session {
       if (name === 'level_chunk_with_light' || this.came.length > 400) { fact('came', { names: this.came }); this.came = null }
     }
     switch (name) {
-      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.floor(d.spawn); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
-      case 'respawn': { const d = P.decodeRespawn(p); this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.floor(d.spawn); return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
+      case 'login': { const d = P.decodeLogin(p); this.me = d.playerId; this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.changed = []; this.floor(d.spawn); return fact('join', { me: d.playerId, dim: d.spawn.dimension, mode: d.spawn.gameType }) }
+      case 'respawn': { const d = P.decodeRespawn(p); this.mobs.clear(); this.chunks.clear(); this.lights.clear(); this.changed = []; this.floor(d.spawn); return fact('respawn', { dim: d.spawn.dimension, keep: d.dataToKeep, death: d.spawn.lastDeath }) }
       case 'player_position': { const d = P.decodePlayerPosition(p); return fact('put', { x: d.x, y: d.y, z: d.z, relatives: d.relatives }) }
       case 'set_health': return fact('health', P.decodeSetHealth(p))
       case 'update_attributes': {
@@ -188,11 +249,12 @@ class Session {
       }
       case 'game_rule_values': { const f = {}; for (let n = r.count(1000); n > 0; n--) { const k = r.string(); f[k.replace('minecraft:', '')] = r.string() } return fact('rules', { rules: f }) }
       case 'award_stats': { const n = r.varint(); const all = {}; for (let i = 0; i < n; i++) { const k = `${r.varint()}:${r.varint()}`; all[k] = r.varint() } return fact('stats', { all }) }
-      case 'block_update': { const { x, y, z } = r.instruction(); return fact('laid', { cells: [[x, y, z, r.varint()]] }) }
+      case 'block_update': { const { x, y, z } = r.instruction(); this.changed.push([x, y, z]); return fact('laid', { cells: [[x, y, z, r.varint()]] }) }
       case 'section_blocks_update': {
         const v = r.i64(); const [cx, cy, cz] = [Number(v >> 42n), Number(BigInt.asIntN(20, v)), Number(BigInt.asIntN(22, v >> 20n))]
-        const n = r.varint(); if (n > 12) return fact('laid', { many: n, at: [cx, cy, cz] })
-        return fact('laid', { cells: Array.from({ length: n }, () => { const c = BigInt(r.varlong()); const k = Number(c & 4095n); return [cx * 16 + (k >> 8), cy * 16 + (k & 15), cz * 16 + (k >> 4 & 15), Number(c >> 12n)] }) })
+        const n = r.varint(); if (n > 12) { for (let a = 0; a < 4096; a += 273) this.changed.push([cx * 16 + (a >> 8), cy * 16 + (a & 15), cz * 16 + (a >> 4 & 15)]); return fact('laid', { many: n, at: [cx, cy, cz] }) }
+        const cells = Array.from({ length: n }, () => { const c = BigInt(r.varlong()); const k = Number(c & 4095n); return [cx * 16 + (k >> 8), cy * 16 + (k & 15), cz * 16 + (k >> 4 & 15), Number(c >> 12n)] })
+        this.changed.push(...cells); return fact('laid', { cells })
       }
       case 'block_entity_data': { const v = r.i64(); return fact('tile', { x: Number(v >> 38n), y: Number(BigInt.asIntN(12, v)), z: Number(BigInt.asIntN(26, v >> 12n)), text: p.toString('latin1').replace(/[^ -~]+/g, ' ').slice(0, 400) }) }
       case 'open_book': return fact('book', { hand: r.varint() })
@@ -280,6 +342,7 @@ class Session {
   chunk (p) {
     const x = p.readInt32BE(0); const z = p.readInt32BE(4); const key = `${x},${z}`
     this.chunks.set(key, Buffer.from(p))
+    this.changed = this.changed.filter(([a, , b]) => a >> 4 !== x || b >> 4 !== z)
     // The light stands at the end, behind the block entities, so this needs the whole chunk read.
     const c = decodeLevelChunk(p); const l = c.light
     this.lights.set(key, [{ sky: [l.skyMask, l.emptySkyMask, l.sky], block: [l.blockMask, l.emptyBlockMask, l.block] }])
@@ -347,10 +410,15 @@ net.createServer(client => {
   const see = { s2c: reader('s2c', session), c2s: reader('c2s', session) }
   const watch = (side, d) => { try { see[side](d) } catch (e) { fact('unread', { name: side, why: String(e.message) }); see[side] = () => {} } }
   const later = to => { // passes bytes on, `delay` ms later and never out of turn
-    let due = 0
+    const queue = [] // one timer for all: timers of their own fire out of turn when a millisecond passes between two of them
+    const run = () => {
+      while (queue.length && queue[0].due <= Date.now()) { const { d } = queue.shift(); if (!to.destroyed) to.write(d) }
+      if (queue.length) setTimeout(run, Math.max(1, queue[0].due - Date.now()))
+    }
     return d => {
-      due = Math.max(due, Date.now() + delay)
-      if (due <= Date.now()) to.write(d); else setTimeout(() => to.destroyed || to.write(d), due - Date.now())
+      if (!delay && !queue.length) return to.write(d)
+      queue.push({ due: Math.max(queue.at(-1)?.due ?? 0, Date.now() + delay), d })
+      if (queue.length === 1) setTimeout(run, delay)
     }
   }
   const down = later(client); const up = later(server)
@@ -364,5 +432,6 @@ readline.createInterface({ input: process.stdin }).on('line', l => {
   const [cmd, ...a] = l.split(' ')
   if (cmd === 'delay') delay = Number(a[0]) || 0
   if (cmd === 'mobs' && last) fact('mobs', { all: [...last.mobs.values()] })
+  if (cmd === 'audit' && last) last.audit(a.map(Number), a.includes('spoil')).catch(e => fact('audit', { why: String(e.stack) }))
   if (cmd === 'cell' && last) try { last.cell(...a.map(Number)) } catch (e) { fact('cell', { missing: true, why: String(e.message) }) }
 })

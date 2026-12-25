@@ -8,6 +8,17 @@ pub struct StartedStructure {
     start: mcstruct.Start
 }
 
+/// Pieces of a jigsaw that reach chunks nobody had loaded. They are placed as soon as these are there.
+pub struct LatePieces {
+    dim: u8
+    pieces: Vec<mcstruct.Piece>
+    from: mcblock.Pos
+    keep: bool
+    chunks: Vec<(i32, i32)>
+    /// Until when the chunks are held.
+    until: i64
+}
+
 /// How hard the level is on the mobs that come with a structure.
 fn Game.season_at(g: Game, x: i32, y: i32, z: i32) -> mcstruct.Season {
     mcstruct.Season { hard: g.rules.difficulty == 3, special: mcentity.World.special_difficulty(g, x, y, z), halloween: is_halloween(g.wall_ms) }
@@ -31,7 +42,7 @@ fn Finder.start_at(mut f: Finder, dim: u64, id: str, cx: i32, cz: i32) -> Option
     let world: view mcchunk.World = f.maker.worlds[dim]
     let .Some(sites) = world.sites else { return .None }
     let .Some(structure) = l.find_structure(id) else { return .None }
-    mcstruct.start_anywhere(l, world.gen, sites, mut f.worker, structure, cx, cz)?
+    mcstruct.start_anywhere(l, world.gen, sites, mut f.workers[dim], structure, cx, cz)?
 }
 
 /// `StructureStart.placeInChunk` for every chunk the box reaches, in `ChunkPos.rangeClosed`'s order: x first.
@@ -70,10 +81,17 @@ fn Game.grow_jigsaw(mut g: Game, dim: u8, pool: str, target: str, depth: i32, p:
     let done = false
     if move found is .Ok(.Some(pieces)) {
         done = true
+        let chunks = chunks_around(pieces)
         let old = g.visit(dim)
-        if finder.maker.features is .Some(set) { if finder.maker.library is .Some(l) { if set.pools is .Some(pools) {
-            g.place_grown(l, set, pools, finder.maker.worlds[dim.to_u64()].gen, pieces, p, keep)
-        } } }
+        let missing = g.place_grown(finder, pieces, p, keep, chunks)
+        if !missing.is_empty() {
+            // Vanilla places them at once, which loads every chunk they reach.
+            for (cx, cz) in missing {
+                g.chunks.hold(mcticket.pack_chunk(cx, cz), g.level.w.time)
+                g.after.awaited.push((dim, mcticket.pack_chunk(cx, cz)))
+            }
+            g.late_pieces.push(LatePieces { dim, pieces, from: p, keep, chunks: missing, until: g.level.w.time + HOLD })
+        }
         g.leave_for(old)
     }
     g.keep_finder(move finder)
@@ -87,24 +105,61 @@ fn Finder.jigsaw_at(mut f: Finder, dim: u64, pool: str, target: str, depth: i32,
     // A name no pool or jigsaw has is none of the library's.
     let .Some(pool_name) = l.find_name(pool) else { return .None }
     let .Some(target_name) = l.find_name(target) else { return .None }
-    mcstruct.start_jigsaw(l, world.gen, sites, mut f.worker, pool_name, target_name, depth, p.x, p.y, p.z)?
+    mcstruct.start_jigsaw(l, world.gen, sites, mut f.workers[dim], pool_name, target_name, depth, p.x, p.y, p.z)?
 }
 
-/// Puts grown pieces into every loaded chunk they reach.
-fn Game.place_grown(
-    mut g: Game, l: mcstruct.Library, set: mcchunk.FeatureSet, pools: mcstruct.PoolFeatures, gen: mcgen.WorldGen, pieces: [mcstruct.Piece], from: mcblock.Pos, keep: bool,
-) {
-    if pieces.is_empty() { return }
+/// Waits for the chunks that grown pieces need, and places what is left of them.
+fn Game.finish_grown(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    let all = std.mem.take(mut g.after.awaited)
+    g.await_chunks(w, all)
+    g.place_late()
+}
+
+/// Places the pieces whose chunks have come.
+fn Game.place_late(mut g: Game) {
+    if g.late_pieces.is_empty() { return }
+    let .Some(f) = g.take_finder() else { return }
+    let finder = move f
+    let all = std.mem.take(mut g.late_pieces)
+    while !all.is_empty() {
+        let LatePieces { dim, pieces, from, keep, chunks, until } = all.pop() catch { std.NotFound => break }
+        let old = g.visit(dim)
+        let missing = g.place_grown(finder, pieces, from, keep, chunks)
+        if !missing.is_empty() && g.level.w.time < until { g.late_pieces.push(LatePieces { dim, pieces, from, keep, chunks: missing, until }) }
+        g.leave_for(old)
+    }
+    g.keep_finder(move finder)
+}
+
+/// The chunks that the box around these pieces reaches.
+fn chunks_around(pieces: [mcstruct.Piece]) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    if pieces.is_empty() { return out }
     let box = pieces[0].bb
     for piece in pieces { box = box.around(piece.bb) }
+    for cz in (box.z0 >> 4)..(box.z1 >> 4) + 1 { for cx in (box.x0 >> 4)..(box.x1 >> 4) + 1 { out.push((cx, cz)) } }
+    out
+}
+
+/// Puts grown pieces into these chunks of the level at hand. Returns those that are not loaded.
+fn Game.place_grown(mut g: Game, finder: Finder, pieces: [mcstruct.Piece], from: mcblock.Pos, keep: bool, chunks: [(i32, i32)]) -> Vec<(i32, i32)> {
+    let missing: Vec<(i32, i32)> = []
+    let .Some(set) = held_in(finder.maker.features) else { return missing }
+    let .Some(l) = held_in(finder.maker.library) else { return missing }
+    let .Some(pools) = held_in(set.pools) else { return missing }
+    let gen: view mcgen.WorldGen = finder.maker.worlds[g.dim.to_u64()].gen
     let season = g.season_at(from.x, from.y, from.z)
     let work = g.take_gardener(set, gen)
     let cells: Vec<u16> = []
-    for cz in (box.z0 >> 4)..(box.z1 >> 4) + 1 { for cx in (box.x0 >> 4)..(box.x1 >> 4) + 1 {
-        if g.level.w.cells.find(mcticket.pack_chunk(cx, cz)) is .None { continue }
+    for (cx, cz) in chunks {
+        if g.level.w.cells.find(mcticket.pack_chunk(cx, cz)) is .None {
+            missing.push((cx, cz))
+            continue
+        }
         fill_region(g.level.w, mut work, mcblock.pos(cx * 16, 0, cz * 16), gen.random, mut cells)
         mcstruct.place_pieces(l, set.features, pools, pieces, from, mut work, season, keep)
         g.take_over(mut work.l.w, mut cells, mcblock.UPDATE_CLIENTS)
-    } }
+    }
     g.keep_gardener(move work)
+    missing
 }

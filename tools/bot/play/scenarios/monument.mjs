@@ -41,9 +41,9 @@ async function monument (s) {
   const full = p.health?.health ?? 20, told = p.healths.length
   same('health before', full, 20)
   await until(() => elders.some(e => e.data[17] === p.id), 15000, () => `no elder guardian aims at who swims before it: ${JSON.stringify(foe.data)}, ${text(p.feet())}`)
-  const aimed = p.ticks
+  const aimed = p.now
   await until(() => p.healths.slice(told).some(h => h.health < 20), 8000, 'the beam does not hurt')
-  const beam = p.ticks - aimed
+  const beam = p.now - aimed
   await sleep(150)
   // Three by magic and, within the same tick, eight by the blow, of which only what is more than the three counts.
   same('health after the beam of an elder guardian', Math.min(...p.healths.slice(told).map(h => h.health)), 12)

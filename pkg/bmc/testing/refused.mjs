@@ -127,6 +127,17 @@ const tests = {
     assert.deepEqual(fs.readdirSync(s.dir).sort().filter(f => !/\.(json|properties)$/.test(f)), ['all', 'number'])
   },
 
+  async reports_say_where_they_come_from () {
+    const s = await new Server('refused-reports').start({ props: { 'level-seed': '77' }, args: ['--serverId', 'lobby-3'], env: { BMC_TEST_TRAP: 'tick:80' } })
+    const only = d => { const dir = path.join(s.dir, d), all = fs.readdirSync(dir); assert.equal(all.length, 1); return fs.readFileSync(path.join(dir, all[0]), 'latin1') }
+    s.type('perf start'); await sleep(500); s.type('perf stop'); await until_(() => /profiling/i.test(s.log.slice(s.log.indexOf('erf'))) && fs.existsSync(path.join(s.dir, 'debug/profiling')), 3000, 'the report of /perf'); await sleep(200)
+    const lines = ['Minecraft Version: 26.4.1', 'Operating System: Linux \\d', 'CPUs: \\d', 'Data Packs at the Start: vanilla', 'World Seed: 77', 'Server Id: lobby-3'].map(l => '\t?' + l + '.*\n').join('')
+    assert.match(only('debug/profiling'), new RegExp(lines.replace('Operating', 'Minecraft Version ID.*\n.*Software: bmc\n.*Operating')))
+    await s.exited; const crash = only('crash-reports')
+    assert.match(crash, new RegExp('System Details --\nDetails:\n' + lines.replace('Operating', 'Minecraft Version ID.*\n.*Software: bmc\n.*Operating') + '\tMemory: \\d+ kB, at most \\d+ kB\n'))
+    assert.ok(!crash.includes('127.0.0.1') && !crash.includes(s.dir), 'an address or a folder in the report')
+  },
+
   async bonus_chest_and_demo () {
     const says = async (s, line, re) => { const at = s.log.length; s.type(line); await until_(() => re.test(s.log.slice(at)), 5000, `${re} for ${line} in ${s.log.slice(at)}`); return re.exec(s.log.slice(at)) }
     /** Takes the chests away in the chunk of the spawn point and says how many there were. */

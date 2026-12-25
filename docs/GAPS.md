@@ -1,150 +1,53 @@
 # What is missing for full parity
 
-| Updated (UTC) | Looked at | Connected | Waits for a merge | Missing | Not applicable |
-|---|---|---|---|---|---|
-| 24 Dec 05:27 | 1896 | 1173 | 530 | 177 | 16 |
-| 24 Dec 08:50 | 1906 | 1655 | 156 | 79 | 16 |
-| 24 Dec 12:08 | 1914 | 1778 | 59 | 61 | 16 |
-| 24 Dec 12:26 | 1916 | 1783 | 62 | 55 | 16 |
-| 24 Dec 13:27 (statistics only) | 1916 | 1799 | 46 | 55 | 16 |
-| 24 Dec 13:47 | 1919 | 1848 | 12 | 43 | 16 |
-| 24 Dec 15:01 | 1925 | 1851 | 14 | 44 | 16 |
+Everything known to be missing stands in the three tables below, those that players notice first; gone through row by row against the code of 25 Dec 13:00 UTC, with what each owner said of it.
+How sure the rest is: see "Calcite's checklist" below, `GOLDENS.md` for the recorded answers of vanilla, and `DIFFERENCES.md` for limits and deliberate differences.
+New rows go into the table of who would notice; take a row out when its repair is merged and tested.
 
-State of the live `pkg/bmc` on 24 Dec 2026, 15:01 UTC. Found by reading, not by running: a row says that the code that would do it is not there. The reverse is weaker: "connected" means a caller exists, not that it was tested against vanilla. The recorded tests are in `GOLDENS.md`.
+### What a player could notice
 
-- **missing**: neither in the live server nor in an agent's copy.
-- **waits**: written in the copy named under "Where" (`~/.cache/bmc-ws/<name>`) and not merged. Copies count as they were at that time.
-- **Seen**: whether players notice it: high, medium, low.
-- Owners were given by the lead on 24 Dec. "nobody" has none yet.
-
-## Totals
-
-| Area | Looked at | Connected | Waits for a merge | Missing | Not applicable |
-|---|---|---|---|---|---|
-| Hook methods of the packages, implemented by `bmc` | 970 | 922 | 12 | 36 | 0 |
-| Serverbound play packets | 69 | 69 | 0 | 0 | 0 |
-| Clientbound play packets | 145 | 132 | 0 | 4 | 9 |
-| `server.properties` | 73 | 69 | 0 | 2 | 2 |
-| Game rules | 59 | 59 | 0 | 0 | 0 |
-| Commands | 94 | 94 | 0 | 0 | 0 |
-| Block entities | 49 | 47 | 0 | 2 | 0 |
-| Menus | 26 | 22 | 0 | 0 | 4 |
-| Entity types and how they appear | 163 | 163 | 0 | 0 | 0 |
-| Item classes and their use | 64 | 64 | 0 | 0 | 0 |
-| Status effects | 41 | 41 | 0 | 0 | 0 |
-| Enchantment effect functions (`mcitem.EffectBook`) | 27 | 27 | 0 | 0 | 0 |
-| Advancement triggers | 58 | 57 | 0 | 0 | 1 |
-| Statistics (78 custom, 9 kinds) | 87 | 87 | 0 | 0 | 0 |
-| **All** | **1925** | **1851** | **14** | **44** | **16** |
-
-One gap can count in two areas: a packet and the hook behind it, for example. The rows below group items, so there are fewer of them.
-
-## Hook methods of the packages, implemented by `bmc`
-
-A hook that keeps its default does nothing or gives a fixed value. About 30 of the 36 are harmless defaults (the drawing helpers of `mcblock.World`, text helpers of `mcexec.Reading`). Connected in another way, so counted as such: `check_brushing` (`bmc/ticking.blood`), `run_command` of command blocks (`bmc/command_blocks.blood`), and resolved text in signs, lecterns and books, three hooks (`bmc/texts.blood`, `bmc/books.blood`). Not counted: `mctile.Workshop` and `mctile.Mobs`, 80 hooks into which `mctile.Level` is being split. The full list: `python3 ~/.cache/bmc-ws/gaps/cross.py`. Rows here are those with an effect.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Serverbound play packets
-
-Match in `bmc/game.blood:406`, keep-alive in `game.blood` beside it.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Clientbound play packets
-
-Not applicable: vanilla itself never sends these in play (`cookie_request`, `store_cookie`, `ping`, `tab_list`, `delete_chat`, `custom_chat_completions`, `custom_report_details`) or only by developer commands (`start_configuration`, `resource_pack_pop`).
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-| missing | Four `debug/*` packets for developer views; as far as read, a normal client never asks for them | `bmc/game.blood:476` | nobody | low |
-
-## `server.properties`
-
-Not applicable: `use-native-transport` and `enable-jmx-monitoring` are about Java.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-| missing | `text-filtering-config`, `text-filtering-version` | `bmc/host.blood` always says it is off | network agent | low |
-
-## Game rules
-
-`max_minecart_speed` counts only with the experiment `minecart_improvements`, as in vanilla.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Commands
-
-Counted by command. All parse. `/test` runs tests since the merge of `item-b`.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Block entities
-
-All 49 kinds load, save and tick through `mctile`; counted here is whether what they do reaches the world. "Missing" counts kinds where a part is missing.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Menus
-
-Not applicable: chests of 1, 2, 4 and 5 rows, which no block of vanilla opens. Every block, vehicle and mount that has a window opens it.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Entity types and how they appear
-
-Every type can be in the world and has its own behaviour. Different on purpose: an entity stops at 2,000,000,000 blocks from the origin on each axis (`mcentity.move_to`), where vanilla lets a speed beyond measure carry it on until numbers of blocks wrap. Worlds end at 30 million.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Item classes and their use
-
-By class of item.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Status effects
-
-All 41 are known to `mcentity`, which works them out each tick. Blindness, darkness, nausea and night vision are up to the client.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Enchantment effect functions (`mcitem.EffectBook`)
-
-Counted by the functions of `mcitem/effect_run.blood` that the server or `mcuse` calls. The 43 enchantments are data on top of them.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Advancement triggers
-
-`impossible` never happens. Progress is saved.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## Statistics (78 custom, 9 kinds)
-
-All count, and they are saved.
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-
-## What a player or owner of a server would notice first
-
-| # | What | Status | Owner |
+| Status | What | Where | Owner |
 |---|---|---|---|
-| 8 | Text filtering | missing | network agent |
-| 9 | Four `debug/*` packets | missing | nobody |
+| partial | A start with big packs takes long, and the first `/locate` stops the game about as long. Candidate 21 on test-spot while it was very busy (upper values): start with Terralith 4.9 s, Trek 14.8 s, Dungeons and Taverns 48 s; first `/locate` 6.4 s, 17 s, and no answer within 60 s. Memory with Trek 1.6 GB, with Nullscape, Terralith and Trek together 3.3 GB. Calcite starts with them in 0.6 to 0.7 s. A repair is written, not merged (13:03) | `bmc/pack_structures.blood`, `Finder.open` | data pack agent |
+| partial | A large world of 1.12.2 opens slowly the first time: all chunks up to 9 away are upgraded before the first can be shown. With 640 very dense chunks the first land comes after 6.4 to 6.9 s, 100 of 117 chunks after 7.2 to 7.7 s, with 325 to 331 MB at most (test-1, two runs, 25 Dec; Calcite 28.2 s; before the repairs none within 20 s). A further repair is being tested. The goal is 2 s | the upgrade of one chunk, `mcfix`; shared out by `Store.read_around` in `mcsave/generator.blood` | bmc agent |
+| missing | A hopper placed where it already has power is never locked. Repaired, being merged (13:09) | hopper placing | mcphys agent |
+| partial | A hopper (or comparator) beside a block that should have a block entity and has none doesn't wake it: a chest that an ocean ruin puts over suspicious gravel, or worlds that other programs wrote. Clicking it, setting it off or naming it in a command does. `mctile` asks since 03:43, the server's side is written and being tested | `missing_tile` in `bmc/tile_side.blood` | mctile agent |
+| missing | Who owns a wolf, cat, parrot or another tame animal isn't told how it died | `TamableAnimal.die`; `bmc/pet_deaths.blood`, written, merged as soon as `mcentity` is published | mctravel agent |
+| missing | A bobber goes at once when its owner goes to another level. Vanilla's stays while they hold a rod and are within 32 blocks of it by coordinates, whatever the level. Read, not tried | `gave_up` and `tick_hook` in `mcuse/fishing.blood`; vanilla's `FishingHook.shouldStopFishing` | nobody |
+| missing | A blow by an arrow, trident or another projectile that lands after its thrower went to another level names nobody: no kill credit, no statistics, no anger at them. Who strikes first and leaves then gets the credit with the mctravel agent's next merge | `mcentity.Damage.cause` is a handle of the same level | nobody |
+
+### What only the owner or an operator of a server could notice
+
+| Status | What | Where | Owner |
+|---|---|---|---|
+| missing | Chat isn't sent to a text filter: `text-filtering-config` and `text-filtering-version` are read and written, but do nothing. Only a server with such a service of its own notices | `bmc/host.blood` always says it is off | network agent |
+| not tested | Worlds somebody really played in | `pkg/bmc/testing/old_content.sh` | bmc agent |
+| waits for Blood | `management-server-tls-keystore` with a certificate marked as an authority's (`CA:TRUE`, as `openssl req -x509` makes them): the server doesn't start. Until then make it with `-addext basicConstraints=critical,CA:FALSE` | Blood's `tls` refuses it (`CaAsLeaf`), Java takes it; see `blood-tls-ca-certificate.md` | network agent |
+| partial | Clients hear of a world's upgrade (`world/upgrade_started`, `_progress`, `_finished`) only once it is over; vanilla tells them while it works | `mcfix` gives its notices back at the end; `bmc/start.blood` passes them on | network agent |
+| missing | `execute on attacker` finds nobody once the attacker is in another level; vanilla for up to 100 ticks. `on owner` and `on origin` come with the mctravel agent's next merge | `mcentity/living.blood` forgets them in the next tick | nobody |
+| missing | No console line for the death of a villager or of a mob with a name (`Villager.die`, `LivingEntity.die`) | `bmc/mob_deaths.blood`, written, merged right after the pets' messages | checklist agent |
+| missing | Four `debug/*` packets for developer views. A normal client never asks for them, so nobody notices | `.DebugSubscriptionRequest` in `bmc/game.blood` keeps only the tick times | nobody |
+
+### What only a data pack out of the ordinary could bring out
+
+| Status | What | Where | Owner |
+|---|---|---|---|
+| partial | Dimensions of data packs are levels of their own since 24 Dec 22:01, also with their type written out in the file since 24 Dec 22:24. Tried live in such a level: a day and a night, sleeping, maps, lodestone compasses, a raid, a dragon fight, weather, border, forced chunks, portals. Left: a type written out inside a world preset or in a world's saved settings stops the start with a message (vanilla loads it); more than 120 dimensions are refused (vanilla has no limit). Seen in the real client on 24 Dec: 105 of 105 checks, and 20 of 20 with two players and mobs | `kind_in` in `bmc/generators.blood`; the 120 come from `mcbrain.place_with` | mcpack agent |
+| partial | What `/reload` brings for new land waits for a restart. Vanilla (`MinecraftServer.reloadResources`) gives its generator two things at once: the tags of all registries (blocks, fluids, biomes, structures...), and an empty cache of structure templates, so that they are read again. The entries themselves (biomes, features, noise settings) wait for a restart there too. `/place` and `/locate` already use the new ones here. The real repair: make a second `mcchunk.Maker` in the background when tags or templates differ, and let the chunk, disk and map threads, to which one is lent for the server's whole life, change over to it | `load_maker` and `run_threads` in `bmc/start.blood`, `chunk_worker` in `bmc/workers.blood`, `make_with` in `bmc/disk.blood`, `bmc/chart_work.blood` | nobody |
+| partial | The range a pack gives a block's sound written out in place: read since 25 Dec 04:39, but not yet heard. Placing blocks waits for the server's side, steps and falls for `mcentity`; both written | `sound_within` in `bmc/live_blocks.blood` | checklist agent, mcentity |
+| partial | An enchantment's own crossbow loading sounds: a `mid` sound is never played, and one written out in place isn't heard. Read since 25 Dec 04:36; the server's side is written and waits for `mcentity` | `Game.crossbow_says` in `bmc/entity_gear.blood` | checklist agent, mcentity |
+| partial | A `clamped` number inside another `clamped` one, where the inner source lies wholly outside the inner limits and the outer limits move the value again: source 9, limits 2 to 4, inside limits 5 to 10 gives 4 instead of vanilla's 5 | `mcpack` hands entries on as vanilla rewrites them, which loses it; `read_clamped` in `mcgen/providers.blood` can't tell | `mcpack` |
+| partial | A structure written out within a structure set (allowed, but it has no name): it takes its turn among the set's others and is never placed, as in vanilla. Vanilla also shapes the land around such a start and then fails to save that chunk; we leave the start out and save the chunk | `mcstruct/starts.blood` | nobody |
+| partial | A name repeated within one object of a JSON file or message: `mcpack`'s reader keeps the last one, Gson (which vanilla reads with) refuses the whole object. Where bmc reads an answer about a player's profile this only changes the wording of the kick | `parse_lenient_json`, `put_member` in `mcpack`; `is_map` in `bmc/session.blood` refers to it | nobody |
+| partial | A jigsaw in a feature's template whose `final_state` names a property or value the block doesn't have: it counts as the default, vanilla leaves the block out | `learn_finals` in `mcfeat/processors.blood` | nobody |
+| missing | Vanilla's two log lines for jigsaws in a feature's template that have no data or data that doesn't read | `mcfeat/processors.blood` | nobody |
+| partial | A processor's position test whose `min_dist` is not below `max_dist` counts as left out. Vanilla's constructor throws, and the pack doesn't load | `read_position_test` in `mcfeat/processors.blood` | nobody |
+
+## How it was counted
+
+On 24 Dec every hook, packet, setting, game rule, command, block entity, menu, entity type, item class, effect, trigger and statistic of vanilla was looked up in the server (1,925 things,
+`~/.cache/bmc-ws/gaps/`). At 15:01 UTC 44 of them were missing. What had an effect and is still missing is in the tables above; about 30 hooks that keep a harmless default are not.
+That count only says that code is there. Whether it does what vanilla does is what the tests are for.
 
 ## What nothing runs
 
@@ -152,30 +55,25 @@ Marks at every function and branch of `pkg/bmc` (code of 25 Dec 01:12), counted 
 
 What was not reached, with file and line, is in `~/.cache/bmc-ws/cover/never.tsv`, by agent in `for5/` beside it; `unreachable.md` says which were looked at. `daily.sh` there counts again; `tool/mark.py` sets the marks and `tool/clang.pl` turns them into counters. It runs on the rented machines and needs others in `~/.cache/bmc-ws/hosts` once these are gone.
 
-## Not looked at
-
-World generation, loot tables, recipes, trades, sounds and particles entry by entry: their recorded tests cover them better than reading does. Calcite's `docs/parity/checklist` lists 12289 entries; its categories were used here, its single blocks, items and trades were not gone through.
-
-<!-- Written by hand from here on: mk.py keeps it. Add your notes below. -->
+<!-- Written by hand from here on: section.py puts the checklist behind this line. -->
 
 Limits after a fault and deliberate differences from vanilla: see `DIFFERENCES.md`.
 
 ## Calcite's checklist, entry by entry
 
-Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (24 Dec 22:13 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
+Every one of the 12837 entries of Calcite's `docs/parity/checklist` was held against our recordings, tests and code (25 Dec 13:21 UTC; script `~/.cache/bmc-ws/checklist/section.py`).
 "Proven" means that a recorded answer of vanilla or a test of ours comes to this entry, not that every case of it was compared.
 Since the evening of 24 Dec an entry with a gap that the running game shows counts as partly missing although its parts are tested; found by the compiler's list of what
 the server never reaches (`blood lint --dead --entry bmc.main`) and by `tools/unused/hooks.py`, which lists what the game asks but the server leaves at its default.
 
 | Covered whole by recorded answers (blocks, items, recipes, loot tables) | Proven one by one | Code is there, nothing proves it | Missing or partly missing | Not applicable (the client's, or not in the game) |
 |---|---|---|---|---|
-| 6577 | 5260 | 39 | 4 | 957 |
+| 6577 | 5683 | 0 | 0 | 577 |
 
 | Status | What | Where | Owner | Seen |
 |---|---|---|---|---|
-| partial | Loot tables of packs that ask about entities (tags, scores, data, slots, effects, team, texts with selectors): gifts of mobs with a brain (hero of the village, a piglin that barters) get no answers; while a command runs, numbers from command storage are those from before it, and texts with selectors stay as written | `bmc/loot_answers.blood`: `brief_loot`, `brief_kept` | checklist agent | low |
 
-There, but unproven: 39 sounds that no test names: each was looked up, and each is played by our code (by name, or out of data or names put together), or is made by the client.
+There, but unproven: nothing.
 
 ## Memory: what is left to save
 
@@ -209,31 +107,18 @@ Checked 24 Dec by `pkg/mcsave/tools`: `played.sh` lets vanilla's own classes loa
 | As in vanilla the exit code is 0 even if saves were lost at the stop; the console says how many | left as it is |
 | POI are compared by `VanillaReads.java`, players' statistics and advancements by the goldens of `mcanvil`, not by `played.sh` | |
 
+### Worlds of older versions
+
+Checked 25 Dec by `pkg/bmc/testing/old_content.sh`: worlds made in the form of 26 data versions from 1.12.2 to 4903, with every block state, 400 kinds of items of 1.12.2 or every item of today, books, maps, banners, shulker boxes, every kind of mob with its equipment, block entities, three dimensions, scores, raids, command storage, boss bars and a player. Each was brought to this version by `--forceUpgrade`, and in a second copy opened, walked through and saved twice; then compared with what vanilla's own fixers make of the same world. The content is written by hand, not taken from a world somebody played in.
+
+Nothing is known that a player loses and vanilla keeps. Six faults found this way were repaired on 25 Dec: the block an enderman of 1.12.2 carries, the block inside a spawn egg for a falling block or TNT, the hearts of a golden apple on the first join, a lead and a suspicious stew's effect of a mob that left with its chunk, and a `LastPlayed` of 0 after a stop before the first tick. All 26 worlds were upgraded and played again with the repairs; ten of them were compared with vanilla again.
+
+Also run live, not only compared (`old_content.sh live`, eight versions from 1.12.2 to 4790, each opened twice): a village whose people keep home, work and trades, sleep in their beds and restock, and redstone saved in the middle of its work (a ring of repeaters, two observers, two hoppers, a piston halfway, a pressed button, a comparator, flowing water), which goes on.
+
 ## Fixed tables that a data pack can change
 
 Looked for on 24 Dec (15:55 UTC) in every package: constants made from vanilla's data packs, and calls of `mcslot.registry_name`/`registry_find`, which know only vanilla's numbers.
 Rule for new code: a constant may hold only what vanilla has in code. What is in vanilla's data pack comes from the data set, and its tags are read again by `/reload`.
 A pack's entries are sorted between vanilla's (path first, then namespace), so numbers of a data-driven registry are never fixed.
 
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-| partial | The range that a pack gives a sound written out in a block sound set is lost: it is heard as far as any other. The sound itself is heard, and those of mobs' sound variants keep their range | `mcdata` keeps only the name (`sound_type_step_sound`) | nobody | low |
-
 Looked at and in order: villager trades, enchantments and their providers, loot, recipes, advancements, paintings, instruments, potions, points of interest, game events, dispenser behaviours, sulfur cube archetypes, damage types, the horns goats lose, sound variants of mobs, the sounds of blocks and the tag `sounds_wooden`, entity type tags, looks of mobs (`mcspawn/looks_data.blood` stands in only for data sets without files), biomes, structures, features.
-
-## More gaps in the management server
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-| waits for Blood | `management-server-tls-keystore` with a certificate marked as an authority's (`CA:TRUE`, as `openssl req -x509` makes them): the server doesn't start. Until then make it with `-addext basicConstraints=critical,CA:FALSE` | Blood's `tls` refuses it (`CaAsLeaf`), Java takes it; see `blood-tls-ca-certificate.md` | network agent | low |
-| partial | Clients hear of a world's upgrade (`world/upgrade_started`, `_progress`, `_finished`) only once it is over; vanilla tells them while it works | `mcfix` gives its notices back at the end; `bmc/start.blood` passes them on | network agent | low |
-
-## More gaps in data packs
-
-| Status | What | Where | Owner | Seen |
-|---|---|---|---|---|
-| partial | An enchantment's own crossbow loading sounds: a `mid` sound is never played, and a sound written out in place (`{sound_id: ..}`) isn't read. A mob's crossbow is silent when the sound isn't in the game's own list | `mcitem/effects.blood` (`crossbow_charging_sounds` keeps two names), `Game.crossbow_says` in `bmc/entity_gear.blood` | `mcitem`, `mcuse` | by reading, 25 Dec |
-| partial | Dimensions of data packs are levels of their own since 24 Dec 22:01, also with their type written out in the file since 24 Dec 22:24. Tried live in such a level: a day and a night, sleeping, maps, lodestone compasses, a raid, a dragon fight, weather, border, forced chunks, portals. Left: a type written out inside a world preset or in a world's saved settings stops the start with a message (vanilla loads it); more than 120 dimensions are refused (vanilla has no limit); not yet seen in the real client | `kind_in` in `bmc/generators.blood`; the 120 come from `mcbrain.place_with` | mcpack agent | low |
-| partial | A `clamped` number inside another `clamped` one, where the inner source lies wholly outside the inner limits and the outer limits move the value again: source 9, limits 2 to 4, inside limits 5 to 10 gives 4 instead of vanilla's 5 | `mcpack` hands entries on as vanilla rewrites them, which loses it; `read_clamped` in `mcgen/providers.blood` can't tell | `mcpack` | by reading, 24 Dec |
-| partial | A structure written out within a structure set (allowed, but it has no name): it takes its turn among the set's others and is never placed, as in vanilla. Vanilla also shapes the land around such a start and then fails to save that chunk; we leave the start out and save the chunk | `mcstruct/starts.blood` | nobody | low |
-| partial | A name repeated within one object of a JSON file or message: `mcpack`'s reader keeps the last one, Gson (which vanilla reads with) refuses the whole object. Where bmc reads an answer about a player's profile this only changes the wording of the kick | `parse_lenient_json`, `put_member` in `mcpack`; `is_map` in `bmc/session.blood` refers to it | nobody | low |

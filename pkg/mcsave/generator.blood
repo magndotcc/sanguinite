@@ -35,12 +35,16 @@ pub layer GeneratorSaves(store: view Store, library: view mcstruct.Library, stru
     fn again(dim: u8, x: i32, z: i32) -> Option<mcchunk.Again> { store.desk_facts(desk, dim, x, z).again }
     fn old_near(dim: u8, x: i32, z: i32) -> bool { store.old_near(dim, x, z) }
     fn old(dim: u8, x: i32, z: i32) -> Option<mcgen.OldFacts> { store.desk_facts(desk, dim, x, z).old }
-    fn note_heights(dim: u8, x: i32, z: i32, move heights: Vec<f32>) { store.keep_heights(dim, x, z, heights) }
+    fn note_heights(dim: u8, x: i32, z: i32, move heights: Vec<f32>) { store.desk_heights(tables, desk, dim, x, z, heights) }
     fn starts_changed(dim: u8, x: i32, z: i32, move starts: Vec<mcstruct.Start>) { store.desk_starts_changed(library, structures, tables, desk, dim, x, z, starts) }
 }
 
 fn Store.desk_facts(s: Store, desk: std.sync.Mutex<Desk>, dim: u8, x: i32, z: i32) -> OldFacts needs { std.sys.Fs, std.sys.Clock } {
     desk.with({ mut k => s.facts(mut k.worker, dim, x, z, mut k.lines) })
+}
+
+fn Store.desk_heights(s: Store, tables: mcworld.BlockTables, desk: std.sync.Mutex<Desk>, dim: u8, x: i32, z: i32, heights: Vec<f32>) needs { std.sys.Fs, std.sys.Clock } {
+    desk.with({ mut k => s.save_heights(tables, mut k.worker, dim, x, z, heights, mut k.lines) })
 }
 
 fn Store.desk_starts_changed(s: Store, library: mcstruct.Library, st: Structures, tables: mcworld.BlockTables, desk: std.sync.Mutex<Desk>, dim: u8, x: i32, z: i32, starts: Vec<mcstruct.Start>) needs { std.sys.Fs, std.sys.Clock } {
@@ -135,6 +139,23 @@ fn Store.keep_heights(s: Store, dim: u8, x: i32, z: i32, heights: Vec<f32>) {
         facts.old = .Some(old)
         k.facts.insert(at, facts)
     })
+}
+
+/// Keeps the heights and saves the chunk with them, unless it is saved by somebody else meanwhile, who has them then: after a
+/// stop they would have to be worked out again, from blocks that may have changed.
+fn Store.save_heights(s: Store, tables: mcworld.BlockTables, mut w: Worker, dim: u8, x: i32, z: i32, heights: Vec<f32>, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
+    let level: view Level = s.levels[dim.to_u64()]
+    let at = mcticket.pack_chunk(x, z)
+    let puts = level.known.with({ mut k => k.put_count(at) })
+    s.keep_heights(dim, x, z, heights)
+    match move s.load_saved(mut w, dim, x, z, mut lines) {
+        .Found(c) => {
+            let c = move c
+            c.finish(tables)
+            let _ = s.put_state(dim, ChunkSave { chunk: c.chunk, rest: c.rest }, .Unchanged(puts))
+        },
+        _ => {},
+    }
 }
 
 /// Notes what the structures that start in a chunk are from now on, and puts it into what is saved of the chunk.
@@ -394,7 +415,7 @@ pub fn Store.made_chunk(s: Store, library: mcstruct.Library, st: Structures, d: 
     for e in rest.extras.entities { entities.push(.Compound(e.clone())) }
     let save = s.save_of(library, st, dim, mcchunk.SavedChunk { status: FULL.to_u8(), chunk, worldgen_heights: [], noise_biomes: [], rest })?
     // The generator counted its blocks.
-    let c = LoadedChunk.counted(mcanvil.SavedChunk { chunk: save.chunk, rest: save.rest, to_prime: [] }, d, mut lines)
+    let c = LoadedChunk.counted(mcanvil.SavedChunk { chunk: save.chunk, rest: save.rest, to_prime: [] }, true, d, mut lines)
     c.rest.entities = entities
     c.changed = true
     .Ok(c)
@@ -402,7 +423,7 @@ pub fn Store.made_chunk(s: Store, library: mcstruct.Library, st: Structures, d: 
 
 /// As `load_chunk`, but it makes the biomes of upgraded chunks again as well, for which it needs the generator and reads the
 /// chunks around. Each thread has its own `biomes`.
-pub fn Store.load_whole(s: Store, m: mcchunk.Maker, library: mcstruct.Library, st: Structures, mut biomes: mcchunk.BiomeDesk, desk: std.sync.Mutex<Desk>, d: mcdata.Dataset, tables: mcworld.BlockTables, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> ChunkLoad needs { std.sys.Fs, std.sys.Clock } {
+pub fn Store.load_whole(s: Store, m: mcchunk.Maker, library: mcstruct.Library, st: Structures, mut biomes: mcchunk.BiomeDesk, desk: std.sync.Mutex<Desk>, d: mcdata.Dataset, tables: mcworld.BlockTables, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) -> ChunkLoad needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let got = desk.with({ mut k =>
         let got = s.load_saved(mut k.worker, dim, x, z, mut k.lines)
         take_lines(mut k.lines, mut lines)
@@ -417,6 +438,7 @@ pub fn Store.load_whole(s: Store, m: mcchunk.Maker, library: mcstruct.Library, s
     if level_of(c.rest) != NEEDS_BIOMES { return .Found(LoadedChunk.of(move c, d, tables, mut lines)) }
     let c = move c
     if c.rest.status < mcchunk.SAVED_BIOMES.to_u32() {
+        s.read_around(dim, x, z, mut lines)
         let quarts = noise_of(c.rest)
         let made: Result<(), mcgen.Thrown> = provide { GeneratorSaves(s, library, st, tables, desk) } { (try mcchunk.finish_biomes(m, mut biomes, dim, mut c.chunk, quarts)) }
         desk.with({ mut k => take_lines(mut k.lines, mut lines) })
@@ -497,19 +519,47 @@ pub fn unpack_block_entities(mut rest: mcanvil.ChunkNbt, chunk: mcworld.Chunk, d
             if mcdata.block_entity_type(d, mcdata.state_block_id(d, state)) is .Some(id) {
                 if mctile.Kind.from_id(id.to_i32()) is .Some(kind) { made = .Some(mctile.BlockEntity.new(kind, pos, state, d)) }
             } else {
-                lines.push(mcanvil.LogLine.warn("Tried to load a DUMMY block entity @ BlockPos{x=${pos.x}, y=${pos.y}, z=${pos.z}} but found not block entity block ${state_text(d, state)} at location"))
+                lines.push(mcanvil.LogLine.warn("Tried to load a DUMMY block entity @ ${pos_text(pos)} but found not block entity block ${state_text(d, state)} at location"))
             }
         } else {
-            let problems = mctile.Problems.of(d)
-            made = mctile.BlockEntity.from_nbt(pos, state, b, d, mut problems)
+            made = load_static(b, pos, state, false, d, mut lines)
         }
         match move made {
             .Some(e) => out.push(move e),
-            .None => lines.push(mcanvil.LogLine.warn("Tried to load a block entity for block ${state_text(d, state)} but failed at location BlockPos{x=${pos.x}, y=${pos.y}, z=${pos.z}}")),
+            .None => lines.push(mcanvil.LogLine.warn("Tried to load a block entity for block ${state_text(d, state)} but failed at location ${pos_text(pos)}")),
         }
     }
     out
 }
 
-/// `BlockState.toString`.
-fn state_text(d: mcdata.Dataset, state: u32) -> str { "Block{${mcdata.block_name(d, mcdata.state_block_id(d, state))}}" }
+/// How far around a chunk `finish_biomes` asks what is saved: its neighbours blend with what is 8 away from them.
+const ASKED_AROUND: i32 = mcgen.BLEND_REACH + 2
+/// How many threads read them, at most.
+const MOST_READERS: u64 = 8
+
+/// Finds out what is saved around a chunk, with several threads at once: one after another it takes seconds where all is
+/// still to be upgraded. What is known already isn't read again.
+fn Store.read_around(s: Store, dim: u8, x: i32, z: i32, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let unknown: Vec<(i32, i32)> = []
+    s.levels[dim.to_u64()].known.with({ mut k =>
+        for cx in x - ASKED_AROUND..=x + ASKED_AROUND {
+            for cz in z - ASKED_AROUND..=z + ASKED_AROUND {
+                if !k.chunks.contains(mcticket.pack_chunk(cx, cz)) { unknown.push((cx, cz)) }
+            }
+        }
+    })
+    // Half the processors: the generator and the tick want some too, and two threads read chunks.
+    let hands = std.num.min(std.num.clamp(std.tasks.Tasks.width() / 2, 1, MOST_READERS), unknown.len() / 2)
+    if hands < 2 { return }
+    let next = std.sync.Atomic.new(0u64)
+    for more in std.tasks.par_map(Vec.filled(hands, 0u64), { _ =>
+        let own = Worker.new()
+        let said: Vec<mcanvil.LogLine> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= unknown.len() { break }
+            let _ = s.saved_level(mut own, dim, unknown[i].0, unknown[i].1, mut said)
+        }
+        said
+    }) { for line in more { lines.push(line.clone()) } }
+}

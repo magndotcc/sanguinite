@@ -176,8 +176,9 @@ async function survive (s, rounds, seconds) {
     // Work alone makes nobody hungry in five minutes, and the caves below keep the monsters to themselves.
     await s.must(`effect give ${p.name} hunger 8 60`)
     await s.must(`summon zombie ${o.x + 0.5} ${o.y} ${o.z + 0.5} {IsBaby:0b}`)
-    while (Date.now() < end) {
-      for (const job of [mine, eat, smelt, farm, bake, store]) { await defend(); await job(); if (Date.now() > end) break }
+    // A slow machine or a death may take the time for a second visit to the furnace, which is when the iron counts.
+    while (Date.now() < end || (round === rounds && !done.smelted && Date.now() < end + seconds * 2000)) {
+      for (const job of [mine, eat, smelt, farm, bake, store]) { await defend(); await job(); if (Date.now() > end && (round < rounds || done.smelted)) break }
       // Every other night it sleeps, the others it fights through.
       if (!slept && await s.server.run('time query time').then(t => Number(/(\d+)/.exec(t.text)?.[1]) % 24000 > 12600)) { slept = true; await sleepNow() }
       p.packets.length = 0
@@ -219,7 +220,7 @@ async function survive (s, rounds, seconds) {
 }
 
 export default [
-  { name: 'survive', about: 'live and work for two short rounds with a restart after each', run: s => survive(s, 2, 22), limit: 110, props: { 'level-type': 'minecraft\\:normal' }, off: ['container_set_content', 'container_set_slot'] },
+  { name: 'survive', about: 'live and work for two short rounds with a restart after each', run: s => survive(s, 2, 22), limit: 160, props: { 'level-type': 'minecraft\\:normal' }, off: ['container_set_content', 'container_set_slot'] },
   { name: 'long_survival', about: 'the same for 25 minutes: five rounds, five restarts', run: s => survive(s, 5, 300), long: true, limit: 1900, props: { 'level-type': 'minecraft\\:normal' }, off: ['container_set_content', 'container_set_slot'] },
   { name: 'long_stay', about: 'ten minutes with day, storm, night and morning: mobs, memory and the clock', run: long_stay, long: true, limit: 60 * MINUTES + 120, props: { 'level-type': 'minecraft\\:normal' }, off: ['add_entity'] }
 ]

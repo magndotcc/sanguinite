@@ -62,5 +62,5 @@ async function fresh_worlds (s) {
 }
 
 export default [
-  { name: 'fresh_worlds', about: `join ${SEEDS.length} new worlds side by side on ${CPUS} processors, at once or after up to ${Math.max(...WAITS)} s, many of them starting far from 0 0`, run: fresh_worlds, limit: 240, off: ['level_chunk_with_light'] }
+  { name: 'fresh_worlds', about: `join ${SEEDS.length} new worlds side by side on ${CPUS} processors, at once or after up to ${Math.max(...WAITS)} s, many of them starting far from 0 0`, run: fresh_worlds, limit: 240, alone: true, off: ['level_chunk_with_light'] }
 ]

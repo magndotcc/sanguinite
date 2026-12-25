@@ -199,6 +199,13 @@ public class BrainLevel extends RigLevel {
         return true;
     }
 
+    /** No structures here: a cartographer's search finds nothing. */
+    // Trapped chests tell their neighbours; nothing here listens.
+    @Override public void updateNeighborsAt(net.minecraft.core.BlockPos pos, net.minecraft.world.level.block.Block block) {}
+    @Override public void updateNeighborsAt(net.minecraft.core.BlockPos pos, net.minecraft.world.level.block.Block block, net.minecraft.world.level.redstone.Orientation way) {}
+
+    @Override public BlockPos findNearestMapStructure(net.minecraft.core.HolderSet<net.minecraft.world.level.levelgen.structure.Structure> what, BlockPos from, int far, boolean mark) { return null; }
+
     /** Ticks blocks asked for: when, where. */
     private TreeMap<Long, List<BlockPos>> waiting;
     @Override public void scheduleTick(BlockPos pos, Block block, int delay) { waiting.computeIfAbsent(gameTime + delay, k -> new ArrayList<>()).add(pos.immutable()); }
@@ -235,6 +242,8 @@ public class BrainLevel extends RigLevel {
         for (Object[] e : now) { BlockEntity t = getBlockEntity((BlockPos) e[0]); if (t != null) t.triggerEvent((int) e[1], (int) e[2]); }
         gameTime--;
         super.tickAll();
+        // Wear is mcuse's: a weapon that struck stays as good as new, which counts when it finds another of its kind.
+        for (net.minecraft.world.entity.Entity e : entities) if (e instanceof net.minecraft.world.entity.Mob m) for (var at : net.minecraft.world.entity.EquipmentSlot.values()) if (m.getItemBySlot(at).isDamaged()) m.getItemBySlot(at).setDamageValue(0);
     }
 
     /** `K SOUND VOLUME PITCH` for every sound since the last tick was written down. */

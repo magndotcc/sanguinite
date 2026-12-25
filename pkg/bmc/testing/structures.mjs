@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Structures as players meet them, in generated worlds: node pkg/bmc/testing/structures.mjs [group or test ...]
-// Groups: villages temples deep small camps nether end spawns visits animals; each takes about a minute at most. What is in them is compared with what vanilla's
+// Groups: villages temples deep small camps nether end spawns visits animals search; each takes about a minute at most. What is in them is compared with what vanilla's
 // own classes place there, recorded by record_structures.mjs and record_animals.mjs; with BMC_FOUND=DIR it is written there instead, for the recorder.
 import assert from 'assert/strict'
 import fs from 'fs'
@@ -59,6 +59,7 @@ async function open (name, { props = {}, keep = false, seed = SEED } = {}) {
   s.say = async line => {
     const at = r.got.length; r.s.write(Rcon.packet(++n, 2, line))
     await until_(() => r.got.length > at || r.closed, 20000, 'an answer to ' + line)
+    if (!r.got[at]) throw new Error(`the server is gone after ${line}: ${s.log.slice(-900)}`)
     return r.got[at].text
   }
   return s
@@ -374,6 +375,21 @@ async function animals (name) {
 
 const groups = Object.fromEntries(Object.entries(PLACES).map(([g, l]) => [g, Object.fromEntries(l.map(p => [p[0], () => whole(p)]))]))
 groups.spawns = spawns; groups.visits = visits
+/** One tool looks for structures and biomes in all levels: what it kept from one stopped the server in the next (25 December). */
+groups.search = {
+  async search_every_level () {
+    const ask = [[W, 'structure', 'village_plains'], [W, 'biome', 'desert'], [N, 'structure', 'fortress'], [N, 'structure', 'bastion_remnant'], [N, 'biome', 'warped_forest'],
+      [W, 'structure', 'mansion'], [E, 'structure', 'end_city'], [N, 'biome', 'basalt_deltas'], [W, 'biome', 'jungle']].map(([d, kind, name]) => `execute in minecraft:${d} run locate ${kind} minecraft:${name}`)
+    // The same questions the other way round, to a server that was asked nothing yet: the answers don't depend on what was asked before.
+    const answers = []
+    for (const lines of [ask, ask.toReversed()]) {
+      const s = await open('structures-search'), got = {}
+      for (const l of lines) { got[l] = (await s.say(l)).replace(/ \([\d,.]+ blocks away\)/, ''); assert.match(got[l], /The nearest/, l) }
+      assert.equal(s.code, undefined, s.log.slice(-800)); await s.stop(); answers.push(got)
+    }
+    for (const l of ask) assert.equal(answers[0][l], answers[1][l], l)
+  }
+}
 groups.animals = Object.fromEntries(['overworld_a', 'overworld_b', 'overworld_c', 'overworld_d', 'overworld_e', 'the_nether', 'the_end'].map(n => ['animals_' + n, () => animals(n)]))
 const names = process.argv.slice(2).flatMap(n => groups[n] ? Object.keys(groups[n]) : [n])
 await runTests(Object.assign({}, ...Object.values(groups)), { names, limit: 58000 })

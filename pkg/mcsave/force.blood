@@ -33,7 +33,7 @@ struct Fresh { store: mcanvil.RegionStore, there: bool }
 
 /// Upgrades all that is saved. Call it before anything else uses the store. `told` gives false to stop: what was written until then
 /// is good, and the rest is as it was.
-pub fn Store.upgrade_all(s: Store, erase_cache: bool, recreate: bool, told: |UpgradeStep| -> bool, mut lines: Vec<mcanvil.LogLine>) -> UpgradeDone needs { std.sys.Fs, std.sys.Clock } {
+pub fn Store.upgrade_all(s: Store, erase_cache: bool, recreate: bool, told: |UpgradeStep| -> bool, mut lines: Vec<mcanvil.LogLine>) -> UpgradeDone needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
     let out = UpgradeDone {}
     let w = Worker.new()
@@ -81,14 +81,14 @@ fn Store.regions_to_upgrade(s: Store, what: UpgradePart, mut out: UpgradeDone, m
         let level: view Level = s.levels[i]
         let dim = i.to_u8()
         if s.is_compact(what) {
-            match level.chunks.with({ mut f => f.compact.regions() }) {
+            match level.chunks[0].with({ mut f => f.compact.regions() }) {
                 .Ok(regions) => for (rx, rz) in regions {
-                    match level.chunks.with({ mut f => f.compact.places(rx, rz) }) {
+                    match level.chunks[part_of(rx * 32, rz * 32)].with({ mut f => f.compact.places(rx, rz) }) {
                         .Ok(places) => if !places.is_empty() { all.push(UpgradeRegion { dim, places: places.clone() }) },
-                        .Err(why) => { out.failed += 1; unread_region(mut lines, mcanvil.path_join(level.chunks.with({ mut f => f.compact.folder.clone() }), "r.$rx.$rz.mcs"), why) },
+                        .Err(why) => { out.failed += 1; unread_region(mut lines, mcanvil.path_join(level.chunks[0].with({ mut f => f.compact.folder.clone() }), "r.$rx.$rz.mcs"), why) },
                     }
                 },
-                .Err(why) => { out.failed += 1; unread_region(mut lines, level.chunks.with({ mut f => f.compact.folder.clone() }), why) },
+                .Err(why) => { out.failed += 1; unread_region(mut lines, level.chunks[0].with({ mut f => f.compact.folder.clone() }), why) },
             }
             continue
         }
@@ -111,9 +111,9 @@ fn unread_region(mut lines: Vec<mcanvil.LogLine>, path: str, why: str) { say(mut
 /// Another store of the same files, only to look: it has none of them open.
 fn Level.region_store(l: Level, what: UpgradePart) -> mcanvil.RegionStore {
     match what {
-        .Entities => l.entities.with({ mut r => same_files(r) }),
-        .Poi => l.poi.with({ mut r => same_files(r) }),
-        .Chunks => l.chunks.with({ mut f => same_files(f.vanilla) }),
+        .Entities => l.entities[0].with({ mut r => same_files(r) }),
+        .Poi => l.poi[0].with({ mut r => same_files(r) }),
+        .Chunks => l.chunks[0].with({ mut f => same_files(f.vanilla) }),
     }
 }
 
@@ -176,24 +176,63 @@ fn erase_cache_of(mut root: mcnbt.Compound) -> bool {
     changed
 }
 
+/// A chunk of a batch as it was read, and what was said then.
+struct ReadChunk { x: i32, z: i32, nbt: Result<Vec<u8>, str>, lines: Vec<mcanvil.LogLine> }
+/// The chunk with this number in its batch, upgraded.
+struct Upgraded { i: u64, made: Result<Option<Vec<u8>>, str>, lines: Vec<mcanvil.LogLine> }
+
+/// Reading and writing takes next to no time beside the upgrade, which needs nothing but the chunk: so all processors do that,
+/// each taking the next one that is left. Gives them in their order.
+fn Store.upgrade_together(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, read: Vec<ReadChunk>) -> Vec<Upgraded> needs { std.sys.Clock, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let hands = std.num.min(std.tasks.Tasks.width(), read.len())
+    if hands < 2 { return s.upgrade_next(mut w, ask, dim, read, next) }
+    let all: Vec<Upgraded> = []
+    for some in std.tasks.par_map(Vec.filled(hands, 0u64), { _ =>
+        let own = Worker.new()
+        s.upgrade_next(mut own, ask, dim, read, next)
+    }) { for one in some { all.push(one.clone()) } }
+    all.sort_by_key({ u => u.i })
+    all
+}
+
+fn Store.upgrade_next(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, read: Vec<ReadChunk>, next: std.sync.Atomic<u64>) -> Vec<Upgraded> {
+    let out: Vec<Upgraded> = []
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= read.len() { return out }
+        let lines: Vec<mcanvil.LogLine> = []
+        let made: Result<Option<Vec<u8>>, str> = match read[i].nbt { .Ok(nbt) => s.upgraded_bytes(mut w, ask, dim, read[i].x, read[i].z, nbt, mut lines), .Err(why) => .Err(why.clone()) }
+        out.push(Upgraded { i, made, lines })
+    }
+}
+
 /// Upgrades chunks of one region in place or, when it is written anew, into `target`.
-fn Store.upgrade_batch(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, places: [(i32, i32)], mut target: Fresh, mut out: UpgradeDone, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock } {
+fn Store.upgrade_batch(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, places: [(i32, i32)], mut target: Fresh, mut out: UpgradeDone, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let level: view Level = s.levels[dim.to_u64()]
     let batch: Vec<mcanvil.ChunkBytes> = []
+    let read: Vec<ReadChunk> = []
     for (x, z) in places {
-        let read = match ask.what {
-            .Entities => level.entities.with({ mut r => (try r.read(x, z, mut lines)) }),
-            .Poi => level.poi.with({ mut r => (try r.read(x, z, mut lines)) }),
-            .Chunks => level.chunks.with({ mut f => (try f.vanilla.read(x, z, mut lines)) }),
+        let said: Vec<mcanvil.LogLine> = []
+        let got = match ask.what {
+            .Entities => level.entities[part_of(x, z)].with({ mut r => (try r.read(x, z, mut said)) }),
+            .Poi => level.poi[part_of(x, z)].with({ mut r => (try r.read(x, z, mut said)) }),
+            .Chunks => level.chunks[part_of(x, z)].with({ mut f => (try f.vanilla.read(x, z, mut said)) }),
         }
-        let made: Result<Option<Vec<u8>>, str> = match read {
-            .Ok(.Some(nbt)) => s.upgraded_bytes(mut w, ask, dim, x, z, nbt, mut lines),
+        let nbt: Result<Vec<u8>, str> = match move got {
+            .Ok(.Some(nbt)) => .Ok(nbt),
             // Its place in the file was empty or outside of it, which was told.
             .Ok(.None) => .Err("nothing is there"),
             .Err(e) => .Err(e.message.clone()),
         }
-        match move made {
-            .Ok(.Some(data)) => batch.push(mcanvil.ChunkBytes { x, z, data: .Some(data) }),
+        read.push(ReadChunk { x, z, nbt, lines: said })
+    }
+    for one in s.upgrade_together(mut w, ask, dim, read) {
+        let (x, z) = (read[one.i].x, read[one.i].z)
+        for l in read[one.i].lines { lines.push(l.clone()) }
+        for l in one.lines { lines.push(l.clone()) }
+        match one.made {
+            .Ok(.Some(data)) => batch.push(mcanvil.ChunkBytes { x, z, data: .Some(data.clone()) }),
             .Ok(.None) => out.skipped += 1,
             .Err(why) => failed_upgrade(mut out, mut lines, x, z, why),
         }
@@ -208,10 +247,11 @@ fn Store.upgrade_batch(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, places
         }
         target.store.write_many(batch, now, mut lines)
     } else {
+        let part = part_of(batch[0].x, batch[0].z)
         match ask.what {
-            .Entities => level.entities.with({ mut r => r.write_many(batch, now, mut lines) }),
-            .Poi => level.poi.with({ mut r => r.write_many(batch, now, mut lines) }),
-            .Chunks => level.chunks.with({ mut f => f.vanilla.write_many(batch, now, mut lines) }),
+            .Entities => level.entities[part].with({ mut r => r.write_many(batch, now, mut lines) }),
+            .Poi => level.poi[part].with({ mut r => r.write_many(batch, now, mut lines) }),
+            .Chunks => level.chunks[part].with({ mut f => f.vanilla.write_many(batch, now, mut lines) }),
         }
     }
     for i in 0..batch.len() { if failed[i] is .Some(e) { failed_upgrade(mut out, mut lines, batch[i].x, batch[i].z, e.message) } else { out.converted += 1 } }
@@ -273,10 +313,11 @@ fn Store.finish_region(s: Store, what: UpgradePart, r: UpgradeRegion, move targe
         let written = target.store
         written.close()?
         // Nobody may go on reading the old file.
+        let part = part_of(r.places[0].0, r.places[0].1)
         match what {
-            .Entities => level.entities.with({ mut f => (try f.close()) })?,
-            .Poi => level.poi.with({ mut f => (try f.close()) })?,
-            .Chunks => level.chunks.with({ mut f => (try f.vanilla.close()) })?,
+            .Entities => level.entities[part].with({ mut f => (try f.close()) })?,
+            .Poi => level.poi[part].with({ mut f => (try f.close()) })?,
+            .Chunks => level.chunks[part].with({ mut f => (try f.vanilla.close()) })?,
         }
         put_in_place(new, old, name, r.places)?
     }
@@ -335,7 +376,7 @@ fn Store.upgrade_compact(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, plac
     let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u32()
     let ready: Vec<Option<mcstore.StoredChunk>> = []
     for (x, z) in places {
-        if !ask.erase && !level.chunks.with({ mut f => f.compact.is_old(s.names.compact[0], x, z) }) { out.skipped += 1; continue }
+        if !ask.erase && !level.chunks[part_of(x, z)].with({ mut f => f.compact.is_old(s.names.compact[0], x, z) }) { out.skipped += 1; continue }
         match move s.read_compact(level, x, z, mut lines) {
             .Found(c) => {
                 let mcanvil.SavedChunk { chunk, rest, .. } = move c
@@ -349,7 +390,7 @@ fn Store.upgrade_compact(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, plac
         }
     }
     if ready.is_empty() { return }
-    let written = s.write_compact(mut w, level, ready, mut lines).len()
+    let written = s.write_compact(mut w, level, part_of(places[0].0, places[0].1), ready, mut lines).len()
     out.converted += written
     out.failed += ready.len() - written
 }
@@ -358,7 +399,7 @@ fn Store.upgrade_compact(s: Store, mut w: Worker, ask: UpgradeAsk, dim: u8, plac
 fn Store.rewrite_compact(s: Store, r: UpgradeRegion, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
     if s.names.compact.is_empty() { return }
     let (x, z) = r.places[0]
-    let why: Option<str> = s.levels[r.dim.to_u64()].chunks.with({ mut f =>
+    let why: Option<str> = s.level(r.dim.to_u64()).chunks_at(x, z).with({ mut f =>
         try {
             if f.compact.file(x, z, false)? is .Some(i) { let _ = f.compact.open[i].file.compact(s.names.compact[0])? }
             Option<str>.None

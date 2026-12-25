@@ -71,6 +71,10 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | locator bar steps, resource pack and bug link settings, dialogs (our own recordings, in fixtures/mcsocial) | 39,285, 12,000, 6,000 | mcsocial | All pass |
 | mobs with brains tick by tick beside vanilla, with their sounds (our own recordings, in fixtures/mcbrain, as the next four) | 38 scenes, 132,170 ticks | mcbrain | All pass |
 | such mobs saved and loaded | 840 | mcbrain | All pass |
+| drawn scenes of mobs without a brain, tick by tick beside vanilla, with their random state, sounds and game events (our own recordings, in fixtures/mcentity-drawn): monsters by night, in water, in raids, riders with their mounts and leads | 210 scenes, 383,333 ticks | mcentity | All pass |
+| the same, animals: wild ones, those in water, pets, horses and cattle | 300 scenes, 551,008 ticks, half of the scenes with saving and loading | mcentity | All pass |
+| scenes of monsters whose mobs are saved, unloaded and loaded in the middle | 150 scenes, 268,678 ticks | mcentity | All pass; riders, the ridden and the leashed stay loaded |
+| every such kind saved and loaded once by itself | 78 scenes, 26,520 ticks | mcentity | All pass |
 | points of interest and gossip | 11,916, 3,000 | mcbrain | All pass |
 | players using items on such mobs | 1,500, 1,000 | mcbrain | All pass |
 | gossip and prices after a cure | 1,600 | mcbrain | All pass |
@@ -82,6 +86,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | lightning, pistons that push these entities, the ender dragon, the same among players nothing can harm, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 220, 300 | mcobject | All pass |
 | special spawners: phantoms, patrols, cats, village sieges, wandering traders | 2,100 | mcspawn | All pass |
 | what every type of damage does to an armor stand (the lines of fixtures/mcentity/harm.txt that mcentity leaves to us) | 163 | mcobject | All pass |
+| deaths of 90 kinds of mobs: what falls of what they wore, held and carried, what stays, experience and the random state after it (our own recording, in fixtures/mcentity) | 3,240 | bmc, with mcentity and mcbrain | All pass |
 
 `chunk_nbt` proves little: all 265 inputs carry the old key `Status`, so vanilla's answer is "no chunk" for each.
 `chunk_nbt_current` is the real test. `pkg/mcanvil/tools/chunk_goldens.mjs` records it with the vanilla oracle.

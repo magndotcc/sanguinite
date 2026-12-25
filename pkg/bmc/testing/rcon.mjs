@@ -16,5 +16,6 @@ export class Rcon {
     }
   }
   static packet (id, kind, text) { const t = Buffer.from(text); const b = Buffer.alloc(14 + t.length); b.writeInt32LE(10 + t.length, 0); b.writeInt32LE(id, 4); b.writeInt32LE(kind, 8); t.copy(b, 12); return b }
-  async ask (id, kind, text) { const at = this.got.length; this.s.write(Rcon.packet(id, kind, text)); await until_(() => this.got.length > at || this.closed, 3000, 'an RCON answer'); return this.got[at] }
+  /** An answer comes within three seconds; only `save-all flush` waits for the disk, which others may keep busy. */
+  async ask (id, kind, text) { const at = this.got.length; this.s.write(Rcon.packet(id, kind, text)); await until_(() => this.got.length > at || this.closed, /^\/?save-all flush/.test(text) ? 30000 : 3000, `an RCON answer to ${text}`); return this.got[at] }
 }

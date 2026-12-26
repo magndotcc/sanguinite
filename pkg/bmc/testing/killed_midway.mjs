@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // How often a kill in the middle of writing a chunk and its players parts them: node pkg/bmc/testing/killed_midway.mjs [seconds] [format] [ms]
 // Ten diamonds are in the chest and ten on the player, half are moved, and the server dies up to 300 ms later, while it writes that.
+// With 30000 as [ms] at any moment within half a minute. BMC_BIN may be a script that starts Mojang's server.
 // Prints how many of the kills lost or doubled some. No pass or fail: several files are never written as one.
 import crypto from 'crypto'
 import fs from 'fs'
@@ -16,7 +17,7 @@ const CHEST = { x: 2, y: -60, z: 1 }
 let s, say
 async function open (keep) {
   s = new Server(name); const port = keep ? Number(/^rcon\.port=(\d+)/m.exec(fs.readFileSync(path.join(s.dir, 'server.properties'), 'utf8'))[1]) : await freePort()
-  await s.start({ keep, props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw', 'spawn-protection': '0', 'chunk-format': format } })
+  await s.start({ keep, props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw', 'difficulty': 'peaceful', 'spawn-protection': '0', 'chunk-format': format } })
   const r = new Rcon(port); await r.ask(1, 3, 'pw'); let n = 9; say = async l => { try { return (await r.ask(++n, 2, l)).text } catch (e) { throw new Error(l + ': ' + e.message) } }
 }
 process.on('uncaughtException', async e => {

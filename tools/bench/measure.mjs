@@ -35,6 +35,13 @@ const servers = {
     files: () => fs.readdirSync(ROOT + '/bmc').filter(f => !['run', 'version', 'last.log'].includes(f)).map(f => `${ROOT}/bmc/${f}`),
     tickThread: true, console: true
   },
+  // Mojang's own: BENCH_ROOT/vanilla/server.jar, JAVA25 is the java to use, JVM its options. Only for who accepted Mojang's EULA.
+  vanilla: {
+    terrain: true,
+    prepare (dir, flat, view) { fs.writeFileSync(dir + '/server.properties', properties(flat, view)); fs.writeFileSync(dir + '/eula.txt', 'eula=true\n') },
+    command: () => [process.env.JAVA25, ...(process.env.JVM ?? '-Xmx1024M -Xms1024M').split(' '), '-jar', `${ROOT}/vanilla/server.jar`, 'nogui'],
+    files: () => [`${ROOT}/vanilla/server.jar`], console: true
+  },
   pumpkin: {
     terrain: true,
     prepare (dir, flat, view) {
@@ -240,6 +247,17 @@ async function measureStart (name, run) {
   await s.start({ keep: true }); const again = s.startMs
   await s.stop()
   put({ what: 'start', name, run, freshMs: fresh, againMs: again })
+}
+// From the launch until the first player is in the world with every chunk: --only ready --mobs on.
+async function measureReady (name, run) {
+  for (const keep of [false, true]) {
+    const s = new Server(name); const t0 = Date.now(); await s.start({ keep }); const answers = Date.now() - t0
+    let r, w
+    for (;;) { w = new Swarm(1); r = await w.ask({ do: 'join', gap: 0 }); if (r.bots[0].joined) break; await w.ask({ do: 'close' }).catch(() => {}); await sleep(20); if (Date.now() - t0 > 90000) throw new Error('nobody could join: ' + r.bots[0].error) }
+    const joined = Date.now() - t0; const done = await w.settled()
+    put({ what: 'ready', name, run, keep, answersMs: answers, joinedMs: joined, chunksMs: done.last - t0, unfinished: done.unfinished })
+    await w.ask({ do: 'close' }); await s.stop()
+  }
 }
 async function measureIdle (name, run) {
   const s = new Server(name); await s.start(); await sleep(10000)
@@ -511,7 +529,7 @@ const attempt = async (what, name, run, f) => { try { await f() } catch (e) { pu
 for (let run = +opt.first; run < +opt.first + +opt.runs; run++) {
   // The servers take turns, so that a change of the machine's mood hits all of them.
   const turn = names.map((_, i) => names[(i + run - 1) % names.length])
-  for (const [what, f] of [['start', measureStart], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['herd', measureHerd], ['tiles', measureTiles], ['life', measureLife], ['town', measureTown]]) {
+  for (const [what, f] of [['start', measureStart], ['ready', measureReady], ['idle', measureIdle], ['join', measureJoin], ['joinmade', (a, b) => measureJoin(a, b, true)], ['packets', measurePackets], ['chunks', measureChunks], ['walk', measureWalk], ['herd', measureHerd], ['tiles', measureTiles], ['life', measureLife], ['town', measureTown]]) {
     if (only.has(what)) for (const name of turn) await attempt(what, name, run, () => f(name, run))
   }
   if (only.has('apart')) for (const n of opt.apart.split(',').map(Number)) for (const name of turn) await attempt('apart', name, run, () => measureApart(name, run, n))

@@ -52,8 +52,8 @@ export class Server {
     process.on('exit', kill)
     this.proc.on('exit', () => process.off('exit', kill))
     for (const s of [this.proc.stdout, this.proc.stderr]) s.on('data', d => { this.log += d })
-    while (!this.log.includes('Listening on')) {
-      if (this.code !== undefined || performance.now() - this.startedAt > 10000) throw new Error('server did not start: ' + this.log)
+    while (!/Listening on|RCON running on/.test(this.log)) {
+      if (this.code !== undefined || performance.now() - this.startedAt > (process.env.BMC_START_MS || 10000)) throw new Error('server did not start: ' + this.log)
       await sleep(2)
     }
     this.startMs = performance.now() - this.startedAt

@@ -81,6 +81,10 @@ and fight, with farms, item sorters and redstone. Sanguinite stays under 50 ms t
 or more. Both of Calcite's runs (109 and 118 ms) were refused by the test's own rule, because 5 and 14 of its 48 players did less than the
 minimum. So they are no fair comparison.
 
+**Against Mojang's own server** (26 December, on one PC, freshly started servers): from the launch until a player has the whole view 1.45 s, Mojang's 12.5 s; memory
+with nobody online 47 MB, Mojang's 1,030 MB with 1 GB of heap; new terrain 401 chunks a second, Mojang's 42; 1,000 cows 14.9 ms a tick, Mojang's 21.7. Killed at random
+moments up to half a minute after a player moved items, Mojang's server lost or doubled them 49 of 55 times, Sanguinite 0 of 102. Conditions and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 How it was measured, and everything where Sanguinite is behind: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Building

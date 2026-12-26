@@ -251,6 +251,35 @@ The host took 0.97% (0.03–11.4) of this rented machine's processor time for ot
 - calcite, town with 48 bots, run 2: 14 players did not play: Builder4 did 15 of 21 {}; Builder16 did 15 of 21 {}; Builder28 did 14 of 21 {}; Miner40 did 10 of 16 {}; Miner41 did 12 of 16 {}; Builder2 did 15 of 21 {}; Builder14 did 15 of 21 {}; Builder26 di
 <!-- end of measured -->
 
+## Against Mojang's own server (26 December 2026)
+
+On one PC: Intel i7-9700, 16 GB, Debian 13, processors 0 to 3 for the server, 4 to 7 for the bots, no internet. bmc is version 25 with full link-time
+optimisation, as the README builds it (version 26 differs only in a light repair). Mojang's is the 26.4.1 `server.jar` with OpenJDK 25: `-Xms1024M -Xmx1024M`
+for the first three rows, `-Xmx4G` for the others. Medians. Each server was started anew for every run, so Java's compiler had little time to warm up;
+a server that has run for hours may do better than this.
+
+| | bmc | Mojang | Runs |
+|---|---:|---:|---:|
+| From the launch until a player has every chunk, new flat world, s | 1.45 (1.40–1.50) | 12.5 (12.3–15.3) | 5 |
+| ... with the world there, s | 1.45 (1.39–1.49) | 11.9 (9.2–12.4) | 5 |
+| Memory with nobody online, MB | 47 (47–48) | 1,030 (1,030–1,060) | 3 |
+| 200 bots join at once: until the last one has every chunk, s | 1.45 (1.45–1.47) | 13.4 (10.6–26.9) | 3 |
+| New normal terrain for one player, view 32, chunks per second | 401 (286–413) | 42 (38–43) | 3 |
+| ... processor time per chunk, ms | 9.6 (9.0–12.5) | 61.8 (61.5–71) | 3 |
+| 1,000 cows around one player, ms per tick | 14.9 (14.5–14.9) | 21.7 (19.7–22.1) | 3 |
+| 50 players walking apart, ms per tick | 4.3 (4.2–4.7) | 6.4 (6.2–8.1) | 3 |
+| Program and data files, MB | 26.8 | 61.2, and Java | |
+
+- **Memory:** Mojang's takes what Java may have. With a smaller `-Xmx` it needs less; the 1,030 MB are what 1 GB of heap comes to.
+- **200 players walking apart** is no fair row: Mojang's server set its players back about 2,800 times in 20 s, so they walked less. (12 to 14 ms a tick for bmc, 22 to 30 for Mojang's.)
+- **48 players in three towns** is too much for both on this PC: 69 ms a tick for bmc, 96 for Mojang's, one run each, and a tick may take 50. Mojang's run was refused by the
+  test's own rule, because 22 players did less than the minimum.
+- CI's plain build of version 26 was between equal and a third slower than the optimised one (1,000 cows: 18.5 ms).
+
+**Pulling the plug** (`pkg/bmc/testing/killed_midway.mjs 900 vanilla 30000`). A player moves ten diamonds between themself and a chest; up to 30 s later, at a random moment, the
+server is killed. After the start, are there still twenty? Mojang's: 49 of 55 times not (27 lost, 22 doubled). bmc: 0 of 102. The reason is in
+[DIFFERENCES.md](DIFFERENCES.md), "When files are written". bmc isn't safe either when the kill hits the very moment of writing: 22 of 639 kills aimed at it.
+
 ## What the numbers say (2026-12-25)
 
 By hand, from the tables above. Where bmc is behind, worst first:

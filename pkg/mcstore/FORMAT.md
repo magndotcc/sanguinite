@@ -225,7 +225,8 @@ converted, in all dimensions. Everything else (entities, points of interest, pla
   folder with that file.** Calling again with the same folders goes on where it stopped.
 - Each new region is read back and compared with the source (`verify`).
 - A chunk that cannot be read or stored is counted and named in the report, and its whole region
-  is also kept as it was below `unconverted` in the target.
+  is also kept as it was below `unconverted` in the target. If the source has a copy of the same region
+  there from an earlier conversion, the new one goes below `unconverted/2`, then `3` and so on.
 - Chunks of other data versions, and those the game cannot read, are converted without loss.
 
 ## Slime files

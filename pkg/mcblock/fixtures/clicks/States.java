@@ -117,6 +117,19 @@ final class States {
             for (Entity i : Matrix.level.entities) if (i instanceof ItemEntity one) lie.add("d" + Play.hex(one.getItem()));
             Collections.sort(lie);
             for (String x : lie) s.append(x).append(' ');
+            // In which order it sounded, and in which it was felt.
+            StringBuilder heard = new StringBuilder(), felt = new StringBuilder();
+            for (String line : Matrix.level.events.toString().split("\n")) {
+                String[] w = line.split(" ");
+                switch (w[0]) {
+                    case "N" -> heard.append('>').append(w[1]);
+                    case "L", "G" -> heard.append('>').append(w[1]);
+                    case "Q" -> felt.append('>').append(w[1]);
+                    default -> {}
+                }
+            }
+            if (heard.lastIndexOf(">") > 0) s.append("heard").append(heard).append(' ');
+            if (felt.lastIndexOf(">") > 0) s.append("felt").append(felt).append(' ');
             return s.toString();
         };
         double[] at = {spot == 0 ? 0.2 : 0.8, spot == 0 ? 0.7 : 0.3, spot == 0 ? 0.2 : 0.8};
@@ -193,9 +206,9 @@ final class States {
             Play.level = Matrix.level = WholeLevel.whole();
             Rig.level = Matrix.level;
             int part = Integer.parseInt(a[1]), parts = Integer.parseInt(a[2]);
-            Play.open(Path.of(a[0]).resolve("states" + part + ".txt"));
+            Play.open(Path.of(a[0]).resolve("turns" + part + ".txt"));
             record(part, parts);
-            Play.close("states" + part);
+            Play.close("turns" + part);
             Matrix.broken.forEach((k, v) -> Rig.TELL.println("broken " + v + " " + k));
         } catch (Throwable t) {
             for (Throwable c = t; c != null; c = c.getCause()) {

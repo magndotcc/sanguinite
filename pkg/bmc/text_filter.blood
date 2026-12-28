@@ -1,0 +1,216 @@
+// The text filter in the game: what players say, write into books and onto signs waits here until the service has looked at
+// it. The tick never waits: workers ask, and each player's texts go on in the order they came.
+namespace bmc
+
+/// Jobs and answers under way at most. Each player has one at a time.
+const FILTER_QUEUE: u64 = 1024
+/// Texts and other things of one player that may wait. A client that sends more while the service is slow is dropped.
+const MOST_WAITING: u64 = 64
+
+/// What the service is asked or told.
+pub enum FilterAsk {
+    Comes
+    Goes
+    Texts(Vec<str>)
+}
+
+/// One player's next question.
+pub struct FilterJob {
+    pub conn: u64
+    pub id: str
+    pub name: str
+    pub ask: FilterAsk
+}
+
+/// The answers to a job, a mask for each of its texts.
+pub struct FilterDone {
+    pub conn: u64
+    pub masks: Vec<mcconf.TextMask>
+}
+
+/// What happens once the texts were looked at.
+enum FilterThen {
+    Nothing
+    Chat(ChatMessage)
+    /// Lines of one command, all with the same message.
+    Lines(Vec<SaidLine>)
+    Book(mcproto.ServerboundEditBook)
+    Sign { pos: mcblock.Pos, back: bool, lines: [str; 4] }
+}
+
+struct FilterWait { ask: FilterAsk, then: FilterThen }
+
+/// The texts of one connection.
+struct FilterLine {
+    conn: u64
+    id: str
+    name: str
+    waiting: Vec<FilterWait>
+    /// The first of `waiting` is with a worker.
+    busy: bool = false
+    gone: bool = false
+    flooded: bool = false
+}
+
+/// `ServerTextFilter`, its side in the game.
+pub struct FilterDesk {
+    lines: Vec<FilterLine>
+}
+
+pub fn FilterDesk.new() -> FilterDesk { FilterDesk { lines: [] } }
+
+fn FilterDesk.line_of(d: FilterDesk, conn: u64) -> Option<u64> {
+    for k in 0..d.lines.len() { if d.lines[k].conn == conn { return .Some(k) } }
+    .None
+}
+
+/// Whether texts go through a filter.
+fn Game.filters_texts(g: Game) -> bool { g.filter is .Some(_) }
+
+/// `TextFilter.join`.
+fn Game.join_filter(mut g: Game, i: u64) {
+    let .Some(d) = std.mem.replace(mut g.filter, .None) else { return }
+    let p = g.players[i].profile
+    d.lines.push(FilterLine { conn: g.players[i].conn, id: std.Uuid { hi: p.id.high, lo: p.id.low }.text(), name: p.name.clone(), waiting: [FilterWait { ask: .Comes, then: .Nothing }] })
+    g.filter = .Some(d)
+}
+
+/// `TextFilter.leave`. What the player still had there is not said any more.
+fn Game.leave_filter(mut g: Game, i: u64) {
+    let .Some(d) = std.mem.replace(mut g.filter, .None) else { return }
+    if d.line_of(g.players[i].conn) is .Some(k) {
+        d.lines[k].gone = true
+        // One that is with a worker keeps its place until it is back.
+        d.lines[k].waiting.truncate(if d.lines[k].busy { 1 } else { 0 })
+        d.lines[k].waiting.push(FilterWait { ask: .Goes, then: .Nothing })
+    }
+    g.filter = .Some(d)
+}
+
+/// `processMessageBundle`: `then` happens when the service has looked at `texts`.
+fn Game.ask_filter(mut g: Game, i: u64, move texts: Vec<str>, move then: FilterThen) {
+    let .Some(d) = std.mem.replace(mut g.filter, .None) else { return }
+    if d.line_of(g.players[i].conn) is .Some(k) {
+        if d.lines[k].waiting.len() >= MOST_WAITING { d.lines[k].flooded = true } else { d.lines[k].waiting.push(FilterWait { ask: .Texts(texts), then }) }
+    }
+    g.filter = .Some(d)
+}
+
+/// The same for a line of a command. Those with the same message ask once.
+fn Game.ask_filter_of_line(mut g: Game, i: u64, said: SaidLine) {
+    let .Some(m) = said.message else { return }
+    let .Some(d) = std.mem.replace(mut g.filter, .None) else { return }
+    let together = false
+    if d.line_of(g.players[i].conn) is .Some(k) {
+        let last = d.lines[k].waiting.len()
+        // Never one that is under way: what is with a worker came in an earlier tick.
+        if last > 0 && !(last == 1 && d.lines[k].busy) {
+            let w = d.lines[k].waiting.pop() catch { std.NotFound => return }
+            let FilterWait { ask, then } = move w
+            match move then {
+                .Lines(lines) => {
+                    together = lines[0].has_signature(m.signature)
+                    if together { lines.push(said.clone()) }
+                    d.lines[k].waiting.push(FilterWait { ask, then: .Lines(lines) })
+                },
+                other => d.lines[k].waiting.push(FilterWait { ask, then: other }),
+            }
+        }
+    }
+    g.filter = .Some(d)
+    if !together { g.ask_filter(i, [m.content.clone()], .Lines([said.clone()])) }
+}
+
+fn SaidLine.has_signature(s: SaidLine, signature: [u8]) -> bool { if s.message is .Some(m) { m.signature == signature } else { false } }
+
+/// Once a tick: takes the answers that came, does what waited for them, and hands out the next questions.
+fn Game.hear_filter(mut g: Game, w: Wires) needs { std.sys.Clock } {
+    if g.filter is .None { return }
+    for _ in 0..FILTER_QUEUE {
+        let .Ok(done) = w.filtered.try_recv() else { break }
+        let .Some(d) = std.mem.replace(mut g.filter, .None) else { return }
+        let next: Option<FilterWait> = .None
+        if d.line_of(done.conn) is .Some(k) {
+            if d.lines[k].busy && !d.lines[k].waiting.is_empty() {
+                let first = d.lines[k].waiting.remove(0) catch { std.NotFound => return }
+                if !d.lines[k].gone { next = .Some(first) }
+            }
+            d.lines[k].busy = false
+        }
+        g.filter = .Some(d)
+        if move next is .Some(wait) { g.after_filter(w, done.conn, wait, done.masks) }
+    }
+    let .Some(d) = std.mem.replace(mut g.filter, .None) else { return }
+    let floods: Vec<u64> = []
+    for k in 0..d.lines.len() {
+        if d.lines[k].flooded && !d.lines[k].gone { floods.push(d.lines[k].conn) }
+        if d.lines[k].busy || d.lines[k].waiting.is_empty() { continue }
+        let job = FilterJob { conn: d.lines[k].conn, id: d.lines[k].id.clone(), name: d.lines[k].name.clone(), ask: d.lines[k].waiting[0].ask.clone() }
+        // With no room it is asked in a later tick.
+        if w.unfiltered.try_send(job).is_err() { break }
+        d.lines[k].busy = true
+    }
+    d.lines.retain({ l => !l.gone || l.busy || !l.waiting.is_empty() })
+    g.filter = .Some(d)
+    for conn in floods { if g.find(conn) is .Some(i) { g.drop_player(w, i, "disconnect.spam") } }
+}
+
+/// What a player's texts waited for, now that `masks` say what others may see of them.
+fn Game.after_filter(mut g: Game, w: Wires, conn: u64, move wait: FilterWait, masks: Vec<mcconf.TextMask>) needs { std.sys.Clock } {
+    let .Some(i) = g.find(conn) else { return }
+    if g.players[i].dropped || masks.is_empty() { return }
+    let old = g.visit(g.players[i].dim)
+    match wait.then {
+        .Nothing => {},
+        .Chat(m) => {
+            let message = m.clone()
+            message.mask = masks[0].clone()
+            g.pass_chat_on(w, i, message)
+        },
+        .Lines(lines) => {
+            let hidden = false
+            for line in lines {
+                let said = line.clone()
+                if line.message is .Some(m) {
+                    let message = m.clone()
+                    message.mask = masks[0].clone()
+                    said.message = .Some(message)
+                }
+                if g.say_line(said, .Some(i)) { hidden = true }
+            }
+            if hidden { g.players[i].say_filtered() }
+            g.finish_command(w)
+        },
+        .Book(b) => g.write_book(i, b, masks),
+        .Sign { pos, back, lines } => g.write_sign(i, pos, back, lines, masks),
+    }
+    let _ = g.visit(old)
+}
+
+/// Asks the service until the queue closes. Whatever it does or fails to do, an answer goes back: without one that can be
+/// used the text is hidden, as in vanilla.
+pub fn filter_worker(w: Wires, setup: mcconf.FilterSetup) needs { std.sys.Process, std.sys.Clock } {
+    while (try w.unfiltered.recv()).ok() is .Some(job) {
+        let masks: Vec<mcconf.TextMask> = []
+        match job.ask {
+            .Comes | .Goes => {
+                let comes = job.ask is .Comes
+                if !setup.tell(comes, job.id, job.name) && !w.stopping() {
+                    w.log_as("WARN", "Failed to send join/leave packet to ${if comes { setup.join_url } else { setup.leave_url }} for player ${job.name}")
+                }
+            },
+            .Texts(texts) => for text in texts {
+                // Nobody waits for the rest once the server stops.
+                if w.stopping() { return }
+                match setup.ask(job.id, job.name, text) {
+                    .Some(m) => masks.push(m),
+                    .None => {
+                        w.log_as("WARN", "Failed to validate message '${text.replace("\n", " ")}'")
+                        masks.push(.Hidden)
+                    },
+                }
+            },
+        }
+        if w.filtered.send(FilterDone { conn: job.conn, masks }).is_err() { return }
+    }
+}

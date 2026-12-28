@@ -35,6 +35,10 @@ priv struct Flattened {
     /// The states met so far, and where in them each legacy state is.
     flats: Vec<FlatState>
     known: Vec<u16>
+    /// `state_identity` of each legacy state asked for so far.
+    same: Vec<u16>
+    /// By legacy ID: bit 0 for one of `VIRTUAL`, bit 1 for one of `FIXED`.
+    kinds: Vec<u8>
     made: Vec<FlatState>
     /// The block entities in the order they came, and where the one at each position is.
     entities: Vec<Option<Tag>>
@@ -46,6 +50,13 @@ priv struct Flattened {
 priv fn flat_of(c: Flattened, state: i32) -> view FlatState {
     if state >= MADE { return c.made[(state - MADE).to_u64()] }
     c.flats[c.known[state.to_u64()].to_u64()]
+}
+
+/// `state_identity`, looked up once for each state.
+priv fn identity(mut c: Flattened, id: i32) -> i32 {
+    if id <= 0 || id >= 4096 { return 0 }
+    if c.same[id.to_u64()] == NONE { c.same[id.to_u64()] = state_identity(id).to_u16() }
+    c.same[id.to_u64()].to_i32()
 }
 
 /// `getBlock`: the state at a chunk position, air outside the chunk or where there's no section.
@@ -151,28 +162,40 @@ priv fn nibble(layer: [i8], index: u64) -> i32 {
 /// Whether the block at `i` in a section is at an edge, and which.
 priv fn edge(i: i32) -> i32 { side_mask((i & 15) == 0, (i & 15) == 15, ((i >> 4) & 15) == 0, ((i >> 4) & 15) == 15) }
 
+priv fn holds_blocks(section: Tag) -> bool {
+    match section {
+        .Compound(m) => m.contains("Blocks"),
+        _ => false,
+    }
+}
+
+/// A section's blocks, each `id << 4 | data`, or none where they aren't as vanilla reads them.
+@overflow(wrap)
+priv fn legacy_ids(section: Tag) -> Option<Vec<i32>> {
+    let .Compound(m) = section else { return .None }
+    let blocks = byte_buffer(m.at("Blocks"))?
+    let data = nibbles(m, "Data")?
+    let add = nibbles(m, "Add")?
+    if blocks.len() < 4096 { return .None }
+    let ids: Vec<i32> = Vec.with_capacity(4096)
+    for i in 0u64..4096 { ids.push((nibble(add, i) << 12) | ((blocks[i].to_i32() & 255) << 4) | nibble(data, i)) }
+    .Some(ids)
+}
+
 /// `Section.upgrade`: a section's legacy blocks read into the chunk, with the sides its blocks
 /// that need their neighbours touch put in `sides`. False where vanilla throws: blocks it can't
 /// read or too few of them, nibbles that aren't 2048 bytes, or a height outside the chunk.
 @overflow(wrap)
-priv fn upgrade_section(mut c: Flattened, section: Tag, mut sides: i32) -> bool {
+priv fn upgrade_section(mut c: Flattened, move section: Tag, mut sides: i32) -> bool {
     let y: i32 = 0
     let ids: Vec<i32> = []
     let has_data = false
-    if section is .Compound(m) {
-        y = int_or(m, "Y", 0)
-        has_data = m.contains("Blocks")
+    if section.fields().is_some() {
+        y = entity_int(section, "Y")
+        has_data = holds_blocks(section)
         if has_data {
-            let blocks = byte_buffer(m.at("Blocks")) ?? return false
-            let data = nibbles(m, "Data") ?? return false
-            let add = nibbles(m, "Add") ?? return false
-            if blocks.len() < 4096 { return false }
-            ids = Vec.with_capacity(4096)
-            for i in 0u64..4096 {
-                let id = (nibble(add, i) << 12) | ((blocks[i].to_i32() & 255) << 4) | nibble(data, i)
-                ids.push(id)
-                if VIRTUAL.any(|x| x == id >> 4) { sides |= edge(i.to_i32()) }
-            }
+            ids = legacy_ids(section) ?? return false
+            for i in 0u64..4096 { if c.kinds[(ids[i] >> 4).to_u64()] & 1 != 0 { sides |= edge(i.to_i32()) } }
         }
     }
     if y < 0 || y > 15 { return false }
@@ -186,14 +209,14 @@ priv fn upgrade_section(mut c: Flattened, section: Tag, mut sides: i32) -> bool 
             c.ids[i] = -1
         }
     }
-    c.sections[sy] = .Some(section.clone())
+    c.sections[sy] = .Some(section)
     c.has_data[sy] = has_data
     if !has_data { return true }
     set_block(mut c, y << 12, AIR)
     for i in 0u64..4096 {
         c.ids[sy * 4096 + i] = (ids[i] >> 4).to_i16()
         // Air is the first section's most common block by far, and any other comes in runs.
-        let state = if i > 0 && ids[i] == ids[i - 1] { c.palettes[sy][c.blocks[sy * 4096 + i - 1].to_u64()] } else { state_identity(ids[i]) }
+        let state = if i > 0 && ids[i] == ids[i - 1] { c.palettes[sy][c.blocks[sy * 4096 + i - 1].to_u64()] } else { identity(mut c, ids[i]) }
         set_block(mut c, (y << 12) | i.to_i32(), state)
     }
     true
@@ -302,6 +325,24 @@ pub fn palette_bits(n: u64) -> i32 {
 /// How many longs hold 4096 values of `bits` packed across longs.
 pub fn packed_longs(bits: i32) -> u64 { 64 * bits.to_u64() }
 
+/// 4096 values of `bits` each, packed across longs. Each is below `1 << bits`.
+@overflow(wrap)
+priv fn pack_across(values: [u16], bits: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(64 * bits)
+    let word: u64 = 0
+    let used: u64 = 0
+    for v in values {
+        word |= v.to_u64() << used
+        used += bits
+        if used >= 64 {
+            out.push(word.to_i64())
+            used -= 64
+            word = if used == 0 { 0 } else { v.to_u64() >> (bits - used) }
+        }
+    }
+    out
+}
+
 /// `PackedBitStorage.set`: `value` put at `index` of `data`, values of `bits` each packed across longs.
 @overflow(wrap)
 pub fn packed_set(mut data: Vec<i64>, bits: i32, index: i32, value: i32) {
@@ -343,8 +384,7 @@ priv fn write_section(c: Flattened, sy: u64, move section: Tag) -> Tag {
                 palette.push(Tag.Compound(if f.name == "%%FILTER_ME%%" { flat_state(0).compound() } else { f.compound() }))
             }
             let bits = palette_bits(palette.len())
-            let data: Vec<i64> = Vec.filled(packed_longs(bits), 0i64)
-            for i in 0i32..4096 { packed_set(mut data, bits, i, c.blocks[sy * 4096 + i.to_u64()].to_i32()) }
+            let data = pack_across(c.blocks[sy * 4096..sy * 4096 + 4096], bits.to_u64())
             out.put("Palette", Tag.List(palette))
             out.put("BlockStates", Tag.LongArray(data))
             for key in ["Blocks", "Data", "Add"] { out.drop(key) }
@@ -364,7 +404,9 @@ priv fn write_section(c: Flattened, sy: u64, move section: Tag) -> Tag {
 @overflow(wrap)
 pub fn palette_chunk(mut l: Fields) -> bool {
     if !l.contains("Sections") { return true }
-    let sections = stream_of(l.at("Sections").to_owned()) ?? return true
+    if !is_stream(l.at("Sections")) { return true }
+    // Their places are kept for what is put at the end.
+    let sections = stream_of(l.lift("Sections") ?? .End) ?? []
     let c = Flattened {
         sections: Vec.filled(16, Option<Tag>.None),
         has_data: Vec.filled(16, false),
@@ -374,6 +416,8 @@ pub fn palette_chunk(mut l: Fields) -> bool {
         ids: Vec.filled(65536, -1i16),
         flats: [],
         known: Vec.filled(4096, NONE),
+        same: Vec.filled(4096, NONE),
+        kinds: Vec.filled(4096 * 16, 0u8),
         made: [FlatState { name: "minecraft:air", properties: "" }],
         entities: [],
         places: Map.new(),
@@ -381,26 +425,29 @@ pub fn palette_chunk(mut l: Fields) -> bool {
     let cx = int_or(l, "xPos", 0) << 4
     let cz = int_or(l, "zPos", 0) << 4
     if l.contains("TileEntities") {
-        if stream_of(l.at("TileEntities").to_owned()) is .Some(entities) {
-            for e in entities {
+        if is_stream(l.at("TileEntities")) {
+            let entities = stream_of(l.lift("TileEntities") ?? .End) ?? []
+            for e in move entities {
                 let x = entity_int(e, "x").wrapping_sub(cx) & 15
                 let z = entity_int(e, "z").wrapping_sub(cz) & 15
                 let key = (entity_int(e, "y") << 8) | (z << 4) | x
                 // A second at one place takes the first's value, in the first's place.
                 if c.places.get_view(key) is .Some(at) {
                     let i = at.to_owned()
-                    c.entities[i] = .Some(e.clone())
+                    c.entities[i] = .Some(e)
                 } else {
                     c.places.insert(key, c.entities.len())
-                    c.entities.push(.Some(e.clone()))
+                    c.entities.push(.Some(e))
                 }
             }
         }
     }
     let alpha = bool_or(l, "convertedFromAlphaFormat", false)
     let sides: i32 = 0
-    for s in sections {
-        if !upgrade_section(mut c, s, mut sides) { return false }
+    for id in VIRTUAL { c.kinds[id.to_u64()] |= 1 }
+    for id in FIXED { c.kinds[id.to_u64()] |= 2 }
+    for s in move sections {
+        if !upgrade_section(mut c, move s, mut sides) { return false }
     }
     for sy in 0u64..16 {
         if !c.has_data[sy] { continue }
@@ -408,7 +455,7 @@ pub fn palette_chunk(mut l: Fields) -> bool {
         let order: Vec<i32> = []
         for i in sy * 4096..sy * 4096 + 4096 {
             let id = c.ids[i].to_i32()
-            if FIXED.any(|x| x == id) && !order.contains(id) { order.push(id) }
+            if id >= 0 && c.kinds[id.to_u64()] & 2 != 0 && !order.contains(id) { order.push(id) }
         }
         for id in order {
             for i in sy * 4096..sy * 4096 + 4096 {
@@ -417,7 +464,7 @@ pub fn palette_chunk(mut l: Fields) -> bool {
         }
     }
     let left: Vec<Tag> = []
-    for e in c.entities { if e is .Some(t) { left.push(t.clone()) } }
+    for i in 0..c.entities.len() { if c.entities[i].take() is .Some(t) { left.push(move t) } }
     if left.is_empty() { l.drop("TileEntities") } else { l.put("TileEntities", Tag.List(left)) }
     let indices = Fields.new()
     let written: Vec<Tag> = []
@@ -427,7 +474,7 @@ pub fn palette_chunk(mut l: Fields) -> bool {
         let update: Vec<i32> = []
         for i in 0i32..4096 {
             let id = c.ids[sy * 4096 + i.to_u64()].to_i32()
-            if VIRTUAL.any(|x| x == id) && edge(i) == 0 { update.push(i) }
+            if id >= 0 && c.kinds[id.to_u64()] & 1 != 0 && edge(i) == 0 { update.push(i) }
         }
         indices.put("$sy", Tag.IntArray(update))
     }

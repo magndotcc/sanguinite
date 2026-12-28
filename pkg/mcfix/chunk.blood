@@ -90,7 +90,12 @@ pub fn upgrade_chunk_to(move given: Fields, version: i32, context: ChunkContext,
     let marked = false
     let last = last_key(fix_keys(), to)
     let states_from = from
-    for key in chunk_merged(fix_keys(), chunk_keys()) {
+    let own_keys = chunk_keys()
+    // At first, and after each of the chunk's own fixes, all its sections are gone through: what those made must be read as the
+    // types do.
+    let states = States { all: true, search: true, live: [], names: Map.new() }
+    let made = true
+    for key in chunk_merged(fix_keys(), own_keys) {
         if key <= from * 10 || key > to * 10 { continue }
         // 5123's `WriteAndReadFix` reads the chunk again.
         // 1451.1's `ChunkPalettedStorageFix`, 1466's `ChunkToProtochunkFix`, 2970's
@@ -99,17 +104,22 @@ pub fn upgrade_chunk_to(move given: Fields, version: i32, context: ChunkContext,
         let states_to = if key == last { to } else if again { key / 10 } else { 0 }
         let r = Run { key, from, first, to, chunk: true, states_from, states_to, read_again: key > 51230 }
         first = false
+        // 1450 makes states of numbers, and 5006 renames the fields of all states.
+        states.all = made || changes_biomes(key) || key == 14500 || key == 50060
+        made = own_keys.contains(key) || key == 14500
         if key <= 28420 {
             // Inside `Level` until `ChunkRenamesFix` lifts it out.
             if take_compound(mut root, "Level") is .Some(level) {
                 let l = level
-                chunk_parts(mut r, mut l, true)
+                chunk_parts(mut r, mut l, true, mut states)
                 root.put("Level", Tag.Compound(l))
             }
         } else {
-            chunk_parts(mut r, mut root, false)
+            chunk_parts(mut r, mut root, false, mut states)
         }
         chunk_rule(mut r, mut root, context.dimension)
+        // The fixes that make palettes, or put them elsewhere.
+        if key == 14500 || key == 14511 || key == 14960 || key == 28320 || key == 28420 { states.search = true }
         if again {
             if key <= 28420 {
                 if take_compound(mut root, "Level") is .Some(level) {
@@ -296,7 +306,7 @@ priv fn poi_section(key: i32, move t: Tag) -> Tag {
 priv fn chunk_each(mut r: Run, mut m: Fields, key: str, f: Part) {
     if m.take(key) is .Some(held) {
         // An array reads as a list of its numbers, and is written as one.
-        match (if stream_of(held.clone()) is .Some(l) { Tag.List(l) } else { held }) {
+        match move (if held.is_array() { Tag.List(stream_of(move held) ?? []) } else { move held }) {
             .List(items) => {
                 let out: Vec<Tag> = []
                 for e in move items {
@@ -332,10 +342,12 @@ priv fn each_at(k: i32, mut m: Fields, key: str, f: fn(i32, move Tag) -> Tag) {
 
 // The parts of a chunk, or of its `Level` (`old`), for the fixes of `r.key`: its entities, block
 // entities, the blocks its ticks name, its sections' block states and biomes, and its starts.
-priv fn chunk_parts(mut r: Run, mut m: Fields, old: bool) {
+// Its sections and ticks are left alone where this fix can't change them, but for the place their keys get.
+priv fn chunk_parts(mut r: Run, mut m: Fields, old: bool, mut states: States) {
     entity_list(mut r, mut m, if old { "Entities" } else { "entities" })
     chunk_each(mut r, mut m, if old { "TileEntities" } else { "block_entities" }, .BlockEntity)
-    each_tick(r.key, mut m, if old { "TileTicks" } else { "block_ticks" }, block_tick)
+    let ticks: str = if old { "TileTicks" } else { "block_ticks" }
+    if states.all || changes_blocks(r.key) { each_tick(r.key, mut m, ticks, block_tick) } else if m.contains(ticks) && ticks_read(m.at(ticks)) { m.put_last(ticks) }
     if !old && r.key >= 51230 {
         each_tick(r.key, mut m, "fluid_ticks", fluid_tick)
         if take_compound(mut m, "UpgradeData") is .Some(ud) {
@@ -345,7 +357,15 @@ priv fn chunk_parts(mut r: Run, mut m: Fields, old: bool) {
             m.put("UpgradeData", Tag.Compound(u))
         }
     }
-    each_at(r.key, mut m, if old { "Sections" } else { "sections" }, section_part)
+    let sections: str = if old { "Sections" } else { "sections" }
+    if states.all {
+        each_at(r.key, mut m, sections, section_part)
+        if states.search { states.find(m, sections, r.key <= 28320) }
+        states.search = false
+    } else {
+        if changes_blocks(r.key) { states.fix(mut m, sections, r.key) }
+        m.put_last(sections)
+    }
     if r.key == 27010 {
         if take_compound(mut m, if old { "Structures" } else { "structures" }) is .Some(s) {
             let structures = s
@@ -366,6 +386,93 @@ priv fn chunk_parts(mut r: Run, mut m: Fields, old: bool) {
             }
             m.put(if old { "Structures" } else { "structures" }, Tag.Compound(structures))
         }
+    }
+}
+
+// The block states in the sections' palettes that a fix can change, so that the others, nearly all, are gone through only
+// where a chunk's own fix may have made them.
+priv struct States {
+    /// Whether the fix at hand has to go through all of them, and look for those in `live` again.
+    all: bool
+    search: bool
+    /// The place of each: its section's in the list, and its own in the palette.
+    live: Vec<(u64, u64)>
+    /// `block_changes` of the names met so far.
+    names: Map<str, bool>
+}
+
+priv fn States.find(mut s: States, m: Fields, key: str, old: bool) {
+    s.live.clear()
+    let at = m.find(key) ?? return
+    let sections = m.value_at(at).list() ?? return
+    for i in 0..sections.len() {
+        let fields = sections[i].fields() ?? continue
+        s.find_in_section(fields, i, old)
+    }
+}
+
+priv fn States.find_in_section(mut s: States, section: Fields, i: u64, old: bool) {
+    let at = section.find(if old { "Palette" } else { "block_states" }) ?? return
+    if old {
+        s.find_in_palette(section.value_at(at), i)
+    } else if section.value_at(at).fields() is .Some(held) {
+        if held.find("palette") is .Some(p) { s.find_in_palette(held.value_at(p), i) }
+    }
+}
+
+priv fn States.find_in_palette(mut s: States, palette: Tag, i: u64) {
+    let .List(entries) = palette else { return }
+    for j in 0..entries.len() {
+        let state = entries[j].fields() ?? continue
+        let name = string_at(state, "Name") ?? continue
+        let lives = s.names.get_cloned_str(name) ?? {
+            let new = block_changes(name)
+            s.names.insert(name.clone(), new)
+            new
+        }
+        if lives { s.live.push((i, j)) }
+    }
+}
+
+// The fix of `key` on those in `live`.
+priv fn States.fix(s: States, mut m: Fields, key: str, k: i32) {
+    if s.live.is_empty() { return }
+    let sections = match move (m.lift(key) ?? return) {
+        .List(l) => l,
+        // `live` is empty then.
+        _ => return,
+    }
+    let at: u64 = 0
+    while at < s.live.len() {
+        let i = s.live[at].0
+        let end = at
+        while end < s.live.len() && s.live[end].0 == i { end += 1 }
+        let section = std.mem.replace(mut sections[i], .End).into_fields()
+        if k <= 28320 {
+            section.put("Palette", fix_places(section.lift("Palette") ?? .End, s.live[at..end], k))
+        } else {
+            let held = (section.lift("block_states") ?? .End).into_fields()
+            held.put("palette", fix_places(held.lift("palette") ?? .End, s.live[at..end], k))
+            section.put("block_states", Tag.Compound(held))
+        }
+        sections[i] = Tag.Compound(section)
+        at = end
+    }
+    m.put(key, Tag.List(sections))
+}
+
+priv fn fix_places(move palette: Tag, places: [(u64, u64)], k: i32) -> Tag {
+    match move palette {
+        .List(items) => {
+            let all = items
+            for (_, j) in places {
+                let state = std.mem.replace(mut all[j], .End).into_fields()
+                fix_block_state_between(mut state, k - 1, k)
+                all[j] = Tag.Compound(state)
+            }
+            Tag.List(all)
+        },
+        other => other,
     }
 }
 
@@ -455,8 +562,9 @@ priv fn fix_biome_palette(key: i32, mut c: Fields, field: str) {
 @overflow(wrap)
 priv fn chunk_states(key: i32, move t: Tag) -> Tag {
     match move t {
+        .List(items) if !changes_blocks(key) => return Tag.List(items),
         .List(items) => {
-            let out: Vec<Tag> = []
+            let out: Vec<Tag> = Vec.with_capacity(items.len())
             for s in move items {
                 let fixed = match move s {
                     .Compound(m) => {
@@ -473,6 +581,9 @@ priv fn chunk_states(key: i32, move t: Tag) -> Tag {
         t => return t,
     }
 }
+
+// Whether `rename_biome` renames any of a section's biomes at `key`. They aren't in the sections before 2832.
+priv fn changes_biomes(key: i32) -> bool { key == 28380 || key == 28430 }
 
 // The biome renames, `NamespacedTypeRenameFix`es of `BIOME`: the Nether's at 2552, 2553's
 // `BiomeFix` of the names from before the flattening, Caves & Cliffs' at 2838, and the deep warm
@@ -613,14 +724,14 @@ priv fn name_chunk_items(mut r: Run, mut m: Fields, schema: i32) {
             match move held {
                 .List(items) => {
                     let out: Vec<Tag> = []
-                    for e in items {
-                        let fixed = match e {
+                    for e in move items {
+                        let fixed = match move e {
                             .Compound(c) => {
-                                let cc = c.clone()
+                                let cc = c
                                 name_read_items(mut cc, schema, true, mut r.warnings)
                                 Tag.Compound(cc)
                             },
-                            other => other.clone(),
+                            other => other,
                         }
                         out.push(move fixed)
                     }
@@ -777,54 +888,62 @@ priv fn packed_get(data: [i64], bits: i32, index: i32) -> i32 {
     (((ushr(data[start.to_u64()], start_bit.to_i64())) | (data[end.to_u64()] << shift.to_i64())) & mask).to_i32()
 }
 
-// `TrappedChestBlockEntityFix` (1624): each chest block entity where a section's blocks have a
-// trapped chest made a trapped chest's, as `LeavesFix.Section` reads the blocks. Where a
-// section's states don't have the length its palette needs, the storage throws.
+// Where the sections have trapped chests. False where a section's states don't have the length its palette needs.
 @overflow(wrap)
-priv fn trapped_chests(mut r: Run, mut l: Fields) {
-    if !l.contains("Sections") { return }
-    let .List(sections) = l.at("Sections").to_owned() else { return }
-    let chests: Set<i32> = Set.new()
-    for s in sections {
-        let .Compound(sc) = s else { continue }
-        let palette: Vec<Tag> = []
-        if sc.contains("Palette") { if sc.at("Palette").list() is .Some(p) { palette = p.to_vec() } }
+priv fn find_trapped(sections: Tag, mut chests: Set<i32>) -> bool {
+    let .List(all) = sections else { return true }
+    for s in all {
+        let .Some(sc) = s.fields() else { continue }
+        let at = sc.find("Palette") ?? continue
+        let .Some(palette) = sc.value_at(at).list() else { continue }
         let ids: Vec<i32> = []
-        for i in 0..palette.len() {
-            let p: view Tag = palette[i]
-            let name = match p.fields() {
-                .Some(pm) => string_at(pm, "Name") ?? "",
-                _ => "",
-            }
-            if name == "minecraft:trapped_chest" { ids.push(i.to_i32()) }
-        }
+        for i in 0..palette.len() { if tag_name(palette[i], "") == "minecraft:trapped_chest" { ids.push(i.to_i32()) } }
         if ids.is_empty() { continue }
-        let packed: Vec<i64> = if sc.contains("BlockStates") { longs_of(sc.at("BlockStates").to_owned()) } else { [] }
+        let packed: Vec<i64> = if sc.contains("BlockStates") { longs_of(sc.at("BlockStates")) } else { [] }
         let bits = std.num.max(ceil_log2(palette.len().to_i32()), 4)
-        if packed.len() != ((4096 * bits + 63) / 64).to_u64() {
-            r.throws = true
-            return
-        }
+        if packed.len() != ((4096 * bits + 63) / 64).to_u64() { return false }
         let y = int_or(sc, "Y", 0)
         for i in 0i32..4096 {
             if ids.contains(packed_get(packed, bits, i)) { chests.insert((y << 12) | i) }
         }
     }
+    true
+}
+
+// A palette entry's `Name`, or `fallback`.
+priv fn tag_name(t: Tag, fallback: str) -> str {
+    match t {
+        .Compound(m) => string_at(m, "Name") ?? fallback.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+// `TrappedChestBlockEntityFix` (1624): each chest block entity where a section's blocks have a
+// trapped chest made a trapped chest's, as `LeavesFix.Section` reads the blocks. Where a
+// section's states don't have the length its palette needs, the storage throws.
+@overflow(wrap)
+priv fn trapped_chests(mut r: Run, mut l: Fields) {
+    if !l.contains("Sections") || l.at("Sections").list().is_none() { return }
+    let chests: Set<i32> = Set.new()
+    if !find_trapped(l.at("Sections"), mut chests) {
+        r.throws = true
+        return
+    }
     let cx = int_or(l, "xPos", 0)
     let cz = int_or(l, "zPos", 0)
     let .Some(entities) = take_list(mut l, "TileEntities") else { return }
     let out: Vec<Tag> = []
-    for e in entities {
-        match e {
+    for e in move entities {
+        match move e {
             .Compound(m) => {
-                let c = m.clone()
+                let c = m
                 let x = int_or(c, "x", 0) - (cx << 4)
                 let y = int_or(c, "y", 0)
                 let z = int_or(c, "z", 0) - (cz << 4)
                 if c.contains("id") && chests.contains((y << 8) | (z << 4) | x) { c.put("id", Tag.Str("minecraft:trapped_chest")) }
                 out.push(Tag.Compound(c))
             },
-            other => out.push(other.clone()),
+            other => out.push(move other),
         }
     }
     l.put("TileEntities", Tag.List(out))
@@ -883,19 +1002,19 @@ priv fn add_padding(size: i32, bits: i32, data: [i64]) -> Vec<i64> {
 priv fn align_storage(mut l: Fields) {
     if take_list(mut l, "Sections") is .Some(sections) {
         let out: Vec<Tag> = []
-        for s in sections {
-            match s {
+        for s in move sections {
+            match move s {
                 .Compound(m) => {
-                    let c = m.clone()
+                    let c = m
                     let bits: i32 = 0
                     if c.contains("Palette") { if c.at("Palette").list() is .Some(p) { bits = std.num.max(ceil_log2(p.len().to_i32()), 4) } }
                     if bits != 0 && (bits & (bits - 1)) != 0 && c.contains("BlockStates") {
-                        let packed = longs_of(c.at("BlockStates").to_owned())
+                        let packed = longs_of(c.at("BlockStates"))
                         c.put("BlockStates", Tag.LongArray(add_padding(4096, bits, packed)))
                     }
                     out.push(Tag.Compound(c))
                 },
-                other => out.push(other.clone()),
+                other => out.push(move other),
             }
         }
         l.put("Sections", Tag.List(out))
@@ -1147,27 +1266,43 @@ priv fn air_state() -> Tag {
 // `makeOptimizedPalettedContainer`: a section's old `Palette` and `BlockStates` as a container,
 // its palette padded with air to the size its data was written for.
 @overflow(wrap)
-priv fn optimized_container(palette: Tag, data: Tag) -> Tag {
-    let entries: Vec<Tag> = []
-    match palette.list() {
-        .Some(items) => {
-            for e in items {
-                entries.push(e.clone())
-            }
-        },
-        _ => {},
-    }
-    if entries.len() == 1 { return container(palette.clone(), .None) }
-    let bits_of_data = longs_of(data).len().to_i64() * 64
+priv fn optimized_container(move palette: Tag, move data: Tag) -> Tag {
+    let count = match palette.list() { .Some(items) => items.len(), _ => 0 }
+    if count == 1 { return container(move palette, .None) }
+    let bits_of_data = long_count(data).to_i64() * 64
     let estimated = bits_of_data / 4096
-    let expected = ceil_log2(entries.len().to_i32()).to_i64()
-    if estimated <= expected { return container(palette.clone(), Option.Some(data.clone())) }
+    let expected = ceil_log2(count.to_i32()).to_i64()
+    if estimated <= expected { return container(move palette, Option.Some(data)) }
+    let entries: Vec<Tag> = match move palette {
+        .List(items) => items,
+        _ => [],
+    }
     let minimum = (1 << (estimated - 1).to_i32()) + 1
     let extra = minimum - entries.len().to_i32()
     for _ in 0i32..extra {
         entries.push(air_state())
     }
-    container(Tag.List(entries), Option.Some(data.clone()))
+    container(Tag.List(entries), Option.Some(data))
+}
+
+// How many numbers `longs_of` gives.
+priv fn long_count(t: Tag) -> u64 {
+    match t {
+        .LongArray(v) => v.len(),
+        _ => longs_of(t).len(),
+    }
+}
+
+// Whether a palette has a block but air, `non_air`, and one that comes with the features.
+priv fn palette_has(palette: Tag, mut non_air: bool, mut feature: bool) {
+    let .List(entries) = palette else { return }
+    for e in entries {
+        let name = tag_name(e, "minecraft:air")
+        if name != "minecraft:air" {
+            non_air = true
+            if !feature && !before_features(name) { feature = true }
+        }
+    }
 }
 
 // `PoorMansPalettedContainer.get`: the palette's entry at a section's `(x, y, z)`, or none.
@@ -1201,18 +1336,14 @@ priv fn name_or(t: Option<Tag>, fallback: str) -> str {
 }
 
 // The blocks `predictChunkStatusBeforeSurface` counts as made before features.
-priv fn before_features(name: str) -> bool {
-    let names: [str; 34] = [
-        "air", "basalt", "bedrock", "blackstone", "calcite", "cave_air", "coarse_dirt", "crimson_nylium", "dirt", "end_stone",
-        "grass_block", "gravel", "ice", "lava", "mycelium", "nether_wart_block", "netherrack", "orange_terracotta", "packed_ice", "podzol",
-        "powder_snow", "red_sand", "red_sandstone", "sand", "sandstone", "snow_block", "soul_sand", "soul_soil", "stone", "terracotta",
-        "warped_nylium", "warped_wart_block", "water", "white_terracotta",
-    ]
-    for n in names {
-        if name == "minecraft:${n}" { return true }
-    }
-    false
-}
+priv fn before_features(name: str) -> bool { is_vanilla_in(name, BEFORE_FEATURES) }
+
+priv const BEFORE_FEATURES: [str; 34] = [
+    "air", "basalt", "bedrock", "blackstone", "calcite", "cave_air", "coarse_dirt", "crimson_nylium", "dirt", "end_stone",
+    "grass_block", "gravel", "ice", "lava", "mycelium", "nether_wart_block", "netherrack", "orange_terracotta", "packed_ice", "podzol",
+    "powder_snow", "red_sand", "red_sandstone", "sand", "sandstone", "snow_block", "soul_sand", "soul_soil", "stone", "terracotta",
+    "warped_nylium", "warped_wart_block", "water", "white_terracotta",
+]
 
 priv fn chunk_in_list(s: str, names: [str]) -> bool {
     for n in names {
@@ -1258,36 +1389,25 @@ priv fn chunk_height_and_biome(mut r: Run, mut level: Fields, dimension: str, ge
             .List(sections) => {
                 let done: Set<i32> = Set.new()
                 let out: Vec<Tag> = []
-                for s in sections {
-                    let m: Fields = match s.fields() {
-                        .Some(c) => c.to_owned(),
-                        _ => Fields.new(),
-                    }
+                for s in move sections {
+                    let m = (move s).into_fields()
                     let y = int_or(m, "Y", 0)
                     let held = air.clone()
                     if m.contains("Palette") {
-                        match m.at("Palette").list() {
-                            .Some(entries) => {
-                                for e in entries {
-                                    let name = name_or(Option.Some(e.clone()), "minecraft:air")
-                                    if name != "minecraft:air" {
-                                        non_air = true
-                                        if !feature && !before_features(name) { feature = true }
-                                    }
-                                }
-                            },
-                            _ => {},
-                        }
+                        palette_has(m.at("Palette"), mut non_air, mut feature)
                         // States with more bits than any section has would fill the palette with air without end.
-                        if m.contains("BlockStates") && longs_of(m.at("BlockStates")).len() > 64 * 14 {
+                        if m.contains("BlockStates") && long_count(m.at("BlockStates")) > 64 * 14 {
                             r.throws = true
                             return
                         }
-                        if m.contains("BlockStates") { held = optimized_container(m.at("Palette"), m.at("BlockStates")) }
+                        if m.contains("BlockStates") {
+                            // Both are taken out below. Until then their keys count, for the size of Java's table.
+                            let palette = m.lift("Palette") ?? .End
+                            held = optimized_container(move palette, m.lift("BlockStates") ?? .End)
+                        }
                     }
-                    let result = m.clone()
                     let index = y - min_section
-                    if index >= 0 && index.to_u64() < biomes.len() { result.put("biomes", biomes[index.to_u64()].clone()) }
+                    if index >= 0 && index.to_u64() < biomes.len() { m.put("biomes", biomes[index.to_u64()].clone()) }
                     done.insert(y)
                     if int_or(m, "Y", std.i32.MAX) == 0 {
                         match held.fields() {
@@ -1305,10 +1425,10 @@ priv fn chunk_height_and_biome(mut r: Run, mut level: Fields, dimension: str, ge
                             _ => {},
                         }
                     }
-                    result.put("block_states", move held)
-                    result.drop("Palette")
-                    result.drop("BlockStates")
-                    out.push(Tag.Compound(result))
+                    m.put("block_states", move held)
+                    m.drop("Palette")
+                    m.drop("BlockStates")
+                    out.push(Tag.Compound(m))
                 }
                 for i in 0..biomes.len() {
                     let b: view Tag = biomes[i]
@@ -1667,11 +1787,11 @@ priv fn renamed_reads(key: str, v: Tag) -> bool {
 // `Level`'s fields lifted into the chunk, over any of the same name, and the typed ones renamed;
 // a typed one that doesn't read is gone.
 priv fn chunk_renames(mut root: Fields) {
-    let .Some(level) = take_compound(mut root, "Level") else { return }
+    let .Some(given) = take_compound(mut root, "Level") else { return }
+    let level = given
     for at in level.order() {
-        let key: view str = level.key_at(at)
-        let v: view Tag = level.value_at(at)
-        let name = key.to_owned()
+        let key: str = level.key_at(at).to_owned()
+        let name = key.clone()
         let renames: [(str, str); 5] = [("TileEntities", "block_entities"), ("TileTicks", "block_ticks"), ("Entities", "entities"), ("Sections", "sections"), ("Structures", "structures")]
         let typed = false
         for (a, b) in renames {
@@ -1681,9 +1801,9 @@ priv fn chunk_renames(mut root: Fields) {
             }
         }
         if name == "structures" {
-            match v.fields() {
-                .Some(s) => {
-                    let c = s.to_owned()
+            match move (level.lift_at(at)) {
+                .Compound(s) => {
+                    let c = s
                     if c.contains("Starts") {
                         match c.at("Starts") {
                             .Compound(_) => rename(mut c, "Starts", "starts"),
@@ -1696,10 +1816,10 @@ priv fn chunk_renames(mut root: Fields) {
                 },
                 _ => {},
             }
-        } else if typed && !renamed_reads(key, v) {
+        } else if typed && !renamed_reads(key, level.value_at(at)) {
             // Left out.
         } else {
-            root.put(name, v.to_owned())
+            root.put(name, level.lift_at(at))
         }
     }
 }

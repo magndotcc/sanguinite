@@ -78,6 +78,11 @@ priv fn decode_frame(
 /// yields one complete packet or `.None` while more input is needed.
 pub struct Decoder {
     buf: std.bytes.Bytes
+    /// How much of the front of `buf` was read. Moving the rest up after each packet would cost a client with thousands
+    /// of tiny ones in a read nothing, and the server a gigabyte of copying.
+    taken: u64
+    /// Frames without a packet that `next_into` passed over since `take_skipped`.
+    skipped: u64
     compression: Option<u64>
     scratch: std.compress.deflate.InflateScratch
     inflated: Vec<u8>
@@ -92,6 +97,8 @@ const KEEP_ROOM: u64 = 65_536
 pub fn Decoder.new() -> Decoder {
     Decoder {
         buf: std.bytes.Bytes.new(),
+        taken: 0,
+        skipped: 0,
         compression: .None,
         scratch: std.compress.deflate.InflateScratch.new(),
         inflated: Vec.new(),
@@ -120,20 +127,32 @@ pub fn Decoder.clear_compression(mut d: Decoder) {
 /// Appends bytes received from the network.
 pub fn Decoder.push(mut d: Decoder, bytes: [u8]) {
     if bytes.len() == 0 { return }
+    d.settle()
     d.buf.push_bytes(bytes)
     if d.buf.len() > KEEP_ROOM { d.grown = true }
 }
 
+/// Moves what is not read yet to the front of `buf`.
+pub fn Decoder.settle(mut d: Decoder) {
+    if d.taken == 0 { return }
+    d.buf.consume(d.taken)
+    d.taken = 0
+}
+
+/// How many empty frames came since the last call. They hold no packet, but reading them is work.
+pub fn Decoder.take_skipped(mut d: Decoder) -> u64 { std.mem.replace(mut d.skipped, 0) }
+
 /// Lets go of everything buffered: nothing more will be read.
 pub fn Decoder.forget(mut d: Decoder) {
     d.buf = std.bytes.Bytes.new()
+    d.taken = 0
     d.inflated = Vec.new()
     d.grown = false
 }
 
 /// Bytes buffered and not yet consumed as complete frames.
 pub fn Decoder.buffered(d: Decoder) -> u64 {
-    d.buf.len()
+    d.buf.len() - d.taken
 }
 
 /// Yields the next complete packet, or `.None` when the buffered bytes do not
@@ -148,22 +167,25 @@ pub fn Decoder.next_into(mut d: Decoder, mut packet: Packet) -> bool fails { Err
     loop {
         let parsed: Option<(u64, u64)> = {
             let view = d.buf.view_of()
-            parse_frame_len(view)?
+            parse_frame_len(view[d.taken..])?
         }
         let .Some(span) = parsed else { return false }
-        let end = span.1 + span.0
+        let start = d.taken + span.1
+        let end = start + span.0
         if end > d.buf.len() { return false }
         let found = {
-            let frame = d.buf.view_range(span.1, end)
+            let frame = d.buf.view_range(start, end)
             decode_frame(frame, d.compression, mut d.scratch, mut d.inflated, mut packet)?
         }
-        d.buf.consume(end)
+        d.taken = end
         if d.inflated.len() > KEEP_ROOM { d.inflated = Vec.new() }
-        if d.grown && d.buf.len() == 0 {
-            d.buf = std.bytes.Bytes.new()
+        if d.taken == d.buf.len() {
+            d.taken = 0
+            if d.grown { d.buf = std.bytes.Bytes.new() } else { d.buf.clear() }
             d.grown = false
         }
         if found { return true }
+        d.skipped += 1
     }
 }
 
@@ -175,7 +197,7 @@ pub fn Decoder.trouble(d: Decoder, e: Error) -> str {
         .FrameTooLarge => return "io.netty.handler.codec.CorruptedFrameException: length wider than 21-bit",
         _ => {},
     }
-    let r = Reader.new(d.buf.view_of())
+    let r = Reader.new(d.buf.view_of()[d.taken..])
     let len = (r.var_int() ?? 0).to_i64()
     let declared = r.var_int() ?? 0
     let threshold = d.compression ?? 0

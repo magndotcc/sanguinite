@@ -1,0 +1,127 @@
+// Chat, signed lines of commands, books and signs while a text filter looks at them; the test is the service.
+namespace bmc
+
+/// Hands the workers' questions out as one text each, and answers those of `conn` with `masks` if there are any.
+fn Stage.questions(s: Stage, w: Wires, masks: [mcconf.TextMask]) -> Vec<str> {
+    let out: Vec<str> = []
+    while w.unfiltered.try_recv() is .Ok(job) {
+        out.push(match job.ask { .Comes => "${job.name} comes", .Goes => "${job.name} goes", .Texts(t) => "${job.name}: ${std.text.join(t.clone(), "|")}" })
+        let _ = w.filtered.send(FilterDone { conn: job.conn, masks: masks.to_vec() })
+    }
+    out
+}
+
+/// Players 1 and 2 behind a filter that knows them already.
+fn Stage.with_filter(mut s: Stage, w: Wires) needs { std.sys.Clock } {
+    s.g.filter = .Some(FilterDesk.new())
+    s.enter(w, 1)
+    s.enter(w, 2)
+    let _ = s.questions(w, [])
+    s.step(w)
+    s.heard.clear()
+}
+
+fn says(text: str) -> mcproto.PlayServerbound {
+    .Chat(mcproto.ServerboundChat { message: text.clone(), time_stamp: 0, salt: 0, signature: .None, last_seen: mcproto.LastSeenUpdate { offset: 0, acknowledged: [0, 0, 0], checksum: 0 } })
+}
+
+test "a text filter hears of who comes and goes, and texts wait for it in their order" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.g.filter = .Some(FilterDesk.new())
+        s.enter(w, 1)
+        s.enter(w, 2)
+        assert s.questions(w, []) == ["Player1 comes", "Player2 comes"]
+        s.step(w)
+        s.heard.clear()
+        s.say(w, 1, says("one"))
+        s.say(w, 1, says("two"))
+        s.steps(w, 3)
+        // Only one at a time, and nobody has seen anything.
+        assert s.count(2, mcplay.ID_PLAYER_CHAT) == 0
+        assert s.questions(w, [.Passed]) == ["Player1: one"]
+        s.steps(w, 2)
+        assert s.count(1, mcplay.ID_PLAYER_CHAT) == 1 && s.count(2, mcplay.ID_PLAYER_CHAT) == 1
+        assert s.questions(w, [.Passed]) == ["Player1: two"]
+        s.steps(w, 2)
+        assert s.count(2, mcplay.ID_PLAYER_CHAT) == 2
+        // Who has gone says nothing more.
+        s.say(w, 1, says("three"))
+        s.steps(w, 2)
+        let _ = w.events.send(.Left { conn: 1, reason: "" })
+        s.steps(w, 2)
+        assert s.questions(w, [.Passed]) == ["Player1: three"]
+        s.steps(w, 2)
+        assert s.count(2, mcplay.ID_PLAYER_CHAT) == 2
+        assert s.questions(w, []) == ["Player1 goes"]
+        s.steps(w, 2)
+        if s.g.filter is .Some(d) { assert d.lines.len() == 1 && d.lines[0].conn == 2 } else { assert false }
+    })? }
+}
+
+test "what the filter hides is kept from those who want that, and from nobody else" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.with_filter(w)
+        s.enter(w, 3)
+        let _ = s.questions(w, [])
+        s.step(w)
+        let two = s.at(2)
+        s.g.players[two].info.text_filtering_enabled = true
+        s.heard.clear()
+        s.say(w, 1, says("say it"))
+        s.step(w)
+        let _ = s.questions(w, [.Partly([6u8])])
+        s.steps(w, 2)
+        // The kind of the mask and its bytes: 2, one byte long, 6. It stands before the chat type and the name.
+        let has_mask = [2u8, 1, 6]
+        for (who, masked) in [(1u64, false), (2u64, true), (3u64, false)] {
+            let body = s.last_body(who, mcplay.ID_PLAYER_CHAT)
+            let found = false
+            for k in 0..body.len() - 2 { if body[k..k + 3] == has_mask { found = true } }
+            assert found == masked
+        }
+        s.heard.clear()
+        s.say(w, 1, says("bad"))
+        s.step(w)
+        let _ = s.questions(w, [.Hidden])
+        s.steps(w, 2)
+        assert s.count(1, mcplay.ID_PLAYER_CHAT) == 1 && s.count(2, mcplay.ID_PLAYER_CHAT) == 0 && s.count(3, mcplay.ID_PLAYER_CHAT) == 1
+        assert s.told(1).contains("chat.filtered_full") && !s.told(3).contains("chat.filtered_full")
+    })? }
+}
+
+fn first_words(lines: [mcslot.RawNbt], names: mctext.Language) -> str { (mctext.Component.from_nbt_bytes(lines[0].bytes()) ?? mctext.Component.empty()).get_string(names) }
+
+test "books and signs keep what others may read beside what was written" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.with_filter(w)
+        let i = s.at(1)
+        s.hold(1, 2, "minecraft:writable_book", 1)
+        s.say(w, 1, .EditBook(mcproto.ServerboundEditBook { slot: 2, pages: ["one", "two"], title: .Some("Mine") }))
+        s.step(w)
+        assert s.questions(w, [.Passed, .Partly([1u8]), .Hidden]) == ["Player1: Mine|one|two"]
+        s.steps(w, 2)
+        let book = s.g.players[i].items.cells[2].component(C_WRITTEN_BOOK)
+        assert book is .Some(.WrittenBookContent(c)) && c.title.filtered is .None && c.pages[0].filtered is .Some(a) && c.pages[1].filtered is .Some(_)
+            && (mctext.Component.from_nbt_bytes(a.bytes()) ?? mctext.Component.empty()).get_string(s.g.item_rules.names) == "#ne"
+        let p = mcblock.Pos { x: 2, y: -60, z: 2 }
+        s.put(2, -60, 2, mcdata.block_find(s.g.data, "minecraft:oak_sign") ?? 0)
+        s.write_sign(p, mcnbt.Compound.new(), false)
+        s.g.level.w.tiles.let_edit(tile_pos(p), .Some(uid_of(s.g.players[i].profile.id)))
+        s.say(w, 1, .SignUpdate(mcproto.ServerboundSignUpdate { pos: mcwire.BlockPos { x: 2, y: -60, z: 2 }, slot: 1, line0: "hello", line1: "", line2: "x", line3: "" }))
+        s.step(w)
+        assert s.questions(w, [.Partly([2u8]), .Passed, .Passed, .Passed]) == ["Player1: hello||x|"]
+        s.steps(w, 2)
+        let side = s.g.sign_side(p, true) ?? mctile.empty_side()
+        assert first_words(side.messages, s.g.item_rules.names) == "hello"
+        assert side.filtered_messages is .Some(f) && first_words(f, s.g.item_rules.names) == "h#llo"
+    })? }
+}
+
+test "who sends more than a slow filter can take is dropped, and the game goes on" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.with_filter(w)
+        for _ in 0..MOST_WAITING + 1 { s.say(w, 1, .SignUpdate(mcproto.ServerboundSignUpdate { pos: mcwire.BlockPos { x: 2, y: -60, z: 2 }, slot: 1, line0: "x", line1: "", line2: "", line3: "" })) }
+        s.steps(w, 2)
+        assert s.count(1, -2) == 1 && s.count(2, -2) == 0
+    })? }
+}

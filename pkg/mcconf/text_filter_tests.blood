@@ -1,0 +1,169 @@
+// The text filter against vanilla's own class (tools/FilterCases.java), and against a service that isn't one, on 127.0.0.1.
+namespace mcconf
+
+fn text_from_hex(s: str) -> str { std.text.from_utf8_lossy(from_hex(s)) }
+
+const HIS_ID: str = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+
+/// A mask as it goes to a client, in hex.
+fn mask_hex(m: TextMask) -> str {
+    match m {
+        .Passed => "00",
+        .Hidden => "01",
+        .Partly(bits) => {
+            let b: Vec<u8> = [2]
+            let n = bits.len()
+            while n >= 128 { b.push((n % 128 + 128).to_u8()); n /= 128 }
+            b.push(n.to_u8())
+            for x in bits { b.push(x) }
+            std.enc.hex_str(b)
+        },
+    }
+}
+
+/// Bits behind the text are left out here, see `read_answer`.
+fn without_far(mask: str, text: str) -> str {
+    let b = from_hex(mask)
+    if b.len() == 0 || b[0] != 2 { return mask.clone() }
+    let from: u64 = if b[1] >= 128 { 3 } else { 2 }
+    let bits: Vec<u8> = []
+    for k in from..b.len() { bits.push(b[k]) }
+    for unit in units_of(text)..bits.len() * 8 { bits[unit / 8] &= ~(1u8 << (unit % 8).to_u8()) }
+    while bits.len() > 0 && bits[bits.len() - 1] == 0 { bits.truncate(bits.len() - 1) }
+    mask_hex(.Partly(bits))
+}
+
+test "configurations, what is sent and what answers mean are vanilla's" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var_non_empty("BMC_FIXTURES") else {
+            dbg("skipped: set BMC_FIXTURES to the folder of the recorded answers")
+            return
+        }
+        let recorded = std.sys.Fs.read_text("$dir/mcconf/text_filter.tsv")?
+        let setup: Option<FilterSetup> = .None
+        let text = ""
+        let (cases, wrong) = (0u64, 0u64)
+        for line in recorded.lines() {
+            let c = line.split("\t")
+            let (want, got): (str, str) = ("", "")
+            if c[0] == "C" {
+                setup = .None
+                want = if c[2] == "none" { "none" } else { text_from_hex(c[2]) }
+                got = "none"
+                // Vanilla lets only a blank text mean that none is wanted.
+                if filter_choice(text_from_hex(c[1]), 0) is .On(s) {
+                    // Vanilla takes any number of threads.
+                    let threads = if s.requests == MOST_FILTER_REQUESTS && want.ends_with(" 9999") { 9999 } else { s.requests }
+                    got = "${s.chat_url} ${s.join_url} ${s.leave_url} ${s.authorization[6..]} $threads"
+                    setup = .Some(s)
+                }
+            } else {
+                let .Some(s) = setup else { continue }
+                match c[0] {
+                    "P" => { want = text_from_hex(c[1]); got = s.person_body(HIS_ID, "Steve") },
+                    "T" => { text = text_from_hex(c[1]); want = text_from_hex(c[2]); got = s.chat_body(HIS_ID, "Steve", text) },
+                    _ => {
+                        // The service is never asked about an empty text.
+                        if text.is_empty() { continue }
+                        want = if c[2] == "failed" { "failed" } else { "${without_far(c[2], text)} ${text_from_hex(c[3])}" }
+                        got = "failed"
+                        if s.read_answer(text, 200, from_hex(c[1])) is .Some(m) { got = "${mask_hex(m)} ${m.apply(text)}" }
+                    },
+                }
+            }
+            cases += 1
+            if want != got {
+                wrong += 1
+                if wrong <= 20 { let _ = dbg("${c[0]} ${text_from_hex(c[1])} for '$text': $got instead of $want") }
+            }
+        }
+        let _ = dbg("${cases - wrong} of $cases cases of the text filter agree")
+        assert cases > 9000 && wrong == 0
+    }
+}
+
+test "without a configuration, or with one that can't be used, there is no filter" {
+    let good = "{\"apiServer\":\"http://127.0.0.1:1\",\"apiKey\":\"secret\"}"
+    assert filter_choice(" ", 7) is .Off && filter_choice("", 0) is .Off
+    assert filter_choice(good, 0) is .On(_)
+    for (config, version) in [(good.clone(), 1i32), (good.clone(), 2i32), ("{", 0i32)] {
+        let .Refused(why) = filter_choice(config, version) else { fail std.NotFound {} }
+        assert !why.contains("secret")
+    }
+}
+
+/// A service that gives one answer to each connection; what it was sent.
+fn stand_in(fd: std.os.Fd, answers: [str]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard: Vec<str> = []
+    for answer in answers {
+        let c = std.sys.Net.accept(fd)?
+        let got = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Net.recv_upto(c, mut got, 65_536) catch { std.sys.IoError { .. } => 0 }
+            let text = std.text.from_utf8_lossy(got)
+            if n == 0 { break }
+            // All of the request: its body ends with a brace.
+            if text.contains("\r\n\r\n") && text.ends_with("}") { break }
+        }
+        heard.push(std.text.from_utf8_lossy(got))
+        let _ = (try std.sys.Net.send(c, std.bytes.of_str(answer))).ok()
+        std.sys.Net.close_quiet(c)
+    }
+    heard
+}
+
+fn http(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+test "a service is asked, and nothing it answers does harm" {
+    provide { std.sys.Host } {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(fd)
+        let port = std.sys.Net.local_port(fd)?
+        let .On(s) = filter_choice("{\"apiServer\":\"http://127.0.0.1:$port\",\"apiKey\":\"secret\"}", 0) else { fail std.NotFound {} }
+        let long = "x".repeat(400_000)
+        let answers: Vec<str> = [
+            http("200 OK", "{\"response\":true}"),
+            http("200 OK", "{\"response\":false,\"hashed\":\"say ###\",\"hashes\":[4,5,6]}"),
+            http("204 No Content", ""),
+            http("500 Oh", "{\"response\":true}"),
+            // Another place to go to is not followed.
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/else\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            http("200 OK", long), "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n$long", "", "no http at all\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{\"response\":true}", http("200 OK", "\u{0}\u{1}"),
+            http("200 OK", ""), http("503 No", ""),
+        ]
+        let (masks, heard) = provide { std.tasks.PoolTasks } { scope {
+            let service = fork { stand_in(fd, answers)? }
+            let masks: Vec<str> = []
+            for _ in 0..answers.len() - 2 {
+                masks.push(match s.ask(HIS_ID, "Steve", "say \"b\\d\" @x") { .Some(m) => m.apply("say \"b\\d\" @x"), .None => "failed" })
+            }
+            assert s.tell(true, HIS_ID, "Steve") && !s.tell(false, HIS_ID, "Steve")
+            (masks, service.join()?)
+        } }
+        assert masks[..3] == ["say \"b\\d\" @x", "say ###d\" @x", ""]
+        for m in masks[3..] { std.test.assert_eq("an answer of no use", "failed", m) }
+        assert heard[0].starts_with("POST /v1/chat HTTP/1.1\r\n") && heard[0].ends_with("\r\n\r\n${s.chat_body(HIS_ID, "Steve", "say \"b\\d\" @x")}")
+        for head in ["Authorization: Basic c2VjcmV0\r\n", "Content-Type: application/json; charset=utf-8\r\n", "Accept: application/json\r\n", "User-Agent: Minecraft server26.4.1\r\n"] { assert heard[0].contains(head) }
+        assert heard[11].starts_with("POST /v1/join ") && heard[12].starts_with("POST /v1/leave ")
+    }
+}
+
+/// A port that was free a moment ago.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(fd)
+    std.sys.Net.local_port(fd)?
+}
+
+test "a service that never answers, or isn't there, is given up" {
+    provide { std.sys.Host } {
+        let .On(none) = filter_choice("{\"apiServer\":\"http://127.0.0.1:${free_port()?}\",\"apiKey\":\"secret\"}", 0) else { fail std.NotFound {} }
+        assert none.ask(HIS_ID, "Steve", "hello") is .None && !none.tell(true, HIS_ID, "Steve")
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(fd)
+        let .On(s) = filter_choice("{\"apiServer\":\"http://127.0.0.1:${std.sys.Net.local_port(fd)?}\",\"apiKey\":\"secret\"}", 0) else { fail std.NotFound {} }
+        let began = std.sys.Clock.now()
+        assert s.ask(HIS_ID, "Steve", "hello") is .None
+        assert std.sys.Clock.now() - began < 9_000_000_000
+    }
+}

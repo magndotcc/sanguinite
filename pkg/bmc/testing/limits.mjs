@@ -67,6 +67,8 @@ int clock_gettime(clockid_t c, struct timespec *t) {
     const hour = () => s.log.trimEnd().split('\n').pop().slice(1, 9)
     // An hour on and back, ten years on, and back to about 1970. Keep-alives come every 15 seconds.
     for (const by of [3600, -3600, 315360000, -1700000000]) {
+      // The full save of the round before held the game for about half a second, and it makes up for those ticks first.
+      await sleep(2000)
       const before = hour(); fs.writeFileSync(off, String(by).padEnd(12)); const [from, at] = [await time(), performance.now()]; assert.notEqual(hour(), before, 'the clock did not move')
       await sleep(8000); const rate = (await time() - from) / (performance.now() - at) * 1000; console.log(`clock ${by} s off: ${rate.toFixed(1)} ticks/s`); assert.ok(rate > 19 && rate < 21, `${rate} ticks/s`)
       const c = await join(s.port, 'New' + (by < 0 ? 'B' : 'F')); assert.equal(c.state, 'play', reason(c)); c.close()

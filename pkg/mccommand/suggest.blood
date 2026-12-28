@@ -55,6 +55,17 @@ fn push_suggestion(mut out: Vec<Suggestion>, text: str, start: u64, end: u64, pr
     out.push(Suggestion { text: text.clone(), start: start, end: end })
 }
 
+/// The names of the running game that suggestions are made from, asked only where one is wanted.
+pub trait SuggestionNames {
+    /// `SuggestionContext.onlinePlayerNames`.
+    fn player_names(s: Self) -> Vec<str> { [] }
+    /// The names (`namespace:path`) of all kinds of entities, and of the tags they have.
+    fn entity_types(s: Self) -> Vec<str> { [] }
+    fn entity_type_tags(s: Self) -> Vec<str> { [] }
+}
+
+impl SuggestionNames for AcceptAll {}
+
 fn suggest_filtered(mut out: Vec<Suggestion>, values: Vec<str>, prefix: str,
     start: u64, end: u64) {
     for i in 0..values.len() {
@@ -65,72 +76,97 @@ fn suggest_filtered(mut out: Vec<Suggestion>, values: Vec<str>, prefix: str,
     }
 }
 
-fn suggest_selector_prefix(mut out: Vec<Suggestion>, prefix: str, start: u64, end: u64) {
-    if prefix.len() == 0 {
-        push_suggestion(mut out, "@p", start, end, prefix)
-        push_suggestion(mut out, "@a", start, end, prefix)
-        push_suggestion(mut out, "@r", start, end, prefix)
-        push_suggestion(mut out, "@s", start, end, prefix)
-        push_suggestion(mut out, "@e", start, end, prefix)
-        push_suggestion(mut out, "@n", start, end, prefix)
-        return
+/// `SuggestionContext.matchesSubStr`: whether `text` or a part of it after `.`, `_` or `/` begins with `prefix`.
+priv fn matches_part(prefix: view str, text: str) -> bool {
+    if starts_with_ignore_case(text, prefix) { return true }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b == '.' || b == '_' || b == '/') && starts_with_ignore_case(text[i + 1..], prefix) { return true }
     }
-    if prefix.byte(0) != '@' {
-        return
-    }
-    // Option completion inside an unclosed selector `[`.
-    let open: i64 = -1
-    for i in 0..prefix.len() {
-        if prefix.byte(i) == '[' {
-            open = i.to_i64()
-        }
-    }
-    if open < 0 {
-        if prefix.len() <= 2 {
-            push_suggestion(mut out, "@p", start, end, prefix)
-            push_suggestion(mut out, "@a", start, end, prefix)
-            push_suggestion(mut out, "@r", start, end, prefix)
-            push_suggestion(mut out, "@s", start, end, prefix)
-            push_suggestion(mut out, "@e", start, end, prefix)
-            push_suggestion(mut out, "@n", start, end, prefix)
-        }
-        return
-    }
-    // Last comma or `[` starts the current option segment.
-    let seg_start = open.to_u64() + 1
-    for i in seg_start..prefix.len() {
-        if prefix.byte(i) == ',' {
-            seg_start = i + 1
-        }
-    }
-    let segment = prefix[seg_start..]
-    let eq: i64 = -1
-    for i in 0..segment.len() {
-        if segment.byte(i) == '=' {
-            eq = i.to_i64()
-        }
-    }
-    if eq < 0 {
-        let option_names: Vec<str> = [
-            "name=", "distance=", "level=", "x=", "y=", "z=", "dx=", "dy=", "dz=",
-            "x_rotation=", "y_rotation=", "limit=", "sort=", "gamemode=", "team=",
-            "type=", "tag=", "nbt=", "scores=", "advancements=", "predicate="
-        ]
-        suggest_filtered(mut out, option_names, segment, start + utf16_offset(prefix, seg_start), end)
-    } else {
-        let key = segment[0..eq.to_u64()]
-        let val_start = seg_start + eq.to_u64() + 1
-        let val_prefix = prefix[val_start..]
-        let val_unit = start + utf16_offset(prefix, val_start)
-        if key == "sort" {
-            suggest_filtered(mut out, ["nearest", "furthest", "random", "arbitrary"],
-                val_prefix, val_unit, end)
-        } else if key == "gamemode" {
-            suggest_filtered(mut out, ["survival", "creative", "adventure", "spectator"],
-                val_prefix, val_unit, end)
-        }
+    false
+}
+
+/// `SuggestionContext.suggest`.
+priv fn suggest_parts(mut out: Vec<Suggestion>, values: [str], prefix: view str, start: u64, end: u64) {
+    for v in values { if matches_part(prefix, v) { push_suggestion(mut out, v, start, end, prefix) } }
+}
+
+/// `SuggestionContext.suggestResource`: names with `mark` before them. What was typed may stop within the mark.
+priv fn suggest_ids(mut out: Vec<Suggestion>, ids: [str], mark: str, typed: view str, start: u64, end: u64) {
+    let common: u64 = 0
+    while common < mark.len() && common < typed.len() && mark.byte(common) == typed.byte(common) { common += 1 }
+    if common == 0 && !mark.is_empty() && !typed.is_empty() { return }
+    let rest: view str = typed[common..]
+    let whole = rest.contains(":")
+    for id in ids {
+        let colon = id.find(":") catch { std.NotFound { .. } => continue }
+        if !(if whole { matches_part(rest, id) } else { matches_part(rest, id[..colon]) || matches_part(rest, id[colon + 1..]) }) { continue }
+        push_suggestion(mut out, "$mark$id", start, end, typed)
     }
 }
+
+priv const SELECTOR_KINDS: [str; 6] = ["@p", "@a", "@r", "@s", "@e", "@n"]
+priv const SELECTOR_OPTIONS: [str; 21] = [
+    "name", "distance", "level", "x", "y", "z", "dx", "dy", "dz", "x_rotation", "y_rotation", "limit", "sort", "gamemode", "team",
+    "type", "tag", "nbt", "scores", "advancements", "predicate"
+]
+
+/// `EntityArgument.listSuggestions` and those of score holders and game profiles: reads the selector as far as it goes and
+/// asks what could stand there. `text` ends at the cursor, `from` is the selector's first byte.
+priv fn suggest_selector<W: RegistryLookup + SuggestionNames>(mut out: Vec<Suggestion>, text: str, from: u64, end: u64, selectors: bool, world: W) {
+    let r = Reader.new(text)
+    r.pos = from
+    let s = empty_selector()
+    let hint: SelectorHint = .NameOrSelector
+    // Whoever may not use selectors is only told names.
+    if selectors || !(r.has() && text.byte(from) == '@') { let _ = read_selector(mut r, mut s, mut hint, world) }
+    let whole: view str = text[from..]
+    let typed: view str = text[r.pos..]
+    let first = utf16_offset(text, from)
+    let start = utf16_offset(text, r.pos)
+    match hint {
+        .Nothing => {},
+        .NameOrSelector => {
+            suggest_parts(mut out, world.player_names(), typed, start, end)
+            if selectors { for k in SELECTOR_KINDS { push_suggestion(mut out, k, start, end, typed) } }
+        },
+        .Name => suggest_parts(mut out, world.player_names(), whole, first, end),
+        .Kind => { for k in SELECTOR_KINDS { push_suggestion(mut out, k, first, end, whole) } },
+        .Open => push_suggestion(mut out, "[", start, end, typed),
+        .Key => {
+            for name in SELECTOR_OPTIONS {
+                if option_usable(s, name) == 1 && starts_with_ignore_case(name, typed) { push_suggestion(mut out, "$name=", start, end, typed) }
+            }
+        },
+        .NextOrClose => {
+            push_suggestion(mut out, ",", start, end, typed)
+            push_suggestion(mut out, "]", start, end, typed)
+        },
+        .Sort => suggest_parts(mut out, ["nearest", "furthest", "random", "arbitrary"], typed, start, end),
+        .Gamemode => {
+            let not = typed.starts_with("!")
+            let prefix: view str = if not { typed[1..] } else { typed }
+            for mode in GAMEMODE_NAMES {
+                if !starts_with_ignore_case(mode, prefix) { continue }
+                if can_element(mode_state(s), true) && (not || typed.is_empty()) { push_suggestion(mut out, "!$mode", start, end, typed) }
+                if can_element(mode_state(s), false) && !not { push_suggestion(mut out, mode, start, end, typed) }
+            }
+        },
+        .Type => {
+            let types = world.entity_types()
+            if can_element(type_state(s), true) { suggest_ids(mut out, types, "!", typed, start, end) }
+            if can_element(type_state(s), false) { suggest_ids(mut out, types, "", typed, start, end) }
+            if can_any(type_state(s)) {
+                let tags = world.entity_type_tags()
+                tags.retain({ id => !s.types.any({ t => t.is_tag && "${t.ns}:${t.path}" == id }) })
+                suggest_ids(mut out, tags, "#", typed, start, end)
+                suggest_ids(mut out, tags, "!#", typed, start, end)
+            }
+        },
+    }
+}
+
+priv const GAMEMODE_NAMES: [str; 4] = ["survival", "creative", "adventure", "spectator"]
 
 fn suggest_arg_values(spec: ArgSpec, prefix: str, mut out: Vec<Suggestion>,
     start: u64, end: u64) {
@@ -160,11 +196,6 @@ fn suggest_arg_values(spec: ArgSpec, prefix: str, mut out: Vec<Suggestion>,
     } else if k == .EntityAnchor {
         let vals: Vec<str> = ["eyes", "feet"]
         suggest_filtered(mut out, vals, prefix, start, end)
-    } else if k == .Entity || k == .GameProfile || k == .ScoreHolder {
-        suggest_selector_prefix(mut out, prefix, start, end)
-        if k == .ScoreHolder && (prefix.len() == 0 || prefix.byte(0) == '*') {
-            push_suggestion(mut out, "*", start, end, prefix)
-        }
     } else if k == .TemplateMirror {
         let vals: Vec<str> = ["none", "left_right", "front_back"]
         suggest_filtered(mut out, vals, prefix, start, end)
@@ -194,66 +225,76 @@ pub fn Tree.suggest(t: Tree, input: str, cursor: u64) -> Suggestions {
     t.suggest_for(input, cursor, 4)
 }
 
-/// Suggests completions for the token under `cursor` (UTF-16 code units) with a permission level.
+/// Suggests completions for `cursor` (UTF-16 code units) with a permission level, knowing no names of a game.
 pub fn Tree.suggest_for(t: Tree, input: str, cursor: u64, permission: u8) -> Suggestions {
+    t.suggest_in(input, cursor, permission, AcceptAll {})
+}
+
+/// Where what is being typed begins, as a byte of `text`, and the node whose children could stand there
+/// (`CommandContextBuilder.findSuggestionContext` for a cursor at the end of the text).
+priv fn typed_from(parsed: ParseResult, cursor: u64) -> (u32, u64) {
+    for i in 0..parsed.contexts.len() {
+        let c = parsed.contexts[i]
+        let past = c.first_step + c.step_count
+        let last_end = if c.step_count > 0 { parsed.steps[past - 1].end } else { c.start }
+        if last_end < cursor {
+            if i + 1 < parsed.contexts.len() { continue }
+            return if c.step_count > 0 { (parsed.steps[past - 1].node, last_end + 1) } else { (c.root, c.start) }
+        }
+        let before = c.root
+        for k in c.first_step..past {
+            let step = parsed.steps[k]
+            if step.start <= cursor && cursor <= step.end { return (before, step.start) }
+            before = step.node
+        }
+        return (before, c.start)
+    }
+    (0, 0)
+}
+
+/// `SuggestionBox.Result.computeSuggestions`: what could stand at `cursor` (UTF-16 code units), with the names of `world`.
+/// As in vanilla commands are named even to those who may not use them; what comes after such a one isn't.
+pub fn Tree.suggest_in<W: RegistryLookup + SuggestionNames>(t: Tree, input: str, cursor: u64, permission: u8, world: W) -> Suggestions {
     let level: u8 = if permission > 4 { 4 } else { permission }
-    let total_units = utf16_offset(input, input.len())
-    let cur_units: u64 = if cursor > total_units { total_units } else { cursor }
-    let cur = byte_offset_utf16(input, cur_units)
-    // Find the start of the token being completed.
-    let token_start = cur
-    while token_start > 0 && input.byte(token_start - 1) != ' ' {
-        token_start -= 1
-    }
-    // The prefix before this token, with trailing spaces trimmed, yields the parent node.
-    let prefix_end = token_start
-    while prefix_end > 0 && input.byte(prefix_end - 1) == ' ' {
-        prefix_end -= 1
-    }
-    let prefix_text = input[0..prefix_end].clone()
-    let parsed = t.parse_for(prefix_text, level)
-    let parent: u32 = 0
-    if parsed.steps.len() > 0 {
-        parent = parsed.steps[parsed.steps.len() - 1].node
-    }
-    // Follow alias redirects so the target's children are suggested.
-    let hops: u64 = 0
-    while parent < t.nodes.len().to_u32() && t.nodes[parent].redirect >= 0 && hops < 32 {
-        let target = t.nodes[parent].redirect
-        if target < 0 || target.to_u32() >= t.nodes.len().to_u32() {
-            break
-        }
-        parent = target.to_u32()
-        hops += 1
-    }
-    let token = input[token_start..cur]
-    let token_start_units = utf16_offset(input, token_start)
-    let end_units = cur_units
+    let text = input[..byte_offset_utf16(input, cursor)].clone()
+    let end = utf16_offset(text, text.len())
+    let parsed = t.parse_for_with_lookup(text, level, world)
+    let (parent, first) = typed_from(parsed, end)
+    let from = byte_offset_utf16(text, std.num.min(first, end))
+    let typed = text[from..].clone()
+    let start = utf16_offset(text, from)
     let items: Vec<Suggestion> = []
-    if parent < t.nodes.len().to_u32() {
-        let child_list = t.nodes[parent].children
-        for i in 0..child_list.len() {
-            let cid = child_list[i]
-            if t.nodes[cid].permission > level {
-                continue
-            }
-            if t.nodes[cid].kind == .Literal {
-                let name = t.nodes[cid].name
-                if starts_with_ignore_case(name, token) {
-                    push_suggestion(mut items, name, token_start_units, end_units, token)
-                }
-            } else if t.nodes[cid].kind == .Argument {
-                let spec = t.nodes[cid].parser
-                suggest_arg_values(spec, token, mut items, token_start_units, end_units)
-            }
+    for id in t.nodes[parent].children {
+        if t.nodes[id].kind == .Literal {
+            if starts_with_ignore_case(t.nodes[id].name, typed) { push_suggestion(mut items, t.nodes[id].name, start, end, typed) }
+            continue
         }
+        let kind = t.nodes[id].parser.kind
+        // Which players an `/op` is for, say, vanilla works out for each command by itself; score holders it does as here.
+        if kind == .Entity || kind == .ScoreHolder || (kind == .GameProfile && t.nodes[id].parser.suggestion != SUGGESTION_ASK_SERVER) {
+            suggest_selector(mut items, text, from, end, level >= PERM_GAMEMASTERS, world)
+        } else {
+            suggest_arg_values(t.nodes[id].parser, typed, mut items, start, end)
+        }
+    }
+    common_range(text, mut items, end)
+}
+
+/// `Suggestions.merge`: a client is told one range, so those that begin later get what stands before them.
+priv fn common_range(text: str, mut items: Vec<Suggestion>, end: u64) -> Suggestions {
+    // `Suggestions.EMPTY`.
+    if items.is_empty() { return Suggestions { start: 0, end: 0, items: [] } }
+    let start = items[0].start
+    for x in items { start = std.num.min(start, x.start) }
+    let from = byte_offset_utf16(text, start)
+    for x in mut items {
+        if x.start == start { continue }
+        x.text = "${text[from..byte_offset_utf16(text, x.start)]}${x.text}"
+        x.start = start
     }
     items.sort_by { a, b =>
         let la = ascii_lower(a.text)
-        let lb = ascii_lower(b.text)
-        la.cmp(lb)
+        la.cmp(ascii_lower(b.text))
     }
-    // `Suggestions.EMPTY`.
-    if items.is_empty() { return Suggestions { start: 0, end: 0, items: items } }
-    Suggestions { start: token_start_units, end: end_units, items: items }
+    Suggestions { start, end, items: std.mem.take(mut items) }
 }

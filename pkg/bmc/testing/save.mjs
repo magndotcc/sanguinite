@@ -19,6 +19,8 @@ async function open (name, { props = {}, ...more } = {}) {
   const old = key => Number(new RegExp(`^${key}=(\\d+)`, 'm').exec(fs.readFileSync(path.join(s.dir, 'server.properties'), 'utf8'))[1])
   const port = more.keep ? old('rcon.port') : await freePort()
   await s.start({ props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw', ...props }, ...more })
+  // The line about RCON, which `start` takes for the end of the start, comes before the world is opened, so a refused world is known only later.
+  for (const t0 = Date.now(); !s.log.includes('Listening on'); await sleep(2)) if (s.code !== undefined || Date.now() - t0 > 10000) throw new Error('server did not start: ' + s.log)
   const r = new Rcon(port); assert.equal((await r.ask(1, 3, 'pw')).id, 1)
   let n = 10
   s.say = async line => (await r.ask(++n, 2, line)).text

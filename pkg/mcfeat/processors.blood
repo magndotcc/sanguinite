@@ -22,7 +22,7 @@ pub enum Processor {
     /// `lava_submerged_block`.
     Submerge
     /// `jigsaw_replacement`, with the states the `final_state`s in its templates stand for (`learn_finals`).
-    Unjig(Map<str, u32>)
+    Unjig(Map<str, FinalState>)
 }
 
 /// `ProcessorRule`.
@@ -123,7 +123,10 @@ fn read_processor_rule(mut c: Reader, node: std.json.DocNode) -> ProcessorRule f
     let place = read_rule_test(mut c, mcgen.field_of(node, "location_predicate")?)?
     // Vanilla takes these two for left out when they don't read (`lenientOptionalFieldOf`).
     let position: PositionTest = .Always
-    if node.get("position_predicate") is .Some(p) { position = read_position_test(p) catch { mcgen.Unreadable { .. } => .Always } }
+    if node.get("position_predicate") is .Some(p) {
+        no_empty_ramp(p)?
+        position = read_position_test(p) catch { mcgen.Unreadable { .. } => .Always }
+    }
     let data: DataChange = .Keep
     if node.get("block_entity_modifier") is .Some(m) { data = read_data_change(m) catch { mcgen.Unreadable { .. } => .Keep } }
     ProcessorRule { input, place, position, state: read_state(c, mcgen.field_of(node, "output_state")?)?, data }
@@ -137,12 +140,18 @@ fn read_position_test(node: std.json.DocNode) -> PositionTest fails { mcgen.Unre
         min_dist: int_or(node, "min_dist", 0)?, max_dist: int_or(node, "max_dist", 0)?,
     }
     if kind == "minecraft:linear_pos" || kind == "minecraft:axis_aligned_linear_pos" {
-        // Vanilla's constructor throws, which nothing catches: the pack doesn't load there. Here the test counts as left out.
-        if ramp.min_dist >= ramp.max_dist { return unread("Invalid range: [${ramp.min_dist},${ramp.max_dist}]")? }
         if kind == "minecraft:linear_pos" { return .Linear(ramp) }
         return .Along(if node.get("axis") is .Some(a) { mcgen.read_name(a, ["x", "y", "z"])? } else { 1 }, ramp)
     }
     unread("unknown position test `$kind`")?
+}
+
+/// `LinearPosTest`'s constructor throws where the distances are not in order. Nothing takes that for a test left out, as one that
+/// doesn't read: the pack doesn't load.
+fn no_empty_ramp(node: std.json.DocNode) fails { mcgen.Unreadable } {
+    let read = read_position_test(node) catch { mcgen.Unreadable { .. } => return }
+    let ramp = match read { .Always => return, .Linear(r) => r, .Along(_, r) => r }
+    if ramp.min_dist >= ramp.max_dist { unread("Invalid range: [${ramp.min_dist},${ramp.max_dist}]")? }
 }
 
 fn f32_or(node: std.json.DocNode, key: str, other: f32) -> f32 fails { mcgen.Unreadable } {
@@ -246,7 +255,7 @@ fn run_processor(mut d: Decorator, q: Processor, from: mcblock.Pos, up: i32, mut
         .Blacken => b.state = blackened(d.l.b, b.state)
         .Fall(map, offset) => b.pos = mcblock.pos(b.pos.x, fallen(d.l.w.height_at(map, b.pos.x, b.pos.z), offset, up), b.pos.z)
         .Submerge => if d.l.b.of(d.at(b.pos), mcblock.B_LAVA) && !d.l.b.is(b.state, mcblock.F_FULL_COLLISION) { b.state = d.l.b.dflt(mcblock.B_LAVA) }
-        .Unjig(finals) => return replace_jigsaw(finals, d.l.b, mut b)
+        .Unjig(finals) => return replace_jigsaw(finals, mut d, from, mut b)
         // Has its turn when all blocks are through.
         .Capped(_, _) => {}
     }
@@ -448,22 +457,33 @@ fn blackened(b: mcblock.Blocks, state: u32) -> u32 {
     s
 }
 
-/// `JigsawReplacementProcessor`: false if nothing is left of the block.
-fn replace_jigsaw(finals: Map<str, u32>, b: mcblock.Blocks, mut one: ProcessedBlock) -> bool {
-    if !b.of(one.state, mcblock.B_JIGSAW) || one.nbt.is_none() { return true }
+/// `JigsawReplacementProcessor`: false if nothing is left of the block. `from` is where the template is placed.
+fn replace_jigsaw(finals: Map<str, FinalState>, mut d: Decorator, from: mcblock.Pos, mut one: ProcessedBlock) -> bool {
+    if !d.l.b.of(one.state, mcblock.B_JIGSAW) { return true }
+    if one.nbt.is_none() {
+        d.say(false, "Jigsaw block at ${said_place(from)} is missing nbt, will not replace")
+        return true
+    }
     let text: str = "minecraft:air"
     if one.nbt is .Some(tag) && tag.get_string("final_state") is .Some(s) { text = s.to_owned() }
-    let state = finals.get_cloned_str(text) ?? return false
-    one.state = state
+    let .Some(meant) = finals.get_view_str(text) else { return false }
+    if !meant.why.is_empty() {
+        d.say(true, "Failed to parse jigsaw replacement state '$text' at ${said_place(from)}: ${meant.why}")
+        return false
+    }
+    one.state = meant.state
     one.nbt = .None
-    !b.of(state, mcblock.B_STRUCTURE_VOID)
+    !d.l.b.of(one.state, mcblock.B_STRUCTURE_VOID)
 }
 
-/// Reads the states that the jigsaws of these templates turn into, where a list replaces them. One that is no state stays
-/// out, and its block is dropped.
+/// `Vec3i.toString` of a block's place.
+fn said_place(p: mcblock.Pos) -> str { "BlockPos{x=${p.x}, y=${p.y}, z=${p.z}}" }
+
+/// Reads the states that the jigsaws of these templates turn into, where a list replaces them. The block of one that is no
+/// state is dropped, with a line in the log.
 fn learn_finals(c: Reader, templates: [Template], mut list: Vec<Processor>) {
     if !replaces_jigsaws(list) { return }
-    let finals: Map<str, u32> = Map.new()
+    let finals: Map<str, FinalState> = Map.new()
     keep_final(c, "minecraft:air", mut finals)
     for t in templates {
         for all in t.palettes {
@@ -489,7 +509,7 @@ fn replaces_jigsaws(list: Vec<Processor>) -> bool {
     false
 }
 
-fn give_finals(mut list: Vec<Processor>, finals: Map<str, u32>) {
+fn give_finals(mut list: Vec<Processor>, finals: Map<str, FinalState>) {
     for i in 0..list.len() {
         let new: Option<Processor> = match list[i] {
             .Unjig(_) => .Some(.Unjig(finals.clone()))
@@ -504,33 +524,9 @@ fn give_finals(mut list: Vec<Processor>, finals: Map<str, u32>) {
     }
 }
 
-fn keep_final(c: Reader, text: str, mut into: Map<str, u32>) {
-    if into.get_cloned_str(text) is .Some(_) { return }
-    let state = state_of_text(c, text) catch { mcgen.Unreadable { .. } => return }
-    into.insert(text.clone(), state)
-}
-
-/// `BlockStateParser`: `oak_stairs[facing=east,half=top]`.
-fn state_of_text(c: Reader, text: str) -> u32 fails { mcgen.Unreadable } {
-    let open = text.find("[") ?? text.len()
-    let json: str = "{\"id\":"
-    json_text(mut json, text[..open])
-    json.push(",\"properties\":{")
-    if open < text.len() {
-        if !text.ends_with("]") { return unread("no `]` in `$text`")? }
-        let first = true
-        let inner: str = text[open + 1..text.len() - 1].clone()
-        for part in inner.split(",") {
-            let eq = part.find("=") ?? return unread("no value in `$text`")?
-            if !first { json.push(",") }
-            first = false
-            json_text(mut json, part[..eq].trim())
-            json.push(":")
-            json_text(mut json, part[eq + 1..].trim())
-        }
-    }
-    json.push("}}")
-    read_state(c, parse_entry(json)?.root())?
+fn keep_final(c: Reader, text: str, mut into: Map<str, FinalState>) {
+    if into.get_view_str(text) is .Some(_) { return }
+    into.insert(text.clone(), read_final_state(c.blocks, text))
 }
 
 /// The block entity type a block makes, whatever its data say; empty for a block that has none.

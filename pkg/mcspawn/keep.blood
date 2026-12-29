@@ -46,6 +46,14 @@ pub struct Keeps {
     at: Vec<u32>
     /// How many wait for somebody absent, at most.
     pub waiting: u64
+    /// Grows whenever somebody absent is meant anew: then the host looks for them in the other levels.
+    pub news: u64 = 0
+    /// Whom they wait for, and maybe some they no longer do.
+    awaited: std.Map<(i64, i64), bool>
+    /// When `awaited` is this long, those nobody waits for any more are taken out.
+    tidy_at: u64 = 1024
+    /// How often one of them came.
+    pub met: u64 = 0
     /// Names of attribute modifiers that are saved, by `mcentity.modifier_id`.
     names: std.Map<i64, str>
 }
@@ -57,10 +65,10 @@ const MOST_NAMES: u64 = 65536
 const LASTING: [str; 9] = ["random_spawn_bonus", "zombie_random_spawn_bonus", "leader_zombie_bonus", "reinforcement_caller_charge", "reinforcement_callee_charge", "covered", "effect.absorption", "effect.luck", "effect.unluck"]
 
 /// None at all, to stand in while the real ones are out.
-fn Keeps.new_empty() -> Keeps { return Keeps { all: [], at: [], waiting: 0, names: std.Map.new() } }
+fn Keeps.new_empty() -> Keeps { return Keeps { all: [], at: [], waiting: 0, awaited: std.Map.new(), names: std.Map.new() } }
 
 pub fn Keeps.new() -> Keeps {
-    let k = Keeps { all: [], at: [], waiting: 0, names: std.Map.new() }
+    let k = Keeps { all: [], at: [], waiting: 0, awaited: std.Map.new(), names: std.Map.new() }
     for n in LASTING { let _ = k.learn_name("minecraft:$n") }
     return k
 }
@@ -105,7 +113,11 @@ pub fn Keeps.put(mut k: Keeps, h: mcentity.Handle, move kept: Keep) -> u64 {
     let i = h.slot.to_u64()
     while k.at.len() <= i { k.at.push(0) }
     kept.whose = h
-    if !kept.absent.is_empty() { k.waiting += 1 }
+    if !kept.absent.is_empty() {
+        k.waiting += 1
+        k.news += 1
+    }
+    for a in kept.absent { k.await_one((a.hi, a.lo)) }
     if k.at[i] != 0 {
         let n = k.at[i].to_u64() - 1
         k.all[n] = move kept
@@ -152,31 +164,45 @@ fn mean(mut es: mcentity.Entities, i: u64, means: u8, h: mcentity.Handle) {
         MEANS_LOVER => es.cold[i].mob.love_cause = h,
         MEANS_HURT_BY => es.cold[i].living.last_hurt_by = h,
         MEANS_HURT_BY_PLAYER => es.cold[i].living.last_hurt_by_player = h,
-        MEANS_ANGER => es.cold[i].mob.anger_at = h,
+        MEANS_ANGER => {
+            es.cold[i].mob.anger_at = h
+            if es.slot(h) is .Some(j) { es.cold[i].mob.anger_id = (es.hot[j].uuid_hi, es.hot[j].uuid_lo) }
+        },
         MEANS_MAKER => es.cold[i].simple.owner = h,
         MEANS_AIM => es.cold[i].simple.aim = h,
         _ => {},
     }
 }
 
+fn Keeps.await_one(mut k: Keeps, id: (i64, i64)) {
+    if k.awaited.len() >= k.tidy_at {
+        k.awaited.clear()
+        for n in 0..k.all.len() { for q in 0..k.all[n].absent.len() { k.awaited.insert((k.all[n].absent[q].hi, k.all[n].absent[q].lo), true) } }
+        k.tidy_at = k.awaited.len() * 2 + 1024
+    }
+    k.awaited.insert(id, true)
+}
+
 /// The UUID of whom an entity means, here or not.
 pub fn meant_uuid(es: mcentity.Entities, k: Keeps, i: u64, means: u8) -> Option<(i64, i64)> {
     if es.slot(meant(es, i, means)) is .Some(j) { return .Some((es.hot[j].uuid_hi, es.hot[j].uuid_lo)) }
+    // Dead and gone, but the grudge lasts until its time is over.
+    if means == MEANS_ANGER && es.cold[i].mob.anger_at != mcentity.NO_HANDLE { return .Some(es.cold[i].mob.anger_id) }
     if k.find(es.at(i)) is .Some(n) { for a in k.all[n].absent { if a.means == means { return .Some((a.hi, a.lo)) } } }
     return .None
 }
 
 /// Makes an entity mean whoever has this UUID, now or once they are here.
 pub fn mean_uuid(mut es: mcentity.Entities, mut k: Keeps, i: u64, means: u8, id: (i64, i64)) {
-    for h in es.order {
-        let .Some(j) = es.slot(h) else { continue }
-        if es.hot[j].uuid_hi != id.0 || es.hot[j].uuid_lo != id.1 { continue }
-        mean(mut es, i, means, h)
+    if es.by_uuid(id.0, id.1) is .Some(j) {
+        mean(mut es, i, means, es.at(j))
         return
     }
     let n = k.room(es.at(i))
     k.all[n].absent.push(Absent { means, hi: id.0, lo: id.1 })
+    k.await_one(id)
     k.waiting += 1
+    k.news += 1
 }
 
 /// Tells those who wait for somebody that `h` is here now.
@@ -184,6 +210,8 @@ pub fn somebody_came(mut es: mcentity.Entities, mut k: Keeps, h: mcentity.Handle
     if k.waiting == 0 { return }
     let .Some(j) = es.slot(h) else { return }
     let id = (es.hot[j].uuid_hi, es.hot[j].uuid_lo)
+    if k.awaited.remove(id) is .None { return }
+    k.met += 1
     let left: u64 = 0
     for n in 0..k.all.len() {
         let q: u64 = 0
@@ -193,12 +221,27 @@ pub fn somebody_came(mut es: mcentity.Entities, mut k: Keeps, h: mcentity.Handle
                 q += 1
                 continue
             }
-            if es.slot(k.all[n].whose) is .Some(i) { mean(mut es, i, a.means, h) }
+            // Somebody else may have taken their place in the meantime, as the last attacker does.
+            if es.slot(k.all[n].whose) is .Some(i) { if es.slot(meant(es, i, a.means)).is_none() { mean(mut es, i, a.means, h) } }
             let _ = k.all[n].absent.swap_remove(q) catch { std.NotFound => break }
         }
         if !k.all[n].absent.is_empty() { left += 1 }
     }
     k.waiting = left
+    if left == 0 { k.awaited.clear() }
+}
+
+/// By slot, whether anybody means the entity there. For many who leave at once: nobody has to be told of the others.
+pub fn meant_by_anybody(es: mcentity.Entities) -> Vec<bool> {
+    let out = Vec.filled(es.hot.len(), false)
+    for h in es.order {
+        let .Some(i) = es.slot(h) else { continue }
+        for m in 0u8..8 {
+            let who = meant(es, i, m)
+            if who != mcentity.NO_HANDLE && es.is_alive(who) { out[who.slot.to_u64()] = true }
+        }
+    }
+    return out
 }
 
 /// Notes the UUIDs of those who leave wherever they are meant; call it before they go.
@@ -223,7 +266,33 @@ pub fn somebody_goes(mut es: mcentity.Entities, mut k: Keeps, gone: [mcentity.Ha
                 }
             }
             if !known { k.all[n].absent.push(a) }
+            k.await_one((a.hi, a.lo))
             k.waiting += 1
+            k.news += 1
         }
     }
+}
+
+/// The UUIDs of all who are meant and not here, each once.
+pub fn Keeps.absent_ones(k: Keeps) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if k.waiting == 0 { return out }
+    let seen: Set<(i64, i64)> = Set.new()
+    for one in k.all { for a in one.absent { if seen.insert((a.hi, a.lo)) { out.push((a.hi, a.lo)) } } }
+    return out
+}
+
+/// Which of `who` any entity still means or is after.
+pub fn still_meant(es: mcentity.Entities, who: [mcentity.Handle]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in who { out.push(false) }
+    for h in es.order {
+        let .Some(i) = es.slot(h) else { continue }
+        for k in 0..who.len() {
+            if out[k] { continue }
+            if es.cold[i].mob.target == who[k] { out[k] = true }
+            for m in 0u8..8 { if meant(es, i, m) == who[k] { out[k] = true } }
+        }
+    }
+    return out
 }

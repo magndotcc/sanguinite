@@ -99,8 +99,11 @@ const tests = {
     const come = list => list.filter(p => p.name === 'add_entity').map(p => p.decoded)
     const from = a.packets.length; const known = new Set(come(a.packets).map(e => e.entityId)); await sleep(4000)
     assert.deepEqual(come(a.packets.slice(from)).filter(e => !known.has(e.entityId)), [])
-    // The same place fills up with the rule back.
-    await s.say('gamerule spawn_mobs true'); await until_(() => crowd(a).size >= 5, 20000, 'monsters after all')
+    // The rule alone doesn't bring them back: vanilla asked it when the difficulty was set, and asks again only for `spawn_monsters` or another
+    // difficulty (`MinecraftServer.updateMobSpawningFlags`).
+    const beasts = async () => { let n = 0; for (const k of ['zombie', 'skeleton', 'creeper', 'spider']) n += Number(/count: (\d+)/i.exec(await s.say(`execute if entity @e[type=${k}]`))?.[1] ?? 0); return n }
+    await s.say('gamerule spawn_mobs true'); await sleep(4000); assert.equal(await beasts(), 0, 'monsters although nothing asked for the rule again')
+    await s.say('gamerule spawn_monsters false'); await s.say('gamerule spawn_monsters true'); await until_(async () => await beasts() >= 5, 20000, 'monsters after all')
     assert.equal((await s.stop()).code, 0)
   },
   /** The light of new land is there before anybody is chosen for it. Slimes come by day too. */

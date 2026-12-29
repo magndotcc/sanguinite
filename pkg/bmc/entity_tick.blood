@@ -7,7 +7,7 @@ namespace bmc
 pub fn Game.lend(mut g: Game) -> Bodies {
     let empty = std.mem.replace(mut g.spare, Option.None) ?? mcentity.Entities.hollow_of(g.level.w.life.es)
     let es = std.mem.replace(mut g.level.w.life.es, empty)
-    let env = std.mem.replace(mut g.level.w.life.env, Option.None) ?? g.new_env()
+    let env = std.mem.replace(mut g.level.w.life.env, Option.None) ?? std.mem.replace(mut g.spare_env, Option.None) ?? g.new_env()
     // `Level.random` is one source for blocks and entities.
     env.random.seed = g.level.w.seed
     g.tell_paths(mut es, env)
@@ -30,6 +30,7 @@ fn Game.tell_paths(mut g: Game, mut es: mcentity.Entities, env: mcentity.Env) {
 /// Its seeds are others every time: new entities get their UUIDs from them, and a saved one whose UUID somebody has already
 /// does not come back.
 fn Game.new_env(mut g: Game) -> mcentity.Env {
+    g.tables_made += 1
     let env = entity_env(g.data, g.level.b, g.level.w.life.seeds.next_long())
     env.items = g.nature.gear.clone()
     env
@@ -38,7 +39,7 @@ fn Game.new_env(mut g: Game) -> mcentity.Env {
 /// What entities of a server with `d`'s blocks tick with, but for `items`.
 pub fn entity_env(d: mcdata.Dataset, b: mcblock.Blocks, seed: i64) -> mcentity.Env {
     let env = mcentity.Env.new(d, seed)
-    add_odd_shapes(mut env.table.states, b)
+    let _ = add_odd_shapes(mut env.table.states, b)
     env
 }
 
@@ -60,7 +61,9 @@ fn Game.put_back(mut g: Game, move b: Bodies) {
     let Bodies { es, env } = move b
     g.level.w.seed = env.random.seed
     g.spare = .Some(std.mem.replace(mut g.level.w.life.es, es))
-    g.level.w.life.env = .Some(env)
+    // Amid somebody's click the tables are lent out twice (`with_store`). Making them takes some 30 ms, so the second ones stay.
+    let other = std.mem.replace(mut g.level.w.life.env, .Some(env))
+    if move other is .Some(t) { g.spare_env = .Some(t) }
     g.level.w.life.lent = false
 }
 
@@ -71,6 +74,7 @@ fn Game.take_turn(mut g: Game, mut b: Bodies, h: mcentity.Handle) {
     let kind = b.es.hot[i].type_id
     // A falling block may land here all the same once it has gone, which is a part of its tick.
     let waits = g.level.w.life.waits_to_go(h)
+    g.look_at_maker(mut b, i)
     let (at, way) = (spot_of(b.es, i), mcphys.Vec3 { x: b.es.hot[i].vx, y: b.es.hot[i].vy, z: b.es.hot[i].vz })
     let (rests, time) = (b.es.hot[i].on_ground, b.es.cold[i].simple.time)
     if waits && kind != mcentity.TYPE_FALLING_BLOCK { g.entity_portal(mut b.es, mut b.env, i, false) } else { mcentity.tick_entity(mut b.es, mut g, mut b.env, h) }
@@ -91,8 +95,9 @@ fn Game.take_turn(mut g: Game, mut b: Bodies, h: mcentity.Handle) {
 /// `turn` lets one entity tick (`take_turn`) and says whether that trapped; then this ends at once with `Game.trapped` set.
 pub fn Game.tick_entities(mut g: Game, w: Wires, turn: |mut Game, mut Bodies, mcentity.Handle| -> bool) needs { std.sys.Clock } {
     g.place_bodies()
-    g.show_newcomers()
+    g.show_newcomers(true)
     g.level.w.life.tidy_portals()
+    g.renew_stand_ins()
     let b = g.lend()
     b.es.compact()
     g.begin_rides(mut b)
@@ -161,7 +166,7 @@ pub fn Game.tick_entities(mut g: Game, w: Wires, turn: |mut Game, mut Bodies, mc
     g.level.w.points.pois.settle()
 }
 
-/// Who has this body.
+/// Who has this body, or for whom it stands (far_owners.blood).
 pub fn Game.player_with(g: Game, h: mcentity.Handle) -> Option<u64> {
     let slot = h.slot.to_u64()
     if slot < g.body_of.len() {
@@ -169,7 +174,7 @@ pub fn Game.player_with(g: Game, h: mcentity.Handle) -> Option<u64> {
         if i < g.players.len() && g.players[i].body == h && g.players[i].is_in(g.dim) { return .Some(i) }
     }
     for i in 0..g.players.len() { if g.players[i].is_in(g.dim) && g.players[i].body == h { return .Some(i) } }
-    .None
+    if g.level.w.life.stand_ins.is_empty() { .None } else { g.stands_for(g.dim, h) }
 }
 
 /// Who has this network id.
@@ -185,8 +190,7 @@ const MOST_KEPT_EVENTS: u64 = 256
 fn Game.carry_out(mut g: Game) {
     while !g.level.w.life.happened.is_empty() {
         let events = std.mem.take(mut g.level.w.life.happened)
-        for told in events {
-            let e = g.with_far_credit(g.with_far_cause(told))
+        for e in events {
             g.witness(e)
             if event_entity(e) is .Some(id) { if g.player_numbered(id) is .Some(i) { if g.player_event(i, e) { continue } } }
             g.carry_out_one(e)
@@ -197,7 +201,6 @@ fn Game.carry_out(mut g: Game) {
             g.level.w.life.happened = events
         }
     }
-    g.level.w.life.far_blows.clear()
 }
 
 /// Whom an event is about, if it can be a player.
@@ -222,9 +225,11 @@ fn event_entity(e: mcentity.WorldEvent) -> Option<i32> {
     }
 }
 
+const EVENT_HANDS_SWAPPED: u8 = 55
+
 /// Events nobody here knows yet are lost: they belong to parts of the game that are still to come.
 priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
-    if g.on_block_event(e) || g.on_drop_event(e) || g.on_sound_event(e) || g.on_news_event(e) || g.on_raid_event(e) { return }
+    if g.on_block_event(e) || g.on_drop_event(e) || g.on_sound_event(e) || g.on_news_event(e) || g.on_raid_event(e) || g.on_far_event(e) { return }
     g.count_deed(e)
     g.note_mob_blow(e)
     g.tell_owner(e)
@@ -247,7 +252,8 @@ priv fn Game.carry_out_one(mut g: Game, e: mcentity.WorldEvent) {
             }
             let b = std.bytes.Bytes.new()
             mcplay.encode_entity_event(mut b, entity, signed_byte(event))
-            g.tell_about(entity, true, mcplay.ID_ENTITY_EVENT, b)
+            // `handleHandSwap` tells all but the player themself, whose client did it.
+            g.tell_about(entity, event != EVENT_HANDS_SWAPPED, mcplay.ID_ENTITY_EVENT, b)
         },
         .Hurt { entity, kind, attacker, direct, x, y, z, placed } => {
             let b = std.bytes.Bytes.new()

@@ -280,6 +280,20 @@ a server that has run for hours may do better than this.
 server is killed. After the start, are there still twenty? Mojang's: 49 of 55 times not (27 lost, 22 doubled). bmc: 0 of 102. The reason is in
 [DIFFERENCES.md](DIFFERENCES.md), "When files are written". bmc isn't safe either when the kill hits the very moment of writing: 22 of 639 kills aimed at it.
 
+## Very many entities close together (29 December 2026)
+
+One PC with 8 threads, one player near, flat world, nobody but the entities named; the servers by turns, three rounds each, the processor kept awake. Before is version 29, after is version 30, Mojang's is the 26.4.1 `server.jar`
+with OpenJDK 25 and `-Xmx2G`. The table of all scenes follows when every one of them is measured this way.
+
+| Scene | bmc before | bmc after | Mojang |
+|---|---:|---:|---:|
+| 10,000 items of 1,000 kinds in one heap, ms per tick | 471 to 493 | 16.4 to 16.8 | 1,900 to 2,300 |
+| The only player leaves 10,000 items, longest time without an answer, ms | 3,484 to 3,510 | 144 to 151 | 44 to 87 warm, 175 to 195 in its first run |
+
+- **What was changed:** each 16-block section keeps the boxes of its entities, and what items lie there, side by side in short lists, eight numbers compared at once; entities are found by number and by UUID through an index; pushing asks
+  each block once; who is meant by others is asked once for all chunks that leave together. Which item merges with which, and in which order, is as before: tests hold the new searches against slow ones that look at everybody.
+- **Not as good as it should be:** a player who leaves such a crowd still stalls the server longer than Mojang's when that one is warm.
+
 ## What the numbers say (2026-12-25)
 
 By hand, from the tables above. Where bmc is behind, worst first:

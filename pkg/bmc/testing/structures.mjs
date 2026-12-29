@@ -255,7 +255,7 @@ const spawns = {
   },
   async a_fortress_has_its_own_mobs () {
     const kinds = ['wither_skeleton', 'blaze']
-    const { mobs, boxes } = await comers(spot('fortress'), 25, m => kinds.every(k => all(m, k).length >= 2), 40)
+    const { mobs, boxes } = await comers(spot('fortress'), 25, (m, _, boxes) => kinds.every(k => all(m, k).length >= 2 && all(m, k).some(e => boxes.some(b => inside(e.Pos, b)))), 40)
     for (const k of kinds) {
       assert.ok(all(mobs, k).length >= 2, `${all(mobs, k).length} of ${k} among ${mobs.length}`)
       // They come in its pieces, or beside them on its nether bricks.

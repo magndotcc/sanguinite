@@ -1,0 +1,486 @@
+// Saves that belong together go into several files: a chest's chunk and the player who took something out of it. A server that is
+// killed between two of these files would leave the thing in both or in none. Each file is made ready beside what is there, where
+// it changes nothing, and counts only after one small step: a header that leads to it, or a renaming (`mcanvil/switch.blood`,
+// `mcstore/switch.blood`). Before the first of these steps all of them are noted in one small file. When every step is done the
+// note is taken back; one that is there when the world is opened says which steps are left.
+//
+// The start does them only if nothing speaks against it, and else leaves the world as it is:
+// - The note belongs to this world since bmc last had it open. It names its own file, `session.lock` and `level.dat` by inode and
+//   times. Vanilla and older versions of bmc write `session.lock` at every start (bmc doesn't any more where it is right), a backup
+//   that is put back makes other files, and so does a copy of the world.
+// - Each step is either done or untouched: what the file has now is exactly what it had, and the new bytes are whole. They are
+//   not in the note, so a file from a backup doesn't have them.
+// If the disk can't say one of these things, the start is refused, and the note stays for the next one.
+namespace mcsave
+
+/// What stands before the body: the mark, the body's length and its sum.
+const NOTE_HEAD: u64 = 20
+/// No note is near as long: 1024 chunks have 100 KB.
+const NOTE_MOST: u64 = 16_777_216
+
+/// Which file something is, and when it was changed last. The time of change can't be set by who copies files.
+@derive(Copy, Eq)
+struct FileStamp { there: bool, inode: u64, inode_hi: u64, len: u64, modified: i64, changed: i64 }
+
+fn FileStamp.of(st: std.sys.Stat) -> FileStamp { FileStamp { there: true, inode: st.inode, inode_hi: st.inode_hi, len: st.len, modified: st.modified.ns, changed: st.changed.ns } }
+
+fn FileStamp.at(path: str) -> FileStamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => FileStamp.of(st),
+        .Err(e) => if e.kind is .NotFound { FileStamp { there: false, inode: 0, inode_hi: 0, len: 0, modified: 0, changed: 0 } } else { fail e },
+    }
+}
+
+/// One step of a save.
+enum NotedStep {
+    Region(mcanvil.RegionStep)
+    Records(mcstore.RecordsStep)
+    File(mcanvil.FileStep)
+}
+
+fn NotedStep.look(n: NotedStep) -> Result<mcanvil.StepState, str> needs { std.sys.Fs } { match n { .Region(r) => r.look(), .Records(r) => r.look(), .File(f) => f.look() } }
+fn NotedStep.finish(n: NotedStep) -> Result<(), str> needs { std.sys.Fs } { match n { .Region(r) => r.finish(), .Records(r) => r.finish(), .File(f) => f.finish() } }
+
+/// Whether the file could come back to a state in which the step looks open: where nothing was there may be nothing again. All others
+/// are known by what was there, or by a new file that is gone once its step is done.
+fn NotedStep.is_new(n: NotedStep) -> bool { match n { .Region(r) => r.is_new(), .Records(r) => r.is_new(), .File(_) => false } }
+
+/// A note as it is read.
+struct Note {
+    /// The inode of its own file.
+    own: (u64, u64)
+    lock: FileStamp
+    level: FileStamp
+    steps: Vec<NotedStep>
+}
+
+// ---------- as bytes ----------
+
+fn put_stamp(mut b: std.bytes.Bytes, s: FileStamp) {
+    b.push_byte(if s.there { 1 } else { 0 })
+    for n in [s.inode, s.inode_hi, s.len, s.modified.cast_unsigned(), s.changed.cast_unsigned()] { b.push_u64_le(n) }
+}
+
+fn get_stamp(mut r: std.bytes.Reader) -> Option<FileStamp> {
+    let there = r.u8()? == 1
+    .Some(FileStamp { there, inode: r.u64_le()?, inode_hi: r.u64_le()?, len: r.u64_le()?, modified: r.i64_le()?, changed: r.i64_le()? })
+}
+
+fn put_text(mut b: std.bytes.Bytes, text: str) {
+    b.push_u32_le(text.len().to_u32())
+    b.push_str(text)
+}
+
+fn get_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?
+    let bytes = r.take(n.to_u64())?
+    (try std.text.from_utf8(bytes.to_vec())).ok()
+}
+
+/// A path within the world, which is how the note has it. False for any other.
+fn put_path(mut b: std.bytes.Bytes, root: str, path: str) -> bool {
+    if !path.starts_with("$root/") { return false }
+    let rel = path[root.len() + 1..]
+    if !is_inner(rel) { return false }
+    put_text(mut b, rel)
+    true
+}
+
+fn get_path(mut r: std.bytes.Reader, root: str) -> Option<str> {
+    let rel = get_text(mut r)?
+    if !is_inner(rel) { return .None }
+    .Some(mcanvil.path_join(root, rel))
+}
+
+/// Whether a path doesn't lead out of the folder it starts in.
+fn is_inner(rel: str) -> bool {
+    for part in rel.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+fn put_step(mut b: std.bytes.Bytes, root: str, step: NotedStep) -> bool {
+    match step {
+        .Region(s) => {
+            b.push_byte(0)
+            if !put_path(mut b, root, s.path) { return false }
+            b.push_u32_le(s.chunks.len().to_u32())
+            for c in s.chunks {
+                for n in [c.x.cast_unsigned(), c.z.cast_unsigned(), c.old, c.old_time, c.new, c.new_time] { b.push_u32_le(n) }
+                for n in [c.old_head, c.len, c.hash, c.temp, c.apart_len, c.apart_hash] { b.push_u64_le(n) }
+            }
+        },
+        .Records(s) => {
+            b.push_byte(1)
+            if !put_path(mut b, root, s.path) { return false }
+            for n in [s.rx.cast_unsigned(), s.rz.cast_unsigned(), s.records.len().to_u32()] { b.push_u32_le(n) }
+            for c in s.records {
+                for n in [c.index, c.old_at, c.old_len, c.at, c.len] { b.push_u32_le(n) }
+                b.push_u64_le(c.old_head)
+                b.push_u64_le(c.hash)
+            }
+            let (at, len, hash) = s.table ?? (0u32, 0u32, 0u64)
+            b.push_u32_le(at)
+            b.push_u32_le(len)
+            for n in [hash, s.names, s.names_hash] { b.push_u64_le(n) }
+        },
+        .File(s) => {
+            b.push_byte(2)
+            if !put_path(mut b, root, s.path) || !put_path(mut b, root, s.temp) { return false }
+            b.push_byte(if s.backup == "" { 0 } else { 1 })
+            if s.backup != "" { if !put_path(mut b, root, s.backup) { return false } }
+            b.push_byte(if s.old is .Some(_) { 1 } else { 0 })
+            let old = s.old ?? (0u64, 0u64)
+            for n in [old.0, old.1, s.new.0, s.new.1] { b.push_u64_le(n) }
+        },
+    }
+    true
+}
+
+fn get_step(mut r: std.bytes.Reader, root: str) -> Option<NotedStep> {
+    match r.u8()? {
+        0 => {
+            let s = mcanvil.RegionStep { path: get_path(mut r, root)?, chunks: [] }
+            for _ in 0..r.u32_le()? {
+                let (x, z, old, old_time, new, new_time) = (r.i32_le()?, r.i32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
+                s.chunks.push(mcanvil.ChunkStep { x, z, old, old_time, new, new_time, old_head: r.u64_le()?, len: r.u64_le()?, hash: r.u64_le()?, temp: r.u64_le()?, apart_len: r.u64_le()?, apart_hash: r.u64_le()? })
+            }
+            .Some(.Region(s))
+        },
+        1 => {
+            let s = mcstore.RecordsStep { path: get_path(mut r, root)?, rx: r.i32_le()?, rz: r.i32_le()?, records: [], names: 0, names_hash: 0, table: .None }
+            for _ in 0..r.u32_le()? {
+                let (index, old_at, old_len, at, len) = (r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
+                s.records.push(mcstore.RecordStep { index, old_at, old_len, at, len, old_head: r.u64_le()?, hash: r.u64_le()? })
+            }
+            let (at, len, hash) = (r.u32_le()?, r.u32_le()?, r.u64_le()?)
+            if len != 0 { s.table = .Some((at, len, hash)) }
+            s.names = r.u64_le()?
+            s.names_hash = r.u64_le()?
+            .Some(.Records(s))
+        },
+        2 => {
+            let (path, temp) = (get_path(mut r, root)?, get_path(mut r, root)?)
+            let backup = if r.u8()? == 1 { get_path(mut r, root)? } else { "" }
+            let there = r.u8()? == 1
+            let old = (r.u64_le()?, r.u64_le()?)
+            let new = (r.u64_le()?, r.u64_le()?)
+            .Some(.File(mcanvil.FileStep { path, temp, old: if there { .Some(old) } else { .None }, new, backup }))
+        },
+        _ => .None,
+    }
+}
+
+/// None if a step can't be noted.
+fn write_note(n: Note, root: str) -> Option<std.bytes.Bytes> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(mcstore.NOTE_MARK)
+    b.push_u64_le(0)
+    b.push_u32_le(0)
+    b.push_u64_le(n.own.0)
+    b.push_u64_le(n.own.1)
+    put_stamp(mut b, n.lock)
+    put_stamp(mut b, n.level)
+    b.push_u32_le(n.steps.len().to_u32())
+    for s in n.steps { if !put_step(mut b, root, s) { return .None } }
+    if b.len() > NOTE_MOST { return .None }
+    b.put_u64_le(8, b.len() - NOTE_HEAD)
+    let sum = std.hash.crc32(b.view_of()[NOTE_HEAD..])
+    b.put_u32_le(16, sum)
+    .Some(b)
+}
+
+/// What a finished note says, or none.
+fn read_note(bytes: [u8], root: str) -> Option<Note> {
+    if bytes.len() < NOTE_HEAD || std.bytes.load_u64_le(bytes, 0) != mcstore.NOTE_MARK { return .None }
+    let long = std.bytes.load_u64_le(bytes, 8)
+    // Behind it there may be the rest of a longer one that was there before.
+    if long > bytes.len() - NOTE_HEAD { return .None }
+    let body = bytes[NOTE_HEAD..NOTE_HEAD + long]
+    if std.hash.crc32(body) != std.bytes.load_u32_le(bytes, 16) { return .None }
+    let r = std.bytes.Reader.new(body)
+    let n = Note { own: (r.u64_le()?, r.u64_le()?), lock: get_stamp(mut r)?, level: get_stamp(mut r)?, steps: [] }
+    for _ in 0..r.u32_le()? { n.steps.push(get_step(mut r, root)?) }
+    if !r.is_empty() { return .None }
+    .Some(n)
+}
+
+// ---------- while the server runs ----------
+
+/// The places for notes, one for each thread that writes just now.
+struct Notes {
+    root: str
+    folder: str
+    busy: Vec<bool>
+    /// Whether the disk has to know at once that one is taken back.
+    strict: Vec<bool>
+    made: bool
+    /// None could be written, and none was since.
+    refused: bool
+}
+
+fn Notes.of(world: mcanvil.WorldFolder) -> Notes { Notes { root: world.path.clone(), folder: world.resource(mcstore.NOTES), busy: [], strict: [], made: false, refused: false } }
+
+fn Notes.path(n: Notes, i: u64) -> str { mcanvil.path_join(n.folder, "$i") }
+
+/// The steps that are left of what was made ready. None if one of them can't be told: half a save must not be finished.
+fn Store.steps_of(s: Store, batch: [Taken], now: i64, ready: Vec<Prepared>) -> Option<Vec<NotedStep>> needs { std.sys.Fs } {
+    let out: Vec<NotedStep> = []
+    for p in ready {
+        let key = batch[p.from].key
+        let skipped: u64 = 0
+        for yes in p.skipped { if yes { skipped += 1 } }
+        let all = p.to - p.from
+        match key.kind {
+            .Chunk | .Entities | .Poi => {
+                if p.of.len() + skipped != all { return .None }
+                if p.of.is_empty() { continue }
+                let level: view Level = s.levels[key.dim.to_u64()]
+                let part = part_of(key.a.to_i32(), key.b.to_i32())
+                if !p.stored.is_empty() {
+                    let .Some(placed) = p.compact else { return .None }
+                    if placed.of.len() != p.stored.len() { return .None }
+                    let step = level.chunks[part].with({ mut f =>
+                        if f.compact.still_open(placed) is .Some(at) { f.compact.open[at].file.step(placed.records) } else { Option<mcstore.RecordsStep>.None }
+                    })
+                    out.push(.Records(step?))
+                    continue
+                }
+                let .Some(placed) = p.placed else { return .None }
+                let steps = match key.kind {
+                    .Chunk => level.chunks[part].with({ mut f => f.vanilla.steps(p.packed, placed, now.to_i32()) }),
+                    .Entities => level.entities[part].with({ mut r => r.steps(p.packed, placed, now.to_i32()) }),
+                    _ => level.poi[part].with({ mut r => r.steps(p.packed, placed, now.to_i32()) }),
+                }
+                for one in steps? { out.push(.Region(one.clone())) }
+            },
+            .Player => {
+                if p.temps.len() != all { return .None }
+                for j in 0..p.temps.len() {
+                    if p.temps[j] == "" { return .None }
+                    let path = mcanvil.path_join(s.players.folder, "${p.players[j].id.to_string()}.dat")
+                    out.push(.File(mcanvil.FileStep.of(path, p.temps[j], "${path}_old")?))
+                }
+            },
+            .Stats | .Advancements => {
+                let .Some(fresh) = p.fresh else { return .None }
+                if fresh.written.len() != all { return .None }
+                for (_, temp, target) in fresh.written { out.push(.File(mcanvil.FileStep.of(target, temp, "")?)) }
+            },
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// Writes the note of what was made ready, if that takes more than one step, and gives its place. Without one saving goes on all
+/// the same, and only a kill at that moment could tear it.
+fn Store.take_note(s: Store, batch: [Taken], now: i64, ready: Vec<Prepared>, mut lines: Vec<mcanvil.LogLine>) -> Option<u64> needs { std.sys.Fs } {
+    let steps = s.steps_of(batch, now, ready)
+    if steps is .Some(all) { if all.len() < 2 { return .None } }
+    // From now on level.dat stays the one that the note names.
+    let (at, root, path, made) = s.notes.with({ mut n =>
+        let i: u64 = 0
+        while i < n.busy.len() && n.busy[i] { i += 1 }
+        if i == n.busy.len() {
+            n.busy.push(true)
+            n.strict.push(false)
+        } else { n.busy[i] = true }
+        n.strict[i] = if steps is .Some(all) { all.any({ one => one.is_new() }) } else { false }
+        let made: Result<(), str> = match (try n.make(s.options.sync)) { .Ok(_) => .Ok(()), .Err(e) => .Err(mcanvil.fs_exception(e, n.folder)) }
+        (i, n.root.clone(), n.path(i), made)
+    })
+    let result: Result<(), str> = match (made, steps) {
+        (.Err(why), _) => .Err(why.clone()),
+        (_, .Some(all)) => match (try put_note(root, path, all.clone(), s.options.sync)) {
+            .Ok(true) => .Ok(()),
+            .Ok(false) => .Err("a file is outside of the world's folder"),
+            .Err(e) => .Err(mcanvil.fs_exception(e, path)),
+        },
+        _ => .Err("not all of it can be told"),
+    }
+    let first = s.notes.with({ mut n => !std.mem.replace(mut n.refused, result is .Err(_)) })
+    if result is .Err(why) {
+        if first { lines.push(mcanvil.LogLine.warn("Saves that belong together are written without a note, so a crash could part them: $why")) }
+        s.drop_note(at, false)
+        return .None
+    }
+    .Some(at)
+}
+
+/// Makes the notes' folder.
+fn Notes.make(mut n: Notes, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if n.made { return }
+    std.sys.Fs.make_dir_all(n.folder)?
+    if sync { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(n.root))? }
+    n.made = true
+}
+
+/// Whether the note is written; false if one of its files can't be named.
+fn put_note(root: str, path: str, move steps: Vec<NotedStep>, sync: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if sync {
+        // The new files are on the disk, but their names may not be yet.
+        let folders: Vec<str> = []
+        for one in steps { if one is .File(f) { let dir = mcanvil.parent_path(f.temp).clone(); if !folders.contains(dir) { folders.push(dir) } } }
+        for dir in folders { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let own = std.sys.Fs.stat_fd(fd)?
+    let fresh = own.len == 0
+    // One that isn't ours stays.
+    let there = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 8, mut there)?
+    if !mcstore.is_note("0", there.view_of()) { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+    let note = Note { own: (own.inode, own.inode_hi), lock: FileStamp.at(mcanvil.path_join(root, "session.lock"))?, level: FileStamp.at(mcanvil.path_join(root, "level.dat"))?, steps }
+    let bytes = write_note(note, root) ?? return false
+    let all = bytes.view_of()
+    let pos: u64 = 0
+    while pos < all.len() {
+        let wrote = std.sys.Fs.write_at(fd, pos, all[pos..])?
+        if wrote == 0 { fail std.sys.IoError { kind: .Other { code: 0 }, path: path.clone() } }
+        pos += wrote
+    }
+    if sync {
+        std.sys.Fs.sync(fd, .Stable)?
+        if fresh { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(mcanvil.parent_path(path)))? }
+    }
+    true
+}
+
+/// Every step is `done`, or some were refused: the note doesn't count any more. If all are done nobody has to wait until the disk
+/// knows that: a note that comes back after a power cut finds each step done, or something newer. Only where a chunk is new
+/// that isn't certain.
+fn Store.drop_note(s: Store, at: u64, done: bool) needs { std.sys.Fs } {
+    let (path, strict) = s.notes.with({ mut n => (n.path(at), n.strict[at]) })
+    take_back(path, s.options.sync && (strict || !done))
+    s.notes.with({ mut n => n.busy[at] = false })
+}
+
+/// Its first bytes go, which needs no more room on the disk. If that is refused the file goes.
+fn take_back(path: str, sync: bool) needs { std.sys.Fs } {
+    let done: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 8, mut head)?
+        if head.len() < 8 || std.bytes.load_u64_le(head.view_of(), 0) != mcstore.NOTE_MARK { return }
+        let nothing: [u8; 8] = [0u8; 8]
+        let _ = std.sys.Fs.write_at(fd, 0, nothing)?
+        if sync { std.sys.Fs.sync(fd, .Stable)? }
+    }
+    if done is .Err(_) { mcanvil.remove_quietly(path) }
+}
+
+/// Notes know level.dat, so it isn't replaced while one counts: a kill would find a world that isn't the note's, and leave the save
+/// torn. It waits for no more than a second, as that would be all.
+fn Store.save_level(s: Store, tag: mcnbt.Tag, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for again in 0..=1000u64 {
+        let done: Option<bool> = s.notes.with({ mut n =>
+            if again < 1000 && n.busy.contains(true) { return .None }
+            .Some(s.folder.save_level(mcanvil.java_order_tag(tag.clone()), mut lines))
+        })
+        if done is .Some(ok) { return ok }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Removes the notes of a store nobody writes to any more. One that still counts stays.
+fn Store.no_notes(s: Store) needs { std.sys.Fs } {
+    s.notes.with({ mut n =>
+        if !n.made { return }
+        for i in 0..n.busy.len() { if !n.busy[i] { remove_note(n.path(i)) } }
+        let _ = mcanvil.delete_if_exists(n.folder)
+        n.made = false
+    })
+}
+
+fn remove_note(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.read(path)) is .Ok(b) { if mcstore.is_note(mcanvil.base_path(path), b.view_of()) { mcanvil.remove_quietly(path) } } }
+
+// ---------- when the world is opened ----------
+
+/// What a note says of the world as it is.
+enum Left {
+    /// It was never finished, or taken back.
+    Nothing
+    /// It isn't of this world as it is now.
+    Foreign
+    /// Something of it is neither done nor as it was.
+    Changed(Vec<NotedStep>)
+    /// These steps are open, or none.
+    Open(Vec<NotedStep>, u64)
+}
+
+/// The notes in a world's folder, and what each says. Fails with why if the disk doesn't say. Nothing is changed.
+fn left_notes(world: mcanvil.WorldFolder) -> Result<Vec<(str, Left)>, str> needs { std.sys.Fs } {
+    let out: Vec<(str, Left)> = []
+    let folder = world.resource(mcstore.NOTES)
+    match (try mcanvil.kind_at(folder)) { .Ok(k) => if !(k is .Some(.Dir)) { return .Ok(out) }, .Err(e) => return .Err(mcanvil.fs_exception(e, folder)) }
+    let entries = std.sys.Fs.list(folder) catch { e => return .Err(mcanvil.fs_exception(e, folder)) }
+    for e in entries {
+        if !(e.kind is .File) || !mcstore.is_note_name(e.name) { continue }
+        let path = mcanvil.path_join(folder, e.name)
+        let bytes = std.sys.Fs.read(path) catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+        if !mcstore.is_note(e.name, bytes.view_of()) { continue }
+        let .Some(note) = read_note(bytes.view_of(), world.path) else {
+            out.push((path, .Nothing))
+            continue
+        }
+        let (own, lock, level) = try { (FileStamp.at(path)?, FileStamp.at(world.resource("session.lock"))?, FileStamp.at(world.resource("level.dat"))?) } catch { e => return .Err(mcanvil.fs_exception(e, path)) }
+        if (own.inode, own.inode_hi) != note.own || lock != note.lock || level != note.level {
+            out.push((path, .Foreign))
+            continue
+        }
+        let open: Vec<NotedStep> = []
+        let changed = false
+        let unread: Option<str> = .None
+        for s in note.steps {
+            match s.look() {
+                .Ok(.Done) => {},
+                .Ok(.Open) => open.push(s.clone()),
+                .Ok(.Other) => changed = true,
+                .Err(why) => unread = .Some(why.clone()),
+            }
+        }
+        if changed { out.push((path, .Changed(note.steps.clone()))) } else {
+            if unread is .Some(why) { return .Err(why.clone()) }
+            out.push((path, .Open(open, note.steps.len())))
+        }
+    }
+    .Ok(out)
+}
+
+/// Does what the notes of a killed server say is left, or nothing at all: see the top of this file. Call it before anything else of
+/// the world is read. Fails with why the server must not start; the notes are still there then.
+pub fn finish_notes(world: mcanvil.WorldFolder, mut lines: Vec<mcanvil.LogLine>) -> Result<(), str> needs { std.sys.Fs } {
+    let folder = world.resource(mcstore.NOTES)
+    let all = match left_notes(world) { .Ok(all) => all.clone(), .Err(why) => return .Err(why_refused(folder, why)) }
+    for (path, left) in all {
+        match left {
+            .Nothing => {},
+            .Foreign => lines.push(mcanvil.LogLine.warn("The note of an unfinished save in $folder is not of this world as it is now: another server had it open since, or it is a copy. The world stays as it is.")),
+            .Changed(steps) => {
+                lines.push(mcanvil.LogLine.warn("A save that a killed server had begun was not finished, as something of it has changed since. The world stays as it is."))
+                for s in steps { if s is .File(f) { f.forget() } }
+            },
+            .Open(open, n) => {
+                for s in open { if s.finish() is .Err(why) { return .Err(why_refused(folder, why)) } }
+                if !open.is_empty() { lines.push(mcanvil.LogLine.info("Finished a save that a killed server had begun: ${open.len()} of its $n files were left to do")) }
+            },
+        }
+        // Were it to come back it would find all of it done, or this world changed.
+        std.sys.Fs.remove(path) catch { e => return .Err(why_refused(folder, mcanvil.fs_exception(e, path))) }
+    }
+    if !all.is_empty() { let _ = mcanvil.delete_if_exists(folder) }
+    .Ok(())
+}
+
+fn why_refused(folder: str, why: str) -> str {
+    "A save that a killed server had begun can't be finished: $why. Start again once the disk works; its note stays. To go without the rest of that save, which may lose or double items, delete $folder."
+}
+
+/// Whether a killed server left a save in this world that the next start will finish, or may. For those who only read it.
+pub fn is_half_saved(world: mcanvil.WorldFolder) -> Result<bool, str> needs { std.sys.Fs } {
+    for (_, left) in left_notes(world)? { if left is .Open(open, _) { if !open.is_empty() { return .Ok(true) } } }
+    .Ok(false)
+}

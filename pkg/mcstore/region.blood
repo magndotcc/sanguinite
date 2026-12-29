@@ -45,6 +45,8 @@ pub struct RegionFile {
     /// Names in the committed string table.
     priv saved_names: u64,
     priv staged: Vec<StagedChunk>,
+    /// Sectors with records the header doesn't lead to yet, and how many: see `place`.
+    priv reserved: Vec<(u64, u64)>,
     /// Chunks whose record is damaged or could not be decoded; they are not replaced.
     priv unreadable: Vec<bool>,
     /// Chunks that this game read in full or wrote since the file was opened.
@@ -167,7 +169,7 @@ priv fn read_region(fd: std.os.Fd, path: str, rx: i32, rz: i32, sync: bool, read
     }
     let r = RegionFile {
         path: path.clone(), sync, read_only, slot: Slot.new(rx, rz), active: 1, file_len: 0,
-        saved_names: 0, staged: Vec.new(), unreadable: Vec.filled(REGION_CHUNK_COUNT, false),
+        saved_names: 0, staged: Vec.new(), reserved: Vec.new(), unreadable: Vec.filled(REGION_CHUNK_COUNT, false),
         checked: Vec.filled(REGION_CHUNK_COUNT, false),
         enc: Encoder.new(), dec: Decoder.new(), nbt_dec: Decoder.new(), refs: Vec.new(), packer: Packer.new(),
         payload: std.bytes.Bytes.new(), plain: Vec.new(),
@@ -300,7 +302,7 @@ priv fn RegionFile.index(r: RegionFile, x: i32, z: i32) -> u64 fails { StoreErro
 }
 
 /// Reads the record at a header entry after checking that it lies in the file.
-priv fn RegionFile.read_extent(r: RegionFile, fd: std.os.Fd, offset: u32, len: u32, x: i32, z: i32) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+fn RegionFile.read_extent(r: RegionFile, fd: std.os.Fd, offset: u32, len: u32, x: i32, z: i32) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
     let start = offset.to_u64() * SECTOR_BYTES
     if start < DATA_START_BYTE {
         fail StoreError.at(.InvalidHeader, x, z, "header entry points into the header")
@@ -544,8 +546,8 @@ priv struct FreeSpace {
     holes: Vec<(u64, u64)>,
 }
 
-/// Every sector a record of `s` covers is taken, readable or not.
-fn FreeSpace.of(s: Slot, file_len: u64) -> FreeSpace {
+/// Every sector a record of `s` covers is taken, readable or not, and so are those of `reserved`.
+fn FreeSpace.of(s: Slot, file_len: u64, reserved: [(u64, u64)]) -> FreeSpace {
     let taken: Vec<(u64, u64)> = Vec.with_capacity(REGION_CHUNK_COUNT + 1)
     let file_end = sectors_for(file_len)
     for i in 0..REGION_CHUNK_COUNT + 1 {
@@ -556,6 +558,7 @@ fn FreeSpace.of(s: Slot, file_len: u64) -> FreeSpace {
             taken.push((at, std.num.min(at + sectors_for(len), file_end)))
         }
     }
+    for (at, n) in reserved { taken.push((at, at + n)) }
     taken.sort()
     let holes: Vec<(u64, u64)> = Vec.new()
     let end: u64 = DATA_START_SECTOR
@@ -623,9 +626,7 @@ pub fn RegionFile.flush<N: NameLookup>(mut r: RegionFile, names: N) -> u64 needs
     if r.staged.is_empty() {
         return 0
     }
-    let fd = fs_open(r.path, std.sys.OpenHow.ReadWriteCreate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let problem = r.check_replaced(fd, names)
+    let problem = r.look_at_replaced(names)?
     let kept: Vec<StagedChunk> = Vec.new()
     if problem is .Some(e) {
         let ready: Vec<StagedChunk> = Vec.new()
@@ -636,6 +637,53 @@ pub fn RegionFile.flush<N: NameLookup>(mut r: RegionFile, names: N) -> u64 needs
         if ready.is_empty() { fail e.clone() }
         r.staged = ready
     }
+    let p = r.write_staged()?
+    r.finish(p)?
+    let count = r.staged.len()
+    r.staged = kept
+    if problem is .Some(e) { fail e.clone() }
+    count
+}
+
+/// Reads what the staged chunks would replace, see `check_replaced`.
+priv fn RegionFile.look_at_replaced<N: NameLookup>(mut r: RegionFile, names: N) -> Option<StoreError> needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(r.path, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    r.check_replaced(fd, names)
+}
+
+/// Where a record is in its file.
+@derive(Copy)
+struct RecordPlace { at: u32, len: u32, hash: u64 }
+
+/// Records that are in the file, and on the disk with `sync`, though no header leads to them yet.
+pub struct PlacedRecords {
+    /// By the chunks' numbers; a length of 0 deletes the chunk.
+    priv records: Vec<(u64, RecordPlace)>
+    /// How many names the records may use, which ones, and where a table with them is if the last header has none.
+    priv names: u64
+    priv names_hash: u64
+    priv table: Option<RecordPlace>
+}
+
+/// The first half of a flush, and the one a full disk refuses: what is staged goes into the file, where nothing is, and is not
+/// staged any more. Follow it with `finish` or `leave_out`; others may use the file in between, but not write the same chunks
+/// or call `compact`. Fails with nothing placed and all still staged; `Unreadable` as for `flush`.
+pub fn RegionFile.place<N: NameLookup>(mut r: RegionFile, names: N) -> PlacedRecords needs { std.sys.Fs } fails { StoreError } {
+    r.need_write()?
+    if r.staged.is_empty() { return PlacedRecords { records: [], names: 0, names_hash: 0, table: .None } }
+    if r.look_at_replaced(names)? is .Some(e) { fail e.clone() }
+    let p = r.write_staged()?
+    r.staged.clear()
+    p
+}
+
+/// Forgets what is staged.
+pub fn RegionFile.unstage(mut r: RegionFile) { r.staged.clear() }
+
+priv fn RegionFile.write_staged(mut r: RegionFile) -> PlacedRecords needs { std.sys.Fs } fails { StoreError } {
+    let fd = fs_open(r.path, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
     if r.file_len == 0 {
         // A valid empty header first, so that a crash cannot leave chunks without one.
         let empty = r.slot.encode()
@@ -645,55 +693,89 @@ pub fn RegionFile.flush<N: NameLookup>(mut r: RegionFile, names: N) -> u64 needs
         }
         r.file_len = DATA_START_BYTE
     }
-    let next = Slot {
-        seq: r.slot.seq.wrapping_add(1), rx: r.slot.rx, rz: r.slot.rz,
-        table_offset: r.slot.table_offset, table_len: r.slot.table_len,
-        offsets: r.slot.offsets, lengths: r.slot.lengths,
-    }
-    let free = FreeSpace.of(r.slot, r.file_len)
+    let free = FreeSpace.of(r.slot, r.file_len, r.reserved)
     let w = Writer { at: 0, run: std.bytes.Bytes.new(), end: r.file_len }
     let known = r.enc.table.len()
+    let p = PlacedRecords { records: Vec.with_capacity(r.staged.len()), names: known, names_hash: r.enc.table.prefix_hash(known), table: .None }
     if known != r.saved_names {
         let blob = r.enc.table.encode()?
         let record = std.bytes.Bytes.new()
         r.packer.pack(blob.view_of(), 0, mut record)?
         let at = free.take(sectors_for(record.len()))
         w.put(fd, at, record.view_of())?
-        next.table_offset = at.to_u32()
-        next.table_len = record.len().to_u32()
+        p.table = .Some(RecordPlace { at: at.to_u32(), len: record.len().to_u32(), hash: std.hash.xxh64(record.view_of(), 0) })
     }
     for i in 0..r.staged.len() {
         let index = r.staged[i].index
         let len = r.staged[i].record.len()
         if len == 0 {
-            next.offsets[index] = 0
-            next.lengths[index] = 0
+            p.records.push((index, RecordPlace { at: 0, len: 0, hash: 0 }))
             continue
         }
         let at = free.take(sectors_for(len))
         w.put(fd, at, r.staged[i].record.view_of())?
-        next.offsets[index] = at.to_u32()
-        next.lengths[index] = len.to_u32()
+        p.records.push((index, RecordPlace { at: at.to_u32(), len: len.to_u32(), hash: std.hash.xxh64(r.staged[i].record.view_of(), 0) }))
     }
     w.finish(fd)?
     if r.sync {
         fs_sync(fd, std.os.SyncMode.Ordered)?
     }
+    r.file_len = w.end
+    if p.table is .Some(t) { r.reserved.push((t.at.to_u64(), sectors_for(t.len.to_u64()))) }
+    for (_, one) in p.records { if one.len != 0 { r.reserved.push((one.at.to_u64(), sectors_for(one.len.to_u64()))) } }
+    p
+}
+
+/// The second half: from now on the file's header leads to what was placed. When it fails, the disk may have either header: open
+/// the file anew before anything else is written to it.
+pub fn RegionFile.finish(mut r: RegionFile, p: PlacedRecords) needs { std.sys.Fs } fails { StoreError } {
+    if p.records.is_empty() { return }
+    let next = Slot {
+        seq: r.slot.seq, rx: r.slot.rx, rz: r.slot.rz,
+        table_offset: r.slot.table_offset, table_len: r.slot.table_len,
+        offsets: r.slot.offsets, lengths: r.slot.lengths,
+    }
+    let saved = r.saved_names
+    if p.table is .Some(t) {
+        // Another flush may have brought a longer one meanwhile, which has all of these.
+        if p.names > saved {
+            next.table_offset = t.at
+            next.table_len = t.len
+            saved = p.names
+        }
+    }
+    for (index, one) in p.records {
+        next.offsets[index] = one.at
+        next.lengths[index] = one.len
+    }
+    r.switch_to(next)?
+    r.saved_names = saved
+    for (index, _) in p.records { r.checked[index] = true }
+    r.leave_out(p)
+}
+
+/// Lets go of what `place` put into the file.
+pub fn RegionFile.leave_out(mut r: RegionFile, p: PlacedRecords) {
+    r.reserved.retain({ one =>
+        let ours = if p.table is .Some(t) { t.at.to_u64() == one.0 } else { false }
+        for (_, x) in p.records { ours = ours || x.len != 0 && x.at.to_u64() == one.0 }
+        !ours
+    })
+}
+
+/// Writes `next` as the header that counts from now on.
+fn RegionFile.switch_to(mut r: RegionFile, next: Slot) needs { std.sys.Fs } fails { StoreError } {
+    let next = Slot { seq: r.slot.seq.wrapping_add(1), ..next }
+    let fd = fs_open(r.path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
     let target = 1 - r.active
     let header = next.encode()
     write_at_all(fd, target * HEADER_SLOT_BYTES, header.view_of())?
     if r.sync {
         fs_sync(fd, std.os.SyncMode.Stable)?
     }
-    let count = r.staged.len()
-    for s in r.staged { r.checked[s.index] = true }
     r.slot = next
     r.active = target
-    r.file_len = w.end
-    r.saved_names = known
-    r.staged = kept
-    if problem is .Some(e) { fail e.clone() }
-    count
 }
 
 /// Encodes and commits one chunk.
@@ -820,6 +902,7 @@ pub fn RegionFile.compact<N: NameLookup>(mut r: RegionFile, names: N) -> u64 nee
     let saved = if r.file_len > bytes.len() { r.file_len - bytes.len() } else { 0 }
     r.slot = next
     r.active = 0
+    r.reserved.clear()
     r.file_len = bytes.len()
     if renamed {
         r.saved_names = table.len()

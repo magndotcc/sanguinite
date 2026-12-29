@@ -1,0 +1,123 @@
+// What a region file's next header will change, so that it can be noted before it is written, and what a server that comes later
+// finds of it. `mcanvil/switch.blood` has the same for vanilla's files.
+namespace mcstore
+
+/// What becomes of one chunk.
+@derive(Copy)
+pub struct RecordStep {
+    /// Its number in the region.
+    pub index: u32
+    /// Its record now, and a hash of how that begins, which has the checksum in it; 0 without one.
+    pub old_at: u32
+    pub old_len: u32
+    pub old_head: u64
+    /// Its next one, and a hash of all of it. A length of 0 deletes the chunk.
+    pub at: u32
+    pub len: u32
+    pub hash: u64
+}
+
+/// The next step of a region file.
+pub struct RecordsStep {
+    /// The file and its region.
+    pub path: str
+    pub rx: i32
+    pub rz: i32
+    pub records: Vec<RecordStep>
+    /// The names the records need, by their number and a hash, and the table with them if the file's own had fewer: its place, its
+    /// length and its hash.
+    pub names: u64
+    pub names_hash: u64
+    pub table: Option<(u32, u32, u64)>
+}
+
+/// Whether it puts a chunk where none is. Such a step looks open again when the chunk is put and deleted later.
+pub fn RecordsStep.is_new(s: RecordsStep) -> bool { s.records.any({ c => c.old_len == 0 && c.len != 0 }) }
+
+const OLD_HEAD: u64 = 64
+
+/// What `finish` will do with the same `p`. None if the disk doesn't say what is there now.
+pub fn RegionFile.step(r: RegionFile, p: PlacedRecords) -> Option<RecordsStep> needs { std.sys.Fs } {
+    let out = RecordsStep { path: r.path.clone(), rx: r.slot.rx, rz: r.slot.rz, records: Vec.with_capacity(p.records.len()), names: p.names, names_hash: p.names_hash, table: .None }
+    if p.table is .Some(t) { out.table = .Some((t.at, t.len, t.hash)) }
+    let done: Result<(), StoreError> = try {
+        let fd = fs_open(r.path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for (index, one) in p.records {
+            let c = RecordStep { index: index.to_u32(), old_at: r.slot.offsets[index], old_len: r.slot.lengths[index], old_head: 0, at: one.at, len: one.len, hash: one.hash }
+            c.old_head = r.head_of(fd, c.old_at, c.old_len)?
+            out.records.push(c)
+        }
+    }
+    if done.is_err() { return .None }
+    .Some(out)
+}
+
+fn RegionFile.head_of(r: RegionFile, fd: std.os.Fd, at: u32, len: u32) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    if len == 0 { return 0 }
+    std.hash.xxh64(r.read_extent(fd, at, std.num.min(len, OLD_HEAD.to_u32()), 0, 0)?.view_of(), 1)
+}
+
+/// How far the step is. Fails with why if the disk doesn't say.
+pub fn RecordsStep.look(s: RecordsStep) -> Result<mcanvil.StepState, str> needs { std.sys.Fs } {
+    match (try mcanvil.kind_at(s.path)) { .Ok(k) => if !(k is .Some(.File)) { return .Ok(.Other) }, .Err(e) => return .Err(mcanvil.fs_exception(e, s.path)) }
+    match (try s.look_in()) {
+        .Ok(state) => .Ok(state),
+        // A file that is broken or another one was not left so by the save.
+        .Err(e) => if e.kind is .Io { .Err(e.detail.clone()) } else { .Ok(.Other) },
+    }
+}
+
+fn RecordsStep.look_in(s: RecordsStep) -> mcanvil.StepState needs { std.sys.Fs } fails { StoreError } {
+    let r = RegionFile.open_read(s.path, s.rx, s.rz)?
+    let fd = fs_open(s.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let all: mcanvil.StepState = .Done
+    for c in s.records {
+        if c.index >= REGION_CHUNK_COUNT.to_u32() { return .Other }
+        let (at, len) = (r.slot.offsets[c.index.to_u64()], r.slot.lengths[c.index.to_u64()])
+        if (at, len) != (c.at, c.len) {
+            if (at, len) != (c.old_at, c.old_len) || r.head_of(fd, at, len)? != c.old_head { return .Other }
+            all = .Open
+        }
+        if c.len != 0 && std.hash.xxh64(r.read_extent(fd, c.at, c.len, 0, 0)?.view_of(), 0) != c.hash { return .Other }
+    }
+    if r.has_names(s) { return all }
+    // Records that are led to already without their names are not what the save made.
+    if all == .Done || r.longer_table(fd, s)? is .None { .Other } else { .Open }
+}
+
+/// Whether the file's own table has the names of the step.
+fn RegionFile.has_names(r: RegionFile, s: RecordsStep) -> bool { r.saved_names >= s.names && r.enc.table.prefix_hash(s.names) == s.names_hash }
+
+/// The table that was placed, if it is whole and begins with the names the file has.
+fn RegionFile.longer_table(r: RegionFile, fd: std.os.Fd, s: RecordsStep) -> Option<StringTable> needs { std.sys.Fs } fails { StoreError } {
+    let (at, len, hash) = s.table ?? return .None
+    let record = r.read_extent(fd, at, len, 0, 0)?
+    if std.hash.xxh64(record.view_of(), 0) != hash { return .None }
+    let plain: Vec<u8> = []
+    let packer = Packer.new()
+    let _ = packer.unpack(record.view_of(), mut plain, 0, 0)?
+    let t = StringTable.decode(plain.view_of())?
+    if t.len() != s.names || t.prefix_hash(s.names) != s.names_hash || r.saved_names > s.names || t.prefix_hash(r.saved_names) != r.enc.table.prefix_hash(r.saved_names) { return .None }
+    .Some(t)
+}
+
+/// Does what is left of it, after `look` said that it is open. It is on the disk then. Doing it again does no harm.
+pub fn RecordsStep.finish(s: RecordsStep) -> Result<(), str> needs { std.sys.Fs } {
+    let done: Result<(), StoreError> = try {
+        let r = RegionFile.open_with_options(s.path, s.rx, s.rz, RegionOptions { sync: true })?
+        let next = Slot { seq: r.slot.seq, rx: s.rx, rz: s.rz, table_offset: r.slot.table_offset, table_len: r.slot.table_len, offsets: r.slot.offsets, lengths: r.slot.lengths }
+        if !r.has_names(s) {
+            let .Some((at, len, _)) = s.table else { fail StoreError.new(.InvalidHeader, "${s.path} lacks names") }
+            next.table_offset = at
+            next.table_len = len
+        }
+        for c in s.records {
+            next.offsets[c.index.to_u64()] = c.at
+            next.lengths[c.index.to_u64()] = c.len
+        }
+        r.switch_to(next)?
+    }
+    match done { .Ok(_) => .Ok(()), .Err(e) => .Err(e.detail.clone()) }
+}

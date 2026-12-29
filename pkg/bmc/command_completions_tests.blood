@@ -1,0 +1,183 @@
+// What clients are offered while they type, at every node of every command, against Mojang's own server: the texts, their order, their
+// tooltips and the part of the line they replace. The recording is $BMC_FIXTURES/bmc/completions.tsv, made by testing/record_suggestions.mjs.
+namespace bmc
+
+/// The one recorded question that is not answered yet: inside SNBT. It waits for `mcnbt`, whose reader would have to say what it expects
+/// (docs/GAPS.md). Once it is answered this fails, and the line goes.
+const WAITS_FOR_MCNBT: str = "/tellraw @s [\"\",{selector:\""
+
+/// An answer in the recording's form: from, length and the texts, each with its tooltip; from -1 when none was sent.
+struct Offer { from: i32, length: i32, texts: Vec<str> }
+
+/// The last answer `who` got; None when it can't be read.
+fn Stage.last_offer(s: Stage, who: u64) -> Option<Offer> {
+    if s.count(who, mcplay.ID_COMMAND_SUGGESTIONS) == 0 { return .Some(Offer { from: -1, length: 0, texts: [] }) }
+    let body = s.last_body(who, mcplay.ID_COMMAND_SUGGESTIONS)
+    let r = mcwire.Reader.new(body)
+    try {
+        let _ = r.var_int()?
+        let out = Offer { from: r.var_int()?, length: r.var_int()?, texts: [] }
+        for _ in 0..r.var_int()? {
+            let text = r.string(32767)?
+            if r.bool()? {
+                // {translate: KEY}: a compound with one string, and its end.
+                let head = r.take(14)?.to_vec()
+                if head[..12] != [10u8, 8, 0, 9, 116, 114, 97, 110, 115, 108, 97, 116] || head[12] != 101 || head[13] != 0 { return .None }
+                let n = r.u8()?.to_u64()
+                text = "${text}\u{2}${std.text.from_utf8_lossy(r.take(n)?)}"
+                if r.u8()? != 0 { return .None }
+            }
+            out.texts.push(text)
+        }
+        .Some(out)
+    } catch { _ => .None }
+}
+
+/// Asks, and waits until the server has answered or given up: after a long list it takes its time.
+fn Stage.offer_for(mut s: Stage, w: Wires, who: u64, line: str) -> Option<Offer> needs { std.sys.Clock } {
+    s.heard.clear()
+    s.logged.clear()
+    s.say(w, who, ask(1, line))
+    s.step(w)
+    for _ in 0..100 { if s.g.players[s.at(who)].asked is .None { break } else { s.step(w) } }
+    s.last_offer(who)
+}
+
+/// How two lists differ, in short.
+fn lists_differ(wanted: [str], got: [str]) -> str {
+    let (missing, more) = ("", "")
+    for t in wanted { if !got.to_vec().contains(t) && missing.len() < 160 { missing.push(" ${t}") } }
+    for t in got { if !wanted.to_vec().contains(t) && more.len() < 160 { more.push(" ${t}") } }
+    let at: u64 = 0
+    while at < wanted.len() && at < got.len() && wanted[at] == got[at] { at += 1 }
+    let first = if at < wanted.len() && at < got.len() { "; at $at wanted ${wanted[at]}, got ${got[at]}" } else { "" }
+    "${wanted.len()} wanted, ${got.len()} got; missing$missing; too many$more$first"
+}
+
+/// Whether the log says that nothing could be suggested to this player.
+fn Stage.gave_up(s: Stage, who: u64) -> bool {
+    for l in s.logged { if l.contains("Failed to resolve command suggestions for Player$who") { return true } }
+    false
+}
+
+/// Clients that say they are there still; without that they are dropped before all is asked.
+fn Stage.answer_keep_alives(mut s: Stage, w: Wires) {
+    for conn in 1u64..3 {
+        let i = s.at(conn)
+        if s.g.players[i].alive_pending { s.say(w, conn, .KeepAlive(mcproto.ServerboundKeepAlive { challenge: s.g.players[i].alive_ms.to_i64() })) }
+    }
+}
+
+/// Sets the recording's world up and asks every fourth of its questions.
+fn Stage.compare_completions(mut s: Stage, w: Wires, places: mcload.Places, text: str, part: u64) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    // Unknown names stand for offline players, as there.
+    s.g.rules.online_mode = false
+    let lists: Vec<Vec<str>> = []
+    let (asked, passed, all) = (0u64, 0u64, 0u64)
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f[0] == "S" {
+            // Whoever types "function" waits for the thread for files to look at the folder of packs: its answer comes first here.
+            let said: Vec<mcanvil.LogLine> = []
+            if f[1].contains("function") { let _ = w.found.send(find_packs(places, ["vanilla", "file/demo"], ["file/other"], mut said)) }
+            s.console(w, f[1])
+            while w.files.try_recv() is .Ok(_) {}
+        }
+        if f[0] == "L" {
+            let texts: Vec<str> = []
+            if !f[2].is_empty() { for t in f[2].split("\u{1}") { texts.push(t.clone()) } }
+            assert lists.len() == (std.num.parse_u64(f[1]) ?? 0)
+            lists.push(texts)
+        }
+        if f[0] != "Q" { continue }
+        asked += 1
+        if asked % 4 != part { continue }
+        all += 1
+        s.answer_keep_alives(w)
+        let who: u64 = if f[1] == "0" { 1 } else { 2 }
+        let (from, length) = (std.num.parse_i32(f[3]) ?? -9, std.num.parse_i32(f[4]) ?? -9)
+        let got = s.offer_for(w, who, f[2])
+        let wanted: view Vec<str> = lists[std.num.parse_u64(f[5]) ?? 0]
+        let .Some(o) = got else { dbg("unreadable for ${f[2]}"); continue }
+        // Where vanilla never answers it says so in the log.
+        let same = if from == -1 { s.gave_up(who) } else { o.texts == wanted }
+        let right = same && o.from == from && o.length == length
+        if f[2] == WAITS_FOR_MCNBT {
+            assert !right
+            all -= 1
+            continue
+        }
+        if right { passed += 1; continue }
+        if all - passed <= 150 { dbg("Player$who ${f[2]}| ${from}+$length wanted, ${o.from}+${o.length} got; ${lists_differ(wanted[..], o.texts)}") }
+    }
+    dbg("completions: $passed of $all as recorded")
+    assert asked > 3000 && all + 1 >= asked / 4
+    std.test.assert_eq("completions", passed, all)
+}
+
+/// Asks every fourth question of the recording from `part` on. All four set the same world up.
+fn check_completions(part: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts } fails { SetupFailed, std.sys.IoError, std.Malformed } {
+    let path = "${fixtures_folder()}/bmc/completions.tsv"
+    let text = std.sys.Fs.read_text(path) catch { _ => "" }
+    if text.is_empty() { dbg("completions skipped: record $path with pkg/bmc/testing/record_suggestions.mjs"); return }
+    std.r#test.with_temp_dir("bmc-completions", { folder =>
+        // The same packs as there: `demo`, and `other`, which is off.
+        put_demo(folder, [])?
+        let _ = try std.sys.Fs.create_dir("$folder/other")
+        put_text("$folder/other", "pack.mcmeta", "{\"pack\":{\"description\":\"p\",\"min_format\":129,\"max_format\":129}}")?
+        for line in text.split("\n") {
+            let f = line.split("\t")
+            if f[0] == "F" { put_text("$folder/demo", "data/${f[1]}", f[2])? }
+        }
+        let places = demo_places(folder)
+        let loaded = load_demo(places)?
+        loaded.packs.enabled = ["vanilla", "file/demo"]
+        loaded.packs.disabled.push("file/other")
+        let files = files_of("minecraft:flat", 0)?
+        files.changed = loaded.generation.clone()
+        files.biomes = biomes_of(loaded.generation, loaded.world)
+        on_stage(.Survival, { mut s, w =>
+            assert s.opened()
+            s.with_op(w)
+            s.g.level.w.work.chart.files = .Some(files.clone())
+            s.take_demo(w, loaded, places)
+            s.compare_completions(w, places, text, part)
+        })?
+    })?
+}
+
+test "commands are completed as by Mojang's server: the first quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_completions(0)? } }
+test "commands are completed as by Mojang's server: the second quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_completions(1)? } }
+test "commands are completed as by Mojang's server: the third quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_completions(2)? } }
+test "commands are completed as by Mojang's server: the last quarter" { provide { std.sys.Host, std.tasks.PoolTasks } { check_completions(3)? } }
+
+test "who was sent a long list waits for the next, and only the last question counts" {
+    provide { std.sys.Host } { on_stage(.Survival, { mut s, w =>
+        s.with_op(w)
+        // Every statistic there is: far more than are sent.
+        let long = "/scoreboard objectives add x "
+        let first = s.offer_for(w, 1, long)
+        if first is .Some(o) { assert o.texts.len() == 1000 } else { assert false }
+        let i = s.at(1)
+        let rest = s.g.players[i].answers_from - s.g.now_ms
+        assert rest > 50 && rest < 1000
+        s.heard.clear()
+        let asked: u64 = 0
+        while s.g.now_ms + 50 < s.g.players[i].answers_from {
+            s.say(w, 1, ask(7, long))
+            s.say(w, 1, ask(8, "/hel"))
+            s.step(w)
+            asked += 1
+            assert s.count(1, mcplay.ID_COMMAND_SUGGESTIONS) == 0
+        }
+        assert asked > 0
+        s.step(w)
+        assert s.count(1, mcplay.ID_COMMAND_SUGGESTIONS) == 1
+        assert s.last_body(1, mcplay.ID_COMMAND_SUGGESTIONS) == [8u8, 1, 3, 1, 4, 104, 101, 108, 112, 0]
+        // Others don't wait for them, and short ones follow at once.
+        s.heard.clear()
+        s.say(w, 1, ask(9, "/hel"))
+        s.step(w)
+        assert s.count(1, mcplay.ID_COMMAND_SUGGESTIONS) == 1
+    })? }
+}

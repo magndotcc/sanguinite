@@ -175,7 +175,8 @@ const tests = {
     const p = await enter(s, 'Cato'); await s.all([['tp Cato 0.5 -60 0.5', /./]])
     const id = await s.look('Cato', 'UUID')
     await s.all([[`summon cat 1.5 -60 1.5 {Owner:${id.trim()},Tags:["c"]}`, /Summoned/]])
-    const gift = () => s.is('entity @e[type=item]')
+    // Cato gets up beside the cat and may pick the gift up at once
+    const gift = async () => await s.is('entity @e[type=item]') || await s.is('items entity Cato container.* *')
     for (let i = 0; i < 8 && !await gift(); i++) {
       await s.say('time set 13000'); await sleep(400); await p.empty(); await p.use(at(0, -60, 2))
       await until_(async () => Number(/\d+/.exec(await s.look('Cato', 'SleepTimer'))?.[0] ?? 0) > 0, 3000, 'sleep'); await until_(async () => /^0/.test(await s.look('Cato', 'SleepTimer')), 9000, 'the morning'); await sleep(300)

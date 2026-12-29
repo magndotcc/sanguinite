@@ -49,6 +49,8 @@ pub struct Player {
     pub chunk: i64
     /// Whether chunks are loaded around them.
     pub loads: bool
+    /// Dead for twenty ticks and out of the level's players and entities, until they come back, see `Game.fade`.
+    pub faded: bool = false
     /// 0 survival, 1 creative, 2 adventure, 3 spectator.
     pub mode: i32
     /// The one before, -1 for none.
@@ -77,6 +79,8 @@ pub struct Player {
     pub ack: i32
     /// The last completion they asked for in this tick.
     asked: Option<mcproto.ServerboundCommandSuggestion>
+    /// When the next of these may be answered.
+    answers_from: u64
     /// Where they stood and in which mode when they were last shown the entities around them.
     looked_from: (f64, f64, i32)
     /// Chunks came or went since.
@@ -191,6 +195,8 @@ pub struct Game {
     pub effects: mcitem.EffectBook
     pub ids: KnownIds
     owed_news: Vec<mcuse.News>
+    /// How many effects waited when a player's fruit took them elsewhere: they hear those from where they were, the later ones from there.
+    jumped: Option<u64>
     owed_recipes: Vec<(i32, Vec<str>)>
     /// Entities found around something, kept to be used again.
     near: Vec<mcentity.Handle>
@@ -374,6 +380,7 @@ pub fn Game.new(rules: WorldRules, sky: Sky, access: AccessData, move level: mcb
         seats: [0],
         effects,
         owed_news: [],
+        jumped: .None,
         owed_recipes: [],
         near: [],
         data,
@@ -684,7 +691,7 @@ pub fn Game.tick_with(mut g: Game, w: Wires, now_ms: u64, turn: |mut Game, mut B
         }
         g.log_faults(w)
         g.send_chunks()
-        for i in 0..g.players.len() { if g.players[i].dim == dim { g.tick_hands(i) } }
+        for i in 0..g.players.len() { if g.players[i].dim == dim { g.tick_hands(w, i) } }
         g.track_entities()
         g.show_debug_views()
         g.show_wither_bars()
@@ -697,7 +704,17 @@ pub fn Game.tick_with(mut g: Game, w: Wires, now_ms: u64, turn: |mut Game, mut B
     g.pay_scores()
     g.run_rewards(w)
     g.autosave(w)
+    let was: Vec<(u64, u64)> = []
+    for dim in 0u8..g.level_count() { was.push(g.world_of(dim).head_count()) }
     for i in 0..g.players.len() { g.tick_movement(w, i) }
+    // What players picked up is gone now, and what fell from them there: neither waits for the next tick.
+    for dim in 0u8..g.level_count() {
+        if g.world_of(dim).head_count() == was[dim.to_u64()] { continue }
+        // The level at hand stays the one of who moved last.
+        let old = g.visit(dim)
+        g.tell_who_came(dim, was[dim.to_u64()])
+        let _ = g.visit(old)
+    }
     g.tick_bars()
     g.tick_maps(w)
     g.log_features(w)
@@ -726,7 +743,7 @@ priv fn Game.tick_level(mut g: Game, w: Wires, turn: |mut Game, mut Bodies, mcen
     g.level.w.climate.begin(g.sky.clocks, g.sky.weather)
     g.note_weather()
     g.level.w.people.clear()
-    for p in g.players { if p.is_in(g.dim) && !p.is_spectator() { g.level.w.people.push((p.at.x, p.at.y, p.at.z)) } }
+    for p in g.players { if p.is_there(g.dim) && !p.is_spectator() { g.level.w.people.push((p.at.x, p.at.y, p.at.z)) } }
     g.look_around()
     // `handlingTick`: until the block events are over.
     g.level.w.ticking = true
@@ -765,6 +782,9 @@ priv fn Game.tick_level(mut g: Game, w: Wires, turn: |mut Game, mut Bodies, mcen
         g.tick_entities(w, turn)
         if g.trapped { return }
         g.show_dragon_bar()
+        g.do_deeds()
+        // Before block entities tick: what a furnace does now its menu shows in the next tick.
+        for i in 0..g.players.len() { if g.players[i].dim == g.dim { g.tick_menu(i) } }
         g.doing = Doing { step: .Blocks }
         g.tell_mobs()
         if runs { g.tick_tiles(w) }
@@ -780,15 +800,22 @@ priv fn Game.tick_level(mut g: Game, w: Wires, turn: |mut Game, mut Bodies, mcen
     g.send_effects()
 }
 
-/// The part of `ServerPlayer.tick` about blocks and items; then the listener acknowledges block changes.
-priv fn Game.tick_hands(mut g: Game, i: u64) {
+/// The beginning of `ServerPlayer.tick`: the block being dug, then the open menu is told and closed if it may not stay open.
+/// What the closing gives back shows in the next tick.
+priv fn Game.tick_menu(mut g: Game, i: u64) {
     if g.players[i].dropped { return }
-    g.keep_loading(i)
-    g.answer_suggestions(i)
     g.tick_digging(i)
-    g.tick_demo(i)
     g.send_effects()
     g.sync_menu(i)
+    if !g.menu_valid(i) { g.close_menu(i, true, false) }
+}
+
+/// What a player held, and the listener's acknowledgement of block changes.
+priv fn Game.tick_hands(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    if g.players[i].dropped { return }
+    g.keep_loading(i)
+    g.answer_suggestions(w, i)
+    g.tick_demo(i)
     g.show_equipment(i)
     let ack = g.players[i].ack
     if ack < 0 { return }
@@ -873,6 +900,7 @@ fn Game.enter_as(mut g: Game, w: Wires, move info: JoinInfo, at: Place, move fil
         hands_away: .None,
         ack: -1,
         asked: .None,
+        answers_from: 0,
         looked_from: (at.x, at.z, -1),
         look_again: true,
         dressed: (mcentity.NO_HANDLE, false, 0),
@@ -930,7 +958,12 @@ fn Game.take(mut g: Game, w: Wires, move ev: NetEvent) needs { std.sys.Clock } {
                 g.doing.who = g.players[i].entity
                 if g.trap_test == TRAP_PACKET { g.with_hands(i, { mut g, mut es, mut env, k => trap_on_purpose() }) }
                 g.level.w.work.threw = false
+                let (dim, was) = (g.dim, g.head_count())
                 g.on_packet(w, i, d.packet)
+                // Beds and anchors blow up in the click: what the same client does next meets the hole. Orbs of dug ore are there as well.
+                g.blow_up()
+                g.pay_out()
+                g.tell_who_came(dim, was)
                 if g.level.w.work.threw && !(d.packet is .ChatCommand(_) | .ChatCommandSigned(_)) && !g.players[i].dropped {
                     // `onPacketError`; what went wrong in a command is the command's own failure.
                     w.log_as("ERROR", "Failed to handle a packet of ${g.players[i].profile.name}, suppressing error: a loot table asks for a random number below a bound that is not positive")
@@ -947,11 +980,15 @@ fn Game.take(mut g: Game, w: Wires, move ev: NetEvent) needs { std.sys.Clock } {
         },
         .Console { line } => {
             let _ = g.visit(OVERWORLD)
+            let was = g.head_count()
             g.console_command(w, line)
+            g.tell_who_came(OVERWORLD, was)
         },
         .Rcon { client, request, line } => {
             let _ = g.visit(OVERWORLD)
+            let was = g.head_count()
             g.rcon_command(w, client, request, line)
+            g.tell_who_came(OVERWORLD, was)
         },
         .Managed { client, work } => {
             let _ = g.visit(OVERWORLD)

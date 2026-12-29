@@ -282,17 +282,94 @@ server is killed. After the start, are there still twenty? Mojang's: 49 of 55 ti
 
 ## Very many entities close together (29 December 2026)
 
-One PC with 8 threads, one player near, flat world, nobody but the entities named; the servers by turns, three rounds each, the processor kept awake. Before is version 29, after is version 30, Mojang's is the 26.4.1 `server.jar`
-with OpenJDK 25 and `-Xmx2G`. The table of all scenes follows when every one of them is measured this way.
+One PC (a virtual machine with 8 threads of an i7-9700), one Minecraft server at a time, one player near, flat world, nobody but the entities named. Before is version 29, after is version 30; Mojang's is the
+26.4.1 `server.jar` with OpenJDK 25 and `-Xmx2G`, after two runs of the first scene of a batch to warm up.
 
-| Scene | bmc before | bmc after | Mojang |
+**The processor is kept awake** by one thread at the lowest priority (`pkg/bmc/testing/awake.c`). Without it the clock goes down between two ticks when the machine is nearly idle, and the same work costs up to four times as much; Mojang's server
+keeps it up with its own threads. An earlier table here, made without it, was wrong for light loads: it showed 1,000 orbs in water as slower than Mojang's (10.6 against 7.3 ms), and they are not.
+
+What to rely on, by turns, three rounds each (from the lowest to the highest):
+
+| | before | after | Mojang |
 |---|---:|---:|---:|
-| 10,000 items of 1,000 kinds in one heap, ms per tick | 471 to 493 | 16.4 to 16.8 | 1,900 to 2,300 |
-| The only player leaves 10,000 items, longest time without an answer, ms | 3,484 to 3,510 | 144 to 151 | 44 to 87 warm, 175 to 195 in its first run |
+| 10,000 items of 1,000 kinds in one heap, ms per tick | 471–493 | 16.4–16.8 | 1,865–2,336 |
+| The only player leaves 10,000 items: longest time without an answer, ms | 3,484–3,510 | 144–151 | 44–87 warm, 175–195 the first time |
+| ... and comes back | 345–373 | 81–82 | 88–178 |
+| 1,000 orbs in flowing water, ms per tick | 2.6–2.7 | 2.6 | 6.8–9.1 |
+| 1,000 orbs spread out | 2.1–2.3 | 1.9–2.0 | 7.8–8.0 |
+| 1,000 items of 1,000 kinds spread out | 1.9–2.1 | 1.8–2.0 | 4.3–5.2 |
+| 1,000 cows spread out | 5.1–5.3 | 4.8–5.1 | 12.6–14.8 |
 
-- **What was changed:** each 16-block section keeps the boxes of its entities, and what items lie there, side by side in short lists, eight numbers compared at once; entities are found by number and by UUID through an index; pushing asks
-  each block once; who is meant by others is asked once for all chunks that leave together. Which item merges with which, and in which order, is as before: tests hold the new searches against slow ones that look at everybody.
+**An ordinary world** (`pkg/bmc/testing/ordinary.mjs`): normal land at night, one player, view 10, 300 mobs of 20 kinds within 64 blocks, no others coming, 40 s; average tick in ms: version 27 2.8–3.0 (six rounds), version 29 2.8–3.1 (six),
+version 30 2.9–3.1 in five rounds and 4.2 in one, with single ticks of 12 to 16 ms whose cause is not known, Mojang's 6.7–7.9 (three). Memory: 174–181 MB, Mojang's 950–1,024.
+
+All scenes, **one run each, a first look only**: processor time of the main thread per tick in ms, over up to 100 ticks after the first 40; with * the first 40 ticks (at most 8 s), because these merge and the slower server has not come as far.
+
+| Crowd | before | after | Mojang |
+|---|---:|---:|---:|
+| 1,000 items of one kind, 1 each, spread over 96 by 96 blocks * | 1.6 | 1.5 | 4.6 |
+| 1,000 items of 1,000 kinds, 33 each, spread over 96 by 96 blocks | 1.8 | 1.8 | 4.2 |
+| 1,000 items of one kind, 1 each, in one heap * | 1.4 | 1.4 | 42.2 |
+| 1,000 items of one kind, 33 each, in one heap | 2.2 | 1.4 | 21.2 |
+| 1,000 items of 1,000 kinds, 33 each, in one heap | 3.8 | 1.8 | 20.5 |
+| 1,000 items of one kind, 1 each, in flowing water * | 3.2 | 3.1 | 22.3 |
+| 1,000 items of 1,000 kinds, 33 each, in flowing water | 3.9 | 3.9 | 6.2 |
+| 10,000 items of one kind, 1 each, spread over 96 by 96 blocks * | 14.2 | 12.7 | 70.6 |
+| 10,000 items of 1,000 kinds, 33 each, spread over 96 by 96 blocks | 15.7 | 14.8 | 72.4 |
+| 10,000 items of one kind, 1 each, in one heap * | 15.4 | 12.3 | 4,962 |
+| 10,000 items of one kind, 33 each, in one heap | 180 | 13.9 | 4,177 |
+| 10,000 items of 1,000 kinds, 33 each, in one heap | 431 | 16.8 | 1,864 |
+| 10,000 items of one kind, 1 each, in flowing water * | 15.5 | 14.9 | 70.8 |
+| 10,000 items of 1,000 kinds, 33 each, in flowing water | 32.6 | 31.7 | 117 |
+| 100,000 items of one kind, 1 each, spread over 96 by 96 blocks * | 135 | 129 | 7,749 |
+| 100,000 items of one kind, 1 each, in one heap * | 153 | 142 | – |
+| 100,000 items of one kind, 1 each, in flowing water * | 84.0 | 68.0 | – |
+| 100,000 items of 1,000 kinds, 33 each, spread over 96 by 96 blocks | 263 | 155 | 9,748 |
+| 1,000 experience orbs, spread over 96 by 96 blocks | 2.1 | 2.0 | 7.3 |
+| 1,000 armour stands, spread over 96 by 96 blocks | 3.4 | 3.0 | 8.9 |
+| 1,000 experience orbs, in one heap | 2.8 | 2.6 | 80.5 |
+| 1,000 armour stands, in one heap † | 12.5 | 2.9 | 99.1 |
+| 1,000 experience orbs, in flowing water | 2.6 | 2.6 | 10.8 |
+| 1,000 minecarts, spread over 96 by 96 blocks | 3.0 | 2.7 | 7.0 |
+| 1,000 cows, spread over 96 by 96 blocks | 5.2 | 4.9 | 13.1 |
+| 10,000 experience orbs, spread over 96 by 96 blocks | 18.0 | 16.9 | 126 |
+| 10,000 armour stands, spread over 96 by 96 blocks | 46.6 | 32.2 | 190 |
+| 10,000 experience orbs, in one heap | 2.7 | 2.8 | 34.7 |
+| 10,000 armour stands, in one heap † | 1,140 | 45.0 to 47.3 | 6,868 |
+| 10,000 experience orbs, in flowing water | 22.7 | 22.6 | 141 |
+| 1,000 primed TNT, spread over 96 by 96 blocks | 2.3 | 1.9 | 6.1 |
+| 1,000 falling blocks that hover, spread over 96 by 96 blocks | 1.0 | 0.9 | 2.6 |
+| 1,000 primed TNT, in one heap | 2.2 | 1.9 | 30.3 |
+| 1,000 falling blocks that hover, in one heap | 1.0 | 0.9 | 28.7 |
+| 10,000 primed TNT, spread over 96 by 96 blocks | 19.6 | 18.6 | 103 |
+| 10,000 falling blocks that hover, spread over 96 by 96 blocks | 8.8 | 8.0 | 64.4 |
+| 10,000 primed TNT, in one heap | 20.0 | 18.5 | 2,827 |
+| 10,000 falling blocks that hover, in one heap | 8.7 | 7.9 | 3,137 |
+| 10,000 primed TNT, in flowing water | 29.1 | 28.3 | 149 |
+| 9,216 falling sand, spread over 96 by 96 blocks | 20.0 | 9.2 | 45.0 |
+| 100 cows, in a hole one block wide | 0.9 | 0.8 | 8.5 |
+| 100 zombies, in a hole one block wide | 1.0 | 0.9 | 6.1 |
+| 100 villagers, in a hole one block wide | 1.2 | 1.2 | 5.4 |
+| 100 minecarts, in a hole one block wide | 1.4 | 1.4 | 6.0 |
+| 500 cows, in a hole one block wide | 3.5 | 2.9 | 8.0 |
+| 500 zombies, in a hole one block wide | 5.8 | 4.8 | 10.9 |
+| 500 villagers, in a hole one block wide | 8.5 | 6.8 | 25.9 |
+| 500 minecarts, in a hole one block wide | 25.5 | 25.0 | 85.3 |
+| 100,000 items of one kind, 33 each, in one heap | – | 220 | – |
+| 100,000 items of 1,000 kinds, 33 each, in one heap | – | 236 | – |
+| 100,000 items of 1,000 kinds, 33 each, in flowing water | – | 352 | – |
+
+† "After" is two runs of the version 30 that was published. The other rows were made with a build shortly before it, in which these stands still took 1,356 to 1,391 ms (two runs).
+
+– : not measured; Mojang's server would need far longer than the few minutes of a run.
+
 - **Not as good as it should be:** a player who leaves such a crowd still stalls the server longer than Mojang's when that one is warm.
+- **Leaving 100,000 items:** before, the run did not end within 170 s; after, 1,389 ms (one run, without the thread that keeps the processor awake).
+- **Armour stands in one heap** are the one scene that became dearer in "after". Each of them asked for all its neighbours to find minecarts among them; since then the search asks for minecarts only, which is not measured here yet.
+- **What was changed:** each 16-block section keeps the boxes of its entities, and what items lie there, side by side in short lists, eight numbers compared at once; entities are found by number and by UUID through an index; pushing asks each block once; who is
+  meant by others is asked once for all chunks that leave together. Which item merges with which, and in which order, is as before: tests hold the new searches against slow ones that look at everybody.
+
+Again: `BIN=PROGRAM pkg/bmc/testing/crowds_all.sh TAG ours mojang`; `AWAY=1 pkg/bmc/testing/crowds.sh ours OUT.json '^kinds-10000-spread'` for leaving; `BED=ordinary.mjs BIN=PROGRAM pkg/bmc/testing/crowds.sh ours NAME OUT.jsonl` for the ordinary world.
 
 ## What the numbers say (2026-12-25)
 

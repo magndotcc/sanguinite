@@ -1,0 +1,228 @@
+// What clients are offered while they type a command: `ServerCommandSuggestionsProvider` and the names of this game.
+namespace bmc
+
+/// Suggestions a client is sent at most.
+const MOST_SUGGESTIONS: u64 = 1000
+
+/// For each so many names looked at a player waits a millisecond longer for the next answer. Vanilla answers one each tick however
+/// long it takes; the list of all statistics each tick, for some players at once, would leave the tick little.
+const NAMES_A_MILLISECOND: u64 = 50
+
+/// `handleCustomCommandSuggestions`: only the last request before a tick is answered.
+pub fn Game.take_suggestion_request(mut g: Game, i: u64, move s: mcproto.ServerboundCommandSuggestion) { g.players[i].asked = .Some(s) }
+
+/// `ServerCommandSuggestionsProvider.tick`. Who asked for much is answered a little later, and then to what they asked last.
+pub fn Game.answer_suggestions(mut g: Game, w: Wires, i: u64) needs { std.sys.Clock } {
+    if g.players[i].asked is .None || g.now_ms < g.players[i].answers_from { return }
+    let .Some(asked) = std.mem.replace(mut g.players[i].asked, .None) else { return }
+    let slash: u64 = if asked.command.starts_with("/") { 1 } else { 0 }
+    let line = mcnbt.from_utf8(asked.command[slash..].clone())
+    // Lent only while a command runs, which none does here.
+    let .Some(c) = std.mem.replace(mut g.engine, .None) else { return }
+    let level = g.permission_level(i)
+    let begun = c.programs.tree.begin(line, mccommand.utf16_offset(line, line.len()), level, g)
+    let names: Vec<str> = []
+    if c.programs.tree.asked(begun) is .Some(what) {
+        let .Some(found) = g.names_for(w, i, c, begun, what) else {
+            // Vanilla throws, and the client never hears.
+            g.engine = .Some(c)
+            w.log_as("ERROR", "Failed to resolve command suggestions for ${g.players[i].profile.name}")
+            return
+        }
+        names = found
+    }
+    let found = c.programs.tree.complete(begun, names, g)
+    g.engine = .Some(c)
+    g.players[i].answers_from = g.now_ms + (names.len() + found.items.len()) / NAMES_A_MILLISECOND
+    g.send_suggestions(i, asked.request, slash, found)
+}
+
+priv fn Game.send_suggestions(mut g: Game, i: u64, request: i32, slash: u64, found: mccommand.Suggestions) {
+    // `Suggestions.EMPTY` stands at the very beginning, wherever the cursor was.
+    let (from, length) = if found.items.is_empty() { (0u64, 0u64) } else { (found.start + slash, found.end - found.start) }
+    let count = std.num.min(found.items.len(), MOST_SUGGESTIONS)
+    g.players[i].out.begin(mcplay.ID_COMMAND_SUGGESTIONS)
+    // Written here and not by `mcplay`: Blood 0.0.19 cannot keep `mcplay.SuggestionEntry`, which holds a view, in a list.
+    let ok = try {
+        mcwire.write_var_int(mut g.players[i].out.bytes, request)
+        mcwire.write_var_int(mut g.players[i].out.bytes, from.to_i32())
+        mcwire.write_var_int(mut g.players[i].out.bytes, length.to_i32())
+        mcwire.write_var_int(mut g.players[i].out.bytes, count.to_i32())
+        for k in 0..count {
+            mcwire.write_string(mut g.players[i].out.bytes, mcnbt.to_utf8(found.items[k].text), 32767)?
+            mcwire.write_bool(mut g.players[i].out.bytes, !found.items[k].tip.is_empty())
+            if !found.items[k].tip.is_empty() { g.players[i].out.bytes.push_bytes(mctext.Component.translatable(found.items[k].tip, []).to_nbt_bytes()?) }
+        }
+        true
+    } catch { _ => false }
+    g.players[i].out.finish_if(ok)
+}
+
+/// Every name in a registry, whichever way the game keeps it.
+fn Game.all_ids(g: Game, registry: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..mcexec.Reading.registry_size(g, registry) { out.push(mcexec.Reading.name_of(g, registry, k)) }
+    out
+}
+
+impl mccommand.SuggestionNames for Game {
+    fn player_names(g: Game) -> Vec<str> {
+        let out: Vec<str> = []
+        for p in g.players { out.push(p.profile.name.clone()) }
+        out
+    }
+    fn ids_of(g: Game, registry: str) -> Vec<str> { g.all_ids(registry) }
+    fn tags_of(g: Game, registry: str) -> Vec<str> {
+        let out: Vec<str> = []
+        if mcload.is_reloaded(registry) {
+            let .Some(p) = held_in(g.packs) else { return out }
+            for key in p.tags.keys() { if key.starts_with("${registry}#") { out.push(key[registry.len() + 1..].clone()) } }
+            return out
+        }
+        let .Some(r) = mcdata.registry_find(g.data, registry) else { return out }
+        for t in 0..mcdata.tags_count(g.data) { if mcdata.tag_registry_id(g.data, t) == r { out.push(mcdata.tag_name(g.data, t).to_owned()) } }
+        out
+    }
+    fn blocks_in(g: Game, tag: str) -> Vec<str> {
+        let out: Vec<str> = []
+        let d: view mcdata.Dataset = g.data
+        let .Some(r) = mcdata.registry_find(d, "minecraft:block") else { return out }
+        let .Some(t) = mcdata.tag_find(d, r, tag) else { return out }
+        for k in 0..mcdata.tag_entry_count(d, t) { if mcdata.tag_entry(d, t, k) is .Some(b) { out.push(mcdata.block_name(d, b.to_u32()).to_owned()) } }
+        out
+    }
+    fn block_properties(g: Game, block: str) -> Vec<str> {
+        let out: Vec<str> = []
+        let d: view mcdata.Dataset = g.data
+        let .Some(b) = mcdata.block_find(d, block) else { return out }
+        for k in 0u16..mcdata.block_property_count(d, b).to_u16() { out.push(mcdata.block_property_name(d, b, k).to_owned()) }
+        out
+    }
+    fn property_values(g: Game, block: str, property: str) -> Vec<str> {
+        let out: Vec<str> = []
+        let d: view mcdata.Dataset = g.data
+        let .Some(b) = mcdata.block_find(d, block) else { return out }
+        let .Some(p) = mcdata.block_property_find(d, b, property) else { return out }
+        for k in 0u16..mcdata.block_property_value_count(d, b, p) { out.push(mcdata.block_property_value(d, b, p, k).to_owned()) }
+        out
+    }
+    fn has_block_entity(g: Game, block: str) -> bool { if mcdata.block_find(g.data, block) is .Some(b) { mcdata.block_entity_type(g.data, b) is .Some(_) } else { false } }
+    fn dimension_names(g: Game) -> Vec<str> {
+        let out: Vec<str> = []
+        for d in 0..g.level_count() { out.push(g.world_of(d).kind.name.clone()) }
+        out
+    }
+}
+
+/// What a line wants to know of the game. None where vanilla gives no answer.
+priv fn Game.names_for(mut g: Game, w: Wires, i: u64, c: mcexec.Commands, q: mccommand.Typed, what: mccommand.Asked) -> Option<Vec<str>> {
+    let tree: view mccommand.Tree = c.programs.tree
+    let src = mcexec.Source.player(g, g.players[i].conn, g.permission_level(i))
+    let out: Vec<str> = []
+    match what {
+        .Functions => out = c.programs.names(),
+        .Storages => out = c.state.storage.all_names(),
+        .BossBars => out = c.state.bars.all_names(),
+        .Stopwatches => out = c.state.watches.all_names(),
+        .Scheduled => {
+            out = c.state.schedule.names()
+            // `Identifier.parse` throws at the `#` of a tag.
+            if out.any({ id => id.starts_with("#") }) { return .None }
+        },
+        .RandomSequences => { if held_in(g.level.w.work.sequences) is .Some(s) { out = s.all_names().to_owned() } },
+        .Templates => out = g.template_names(w),
+        .Recipes => { for id in g.all_ids("minecraft:recipe") { if !mcexec.World.is_special_recipe(g, id) { out.push(id.clone()) } } },
+        .Tests => out = g.all_ids("minecraft:test_instance"),
+        .PacksOn | .PacksOff => {
+            let packs = mcexec.World.packs(mut g, false)
+            let features = mcexec.World.features(g)
+            for k in 0..packs.all.len() {
+                let on = packs.chosen.contains(k)
+                if on == (what == .PacksOn) && (on || packs.all[k].features.all({ f => features.contains(f) })) { out.push(escape_if_required(packs.all[k].id)) }
+            }
+        },
+        .Operators => { for o in g.access.ops.entries() { out.push(o.name.clone()) } },
+        .NoOperators => { for p in g.players { if g.access.ops.by_uuid(std.Uuid { hi: p.profile.id.high, lo: p.profile.id.low }) is .None { out.push(p.profile.name.clone()) } } },
+        .Banned | .BannedAddresses => {
+            let lines: Vec<mcexec.BanLine> = []
+            if what == .Banned { mcexec.World.bans(g, mut lines) } else { mcexec.World.ip_bans(g, mut lines) }
+            for l in lines { out.push(l.name.clone()) }
+        },
+        .Whitelisted => out = mcexec.World.whitelist_names(g),
+        .NotWhitelisted => { for p in g.players { if !g.access.whitelist.contains(std.Uuid { hi: p.profile.id.high, lo: p.profile.id.low }) { out.push(p.profile.name.clone()) } } },
+        .Criteria => {
+            let .Resource(id) = tree.typed_argument(q, "advancement")? else { return .None }
+            let .Some(a) = g.goals.set.find("${id.ns}:${id.path}") else { return .Some(out) }
+            let all: view mcadv.Advancements = g.goals.set
+            for k in all.all[a].first..all.all[a].first + all.all[a].count { out.push(all.criteria[k].name.clone()) }
+        },
+        .Modifiers => {
+            let .Entity(who) = tree.typed_argument(q, "target")? else { return .None }
+            let .Resource(id) = tree.typed_argument(q, "attribute")? else { return .None }
+            let .Some(attribute) = g.number_of("minecraft:attribute", "${id.ns}:${id.path}") else { return .Some(out) }
+            for e in c.state.suggested(mut g, src, who) ?? [] { g.modifiers_on(e, attribute.to_u32(), mut out) }
+        },
+        .EntityTags => {
+            let .Entity(who) = tree.typed_argument(q, "targets")? else { return .None }
+            for e in c.state.suggested(mut g, src, who) ?? [] { for t in g.tags_of(e) { out.push(t.clone()) } }
+        },
+        .Objectives => out = c.state.scores.names_of_objectives(),
+        .Teams => out = c.state.scores.names_of_teams(),
+        .Triggers => out = c.state.open_triggers(g, g.players[i].conn),
+        .TriggersOf => {
+            let .ScoreHolder(who) = tree.typed_argument(q, "targets")? else { return .None }
+            out = c.state.shut_triggers(mut g, src, who) ?? []
+        },
+        .TimeMarkers | .Timelines => {
+            // `time set` in a level without a clock is an error, which only means that there is nothing to suggest. `time of` names one.
+            let clock = if tree.asks_clock(q) {
+                let .Resource(id) = tree.typed_argument(q, "clock")? else { return .None }
+                g.number_of("minecraft:world_clock", "${id.ns}:${id.path}")
+            } else { mcexec.World.default_clock(g, g.players[i].dim) }
+            let .Some(n) = clock else { return .Some(out) }
+            if what == .TimeMarkers {
+                for m in g.sky.clocks.all_markers()[..] { if m.show_in_commands && m.clock.to_i32() == n && !out.contains(m.name) { out.push(m.name.clone()) } }
+            } else {
+                for k in 0..mcexec.Reading.registry_size(g, "minecraft:timeline") { if mcexec.World.timeline(g, k).clock == n { out.push(mcexec.Reading.name_of(g, "minecraft:timeline", k)) } }
+            }
+        },
+    }
+    .Some(out)
+}
+
+/// The names of the modifiers an entity has on an attribute.
+priv fn Game.modifiers_on(g: Game, e: u64, attribute: u32, mut out: Vec<str>) {
+    let .Some((dim, k)) = g.body_of_entity(e) else { return }
+    let found: Vec<mcentity.AttrModifier> = []
+    g.world_of(dim).life.es.cold[k].living.attrs.modifiers(attribute, mut found)
+    for m in found { if g.modifier_names.of(m.id) is .Some(name) { out.push(name.to_owned()) } }
+}
+
+/// The library's templates. One that a pool names, but that nobody has, stands there empty.
+priv fn push_templates(l: mcstruct.Library, mut out: Vec<str>) {
+    for t in l.templates { if t.size != [0, 0, 0] || !t.palettes.is_empty() { out.push(l.names[t.name.to_u64()].clone()) } }
+}
+
+/// `StructureTemplateManager.listTemplates`: what the world's folder has, and what the game and its packs bring.
+priv fn Game.template_names(mut g: Game, w: Wires) -> Vec<str> {
+    let out: Vec<str> = g.templates.folder.keys()
+    if held_in(w.maker) is .Some(m) { if m.library is .Some(l) {
+        push_templates(l, mut out)
+        return out
+    } }
+    if g.take_finder() is .Some(f) {
+        if f.maker.library is .Some(l) { push_templates(l, mut out) }
+        g.keep_finder(move f)
+    }
+    out
+}
+
+/// `StringArgumentType.escapeIfRequired`.
+fn escape_if_required(s: str) -> str {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '-' || b == '.' || b == '+'
+        if !plain { return "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+    }
+    s.clone()
+}

@@ -174,9 +174,15 @@ public class UseLevel extends RigLevel {
         }
     }
 
+    /** Whether a swing that is sent to who swings, too, has a line of its own; only `Both` wants it. */
+    static boolean tellsOwn;
+
     public static class Chunks extends FakeChunkSource {
         protected Chunks() { super(); }
-        @Override public void sendToTrackingPlayersAndSelf(Entity e, Packet<? super ClientGamePacketListener> p) { sent(id(e), p); }
+        @Override public void sendToTrackingPlayersAndSelf(Entity e, Packet<? super ClientGamePacketListener> p) {
+            sent(id(e), p);
+            if (tellsOwn && p instanceof ClientboundSwingAnimationPacket) log("Z own");
+        }
         @Override public void sendToTrackingPlayers(Entity e, Packet<? super ClientGamePacketListener> p) { sent(id(e), p); }
     }
 

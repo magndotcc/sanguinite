@@ -21,6 +21,11 @@ They talk only through bounded channels that carry owned values:
 - The tick asks for up to 256 chunks at once (`UNDER_WAY` in `bmc/chunks.blood`; vanilla has 4), because chunks made side by side
   share their neighbours. It takes finished ones in for at most 4 ms at a time (`CHUNK_TIME`), but always a quarter of those that
   wait. Without that limit they come in bursts and the 99th percentile of the tick rises.
+- **What new land is made with** (`Land` in `bmc/lands.blood`: the generator, what grows, the names of structures) is never changed.
+  When `/reload` brings other tags or templates, a thread of its own makes another one, meanwhile the planner begins no job
+  (`Ports.hold`), and then the new one takes its place; the old one goes when the last job with it is done. Threads take the land
+  for one job at a time (`Wires.with_land`) and may keep nothing of it but the numbers of structures, templates and pool
+  elements, which stay the same (`Library.number_like`). Searches for structures wait for a land that is on its way.
 - A chunk the store has given up as damaged is announced with `Ports.lost`; the next `want` makes it anew.
 - `/locate` typed by a player, at the console or over RCON is searched by a maker, with the generator it has anyway, while the game
   goes on; the command runs when the answer is there (`bmc/command_looks.blood`). Vanilla's server stands still meanwhile. In

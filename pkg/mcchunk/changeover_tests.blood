@@ -1,0 +1,138 @@
+// Another maker takes over while chunks are made, as after `/reload`.
+namespace mcchunk
+
+/// The overworld by vanilla's files and `tags` in the place of vanilla's.
+fn maker_with(tags: [(str, str)], structures: bool, real: bool) -> Maker needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, mcgen.BadPacked, mcdata.Error, mcstruct.DataError, mcgen.Unreadable, mcblock.BadBlocks, NotMade } {
+    let d = mcdata.load_file("pkg/mcdata/testdata/bmc.dat")?
+    let pack = mcgen.PackFiles.read_packed(read_fixture("mcgen/mcgen.dat")?.view_of())?
+    for (id, values) in tags { pack.add("tags", id, "{\"replace\":true,\"values\":[${values}]}") }
+    let library: Option<mcstruct.Library> = .None
+    if structures { library = .Some(mcstruct.load(read_fixture("mcstruct/structures.dat")?.view_of(), d)?.with_templates(pack, d, [])?) }
+    let m = Maker.new(d, move library)?
+    if real { m.load_features(pack, d)? }
+    let _ = m.add(pack, d, "minecraft:overworld", 20261223)?
+    m
+}
+
+/// A worker that uses the maker `which` says when each job begins, `a` or `b`. Counts the jobs, and in `stale` how often it
+/// still had something of `a` when it went over to `b`.
+fn changing_worker(ports: Ports, a: Maker, b: Maker, which: std.sync.Atomic<u64>, begun: std.sync.Atomic<u64>, stale: std.sync.Atomic<u64>) {
+    let w = Worker.new(FeatureDecorator.new())
+    let seat = Seat.new()
+    let last: u64 = 0
+    provide { SavedChunks.Nothing } {
+        while move ports.next_job(mut w, mut seat) is .Some(j) {
+            let now = which.load(.Acquire)
+            let _ = begun.fetch_add(1, .AcqRel)
+            if now != last {
+                w.change()
+                last = now
+                if !w.desks.is_empty() || !w.decorator.levels.is_empty() { let _ = stale.fetch_add(1, .AcqRel) }
+            }
+            if !(if now == 0 { ports.do_job(a, mut w, move j) } else { ports.do_job(b, mut w, move j) }) { return }
+        }
+    }
+}
+
+/// The hashes of 9 chunks from `x`, 0, wanted and waited for.
+fn nine_from(ports: Ports, x: i32) -> Vec<u64> {
+    for i in 0i32..9 { let _ = ports.want(0, x + i / 3, i % 3, .Full, 0) }
+    nine_that_come(ports, x)
+}
+
+fn nine_that_come(ports: Ports, x: i32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(9, 0u64)
+    for _ in 0..9 {
+        let .Some(made) = ports.wait() else { break }
+        let at = (made.x - x) * 3 + made.z
+        if at >= 0 && at < 9 { out[at.to_u64()] = made_hash(made.outcome) }
+    }
+    out
+}
+
+test "land wanted after a hold is made by the maker that takes over, and none is begun before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = maker_with([], false, true)?
+        // Nothing but stone takes ores any more.
+        let b = maker_with([("minecraft:block/deepslate_ore_replaceables", "")], false, true)?
+        let one = FeatureDecorator.new()
+        let first = plain_hashes(a, mut one, 0, 0, 0, 3)?
+        let by_a = plain_hashes(a, mut one, 0, 60, 0, 3)?
+        let two = FeatureDecorator.new()
+        let by_b = plain_hashes(b, mut two, 0, 60, 0, 3)?
+        assert by_a != by_b
+        let (which, begun, stale) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let ports = Ports.new(3)
+        ports.limits.as_asked = false
+        let (before, after): (Vec<u64>, Vec<u64>) = ([], [])
+        let early = false
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork { plan_with(ports, ports.planner(a)) })
+            for _ in 0..3 { tasks.push_linear(fork { changing_worker(ports, a, b, which, begun, stale) }) }
+            before = nine_from(ports, 0)
+            ports.hold()
+            // Those that had begun end.
+            std.sys.Clock.sleep(std.time.millis(200))
+            let so_far = begun.load(.Acquire)
+            for i in 0i32..9 { let _ = ports.want(0, 60 + i / 3, i % 3, .Full, 0) }
+            std.sys.Clock.sleep(std.time.millis(300))
+            early = ports.take() is .Some(_) || begun.load(.Acquire) != so_far
+            which.store(1, .Release)
+            ports.go_on()
+            after = nine_that_come(ports, 60)
+            ports.close()
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        ports.release()
+        assert !early && begun.load(.Acquire) > 0 && stale.load(.Acquire) == 0
+        assert before == first
+        assert after == by_b
+    }
+}
+
+test "a flush while the maker changes saves and ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([2], false, false)?
+        let p = Planner.with_saves(m, Limits.of(1), true)
+        assert p.want(0, 0, 0, .Full, 0)
+        hear_of(mut p, .Hold)
+        assert p.held
+        hear_of(mut p, .Flush)
+        assert !p.held
+        // One that comes while everything is being saved doesn't keep the server from stopping.
+        hear_of(mut p, .Hold)
+        assert !p.held
+    }
+}
+
+/// Where the overworld's strongholds are.
+fn strongholds(m: Maker) -> Vec<(i32, i32)> fails { mcgen.Thrown, std.NotFound } {
+    let .Some(l) = m.library else { return [] }
+    let s: view Option<mcstruct.Sites> = m.worlds[0].sites
+    let out: Vec<(i32, i32)> = []
+    if s is .Some(sites) {
+        let w = mcgen.GenWorker.new()
+        sites.find_rings(l, m.worlds[0].gen, mut w)?
+        if l.set_named("minecraft:strongholds") is .Some(i) && sites.ring(i) is .Some(r) { out = r.chunks.clone() }
+    }
+    out
+}
+
+/// `ChunkGeneratorStructureState` is made as the world starts and stays: `ServerLevel` asks for its positions at once.
+test "which structures are possible, and the strongholds' places, stay as they were when tags change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let old = maker_with([], true, false)?
+        let tags = [("minecraft:worldgen/biome/stronghold_biased_to", "\"minecraft:desert\""), ("minecraft:worldgen/biome/has_structure/pillager_outpost", ""), ("minecraft:worldgen/biome/has_structure/end_city", "\"minecraft:plains\"")]
+        let fresh = maker_with(tags, true, false)?
+        let new = maker_with(tags, true, false)?
+        new.keep_sites(old.kept_sites())
+        let at = strongholds(old)?
+        assert at.len() == 128
+        assert strongholds(fresh)? != at
+        assert strongholds(new)? == at
+        assert possible_sets(new) == possible_sets(old) && possible_sets(fresh) != ""
+    }
+}
+
+fn possible_sets(m: Maker) -> str { if m.worlds[0].sites is .Some(s) { "${s.possible}" } else { "" } }

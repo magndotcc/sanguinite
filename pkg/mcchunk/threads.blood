@@ -35,6 +35,8 @@ enum Ask {
     Done(Box<Done>)
     Flush
     Rest
+    Hold
+    GoOn
 }
 
 pub struct Ports {
@@ -115,6 +117,13 @@ pub fn Ports.take_said(ports: Ports) -> Option<mcfeat.Said> { if ports.said.try_
 /// The next finished chunk, waiting for it: for tools, not for a tick. None once the ports are closed.
 pub fn Ports.wait(ports: Ports) -> Option<Made> { if (try ports.made.recv()).ok() is .Some(m) { .Some(m.take()) } else { .None } }
 
+/// Hands out no more jobs until `go_on`: the maker is about to change. What is wanted meanwhile waits. Jobs that are out are
+/// finished. Waits for room; the planner always makes some. A flush ends it too.
+pub fn Ports.hold(ports: Ports) { let _ = ports.ask.send(.Hold) }
+
+/// Goes on after `hold`.
+pub fn Ports.go_on(ports: Ports) { let _ = ports.ask.send(.GoOn) }
+
 /// Lets the workers that stand aside begin jobs until a time by `Clock.now`: 0 for not now, `u64.MAX` for always, as at first.
 pub fn Ports.open_until(ports: Ports, time: u64) { ports.aside.store(time, .Relaxed) }
 
@@ -181,8 +190,14 @@ priv fn Ports.call_workers(ports: Ports, p: Planner) {
 }
 
 /// The planner's thread: returns once the ports are closed.
-pub fn plan_chunks(ports: Ports, m: Maker) {
-    let p = Planner.with_saves(m, ports.limits, ports.saves)
+pub fn plan_chunks(ports: Ports, m: Maker) { plan_with(ports, ports.planner(m)) }
+
+/// What `plan_with` needs. It keeps nothing of the maker, and is right for each that takes over from this one.
+pub fn Ports.planner(ports: Ports, m: Maker) -> Planner { Planner.with_saves(m, ports.limits, ports.saves) }
+
+/// `plan_chunks` without the maker.
+pub fn plan_with(ports: Ports, move planner: Planner) {
+    let p = move planner
     loop {
         // Hand out all there's room for.
         let stuck = false
@@ -196,7 +211,7 @@ pub fn plan_chunks(ports: Ports, m: Maker) {
         }
         ports.call_workers(p)
         let most = ports.workers_awake() * JOBS_AHEAD
-        while p.jobs_out() < most {
+        while !p.held && p.jobs_out() < most {
             let .Some(job) = p.next() else { break }
             if ports.jobs.try_send(.Do(move job)).is_err() { return }
         }
@@ -204,16 +219,16 @@ pub fn plan_chunks(ports: Ports, m: Maker) {
         if p.made.len() != 0 && !stuck { continue }
         if stuck {
             if ports.ask.recv_timeout(TRY_AGAIN) is .Ok(a) {
-                p.hear(move a)
+                hear_of(mut p, move a)
             } else {
                 if ports.ask.is_closed() { return }
                 continue
             }
         } else {
             let .Some(a) = (try ports.ask.recv()).ok() else { return }
-            p.hear(move a)
+            hear_of(mut p, move a)
         }
-        while ports.ask.try_recv() is .Ok(a) { p.hear(move a) }
+        while ports.ask.try_recv() is .Ok(a) { hear_of(mut p, move a) }
     }
 }
 
@@ -224,7 +239,7 @@ priv fn unsent(move e: std.sync.SendError<Box<Made>>) -> Option<Made> {
     }
 }
 
-priv fn Planner.hear(mut p: Planner, move a: Ask) {
+fn hear_of(mut p: Planner, move a: Ask) {
     match move a {
         // Past its limit a want is lost; `Limits.wants` is more than any server asks for at once.
         .Want { dim, x, z, status, priority } => {
@@ -235,6 +250,8 @@ priv fn Planner.hear(mut p: Planner, move a: Ask) {
         .Done(d) => p.done(d.take()),
         .Flush => p.flush(),
         .Rest => p.rest(),
+        .Hold => p.held = !p.flushing,
+        .GoOn => p.held = false,
     }
 }
 
@@ -263,32 +280,45 @@ pub fn make_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) {
 /// writes. `ports.saves` must be on.
 pub fn go_on_with_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D) needs { SavedChunks } {
     let w = Worker.new(move decorator)
-    let awake = false
-    // Whether it keeps nothing.
-    let resting = true
+    let seat = Seat.new()
+    while move ports.next_job(mut w, mut seat) is .Some(j) { if !ports.do_job(m, mut w, move j) { return } }
+}
+
+/// How a thread that makes chunks waits for its next job, see `Ports.next_job`.
+pub struct Seat {
+    awake: bool
+    /// Whether it keeps nothing.
+    resting: bool
+}
+
+pub fn Seat.new() -> Seat { Seat { awake: false, resting: true } }
+
+/// The next job for `do_job`, waiting for it; none once the ports are closed. While it waits it needs no maker, so that one
+/// nobody makes chunks with any more can go.
+pub fn Ports.next_job<D: Decorator>(ports: Ports, mut w: Worker<D>, mut seat: Seat) -> Option<Job> {
     loop {
-        if !awake {
-            let woken = if resting { (try ports.wake.recv()).is_ok() } else { ports.wake.recv_timeout(ports.worker_rests).is_ok() }
+        if !seat.awake {
+            let woken = if seat.resting { (try ports.wake.recv()).is_ok() } else { ports.wake.recv_timeout(ports.worker_rests).is_ok() }
             if woken {
-                awake = true
+                seat.awake = true
             } else {
-                if resting || ports.wake.is_closed() { return }
+                if seat.resting || ports.wake.is_closed() { return .None }
                 ports.let_go(mut w)
-                resting = true
+                seat.resting = true
             }
             continue
         }
-        let order: Option<Order> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
+        let order: Option<Order> = if seat.resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
         match move order {
             .Some(.Do(j)) => {
-                resting = false
-                if !ports.do_job(m, mut w, move j) { return }
+                seat.resting = false
+                return .Some(j)
             },
-            .Some(.Leave) => awake = false,
+            .Some(.Leave) => seat.awake = false,
             .None => {
-                if resting || ports.jobs.is_closed() { return }
+                if seat.resting || ports.jobs.is_closed() { return .None }
                 ports.let_go(mut w)
-                resting = true
+                seat.resting = true
             },
         }
     }
@@ -299,30 +329,35 @@ pub fn go_on_with_chunks<D: Decorator>(ports: Ports, m: Maker, move decorator: D
 /// be others that always work.
 pub fn make_chunks_aside<D: Decorator>(ports: Ports, m: Maker, move decorator: D) needs { SavedChunks, std.sys.Clock } {
     let w = Worker.new(move decorator)
-    let resting = true
+    let seat = Seat.new()
+    while move ports.next_job_aside(mut w, mut seat) is .Some(j) { if !ports.do_job(m, mut w, move j) { return } }
+}
+
+/// `next_job` for such a thread.
+pub fn Ports.next_job_aside<D: Decorator>(ports: Ports, mut w: Worker<D>, mut seat: Seat) -> Option<Job> needs { std.sys.Clock } {
     loop {
         if !ports.crowded.load(.Acquire) {
-            let woken = if resting { (try ports.wake_aside.recv()).is_ok() } else { ports.wake_aside.recv_timeout(ports.worker_rests).is_ok() }
+            let woken = if seat.resting { (try ports.wake_aside.recv()).is_ok() } else { ports.wake_aside.recv_timeout(ports.worker_rests).is_ok() }
             if !woken {
-                if resting || ports.wake_aside.is_closed() { return }
+                if seat.resting || ports.wake_aside.is_closed() { return .None }
                 ports.let_go(mut w)
-                resting = true
+                seat.resting = true
             }
             continue
         }
-        if !resting && std.sys.Clock.now() >= ports.aside.load(.Relaxed) {
-            if ports.jobs.is_closed() { return }
+        if !seat.resting && std.sys.Clock.now() >= ports.aside.load(.Relaxed) {
+            if ports.jobs.is_closed() { return .None }
             std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN))
             continue
         }
-        let order: Option<Order> = if resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
+        let order: Option<Order> = if seat.resting { (try ports.jobs.recv()).ok() } else { ports.jobs.recv_timeout(ports.worker_rests).ok() }
         if move order is .Some(o) {
             let mine: Option<Order> = .Some(move o)
             // It came after a wait. Somebody may be waiting for this very chunk, so it goes to the others and isn't kept.
             if std.sys.Clock.now() >= ports.aside.load(.Relaxed) {
                 if std.mem.replace(mut mine, .None) is .Some(back) {
                     if ports.jobs.try_send(move back) is .Err(e) {
-                        match move e { .Full(own) => mine = .Some(own), .Closed(_) => return }
+                        match move e { .Full(own) => mine = .Some(own), .Closed(_) => return .None }
                     }
                 }
             }
@@ -332,22 +367,22 @@ pub fn make_chunks_aside<D: Decorator>(ports: Ports, m: Maker, move decorator: D
             }
             match move got {
                 .Do(own) => {
-                    resting = false
-                    if !ports.do_job(m, mut w, move own) { return }
+                    seat.resting = false
+                    return .Some(own)
                 },
                 // Meant for one of the others, which are awake until they get it.
-                .Leave => { if ports.jobs.send(.Leave).is_err() { return } },
+                .Leave => { if ports.jobs.send(.Leave).is_err() { return .None } },
             }
         } else {
-            if resting || ports.jobs.is_closed() { return }
+            if seat.resting || ports.jobs.is_closed() { return .None }
             ports.let_go(mut w)
-            resting = true
+            seat.resting = true
         }
     }
 }
 
-/// Does a job and says so; false once the ports are closed.
-priv fn Ports.do_job<D: Decorator>(ports: Ports, m: Maker, mut w: Worker<D>, move j: Job) -> bool needs { SavedChunks } {
+/// Does a job and says so; false once the ports are closed. With another maker than for the job before, `Worker.change` first.
+pub fn Ports.do_job<D: Decorator>(ports: Ports, m: Maker, mut w: Worker<D>, move j: Job) -> bool needs { SavedChunks } {
     ports.hand_spares(mut w)
     let done = w.run(m, move j)
     for line in move w.decorator.take_said() { let _ = ports.said.try_send(line) }

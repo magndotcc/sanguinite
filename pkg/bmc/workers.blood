@@ -93,6 +93,10 @@ pub struct Wires {
     /// The structures of the world's folder, read again.
     pub templates: std.sync.Channel<TemplateStore>
     pub reloaded: std.sync.Channel<Reloaded>
+    /// How new land is made, see lands.blood; what is to become of it after a reload; whether somebody sees to that.
+    lands: std.sync.Mutex<Lands>
+    plans: std.sync.Channel<Box<LandPlan>>
+    pub surveyor: std.sync.Atomic<bool>
     /// Mojang's keys on their way to the tick, once.
     pub keys: std.sync.Channel<Vec<mccrypt.RsaPublicKey>>
     /// What commands asked for and hear of later, and its answers.
@@ -149,9 +153,6 @@ pub struct Wires {
     pub hands: std.sync.Atomic<u64>
     /// Whether `errand_worker` runs, likewise.
     pub runner: std.sync.Atomic<bool>
-    /// How the world is made, and what grows in it later.
-    pub maker: Option<mcchunk.Maker>
-    pub growables: Option<Growables>
     /// `system_details`, for reports.
     pub about: Vec<str>
 }
@@ -181,6 +182,9 @@ pub fn Wires.with_disk(move waker: std.sys.Waker, makers: u64, move stores: Vec<
         found: std.sync.Channel.new(1),
         templates: std.sync.Channel.new(1),
         reloaded: std.sync.Channel.new(1),
+        lands: std.sync.Mutex.new(Lands { now: Vec.new_linear(), wanted: 0, settled: 0, mark: 0 }),
+        plans: std.sync.Channel.new(MOST_PLANS),
+        surveyor: std.sync.Atomic.new(false),
         keys: std.sync.Channel.new(1),
         errands: std.sync.Channel.new(ERRAND_QUEUE),
         errands_done: std.sync.Channel.new(ERRAND_QUEUE * 2),
@@ -208,8 +212,6 @@ pub fn Wires.with_disk(move waker: std.sys.Waker, makers: u64, move stores: Vec<
         trap_again: 0,
         hands: std.sync.Atomic.new(0),
         runner: std.sync.Atomic.new(false),
-        maker: .None,
-        growables: .None,
     }
 }
 
@@ -274,6 +276,7 @@ pub fn Wires.close(w: Wires) {
     w.found.close()
     w.templates.close()
     w.reloaded.close()
+    w.plans.close()
     w.came.close()
     w.unsaved.close()
     w.flushed.close()
@@ -290,11 +293,14 @@ pub fn Wires.release(move w: Wires) needs { std.sys.Fs } {
 
 /// Lets go of the channels and gives back the store, which is still to be closed.
 pub fn Wires.take_apart(move w: Wires) -> Vec<mcsave.Store> {
-    let Wires { events, commands, spare, auth, answers, jobs, done, files, found, templates, reloaded, stores, formats: _, came, unsaved, flushed, keys, errands, errands_done, unfiltered, filtered, making, waker, lines, lost_lines: _, stopping: _, due_ns: _, world_closed: _, crashed: _, aside: _, rests: _, away: _, guests: _, came_ms: _, at_work: _, tidying: _, left: _, trap_worker: _, trap_test: _, trap_again: _, hands: _, runner: _, about: _ } = move w
+    let Wires { events, commands, spare, auth, answers, jobs, done, files, found, templates, reloaded, lands, plans, surveyor: _, stores, formats: _, came, unsaved, flushed, keys, errands, errands_done, unfiltered, filtered, making, waker, lines, lost_lines: _, stopping: _, due_ns: _, world_closed: _, crashed: _, aside: _, rests: _, away: _, guests: _, came_ms: _, at_work: _, tidying: _, left: _, trap_worker: _, trap_test: _, trap_again: _, hands: _, runner: _, about: _ } = move w
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move found)
     std.sync.Channel.release(move templates)
     std.sync.Channel.release(move reloaded)
+    std.sync.Channel.release(move plans)
+    let Lands { now, .. } = std.sync.Mutex.into_inner(move lands)
+    now.drain_with({ move s => std.sync.Shared.release(move s) })
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move spare)
     std.sync.Channel.release(move auth)
@@ -327,7 +333,7 @@ pub fn auth_worker(w: Wires, timeout_ms: u64) needs { std.sys.Process } {
 }
 
 /// Does chunk work until the queue closes. `threshold` is the server's compression threshold.
-pub fn chunk_worker(w: Wires, m: mcchunk.Maker, threshold: i32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Allocator, mcrest.Stretch } {
+pub fn chunk_worker(w: Wires, threshold: i32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Allocator, mcrest.Stretch } {
     // `run_threads` has counted it in: the tick may ask before this thread runs.
     defer { let _ = w.hands.fetch_sub(1, std.sync.Ordering.AcqRel) }
     let reader = Reader.new()
@@ -348,22 +354,31 @@ pub fn chunk_worker(w: Wires, m: mcchunk.Maker, threshold: i32) needs { std.sys.
             },
             .Player { conn, id, name } => w.read_player(conn, id, name),
             .LoadMap { id } => w.read_map(id),
-            .Read { dim, x, z } => w.read_chunk_for(mut reader, m, dim, x, z),
+            .Read { dim, x, z } => { let _ = w.with_land({ land => w.read_chunk_for(mut reader, land, dim, x, z) }) },
             .Points { dim, x, z } => w.read_points(mut reader.own, dim, x, z),
             .Reload { work, threshold, bug_link } => w.reload(work.take(), threshold, bug_link),
-            .Finish(made) => w.finish_chunk(m, made.take()),
-            .Seek { dim, who, x, y, z, names } => { if w.done.send(.Sought { dim, who, found: seek_treasure(m, dim, x, y, z, names) }).is_err() { return } },
+            .Finish(made) => {
+                let held: Option<mcchunk.Made> = .Some(made.take())
+                let _ = w.with_land({ land => if std.mem.replace(mut held, .None) is .Some(one) { w.finish_chunk(land, one) } })
+            },
+            .Seek { dim, who, x, y, z, names } => {
+                let found = w.with_land({ land => seek_treasure(land.maker, dim, x, y, z, names) }) ?? .Nowhere
+                if w.done.send(.Sought { dim, who, found }).is_err() { return }
+            },
             .Search(q) => {
                 let q: Search = q.take()
-                let r = w.search_saved(m, mut reader.own, mut q)
+                let r = w.with_land({ land => w.search_saved(land.maker, mut reader.own, mut q) }) ?? (false, .None)
                 if w.done.send(.Searched { id: q.id, able: r.0, found: r.1 }).is_err() { return }
             },
             .Draw(held) => {
                 let q: Drawing = held.take()
-                draw_shores(m, mcphys.SinTable.new(), mut q)
+                let _ = w.with_land({ land => draw_shores(land.maker, mcphys.SinTable.new(), mut q) })
                 if w.done.send(.Drawn { id: q.id, map: Box.new(q.map) }).is_err() { return }
             },
-            .Locate { id, what } => { if w.done.send(.Located { id, found: look_in(m, what.view()) }).is_err() { return } },
+            .Locate { id, what } => {
+                let found = w.with_land({ land => look_in(land.maker, what.view()) }) ?? Looked { at: .None, ms: 0 }
+                if w.done.send(.Located { id, found }).is_err() { return }
+            },
             .GiveBack => give_back_memory(),
             .PutAside => w.put_aside(),
         }

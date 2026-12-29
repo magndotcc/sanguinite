@@ -280,6 +280,76 @@ a server that has run for hours may do better than this.
 server is killed. After the start, are there still twenty? Mojang's: 49 of 55 times not (27 lost, 22 doubled). bmc: 0 of 102. The reason is in
 [DIFFERENCES.md](DIFFERENCES.md), "When files are written". bmc isn't safe either when the kill hits the very moment of writing: 22 of 639 kills aimed at it.
 
+## Very many entities close together (29 December 2026)
+
+One PC with 8 threads, each server alone on it, one player near, flat world, nobody but the entities named. bmc before is CI's program `lead-out29c`
+of 28 December, without these changes; Mojang's is the 26.4.1 `server.jar` with OpenJDK 25 and `-Xmx2G`, after two runs of the first scene to warm up. **One run each**, on a PC that did other
+light work, so take differences under a fifth for chance. Processor time of the main thread per tick in ms, over up to 100 ticks after the first 40; with * the first 40 ticks (at most 8 s), because these merge
+and the slower server has not come as far. The column "after" is empty until a program with the changes is built.
+
+| Crowd | bmc before | bmc after | Mojang |
+|---|---:|---:|---:|
+| 1,000 items of one kind, 1 each, spread over 96 by 96 blocks * | 6.5 |  | 11.3 |
+| 1,000 items of 1,000 kinds, 33 each, spread over 96 by 96 blocks | 7.0 |  | 11.7 |
+| 1,000 items of one kind, 1 each, in one heap * | 5.8 |  | 40.0 |
+| 1,000 items of one kind, 33 each, in one heap | 6.7 |  | 26.0 |
+| 1,000 items of 1,000 kinds, 33 each, in one heap | 4.2 |  | 25.0 |
+| 1,000 items of one kind, 1 each, in flowing water * | 3.7 |  | 23.2 |
+| 1,000 items of 1,000 kinds, 33 each, in flowing water | 14.8 |  | 18.2 |
+| 10,000 items of one kind, 1 each, spread over 96 by 96 blocks * | 23.1 |  | 74.5 |
+| 10,000 items of 1,000 kinds, 33 each, spread over 96 by 96 blocks | 23.7 |  | 69.3 |
+| 10,000 items of one kind, 1 each, in one heap * | 21.9 |  | 3,866 |
+| 10,000 items of one kind, 33 each, in one heap | 222 |  | 3,350 |
+| 10,000 items of 1,000 kinds, 33 each, in one heap | 472 |  | 3,733 |
+| 10,000 items of one kind, 1 each, in flowing water * | 25.1 |  | 68.8 |
+| 10,000 items of 1,000 kinds, 33 each, in flowing water | 37.5 |  | 132 |
+| 100,000 items of one kind, 1 each, spread over 96 by 96 blocks * | 138 |  | 8,233 |
+| 100,000 items of one kind, 1 each, in one heap * | 158 |  | – |
+| 100,000 items of one kind, 1 each, in flowing water * | 83.8 |  | – |
+| 100,000 items of 1,000 kinds, 33 each, spread over 96 by 96 blocks | 258 |  | 10,365 |
+| 1,000 experience orbs, spread over 96 by 96 blocks | 8.4 |  | 20.8 |
+| 1,000 armour stands, spread over 96 by 96 blocks | 12.6 |  | 21.7 |
+| 1,000 experience orbs, in one heap | 9.9 |  | 45.9 |
+| 1,000 armour stands, in one heap | 23.2 |  | 58.7 |
+| 1,000 experience orbs, in flowing water | 10.6 |  | 7.3 |
+| 1,000 minecarts, spread over 96 by 96 blocks | 13.1 |  | 19.6 |
+| 1,000 cows, spread over 96 by 96 blocks | 18.6 |  | 21.8 |
+| 10,000 experience orbs, spread over 96 by 96 blocks | 25.2 |  | 134 |
+| 10,000 armour stands, spread over 96 by 96 blocks | 46.9 |  | 158 |
+| 10,000 experience orbs, in one heap | 9.6 |  | 34.7 |
+| 10,000 armour stands, in one heap | 1,060 |  | 5,754 |
+| 10,000 experience orbs, in flowing water | 26.6 |  | 104 |
+| 1,000 primed TNT, spread over 96 by 96 blocks | 7.7 |  | 17.3 |
+| 1,000 falling blocks that hover, spread over 96 by 96 blocks | 1.9 |  | 7.0 |
+| 1,000 primed TNT, in one heap | 3.3 |  | 23.9 |
+| 1,000 falling blocks that hover, in one heap | 1.5 |  | 18.8 |
+| 10,000 primed TNT, spread over 96 by 96 blocks | 21.8 |  | 91.4 |
+| 10,000 falling blocks that hover, spread over 96 by 96 blocks | 10.4 |  | 44.5 |
+| 10,000 primed TNT, in one heap | 23.0 |  | 3,235 |
+| 10,000 falling blocks that hover, in one heap | 23.1 |  | 3,786 |
+| 10,000 primed TNT, in flowing water | 30.1 |  | 102 |
+| 9,216 falling sand, spread over 96 by 96 blocks | 31.1 |  | 42.5 |
+| 100 cows, in a hole one block wide | 3.4 |  | 11.7 |
+| 100 zombies, in a hole one block wide | 3.9 |  | 13.3 |
+| 100 villagers, in a hole one block wide | 4.6 |  | 7.4 |
+| 100 minecarts, in a hole one block wide | 6.5 |  | 18.2 |
+| 500 cows, in a hole one block wide | 15.8 |  | 21.3 |
+| 500 zombies, in a hole one block wide | 18.2 |  | 20.1 |
+| 500 villagers, in a hole one block wide | 10.9 |  | 28.0 |
+| 500 minecarts, in a hole one block wide | 28.1 |  | 69.7 |
+
+– : not measured, Mojang's server did not get that far within the time of a run.
+
+- **Leaving a crowd.** The only player goes 5,000 blocks away; the longest time without an answer, looked at for 8 s: 10,000 items: bmc before **3,587 ms**, Mojang 43 to 202 (three runs). 1,000 cows: 71 and 48 ms. Coming back to the 10,000
+  items: 392 ms and 147 to 220. With 100,000 items bmc before did not finish the run within 170 s. Every entity that left looked through all others for those who mean it, so the time grew with the square of the number.
+- **Memory** with 10,000 items: bmc 386 to 414 MB, Mojang 960 to 1,130; with 100,000: 660 to 800 and 1,460 to 1,490.
+- **What was changed:** each 16-block section keeps the boxes of its entities, and what items lie there, side by side in short lists, eight numbers compared at once; entities are found by number and by UUID through an index; pushing asks each block once; who is
+  meant by others is asked once for all chunks that leave together. Which item merges with which, and in which order, is as before: tests hold the new searches against slow ones that look at everybody.
+- **The package alone** (`mcentity.crowds.main`, on another PC, the first of three rounds, the only one while the machine was quiet; µs per tick before and after): 8,000 items of 33 in a heap 36,698 and 4,308, of 1,000 kinds 29,489 and 4,272;
+  8,000 TNT 6,214 and 5,780; 300 cows in a hole 8,590 and 5,345, zombies 9,257 and 7,009, villagers 9,847 and 6,983; 500 zombies in a heap 1,239 and 1,318, the only one not faster.
+
+Again: `BIN=PROGRAM pkg/bmc/testing/crowds_all.sh TAG ours mojang`, and `AWAY=1 pkg/bmc/testing/crowds.sh ours OUT.json '^kinds-10000-spread'` for leaving.
+
 ## What the numbers say (2026-12-25)
 
 By hand, from the tables above. Where bmc is behind, worst first:

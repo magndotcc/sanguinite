@@ -7,6 +7,8 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.block.*;
@@ -14,6 +16,8 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.*;
 import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Every block whose class has a click of its own (`useItemOn`, `useWithoutItem`), in its states and with something in it, clicked
@@ -30,6 +34,9 @@ final class States {
         "beef", "bucket", "water_bucket", "lava_bucket", "powder_snow_bucket", "glass_bottle", "potion[potion_contents={potion:water}]", "potion[potion_contents={potion:swiftness}]", "leather_boots[dyed_color=255]", "white_shulker_box",
         "white_banner[banner_patterns=[{pattern:stripe_top,color:red}]]", "trial_key", "ominous_trial_key", "glowstone", "shears", "wheat_seeds", "bone_meal", "dandelion", "candle", "flint_and_steel", "fire_charge", "iron_axe",
         "skeleton_skull", "lead", "copper_ingot", "compass", "debug_stick"};
+    /** What is in the off hand, and which hands click, for `Both`: 1 the main one, 2 the off hand, 3 one after the other. */
+    static String off = "";
+    static int hands = 0;
     static final Map<String, Integer> beside = new LinkedHashMap<>(), datas = new LinkedHashMap<>();
     static BlockState air() { return Blocks.AIR.defaultBlockState(); }
 
@@ -98,12 +105,24 @@ final class States {
         try { e.loadWithComponents(TagValueInput.create(ProblemReporter.DISCARDING, Matrix.level.registryAccess(), TagParser.parseCompoundFully(data))); } catch (Exception x) { throw new IllegalStateException(x); }
     }
 
+    /** Where on the face it is clicked. */
+    static double spotOf(Direction f, int spot, int axis) {
+        if (f.getAxis().ordinal() == axis) return f.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0 : 0.0;
+        return (spot == 0) == (axis == 1) ? (axis == 1 ? 0.7 : 0.8) : axis == 1 ? 0.3 : 0.2;
+    }
+
     static String click(String it, BlockState b, int way, Direction f, int spot, Map<BlockPos, BlockState> more, String data) {
         Matrix.first = p -> {
             // A vault keeps quiet for a while after a key that did not fit: at the very beginning of the world too.
             Matrix.level.gameTime = 1000;
             more.forEach((q, s) -> Matrix.level.put(q.getX(), q.getY(), q.getZ(), s));
             load(data);
+            if (hands != 0) p.getInventory().setItem(40, Matrix.stack(off));
+        };
+        Matrix.act = hands == 0 ? null : p -> {
+            Vec3 at = new Vec3(AT.getX() + spotOf(f, spot, 0), AT.getY() + spotOf(f, spot, 1), AT.getZ() + spotOf(f, spot, 2));
+            for (InteractionHand h : InteractionHand.values()) if ((hands >> h.ordinal() & 1) != 0)
+                p.connection.handleUseItemOn(new ServerboundUseItemOnPacket(h, new BlockHitResult(at, f, AT, false), 1 + h.ordinal()));
         };
         Matrix.also = () -> {
             StringBuilder s = new StringBuilder();
@@ -130,12 +149,11 @@ final class States {
             }
             if (heard.lastIndexOf(">") > 0) s.append("heard").append(heard).append(' ');
             if (felt.lastIndexOf(">") > 0) s.append("felt").append(felt).append(' ');
+            if (hands != 0) s.append("own=").append(("\n" + Matrix.level.events).split("\nZ own", -1).length - 1).append(' ');
             return s.toString();
         };
-        double[] at = {spot == 0 ? 0.2 : 0.8, spot == 0 ? 0.7 : 0.3, spot == 0 ? 0.2 : 0.8};
-        at[f.getAxis().ordinal()] = f.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0 : 0.0;
         String got;
-        try { got = Matrix.play(it, b, Matrix.WAYS[way], f, at[0], at[1], at[2], 1); }
+        try { got = Matrix.play(it, b, Matrix.WAYS[way], f, spotOf(f, spot, 0), spotOf(f, spot, 1), spotOf(f, spot, 2), 1); }
         catch (Throwable t) {
             got = "!";
             Throwable c = t; while (c.getCause() != null) c = c.getCause();
@@ -146,7 +164,7 @@ final class States {
         StringBuilder places = new StringBuilder();
         more.forEach((q, s) -> places.append(places.length() == 0 ? "" : ";").append(q.getX()).append(',').append(q.getY()).append(',').append(q.getZ()).append(',').append(Block.getId(s)));
         int i = Matrix.item(it), n = Matrix.block(b), x = number(beside, places.length() == 0 ? "-" : places.toString(), "X"), d = number(datas, data, "D");
-        Play.out.println("K " + i + " " + n + " " + way + " " + r + " " + f.ordinal() + " " + spot + " " + x + " " + d);
+        Play.out.println("K " + i + " " + n + " " + way + " " + r + " " + f.ordinal() + " " + spot + " " + x + " " + d + (hands == 0 ? "" : " " + Matrix.item(off) + " " + hands));
         Play.cases++;
         return got;
     }

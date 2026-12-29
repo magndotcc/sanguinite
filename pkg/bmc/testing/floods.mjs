@@ -151,9 +151,13 @@ const tests = {
     // The system gives the server no more files while only players are connected: it must not spin, players stay, and who knocked gets in once there are some.
     const s = await start('flood-no-files'), here = await join(s.port, 'Here'), limit = to => execFileSync('prlimit', ['--pid', String(s.pid), `--nofile=${to}`])
     s.type('save-all flush'); await until_(() => /Saved the game/.test(s.log), 8000, 'the first save'); await sleep(500)
-    const was = /open files\s+(\S+)/i.exec(fs.readFileSync(`/proc/${s.pid}/limits`, 'utf8'))[1], used = new Set(fs.readdirSync(`/proc/${s.pid}/fd`).map(Number)); let free = 0; while (used.has(free)) free++
+    const was = /open files\s+(\S+)/i.exec(fs.readFileSync(`/proc/${s.pid}/limits`, 'utf8'))[1], open = () => new Set(fs.readdirSync(`/proc/${s.pid}/fd`).map(Number)); let used = open(), free = 0
+    // Only what stays open: a number given back later would be a file for whoever knocks.
+    for (let i = 0; i < 20; i++) { await sleep(50); used = used.intersection(open()) } while (used.has(free)) free++
     const cpu = () => { const f = fs.readFileSync(`/proc/${s.pid}/stat`, 'utf8').split(') ')[1].split(' '); return (Number(f[11]) + Number(f[12])) * 10 }
     await sleep(1000); const calm0 = cpu(); await sleep(3000); const calm = cpu() - calm0
+    // One file left: whoever comes gets it, and isn't dropped because there is none for the next.
+    limit(`${free + 1}:`); for (let i = 0; i < 3; i++) { assert.ok((await status(s.port).catch(e => e))?.version, 'the last file was of no use'); await sleep(200) }
     limit(`${free}:`); const quiet = s.log.length, from = cpu(); let answer = null; const asked = status(s.port).then(r => { answer = r }, e => { answer = e }); here.packets.length = 0
     await sleep(3000); const busy = cpu() - from; console.log(`no files left above ${free}: ${busy} ms of processor time in 3 s, ${calm} before`)
     assert.equal(answer, null, 'it was served without a file'); assert.ok(!here.closed, reason(here)); assert.ok(here.packets.some(p => p.name === 'set_time'), 'the world stands still'); assert.ok(busy < calm + 600, `${busy} ms in 3 s, ${calm} before`)

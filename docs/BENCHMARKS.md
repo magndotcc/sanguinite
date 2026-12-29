@@ -328,14 +328,14 @@ All scenes, **one run each, a first look only**: processor time of the main thre
 | 1,000 experience orbs, spread over 96 by 96 blocks | 2.1 | 2.0 | 7.3 |
 | 1,000 armour stands, spread over 96 by 96 blocks | 3.4 | 3.0 | 8.9 |
 | 1,000 experience orbs, in one heap | 2.8 | 2.6 | 80.5 |
-| 1,000 armour stands, in one heap | 12.5 | 14.7 | 99.1 |
+| 1,000 armour stands, in one heap † | 12.5 | 2.9 | 99.1 |
 | 1,000 experience orbs, in flowing water | 2.6 | 2.6 | 10.8 |
 | 1,000 minecarts, spread over 96 by 96 blocks | 3.0 | 2.7 | 7.0 |
 | 1,000 cows, spread over 96 by 96 blocks | 5.2 | 4.9 | 13.1 |
 | 10,000 experience orbs, spread over 96 by 96 blocks | 18.0 | 16.9 | 126 |
 | 10,000 armour stands, spread over 96 by 96 blocks | 46.6 | 32.2 | 190 |
 | 10,000 experience orbs, in one heap | 2.7 | 2.8 | 34.7 |
-| 10,000 armour stands, in one heap | 1,140 | 1,286 | 6,868 |
+| 10,000 armour stands, in one heap † | 1,140 | 45.0 to 47.3 | 6,868 |
 | 10,000 experience orbs, in flowing water | 22.7 | 22.6 | 141 |
 | 1,000 primed TNT, spread over 96 by 96 blocks | 2.3 | 1.9 | 6.1 |
 | 1,000 falling blocks that hover, spread over 96 by 96 blocks | 1.0 | 0.9 | 2.6 |
@@ -358,6 +358,8 @@ All scenes, **one run each, a first look only**: processor time of the main thre
 | 100,000 items of one kind, 33 each, in one heap | – | 220 | – |
 | 100,000 items of 1,000 kinds, 33 each, in one heap | – | 236 | – |
 | 100,000 items of 1,000 kinds, 33 each, in flowing water | – | 352 | – |
+
+† "After" is two runs of the version 30 that was published. The other rows were made with a build shortly before it, in which these stands still took 1,356 to 1,391 ms (two runs).
 
 – : not measured; Mojang's server would need far longer than the few minutes of a run.
 

@@ -55,7 +55,8 @@ export async function runTests (tests, { alone = [], limit = 25000, names = proc
   const waiting = chosen.filter(([n]) => !alone.includes(n))
   const next = async () => { while (waiting.length) await one(waiting.shift()) }
   await Promise.all(Array.from({ length: Number(process.env.BMC_AT_ONCE || 4) }, next))
-  for (const t of chosen.filter(([n]) => alone.includes(n))) await one(t)
+  // Players of the tests before would fill the memory and slow the clients of the next one down.
+  for (const t of chosen.filter(([n]) => alone.includes(n))) { for (const b of bots.splice(0)) b.close(); await one(t) }
   for (const b of bots) b.close()
   console.log(`${chosen.length - failed} / ${chosen.length} passed in ${Date.now() - t0} ms`)
   process.exit(failed ? 1 : 0)

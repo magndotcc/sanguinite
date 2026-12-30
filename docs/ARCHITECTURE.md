@@ -51,8 +51,12 @@ They talk only through bounded channels that carry owned values:
 5. A deliberate difference from vanilla in when files are written (`bmc/joint_saving.blood`): a chunk that is saved by itself brings
    along the players who moved items in it since their own last save, and the other chunks they did that in. A player who leaves
    brings those chunks too. Vanilla writes such a chunk at once but its players only at the next autosave, which after a kill
-   loses or doubles the items; that is known from reading its code, not from running it. The files of a group are written one
-   right after the other, but not as one: a kill between two of them can still lose or double what was moved.
+   loses or doubles the items; that is known from reading its code, not from running it. The files of a group are made
+   ready beside the old ones; then a note in `world/bmc_unfinished_saves` says which small steps (a region file's header, a renaming) make them count,
+   and then these are done. After a kill between two of them the next start does the rest, before anything of the world is read (`mcsave/note.blood`).
+   It does so only if the world is still the one that was killed: `session.lock`, `level.dat` and the note itself are the same files with the same times,
+   and each file is just as it was or done. Else nothing is changed. If the disk doesn't answer, the server doesn't start and the note stays.
+   So whatever opens a world to write goes through `mcsave.open_world`, and nobody else writes `session.lock` or `level.dat` while a store is open.
 
 ## Files
 - `bmc.dat`, the generated game data, is found through `$BMC_DATA`, then beside the executable, then in the working

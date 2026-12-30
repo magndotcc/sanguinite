@@ -12,7 +12,8 @@ namespace mcchunk
 pub struct Limits {
     /// Chunks with a number for each block, 200 to 400 KB each: past this no more are begun.
     pub raw: u64
-    /// Chunks held in any form by one dimension, about 30 KB each when packed: past this it starts over.
+    /// Chunks held in any form by one dimension, about 30 KB each when packed: past this it starts over. Where chunks are
+    /// saved, all dimensions' together: past this those the plan doesn't need are saved, before anything is made.
     pub kept: u64
     /// Finished chunks nobody took: past this nothing new is handed out.
     pub untaken: u64
@@ -23,7 +24,18 @@ pub struct Limits {
     /// asked for when. It saves the wide edge that a fixed order needs: 1.2 terrains a chunk of a round
     /// view instead of 1.7. Off, every chunk of a seed is always the same.
     pub as_asked: bool
+    /// Where chunks are saved: so many half-made ones stay for what is wanted next. More of them are held only while much is
+    /// wanted (`Planner.room`), and are saved when there is nothing else to do.
+    pub spare: u64 = SPARE
 }
+
+/// The edge of what one player sees at view distance 10 is about 500 chunks.
+const SPARE: u64 = 512
+/// While chunks are being made there is room for so many times `Limits.spare`: the edge of a view that is being filled is
+/// needed again soon, and reading it back takes longer than keeping it.
+const BUSY_ROOM: u64 = 4
+/// Half-made chunks there is room for besides, for each that is wanted: its neighbours are likely to be wanted, too.
+const ROOM_EACH: u64 = 4
 
 /// Room for `workers` threads to be busy.
 pub fn Limits.of(workers: u64) -> Limits { Limits { raw: 160 + workers * 16, kept: 8192, untaken: 256, wants: 65_536, as_asked: false } }
@@ -79,6 +91,8 @@ pub struct Planner {
     tidied: bool
     /// Nobody is there: what is half made goes as soon as nothing is wanted and no job is out.
     resting: bool
+    /// Whether no job may go out: the maker is about to change.
+    held: bool
 }
 
 pub fn Planner.new(m: Maker, limits: Limits) -> Planner { Planner.with_saves(m, limits, false) }
@@ -87,7 +101,7 @@ pub fn Planner.new(m: Maker, limits: Limits) -> Planner { Planner.with_saves(m, 
 pub fn Planner.with_saves(m: Maker, limits: Limits, saves: bool) -> Planner {
     let p = Planner {
         limits: limits, fields: [], grows: [], stale: [], wants: [], free: [], want_at: Map.new(), line: [], planned: 0, changed: false,
-        held_up: false, settled: 0, begun: [], ready: std.BinaryHeap.new(), late: std.VecDeque.new(), behind: [], blocked: [], made: std.VecDeque.new(), jobs: 0, saves: saves, flushing: false, tidied: false, resting: false,
+        held_up: false, settled: 0, begun: [], ready: std.BinaryHeap.new(), late: std.VecDeque.new(), behind: [], blocked: [], made: std.VecDeque.new(), jobs: 0, saves: saves, flushing: false, tidied: false, resting: false, held: false,
     }
     for i in 0..m.worlds.len() {
         let structures = m.library.is_some() && m.worlds[i].sites.is_some()
@@ -407,13 +421,15 @@ priv fn Planner.told(mut p: Planner, least: u64) -> Option<Job> {
     .None
 }
 
-/// With nothing else to do, a job that packs a chunk nothing needs now: packed it is a tenth of the size.
+/// With nothing else to do, a job that packs a chunk nothing needs now: packed it is a tenth of the size. Then one that
+/// saves such a chunk, if more are held than may stay.
 priv fn Planner.tidy(mut p: Planner) -> Option<Job> {
     // What stands further down the line may need any of them.
     if p.tidied || p.planned < p.line.len() { return .None }
-    let job = p.pack_one()
-    p.tidied = job.is_none()
-    job
+    if p.pack_one() is .Some(job) { return .Some(job) }
+    if p.saves && p.put_by(p.limits.spare + 1) is .Some(job) { return .Some(job) }
+    p.tidied = true
+    .None
 }
 
 priv fn Planner.next_wanted(mut p: Planner) -> Option<Job> {
@@ -421,7 +437,7 @@ priv fn Planner.next_wanted(mut p: Planner) -> Option<Job> {
     // What was wanted beyond chunks nobody knew about is found by a plan that knows them.
     if p.saves && p.news_of_saves() { p.changed = true }
     p.plan()
-    if p.saves && p.put_by() is .Some(job) { return .Some(job) }
+    if p.saves && p.put_by(p.room()) is .Some(job) { return .Some(job) }
     if p.park() is .Some(job) { return .Some(job) }
     loop {
         let key = match p.ready.pop() {
@@ -588,14 +604,21 @@ priv fn Planner.news_of_saves(mut p: Planner) -> bool {
     known
 }
 
-/// When too many chunks are held, or all are to be saved, a job that saves one the plan doesn't need.
-priv fn Planner.put_by(mut p: Planner) -> Option<Job> {
-    let kept: u64 = 0
-    for f in p.fields { kept += f.kept }
-    if !p.flushing && !p.resting && kept < p.limits.kept { return .None }
+/// How many chunks may be held before saving some goes before making others.
+priv fn Planner.room(p: Planner) -> u64 { std.num.min(p.limits.kept, p.limits.spare * BUSY_ROOM + p.waiting() * ROOM_EACH) }
+
+/// When more than `most` chunks are held, or all are to be saved, a job that saves one the plan doesn't need.
+priv fn Planner.put_by(mut p: Planner, most: u64) -> Option<Job> {
+    let all = p.flushing || p.resting
+    if !all && p.held().1 < most { return .None }
     for i in 0..p.fields.len() {
+        // Every chunk was looked at in this plan, which needs them all.
+        if !all && p.fields[i].dry == p.fields[i].plan { continue }
         loop {
-            let .Some(cell) = p.fields[i].coldest(true) else { break }
+            let .Some(cell) = p.fields[i].coldest(true) else {
+                p.fields[i].dry = p.fields[i].plan
+                break
+            }
             let c: view Cell = p.fields[i].cells[cell]
             let x = c.x
             let z = c.z
@@ -629,6 +652,7 @@ priv fn Planner.put_by(mut p: Planner) -> Option<Job> {
 
 /// Gives up every wanted chunk and has everything half-made saved; `.Flushed` comes when that's done.
 pub fn Planner.flush(mut p: Planner) {
+    p.held = false
     for i in 0..p.wants.len() {
         if !p.wants[i].gone && p.find(p.wants[i].dim, p.wants[i].x, p.wants[i].z) is .Some(k) && k == i { p.unwant(p.wants[i].dim, p.wants[i].x, p.wants[i].z) }
     }

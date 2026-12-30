@@ -457,6 +457,8 @@ struct InFile {
     /// The header's old entry.
     old: u32,
     old_time: u32,
+    /// The number in the name its own file has until the header is about to lead to it, or 0.
+    temp: u64 = 0,
 }
 
 priv fn bytes_in(c: ChunkBytes) -> Option<view Vec<u8>> {
@@ -520,6 +522,7 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
     r.ensure_external_files()
     let placed: Vec<InFile> = Vec.new()
     let wrote = false
+    let apart = false
     let run = Run { at: 0, bytes: std.bytes.Bytes.new(), of: [] }
     for i in 0..batch.len() {
         let x = batch[i].x
@@ -527,6 +530,7 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
         let idx = region_index(x, z)
         let at: u64 = 0
         let count: u64 = 0
+        let temp: u64 = 0
         // The same chunk again takes the place of the one before, so that one has to be in its place.
         if run.of.any({ k => batch[k].x == x && batch[k].z == z }) { wrote = r.write_run(batch, mut run, mut placed, mut failed) || wrote }
         if bytes_in(batch[i]) is .Some(data) && sectors_for(data.len()) < EXTERNAL_SECTORS {
@@ -541,8 +545,10 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
             match (try r.place(x, z, data, sync, mut lines)) {
                 .Ok((a, n)) => {
                     at = a
-                    count = n
+                    count = 1
+                    temp = n
                     wrote = true
+                    apart = true
                 },
                 .Err(e) => {
                     failed[i] = .Some(e.clone())
@@ -552,21 +558,24 @@ fn RegionFile.place_chunks(mut r: RegionFile, batch: [ChunkBytes], sync: bool, m
         } else if r.offsets[idx] == 0 && !placed.any({ p => p.idx == idx }) { continue }
         for k in 0..placed.len() {
             if placed[k].idx == idx {
-                r.free(placed[k].at, placed[k].count)
+                r.leave_out([placed[k]])
                 placed.swap(k, placed.len() - 1)
                 placed.truncate(placed.len() - 1)
                 break
             }
         }
-        placed.push(InFile { i, idx, at, count, external: batch_is_external(batch[i]), old: r.offsets[idx], old_time: r.timestamps[idx] })
+        placed.push(InFile { i, idx, at, count, external: batch_is_external(batch[i]), old: r.offsets[idx], old_time: r.timestamps[idx], temp })
     }
     wrote = r.write_run(batch, mut run, mut placed, mut failed) || wrote
     if sync && wrote {
-        if (try sync_path(r.path)) is .Err(e) {
-            for p in placed {
-                r.free(p.at, p.count)
-                failed[p.i] = .Some(e.clone())
-            }
+        let done: Result<(), std.sys.IoError> = try {
+            sync_path(r.path)?
+            // Whoever notes that a file of its own is to be moved in finds it after a power cut.
+            if apart { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(r.folder))? }
+        }
+        if done is .Err(e) {
+            for p in placed { failed[p.i] = .Some(e.clone()) }
+            r.leave_out(placed)
             return []
         }
     }
@@ -624,12 +633,48 @@ fn RegionFile.write_run(mut r: RegionFile, batch: [ChunkBytes], mut run: Run, mu
 }
 
 /// Lets go of what `place_chunks` put into the file.
-fn RegionFile.leave_out(mut r: RegionFile, placed: [InFile]) { for p in placed { r.free(p.at, p.count) } }
+fn RegionFile.leave_out(mut r: RegionFile, placed: [InFile]) needs { std.sys.Fs } {
+    for p in placed {
+        r.free(p.at, p.count)
+        if p.temp != 0 { remove_quietly(temp_of(r.folder, p.temp)) }
+    }
+}
+
+/// The name of a large chunk's own file until the header is about to lead to it; `sweep_temps` knows it.
+fn temp_of(folder: str, n: u64) -> str { path_join(folder, "tmp${n}.tmp") }
+
+/// Moves the files of large chunks to where a header leads. Gives which of them got there, and says why the others didn't.
+fn RegionFile.move_in(mut r: RegionFile, batch: [ChunkBytes], placed: [InFile], sync: bool, mut failed: Vec<Option<std.sys.IoError>>) -> Vec<InFile> needs { std.sys.Fs } {
+    let out: Vec<InFile> = Vec.with_capacity(placed.len())
+    for p in placed {
+        if p.temp == 0 {
+            out.push(p)
+            continue
+        }
+        let to = r.external_path(batch[p.i].x, batch[p.i].z)
+        let from = temp_of(r.folder, p.temp)
+        let moved: Result<(), std.sys.IoError> = try { if sync { rename_synced(from, to)? } else { std.sys.Fs.rename(from, to)? } }
+        match moved {
+            .Ok(_) => {
+                if !sync { r.loose.push(to) }
+                r.set_external(p.idx)
+                out.push(p)
+            },
+            .Err(e) => {
+                failed[p.i] = .Some(e.clone())
+                r.leave_out([p])
+            },
+        }
+    }
+    out
+}
 
 /// The second half: the header leads to the new bytes, all at once. Of `batch` only the places count.
 fn RegionFile.lead_to(mut r: RegionFile, batch: [ChunkBytes], placed: [InFile], now: i32, sync: bool, mut failed: Vec<Option<std.sys.IoError>>) needs { std.sys.Fs } {
     if placed.is_empty() { return }
-    let placed = placed.to_vec()
+    // Vanilla moves them in after the header. Before it no header ever leads to nothing.
+    let placed = r.move_in(batch, placed, sync, mut failed)
+    if placed.is_empty() { return }
     for i in 0..placed.len() {
         // Others may have written since.
         placed[i].old = r.offsets[placed[i].idx]
@@ -665,8 +710,8 @@ priv fn batch_is_external(c: ChunkBytes) -> bool {
     if bytes_in(c) is .Some(d) { sectors_for(d.len()) >= EXTERNAL_SECTORS } else { false }
 }
 
-// Puts the bytes of a chunk that is too big for the file into one of its own, and gives the sector that says so and how many.
-// The header doesn't lead there yet.
+// Puts the bytes of a chunk that is too big for the file into one of its own, and gives the sector that says so and the number in
+// the name that file has for now. What the chunk had stays as it is.
 priv fn RegionFile.place(
     mut r: RegionFile,
     x: i32,
@@ -681,25 +726,24 @@ priv fn RegionFile.place(
         "Saving oversized chunk [${x}, ${z}] (${dlen} bytes) to external file ${external}"
     ))
     let at = r.allocate(1)
-    let temporary = path_join(r.folder, "tmp${r.tmp_counter}.tmp")
+    // Other region files have their chunks' files in the same folder, and more than one can be on its way.
     r.tmp_counter += 1
+    let number = ((x.to_i64() + 0x200_0000).cast_unsigned() % 0x400_0000 * 0x400_0000 + (z.to_i64() + 0x200_0000).cast_unsigned() % 0x400_0000) * 1000 + 1 + r.tmp_counter % 999
+    let temporary = temp_of(r.folder, number)
+    let _ = try remove_if_there(temporary)
     let stub: [u8; 5] = [0u8, 0u8, 0u8, 1u8, data[4] | EXTERNAL_FLAG]
-    // The external file is there before the header leads to it. Vanilla moves it in afterwards.
     let done: Result<(), std.sys.IoError> = try {
         write_at_path(temporary, 0, data.slice(5, dlen).view_of())?
         if sync { sync_path(temporary)? }
         write_at_path(r.path, at * SECTOR, stub)?
-        if sync { rename_synced(temporary, external)? } else { std.sys.Fs.rename(temporary, external)? }
     }
     if done is .Err(e) {
         r.free(at, 1)
         let _ = try remove_if_there(temporary)
         fail e.clone()
     }
-    if !sync { r.loose.push(external) }
-    r.set_external(region_index(x, z))
     r.grow(at * SECTOR + 5)
-    (at, 1)
+    (at, number)
 }
 
 /// Waits until the disk has everything written so far. Costs nothing if it does.

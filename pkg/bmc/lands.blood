@@ -1,0 +1,195 @@
+// How new land is made, and how `/reload` changes it. Vanilla's generator asks for tags and structure templates whenever it
+// needs them, and has the new ones at once. Ours is made of them beforehand, so another one is made while the game goes on,
+// by a thread of its own, and takes the place of the one before. Meanwhile no chunk is begun or gone on with, so that what
+// is made after a reload is made with what it brought; each step of a chunk is done with one of the two.
+namespace bmc
+
+/// The generator, what belongs to its structures, and what grows. Nothing in it changes once it is there. Templates, pool
+/// elements and structures have the same numbers in all that follow each other.
+pub struct Land {
+    pub number: u64
+    pub maker: mcchunk.Maker
+    pub growables: Option<Growables>
+    /// The structures there are, where the generator makes none.
+    pub unmade: Vec<mcstruct.Library>
+    /// How structures are saved, and their names in saved chunks. One of each in a server.
+    pub structures: Vec<mcsave.Structures>
+    pub names: Vec<mcstruct.SavedNames>
+}
+
+/// The land for a generator without anything to read or save chunks with.
+fn Land.of(move maker: mcchunk.Maker, move growables: Option<Growables>) -> Land { Land { number: 1, maker, growables, unmade: [], structures: [], names: [] } }
+
+/// The generator's structures, or those there are where it makes none.
+fn Land.library(land: Land) -> Option<view mcstruct.Library> from { land } {
+    if library_of(land.maker) is .Some(l) { return .Some(l) }
+    land.unmade.get_view(0)
+}
+
+/// Works out how the structures are saved.
+fn Land.name_structures(mut land: Land, seed: i64) fails { SetupFailed } {
+    let made: (Option<mcsave.Structures>, Option<mcstruct.SavedNames>) = if land.library() is .Some(l) { (mcsave.Structures.new(l, seed.cast_unsigned()), (try mcstruct.SavedNames.new(l)).ok()) } else { (.None, .None) }
+    let (structures, names) = move made
+    land.structures = [structures ?? fail SetupFailed { message: "structures.dat has no names to save" }]
+    land.names = [names ?? fail SetupFailed { message: "structures.dat has no names to save" }]
+}
+
+/// The land in use, with the numbers of the last one a reload asked for and the last that came or couldn't be made.
+struct Lands {
+    now: Vec<std.sync.Shared<Land>>
+    wanted: u64
+    settled: u64
+    /// `Generation.mark` of what the last one wanted is made with.
+    mark: u64
+}
+
+/// What a reload asks for.
+struct LandPlan { number: u64, files: PlaceFiles, data: mcdata.Dataset }
+
+/// More reloads than this wait for the one that makes a land before the next has to wait itself. All but the last are skipped.
+const MOST_PLANS: u64 = 16
+
+/// Gives the threads their first land. Before they start.
+fn Wires.give_land(w: Wires, move land: Land, mark: u64) {
+    land.number = 1
+    let fresh = Vec.new_linear<std.sync.Shared<Land>>()
+    fresh.push_linear(std.sync.Shared.new(land))
+    w.lands.with({ mut l =>
+        std.mem.swap(mut l.now, mut fresh)
+        l.wanted = 1
+        l.settled = 1
+        l.mark = mark
+    })
+    fresh.drain_with({ move s => std.sync.Shared.release(move s) })
+}
+
+/// The land in use, for as long as it is held.
+priv fn Wires.hold_land(w: Wires) -> Option<std.sync.Shared<Land>> { w.lands.with({ mut l => if l.now.len_linear() == 0 { Option<std.sync.Shared<Land>>.None } else { Option.Some(l.now[0].share()) } }) }
+
+/// Does something with the land in use, which stays the same until it is done. Nothing without a land. Never keep any of its
+/// numbers but those of structures, templates and pool elements.
+fn Wires.with_land<R>(w: Wires, f: Land -> R from { f }) -> Option<R> {
+    let .Some(held) = w.hold_land() else { return .None }
+    let r = held.with(f)
+    std.sync.Shared.release(move held)
+    .Some(r)
+}
+
+fn Wires.has_land(w: Wires) -> bool { w.lands.with({ mut l => l.now.len_linear() != 0 }) }
+
+fn Wires.land_mark(w: Wires) -> u64 { w.lands.with({ mut l => l.mark }) }
+
+/// Whether a reload's land is being made.
+fn Wires.land_due(w: Wires) -> bool { w.surveyor.load(std.sync.Ordering.Acquire) && w.lands.with({ mut l => l.settled < l.wanted }) }
+
+/// Waits for it: for what a command must know before the next one runs. Vanilla's server waits for the search itself.
+fn Wires.await_land(w: Wires) needs { std.sys.Clock } { while w.land_due() && !w.stopping() { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+/// After a reload with other tags or templates: has another land made of what the packs say now.
+fn Game.order_land(mut g: Game, w: Wires, move data: Box<mcdata.Dataset>, mark: u64) {
+    let files: Option<PlaceFiles> = if held_in(g.level.w.work.chart.files) is .Some(f) { .Some(f.to_owned()) } else { .None }
+    let .Some(f) = move files else { return }
+    let stands = w.surveyor.load(std.sync.Ordering.Acquire)
+    let number = w.lands.with({ mut l =>
+        l.wanted += 1
+        l.mark = mark
+        if stands { w.making.hold() }
+        l.wanted
+    })
+    let _ = w.plans.send(Box.new(LandPlan { number, files: f, data: data.take() }))
+}
+
+/// Forgets what was made with a land before this one.
+fn Game.come_to(mut g: Game, land: Land) {
+    if g.land_seen == land.number { return }
+    g.land_seen = land.number
+    g.gardener = .None
+    g.end_builder = .None
+}
+
+/// The thread that plans which chunks are made next. What it knows of the generator is the same in every land that follows.
+pub fn plan_land(w: Wires) {
+    let .Some(p) = w.with_land({ land => w.making.planner(land.maker) }) else { return }
+    mcchunk.plan_with(w.making, move p)
+}
+
+/// The thread that makes them.
+pub fn land_worker(w: Wires) needs { std.sys.Clock, Allocator } {
+    let _ = Allocator.yield_by(0, 0, BEHIND)
+    while (try w.plans.recv()).ok() is .Some(plan) {
+        if w.take_over(plan.take()) { let _ = Allocator.trim(0) }
+    }
+}
+
+/// Whether nobody asked for another one since.
+priv fn Wires.is_newest(w: Wires, number: u64) -> bool { !w.stopping() && w.lands.with({ mut l => l.wanted == number }) }
+
+/// Makes the land of a plan and puts it in the place of the one before, which is gone when this ends. False if there is nothing new.
+fn Wires.take_over(w: Wires, move plan: LandPlan) -> bool needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let number = plan.number
+    if !w.is_newest(number) { return false }
+    let lines: Vec<mcanvil.LogLine> = []
+    let made: Result<Land, SetupFailed> = match move (w.with_land({ old => (try old.renewed(w, plan, mut lines)) })) { .Some(r) => r, .None => return false }
+    w.log_lines(mut lines)
+    w.change_land(number, began, move made)
+}
+
+/// Puts the land made for the reload `number` in its place, or says why there is none. False if nothing changed.
+fn Wires.change_land(w: Wires, number: u64, began: u64, move made: Result<Land, SetupFailed>) -> bool needs { std.sys.Clock } {
+    let slot = Vec.new_linear<std.sync.Shared<Land>>()
+    let why = ""
+    match move made {
+        .Ok(land) => slot.push_linear(std.sync.Shared.new(land)),
+        .Err(e) => why = e.message.clone(),
+    }
+    let new = why.is_empty()
+    let taken = w.lands.with({ mut l =>
+        if l.wanted != number { false } else {
+            if new { std.mem.swap(mut l.now, mut slot) }
+            l.settled = number
+            w.making.go_on()
+            true
+        }
+    })
+    // Whoever still works with the one before is done with it soon. It is large, so the last to let go of it is this thread.
+    while !w.stopping() && slot.len_linear() != 0 && std.sync.Shared.strong_count(slot[0]) > 1 { std.sys.Clock.sleep(std.time.millis(5)) }
+    slot.drain_with({ move s => std.sync.Shared.release(move s) })
+    // Who stops the server doesn't wait for land, and nothing is wrong with the packs.
+    if !taken || (!new && w.stopping()) { return false }
+    if new { w.log_as("INFO", "New land follows the reloaded data packs now (made ready in ${(std.sys.Clock.now() - began) / 1_000_000} ms)") } else { w.log_as("ERROR", "New land can't follow the reloaded data packs and is made as before: ${why}") }
+    new
+}
+
+/// The land after this one: with the tags and templates of a plan, and all else as it is.
+priv fn Land.renewed(old: Land, w: Wires, plan: LandPlan, mut lines: Vec<mcanvil.LogLine>) -> Land fails { SetupFailed } {
+    let f: view PlaceFiles = plan.files
+    let pack = f.unpacked()?
+    let templates = unpack_templates(f.changed.templates, plan.data, mut lines)?
+    if !w.is_newest(plan.number) { fail SetupFailed { message: "another reload came" } }
+    let all = structures_with(f.structures, pack, plan.data, f.changed, templates)?
+    templates = []
+    if old.library() is .Some(l) { if all.number_like(l) is .Some(why) { fail SetupFailed { message: why } } }
+    if !w.is_newest(plan.number) { fail SetupFailed { message: "another reload came" } }
+    let land = made_land(plan.number, plan.data, f.plan, f.stems, pack, all)?
+    land.maker.keep_sites(f.kept)
+    land.name_structures(f.plan.seed)?
+    land
+}
+
+/// The generator for the world's levels with these structures, and what grows in them.
+fn made_land(number: u64, d: mcdata.Dataset, plan: WorldPlan, stems: Vec<Stem>, pack: mcgen.PackFiles, move all: mcstruct.Library) -> Land fails { SetupFailed } {
+    let (library, unmade): (Option<mcstruct.Library>, Vec<mcstruct.Library>) = if plan.structures { (.Some(all), []) } else { (.None, [all]) }
+    let made: Result<mcchunk.Maker, mcchunk.NotMade> = try {
+        let m = mcchunk.Maker.of_pack(d, pack, move library)?
+        m.load_features(pack, d)?
+        plan.add_levels(mut m, pack, d, stems)?
+        m
+    }
+    let maker = match move made { .Ok(m) => m, .Err(e) => fail SetupFailed { message: "the world's generator: ${e.why}" } }
+    let growables = Growables.load(d, pack) catch {
+        mcgen.Unreadable { why } => fail SetupFailed { message: "what grows: ${why}" },
+        mcblock.BadBlocks { what } => fail SetupFailed { message: "what grows: ${what}" },
+    }
+    Land { number, maker, growables: .Some(growables), unmade, structures: [], names: [] }
+}

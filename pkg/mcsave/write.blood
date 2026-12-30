@@ -18,12 +18,21 @@ struct Prepared {
     temps: Vec<str>
     /// Region files' chunks that are in their files already.
     placed: Option<mcanvil.PlacedMany>
+    /// The same for the compact format.
+    compact: Option<PlacedCompact>
+    /// Statistics' or advancements' new files, whose each is, and what went wrong with them.
+    files: Vec<mcanvil.NewFile>
+    file_of: Vec<u64>
+    whys: Vec<str>
+    fresh: Option<mcanvil.ReadyFiles>
+    /// The disk refused something of it. Not whether something can never be written, for which nobody has to wait.
+    refused: bool
     lines: Vec<mcanvil.LogLine>
 }
 
 fn Prepared.new(from: u64, to: u64) -> Prepared {
     let n = to - from
-    Prepared { from, to, done: Vec.filled(n, false), skipped: Vec.filled(n, false), packed: [], of: [], stored: [], players: [], temps: [], placed: .None, lines: [] }
+    Prepared { from, to, done: Vec.filled(n, false), skipped: Vec.filled(n, false), packed: [], of: [], stored: [], players: [], temps: [], placed: .None, compact: .None, files: [], file_of: [], whys: [], fresh: .None, refused: false, lines: [] }
 }
 
 /// Whether each save of `batch` is safely in its file. Those with the same place follow each other in it. All are made ready
@@ -39,13 +48,14 @@ fn Store.write_batch(s: Store, mut w: Worker, batch: [Taken], groups: u64, mut l
         while to < batch.len() && batch[to].key.place() == place { to += 1 }
         let p = Prepared.new(from, to)
         s.prepare(mut w, batch[from..to], now, mut p)
-        s.place(batch[from].key, mut p)
+        s.place(mut w, batch[from].key, mut p)
         ready.push(p)
         from = to
     }
     let done: Vec<bool> = []
     let refused = false
     if groups > 0 { for p in ready { if p.was_refused() { refused = true } } }
+    let note: Option<u64> = if groups > 0 && !refused { s.take_note(batch, now, ready, mut lines) } else { .None }
     for i in 0..ready.len() {
         let part = batch[ready[i].from..ready[i].to]
         if refused {
@@ -54,13 +64,14 @@ fn Store.write_batch(s: Store, mut w: Worker, batch: [Taken], groups: u64, mut l
             continue
         }
         let written = s.commit(mut w, part, now, mut ready[i])
-        // The compact format's files refuse only now. Chunks go first, so nothing else was written yet, but for more of them.
+        // Even now a header can be refused. Chunks go first, so nothing else was written yet, but for more of them.
         // Of several groups those whose chunk was refused must not go on, and nobody knows here which they are.
         if s.options.format == .Compact && part[0].key.kind == .Chunk {
             if groups > 0 && i == 0 && !written.contains(true) || groups > 1 && written.contains(false) { refused = true }
         }
         for ok in written { done.push(ok) }
     }
+    if note is .Some(at) { s.drop_note(at, !done.contains(false)) }
     for i in 0..ready.len() {
         let key = batch[ready[i].from].key
         if key.kind is .Chunk | .Entities | .Poi { s.count_failures(key.kind, key.dim, mut ready[i].lines, 0, SAVE_FAILED) }
@@ -70,7 +81,13 @@ fn Store.write_batch(s: Store, mut w: Worker, batch: [Taken], groups: u64, mut l
 }
 
 /// Puts the chunks of a region file into it, where nothing is and nothing leads to yet.
-fn Store.place(s: Store, key: Key, mut p: Prepared) needs { std.sys.Fs } {
+fn Store.place(s: Store, mut w: Worker, key: Key, mut p: Prepared) needs { std.sys.Fs } {
+    if !p.stored.is_empty() {
+        let level: view Level = s.levels[key.dim.to_u64()]
+        let made = s.place_compact(mut w, level, part_of(key.a.to_i32(), key.b.to_i32()), p.stored, mut p.refused, mut p.lines)
+        p.compact = made
+        return
+    }
     if p.packed.is_empty() { return }
     let level: view Level = s.levels[key.dim.to_u64()]
     let part = part_of(key.a.to_i32(), key.b.to_i32())
@@ -82,15 +99,20 @@ fn Store.place(s: Store, key: Key, mut p: Prepared) needs { std.sys.Fs } {
     p.placed = .Some(placed)
 }
 
-/// Whether the disk refused something. Not whether something can never be written, for which nobody has to wait.
+/// Whether the disk refused something that all of a group has to wait for.
 fn Prepared.was_refused(p: Prepared) -> bool {
     if p.placed is .Some(all) { for f in all.failed { if f.is_some() { return true } } }
-    p.temps.contains("")
+    p.refused || p.temps.contains("")
 }
 
 /// Takes back what `prepare` and `place` did.
 fn Store.leave_as_it_was(s: Store, key: Key, mut p: Prepared) needs { std.sys.Fs } {
     for t in p.temps { if t != "" { let _ = try std.sys.Fs.remove(t) } }
+    if std.mem.replace(mut p.fresh, .None) is .Some(all) { all.forget() }
+    if std.mem.replace(mut p.compact, .None) is .Some(all) {
+        let level: view Level = s.levels[key.dim.to_u64()]
+        level.chunks_at(key.a.to_i32(), key.b.to_i32()).with({ mut f => f.compact.leave_out(all) })
+    }
     if std.mem.replace(mut p.placed, .None) is .Some(all) {
         for j in 0..p.packed.len() { if all.failed[j] is .Some(e) { say(mut p.lines, "Failed to save chunk ${p.packed[j].x},${p.packed[j].z}: ${e.exception}: ${e.message}") } }
         let all = all
@@ -109,17 +131,19 @@ fn Store.prepare(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepa
         .Chunk => s.prepare_chunks(mut w, batch, now, mut p),
         .Entities | .Poi => s.prepare_regions(mut w, batch, mut p),
         .Player => s.prepare_players(batch, mut p),
+        .Stats => prepare_progress(s.stats, batch, mut p),
+        .Advancements => prepare_progress(s.advancements, batch, mut p),
         _ => {},
     }
 }
 
-fn Store.commit(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) -> Vec<bool> needs { std.sys.Fs } {
+fn Store.commit(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) -> Vec<bool> needs { std.sys.Fs, std.sys.Clock } {
     match batch[0].key.kind {
-        .Chunk => s.commit_chunks(mut w, batch, now, mut p),
+        .Chunk => s.commit_chunks(batch, now, mut p),
         .Entities | .Poi => s.commit_regions(batch, now, mut p),
         .Player => s.commit_players(mut p),
-        .Stats => return s.write_progress(s.stats, batch, mut p.lines),
-        .Advancements => return s.write_progress(s.advancements, batch, mut p.lines),
+        .Stats => commit_progress(s.stats, mut p),
+        .Advancements => commit_progress(s.advancements, mut p),
         _ => return [s.write_one(batch[0].key, batch[0].held, mut p.lines)],
     }
     p.done.clone()
@@ -168,7 +192,7 @@ fn Store.prepare_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p
     }
 }
 
-fn Store.commit_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs } {
+fn Store.commit_chunks(s: Store, batch: [Taken], now: i64, mut p: Prepared) needs { std.sys.Fs } {
     let level: view Level = s.levels[batch[0].key.dim.to_u64()]
     let part = part_of(batch[0].key.a.to_i32(), batch[0].key.b.to_i32())
     match s.options.format {
@@ -182,7 +206,10 @@ fn Store.commit_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p:
                 if failed[j] is .Some(e) { failed_chunk(mut p.lines, batch[i].key, "${e.exception}: ${e.message}") } else { p.done[i] = true }
             }
         },
-        .Compact => { for j in s.write_compact(mut w, level, part, p.stored, mut p.lines) { p.done[p.of[j]] = true } },
+        .Compact => {
+            let .Some(all) = std.mem.replace(mut p.compact, .None) else { return }
+            for j in level.chunks[part].with({ mut f => f.compact.finish(p.stored, all, mut p.lines) }) { p.done[p.of[j]] = true }
+        },
     }
     level.known.with({ mut k =>
         for i in 0..batch.len() {
@@ -196,9 +223,10 @@ fn Store.commit_chunks(s: Store, mut w: Worker, batch: [Taken], now: i64, mut p:
     })
 }
 
+/// Puts chunks of one region into its compact file, which doesn't lead to them yet. `refused`: the disk didn't take them.
 /// Compressing, which takes nearly all the time, is done without the folder's lock, so that several threads can write.
-fn Store.write_compact(s: Store, mut w: Worker, level: Level, part: u64, ready: Vec<Option<mcstore.StoredChunk>>, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
-    if s.names.compact.is_empty() { return [] }
+fn Store.place_compact(s: Store, mut w: Worker, level: Level, part: u64, ready: Vec<Option<mcstore.StoredChunk>>, mut refused: bool, mut lines: Vec<mcanvil.LogLine>) -> Option<PlacedCompact> needs { std.sys.Fs } {
+    if s.names.compact.is_empty() { return .None }
     let packings = level.chunks[part].with({ mut f => f.compact.begin(ready, s.names.compact[0]) })
     for i in 0..packings.len() {
         let .Some(p) = std.mem.replace(mut packings[i], .None) else { continue }
@@ -206,7 +234,14 @@ fn Store.write_compact(s: Store, mut w: Worker, level: Level, part: u64, ready: 
         // One that fails is begun again below, which says why.
         if (try p.pack(mut w.compact)) is .Ok(_) { packings[i] = .Some(p) }
     }
-    level.chunks[part].with({ mut f => f.compact.write(ready, mut packings, s.names.compact[0], level.damaged, mut lines) })
+    level.chunks[part].with({ mut f => f.compact.place(ready, mut packings, s.names.compact[0], level.damaged, mut refused, mut lines) })
+}
+
+/// Both steps at once.
+fn Store.write_compact(s: Store, mut w: Worker, level: Level, part: u64, ready: Vec<Option<mcstore.StoredChunk>>, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
+    let refused = false
+    let .Some(all) = s.place_compact(mut w, level, part, ready, mut refused, mut lines) else { return [] }
+    level.chunks[part].with({ mut f => f.compact.finish(ready, all, mut lines) })
 }
 
 fn failed_chunk(mut lines: Vec<mcanvil.LogLine>, key: Key, why: str) { say(mut lines, "Failed to save chunk ${key.a},${key.b}: $why") }
@@ -271,9 +306,25 @@ fn CompactFolder.begin(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChu
     out
 }
 
-/// Stages and commits chunks of one region, and gives the places in `ready` of those that are on
-/// the disk.
-fn CompactFolder.write(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChunk>>, mut packings: Vec<Option<mcstore.Packing>>, names: mcstore.GameNames, damaged: str, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
+/// Chunks that are in a compact file whose header doesn't lead to them yet.
+struct PlacedCompact {
+    /// Which opening of which file.
+    x: i32
+    z: i32
+    opened: u64
+    /// Which of the batch they are.
+    of: Vec<u64>
+    records: mcstore.PlacedRecords
+}
+
+fn CompactFolder.still_open(f: CompactFolder, p: PlacedCompact) -> Option<u64> {
+    for i in 0..f.open.len() { if f.open[i].x == p.x && f.open[i].z == p.z && f.open[i].opened == p.opened { return .Some(i) } }
+    .None
+}
+
+/// The first half of a write, and the one a full disk refuses. Follow it with `finish` or `leave_out`; others may use the folder
+/// in between, but not write the same chunks.
+fn CompactFolder.place(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChunk>>, mut packings: Vec<Option<mcstore.Packing>>, names: mcstore.GameNames, damaged: str, mut refused: bool, mut lines: Vec<mcanvil.LogLine>) -> Option<PlacedCompact> needs { std.sys.Fs } {
     let staged: Vec<u64> = []
     let at: u64 = 0
     for i in 0..ready.len() {
@@ -296,20 +347,18 @@ fn CompactFolder.write(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChu
             } }
             staged.push(i)
         } catch {
-            mcstore.StoreError { detail, .. } => say(mut lines, "Failed to save chunk $x,$z: $detail"),
+            mcstore.StoreError { detail, kind, .. } => {
+                if kind is .Io { refused = true }
+                say(mut lines, "Failed to save chunk $x,$z: $detail")
+            },
         }
     }
-    if staged.is_empty() { return staged }
+    if staged.is_empty() { return .None }
     let why: str = ""
-    // Each round either commits, or gives up one more chunk nobody could read.
+    // Each round either places them all, or gives up one more chunk nobody could read.
     for _ in 0..=staged.len() {
-        let result = try f.open[at].file.flush(names)
-        match result {
-            .Ok(_) => {
-                let path = f.open[at].file.path()
-                if !f.sync && !f.unsynced.contains(path) { f.unsynced.push(path.clone()) }
-                return staged
-            },
+        match move (try f.open[at].file.place(names)) {
+            .Ok(records) => return .Some(PlacedCompact { x: f.open[at].x, z: f.open[at].z, opened: f.open[at].opened, of: staged, records }),
             .Err(e) => {
                 why = e.detail.clone()
                 if !(e.kind is .Unreadable) { break }
@@ -320,12 +369,34 @@ fn CompactFolder.write(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChu
             },
         }
     }
-    // What was staged waits in the store's queue; the file is opened afresh the next time.
-    f.open.swap(at, f.open.len() - 1)
-    f.open.truncate(f.open.len() - 1)
+    // What was staged waits in the store's queue. The file's header is as it was, and others may have placed something too.
+    f.open[at].file.unstage()
+    refused = true
     for i in staged { if held_in(ready[i]) is .Some(c) { say(mut lines, "Failed to save chunk ${c.chunk.x},${c.chunk.z}: $why") } }
+    .None
+}
+
+/// The second half. Gives the places in `ready` of those that are on the disk.
+fn CompactFolder.finish(mut f: CompactFolder, ready: Vec<Option<mcstore.StoredChunk>>, p: PlacedCompact, mut lines: Vec<mcanvil.LogLine>) -> Vec<u64> needs { std.sys.Fs } {
+    let why = "the region file was closed meanwhile"
+    if f.still_open(p) is .Some(at) {
+        match (try f.open[at].file.finish(p.records)) {
+            .Ok(_) => {
+                let path = f.open[at].file.path()
+                if !f.sync && !f.unsynced.contains(path) { f.unsynced.push(path.clone()) }
+                return p.of.clone()
+            },
+            .Err(e) => why = e.detail.clone(),
+        }
+        // The disk may have either header, so the file is opened afresh the next time.
+        f.open.swap(at, f.open.len() - 1)
+        f.open.truncate(f.open.len() - 1)
+    }
+    for i in p.of { if held_in(ready[i]) is .Some(c) { say(mut lines, "Failed to save chunk ${c.chunk.x},${c.chunk.z}: $why") } }
     []
 }
+
+fn CompactFolder.leave_out(mut f: CompactFolder, p: PlacedCompact) { if f.still_open(p) is .Some(at) { f.open[at].file.leave_out(p.records) } }
 
 /// Keeps a copy of a chunk that can't be read, and lets go of it.
 fn CompactFolder.give_up(mut f: CompactFolder, at: u64, x: i32, z: i32, damaged: str, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } fails { mcstore.StoreError } {
@@ -361,38 +432,38 @@ fn Store.commit_players(s: Store, mut p: Prepared) needs { std.sys.Fs } {
 }
 
 /// Statistics or advancements of several players, for which the disk is waited for together.
-fn Store.write_progress(s: Store, files: mcanvil.ProgressFiles, batch: [Taken], mut lines: Vec<mcanvil.LogLine>) -> Vec<bool> needs { std.sys.Fs } {
-    let done: Vec<bool> = Vec.filled(batch.len(), false)
-    let new: Vec<mcanvil.NewFile> = []
-    let of: Vec<u64> = []
+fn prepare_progress(files: mcanvil.ProgressFiles, batch: [Taken], mut p: Prepared) needs { std.sys.Fs } {
     for i in 0..batch.len() {
         let path = files.file(player_of(batch[i].key).to_string())
         let text: Option<str> = batch[i].held.with({ p => if p is .Json { members, .. } { .Some(mcanvil.text_of(files, members)) } else { .None } })
         let .Some(text) = text else { continue }
-        new.push(mcanvil.NewFile { path, bytes: std.bytes.of_str(text).view_of().to_vec() })
-        of.push(i)
+        p.files.push(mcanvil.NewFile { path, bytes: std.bytes.of_str(text).view_of().to_vec() })
+        p.file_of.push(i)
     }
-    let whys: Vec<str> = []
-    let at = lines.len()
-    let saved = files.save_all_or(new, mut lines, mut whys)
+    p.fresh = .Some(files.prepare(p.files, mut p.whys))
+}
+
+fn commit_progress(files: mcanvil.ProgressFiles, mut p: Prepared) needs { std.sys.Fs } {
+    let .Some(all) = std.mem.replace(mut p.fresh, .None) else { return }
+    let at = p.lines.len()
+    let saved = files.commit(p.files, all, mut p.lines, mut p.whys)
     // One line for each that failed, in their order.
-    for why in whys {
+    for why in p.whys {
         if why == "" { continue }
-        if at < lines.len() { lines[at].message = "${lines[at].message}: $why" }
+        if at < p.lines.len() { p.lines[at].message = "${p.lines[at].message}: $why" }
         at += 1
     }
-    for j in 0..of.len() { done[of[j]] = saved[j] }
-    done
+    for j in 0..p.file_of.len() { p.done[p.file_of[j]] = saved[j] }
 }
 
 /// Writes what has a file of its own.
-fn Store.write_one(s: Store, key: Key, held: std.sync.Shared<Payload>, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs } {
+fn Store.write_one(s: Store, key: Key, held: std.sync.Shared<Payload>, mut lines: Vec<mcanvil.LogLine>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     held.with({ p => match p {
         .Chunk(_) | .Gone | .Joining { .. } => false,
         .Tag { tag, name } => match key.kind {
             // Keys go in the order of Java's maps, as vanilla's do.
             .Player => s.players.save(player_of(key), name, mcanvil.java_order_tag(tag.clone()), mut lines),
-            .Level => s.folder.save_level(mcanvil.java_order_tag(tag.clone()), mut lines),
+            .Level => s.save_level(tag, mut lines),
             .Data => {
                 let files: view mcanvil.SavedFiles = if key.dim == WORLD { s.saved } else { s.levels[key.dim.to_u64()].saved }
                 let id = mcanvil.SavedId.parse(name) ?? return true
@@ -563,7 +634,8 @@ fn unsynced(mut lines: Vec<mcanvil.LogLine>, why: str) { lines.push(mcanvil.LogL
 
 /// Finishes the region files and lets the world go. Call `flush` first: what still waits is lost.
 pub fn Store.close(move s: Store, mut lines: Vec<mcanvil.LogLine>) needs { std.sys.Fs } {
-    let Store { folder, names: _, options: _, saved: _, players: _, stats: _, advancements: _, levels, queue, count: _, busy: _, time: _, failures: _, failed, reports: _, said, trouble: _, unread, read_at: _, spare_names, copied_names: _, rounds: _, pace: _, asking: _, reads: _ } = move s
+    s.no_notes()
+    let Store { folder, names: _, options: _, saved: _, players: _, stats: _, advancements: _, levels, queue, count: _, busy: _, time: _, failures: _, failed, reports: _, said, trouble: _, unread, read_at: _, spare_names, copied_names: _, rounds: _, pace: _, asking: _, reads: _, notes } = move s
     levels.drain_with({ move l =>
         let Level { spec: _, damaged: _, saved: _, chunks, entities, poi, known, recent, fresh, olds, kept } = move l
         chunks.drain_with({ move m =>
@@ -585,6 +657,7 @@ pub fn Store.close(move s: Store, mut lines: Vec<mcanvil.LogLine>) needs { std.s
         let _ = std.sync.Mutex.into_inner(move kept)
     })
     std.sync.Mutex.into_inner(move queue).release()
+    let _ = std.sync.Mutex.into_inner(move notes)
     let _ = std.sync.Mutex.into_inner(move failed)
     let _ = std.sync.Mutex.into_inner(move said)
     let _ = std.sync.Mutex.into_inner(move unread)

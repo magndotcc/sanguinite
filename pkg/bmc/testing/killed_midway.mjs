@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // How often a kill in the middle of writing a chunk and its players parts them: node pkg/bmc/testing/killed_midway.mjs [seconds] [format] [ms]
 // Ten diamonds are in the chest and ten on the player, half are moved, and the server dies up to 300 ms later, while it writes that.
-// With 30000 as [ms] at any moment within half a minute. BMC_BIN may be a script that starts Mojang's server.
+// With 30000 as [ms] at any moment within half a minute; with `write` up to 100 ms after the chunk's region file is first written to. BMC_BIN may be a script that starts Mojang's server.
 // Prints how many of the kills lost or doubled some. No pass or fail: several files are never written as one.
 import crypto from 'crypto'
 import fs from 'fs'
@@ -14,7 +14,12 @@ import { Rcon } from './rcon.mjs'
 
 const [seconds, format] = [Number(process.argv[2] || 50), process.argv[3] || 'vanilla'], name = 'midway-' + format + '-' + process.pid
 const CHEST = { x: 2, y: -60, z: 1 }
+const writing = process.argv[4] === 'write'
 let s, say
+/** When the chest's region file was changed last, in either format. */
+const written = () => { const d = path.join(s.dir, 'world'); let t = ''; for (const f of regions ??= find(d)) t += fs.statSync(f, { bigint: true }).mtimeNs + ' '; return t }
+const find = d => fs.readdirSync(d, { recursive: true }).map(f => path.join(d, f)).filter(f => /overworld/.test(f) && /r\.0\.0\.[a-z]+$/.test(f) && !/entities|poi/.test(f))
+let regions
 async function open (keep) {
   s = new Server(name); const port = keep ? Number(/^rcon\.port=(\d+)/m.exec(fs.readFileSync(path.join(s.dir, 'server.properties'), 'utf8'))[1]) : await freePort()
   await s.start({ keep, props: { 'enable-rcon': 'true', 'rcon.port': port, 'rcon.password': 'pw', 'difficulty': 'peaceful', 'spawn-protection': '0', 'chunk-format': format } })
@@ -32,9 +37,12 @@ while (Date.now() < end) {
   const p = new Player({ host: '127.0.0.1', port: s.port, name: 'Rita' }); await p.join(); await say('tp Rita 0.5 -60 0.5')
   await say('item replace block 2 -60 1 container.0 with diamond 10'); await say('clear Rita'); await say('item replace entity Rita container.20 with diamond 10'); await sleep(150)
   await p.open(CHEST, 'generic_9x3'); await p.has('diamond', 10); await say('save-all flush')
-  const out = crypto.randomInt(2) === 0, wait = crypto.randomInt(Number(process.argv[4] || 300))
-  p.cursor = null; p.shift(out ? 0 : p.slotOf(20)).catch(() => {}); await sleep(wait); await s.stop('SIGKILL'); p.close()
-  await open(true)
+  const out = crypto.randomInt(2) === 0, wait = crypto.randomInt(writing ? 400 : Number(process.argv[4] || 300))
+  const old = written()
+  p.cursor = null; p.shift(out ? 0 : p.slotOf(20)).catch(() => {})
+  if (writing) { const at = performance.now(); while (written() === old && performance.now() - at < 3000) await new Promise(resolve => setImmediate(resolve)); if (written() === old) seen.unwritten = (seen.unwritten ?? 0) + 1; const from = performance.now(); while (performance.now() - from < wait / 4); } else await sleep(wait)
+  await s.stop('SIGKILL'); p.close()
+  await open(true); if (/Finished a save that/.test(s.log)) seen.finished = (seen.finished ?? 0) + 1; if (/stays as it is|without a note/.test(s.log)) seen.stayed = (seen.stayed ?? 0) + 1
   const inside = Number(/count: (\d+)/.exec(await say('data get block 2 -60 1 Items'))?.[1] ?? 0)
   const q = new Player({ host: '127.0.0.1', port: s.port, name: 'Rita' }); await q.join(); const own = Number(/(\d+)/.exec(await say('clear Rita diamond 0'))?.[1] ?? 0); await q.leave()
   seen.kills++

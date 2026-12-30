@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// long_kills.mjs SECONDS FORMAT [alone]: three players move stacks between themselves and chests in three regions, and pigs go to and fro between
+// long_kills.mjs SECONDS FORMAT [alone|auto]: three players move stacks between themselves and chests in three regions, and pigs go to and fro between
 // two regions, while everything is saved again and again; the server is killed at any moment, and the same world goes on. Nothing may be lost or doubled over the whole run.
 import crypto from 'crypto'
 import fs from 'fs'
@@ -8,7 +8,7 @@ import { Player } from '../../../tools/bot/play/player.mjs'
 import { Server, freePort, sleep } from './server.mjs'
 import { Rcon } from './rcon.mjs'
 import { until_ } from './client.mjs'
-const [seconds, format] = [Number(process.argv[2] || 60), process.argv[3] || 'vanilla'], N = 3, PIGS = 3, alone = process.argv[4] === 'alone', // alone: nobody says save-all, only the server itself saves
+const [seconds, format] = [Number(process.argv[2] || 60), process.argv[3] || 'vanilla'], N = 3, PIGS = 3, auto = process.argv[4] === 'auto', alone = auto || process.argv[4] === 'alone', // alone: nobody says save-all, only the server itself saves. auto: killed while the autosave of every five minutes runs, which comes early here
   dice = n => crypto.randomInt(n)
 const at = i => ({ x: 600 * i + 2, y: -60, z: 1 })
 let s, say
@@ -43,7 +43,15 @@ try {
       while (!dead) { const full = []; for (let k = 0; k < p.window.size + 36; k++) if (p.slot(k)?.name === 'diamond') full.push(k); if (full.length) { await p.shift(full[dice(full.length)]); seen.moves++ } else await sleep(50) }
     })()))
     const admin = quiet((async () => { while (!dead) { await say(`tp @e[tag=p${dice(PIGS)}] ${dice(2) ? 1204 : 4} -60 ${40 + dice(8)}`); if (!alone && dice(4) === 0) await say(dice(3) ? 'save-all' : 'save-all flush'); await sleep(dice(60)) } })())
-    await sleep(200 + dice(1800)); dead = true; await s.stop('SIGKILL'); for (const p of ps) p.close()
+    if (auto) {
+      // Its 300 seconds are 300 ticks at one tick a second, which then go by quickly.
+      const d = path.join(s.dir, 'world/players/data'), last = () => fs.statSync(d, { bigint: true }).mtimeNs
+      await say('tick rate 1'); await say('tick rate 100'); await sleep(2600)
+      const was = last(), from = performance.now(); while (last() === was && performance.now() - from < 4000) await new Promise(resolve => setImmediate(resolve))
+      if (last() !== was) seen.auto = (seen.auto ?? 0) + 1
+      await sleep(dice(150))
+    } else await sleep(200 + dice(1800))
+    dead = true; await s.stop('SIGKILL'); for (const p of ps) p.close()
     await Promise.race([Promise.all([...work, admin]), sleep(1500)])
     const left = note(); if (left) seen.notes++
     // The world as the killed server left it: kept if something is wrong with it.

@@ -110,18 +110,23 @@ Goals: 30 MB with nobody online, 120 MB with one player. Reached on 24 Dec (`BMC
 | Placed features, `mcchunk.read_features` | 2.9 | medium | One list alone has room for 0.5 MB; its slots may be wide |
 | `Nature.new` 2.6, other dimensions 2.1, `DiskNeeds` 1.4, `Wires` 1.4, `mcchunk.Facts` twice 1.0, odd shapes twice about 1 | 9 | low to medium | Drop the second copies first. Not worth it: the second table of shapes in `entity_env` (0.4 MB when counted entry by entry; about 40 places in six packages would change), and making the four tables by block state (`BlockFacts`, `mcchunk.Facts`, `mcspawn.Book`, `mcmap.Palette`) without spare room: 0.8 MB on paper, but three starts each on test-1 gave 56 against 55 MB idle and 121 against 120 with a player, less than one start differs from the next |
 
-**One player flying over new land for 5 minutes (25 Dec, test-2, view distance 10, 8,109 chunks sent; one run each, not `BMC_LTO=full`).** Resident: 62 MB before anybody came, 690 at the end of the flight, 507 after standing for 65 s, 235 at 90 s after they left (with Trek 814, 638, 480). It is not freed memory that is held: of the 690, about 570 MB are in use. By who allocated it, from a heap record of a program of 14:09 UTC (samples, so a few MB either way):
+**One player flying over new land (30 Dec; the table of 25 Dec, 690 MB at the end of a flight, is out of date).** Resident MB of the whole server, version 31, on home-host, one run each:
 
-| In use, MB | End of the flight | Standing 65 s | 65 s after they left | What to do |
-|---|---|---|---|---|
-| All | 534 | 389 | 103 | |
-| Half-made chunks, packed: blocks, biomes, quarter biomes, light, their features' ticks (`mcchunk`, `mcgen`, `mcfeat`) | about 230 | about 215 | 5 | The planner puts none on the disk before it holds `Limits.kept` = 8,192 of them, and keeps them all while anybody is there. A smaller limit (2,048) should save most of it. NOT tried: the build did not get done. The owner agrees that it is safe; needed first: mcchunk's suite, chunks a second at view 10 and 32, bytes written, a flight out and back with equal chunks |
-| Finished chunks (`seal_chunk`) | about 60 | about 60 | under 1 | The player's own surroundings are among them |
-| Working room of the threads that make chunks: terrain, noise, light | about 170 | about 25 | under 1 | They let go of it after 10 s without work |
-| `LiveWorld.running`, the places whose block ticks run now | 16 | 16 | 16 | A leak: it only grew, by every new place that ever ticked. Repaired on 25 Dec in `mcticket` (`PlaceSet.room`) |
-| Stacks and other room of Blood's own threads | 17 | 17 | 17 | |
+| Version 31 | Chunks | Peak | End of flight | Standing 8 s | 12 s after they left | On the disk |
+|---|---|---|---|---|---|---|
+| View 10, out for 45 s at 120 blocks a second (it kept up, 171 chunks a second) | 8,224 | 367 | 367 | 316 | 159 | 117 |
+| View 10, 15 s out and 15 s back | 5,625 | 311 | 312 | 213 | 113 | 44 |
+| View 32, waiting until all is there (209 chunks a second) | 3,725 | 627 | | 475 | 137 | 58 |
 
-The numbers in between are estimates: some functions pack both kinds of chunk. After they left, 103 MB are in use, but 235 resident without the recorder: the rest is free memory in pages that something small still lies in, and `malloc_trim` can't give those back. With Trek that is more (480 resident); why is not measured.
+Of the 367 about 75 MB grew with the way flown: half-made chunks, which stayed until there were 8,192. Since 30 Dec (`Limits.spare`, `Planner.room` in `mcchunk/planner.blood`) those above 512 are saved when there is nothing else to do, and above 2,048 and 4 for each chunk still wanted before others are made. **Measured only without a server so far**: planner, 6 makers and the store (vanilla's format) on bench-host, MB of heap in use, before and after:
+
+| | Chunks a second (median) | Processor, s | Most | At the end | Standing 6.5 s | MB written |
+|---|---|---|---|---|---|---|
+| Flight at 168 chunks a second, 4,200 chunks (2 runs each) | 168, 168 | 25.1, 24.7 | 172, 122 | 174, 119 | 114, 62 | 62.9, 66.7 |
+| Flight as fast as it goes, 7,980 chunks (2 runs each) | 1,268, 1,184 | 40.5, 41.4 | 347, 336 | 305, 266 | 178, 79 | not measured |
+| View 33 filled as fast as it goes, 4,489 chunks (8 runs each) | 1,119, 1,095 | 25.6, 25.7 | 246, 247 | 214, 195 | 87, 63 | 64.9, 65.0 |
+
+With room for only 1,024 and 4 for each wanted while busy, filling a view took about 11 % more processor time. **Left:** the working room of the makers, most of what a short flight or a wide view needs. Fewer chunks with a number for each block at once (`Limits.raw` 128 in place of 256) saved about 30 MB at the peak, but the flight's median fell from 1,414 to 991 chunks a second (6 runs each, noisy), so it was left out. For the whole server before and after: `~/.cache/bmc-ws/w29/flight/tool/compare.sh OLD NEW`.
 
 These add up to less than the 24 MB that idle is above its goal, so 30 MB also needs less of the program's code in memory.
 

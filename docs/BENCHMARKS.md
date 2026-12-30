@@ -646,6 +646,13 @@ fewer packets, and from a maker that works through ticks while few players are o
 the tick, four rounds: 40.6, 16.4, 27.0, 42.1 ms before, 20.5, 19.7, 22.1, 18.3 after. Not done: a build of version 33 with a recorded profile (PGO)
 took 2.4% less for the generator (three runs), and packing chunks at level 3 instead of 6 would save 0.1 ms a chunk for 9% more traffic.
 
+**The generator by cells (30 December, late).** The generator alone, without a server (`landbench` in `~/.cache/bmc-ws/w29/land2`, thin link-time
+optimisation, 613 chunks around the middle of one overworld seed), old and new at the same time on two processors of home-host each, sides
+swapped every round, median of eight rounds: 9.25 ms of processor time a chunk before, 7.28 after, 0.815 of it (single rounds 0.71 to 0.85). The whole server was NOT
+measured again: its optimised build found no memory on bench-host. What changed: cells of 4 x 8 x 4 blocks whose corners prove them rock or
+hollow are laid without a density for each block; surface columns are laid in one piece and turned into the chunk's order at the end; sections
+are counted by runs; caves are cut by runs; ores, sculk and geodes look up less.
+
 ## Memory, and 200 mobs (2026-12-24, 07:05 state)
 
 `BMC_LTO=full` builds on `test-1`, one player. RSS in MB. "Before" is the build of 01:48 the same day, "now" the

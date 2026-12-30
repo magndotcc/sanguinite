@@ -260,7 +260,8 @@ const tests = {
     for (const [name, set] of recordedBodies()) {
       if (name === 'configuration_acknowledged' || name === 'container_close' || name === 'accept_teleportation' || name === 'attack' || name.startsWith('move_')) continue
       const frames = [...set].slice(0, 6).map(recompress); for (const f of [...frames, ...frames]) if (!probe.conn.socket.destroyed) probe.conn.socket.write(f)
-      await sleep(150)
+      // Two answers from the console: by then its packets were read, however slow the machine is.
+      await sleep(150); await say('list'); await say('list'); await sleep(50)
       if (probe.closed || probe.disconnectReason) { fatal.push(name); probe.close(); probe = await join(s.port, 'Probe', { from: '127.0.6.9' }) } else all.push(...frames)
     }
     probe.close(); console.log(`deep: ${all.length} frames to mix; thrown out for ${fatal.join(', ')}`); assert.ok(all.length > 200 && fatal.length < 15, `${all.length} frames, ${fatal.length} fatal`)

@@ -11,7 +11,8 @@ which may come from another build.
 import argparse, bisect, collections, re, subprocess
 
 # Kept fast as a whole: making terrain spreads over so many small functions that building the rest of these packages small cost it 2 %.
-WHOLE = "mcchunk mcfeat mcgen mcphys mcticket mcwire mcworld".split()
+# mcblock too (30 Dec): updates do as well, and which of them run depends on what players build. It is small.
+WHOLE = "mcblock mcchunk mcfeat mcgen mcphys mcticket mcwire mcworld".split()
 
 p = argparse.ArgumentParser()
 p.add_argument("program"); p.add_argument("samples", nargs="+"); p.add_argument("--share", type=float, default=99); p.add_argument("--with", dest="old")

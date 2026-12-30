@@ -93,6 +93,10 @@ pub struct Blaster {
     priv seen: Vec<u32>
     priv costs: Vec<f32>
     priv turn: u32
+    // By place in the grid: what a ray loses there, once nothing else is left to do about the block; NaN before that.
+    priv settled: Vec<f32>
+    /// Which blocks around the last explosion can stop a line, as far as its rays came by.
+    pub sight: BlastSight
     // Blocks as the rays met them, and how many lie in each bucket of the hash table.
     priv met: Vec<BlastPos>
     priv counts: Vec<u32>
@@ -103,7 +107,7 @@ pub struct Blaster {
 }
 
 pub fn Blaster.new() -> Blaster {
-    let b = Blaster { blocks: [], rays: Vec.with_capacity(1352), seen: [], costs: [], turn: 0, met: [], counts: [], found: [], crowded: mccoll.HashSet.new() }
+    let b = Blaster { blocks: [], rays: Vec.with_capacity(1352), seen: [], costs: [], turn: 0, settled: [], sight: BlastSight.none(), met: [], counts: [], found: [], crowded: mccoll.HashSet.new() }
     for x in 0i32..16 {
         for y in 0i32..16 {
             for z in 0i32..16 {
@@ -124,9 +128,8 @@ priv fn ray_part(i: i32) -> f64 {
     return (i.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
 }
 
-// What a ray loses in the block at a position, below 0 for nothing, and whether it can blow up.
-priv fn block_cost<B: BlastAccess>(table: BlastTable, blocks: B, rules: BlastRules, x: i32, y: i32, z: i32) -> (f32, bool) {
-    let st = B.blast_state(blocks, x, y, z)
+// What a ray loses in the block `st` at a position, and whether it can blow up.
+priv fn block_cost<B: BlastAccess>(table: BlastTable, blocks: B, rules: BlastRules, st: u32, x: i32, y: i32, z: i32) -> (f32, bool) {
     let cost = table.resistance_of(st)
     let breaks = rules.breaks
     match rules.blocks {
@@ -169,7 +172,8 @@ pub fn Blaster.find_blocks<B: BlastAccess, R: FloatSource>(mut b: Blaster, table
     // The longest ray: 1.3 times the radius, less 0.225 every 0.3 blocks.
     // A negative one (a damaged `ExplosionRadius`), or none that is a number, still draws for its rays, but they go nowhere.
     let far = if radius > 0.0 { radius.to_f64() * 1.3 / 0.225 * 0.3 + 2.0 } else { 2.0 }
-    if far > GRID_REACH.to_f64() || center.x.abs() > 2.9e7 || center.z.abs() > 2.9e7 || center.y.abs() > 1.0e6 {
+    if far > GRID_REACH.to_f64() || !(center.x.abs() <= 2.9e7 && center.z.abs() <= 2.9e7 && center.y.abs() <= 1.0e6) {
+        b.sight.forget()
         b.find_far(table, blocks, rules, center, radius, low, top, mut random)
         b.order()
         return
@@ -180,39 +184,69 @@ pub fn Blaster.find_blocks<B: BlastAccess, R: FloatSource>(mut b: Blaster, table
     let cx = floor(center.x) - reach
     let cy = floor(center.y) - reach
     let cz = floor(center.z) - reach
-    let mark = b.turn << 1
+    if reach < SIGHT_REACH { b.sight.look_from(center) } else { b.sight.forget() }
+    let n = side.to_f64()
+    let from = std.simd.f64x4.from_array([center.x, center.y, center.z, 0.0])
+    let near = std.simd.f64x4.splat(NEAREST)
+    let one = std.simd.f64x4.splat(1.0)
+    let none = std.simd.f64x4.splat(0.0)
+    // The place in the grid is the sum of these: y, then z, then x fastest.
+    let strides = std.simd.f64x4.from_array([1.0, n * n, n, 0.0])
+    let first = NEAREST - (cx.to_f64() + cy.to_f64() * n * n + cz.to_f64() * n)
     for i in 0..b.rays.len() {
         let (dx, dy, dz) = b.rays[i]
+        let step = std.simd.f64x4.from_array([dx, dy, dz, 0.0])
         let power = radius * (0.7f32 + R.next_float(mut random) * 0.6f32)
-        let px = center.x
-        let py = center.y
-        let pz = center.z
+        let at = from
         while power > 0.0f32 {
-            let x = floor(px)
-            let y = floor(py)
-            let z = floor(pz)
-            if y < low || y >= top { break }
-            let at = ((y - cy).to_u64() * side + (z - cz).to_u64()) * side + (x - cx).to_u64()
-            let had = b.seen[at]
-            if had >> 1 != b.turn {
-                let (cost, breaks) = block_cost(table, blocks, rules, x, y, z)
-                b.costs[at] = cost
-                had = mark | (if breaks { 1 } else { 0 })
-                b.seen[at] = had
+            // `floor` of all three: the nearest whole number, or one less where that is greater.
+            let whole = at + near - near
+            whole = whole - std.simd.f64x4.select(whole > at, one, none)
+            let parts = whole * strides
+            let k = (std.simd.f64x4.lane(parts, 0) + std.simd.f64x4.lane(parts, 1) + std.simd.f64x4.lane(parts, 2) + first).to_bits() & 0xFFFF_FFFF
+            let cost = b.settled[k]
+            if cost == 0.0f32 {
+                // Nearly every step is this one: air that was met before.
+                power -= 0.22500001f32
+            } else {
+                let left = power - cost - 0.22500001f32
+                if left.is_nan() {
+                    let (x, y, z) = (floor(std.simd.f64x4.lane(at, 0)), floor(std.simd.f64x4.lane(at, 1)), floor(std.simd.f64x4.lane(at, 2)))
+                    if y < low || y >= top { break }
+                    left = b.meet(table, blocks, rules, x, y, z, k, power) - 0.22500001f32
+                }
+                power = left
             }
-            power -= b.costs[at]
-            if power > 0.0f32 && had & 1 != 0 {
-                // Once is enough.
-                b.seen[at] = mark
-                b.met.push(BlastPos { x: x, y: y, z: z })
-            }
-            px += dx
-            py += dy
-            pz += dz
-            power -= 0.22500001f32
+            at = at + step
         }
     }
     b.order()
+}
+
+// Added to a number and taken away again it leaves the nearest whole one, which is in its lowest bits meanwhile.
+priv const NEAREST: f64 = 6755399441055744.0
+
+// A ray of this power comes to a block that is not settled yet: what it has left behind it.
+@inline(never)
+priv fn Blaster.meet<B: BlastAccess>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, x: i32, y: i32, z: i32, at: u64, power: f32) -> f32 {
+    let had = b.seen[at]
+    if had >> 1 != b.turn {
+        let st = B.blast_state(blocks, x, y, z)
+        if table.flags_of(st) & BLAST_AIR != 0 { b.sight.note_free(x, y, z) }
+        let (cost, breaks) = block_cost(table, blocks, rules, st, x, y, z)
+        b.costs[at] = cost
+        had = b.turn << 1 | (if breaks { 1 } else { 0 })
+        b.seen[at] = had
+    }
+    let left = power - b.costs[at]
+    if had & 1 == 0 {
+        b.settled[at] = b.costs[at]
+    } else if left > 0.0f32 {
+        // Once is enough.
+        b.settled[at] = b.costs[at]
+        b.met.push(BlastPos { x: x, y: y, z: z })
+    }
+    return left
 }
 
 priv fn Blaster.next_turn(mut b: Blaster, size: u64) {
@@ -224,7 +258,9 @@ priv fn Blaster.next_turn(mut b: Blaster, size: u64) {
     while b.seen.len() < size {
         b.seen.push(0)
         b.costs.push(0.0f32)
+        b.settled.push(f32.NAN)
     }
+    std.slice.fill(mut b.settled.items.slice_mut(0, size), f32.NAN)
 }
 
 // Explosions no survival world has, or at the end of the world: block by block.
@@ -240,7 +276,7 @@ priv fn Blaster.find_far<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: 
         while power > 0.0f32 {
             let p = BlastPos { x: floor(px), y: floor(py), z: floor(pz) }
             if !in_world(p.x, p.y, p.z, low, top) { break }
-            let (cost, breaks) = block_cost(table, blocks, rules, p.x, p.y, p.z)
+            let (cost, breaks) = block_cost(table, blocks, rules, B.blast_state(blocks, p.x, p.y, p.z), p.x, p.y, p.z)
             power -= cost
             if power > 0.0f32 && breaks {
                 let at = b.place_of(p, size)
@@ -280,7 +316,7 @@ priv fn Blaster.index_met(mut b: Blaster, size: u64) {
 }
 
 // The order a `java.util.HashSet` gives the positions in `met`: by bucket, and as they came in each.
-priv fn Blaster.order(mut b: Blaster) {
+fn Blaster.order(mut b: Blaster) {
     let n = b.met.len()
     let size: u64 = 16
     b.count_buckets(0, size)

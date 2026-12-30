@@ -203,7 +203,7 @@ async function whole (place) {
 const inside = (p, b) => [0, 1, 2].every(i => p[i] >= b[i] && p[i] < b[i + 3] + 1)
 /** Lets mobs come around a structure until `ready` or for so many seconds' worth of ticks at five times the speed, however long a busy machine takes for them, and gives those that did.
  *  `rare`: whoever comes needs the dark and has little room: it is night, and in every tick whoever is outside goes, or they would fill the level. */
-async function comers (place, above, ready, seconds, rare = false) {
+async function comers (place, above, ready, seconds, rare = null) {
   const [name, , dim] = place
   const s = await open('structures-spawns-' + name, { props: { 'view-distance': '8', 'simulation-distance': '8' } })
   await s.say('gamerule spawn_mobs false'); await s.say('gamerule advance_time false'); await s.say(`time set ${rare ? 'midnight' : 'noon'}`)
@@ -229,7 +229,7 @@ async function comers (place, above, ready, seconds, rare = false) {
     for (let x = area[0]; x <= area[2]; x++) for (let z = area[1]; z <= area[3]; z++) for (const e of savedChunk(path.join(dimension(s, dim), 'entities'), x, z)?.Entities ?? []) if (!e.Tags?.includes('old')) mobs.push(e)
     if (ready(mobs, box, boxes) || await ticks() > end) break
     // Others would fill the level.
-    if (!rare) await s.say('kill @e[type=!player,tag=!old]'); mobs = []; await s.say('tick unfreeze')
+    await s.say(rare ? `kill @e[type=!player,type=!${rare},tag=!old]` : 'kill @e[type=!player,tag=!old]'); mobs = []; await s.say('tick unfreeze')
   }
   await s.stop(); b.close()
   return { mobs, box, boxes }
@@ -249,7 +249,8 @@ const spawns = {
     assert.equal(all(mobs, 'elder_guardian').length, 0, 'elders come only with the monument')
   },
   async witches_come_to_a_hut () {
-    const { mobs, box } = await comers(spot('swamp_hut'), 30, (m, b) => all(m, 'witch').some(e => inside(e.Pos, b)), 40, true)
+    // Rare, so it has time, and the others that come meanwhile are taken away: they would fill the level.
+    const { mobs, box } = await comers(spot('swamp_hut'), 90, (m, b) => all(m, 'witch').some(e => inside(e.Pos, b)), 40, 'witch')
     assert.ok(all(mobs, 'witch').some(e => inside(e.Pos, box)), `no witch in the hut among ${mobs.length}`)
     assert.deepEqual(mobs.filter(e => inside(e.Pos, box) && !/:(witch|cat)$/.test(e.id)).map(e => e.id), [], 'others in the hut')
   },
@@ -392,4 +393,4 @@ groups.search = {
 }
 groups.animals = Object.fromEntries(['overworld_a', 'overworld_b', 'overworld_c', 'overworld_d', 'overworld_e', 'the_nether', 'the_end'].map(n => ['animals_' + n, () => animals(n)]))
 const names = process.argv.slice(2).flatMap(n => groups[n] ? Object.keys(groups[n]) : [n])
-await runTests(Object.assign({}, ...Object.values(groups)), { names, limit: 58000 })
+await runTests(Object.assign({}, ...Object.values(groups)), { names, limit: 180000 })

@@ -5,6 +5,8 @@ const JOB_SIMPLE: u8 = 0
 const JOB_FULL: u8 = 1
 const JOB_MULTI: u8 = 2
 const JOB_SHAPE: u8 = 3
+/// `JOB_SHAPE` for all six neighbours of `pos`, one after another: `index` counts in `SHAPE_ORDER`.
+const JOB_SHAPES: u8 = 4
 
 /// One waiting neighbour update.
 @derive(Copy)
@@ -35,6 +37,19 @@ struct Toggle {
     time: i64,
 }
 
+/// A wire that had the right power.
+@derive(Copy)
+struct Calm {
+    pos: Pos,
+    state: u32,
+    change: u64,
+}
+
+const CALM_SLOTS: u64 = 256
+
+@inline(always)
+fn calm_slot(p: Pos) -> u64 { ((p.x & 15) | (p.z & 15) << 4).to_u64() ^ (p.y & 15).to_u64() * 17 }
+
 /// What block behaviour itself remembers between calls, one per level.
 pub struct Sim {
     stack: Vec<Job>,
@@ -43,9 +58,10 @@ pub struct Sim {
     max_chained: i32,
     toggles: Vec<Toggle>,
     wires_silent: bool,
-    /// The wire last found to have the right power, and its state; 0 once any block changed since.
-    calm_at: Pos,
-    calm: u32,
+    /// Wires found to have the right power, by the low bits of their places (`calm_slot`), each with the `change` it was found in.
+    calm: Vec<Calm>,
+    /// Goes up whenever a block changes or anything else that signals come from: what is `calm` from before counts no more.
+    change: u64,
     /// What `tool_ready` found, until `tool_changes`.
     fitting: Option<Fitting>,
     /// The chunk that updates reached last. It is loaded, and stays so while they run.
@@ -62,7 +78,7 @@ pub struct Level<W> {
 
 /// Fresh update state; `max_chained` is `max-chained-neighbor-updates`, negative for no limit.
 pub fn Sim.new(max_chained: i32) -> Sim {
-    Sim { stack: Vec.with_capacity(64), added: Vec.with_capacity(64), count: 0, max_chained, toggles: [], wires_silent: false, calm_at: pos(0, 0, 0), calm: 0, fitting: .None, sure: (i32.MIN, 0), posts: Posts.new() }
+    Sim { stack: Vec.with_capacity(64), added: Vec.with_capacity(64), count: 0, max_chained, toggles: [], wires_silent: false, calm: Vec.filled(CALM_SLOTS, Calm { pos: pos(0, 0, 0), state: 0, change: 0 }), change: 1, fitting: .None, sure: (i32.MIN, 0), posts: Posts.new() }
 }
 
 /// A level on a world, with vanilla's default update limit.
@@ -98,7 +114,7 @@ pub fn set_block_limited<W: World>(mut l: Level<W>, p: Pos, state: u32, flags: u
     if l.sim.posts.on { before_change(mut l, p, state) }
     let old = at(l, p)
     if old == state || !World.write(mut l.w, p, state, flags) { return false }
-    l.sim.calm = 0
+    l.sim.change += 1
     let old_block = l.b.block(old)
     let block = l.b.block(state)
     let changed = old_block != block
@@ -183,6 +199,12 @@ pub fn update_or_destroy<W: World>(mut l: Level<W>, old: u32, new: u32, p: Pos, 
 
 /// `BlockState.updateNeighbourShapes`.
 pub fn update_shapes_around<W: World>(mut l: Level<W>, s: u32, p: Pos, flags: u32, limit: i32) {
+    // While updates run, one job does for six: they would follow each other anyway. It counts as six.
+    if l.sim.count > 0 && !l.sim.posts.on && (l.sim.max_chained < 0 || l.sim.count.saturating_add(6) <= l.sim.max_chained) {
+        l.sim.count = l.sim.count.saturating_add(6)
+        l.sim.added.push(Job { kind: JOB_SHAPES, pos: p, state: s, flags, limit })
+        return
+    }
     for d in SHAPE_ORDER { shape_changed(mut l, opposite(d), p.at(d), p, s, flags, limit) }
 }
 
@@ -257,13 +279,14 @@ fn queue_job<W: World>(mut l: Level<W>, job: Job) {
         if running { l.sim.added.push(job) } else { l.sim.stack.push(job) }
     }
     if !running {
-        l.sim.calm = 0
+        l.sim.change += 1
         run_jobs(mut l)
     }
 }
 
 fn run_jobs<W: World>(mut l: Level<W>) {
     l.sim.sure = (i32.MIN, 0)
+    let plain = !l.sim.posts.on && !World.experiments(l.w)
     while l.sim.stack.len() > 0 || l.sim.added.len() > 0 {
         let i = l.sim.added.len()
         while i > 0 {
@@ -275,7 +298,12 @@ fn run_jobs<W: World>(mut l: Level<W>) {
         // Nothing but this loop touches the stack while a job runs: new jobs go to `added`.
         let top = l.sim.stack.len() - 1
         while l.sim.added.len() == 0 {
-            let job = l.sim.stack[top]
+            let kind = l.sim.stack[top].kind
+            if kind == JOB_MULTI && plain && pass_by(mut l, top, UPDATE_ORDER, F_HEARS, 1) || kind == JOB_SHAPES && pass_by(mut l, top, SHAPE_ORDER, F_STILL, 0) {
+                l.sim.stack.truncate(top)
+                break
+            }
+            let job = if kind == JOB_SHAPES { shape_step(l.sim.stack[top]) } else { l.sim.stack[top] }
             if leaves_land(mut l, job) {
                 let held = HeldUpdates { stack: std.mem.take(mut l.sim.stack), count: l.sim.count }
                 l.sim.count = 0
@@ -283,6 +311,13 @@ fn run_jobs<W: World>(mut l: Level<W>) {
                 return
             }
             if l.sim.posts.on && post_job(mut l, job) {
+                l.sim.stack.truncate(top)
+                break
+            }
+            if kind == JOB_SHAPES {
+                l.sim.stack[top].index += 1
+                run_job(mut l, job)
+                if l.sim.stack[top].index < 6 { continue }
                 l.sim.stack.truncate(top)
                 break
             }
@@ -299,13 +334,37 @@ fn run_jobs<W: World>(mut l: Level<W>) {
     l.sim.count = 0
 }
 
+/// Moves the job at `top`, which goes to all neighbours in `order`, on past those it means nothing to, whose `fact` isn't
+/// `matters`, to the first one it does or whose chunk is not there. True when none is left.
+@inline(always)
+fn pass_by<W: World>(mut l: Level<W>, top: u64, order: [u8; 6], fact: u32, matters: u64) -> bool {
+    let (p, skip, k) = (l.sim.stack[top].pos, l.sim.stack[top].dir, l.sim.stack[top].index)
+    while k < 6 {
+        let d = order[k.to_u64()]
+        if d != skip {
+            let q = p.at(d)
+            if (q.x >> 4 != l.sim.sure.0 || q.z >> 4 != l.sim.sure.1) && !World.loaded(l.w, q) || l.b.facts_of(at(l, q)) >> fact & 1 == matters { break }
+        }
+        k += 1
+    }
+    l.sim.stack[top].index = k
+    k >= 6
+}
+
+/// The next one of the six that `JOB_SHAPES` stands for.
+@inline
+fn shape_step(all: Job) -> Job {
+    let d = SHAPE_ORDER[all.index.to_u64()]
+    Job { kind: JOB_SHAPE, dir: opposite(d), pos: all.pos.at(d), from: all.pos, state: all.state, flags: all.flags, limit: all.limit }
+}
+
 /// Goes on with updates that waited for a chunk.
 pub fn go_on_updating<W: World>(mut l: Level<W>, move held: HeldUpdates) {
     if l.sim.count > 0 { return }
     let HeldUpdates { stack, count } = move held
     l.sim.stack = stack
     l.sim.count = count
-    l.sim.calm = 0
+    l.sim.change += 1
     run_jobs(mut l)
 }
 

@@ -64,8 +64,28 @@ pub fn BlastRules.wind(by_player: bool) -> BlastRules {
     return BlastRules { blocks: .OnlyImmune, immune: [], hurts: false, knockback: if by_player { 1.22f32 } else { 1.0f32 }, spares_flying: true }
 }
 
-// Reaches up to this many blocks look up what they met before in a grid.
-priv const GRID_REACH: i32 = 24
+// Reaches up to this many blocks look up what they met before in a grid of 32 blocks a side: radii to 7.5.
+priv const GRID_REACH: i32 = 15
+
+// A place on a ray in one number: x, z and y from the grid's corner, 21 bits each, of which 16 are behind the point. A step
+// is one addition then. Rounded so, a place is wrong by less than `DOUBT`: 1 at first and a half a step, of which there are
+// 43 at most. What lies nearer to a side of its block than that is worked out again as vanilla does. `DOUBT` is in it already.
+priv const PART: f64 = 65536.0
+priv const DOUBT: i64 = 32
+// The parts behind the point but for their lowest six bits, which are all none only beside a side; what makes any other carry; and the carries.
+priv const BEHIND: u64 = 0xFFC0 | 0xFFC0 << 21 | 0xFFC0 << 42
+priv const CARRIES: u64 = 1 << 16 | 1 << 37 | 1 << 58
+// The blocks, and what brings them together at the top.
+priv const WHOLE: u64 = 31 << 16 | 31 << 37 | 31 << 58
+priv const GATHER: u64 = 1 << 32 | 1 << 16 | 1
+
+// What is known of a place in the grid: nothing; a block no ray got through yet; one about which nothing is left to do but
+// what `costs` says; and from `SETTLED` on the same with a number into `Blaster.prices`. The first three have a price that is no
+// number, which ends the quick way.
+priv const NEW: u8 = 0
+priv const HARD: u8 = 1
+priv const UNPRICED: u8 = 2
+priv const SETTLED: u32 = 3
 
 /// A block position, hashed as vanilla's.
 @derive(Copy, Eq)
@@ -89,10 +109,18 @@ pub struct Blaster {
     /// The blocks, in vanilla's order.
     pub blocks: Vec<(i32, i32, i32)>
     priv rays: Vec<(f64, f64, f64)>
-    // By place in the grid: the number of the explosion that looked there, twice, and whether it blows up.
-    priv seen: Vec<u32>
+    // The same as a number to add to a place.
+    priv steps: Vec<u64>
+    // By place in the grid: what is known, and what a ray loses there.
+    priv kinds: Vec<u8>
     priv costs: Vec<f32>
-    priv turn: u32
+    // The different costs this explosion has met.
+    priv prices: [f32; 256]
+    priv priced: u32
+    /// Whether everything in `blocks` was air.
+    pub only_air: bool
+    /// Which blocks around the last explosion can stop a line, as far as its rays came by.
+    pub sight: BlastSight
     // Blocks as the rays met them, and how many lie in each bucket of the hash table.
     priv met: Vec<BlastPos>
     priv counts: Vec<u32>
@@ -103,7 +131,7 @@ pub struct Blaster {
 }
 
 pub fn Blaster.new() -> Blaster {
-    let b = Blaster { blocks: [], rays: Vec.with_capacity(1352), seen: [], costs: [], turn: 0, met: [], counts: [], found: [], crowded: mccoll.HashSet.new() }
+    let b = Blaster { blocks: [], rays: Vec.with_capacity(1352), steps: Vec.with_capacity(1352), kinds: Vec.filled(GRID_SIZE, 0u8), costs: Vec.filled(GRID_SIZE, 0.0f32), prices: [f32.NAN; 256], priced: SETTLED, only_air: false, sight: BlastSight.none(), met: [], counts: [], found: [], crowded: mccoll.HashSet.new() }
     for x in 0i32..16 {
         for y in 0i32..16 {
             for z in 0i32..16 {
@@ -113,20 +141,28 @@ pub fn Blaster.new() -> Blaster {
                 let dz = ray_part(z)
                 let d = (dx * dx + dy * dy + dz * dz).sqrt()
                 let step = 0.3f32.to_f64()
-                b.rays.push((dx / d * step, dy / d * step, dz / d * step))
+                let (sx, sy, sz) = (dx / d * step, dy / d * step, dz / d * step)
+                b.rays.push((sx, sy, sz))
+                b.steps.push(place_of_parts((sx * PART).round().to_i64(), (sy * PART).round().to_i64(), (sz * PART).round().to_i64()))
             }
         }
     }
     return b
 }
 
-priv fn ray_part(i: i32) -> f64 {
+priv const GRID_SIZE: u64 = 32768
+
+// Less than none is right for a step: the borrows come back when it is added.
+priv fn place_of_parts(x: i64, y: i64, z: i64) -> u64 {
+    return x.cast_unsigned().wrapping_add(z.cast_unsigned().wrapping_mul(1 << 21)).wrapping_add(y.cast_unsigned().wrapping_mul(1 << 42))
+}
+
+fn ray_part(i: i32) -> f64 {
     return (i.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
 }
 
-// What a ray loses in the block at a position, below 0 for nothing, and whether it can blow up.
-priv fn block_cost<B: BlastAccess>(table: BlastTable, blocks: B, rules: BlastRules, x: i32, y: i32, z: i32) -> (f32, bool) {
-    let st = B.blast_state(blocks, x, y, z)
+// What a ray loses in the block `st` at a position, and whether it can blow up.
+priv fn block_cost<B: BlastAccess>(table: BlastTable, blocks: B, rules: BlastRules, st: u32, x: i32, y: i32, z: i32) -> (f32, bool) {
     let cost = table.resistance_of(st)
     let breaks = rules.breaks
     match rules.blocks {
@@ -163,68 +199,135 @@ priv fn in_world(x: i32, y: i32, z: i32, low: i32, top: i32) -> bool {
 
 /// `calculateExplodedPositions`: fills `blocks`. Draws one float a ray, 1352 in all.
 pub fn Blaster.find_blocks<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, center: Vec3, radius: f32, mut random: R) {
+    b.meet_blocks(table, blocks, rules, center, radius, mut random)
+    b.order()
+}
+
+/// `find_blocks`, but when all of them are air (`only_air`) their order is any: for explosions without fire, which do nothing to air.
+/// `reorder` gives them vanilla's after all.
+pub fn Blaster.find_blocks_loosely<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, center: Vec3, radius: f32, mut random: R) {
+    b.meet_blocks(table, blocks, rules, center, radius, mut random)
+    if !b.only_air {
+        b.order()
+        return
+    }
+    for p in b.met { b.blocks.push((p.x, p.y, p.z)) }
+}
+
+/// Puts `blocks` from `find_blocks_loosely` into vanilla's order.
+pub fn Blaster.reorder(mut b: Blaster) {
+    b.met.clear()
+    for (x, y, z) in b.blocks { b.met.push(BlastPos { x: x, y: y, z: z }) }
+    b.blocks.clear()
+    b.order()
+}
+
+// Fills `met`, in the order the rays come by.
+priv fn Blaster.meet_blocks<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, center: Vec3, radius: f32, mut random: R) {
     b.met.clear()
     b.blocks.clear()
+    b.only_air = true
     let (low, top) = B.blast_heights(blocks)
     // The longest ray: 1.3 times the radius, less 0.225 every 0.3 blocks.
     // A negative one (a damaged `ExplosionRadius`), or none that is a number, still draws for its rays, but they go nowhere.
     let far = if radius > 0.0 { radius.to_f64() * 1.3 / 0.225 * 0.3 + 2.0 } else { 2.0 }
-    if far > GRID_REACH.to_f64() || center.x.abs() > 2.9e7 || center.z.abs() > 2.9e7 || center.y.abs() > 1.0e6 {
+    if far > GRID_REACH.to_f64() || !(center.x.abs() <= 2.9e7 && center.z.abs() <= 2.9e7 && center.y.abs() <= 1.0e6) {
+        b.sight.forget()
+        b.only_air = false
         b.find_far(table, blocks, rules, center, radius, low, top, mut random)
-        b.order()
         return
     }
-    let reach = far.to_i32() + 1
-    let side = (2 * reach + 1).to_u64()
-    b.next_turn(side * side * side)
-    let cx = floor(center.x) - reach
-    let cy = floor(center.y) - reach
-    let cz = floor(center.z) - reach
-    let mark = b.turn << 1
+    std.slice.fill(mut b.kinds.items.slice_mut(0, GRID_SIZE), NEW)
+    b.priced = SETTLED
+    let corner = (floor(center.x) - GRID_REACH, floor(center.y) - GRID_REACH, floor(center.z) - GRID_REACH)
+    b.sight.look_from(center)
+    let from = place_of_parts(((center.x - corner.0.to_f64()) * PART).to_i64() + DOUBT, ((center.y - corner.1.to_f64()) * PART).to_i64() + DOUBT, ((center.z - corner.2.to_f64()) * PART).to_i64() + DOUBT)
     for i in 0..b.rays.len() {
-        let (dx, dy, dz) = b.rays[i]
+        let step = b.steps[i]
         let power = radius * (0.7f32 + R.next_float(mut random) * 0.6f32)
-        let px = center.x
-        let py = center.y
-        let pz = center.z
+        let at = from
+        let steps: u32 = 0
         while power > 0.0f32 {
-            let x = floor(px)
-            let y = floor(py)
-            let z = floor(pz)
-            if y < low || y >= top { break }
-            let at = ((y - cy).to_u64() * side + (z - cz).to_u64()) * side + (x - cx).to_u64()
-            let had = b.seen[at]
-            if had >> 1 != b.turn {
-                let (cost, breaks) = block_cost(table, blocks, rules, x, y, z)
-                b.costs[at] = cost
-                had = mark | (if breaks { 1 } else { 0 })
-                b.seen[at] = had
+            let k = (at & WHOLE).wrapping_mul(GATHER) >> 48
+            if (at & BEHIND).wrapping_add(BEHIND) & CARRIES != CARRIES { k = place_exactly(center, b.rays[i], steps, corner) }
+            // No question whether this is air: rays through a crater's rim would guess wrong half of the time.
+            let left = power - b.prices[b.kinds[k].to_u64()] - 0.22500001f32
+            if !(left > 0.0f32) {
+                // The end, or a place that isn't settled.
+                if !left.is_nan() { break }
+                let y = corner.1 + (k >> 10).to_i32()
+                if y < low || y >= top { break }
+                b.meet(table, blocks, rules, corner.0 + (k & 31).to_i32(), y, corner.2 + (k >> 5 & 31).to_i32(), k, power)
+                left = power - b.costs[k] - 0.22500001f32
             }
-            power -= b.costs[at]
-            if power > 0.0f32 && had & 1 != 0 {
-                // Once is enough.
-                b.seen[at] = mark
-                b.met.push(BlastPos { x: x, y: y, z: z })
-            }
-            px += dx
-            py += dy
-            pz += dz
-            power -= 0.22500001f32
+            power = left
+            at = at.wrapping_add(step)
+            steps += 1
         }
     }
-    b.order()
 }
 
-priv fn Blaster.next_turn(mut b: Blaster, size: u64) {
-    if b.turn >= 0x7FFF_FFFE {
-        b.turn = 0
-        for s in mut b.seen { s = 0 }
+// The place in the grid after so many steps, with vanilla's numbers.
+@inline(never)
+priv fn place_exactly(center: Vec3, step: (f64, f64, f64), steps: u32, corner: (i32, i32, i32)) -> u64 {
+    let (x, y, z) = (center.x, center.y, center.z)
+    for _ in 0..steps {
+        x += step.0
+        y += step.1
+        z += step.2
     }
-    b.turn += 1
-    while b.seen.len() < size {
-        b.seen.push(0)
-        b.costs.push(0.0f32)
+    return (floor(y) - corner.1).to_u64() << 10 | (floor(z) - corner.2).to_u64() << 5 | (floor(x) - corner.0).to_u64()
+}
+
+// A ray of this power comes to a place that is new, or where none got through yet.
+@inline(never)
+priv fn Blaster.meet<B: BlastAccess>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, x: i32, y: i32, z: i32, at: u64, power: f32) {
+    let air = false
+    if b.kinds[at] == UNPRICED { return }
+    if b.kinds[at] == NEW {
+        let st = B.blast_state(blocks, x, y, z)
+        air = table.flags_of(st) & BLAST_AIR != 0
+        if air { b.sight.note_free(x, y, z) }
+        let (cost, breaks) = block_cost(table, blocks, rules, st, x, y, z)
+        b.costs[at] = cost
+        if !breaks {
+            b.settle(at)
+            return
+        }
+        b.kinds[at] = HARD
     }
+    if power - b.costs[at] > 0.0f32 {
+        // Once is enough.
+        b.settle(at)
+        b.met.push(BlastPos { x: x, y: y, z: z })
+        // One that is only met now, though it was looked at before, is none.
+        if !air { b.only_air = false }
+    }
+}
+
+// Nothing is left to do there but to pay.
+priv fn Blaster.settle(mut b: Blaster, at: u64) {
+    let cost = b.costs[at]
+    let k = SETTLED
+    while k < b.priced && b.prices[k.to_u64()] != cost { k += 1 }
+    if k == b.priced {
+        if k == 256 {
+            b.kinds[at] = UNPRICED
+            return
+        }
+        b.prices[k.to_u64()] = cost
+        b.priced += 1
+    }
+    b.kinds[at] = k.to_u8()
+}
+
+/// `find_blocks` as vanilla goes, block by block, which the fast way is held against.
+fn Blaster.find_slowly<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: BlastTable, blocks: B, rules: BlastRules, center: Vec3, radius: f32, mut random: R) {
+    b.met.clear()
+    b.blocks.clear()
+    let (low, top) = B.blast_heights(blocks)
+    b.find_far(table, blocks, rules, center, radius, low, top, mut random)
+    b.order()
 }
 
 // Explosions no survival world has, or at the end of the world: block by block.
@@ -240,7 +343,7 @@ priv fn Blaster.find_far<B: BlastAccess, R: FloatSource>(mut b: Blaster, table: 
         while power > 0.0f32 {
             let p = BlastPos { x: floor(px), y: floor(py), z: floor(pz) }
             if !in_world(p.x, p.y, p.z, low, top) { break }
-            let (cost, breaks) = block_cost(table, blocks, rules, p.x, p.y, p.z)
+            let (cost, breaks) = block_cost(table, blocks, rules, B.blast_state(blocks, p.x, p.y, p.z), p.x, p.y, p.z)
             power -= cost
             if power > 0.0f32 && breaks {
                 let at = b.place_of(p, size)
@@ -280,7 +383,7 @@ priv fn Blaster.index_met(mut b: Blaster, size: u64) {
 }
 
 // The order a `java.util.HashSet` gives the positions in `met`: by bucket, and as they came in each.
-priv fn Blaster.order(mut b: Blaster) {
+fn Blaster.order(mut b: Blaster) {
     let n = b.met.len()
     let size: u64 = 16
     b.count_buckets(0, size)
@@ -347,6 +450,15 @@ pub fn Blaster.shuffle<R: IntSource>(mut b: Blaster, mut random: R) {
         let p = b.blocks[i - 1]
         b.blocks[i - 1] = b.blocks[j]
         b.blocks[j] = p
+        i -= 1
+    }
+}
+
+/// Draws what `shuffle` draws, and moves nothing.
+pub fn Blaster.skip_shuffle<R: IntSource>(b: Blaster, mut random: R) {
+    let i = b.blocks.len()
+    while i > 1 {
+        let _ = R.next_below(mut random, i.to_i32())
         i -= 1
     }
 }

@@ -630,6 +630,22 @@ tickets spread in a square, so 69 x 69 = 4,761 chunks are finished. Counted in t
   of what is made: a player who walks on needs those chunks anyway.
 - bmc doesn't save chunks that have only structure starts; it works them out again.
 
+The state of 2026-12-30, on home-host (4 processors for server and bot together, `BMC_LTO=full`), in turns, median (lowest-highest). Other work
+ran on the machine, so compare only within the table. Version 33 has four runs, the other two eight; of nine rounds one was left out in which
+foreign programs took the processors (bmc 230, Calcite 340 chunks a second):
+
+| | Version 33 | With the changes of 30 December | Calcite |
+|---|---:|---:|---:|
+| Chunks sent per second | 342 (337-358) | 405 (392-420) | 401 (358-411) |
+| CPU per chunk sent, ms | 10.9 (10.3-11.1) | 9.45 (9.25-9.89) | 7.7 (7.6-8.8) |
+| Peak memory, MB | 554 (550-555) | 542 (539-548) | 663 (655-671) |
+
+bmc was ahead in six of the eight rounds, on average by 3%: hardly more than chance. It still needs about 20% more processor time for a
+chunk. The generator alone takes 4.5% less (seven runs side by side); the rest comes from saving new land once instead of twice, from
+fewer packets, and from a maker that works through ticks while few players are online. 50 players walking over new land, 99th percentile of
+the tick, four rounds: 40.6, 16.4, 27.0, 42.1 ms before, 20.5, 19.7, 22.1, 18.3 after. Not done: a build of version 33 with a recorded profile (PGO)
+took 2.4% less for the generator (three runs), and packing chunks at level 3 instead of 6 would save 0.1 ms a chunk for 9% more traffic.
+
 ## Memory, and 200 mobs (2026-12-24, 07:05 state)
 
 `BMC_LTO=full` builds on `test-1`, one player. RSS in MB. "Before" is the build of 01:48 the same day, "now" the

@@ -16,7 +16,10 @@ They talk only through bounded channels that carry owned values:
 - tick -> workers -> tick: jobs and results. A result for a chunk or player that is gone is dropped.
 - **Chunks are made** by one planner thread and the makers (`mcchunk/threads.blood`), one maker for each processor, or as many as
   `chunk-threads` in `server.properties` says (0, the default, leaves it to the server; two processors get one). All but two of
-  them always work. The others stand aside: they begin a job only between two ticks, unless nobody is online.
+  them always work. The others help while much land is wanted, behind all other threads, and begin a job only between two ticks, unless
+  nobody is online. With up to 8 players (`FEW_PLAYERS` in `bmc/tick.blood`) the first of the two works through ticks as well.
+- **A chunk's packet** is made ahead and made anew after many changes, but only once a second player was sent it (`ChunkCell.sent`):
+  where one player alone finds new land, the changes are sent after the packet.
   Makers sleep until there are chunks for them, about one for 16 still to make.
 - The tick asks for up to 256 chunks at once (`UNDER_WAY` in `bmc/chunks.blood`; vanilla has 4), because chunks made side by side
   share their neighbours. It takes finished ones in for at most 4 ms at a time (`CHUNK_TIME`), but always a quarter of those that

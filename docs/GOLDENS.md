@@ -88,6 +88,7 @@ since 2026-12-23. In Blood, vanilla's `Math.*` is `mcphys.jvm_*` and its `Strict
 | vehicles: boats, old and new minecarts on and off rails, blows, hoppers, getting off, saved data (our own recordings, in fixtures/mcobject) | 3,780 | mcobject | All pass |
 | frames, paintings, cushions, knots, armour stands, mannequins, and what they save (our own recordings, in fixtures/mcobject) | 3,520 | mcobject | All pass |
 | end crystals, ominous item spawners, displays, interactions and text displays; names on dropped items (our own recordings, in fixtures/mcobject) | 1,700 | mcobject | All pass |
+| light in worlds whose chunks come and go, 40 random histories through Mojang's engine (our own recording, in fixtures/mcworld) | 40 | mcworld | All pass: no block with wrong light that isn't as wrong in Mojang's |
 | lightning, pistons that push these entities, the ender dragon, the same among players nothing can harm, its fight (our own recordings, in fixtures/mcobject) | 500, 800, 440, 220, 300 | mcobject | All pass |
 | special spawners: phantoms, patrols, cats, village sieges, wandering traders | 2,100 | mcspawn | All pass |
 | what every type of damage does to an armor stand (the lines of fixtures/mcentity/harm.txt that mcentity leaves to us) | 163 | mcobject | All pass |

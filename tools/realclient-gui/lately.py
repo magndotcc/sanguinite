@@ -1,7 +1,7 @@
 """Scenes about what versions 29 to 31 changed, for scenes.py (`t` is that module): where the client's own guess and the server's word can part.
 `truth` finds ghosts: a picture of what the client believes, then everything is sent anew (a trip to the Nether), and the same picture again.
 DELAY=ms (each way) in the environment plays them over a slow line."""
-import math, os, re, time
+import math, os, random, re, time
 import battle, f3read, hands, returns, seldom, wild
 
 t = None
@@ -796,4 +796,198 @@ def mortal():
     end()
 
 
-SCENES = [both_hands, quick_turns, shoved, arms, broken_open, brew, elytra, riptide, suggestions, hover, bolts, away_with, away_loaded, heaps, cannon, mortal]
+def pushes():
+    """The five piston scenes of PUSH/scenes.mjs, for a bot to learn from: run it with TRACE=1. TRIES each."""
+    import subprocess
+    begin()
+    subprocess.run(["node", os.environ["PUSH"] + "/scenes.mjs", "pack", f"{t.RUN}/world/datapacks/c"], check=True)
+    t.con("reload", 1.5)
+    t.con("gamerule log_admin_commands false", 0.05)
+    for name in ("plain", "slime", "up", "row", "wall"):
+        backs = 0
+        for k in range(int(os.environ.get("TRIES", 5))):
+            t.con(f"function c:r/{name}/set", 1 + LAG / 250 + random.random())  # who stands still says where every 20 ticks: at any moment
+            mark = t.poll()
+            t.con(f"function c:r/{name}/go", 1.6 + LAG / 250 + k * 0.013)
+            backs += len(t.since(mark, "put"))
+            at = t.last("at")
+            print(f"        {name} {k}: from {mark} to {t.poll()}, put back {len(t.since(mark, 'put'))}, ends {at['x']:.2f} {at['y']:.2f} {at['z']:.2f}", flush=True)
+        print(f"        {name}: put back {backs}", flush=True)
+    end()
+
+
+def tries(name, before, act, moved=None, n=0, most=0, near=0.25, vehicle=False):
+    """The same movement several times over the slow line: one check for all of them, with the figures of each."""
+    backs, wrong, far, short = [], [], [], []
+    n = n or int(os.environ.get("TRIES", 5))
+    for k in range(n):
+        before(k)
+        mark = t.poll()
+        act(k)
+        time.sleep(0.5 + LAG / 250)
+        t.poll()
+        puts = t.since(mark, "vehicle", **{"from": "server"}) if vehicle else t.since(mark, "put")
+        backs.append(len(puts))
+        if len(puts) > most:
+            wrong.append([[round(f[c], 2) for c in "xyz"] for f in puts[:3]])
+        where = t.con(f"data get entity @e[type={vehicle},limit=1] Pos", 0.1) if vehicle else said("Pos")
+        p = [float(v) for v in re.findall(r"-?[\d.]+(?=d)", where)]
+        c = (t.since(mark, "vehicle", **{"from": "client"}) if vehicle else t.since(mark, "at"))[-1:] or [t.last("at")]
+        far.append(round(math.dist(p, [c[0][q] for q in "xyz"]), 2) if len(p) == 3 and c[0] else 99)
+        if moved:
+            short.append(round(moved(mark), 2))
+    print(f"        {name}: put back {backs}, apart {far}, moved {short}", flush=True)
+    t.check(f"{name}, {LAG} ms: not pulled back", not wrong, f"{len(wrong)} of {n}: {wrong[:3]}")
+    if near:
+        t.check(f"{name}, {LAG} ms: both have the player at the same place", max(far) < near, far)
+    if moved:
+        t.check(f"{name}, {LAG} ms: it moves the player", min(short) > 0, short)
+
+
+def way(mark, axes="xyz", kind="at"):
+    """How far the player got from where they were, at most."""
+    a = t.since(mark, kind)
+    return max([math.dist([a[0][c] for c in axes], [f[c] for c in axes]) for f in a]) if a else 0
+
+
+def floor(block="obsidian", length=20):
+    t.con(f"fill 0 151 0 20 165 {length} air", 0.05)
+    t.con(f"fill 0 150 0 20 150 {length} {block}", 0.05)
+
+
+def lag_thrown():
+    """Knockback, explosions and wind charges over a slow line."""
+    begin()
+    floor()
+    t.con("gamerule fall_damage false", 0.05)
+    t.con(f"effect give {t.N} resistance infinite 3 true", 0.05)
+    t.con(f"effect give {t.N} regeneration infinite 4 true", 0.05)
+    t.con("summon husk 10.5 151 6.5 {NoAI:1b,Silent:1b,PersistenceRequired:1b}", 0.3)
+
+    hits = []
+
+    def struck(k):
+        mark = t.poll()
+        t.con(f"damage {t.N} 1 minecraft:mob_attack by @e[type=husk,limit=1]", 0.9)
+        hits.append(len(t.since(mark, "hurt", id=t.me(), by="mob_attack")))
+
+    tries("struck, standing", lambda k: t.tp(10.5, 151, 8.5, 180, 0, settle=1 + random.random() / 2), struck, way)
+
+    def walking(k):
+        t.play("down w")
+        struck(k)
+        t.play("up w; wait 0.2")
+
+    tries("struck, walking against it", lambda k: t.tp(10.5, 151, 12.5, 180, 0, settle=1), walking, way)
+    t.con("fill 5 151 10 15 153 10 stone", 0.05)
+    tries("struck, a wall behind", lambda k: t.tp(10.5, 151, 9.6, 180, 0, settle=1), struck)
+    t.con("fill 5 151 10 15 153 10 air", 0.05)
+    t.con("kill @e[type=husk]", 0.05)
+    t.check(f"struck, {LAG} ms: every blow landed", hits and min(hits) > 0, hits)
+
+    def boom(k):
+        t.con("summon tnt 10.5 151 7.5 {fuse:1}", 1.6)
+
+    tries("thrown by TNT", lambda k: t.tp(10.5 + 0.2 * k, 151, 10.5, 180, 0, settle=1 + random.random() / 2), boom, way)
+    t.con("fill 5 151 13 15 155 13 stone", 0.05)
+    tries("thrown by TNT against a wall", lambda k: t.tp(10.5, 151, 11.5, 180, 0, settle=1), boom)
+    t.con("fill 5 151 13 15 155 13 air", 0.05)
+
+    def wind(k):
+        main("wind_charge", 4)
+        t.play(("tap space; wait 0.1; " if k % 2 else "") + "click right; wait 2.2")
+
+    tries("wind charge at the feet", lambda k: t.tp(10.5, 151, 10.5, 0, 90, settle=1), wind, lambda m: way(m, "y"))
+    t.con("fill 5 151 13 15 155 13 stone", 0.05)
+    tries("wind charge at a wall", lambda k: t.tp(10.5, 151, 11.7, 0, 30, settle=1), lambda k: (main("wind_charge", 4), t.play("click right; wait 1.5")), way)
+    t.con(f"effect clear {t.N}", 0.05)
+    floor("grass_block")
+    end()
+
+
+def lag_ridden():
+    """Boats and a horse over a slow line."""
+    begin()
+    t.con(f"tp {t.N} 10.5 151 40.5", 1.5)
+    floor("stone", 80)
+    t.con("fill 1 150 1 19 150 40 water", 0.05)
+    t.con("fill 0 149 0 20 149 80 stone", 0.05)
+    kill = lambda kind: t.con(f"kill @e[type={kind}]", 0.1)
+
+    def mounted(kind, nbt, x, y, z):
+        def go(k):
+            t.con(f"ride {t.N} dismount", 0.1)
+            kill(kind)
+            t.tp(x, y + 1, z, 0, 0, settle=0.4)
+            t.con(f"summon {kind} {x} {y} {z} {nbt}".strip(), 0.3)
+            t.con(f"ride {t.N} mount @e[type={kind},limit=1]", 1.0)
+        return go
+
+    far = lambda m: way(m, "xz", "vehicle") - 2
+    keys = lambda text: lambda k: t.play(text)
+    tries("a boat on water", mounted("oak_boat", "", 10.5, 150.6, 4.5), keys("down w; wait 2; down a; wait 0.7; up a; wait 0.7; up w; wait 0.5"), far, near=0.7, vehicle="oak_boat")
+    tries("a boat against the shore", mounted("oak_boat", "", 4.5, 150.6, 34.5), keys("down w; wait 2.5; up w; wait 0.4"), far, n=3, near=0.7, vehicle="oak_boat")
+    t.con("fill 1 150 1 19 150 78 blue_ice", 0.05)
+    tries("a boat on blue ice", mounted("oak_boat", "", 10.5, 151, 4.5), keys("down w; wait 1.8; up w; down s; wait 0.8; up s; wait 0.4"), far, near=0.9, vehicle="oak_boat")
+    t.con(f"ride {t.N} dismount", 0.1)
+    kill("oak_boat")  # or the step would be built into it
+    t.con("fill 0 150 0 20 150 80 grass_block", 0.05)
+    t.con("fill 0 151 30 20 151 80 stone", 0.05)  # a step up
+    saddled = "{Tame:1b,attributes:[{id:\"minecraft:movement_speed\",base:0.25d},{id:\"minecraft:jump_strength\",base:0.8d}]," + seldom.SADDLE + "}"
+    tries("a horse, up a step", mounted("horse", saddled, 10.5, 151, 18.5), keys("down w; wait 2.2; up w; wait 0.5"), far, near=0.7, vehicle="horse")
+    tries("a horse that jumps", mounted("horse", saddled, 10.5, 151, 4.5), keys("down w; wait 0.6; down space; wait 0.6; up space; wait 1.2; up w; wait 0.6"), lambda m: way(m, "y", "vehicle") - 1, near=0.7, vehicle="horse")
+    t.con(f"ride {t.N} dismount", 0.1)
+    kill("horse")
+    t.con(f"tp {t.N} 10.5 152 10.5", 1)
+    floor("air", 80)
+    t.con("fill 0 149 0 20 149 80 air", 0.05)
+    floor("grass_block")
+    end()
+
+
+def lag_flown():
+    """Starting to glide, ender pearls and bubble columns over a slow line."""
+    begin()
+    t.con("gamerule fall_damage false", 0.05)
+    t.con(f"effect give {t.N} resistance infinite 4 true", 0.05)
+    t.con("fill 0 150 0 20 150 80 grass_block", 0.05)
+    t.con(f"item replace entity {t.N} armor.chest with elytra", 0.2)
+    glided = []
+
+    def glide(text):
+        def go(k):
+            t.play(text)
+            glided.append("1b" in said("FallFlying"))
+        return go
+
+    tries("gliding, begun while falling", lambda k: t.tp(10.5, 230, 10.5, 0, 5, settle=0.3 + 0.07 * k), glide("tap space; wait 1.2"), lambda m: way(m, "xz") - 4, near=0)
+    t.con("fill 9 180 0 12 180 12 stone", 0.1)
+    tries("gliding, begun with a jump off an edge", lambda k: t.tp(10.5, 181, 6.5, 0, 0, settle=0.8), glide("down ctrl; down w; wait 1; tap space; wait 0.4; tap space; wait 1.2; up w; up ctrl"), lambda m: way(m, "xz") - 8, near=0)
+    t.check(f"gliding, {LAG} ms: the server has it gliding every time", all(glided), glided)
+    t.con("fill 9 180 0 12 180 12 air", 0.1)
+    t.con(f"item replace entity {t.N} armor.chest with air", 0.1)
+
+    def pearl(text):
+        def go(k):
+            main("ender_pearl", 4)
+            t.play(text)
+        return go
+
+    tries("an ender pearl, standing", lambda k: t.tp(10.5, 151, 4.5, 0, 10, settle=0.8), pearl("click right; wait 2.2"), lambda m: way(m, "xz") - 5, most=1)
+    tries("an ender pearl, walking on", lambda k: t.tp(10.5, 151, 4.5, 0, 20, settle=0.8), pearl("down w; wait 0.4; click right; wait 1.8; up w; wait 0.4"), lambda m: way(m, "xz") - 5, most=1)
+    t.con("fill 4 151 24 16 160 24 stone", 0.05)
+    tries("an ender pearl at a wall", lambda k: t.tp(10.5, 151, 14.5, 0, -10, settle=0.8), pearl("click right; wait 1.8"), lambda m: way(m, "xz") - 5, most=1)
+    t.con("fill 4 151 24 16 160 24 air", 0.05)
+    for name, block, at, moved in (("rising", "soul_sand", 151, lambda m: way(m, "y") - 6), ("sinking", "magma_block", 160, lambda m: way(m, "y") - 6)):
+        t.con("fill 9 150 9 12 162 12 glass", 0.05)
+        t.con("fill 10 151 10 11 162 11 water", 0.05)
+        t.con(f"fill 10 150 10 11 150 11 {block}", 1.5)
+        tries(f"a bubble column, {name}", lambda k: t.tp(11, at, 11, 0, 0, settle=0.02), lambda k: time.sleep(3), moved, near=0 if name == "rising" else 0.25)
+        t.con("fill 9 151 9 12 162 12 air", 0.05)
+    t.con(f"effect clear {t.N}", 0.05)
+    t.con("fill 0 150 0 20 150 80 air", 0.05)
+    t.con("fill 0 150 0 20 150 20 grass_block", 0.05)
+    end()
+
+
+SCENES = [pushes, lag_thrown, lag_ridden, lag_flown, both_hands, quick_turns, shoved, arms, broken_open, brew, elytra, riptide, suggestions, hover, bolts, away_with, away_loaded, heaps, cannon, mortal]

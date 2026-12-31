@@ -12,7 +12,7 @@ New rows go into the table of who would notice; take a row out when its repair i
 | partial | Opening a large world of 1.12.2 for the first time: the goal of 2 s for the first land is reached where the land stays as it is, and not where it falls apart. 625 dense chunks, client with view distance 4, version 28 against the build with the repairs, three rounds by turns (home-host, 28 Dec): with blocks that keep standing the first land came after 4.5 to 4.8 s, now 1.8 to 2.0 s; all 83 or so chunks after 6.1 to 6.5 s, now 3.0 to 3.2 s; at most 179 to 183 MB, now 183 to 187 MB. With random blocks (doors, tall plants, banners without anything under them) the first land came after 9.8 to 10.6 s, now 3.2 to 3.6 s, and then each tick takes up to 5 to 9 s, with seven chunks sent after each: 43 chunks had dropped 96,446 items, which also take the memory (718 MB then, 2,075 MB after 45 s and 80 chunks). That is no fault of the upgrade: of 3 by 3 such chunks Mojang's own server drops the same kinds in the same numbers (4,084 and 4,104 items, ours 4,053 and 4,088, half a minute after the last land). Its first land came after 38 to 41 s. Real worlds hardly look like that; ticks with some 100,000 items are the gap that is left. Measured with `~/.cache/bmc-ws/w29/upgrades/live/more.mjs` (`CALM=all` for the first world) | what items cost each tick, `bmc` and `mcentity` | nobody |
 | partial | In candidate 23 only: killed by an arrow, shulker bullet or splash potion that nobody alive fired (a dispenser's, or its shooter is gone), the death message shows its raw template, such as `%1$s was shot by %2$s`. 16 causes tried live on 25 Dec, the others read right | repaired after it, see "Merged after candidate 23" | players' life agent |
 | deliberate | Block entities' numbers and scheduled ticks in the files are those of the last save of all. Vanilla also saves a chunk by itself at most every 10 s, and counting down marks no chunk, so after a crash its file may hold older ones (hopper cooldowns, cooking times, a moving block's progress) | `saveChunksEagerly`; seen side by side on 29 Dec, and on 30 Dec in every one of 10 to 24 copies of the same scene: pistons 0 against 0.5, a plate t11 against t20, a button t8 against t27, bubble columns, chests | mcsave |
-| partial | When the only player leaves a crowd of 10,000 entities, the server is silent for 144 to 151 ms, Mojang's for 44 to 87 once it is warm (29 Dec, three rounds by turns; before the repair 3.5 s). Each one that leaves is copied when it is taken out, copied back to be written and copied again. A version without the last two copies passed the packages' tests, but in five runs the whole server's tests did not finish within 40 to 90 minutes, for a reason not found | `EntityStore.put` and `take_known` in `bmc/entity_moves.blood`, `Game.save_absent` in `bmc/entity_saving.blood` | crowds |
+| partial | When the only player leaves a crowd of 10,000 entities, the server is silent for 67 to 101 ms (median 71), Mojang's for 29 to 66 (47); version 35 for 116 to 147 (132) (31 Dec, four rounds by turns). Beyond the first 1,000 who left, chunks nobody went to or from since their last save are now saved in the next ticks, so a crowd of 10,000 takes about ten; a crash within that half second finds them as they were last saved. What is left in the one tick: taking all of them out of the world with a copy of each, and saving the first 1,000 | `EntityStore.take_known` in `bmc/entity_moves.blood`, `EntityStore.can_wait` in `bmc/entity_saving.blood` | nobody |
 
 ### What only the owner or an operator of a server could notice
 
@@ -96,7 +96,33 @@ There, but unproven: nothing.
 
 ## Memory: what is left to save
 
-Goals: 30 MB with nobody online, 120 MB with one player. Reached on 24 Dec (`BMC_LTO=full`): 53 idle; with one player 121 on known terrain and 153 on new terrain, a minute after the last chunk. Numbers in `BENCHMARKS.md`, "One player, normal difficulty" and "Memory again". Sizes below come from heap records of the 13:13 and 14:05 states, by who allocated; they are estimates, and some overlap.
+Goals: 30 MB with nobody online, 120 MB with one player. Measured 31 Dec: PSS in MB of the whole server, normal terrain with structures, view 10, on home-host, `BMC_LTO=full` builds from bench-host by turns, median and range of 3 runs. "Now" is version 35 with the four changes below.
+
+| 31 Dec | Version 35 | Now |
+|---|---|---|
+| Nobody online, 10 s after the start | 54.9 (54.4-55.2) | 54.4 (54.3-55.8) |
+| 60 s | 54.5 (54.2-55.1) | 54.1 (53.5-55.7) |
+| 75 s, paused since 60 s | 54.0 (53.8-54.7) | 50.4 (49.9-52.4) |
+| One player, 60 s after the last chunk on new land | 161.4 (161.0-161.4) | 159.6 (158.4-161.3) |
+| 60 s after they left | 88.6 (86.0-89.0) | 86.4 (82.1-87.5) |
+| 75 s after they left, paused | 90.8 (90.5-92.2) | 84.6 (84.2-85.5) |
+
+What changed: free memory and code go back once more 2 s after the pause began (`PAUSED_FOR`); the two worker threads let go of the room for compressing and reading after 5 s without a job, the net thread when its last connection closes; the planner's queue has 4,096 places, not 16,384. New land by turns, 6 runs each on a busy machine: 8.59 ms of processor time per chunk (8.09-8.86), before 8.72 (8.27-9.26).
+
+GitHub's program of version 35 keeps more code in memory than these builds: 59 to 61 MB idle and 88 to 92 after a visit (5 runs each), 10 of the 59 being code.
+
+**Where it is.** Idle, about 36 MB of the heaps are in use, in hundreds of tables; nearly nothing there is free but not given back. After a visit (heap records of a build of 30 Dec):
+
+| What stays after a visit | MB | State |
+|---|---|---|
+| Heap pages that are only partly free | about 18 | scattered between blocks in use. Cutting down the free ends of both heaps gave 0.4 in two runs |
+| Slabs of Blood's store of small blocks | 5 to 6 | a thread gives them back only when its task ends, and a program can't ask for it. With `BLOOD_RT_NOCACHE=1` 81 MB stay in place of 88 to 92 (one run). It would take makers whose task ends when they rest: another thread, and changes to how they are woken |
+| Structures' starts the planner remembers | about 2 | left: land made later depends on them |
+| `mcentity.Entities`' lists | 0.9 | left: entities are known by their place in them |
+
+Exact second copies at idle, 5.4 MB in all: the data set for the block entities and the disk threads 1.5, `mcblock.Blocks` for the makers 1.0, tables by block state in each level 0.7, vanilla's English for the net thread's log lines 0.5, odd shapes 0.2, the sine table 0.3.
+
+The sizes in the next table are older: they come from heap records of 24 Dec (13:13 and 14:05 states), by who allocated; they are estimates, and some overlap.
 
 | What | MB | Risk | How |
 |---|---|---|---|
@@ -125,7 +151,7 @@ Of the 367 about 75 MB grew with the way flown: half-made chunks, which stayed u
 
 With room for only 1,024 and 4 for each wanted while busy, filling a view took about 11 % more processor time. **Left:** the working room of the makers, most of what a short flight or a wide view needs. Fewer chunks with a number for each block at once (`Limits.raw` 128 in place of 256) saved about 30 MB at the peak, but the flight's median fell from 1,414 to 991 chunks a second (6 runs each, noisy), so it was left out. For the whole server before and after: `~/.cache/bmc-ws/w29/flight/tool/compare.sh OLD NEW`.
 
-These add up to less than the 24 MB that idle is above its goal, so 30 MB also needs less of the program's code in memory.
+These add up to less than the 20 MB that idle is above its goal, so 30 MB is out of reach with them alone.
 
 Idle on 24 Dec, a build from just before the 16:26 merge (no LTO, test-2), 58 MB: heaps 36 (4 of them empty pages, 0.7 cached by threads), own mappings 4, code 11 to 13, thread stacks 1.6, libraries 1.8. The threads' arenas no longer matter: there are two for all of them. Of the code a quiet server uses 0.5 MB in 3 seconds. Tried on 24 Dec: linking the 366 functions that run while nobody plays next to each other (LTO, test-1, three rounds) saved about 0.7 MB in two rounds and 5 in one that did not come again, so it was left out; the trial is in `~/.cache/bmc-ws/size/tw/order`.
 

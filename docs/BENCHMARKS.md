@@ -371,6 +371,28 @@ All scenes, **one run each, a first look only**: processor time of the main thre
 
 Again: `BIN=PROGRAM pkg/bmc/testing/crowds_all.sh TAG ours mojang`; `AWAY=1 pkg/bmc/testing/crowds.sh ours OUT.json '^kinds-10000-spread'` for leaving; `BED=ordinary.mjs BIN=PROGRAM pkg/bmc/testing/crowds.sh ours NAME OUT.jsonl` for the ordinary world.
 
+## Version 35 against Calcite, and the repairs after it (31 December 2026)
+
+By hand, on the PC of the section above (8 threads of an i7-9700, processor kept awake; server on 4 threads, bots on the other 4). Flat world, view distance 10, 12 s per load, five rounds by turns; median (lowest to highest).
+Before is version 35's source, after is that with the two repairs below, both built the same way with full link-time optimisation. Other work ran on the PC in some rounds, which the highest figures show.
+
+| | before | after | Calcite |
+|---|---:|---:|---:|
+| 1 bot walking: memory (PSS), MB | 139 (137-143) | 108 (107-110) | 109 (98-111) |
+| 1 bot walking: tick, 99th percentile, ms | 3.6 (3.4-4.1) | 4.1 (3.3-172) | 2.7 (2.3-26) |
+| 1 bot walking: CPU per tick, ms | 0.96 (0.91-1.00) | 1.12 (0.91-1.62) | 0.83 (0.71-1.87) |
+| 50 bots apart: memory (PSS), MB | 143 (139-149) | 137 (133-144) | 131 (118-134) |
+| 50 bots apart: tick, 99th percentile, ms | 5.0 (3.3-13.8) | 4.7 (4.0-34) | 3.6 (3.1-108) |
+| 50 bots in a crowd: tick, 99th percentile, ms | 1.7 (1.6-3.3) | 2.9 (1.5-26) | 2.2 (1.7-20) |
+| 200 bots apart: CPU per tick, ms | 10.3 (9.2-11.1) | 10.5 (9.7-16.8) | 18.9 (15.9-25.0) |
+| 200 bots in a crowd: CPU per tick, ms | 10.4 (9.2-15.3) | 10.6 (9.3-19.3) | 21.6 (16.9-26.8) |
+| 200 bots join at once: until the last has every chunk, ms | 1,627 (1,444-1,840) | 1,596 (1,515-1,622) | 1,531 (1,482-2,430) |
+
+- **Memory:** making the first chunks takes some 60 MB for a second. It was only given back once no chunk had come for eight seconds, which never happens while somebody walks. Now it is given back soon after the burst.
+- **Ticket levels:** one step of a player into the next chunk costs 2.0 ms instead of 3.3 near the origin and 2.1 instead of 4.0 far out, when repeated in a loop. On the server, where it comes once in 74 ticks and finds nothing in the processor's
+  caches, little of that is left: the 99th percentile of the tick's thread was 3.4 before and 3.2 after, with overlapping ranges. Here Calcite is still ahead.
+- **A crowd that is left:** the longest silence when the only player leaves 10,000 item entities, four rounds by turns: before 132 ms (116 to 147), after 71 (67 to 101), Mojang's 47 (29 to 66). When they come back: 86, 68 and 139 ms.
+
 ## What the numbers say (2026-12-25)
 
 By hand, from the tables above. Where bmc is behind, worst first:

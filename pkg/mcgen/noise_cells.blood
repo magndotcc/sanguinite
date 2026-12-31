@@ -1,0 +1,292 @@
+// A chunk's noise blocks by cells: what is plainly rock or plainly hollow is laid without working out a density.
+// What a cell may be follows Calcite's (MIT) worldgen/terrain.calx, `fill_noise_impl`.
+namespace mcgen
+
+/// What is known of a cell: nothing, so that its densities have a place among those worked out, rock all through,
+/// air all through, or hollow with fluids that don't need its densities.
+const CELL_ASKED: u8 = 0
+const CELL_ROCK: u8 = 1
+const CELL_AIR: u8 = 2
+const CELL_HOLLOW: u8 = 3
+
+/// What holes hold at each height of a cell, and a bit for each height at which it depends on the block.
+@derive(Copy)
+struct CellFluids {
+    kinds: [u16; 8]
+    doubt: u8
+}
+
+/// A worker's own for a chunk's cells.
+struct CellWork {
+    kinds: Vec<u8>
+    fluids: Vec<CellFluids>
+    /// The cells whose densities are worked out, and by cell their places in it.
+    asked: Vec<u32>
+    places: Vec<u32>
+}
+
+fn CellWork.new() -> CellWork { CellWork { kinds: [], fluids: [], asked: [], places: [] } }
+
+/// Whether a volume is where a world can be. Farther out positions wrap around when they're packed, as vanilla's do,
+/// and distances say nothing about what is near.
+fn within_worlds(v: Volume) -> bool { v.min_x > -30_000_100 && v.min_x < 30_000_100 && v.min_z > -30_000_100 && v.min_z < 30_000_100 }
+
+/// The noise blocks of the chunk `v`, whose blocks above `open` are air unless they're rock. False, and nothing
+/// done that matters, if it can't be done by cells.
+@overflow(wrap)
+fn WorldGen.sample_cells(g: WorldGen, mut w: GenWorker, v: Volume, open: i32) -> bool fails { Thrown } {
+    if !g.celled || !within_worlds(v) || w.cx.plain || w.cx.blend.is_some() || v.size_x != 16 || v.size_z != 16 { return false }
+    let .Some(hull) = g.hull else { return false }
+    let .Some(whole) = cells_of(v) else { return false }
+    // Near a structure the ground may rise, and there more than the hull's sign matters.
+    let bent = if w.cx.beard.is_empty() { open } else { std.num.min(std.num.max(open, w.cx.beard.max[1]), v.min_y + v.size_y - 1) }
+    let .Some(rock) = g.program.hull_top(mut w.cx, hull, v, bent)? else { return false }
+    let b = whole
+    let need = (if rock > bent { rock } else { bent }) - v.min_y + 1
+    b.rows = std.num.min(std.num.max((need + 7) >> 3, 1).to_u64(), whole.rows)
+    let n = b.len()
+    let lo = w.cx.take_len(n)
+    let hi = w.cx.take_len(n)
+    let every = w.cx.take_mask(n)
+    std.slice.fill(mut every, true)
+    let fine = g.program.cell_bounds(mut w.cx, g.final_density, b, every, mut lo, mut hi)?
+    w.cx.give_mask(move every)
+    if fine {
+        g.sort_cells(mut w, b, lo, hi)?
+        let asked = std.mem.take(mut w.cells.asked)
+        let density = w.cx.take_len(asked.len() * CELL_SIZE)
+        g.program.cell_values(mut w.cx, g.final_density, b, asked, mut density)?
+        w.cells.asked = asked
+        g.lay_cells(mut w, v, b, density)?
+        w.cx.give(move density)
+    }
+    w.cx.give(move hi)
+    w.cx.give(move lo)
+    // The hull's corners are only good for this.
+    for c in mut w.cx.corners { c.filled = false }
+    fine
+}
+
+/// Says of each cell what its bounds and the aquifers about it tell.
+@overflow(wrap)
+fn WorldGen.sort_cells(g: WorldGen, mut w: GenWorker, b: CellBox, lo: [f32], hi: [f32]) fails { Thrown } {
+    let n = b.len()
+    if w.cells.kinds.len() != n {
+        w.cells.kinds = Vec.filled(n, CELL_ASKED)
+        w.cells.fluids = Vec.filled(n, CellFluids { kinds: [0; 8], doubt: 0 })
+        w.cells.places = Vec.filled(n, 0u32)
+    }
+    w.cells.asked.clear()
+    for i in 0..n {
+        if lo[i] > 0.0 {
+            w.cells.kinds[i] = CELL_ROCK
+            continue
+        }
+        let f = g.cell_fluids(mut w, b.min_x + (i / b.rows / b.nz << 2).to_i32(), b.min_y + (i % b.rows << 3).to_i32(), b.min_z + (i / b.rows % b.nz << 2).to_i32())?
+        w.cells.fluids[i] = f
+        if f.doubt != 0 || !(hi[i] <= 0.0) {
+            w.cells.kinds[i] = CELL_ASKED
+            w.cells.places[i] = w.cells.asked.len().to_u32()
+            w.cells.asked.push(i.to_u32())
+            continue
+        }
+        let any: u16 = 0
+        for k in f.kinds { any |= k }
+        w.cells.kinds[i] = if any == 0 { CELL_AIR } else { CELL_HOLLOW }
+    }
+}
+
+/// What `substance` makes of the holes in a cell, its lowest block given, as far as it's the same for all of a height.
+@overflow(wrap)
+fn WorldGen.cell_fluids(g: WorldGen, mut w: GenWorker, x: i32, y: i32, z: i32) -> CellFluids fails { Thrown } {
+    let made = CellFluids { kinds: [0; 8], doubt: 0 }
+    let first: i32 = 8
+    let last: i32 = -1
+    for k in 0i32..8 {
+        let at = y + k
+        let global = g.global_fluid(at).at(at)
+        if g.aquifers.is_none() || at > w.aquifers.skip_above {
+            made.kinds[k.to_u64()] = global
+        } else if g.blocks.lava.has(global) {
+            made.kinds[k.to_u64()] = g.blocks.lava.default
+        } else if at <= g.lava_below {
+            // Water over the lava flows.
+            made.doubt |= 1u8 << k.to_u8()
+        } else {
+            if k < first { first = k }
+            last = k
+        }
+    }
+    if first > last { return made }
+    let .Some(s) = g.aquifers else { return made }
+    match g.box_fluid(s, mut w, x, y + first, y + last, z)? {
+        .One(still) => for k in first..last + 1 { made.kinds[k.to_u64()] = still.at(y + k) }
+        // So far above the highest there's no pressure to speak of between any two: it's -4.4 and less.
+        .Below(level) => for k in first..last + 1 { if y + k < level + 5 { made.doubt |= 1u8 << k.to_u8() } }
+    }
+    made
+}
+
+/// What may fill the holes of a box: one fluid, whose blocks don't flow, or several, none of them higher than a level.
+@derive(Copy)
+enum BoxFluid {
+    One { still: FluidStatus }
+    Below { level: i32 }
+}
+
+/// How much farther than the nearest a cell's centre must be, both squared, for it not to matter: flowing looks 44 far.
+const TOO_FAR: i32 = 70
+
+/// The fluid in a box of 4 x 4 columns between two heights at most 7 apart, all above the lava and none above `skip_above`.
+// Ported from Calcite (MIT) worldgen/terrain.calx, `box_voronoi_pruned`.
+@overflow(wrap)
+fn WorldGen.box_fluid(g: WorldGen, s: AquiferSamplers, mut w: GenWorker, x: i32, low: i32, high: i32, z: i32) -> BoxFluid fails { Thrown } {
+    let x0 = (x - 5) >> 4
+    let x1 = (x + 3 - 5) >> 4
+    let y0 = floor_div(low + 1, 12)
+    let y1 = floor_div(high + 1, 12)
+    let z0 = (z - 5) >> 4
+    let z1 = (z + 3 - 5) >> 4
+    let at: [i32; 36] = [0; 36]
+    let nearest: [i32; 36] = [0; 36]
+    let n: u64 = 0
+    // No block is farther than this from the nearest centre about it.
+    let within = i32.MAX
+    for cx in x0..x1 + 2 {
+        for cy in y0 - 1..y1 + 2 {
+            for cz in z0..z1 + 2 {
+                let index = ((cy - w.aquifers.min_y) * w.aquifers.size_z + (cz - w.aquifers.min_z)) * w.aquifers.size_x + (cx - w.aquifers.min_x)
+                let location = w.aquifers.locations[index.to_u64()]
+                if location == NO_LOCATION {
+                    location = cell_center(g.aquifer_random, cx, cy, cz)
+                    w.aquifers.locations[index.to_u64()] = location
+                }
+                let px = unpack_x(location)
+                let py = unpack_y(location)
+                let pz = unpack_z(location)
+                let dx = outside(px, x, x + 3)
+                let dy = outside(py, low, high)
+                let dz = outside(pz, z, z + 3)
+                at[n] = index
+                nearest[n] = dx * dx + dy * dy + dz * dz
+                n += 1
+                // Only what every block of the box looks at bounds them all.
+                if cx < x1 || cx > x0 + 1 || cy < y1 - 1 || cy > y0 + 1 || cz < z1 || cz > z0 + 1 { continue }
+                let fx = at_least((px - x).abs(), (px - x - 3).abs())
+                let fy = at_least((py - low).abs(), (py - high).abs())
+                let fz = at_least((pz - z).abs(), (pz - z - 3).abs())
+                within = least(within, fx * fx + fy * fy + fz * fz)
+            }
+        }
+    }
+    let one = true
+    let still = FluidStatus { level: WAY_BELOW_MIN_Y, kind: 0 }
+    let highest = i32.MIN
+    let any = false
+    for i in 0..n {
+        if within != i32.MAX && nearest[i] >= within + TOO_FAR { continue }
+        let f = g.cell_fluid(s, mut w, at[i])?
+        if f.level > highest { highest = f.level }
+        if !any { still = f } else if f != still { one = false }
+        any = true
+    }
+    if one { .One(still) } else { .Below(highest) }
+}
+
+/// Lays the noise's columns from the cells: `density` holds those that were asked for.
+@overflow(wrap)
+fn WorldGen.lay_cells(g: WorldGen, mut w: GenWorker, v: Volume, b: CellBox, density: [f32]) fails { Thrown } {
+    let height = v.size_y.to_u64()
+    let sampled = b.rows * CELL_Y
+    std.slice.fill(mut w.flows, false)
+    for cell in 0..b.len() {
+        let ix = cell / b.rows / b.nz * CELL_XZ
+        let iz = cell / b.rows % b.nz * CELL_XZ
+        let row = cell % b.rows * CELL_Y
+        let kind = w.cells.kinds[cell]
+        let f: CellFluids = w.cells.fluids[cell]
+        let from = if kind == CELL_ASKED { w.cells.places[cell].to_u64() * CELL_SIZE } else { 0 }
+        for column in 0..CELL_XZ * CELL_XZ {
+            let at = ((ix + column / CELL_XZ) * 16 + iz + column % CELL_XZ) * height + row
+            if kind != CELL_ASKED {
+                lay_eight(mut w.noise[at..at + CELL_Y], if kind == CELL_ROCK { [NO_BLOCK; 8] } else { f.kinds })
+                continue
+            }
+            let values = density[from + column * CELL_Y..from + column * CELL_Y + CELL_Y]
+            sort_eight(mut w.noise[at..at + CELL_Y], values, f.kinds)
+            if f.doubt == 0 { continue }
+            for k in 0..CELL_Y {
+                if (f.doubt >> k.to_u8()) & 1 == 0 || values[k] > 0.0 { continue }
+                let block = g.substance(mut w, v.min_x + (ix + column / CELL_XZ).to_i32(), v.min_y + (row + k).to_i32(), v.min_z + (iz + column % CELL_XZ).to_i32(), values[k].to_f64())?
+                w.noise[at + k] = block
+                w.flows[at + k] = block != 0 && w.aquifers.flows
+            }
+        }
+    }
+    w.tops.clear()
+    for ix in 0..16u64 {
+        for iz in 0..16u64 {
+            let at = (ix * 16 + iz) * height
+            if sampled < height { std.slice.fill(mut w.noise[at + sampled..at + height], 0u16) }
+            let first = (ix / CELL_XZ * b.nz + iz / CELL_XZ) * b.rows
+            let rows = b.rows
+            while rows > 0 && w.cells.kinds[first + rows - 1] == CELL_AIR { rows -= 1 }
+            let top = rows * CELL_Y
+            while top > 0 && w.noise[at + top - 1] == 0 { top -= 1 }
+            w.tops.push(top.to_i32() - 1)
+        }
+    }
+}
+
+@inline(always)
+fn lay_eight(mut out: [u16], all: [u16; 8]) { for i in 0..8 { out[i] = all[i] } }
+
+/// Rock where a density is above 0, and elsewhere what its height holds.
+@inline(always)
+fn sort_eight(mut out: [u16], density: [f32], hole: [u16; 8]) { for i in 0..8 { out[i] = if density[i] > 0.0 { NO_BLOCK } else { hole[i] } } }
+
+/// `sample_part` for a density of which only what is above 0 matters: -1 wherever a cell has none.
+@overflow(wrap)
+fn WorldGen.sample_part_cells(g: WorldGen, mut w: GenWorker, i: u64, part: Volume) -> bool fails { Thrown } {
+    let d = g.rules.densities[i]
+    if !d.celled || !within_worlds(part) || !d.sign_only || w.cx.plain || w.cx.blend.is_some() { return false }
+    let around = part
+    around.min_y = part.min_y & -8
+    around.size_y = ((part.min_y + part.size_y + 7) & -8) - around.min_y
+    let .Some(b) = cells_of(around) else { return false }
+    let n = b.len()
+    let lo = w.cx.take_len(n)
+    let hi = w.cx.take_len(n)
+    let every = w.cx.take_mask(n)
+    std.slice.fill(mut every, true)
+    let fine = g.program.cell_bounds(mut w.cx, d.sampler, b, every, mut lo, mut hi)?
+    w.cx.give_mask(move every)
+    if fine {
+        let asked: Vec<u32> = std.mem.take(mut w.cells.asked)
+        asked.clear()
+        for k in 0..n { if !(hi[k] <= 0.0) { asked.push(k.to_u32()) } }
+        let values = w.cx.take_len(asked.len() * CELL_SIZE)
+        g.program.cell_values(mut w.cx, d.sampler, b, asked, mut values)?
+        let buffer = w.cx.take(part)
+        std.slice.fill(mut buffer, -1.0f32)
+        let tall = part.size_y
+        for k in 0..asked.len() {
+            let cell = asked[k].to_u64()
+            let up = around.min_y + (cell % b.rows * CELL_Y).to_i32() - part.min_y
+            let low = if up < 0 { -up } else { 0 }
+            let high = least(8, tall - up)
+            let x = cell / b.rows / b.nz * CELL_XZ
+            let z = cell / b.rows % b.nz * CELL_XZ
+            for column in 0..CELL_XZ * CELL_XZ {
+                let to = ((x + column / CELL_XZ) * part.size_z.to_u64() + z + column % CELL_XZ) * tall.to_u64()
+                for y in low..high { buffer[to + (up + y).to_u64()] = values[k * CELL_SIZE + column * CELL_Y + y.to_u64()] }
+            }
+        }
+        w.cx.give(move values)
+        w.cells.asked = asked
+        w.rule.sampled[i] = buffer
+    }
+    w.cx.give(move hi)
+    w.cx.give(move lo)
+    fine
+}

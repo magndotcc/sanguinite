@@ -102,6 +102,10 @@ fn WorldGen.build_chunk(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volum
     over.step_z = 1
     g.start_rules(mut w, over)?
     g.start_columns(mut w, v.size_y.to_u64())
+    w.work.find_waves(c)
+    // A chunk that had blocks keeps those that aren't written.
+    w.work.turned = !w.cx.plain && !c.upgrading && v.min_y == c.min_y && v.size_y == c.height && v.size_x == 16 && v.size_z == 16
+    if w.work.turned && w.work.laid.len() != c.blocks.len() { w.work.laid = Vec.filled(c.blocks.len(), 0u16) }
     for x in 0..v.size_x {
         for z in 0..v.size_z {
             let column = x * v.size_z + z
@@ -117,6 +121,57 @@ fn WorldGen.build_chunk(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volum
             if biome == g.special.frozen_ocean || biome == g.special.deep_frozen_ocean { g.extend_frozen_ocean(mut w, mut c, biome, x, z, height, carved)? }
         }
     }
+    if w.work.turned { lay_turned(mut c.blocks, w.work.laid) }
+}
+
+/// Puts blocks kept by column where a chunk has them, sixteen heights of sixteen columns at a time.
+fn lay_turned(mut blocks: [u16], laid: [u16]) {
+    let height = laid.len() / 256
+    for z in 0..16u64 {
+        let from: u64 = 0
+        while from + 16 <= height {
+            let square: [u16; 256] = [0; 256]
+            for x in 0..16u64 {
+                let at = (x << 4 | z) * height + from
+                let column = laid[at..at + 16]
+                for y in 0..16u64 { square[y << 4 | x] = column[y] }
+            }
+            for y in 0..16u64 {
+                std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(square, y << 4), mut blocks, (from + y) << 8 | z << 4)
+            }
+            from += 16
+        }
+    }
+}
+
+/// The block at a place in the chunk being built, as `GenChunk.get`.
+@inline(always)
+fn ColumnWork.block_in(k: ColumnWork, c: GenChunk, x: i32, y: i32, z: i32) -> u16 {
+    if !k.turned { return c.get(x, y, z) }
+    if c.has_y(y) { k.laid[((x << 4 | z) * c.height + y - c.min_y).to_u64()] } else { 0 }
+}
+
+/// `GenChunk.set` in the chunk being built.
+@inline(always)
+fn ColumnWork.set_in(mut k: ColumnWork, mut c: GenChunk, x: i32, y: i32, z: i32, state: u16) {
+    if k.turned { k.laid[((x << 4 | z) * c.height + y - c.min_y).to_u64()] = state } else { c.set(x, y, z, state) }
+}
+
+/// `lay_column` for a column in one piece, all of `out`: air where nothing is given.
+fn lay_piece(mut out: [u16], noise: [u16], flows: [bool], given: [u16]) -> bool {
+    let n = noise.len()
+    let flowing = flows[0..n]
+    let rules = given[0..n]
+    for y in 0..n {
+        let ruled = if rules[y] == NO_BLOCK { 0u16 } else { rules[y] }
+        out[y] = if noise[y] == NO_BLOCK { ruled } else { noise[y] }
+    }
+    for y in n..out.len() { out[y] = 0 }
+    let any = false
+    for y in 0..n { any = any || flowing[y] }
+    if !any { return false }
+    for y in 0..n { if flowing[y] && noise[y] != NO_BLOCK && noise[y] != 0 { return true } }
+    false
 }
 
 /// Lays a column, its lowest block at `at`. Answers whether it has any to mark.
@@ -148,7 +203,11 @@ fn lay_column(mut blocks: [u16], at: u64, noise: [u16], flows: [bool], given: [u
 fn WorldGen.build_column(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volume, x: i32, z: i32, any_carved: bool) fails { Thrown } {
     let from = v.index(x, 0, z).to_u64()
     let top = w.tops[(x * v.size_z + z).to_u64()]
-    if top < 0 { return }
+    if top < 0 {
+        if w.work.turned { std.slice.fill(mut w.work.laid[from..from + v.size_y.to_u64()], 0u16) }
+        return
+    }
+    w.work.wet = false
     g.give_column(mut w, c, v, from, top)?
     let n = (top + 1).to_u64()
     let at = (v.min_y - c.min_y).to_u64() << 8 | (z << 4 | x).to_u64()
@@ -157,7 +216,12 @@ fn WorldGen.build_column(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volu
     if any_carved && c.upgrading {
         for y in 0..n { w.work.before.push(c.blocks[at + (y << 8)]) }
     }
-    let marks = lay_column(mut c.blocks, at, w.noise[from..from + n], w.flows[from..from + n], w.work.given[0..n], g.blocks)
+    let marks = w.work.wet
+    if w.work.turned {
+        marks = lay_piece(mut w.work.laid[from..from + v.size_y.to_u64()], w.noise[from..from + n], w.flows[from..from + n], w.work.given[0..n]) || marks
+    } else {
+        marks = lay_column(mut c.blocks, at, w.noise[from..from + n], w.flows[from..from + n], w.work.given[0..n], g.blocks)
+    }
     if any_carved && w.carve.mask.any_in(x, z) {
         marks = g.carve_column(mut w, mut c, v, x, z, from, top)? || marks
     }
@@ -200,7 +264,8 @@ fn WorldGen.carve_column(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volu
                 w.noise[at] = fluid
                 w.flows[at] = fluid != 0 && w.aquifers.flows
                 marks = marks || w.flows[at]
-                c.set(x, block_y, z, if fluid == 0 { w.work.block_before(y) } else { fluid })
+                let left = if fluid == 0 { w.work.block_before(y) } else { fluid }
+                w.work.set_in(mut c, x, block_y, z, left)
                 continue
             }
         }
@@ -210,7 +275,8 @@ fn WorldGen.carve_column(g: WorldGen, mut w: GenWorker, mut c: GenChunk, v: Volu
             w.rule.at_block(1, y - r.ceiling + 1, r.water, block_y)
             let made = g.apply_rule(mut w, c, g.rules.root)?
             w.work.given[y.to_u64()] = made
-            c.set(x, block_y, z, if made == NO_BLOCK { w.work.block_before(y) } else { made })
+            let left = if made == NO_BLOCK { w.work.block_before(y) } else { made }
+            w.work.set_in(mut c, x, block_y, z, left)
             marks = marks || (made != NO_BLOCK && g.blocks.is(made, HAS_FLUID))
         }
     }
@@ -275,7 +341,7 @@ fn WorldGen.extend_frozen_ocean(g: WorldGen, mut w: GenWorker, mut c: GenChunk, 
     let bounds = c.generated()
     let y = if height > high + 1 { height } else { high + 1 }
     while y >= min_surface {
-        let block = c.get(x, y, z)
+        let block = w.work.block_in(c, x, y, z)
         let ice = (g.blocks.is(block, IS_AIR) && y < high && r.next_f64() > 0.01)
             || (g.blocks.water.has(block) && y > bottom && y < sea && r.next_f64() > 0.15)
         if ice {
@@ -285,7 +351,7 @@ fn WorldGen.extend_frozen_ocean(g: WorldGen, mut w: GenWorker, mut c: GenChunk, 
                 snow += 1
             }
             let inside = y >= bounds.0 && y < bounds.0 + bounds.1
-            if inside && !(any_carved && w.carve.mask.is_carved(x, y, z)) { c.set(x, y, z, state) }
+            if inside && !(any_carved && w.carve.mask.is_carved(x, y, z)) { w.work.set_in(mut c, x, y, z, state) }
         }
         y -= 1
     }

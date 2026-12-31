@@ -1,0 +1,600 @@
+// Functions of upscaled ones, a chunk's cells of 4 x 8 x 4 blocks at a time. A cell's corners bound what is
+// blended between them, so for most cells it's plain which side of 0 a density is on, and only the rest are
+// worked out: all of them together, each block as `DfProgram.volume` works it out.
+// The idea, and what is proven of a cell, are Calcite's (MIT): worldgen/terrain.calx, `prove`.
+namespace mcgen
+
+const CELL_XZ: u64 = 4
+const CELL_Y: u64 = 8
+/// Blocks in a cell: x, then z, then y fastest, as in a volume.
+const CELL_SIZE: u64 = 128
+/// Rounding moves a blended value by a few parts in ten million of its corners.
+const BLEND_ROUNDING: f32 = 0.00001
+
+/// Cells side by side, by x, then z, then y fastest.
+@derive(Copy)
+struct CellBox {
+    min_x: i32
+    min_y: i32
+    min_z: i32
+    /// Cells along x and z.
+    nx: u64
+    nz: u64
+    rows: u64
+}
+
+@inline(always)
+fn CellBox.len(b: CellBox) -> u64 { b.nx * b.nz * b.rows }
+
+/// The cells of a volume of single blocks which begins and ends with cells, if it's one.
+@overflow(wrap)
+fn cells_of(v: Volume) -> Option<CellBox> {
+    if v.step_x != 1 || v.step_y != 1 || v.step_z != 1 || (v.min_x | v.size_x | v.min_z | v.size_z) & 3 != 0 || (v.min_y | v.size_y) & 7 != 0 { return .None }
+    .Some(CellBox { min_x: v.min_x, min_y: v.min_y, min_z: v.min_z, nx: (v.size_x >> 2).to_u64(), nz: (v.size_z >> 2).to_u64(), rows: (v.size_y >> 3).to_u64() })
+}
+
+/// Whether a function can be worked out by cells: plain steps on linear upscales, all with cells of 4 x 8 x 4.
+pub fn DfProgram.by_cells(p: DfProgram, at: u32) -> bool {
+    let s: view DfIns = p.ins[at.to_u64()]
+    match s.code {
+        .Constant | .AddConst | .SubConst | .MinConst | .MaxConst | .MulConst => {
+            if !s.f.is_finite() || (s.code == .MulConst && s.f == 0.0) { return false }
+            s.code == .Constant || p.by_cells(s.a)
+        }
+        .Clamp => s.f.is_finite() && s.g.is_finite() && s.f <= s.g && s.f.to_bits() != NEG_ZERO_BITS && s.g.to_bits() != NEG_ZERO_BITS && p.by_cells(s.a)
+        .Abs | .Negate | .Squeeze | .Cache | .BlendDensity => p.by_cells(s.a)
+        .Add | .Min | .Max => p.by_cells(s.a) && p.by_cells(s.b)
+        .Choice | .ChoiceConst => p.by_cells(s.a) && p.by_cells(s.b) && p.by_cells(s.c)
+        .Beardifier => true
+        .Gradient => s.i[0] == 1
+        // A slice of what is the same in every column is what it's of.
+        .SliceX | .SliceZ | .SliceXz => p.by_cells(s.a) && p.by_height(s.a)
+        .Upscale => {
+            let u: view Upscaler = p.upscalers[s.at.to_u64()]
+            u.x.mode == MODE_LINEAR && u.y.mode == MODE_LINEAR && u.z.mode == MODE_LINEAR && u.x.cell == 4 && u.y.cell == 8 && u.z.cell == 4
+        }
+        _ => false
+    }
+}
+
+/// Whether a function `by_cells` allows depends on nothing but the height.
+fn DfProgram.by_height(p: DfProgram, at: u32) -> bool {
+    let code = p.ins[at.to_u64()].code
+    if code == .Upscale || code == .Beardifier || code == .BlendDensity { return false }
+    for k in p.reads(at.to_u64()) { if !p.by_height(k) { return false } }
+    true
+}
+
+fn DfContext.take_mask(mut cx: DfContext, n: u64) -> Vec<bool> {
+    let m = cx.masks.pop() catch { NotFound { .. } => [] }
+    if m.len() != n { m = Vec.filled(n, false) }
+    m
+}
+
+@inline(always)
+fn DfContext.give_mask(mut cx: DfContext, move m: Vec<bool>) { cx.masks.push(m) }
+
+/// The lowest and the highest row with a cell that's needed, or none.
+fn rows_needed(b: CellBox, need: [bool]) -> Option<(u64, u64)> {
+    let low = b.rows
+    let high: u64 = 0
+    for c in 0..b.nx * b.nz {
+        let column = need[c * b.rows..c * b.rows + b.rows]
+        let i: u64 = 0
+        while i < low && !column[i] { i += 1 }
+        low = i
+        let k = b.rows
+        while k > high && !column[k - 1] { k -= 1 }
+        high = k
+    }
+    if low >= high { .None } else { .Some((low, high - 1)) }
+}
+
+/// Sees to it that an upscale's corners are there for the rows `low` to `high` of cells, both in it.
+@overflow(wrap)
+fn DfProgram.need_corners(p: DfProgram, mut cx: DfContext, s: DfIns, b: CellBox, low: u64, high: u64) fails { Thrown } {
+    let cell = cx.corner_cell(s.at)
+    let want = Volume {
+        size_x: b.nx.to_i32() + 1, size_y: (high - low).to_i32() + 2, size_z: b.nz.to_i32() + 1, min_x: b.min_x,
+        min_y: b.min_y + (low * CELL_Y).to_i32(), min_z: b.min_z, step_x: 4, step_y: 8, step_z: 4,
+    }
+    let have = cx.corners[cell].volume
+    let like = have
+    like.min_y = want.min_y
+    like.size_y = want.size_y
+    if !cx.corners[cell].filled || like != want {
+        let old = std.mem.take(mut cx.corners[cell].buffer)
+        if old.len() > 0 { cx.give(move old) }
+        let made = cx.take(want)
+        p.volume(mut cx, s.a, mut made, want)?
+        cx.corners[cell] = CornerCell { filled: true, volume: want, buffer: move made }
+        return
+    }
+    let bottom = std.num.min(have.min_y, want.min_y)
+    let top = std.num.max(have.block_y(have.size_y - 1), want.block_y(want.size_y - 1))
+    let all = want
+    all.min_y = bottom
+    all.size_y = ((top - bottom) >> 3) + 1
+    if all == have { return }
+    // Only the rows that aren't there yet are sampled.
+    let made = cx.take(all)
+    let below = (have.min_y - bottom) >> 3
+    let above = all.size_y - below - have.size_y
+    put_rows(mut made, cx.corners[cell].buffer, all.size_y.to_u64(), below.to_u64(), have.size_y.to_u64())
+    if below > 0 {
+        let part = all.rows(0, below - 1)
+        let more = cx.take(part)
+        p.volume(mut cx, s.a, mut more, part)?
+        put_rows(mut made, more, all.size_y.to_u64(), 0, below.to_u64())
+        cx.give(move more)
+    }
+    if above > 0 {
+        let part = all.rows(all.size_y - above, all.size_y - 1)
+        let more = cx.take(part)
+        p.volume(mut cx, s.a, mut more, part)?
+        put_rows(mut made, more, all.size_y.to_u64(), (all.size_y - above).to_u64(), above.to_u64())
+        cx.give(move more)
+    }
+    let old = std.mem.replace(mut cx.corners[cell].buffer, move made)
+    cx.give(move old)
+    cx.corners[cell].volume = all
+}
+
+/// Puts columns `height` tall into columns `tall` tall, from the place `row` up.
+fn put_rows(mut out: [f32], from: [f32], tall: u64, row: u64, height: u64) {
+    let at: u64 = 0
+    let to = row
+    while at < from.len() {
+        copy_run(mut out, to, from[at..at + height])
+        at += height
+        to += tall
+    }
+}
+
+/// The least and the most of the corners of each cell of the rows `low` to `high`, a little apart for
+/// the rounding between them. False if some corner is no finite number.
+fn corner_bounds(b: CellBox, corners: [f32], grid: Volume, low: u64, high: u64, mut lo: [f32], mut hi: [f32]) -> bool {
+    let tall = grid.size_y.to_u64()
+    let deep = grid.size_z.to_u64()
+    let up = ((b.min_y - grid.min_y) >> 3).to_i64()
+    let first = (low.to_i64() + up).to_u64()
+    let odd = std.simd.f32x8.splat(0.0)
+    let odd_one: f32 = 0.0
+    let part = std.simd.f32x8.splat(BLEND_ROUNDING)
+    let n = high - low + 1
+    for x in 0..b.nx {
+        for z in 0..b.nz {
+            let a = corners[(x * deep + z) * tall + first..(x * deep + z) * tall + first + n + 1]
+            let c = corners[(x * deep + z + 1) * tall + first..(x * deep + z + 1) * tall + first + n + 1]
+            let d = corners[((x + 1) * deep + z) * tall + first..((x + 1) * deep + z) * tall + first + n + 1]
+            let e = corners[((x + 1) * deep + z + 1) * tall + first..((x + 1) * deep + z + 1) * tall + first + n + 1]
+            let to = (x * b.nz + z) * b.rows + low
+            let i: u64 = 0
+            while i + 8 <= n {
+                let least = std.simd.f32x8.load_slice(a, i)
+                let most = least
+                for k in 0..2u64 {
+                    for side in [0u64, 1, 2, 3] {
+                        let q = std.simd.f32x8.load_slice(if side == 0 { a } else if side == 1 { c } else if side == 2 { d } else { e }, i + k)
+                        odd = odd + (q - q)
+                        least = std.simd.f32x8.select(q < least, q, least)
+                        most = std.simd.f32x8.select(q > most, q, most)
+                    }
+                }
+                let wide = std.simd.f32x8.max(std.simd.f32x8.abs(least), std.simd.f32x8.abs(most)) * part
+                std.simd.f32x8.store_slice(least - wide, mut lo, to + i)
+                std.simd.f32x8.store_slice(most + wide, mut hi, to + i)
+                i += 8
+            }
+            while i < n {
+                let least = a[i]
+                let most = a[i]
+                for q in [a[i], c[i], d[i], e[i], a[i + 1], c[i + 1], d[i + 1], e[i + 1]] {
+                    odd_one += q - q
+                    if q < least { least = q }
+                    if q > most { most = q }
+                }
+                let wide = (if least.abs() > most.abs() { least.abs() } else { most.abs() }) * BLEND_ROUNDING
+                lo[to + i] = least - wide
+                hi[to + i] = most + wide
+                i += 1
+            }
+        }
+    }
+    // Anything less itself is 0 but for the infinite and NaN.
+    std.simd.f32x8.reduce_add(odd) + odd_one == 0.0
+}
+
+/// Between which values a function is in each cell that's needed: every step rounds the bounds as it
+/// rounds what is between them. What's said of the others means nothing. A cell known to be below 0 may
+/// be said to go down without end. False if that can't be said.
+fn DfProgram.cell_bounds(p: DfProgram, mut cx: DfContext, at: u32, b: CellBox, need: [bool], mut lo: [f32], mut hi: [f32]) -> bool fails { Thrown } {
+    let s: view DfIns = p.ins[at.to_u64()]
+    let n = lo.len()
+    match s.code {
+        .Constant => {
+            lo.fill(s.f)
+            hi.fill(s.f)
+        }
+        .Cache | .BlendDensity | .SliceX | .SliceZ | .SliceXz => return p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)?
+        .Gradient => {
+            for r in 0..b.rows {
+                let y = b.min_y + (r * CELL_Y).to_i32()
+                let least = gradient_at(s, y)
+                let most = least
+                for k in 1i32..8 {
+                    let q = gradient_at(s, y + k)
+                    if q < least { least = q }
+                    if q > most { most = q }
+                }
+                let i = r
+                while i < n {
+                    lo[i] = least
+                    hi[i] = most
+                    i += b.rows
+                }
+            }
+        }
+        .Beardifier => {
+            lo.fill(0.0)
+            hi.fill(0.0)
+            if cx.beard.is_empty() { return true }
+            for i in 0..n {
+                if need[i] && cx.beard.near_cell(b, i) {
+                    lo[i] = -f32.INFINITY
+                    hi[i] = f32.INFINITY
+                }
+            }
+        }
+        .Upscale => {
+            let .Some(rows) = rows_needed(b, need) else { return true }
+            p.need_corners(mut cx, s, b, rows.0, rows.1)?
+            let grid: view CornerCell = cx.corners[s.at.to_u64()]
+            return corner_bounds(b, grid.buffer, grid.volume, rows.0, rows.1, mut lo, mut hi)
+        }
+        .Abs => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            for i in 0..n {
+                let l = lo[i]
+                let h = hi[i]
+                let most = if -l > h { -l } else { h }
+                lo[i] = if l > 0.0 { l } else if h < 0.0 { -h } else { 0.0 }
+                hi[i] = most
+            }
+        }
+        .Negate | .SubConst => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            for i in 0..n {
+                let l = lo[i]
+                let h = hi[i]
+                lo[i] = if s.code == .Negate { -h } else { s.f - h }
+                hi[i] = if s.code == .Negate { -l } else { s.f - l }
+            }
+        }
+        .AddConst => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            lanes_add_const(mut lo, s.f)
+            lanes_add_const(mut hi, s.f)
+        }
+        .MulConst => {
+            if s.f > 0.0 {
+                if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            } else {
+                if !p.cell_bounds(mut cx, s.a, b, need, mut hi, mut lo)? { return false }
+            }
+            lanes_mul_const(mut lo, s.f)
+            lanes_mul_const(mut hi, s.f)
+        }
+        .MinConst => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            lanes_min_const(mut lo, s.f)
+            lanes_min_const(mut hi, s.f)
+        }
+        .MaxConst => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            lanes_max_const(mut lo, s.f)
+            lanes_max_const(mut hi, s.f)
+        }
+        .Clamp => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            lanes_clamp(mut lo, s.f, s.g)
+            lanes_clamp(mut hi, s.f, s.g)
+        }
+        .Squeeze => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            lanes_squeeze(mut lo)
+            lanes_squeeze(mut hi)
+            // Its two terms round apart from each other. 0 stays between: its sign is that of what's squeezed.
+            for i in 0..n {
+                lo[i] = lo[i] - lo[i].abs() * BLEND_ROUNDING
+                hi[i] = hi[i] + hi[i].abs() * BLEND_ROUNDING
+            }
+        }
+        .Add | .Min | .Max => {
+            if !p.cell_bounds(mut cx, s.a, b, need, mut lo, mut hi)? { return false }
+            let lo2 = cx.take_len(n)
+            let hi2 = cx.take_len(n)
+            let asked = cx.take_mask(n)
+            // Whatever the other is, the lesser of two is below 0 if one is.
+            for i in 0..n { asked[i] = need[i] && (s.code != .Min || hi[i] >= 0.0) }
+            let fine = p.cell_bounds(mut cx, s.b, b, asked, mut lo2, mut hi2)?
+            if s.code == .Add {
+                lanes_add(mut lo, lo2)
+                lanes_add(mut hi, hi2)
+            } else if s.code == .Max {
+                lanes_max(mut lo, lo2)
+                lanes_max(mut hi, hi2)
+            } else {
+                for i in 0..n {
+                    if !asked[i] {
+                        lo[i] = -f32.INFINITY
+                        continue
+                    }
+                    if lo2[i] < lo[i] { lo[i] = lo2[i] }
+                    if hi2[i] < hi[i] { hi[i] = hi2[i] }
+                }
+            }
+            cx.give_mask(move asked)
+            cx.give(move hi2)
+            cx.give(move lo2)
+            return fine
+        }
+        .Choice | .ChoiceConst => return p.choice_bounds(mut cx, s, b, need, mut lo, mut hi)?
+        _ => return false
+    }
+    true
+}
+
+fn DfProgram.choice_bounds(p: DfProgram, mut cx: DfContext, s: DfIns, b: CellBox, need: [bool], mut lo: [f32], mut hi: [f32]) -> bool fails { Thrown } {
+    let n = lo.len()
+    let from = cx.take_len(n)
+    let to = cx.take_len(n)
+    let fine = p.cell_bounds(mut cx, s.a, b, need, mut from, mut to)?
+    lo.fill(f32.INFINITY)
+    hi.fill(-f32.INFINITY)
+    let asked = cx.take_mask(n)
+    let lo2 = cx.take_len(n)
+    let hi2 = cx.take_len(n)
+    for side in 0..2 {
+        let any = false
+        for i in 0..n {
+            let may = need[i] && if side == 0 { to[i] >= s.f && from[i] < s.g } else { from[i] < s.f || to[i] >= s.g }
+            asked[i] = may
+            any = any || may
+        }
+        if !any || !fine { continue }
+        fine = p.cell_bounds(mut cx, if side == 0 { s.b } else { s.c }, b, asked, mut lo2, mut hi2)?
+        for i in 0..n {
+            if !asked[i] { continue }
+            if lo2[i] < lo[i] { lo[i] = lo2[i] }
+            if hi2[i] > hi[i] { hi[i] = hi2[i] }
+        }
+    }
+    cx.give(move hi2)
+    cx.give(move lo2)
+    cx.give_mask(move asked)
+    cx.give(move to)
+    cx.give(move from)
+    fine
+}
+
+/// The cells of `list` worked out, one after the other: each block's value has the bits `volume` gives it.
+fn DfProgram.cell_values(p: DfProgram, mut cx: DfContext, at: u32, b: CellBox, list: [u32], mut out: [f32]) fails { Thrown } {
+    let s: view DfIns = p.ins[at.to_u64()]
+    let n = out.len()
+    match s.code {
+        .Constant => out.fill(s.f)
+        .Cache | .BlendDensity | .SliceX | .SliceZ | .SliceXz => p.cell_values(mut cx, s.a, b, list, mut out)?
+        .Gradient => {
+            for k in 0..list.len() {
+                let y = b.min_y + (list[k].to_u64() % b.rows * CELL_Y).to_i32()
+                for i in 0..CELL_Y {
+                    let made = gradient_at(s, y + i.to_i32())
+                    for c in 0..CELL_XZ * CELL_XZ { out[k * CELL_SIZE + c * CELL_Y + i] = made }
+                }
+            }
+        }
+        .Beardifier => cx.beard.fill_cells(b, list, mut out)
+        .Upscale => {
+            let low = b.rows
+            let high: u64 = 0
+            for c in list {
+                let r = c.to_u64() % b.rows
+                if r < low { low = r }
+                if r > high { high = r }
+            }
+            if low > high { return }
+            p.need_corners(mut cx, s, b, low, high)?
+            let grid: view CornerCell = cx.corners[s.at.to_u64()]
+            let u: view Upscaler = p.upscalers[s.at.to_u64()]
+            for k in 0..list.len() { blend_cell(u, b, list[k].to_u64(), grid.buffer, grid.volume, mut out[k * CELL_SIZE..(k + 1) * CELL_SIZE]) }
+        }
+        .Abs => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_abs(mut out)
+        }
+        .Negate => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            for i in 0..n { out[i] = -out[i] }
+        }
+        .SubConst => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            for i in 0..n { out[i] = s.f - out[i] }
+        }
+        .AddConst => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_add_const(mut out, s.f)
+        }
+        .MulConst => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_mul_const(mut out, s.f)
+        }
+        .MinConst => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_min_const(mut out, s.f)
+        }
+        .MaxConst => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_max_const(mut out, s.f)
+        }
+        .Clamp => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_clamp(mut out, s.f, s.g)
+        }
+        .Squeeze => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            lanes_squeeze(mut out)
+        }
+        .Add | .Min | .Max => {
+            p.cell_values(mut cx, s.a, b, list, mut out)?
+            let other = cx.take_len(n)
+            p.cell_values(mut cx, s.b, b, list, mut other)?
+            if s.code == .Add { lanes_add(mut out, other) } else if s.code == .Min { lanes_min(mut out, other) } else { lanes_max(mut out, other) }
+            cx.give(move other)
+        }
+        .Choice | .ChoiceConst => p.choice_values(mut cx, s, b, list, mut out)?
+        _ => fail Thrown { exception: "IllegalStateException", message: "no function of cells" }
+    }
+}
+
+/// A choice by cells: each side for the cells with a block that picks it.
+fn DfProgram.choice_values(p: DfProgram, mut cx: DfContext, s: DfIns, b: CellBox, list: [u32], mut out: [f32]) fails { Thrown } {
+    let input = cx.take_len(out.len())
+    p.cell_values(mut cx, s.a, b, list, mut input)?
+    for side in 0..2 {
+        let inside = side == 0
+        let some: Vec<u32> = cx.lists.pop() catch { NotFound { .. } => [] }
+        let places: Vec<u32> = cx.lists.pop() catch { NotFound { .. } => [] }
+        some.clear()
+        places.clear()
+        for k in 0..list.len() {
+            if picks(input[k * CELL_SIZE..(k + 1) * CELL_SIZE], s.f, s.g, inside) {
+                some.push(list[k])
+                places.push(k.to_u32())
+            }
+        }
+        if some.len() > 0 {
+            let part = cx.take_len(some.len() * CELL_SIZE)
+            p.cell_values(mut cx, if inside { s.b } else { s.c }, b, some, mut part)?
+            for k in 0..places.len() {
+                let to = places[k].to_u64() * CELL_SIZE
+                choose_run(mut out[to..to + CELL_SIZE], part[k * CELL_SIZE..(k + 1) * CELL_SIZE], input[to..to + CELL_SIZE], s.f, s.g, inside)
+            }
+            cx.give(move part)
+        }
+        cx.lists.push(places)
+        cx.lists.push(some)
+    }
+    cx.give(move input)
+}
+
+/// Whether some of a cell's values are in `low..high`, or if not `inside` out of it.
+fn picks(input: [f32], low: f32, high: f32, inside: bool) -> bool {
+    let l = std.simd.f32x8.splat(low)
+    let h = std.simd.f32x8.splat(high)
+    let i: u64 = 0
+    while i + 8 <= input.len() {
+        let q = std.simd.f32x8.load_slice(input, i)
+        let within = (q >= l).bitmask() & (q < h).bitmask()
+        if within != (if inside { 0 } else { 255 }) { return true }
+        i += 8
+    }
+    false
+}
+
+/// What `upscale_volume` makes of a cell: x first, then z, then y.
+fn blend_cell(u: Upscaler, b: CellBox, cell: u64, corners: [f32], grid: Volume, mut out: [f32]) {
+    let row = cell % b.rows
+    let column = cell / b.rows
+    let tall = grid.size_y.to_u64()
+    let deep = grid.size_z.to_u64()
+    let up = (row.to_i64() + ((b.min_y - grid.min_y) >> 3).to_i64()).to_u64()
+    let first = (column / b.nz * deep + column % b.nz) * tall + up
+    let near = corners[first..first + tall + 2]
+    let far = corners[first + deep * tall..first + deep * tall + tall + 2]
+    let a0 = std.simd.f32x4.from_array([near[0], near[tall], near[1], near[tall + 1]])
+    let a1 = std.simd.f32x4.from_array([far[0], far[tall], far[1], far[tall + 1]])
+    let inverse = std.simd.f32x8.splat(1.0f32 / 8.0f32)
+    let ramp = std.simd.f32x8.from_array(RAMP)
+    let to: u64 = 0
+    for x in 0..CELL_XZ {
+        let cx = u.x.table[x]
+        // At this x: z 0 and 1 below, then z 0 and 1 above.
+        let q = std.simd.f32x4.to_array(std.simd.f32x4.splat(cx[0]) * a0 + std.simd.f32x4.splat(cx[1]) * a1)
+        for z in 0..CELL_XZ {
+            let cz = u.z.table[z]
+            let v0 = std.simd.f32x8.splat(cz[0] * q[0] + cz[1] * q[1])
+            let v1 = std.simd.f32x8.splat(cz[0] * q[2] + cz[1] * q[3])
+            std.simd.f32x8.store_slice(v0 + (v1 - v0) * inverse * ramp, mut out, to)
+            to += CELL_Y
+        }
+    }
+}
+
+/// Whether a structure may bend the ground in a cell.
+@overflow(wrap)
+fn Beard.near_cell(b: Beard, c: CellBox, cell: u64) -> bool {
+    let x = c.min_x + (cell / c.rows / c.nz * CELL_XZ).to_i32()
+    let y = c.min_y + (cell % c.rows * CELL_Y).to_i32()
+    let z = c.min_z + (cell / c.rows % c.nz * CELL_XZ).to_i32()
+    if x + 3 < b.min[0] || x > b.max[0] || y + 7 < b.min[1] || y > b.max[1] || z + 3 < b.min[2] || z > b.max[2] { return false }
+    for i in 0..b.pieces.len() + b.junctions.len() {
+        let one = BeardNear { at: i.to_u32(), dx: 0, dz: 0 }
+        let between = b.adds_between(one)
+        if y + 7 < between.0 || y > between.1 { continue }
+        let low_x: i32 = 0
+        let high_x: i32 = 0
+        let low_z: i32 = 0
+        let high_z: i32 = 0
+        if i < b.pieces.len() {
+            let p = b.pieces[i]
+            low_x = p.min[0]
+            high_x = p.max[0]
+            low_z = p.min[2]
+            high_z = p.max[2]
+        } else {
+            let j = b.junctions[i - b.pieces.len()]
+            low_x = j.x
+            high_x = j.x
+            low_z = j.z
+            high_z = j.z
+        }
+        if x + 3 >= low_x - KERNEL_RADIUS && x <= high_x + KERNEL_RADIUS && z + 3 >= low_z - KERNEL_RADIUS && z <= high_z + KERNEL_RADIUS { return true }
+    }
+    false
+}
+
+/// `Beard.fill` for the cells of `list`, those above each other in one go.
+@overflow(wrap)
+fn Beard.fill_cells(mut b: Beard, c: CellBox, list: [u32], mut out: [f32]) {
+    out.fill(0.0)
+    if b.is_empty() { return }
+    let k: u64 = 0
+    let run: Vec<f32> = []
+    while k < list.len() {
+        let cell = list[k].to_u64()
+        if !b.near_cell(c, cell) {
+            k += 1
+            continue
+        }
+        let end = k + 1
+        while end < list.len() && list[end] == list[end - 1] + 1 && list[end].to_u64() / c.rows == cell / c.rows && b.near_cell(c, list[end].to_u64()) { end += 1 }
+        let tall = end - k
+        let v = Volume {
+            size_x: 4, size_y: (tall * CELL_Y).to_i32(), size_z: 4, min_x: c.min_x + (cell / c.rows / c.nz * CELL_XZ).to_i32(),
+            min_y: c.min_y + (cell % c.rows * CELL_Y).to_i32(), min_z: c.min_z + (cell / c.rows % c.nz * CELL_XZ).to_i32(),
+        }
+        if tall == 1 {
+            b.fill(mut out[k * CELL_SIZE..end * CELL_SIZE], v)
+        } else {
+            run.clear()
+            run.reserve(tall * CELL_SIZE)
+            for _ in 0..tall * CELL_SIZE { run.push(0.0) }
+            b.fill(mut run, v)
+            for column in 0..CELL_XZ * CELL_XZ {
+                for i in 0..tall { copy_run(mut out, (k + i) * CELL_SIZE + column * CELL_Y, run[(column * tall + i) * CELL_Y..(column * tall + i + 1) * CELL_Y]) }
+            }
+        }
+        k = end
+    }
+}

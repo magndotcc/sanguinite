@@ -8,18 +8,22 @@ namespace bmc
 /// Something a player threw, and the chunk it was last seen in.
 struct Thrown { conn: u64, h: mcentity.Handle, at: i64 }
 
-/// A chunk that is no longer in the world, and is saved with its players at the end of the tick.
-struct Leaving { chunk: i64, what: Arrived }
-
 /// Who moved what in a level since they were last saved.
 pub struct Moves {
-    /// Chunks somebody moved items in; a few may be left over.
+    /// Chunks something passed to or from, by a player or by itself (passing.blood); a few may be left over.
     tied: mcticket.LongMap<u8>
     thrown: Vec<Thrown>
-    leaving: Vec<Leaving>
+    /// By chunk: those it has to be saved with, in any level.
+    links: Map<i64, Vec<(u8, i64)>>
+    /// The chunk of who changes blocks just now.
+    actor: Option<i64>
+    /// Chunks that left since the last look at them, and whether the group they were put into the store with is still open: who was in
+    /// them goes into the same (`save_gone`).
+    left: Vec<i64>
+    holds: bool
 }
 
-pub fn Moves.new() -> Moves { Moves { tied: mcticket.LongMap.new(16), thrown: [], leaving: [] } }
+pub fn Moves.new() -> Moves { Moves { tied: mcticket.LongMap.new(16), thrown: [], links: Map.new(), actor: .None, left: [], holds: false } }
 
 /// What a player carries, in one number: another one when stacks came, went or grew.
 fn Player.holdings(p: Player) -> u64 {
@@ -114,13 +118,18 @@ fn Game.whole_player(mut g: Game, i: u64) -> mcnbt.Compound {
     c
 }
 
-/// Saves the chunks of `todo` and everybody who moved items in them, with the other chunks they did that in. The first `taken`
-/// of the chunks count as saved already and are put for certain, the others if they differ from their save. The players of
-/// `filed` have been put into the store in this tick.
-priv fn Game.save_joined(mut g: Game, w: Wires, move todo: Vec<(u8, i64)>, taken: u64, move filed: Vec<u64>) {
+/// Saves the chunks of `todo` with all that something passed to or from since their last save: other chunks, in other levels too,
+/// and players, with the chunks those moved items in. Of each chunk its blocks if they differ from their save, its entities and its
+/// points. The first `taken` of the chunks count as saved already, their blocks are put for certain. The players of `filed` have been
+/// put into the store in this tick.
+fn Game.save_joined(mut g: Game, w: Wires, move todo: Vec<(u8, i64)>, taken: u64, move filed: Vec<u64>) {
     let old = g.dim
     let now = g.now_ms.to_i64()
     let known = filed.len()
+    let all: Set<(u8, i64)> = Set.new()
+    let housed: Set<(u8, i64)> = Set.new()
+    for c in todo { let _ = all.insert(c) }
+    g.save_new_maps(w)
     let k: u64 = 0
     while k < todo.len() {
         let (dim, chunk) = todo[k]
@@ -128,16 +137,22 @@ priv fn Game.save_joined(mut g: Game, w: Wires, move todo: Vec<(u8, i64)>, taken
         let _ = g.visit(dim)
         if g.level.w.plan.off { continue }
         if k <= taken || g.level.w.plan.take(chunk, now) { g.put_blocks(w, chunk) }
-        let written = g.write_homes(w, [chunk])
-        if !written.contains(chunk) { written.push(chunk) }
+        if !housed.contains((dim, chunk)) {
+            for c in g.write_homes(w, [chunk]) {
+                let _ = housed.insert((dim, c))
+                if all.insert((dim, c)) { todo.push((dim, c)) }
+            }
+        }
+        g.level.w.points.save_one(w, dim, chunk)
+        g.save_beside(w, chunk)
+        if !g.level.w.moves.tied.contains(chunk) { continue }
+        for c in g.level.w.moves.linked(chunk) { if all.insert(c) { todo.push(c) } }
         for i in 0..g.players.len() {
-            if filed.contains(i) { continue }
+            if g.players_done || filed.contains(i) { continue }
             let theirs = g.moves_of(i)
-            let ours = false
-            for c in written { ours = ours || theirs.contains((dim, c)) }
-            if !ours { continue }
+            if !theirs.contains((dim, chunk)) { continue }
             filed.push(i)
-            for c in theirs { if !todo.contains(c) { todo.push(c) } }
+            for c in theirs { if all.insert(c) { todo.push(c) } }
         }
     }
     for n in known..filed.len() {
@@ -145,45 +160,40 @@ priv fn Game.save_joined(mut g: Game, w: Wires, move todo: Vec<(u8, i64)>, taken
         let _ = g.visit(g.players[i].dim)
         let c = g.whole_player(i)
         w.stores[0].put_player(player_id(g.players[i].profile.id), g.players[i].profile.name, c)
+        g.save_progress(w, i)
     }
-    for i in filed { g.forget_moves(i) }
+    for i in filed {
+        g.forget_moves(i)
+        g.mount_is_saved(i)
+    }
     for (dim, chunk) in todo {
         let _ = g.visit(dim)
-        let _ = g.level.w.moves.tied.remove(chunk)
+        if !g.level.w.plan.off { g.level.w.moves.forget(chunk) }
     }
     let _ = g.visit(old)
 }
 
 /// Saves a chunk of the level at hand that the plan has just given out.
 fn Game.save_with_players(mut g: Game, w: Wires, chunk: i64) {
-    if g.level.w.moves.tied.is_empty() {
-        g.save_chunk(w, chunk)
-        return
-    }
-    if !g.level.w.moves.tied.contains(chunk) {
-        // On its own, unless its entities came from a chunk somebody moved items in, or went to one.
-        let also: Vec<(u8, i64)> = []
-        w.stores[0].begin_together()
-        g.put_blocks(w, chunk)
-        for c in g.write_homes(w, [chunk]) { if g.level.w.moves.tied.contains(c) { also.push((g.dim, c)) } }
-        if !also.is_empty() { g.save_joined(w, also, 0, []) }
-        w.end_together()
-        return
-    }
     w.stores[0].begin_together()
     g.save_joined(w, [(g.dim, chunk)], 1, [])
     w.end_together()
 }
 
+/// Saves what is tied in the level at hand, each with what it is tied to.
+fn Game.save_tied(mut g: Game, w: Wires) {
+    for chunk in g.level.w.moves.tied.keys_order() {
+        if !g.level.w.moves.tied.contains(chunk) { continue }
+        w.stores[0].begin_together()
+        g.save_joined(w, [(g.dim, chunk)], 0, [])
+        w.end_together()
+    }
+}
+
 /// Before everybody is saved: whoever moved items since they were last saved goes with the chunks they did that in, and with who
 /// else did. The other chunks may take some ticks.
 fn Game.save_movers(mut g: Game, w: Wires) {
-    let old = g.dim
-    for dim in 0u8..g.level_count() {
-        let _ = g.visit(dim)
-        if !g.level.w.plan.off { g.follow_thrown() }
-    }
-    let _ = g.visit(old)
+    g.look_everywhere()
     for i in 0..g.players.len() {
         let also = g.moves_of(i)
         if also.is_empty() { continue }
@@ -194,29 +204,48 @@ fn Game.save_movers(mut g: Game, w: Wires) {
     }
 }
 
-/// Saves who left with their chunks since the last tick, and the chunks that wait for their players.
-fn Game.save_gone(mut g: Game, w: Wires) {
-    if g.level.w.moves.leaving.is_empty() {
-        // What was kept while nothing was saved is written in this tick, and belongs together with who left it.
-        g.save_absent(w, if g.chunks.source.kept.is_empty() { .Some(LEFT_A_TICK) } else { .None })
-        return
+/// Looks in all levels what passed since the last look.
+fn Game.look_everywhere(mut g: Game) {
+    let old = g.dim
+    for dim in 0u8..g.level_count() {
+        let _ = g.visit(dim)
+        if g.level.w.plan.off { continue }
+        g.follow_thrown()
+        g.note_passings()
     }
-    w.stores[0].begin_together()
-    let gone: Vec<(u8, i64)> = []
-    for l in g.level.w.moves.leaving { gone.push((g.dim, l.chunk)) }
-    // First what the chunk had, which replaces its file; then who strayed into it since.
-    g.put_leaving(w)
-    g.save_absent(w)
-    g.save_joined(w, gone, 0, [])
-    w.end_together()
+    let _ = g.visit(old)
 }
 
-/// Puts the chunks that wait for their players into the store.
-fn Game.put_leaving(mut g: Game, w: Wires) {
-    for l in move std.mem.take(mut g.level.w.moves.leaving) {
-        let Leaving { chunk: _, what } = move l
-        w.put_arrived(g.dim, move what, g.data, g.time)
+/// Saves who left with their chunks since the last tick, in one group with those chunks, and with whatever belongs to them. With
+/// `all` nobody has to wait, see `can_wait`.
+fn Game.save_gone(mut g: Game, w: Wires, all: bool = false) {
+    let holds = std.mem.replace(mut g.level.w.moves.holds, false)
+    let left = std.mem.take(mut g.level.w.moves.left)
+    let todo: Vec<(u8, i64)> = []
+    for chunk in left { if g.level.w.moves.tied.contains(chunk) { todo.push((g.dim, chunk)) } }
+    for a in g.level.w.life.absent { if g.level.w.moves.tied.contains(a.chunk) { todo.push((g.dim, a.chunk)); left.push(a.chunk) } }
+    // What was kept while nothing was saved is written in this tick, and belongs together with who left it.
+    let most: Option<u64> = if !all && g.chunks.source.kept.is_empty() { .Some(LEFT_A_TICK) } else { .None }
+    if todo.is_empty() {
+        g.save_absent_with(w, most, left)
+    } else {
+        w.stores[0].begin_together()
+        g.save_absent_with(w, most, left)
+        g.save_joined(w, todo, 0, [])
+        w.end_together()
     }
+    if holds { w.end_together() }
+}
+
+/// Closes the groups of chunks that left in any level, before somebody waits for the disk.
+fn Game.close_gone(mut g: Game, w: Wires) {
+    let old = g.dim
+    for dim in 0u8..g.level_count() {
+        if !g.world_of(dim).moves.holds { continue }
+        let _ = g.visit(dim)
+        g.save_gone(w)
+    }
+    let _ = g.visit(old)
 }
 
 /// Player `i` leaves: their file, and the chunks they moved items in.
@@ -225,10 +254,14 @@ fn Game.save_leaver(mut g: Game, w: Wires, i: u64, leave: |mut Game| -> ()) {
         leave(mut g)
         return
     }
+    g.look_everywhere()
     let also = g.moves_of(i)
     w.stores[0].begin_together()
     g.save_player(w, i)
     leave(mut g)
+    // What fell from them, and what left with them.
+    g.look_everywhere()
+    for c in g.moves_of(i) { if !also.contains(c) { also.push(c) } }
     g.save_joined(w, also, 0, [i])
     w.end_together()
 }

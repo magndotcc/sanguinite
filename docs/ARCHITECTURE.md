@@ -54,7 +54,11 @@ They talk only through bounded channels that carry owned values:
 5. A deliberate difference from vanilla in when files are written (`bmc/joint_saving.blood`): a chunk that is saved by itself brings
    along the players who moved items in it since their own last save, and the other chunks they did that in. A player who leaves
    brings those chunks too. Vanilla writes such a chunk at once but its players only at the next autosave, which after a kill
-   loses or doubles the items; that is known from reading its code, not from running it. The files of a group are made
+   loses or doubles the items; that is known from reading its code, not from running it. The same holds for what passes without a player
+   (`bmc/passing.blood`): hoppers, droppers, pistons and explosions over a chunk's border, carts and mobs that take something along,
+   mounts, who goes to another level, claims on beds and workplaces, raids and the dragon fight. Whoever acts says in which chunk it stands
+   (`LiveWorld.acts_from`), and a change in another one ties the two; entities are looked at once a tick (`Game.note_passings`). New code that
+   lets something pass otherwise has to tie the chunks itself (`Moves.link`, `Game.link_far`, `Game.note_move`). The files of a group are made
    ready beside the old ones; then a note in `world/bmc_unfinished_saves` says which small steps (a region file's header, a renaming) make them count,
    and then these are done. After a kill between two of them the next start does the rest, before anything of the world is read (`mcsave/note.blood`).
    It does so only if the world is still the one that was killed: `session.lock`, `level.dat` and the note itself are the same files with the same times,

@@ -82,7 +82,8 @@ fn Shelf.starts(s: Shelf, x: i32, z: i32) -> Option<Vec<mcstruct.Start>> {
 
 fn Shelf.save(mut s: Shelf, move c: SavedChunk) {
     let key = place_key(c.chunk.x, c.chunk.z)
-    if c.status == SAVED_FULL && s.chunks.contains(key) { return }
+    // As `Store.save_half`: only what the world saved whole is never written over.
+    if s.status(c.chunk.x, c.chunk.z) & ~SAVED_AGAIN == SAVED_FULL { return }
     s.saves += 1
     s.chunks.insert(key, move c)
 }
@@ -226,6 +227,149 @@ test "a flight out and back with little room gives the chunks made without a lim
 
 test "with room for all of it nothing is saved on the way" {
     provide { std.sys.Host, std.tasks.PoolTasks } { assert out_and_back(4000, 32)? == (0, 0) }
+}
+
+/// How many chunks a planner knows of.
+fn chunks_known(p: Planner) -> u64 {
+    let n: u64 = 0
+    for f in p.fields { n += f.cells.len() }
+    n
+}
+
+/// As `fly_both_ways`, with room for all half-made chunks, but each field starts over once it knows of `known` chunks.
+/// Says how many chunks were known at most when all was done for the moment.
+fn fly_and_forget(m: Maker, plain: [u64], shelf: std.sync.Mutex<Shelf>, known: u64, seed: u64) -> u64 needs { SavedChunks } {
+    let w = Worker.new(Scribbler { done: 0 })
+    let r = mcgen.SplitMix64.new(seed)
+    let came: u64 = 0
+    let most: u64 = 0
+    let p = Planner.with_saves(m, Limits { raw: 40, kept: 4000, untaken: 8, wants: 100, as_asked: false, spare: 4000, known: known }, true)
+    for step in 0i32..16 {
+        let x = if step < 8 { step - 4 } else { 11 - step }
+        wants_part(mut p, x, if step < 8 { -4 } else { 0 }, 1, 4)
+        came += drain_saving(mut p, m, mut w, shelf, mut r, -4, -4, 8, plain)
+        most = std.num.max(most, chunks_known(p))
+    }
+    assert came == 64
+    // Nobody is there any more: nothing is known then.
+    p.rest()
+    assert drain_saving(mut p, m, mut w, shelf, mut r, -4, -4, 8, plain) == 0
+    assert p.held() == (0, 0) && chunks_known(p) == 0
+    most
+}
+
+test "a planner that saves forgets the land it made, and makes the land beside it as before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([2], true, true)?
+        let scribe = Scribbler { done: 0 }
+        let plain = plain_hashes(m, mut scribe, 0, -4, -4, 8)?
+        for (known, seed) in [(4000u64, 41u64), (60, 42), (1, 43)] {
+            let shelf = std.sync.Mutex.new(Shelf.new())
+            provide { SavedChunks.Shelved(shelf) } {
+                let most = fly_and_forget(m, plain, shelf, known, seed)
+                let _ = dbg("room for $known: $most chunks known")
+                assert if known == 4000 { most > 100 } else { most < known }
+            }
+            let _ = std.sync.Mutex.into_inner(move shelf)
+        }
+    }
+}
+
+/// Does all a planner asks for. Finished chunks stay with the world, unsaved; `late` are those of before, which the world saves
+/// as soon as the planner has looked what is saved. Gives the chunks that came, and how many were said to be saved.
+fn drain_kept(mut p: Planner, m: Maker, mut w: Worker<Scribbler>, shelf: std.sync.Mutex<Shelf>, mut late: Vec<SavedChunk>) -> (Vec<SavedChunk>, u64) needs { SavedChunks } {
+    let came: Vec<SavedChunk> = []
+    let saved: u64 = 0
+    loop {
+        while p.take() is .Some(made) {
+            let Made { outcome, .. } = move made
+            match move outcome {
+                .Full { chunk, rest } => came.push(SavedChunk { status: SAVED_FULL, chunk: chunk, worldgen_heights: [], noise_biomes: [], rest: rest }),
+                .Saved => saved += 1,
+                .Failed { why } => assert why == "",
+                _ => {},
+            }
+        }
+        let .Some(j) = p.next() else {
+            if p.made.len() != 0 || p.changed || p.flushing { continue }
+            return (came, saved)
+        }
+        let looked = j.work is .Look { .. }
+        let done = w.run(m, move j)
+        if looked {
+            let now = std.mem.take(mut late)
+            for c in move now { shelf.with { s => s.chunks.insert(place_key(c.chunk.x, c.chunk.z), move c) } }
+        }
+        p.done(move done)
+    }
+}
+
+test "a planner that forgot its land knows which chunks the world still holds unsaved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([2], true, true)?
+        let scribe = Scribbler { done: 0 }
+        let plain = plain_hashes(m, mut scribe, 0, -4, -4, 8)?
+        // Whether half-made ones are saved on the way, so that the store knows an older state of those the world holds.
+        for spare in [0u64, 4000] {
+            let w = Worker.new(Scribbler { done: 0 })
+            let shelf = std.sync.Mutex.new(Shelf.new())
+            provide { SavedChunks.Shelved(shelf) } {
+                let p = Planner.with_saves(m, Limits { raw: 40, kept: 4000, untaken: 8, wants: 100, as_asked: false, spare: spare }, true)
+                let nothing: Vec<SavedChunk> = []
+                wants_part(mut p, -4, -4, 6, 8)
+                let (world, _) = drain_kept(mut p, m, mut w, shelf, mut nothing)
+                assert world.len() == 48
+                // Twice: what was known from before must outlive the next time, too.
+                for _ in 0..2 {
+                    p.rest()
+                    let (none, _) = drain_kept(mut p, m, mut w, shelf, mut nothing)
+                    assert none.len() == 0 && chunks_known(p) == 0
+                }
+                wants_part(mut p, -4, -4, 8, 8)
+                let late = move world
+                let (beside, again) = drain_kept(mut p, m, mut w, shelf, mut late)
+                assert late.len() == 0
+                let _ = dbg("spare $spare: ${beside.len()} new, $again still there")
+                assert beside.len() == 16 && again == 48
+                for c in beside { assert full_hash(c.chunk, c.rest) == plain[((c.chunk.x + 4) * 8 + c.chunk.z + 4).to_u64()] }
+                // One that is lost all the same is made again.
+                p.rest()
+                let (none, _) = drain_kept(mut p, m, mut w, shelf, mut nothing)
+                assert none.len() == 0
+                shelf.with { s => s.chunks.remove(place_key(-4, -4)) }
+                assert p.want(0, -4, -4, .Full, 0)
+                let (_, told) = drain_kept(mut p, m, mut w, shelf, mut nothing)
+                assert told == 1
+                p.lost(0, -4, -4)
+                assert p.want(0, -4, -4, .Full, 0)
+                let (one, _) = drain_kept(mut p, m, mut w, shelf, mut nothing)
+                assert one.len() == 1
+            }
+            let _ = std.sync.Mutex.into_inner(move shelf)
+        }
+    }
+}
+
+test "a chunk lent for a step it is past fails and ends nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = test_maker([2], true, true)?
+        let w = Worker.new(Scribbler { done: 0 })
+        // As one is left whose sections had several biomes.
+        let used = mcgen.GenChunk.new(0, 0, 0, 16)
+        for s in mut used.biomes { s.all = mcgen.NO_BIOME }
+        w.keep(move used)
+        provide { SavedChunks.Nothing } {
+            let d = w.run(m, Job { slot: 0, dim: 0, work: .Seal { one: Lent { cell: 0, held: .Nothing } } })
+            let Done { result, .. } = move d
+            let .Chunks { back, .. } = move result else { assert false }
+            let back = move back
+            assert back.len() == 1
+            let one = back.pop()?
+            let Lent { held, .. } = move one
+            let .Sealed(b) = move held else { assert false }
+            assert b.view().fault.is_some()
+        }
+    }
 }
 
 /// Tiles whose quarter biomes are held.

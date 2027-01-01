@@ -53,10 +53,12 @@ async function riding (format, later = false) {
   // brings it only when ServerLevel.addWithUUID finds none with its UUID. So it may be there already, but never twice.
   assert.ok(await s.count('@e[type=ender_pearl]') <= 1, 'two pearls')
   p = await enter(s, 'Rita'); await sleep(600)
-  for (const [what, n] of [['@e[tag=donkey]', 1], ['@e[type=ender_pearl]', 1], ['@e[tag=boat]', 1], ['@e[tag=pig]', 1]]) assert.equal(await s.count(what), n, what)
+  // With `later` what belongs to Rita may have been saved by itself since, with the donkey they left: then they know of the pearl's end, too.
+  const rides = /passed/i.test(await s.say('execute as Rita on vehicle if entity @s[tag=donkey]')), pearls = rides ? 1 : 0
+  for (const [what, n] of [['@e[tag=donkey]', 1], ['@e[type=ender_pearl]', pearls], ['@e[tag=boat]', 1], ['@e[tag=pig]', 1]]) assert.equal(await s.count(what), n, `${what}, ${rides ? 'as saved' : 'saved since'}`)
+  if (!rides) await s.all([['execute if entity @e[tag=donkey,x=30,y=-61,z=3,dx=1,dy=3,dz=1]', /passed/i]])
   await s.all([['execute as @e[tag=pig] on vehicle if entity @s[tag=boat]', /passed/i], ['data get entity @e[tag=donkey,limit=1] Items', /emerald.*count: 5|count: 5.*emerald/s]])
-  // With `later` a chunk may have been saved by itself since, with the donkey left by Rita or the piston drawn back.
-  const rides = /passed/i.test(await s.say('execute as Rita on vehicle if entity @s[tag=donkey]'))
+  // With `later` the piston may have been drawn back, too.
   assert.ok(rides || later, 'Rita does not ride the donkey')
   if (!later) await s.all([['execute if block 12 -60 8 gold_block', /passed/], ['execute if block 10 -60 8 sticky_piston[extended=true]', /passed/]])
   assert.equal(await s.row('gold_block', 8, 16, -60, 8), 1, 'gold blocks'); assert.equal(await s.has('Rita', 'ender_pearl'), 3)
@@ -65,7 +67,7 @@ async function riding (format, later = false) {
   await p.leave(); assert.equal((await s.stop()).code, 0)
   s = await open(path.basename(s.dir), format, true)
   assert.equal(await s.count('@e[tag=donkey]'), 0); p = await enter(s, 'Rita'); await sleep(600)
-  for (const what of ['@e[tag=donkey]', '@e[type=ender_pearl]', '@e[tag=boat]', '@e[tag=pig]']) assert.equal(await s.count(what), 1, what + ' after a stop')
+  for (const [what, n] of [['@e[tag=donkey]', 1], ['@e[type=ender_pearl]', pearls], ['@e[tag=boat]', 1], ['@e[tag=pig]', 1]]) assert.equal(await s.count(what), n, what + ' after a stop')
   await p.leave(); assert.equal((await s.stop()).code, 0)
 }
 

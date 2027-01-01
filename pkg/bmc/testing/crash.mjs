@@ -91,13 +91,17 @@ for (const format of [undefined, 'compact']) {
 async function twice (again, lost, blocks, scores) {
   const name = `crash-again-${again}`; const s = await open(name, { trap: 'tick', again })
   await all(s, [['forceload add 0 0', /./], ['setblock 1 -50 1 gold_block', /Changed/], ['scoreboard objectives add kills dummy', /kills/], ['scoreboard players set Rita kills 42', /42/], ['save-all flush', /Saved/]])
-  await all(s, [['setblock 1 -50 1 diamond_block', /Changed/], ['scoreboard players set Rita kills 43', /43/], ['summon pig 3.5 -60 3.5 {NoAI:1b,Tags:["first"]}', /Summoned/]])
+  // The pig first: the block may be saved in the next tick, and then its chunk rests.
+  await all(s, [['summon pig 3.5 -60 3.5 {NoAI:1b,Tags:["first"]}', /Summoned/], ['setblock 1 -50 1 diamond_block', /Changed/], ['scoreboard players set Rita kills 43', /43/]])
   assert.equal(s.code, undefined, 'it trapped before everything was changed')
   await until_(() => s.code !== undefined, 40000, 'the end'); assert.equal(s.code, 1, s.log.slice(-1500))
   for (const l of lost) assert.ok(s.log.includes(l), `${l} in ${s.log.slice(-1500)}`)
   const t = await open(name, { keep: true })
   // The chunk may have been saved as usual before the trap: without `blocks` either is right.
-  await all(t, [[blocks ? `execute if block 1 -50 1 ${blocks}` : 'execute unless block 1 -50 1 air', /passed/], ['scoreboard players get Rita kills', scores], ['execute if entity @e[type=pig,tag=first]', lost.some(l => /entities|levels/.test(l)) ? /failed/i : /passed/i]])
+  await all(t, [[blocks ? `execute if block 1 -50 1 ${blocks}` : 'execute unless block 1 -50 1 air', /passed/], ['scoreboard players get Rita kills', scores]])
+  // Entities are saved with the changed blocks of their chunk: where those are as at the trap the pig is there, though the save of all entities failed.
+  const fresh = /passed/i.test(await t.say('execute if block 1 -50 1 diamond_block')), pig = /passed/i.test(await t.say('execute if entity @e[type=pig,tag=first]'))
+  assert.equal(pig, lost.some(l => /entities|levels/.test(l)) ? fresh : true, `the pig, with the blocks ${fresh ? 'as at the trap' : 'as in the last save'}`)
   assert.equal((await t.stop()).code, 0)
 }
 const kept = what => 'Kept as in the last save: ' + what

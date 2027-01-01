@@ -19,11 +19,12 @@ fn let_go(w: Wires) {
 /// The level at hand saves some of its chunks that changed. Once a tick.
 fn Game.save_chunks(mut g: Game, w: Wires) {
     if !w.saves() { return }
-    g.level.w.points.save(w, g.dim)
+    g.note_claims()
     // Every half minute; what is read meanwhile stays until the next time.
     if g.dim == OVERWORLD && g.ticks % 600 == 0 { let_go(w) }
     if !g.level.w.plan.off {
         g.follow_thrown()
+        g.note_passings()
         g.save_gone(w)
         g.save_flown(w)
         g.chunks.source.let_go(w, g.data, g.time)
@@ -32,16 +33,9 @@ fn Game.save_chunks(mut g: Game, w: Wires) {
     g.level.w.life.begin_roll()
     while g.level.w.plan.next(g.now_ms.to_i64(), w.stores[0].waiting()) is .Some(chunk) { g.save_with_players(w, chunk) }
     g.level.w.life.end_roll()
+    g.save_points(w)
     // Also for what could not be written the first time, and for a look at how full the disk is.
     if w.stores[0].waiting() > 0 || w.stores[0].must_check_space() { w.nudge() }
-}
-
-fn Game.save_chunk(mut g: Game, w: Wires, chunk: i64) {
-    // What fell out of its blocks is saved with them.
-    w.stores[0].begin_together()
-    g.put_blocks(w, chunk)
-    g.save_homes(w, [chunk])
-    w.end_together()
 }
 
 /// The chunk without its entities.
@@ -63,12 +57,30 @@ fn Game.put_blocks(mut g: Game, w: Wires, chunk: i64) {
 
 /// Every chunk of the level at hand that differs from its save.
 fn Game.save_all_chunks(mut g: Game, w: Wires) {
-    if g.level.w.away & AWAY_POIS == 0 { g.level.w.points.save(w, g.dim) }
-    g.put_leaving(w)
+    let whole = g.level.w.away & AWAY_POIS == 0
+    if whole { g.note_claims() }
+    // Whatever `save-off` says.
+    let off = std.mem.replace(mut g.level.w.plan.off, false)
+    g.note_passings()
+    g.save_gone(w, true)
     // What it reaches is saved too.
     g.level.w.settle_light()
-    for chunk in g.level.w.plan.take_all() { g.save_chunk(w, chunk) }
+    let all = g.level.w.plan.take_all()
+    for chunk in all { g.level.w.plan.changed(chunk) }
+    // One may have gone with another already. What is taken from the plan here counts as saved, or the next tick would save it again.
+    for chunk in all { if g.level.w.plan.take(chunk, g.now_ms.to_i64()) { g.save_with_players(w, chunk) } }
+    g.save_tied(w)
+    // None of them rests: what changes from now on may be saved at once.
+    g.level.w.plan.save_all()
+    if whole { g.save_points(w) }
+    g.level.w.plan.off = off
 }
+
+/// Villagers that claimed or left a point since the last look are saved with it; who it was is known while entities tick, here it is not.
+fn Game.note_claims(mut g: Game) { for chunk in g.level.w.points.claimed() { g.level.w.passes_to(chunk) } }
+
+/// The points that changed in the level at hand.
+fn Game.save_points(mut g: Game, w: Wires) { g.level.w.points.save(w, g.dim, g.level.w.plan, g.level.w.moves) }
 
 /// All that differs from its save in the level at hand, also what is kept since `save-off`.
 priv fn Game.save_whole_level(mut g: Game, w: Wires) {
@@ -122,6 +134,7 @@ fn Game.save_and_wait(mut g: Game, w: Wires) -> bool needs { std.sys.Clock } {
     if !w.saves() { return false }
     // That thread answers one after another, and asleep.blood may still have to hear.
     if g.asleep.saving { let _ = g.hear_of_save(w) }
+    g.close_gone(w)
     g.queue_everything(w)
     let _ = w.unsaved.send(false)
     let whole = (try w.flushed.recv()).ok() ?? false
@@ -163,11 +176,14 @@ fn Game.save_player(mut g: Game, w: Wires, i: u64, stays: bool = false) {
     if !w.saves() { return }
     let old = g.visit(g.players[i].dim)
     let c = if stays { g.whole_player(i) } else { g.saved_player(i) }
+    // With what they were given for an advancement, and that they have it.
+    w.stores[0].begin_together()
+    g.save_new_maps(w)
     w.stores[0].put_player(player_id(g.players[i].profile.id), g.players[i].profile.name, c)
     let _ = g.visit(old)
     g.forget_moves(i)
     g.save_progress(w, i)
-    w.nudge()
+    w.end_together()
 }
 
 /// level.dat and the data that belongs to the whole world.
@@ -202,8 +218,7 @@ fn Game.save_level(mut g: Game, w: Wires) {
     for dim in 0u8..g.level_count() {
         let _ = g.visit(dim)
         w.stores[0].put_kind(dim, g.saved_tickets(), w.formats[0].kinds)
-        w.stores[0].put_kind(dim, saved_raids(g.level.w.life.es.raids), w.formats[0].kinds)
-        if g.fight_to_save() is .Some(fight) { w.stores[0].put_kind(dim, fight, w.formats[0].kinds) }
+        g.save_raids_and_fight(w)
         let b = g.level.w.border.settings()
         w.stores[0].put_kind(dim, mcanvil.WorldBorderData {
             center_x: b.center_x, center_z: b.center_z, damage_per_block: b.damage_per_block, safe_zone: b.safe_zone, warning_blocks: b.warning_blocks,
@@ -388,7 +403,10 @@ priv fn Game.all_leave(mut g: Game, w: Wires) needs { std.sys.Clock } {
 fn Game.close_world(mut g: Game, w: Wires) needs { std.sys.Clock } {
     if !w.saves() { return }
     w.log("Saving players")
-    for i in 0..g.players.len() { g.save_player(w, i) }
+    g.close_gone(w)
+    // With the chunks they moved items in. What is on their cursor falls down when they leave, right after this.
+    g.save_movers(w)
+    for i in 0..g.players.len() { g.save_player(w, i, true) }
     g.all_leave(w)
     w.log("Saving worlds")
     // Chunks on their way, and half-made ones: what was made is not made again.

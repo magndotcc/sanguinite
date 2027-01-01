@@ -1,0 +1,288 @@
+// What passes from one saved place to another without a player: a hopper, dropper or piston over a chunk's border, a cart that
+// takes something along, a mob that picks something up, a thing that falls, whoever goes into another level. Both places are saved
+// in both their new states or in neither (`Game.save_joined`), so that a kill in between neither loses nor doubles it.
+// Blocks are noticed when they change: whoever acts says in which chunk it stands, and a change in another one ties the two.
+// Entities are looked at once a tick and before each save: who came, went, grew less or crossed a border.
+namespace bmc
+
+/// An entity as it was when it was looked at last.
+@derive(Copy)
+struct Glimpse {
+    h: mcentity.Handle = mcentity.NO_HANDLE
+    x: f64 = 0.0
+    z: f64 = 0.0
+    at: i64 = 0
+    /// Of an item its stack.
+    stack: (u64, i32)
+    worth: bool = false
+    reach: f64 = PASS_REACH
+}
+
+/// Something happened to an entity at a place.
+@derive(Copy)
+struct Passing {
+    x: f64
+    z: f64
+    /// The chunk it was in before, or was last saved in.
+    from: i64
+    /// It certainly has to do with `from`; else only when something happened there since it was saved.
+    sure: bool
+    /// Something came out of what is near, or went into it.
+    worth: bool
+    /// How near.
+    reach: f64 = PASS_REACH
+    /// It can have taken something along: then a change where it was is enough.
+    gains: bool = true
+}
+
+/// Who has come into another level, and where it was in the old one.
+@derive(Copy)
+struct Crossing { dim: u8, h: mcentity.Handle, from: (u8, i64) }
+
+/// As far as somebody takes or throws something, a block lets it go over its edge, and as far from a player.
+const PASS_REACH: f64 = 2.0
+const BLOCK_REACH: f64 = 0.8
+const PASS_TO_PLAYER: f64 = 5.0
+
+/// Kinds that never take anything: no item, no block, nobody out of a hive. Whatever is given to them passes from a player or a dispenser,
+/// who tie their chunk themselves. They go from chunk to chunk all the time, and would tie half the land together.
+fn gains(es: mcentity.Entities, i: u64) -> bool {
+    if es.cold[i].mob.picks_up_loot { return true }
+    let k = es.hot[i].type_id
+    !(k == mcentity.TYPE_BAT || k == mcentity.TYPE_COD || k == mcentity.TYPE_SALMON || k == mcentity.TYPE_TROPICAL_FISH || k == mcentity.TYPE_PUFFERFISH || k == mcentity.TYPE_TADPOLE
+        || k == mcentity.TYPE_SQUID || k == mcentity.TYPE_GLOW_SQUID || k == mcentity.TYPE_AXOLOTL || k == mcentity.TYPE_COW || k == mcentity.TYPE_MOOSHROOM || k == mcentity.TYPE_SHEEP
+        || k == mcentity.TYPE_PIG || k == mcentity.TYPE_CHICKEN || k == mcentity.TYPE_RABBIT || k == mcentity.TYPE_TURTLE || k == mcentity.TYPE_CREEPER || k == mcentity.TYPE_SPIDER
+        || k == mcentity.TYPE_CAVE_SPIDER || k == mcentity.TYPE_ZOMBIE || k == mcentity.TYPE_HUSK || k == mcentity.TYPE_DROWNED || k == mcentity.TYPE_SKELETON || k == mcentity.TYPE_STRAY
+        || k == mcentity.TYPE_BOGGED || k == mcentity.TYPE_SLIME || k == mcentity.TYPE_MAGMA_CUBE || k == mcentity.TYPE_GHAST || k == mcentity.TYPE_PHANTOM)
+}
+
+/// As far as what a thing of this kind came out of, or went into, can be: what falls or burns was a block where it is, and becomes one there.
+fn reach_of(kind: u16) -> f64 { if kind == mcentity.TYPE_FALLING_BLOCK || kind == mcentity.TYPE_TNT { 0.0 } else { PASS_REACH } }
+
+/// Kinds that are made of something, or become something, where they are.
+fn is_worth(kind: u16) -> bool {
+    kind == mcentity.TYPE_ITEM || kind == mcentity.TYPE_EXPERIENCE_ORB || kind == mcentity.TYPE_FALLING_BLOCK || kind == mcentity.TYPE_TNT || mcobject.slots_of(kind) > 0 || mcentity.is_minecart(kind)
+}
+
+// ---- what belongs together ----
+
+priv fn Moves.add_link(mut m: Moves, chunk: i64, to: (u8, i64)) {
+    if m.links.get_view(chunk) is .Some(all) { if all.contains(to) { return } }
+    m.links.push_entry(chunk, to)
+}
+
+/// Something passed between two chunks of the level `dim`.
+fn Moves.link(mut m: Moves, dim: u8, a: i64, b: i64) {
+    m.tied.insert(a, 1)
+    if a == b { return }
+    m.tied.insert(b, 1)
+    m.add_link(a, (dim, b))
+    m.add_link(b, (dim, a))
+}
+
+/// Something passed between chunks of any two levels.
+fn Game.link_far(mut g: Game, a: (u8, i64), b: (u8, i64)) {
+    let old = g.dim
+    for (one, other) in [(a, b), (b, a)] {
+        let _ = g.visit(one.0)
+        g.level.w.moves.tied.insert(one.1, 1)
+        if one != other { g.level.w.moves.add_link(one.1, other) }
+    }
+    let _ = g.visit(old)
+}
+
+/// The chunks that are saved with this one.
+fn Moves.linked(m: Moves, chunk: i64) -> Vec<(u8, i64)> { if m.links.get_view(chunk) is .Some(all) { all.to_owned() } else { [] } }
+
+/// This chunk has been saved with all its links.
+fn Moves.forget(mut m: Moves, chunk: i64) {
+    let _ = m.tied.remove(chunk)
+    let _ = m.links.remove(chunk)
+}
+
+// ---- blocks ----
+
+/// From now on what changes is the doing of somebody in this chunk. Gives who acted before, for `acted`.
+fn LiveWorld.acts_from(mut w: LiveWorld, chunk: i64) -> Option<i64> { std.mem.replace(mut w.moves.actor, .Some(chunk)) }
+
+fn LiveWorld.acted(mut w: LiveWorld, before: Option<i64>) { w.moves.actor = before }
+
+/// What is in this chunk changed: whoever acts now may have given or taken something.
+@inline(always)
+fn LiveWorld.passes_to(mut w: LiveWorld, chunk: i64) { if w.moves.actor is .Some(from) { if from != chunk { w.moves.link(w.kind.dim, from, chunk) } } }
+
+// ---- entities ----
+
+/// Looks at the entity in slot `i`.
+fn EntityStore.look_at(mut s: EntityStore, i: u64, reach: f64 = PASS_REACH) {
+    let h = s.es.at(i)
+    while s.seen.len() <= i { s.seen.push(Glimpse { stack: (0, 0) }) }
+    let was = s.seen[i]
+    let (x, z, kind) = (s.es.hot[i].x, s.es.hot[i].z, s.es.hot[i].type_id)
+    let at = chunk_at(x, z)
+    let stack = if kind == mcentity.TYPE_ITEM { (s.es.cold[i].simple.stack.key, s.es.cold[i].simple.stack.count) } else { (0u64, 0i32) }
+    if was.h == h {
+        if was.at != at { s.passed.push(Passing { x, z, from: was.at, sure: false, worth: false, gains: gains(s.es, i) }) }
+        if was.stack != stack { s.passed.push(Passing { x, z, from: at, sure: false, worth: true }) }
+        s.seen[i].x = x
+        s.seen[i].z = z
+        s.seen[i].at = at
+        s.seen[i].stack = stack
+        return
+    }
+    s.look_for_gone(i)
+    let worth = is_worth(kind)
+    // One that was read from there is nothing new.
+    if worth && s.home_of(h) != .Some(at) { s.passed.push(Passing { x, z, from: at, sure: false, worth, reach: std.num.min(reach, reach_of(kind)) }) }
+    s.seen[i] = Glimpse { h, x, z, at, stack, worth, reach: reach_of(kind) }
+}
+
+/// Notes that whoever was in slot `i` is gone.
+priv fn EntityStore.look_for_gone(mut s: EntityStore, i: u64) {
+    let was = s.seen[i]
+    if was.h == mcentity.NO_HANDLE || s.es.slot(was.h) is .Some(_) { return }
+    s.seen[i].h = mcentity.NO_HANDLE
+    let home = s.home_of(was.h)
+    let from = home ?? was.at
+    if was.worth || from != was.at { s.passed.push(Passing { x: was.x, z: was.z, from, sure: true, worth: was.worth, reach: was.reach }) }
+}
+
+/// It leaves with its chunk, or for a moment: nobody took it.
+fn EntityStore.look_away(mut s: EntityStore, h: mcentity.Handle) {
+    let i = h.slot.to_u64()
+    if i < s.seen.len() && s.seen[i].h == h { s.seen[i].h = mcentity.NO_HANDLE }
+}
+
+/// Before it is taken out of the world: what came in this same tick, as the item a dropper threw into a hopper, was never looked at.
+fn EntityStore.look_before_gone(mut s: EntityStore, h: mcentity.Handle) {
+    let .Some(i) = s.es.slot(h) else { return }
+    if i >= s.seen.len() || s.seen[i].h != h { s.look_at(i) }
+}
+
+/// Before who is in a chunk leaves with it.
+fn EntityStore.look_once_more(mut s: EntityStore, h: mcentity.Handle) { if s.es.slot(h) is .Some(i) { s.look_at(i) } }
+
+/// Looks at all entities of the level at hand, and ties the chunks something passed between. Before anything is saved.
+fn Game.note_passings(mut g: Game) {
+    g.note_crossings()
+    if g.level.w.life.lent { return }
+    let fights = false
+    for k in 0..g.level.w.life.es.order.len() {
+        let .Some(i) = g.level.w.life.es.slot(g.level.w.life.es.order[k]) else { continue }
+        let kind = g.level.w.life.es.hot[i].type_id
+        if kind == mcentity.PLAYER_TYPE_ID { continue }
+        if kind == mcentity.TYPE_ENDER_DRAGON { fights = true }
+        g.level.w.life.look_at(i)
+    }
+    for i in 0..g.level.w.life.seen.len() { g.level.w.life.look_for_gone(i) }
+    for p in std.mem.take(mut g.level.w.life.passed) { g.note_passing(p) }
+    g.note_mounts()
+    g.note_raids()
+    if g.level.w.kind.dragon_fight { g.note_fight(fights) }
+}
+
+priv fn Game.note_passing(mut g: Game, p: Passing) {
+    let at = chunk_at(p.x, p.z)
+    let dim = g.dim
+    if p.from != at && (p.sure || g.level.w.moves.tied.contains(p.from) || p.gains && g.level.w.plan.is_dirty(p.from)) { g.level.w.moves.link(dim, p.from, at) }
+    if !p.worth { return }
+    g.level.w.moves.tied.insert(at, 1)
+    for x in (mcphys.floor(p.x - p.reach) >> 4)..=(mcphys.floor(p.x + p.reach) >> 4) {
+        for z in (mcphys.floor(p.z - p.reach) >> 4)..=(mcphys.floor(p.z + p.reach) >> 4) {
+            let near = mcticket.pack_chunk(x, z)
+            if near != at && g.level.w.cells.find(near) is .Some(_) { g.level.w.moves.link(dim, at, near) }
+        }
+    }
+    for i in 0..g.players.len() {
+        if g.players[i].dim != dim || (g.players[i].at.x - p.x).abs() > PASS_TO_PLAYER || (g.players[i].at.z - p.z).abs() > PASS_TO_PLAYER { continue }
+        g.note_move(i, at)
+    }
+}
+
+/// Those who came from another level: what they were in there, and what they are in now.
+priv fn Game.note_crossings(mut g: Game) {
+    if g.crossed.is_empty() { return }
+    for c in std.mem.take(mut g.crossed) {
+        let now: Option<i64> = if g.world_of(c.dim).life.es.pos(c.h) is .Some(p) { .Some(chunk_at(p.0, p.2)) } else { .None }
+        if now is .Some(at) { g.link_far(c.from, (c.dim, at)) }
+    }
+}
+
+/// What a player rides alone is saved in their file and in no chunk: with the chunk it was saved in before, and the one it is in
+/// when they get on or off.
+priv fn Game.note_mounts(mut g: Game) {
+    for i in 0..g.players.len() {
+        if g.players[i].dim != g.dim { continue }
+        let now = mcentity.NO_HANDLE
+        if g.own_mount(i) is .Some((_, root)) {
+            now = g.level.w.life.es.at(root)
+            for h in g.party_of(root) { if g.level.w.life.home_of(h) is .Some(home) { g.note_move(i, home) } }
+        }
+        let was = g.players[i].mount_seen
+        if was == now { continue }
+        g.players[i].mount_seen = now
+        for h in [was, now] { if g.level.w.life.es.slot(h) is .Some(k) { g.note_move(i, chunk_at(g.level.w.life.es.hot[k].x, g.level.w.life.es.hot[k].z)) } }
+    }
+}
+
+/// Player `i` has been saved, and so have the chunks their mount was in: it is in none of them any more.
+fn Game.mount_is_saved(mut g: Game, i: u64) {
+    let old = g.visit(g.players[i].dim)
+    if g.own_mount(i) is .Some((_, root)) {
+        for h in g.party_of(root) {
+            let k = h.slot.to_u64()
+            if g.level.w.life.home_of(h) is .Some(_) { g.level.w.life.homes[k] = (mcentity.NO_HANDLE, 0) }
+        }
+    }
+    let _ = g.visit(old)
+}
+
+/// A raid counts its raiders, who are saved with their chunks: all of them go with the chunk of its middle.
+priv fn Game.note_raids(mut g: Game) {
+    if g.level.w.life.es.raids.list.is_empty() { return }
+    let dim = g.dim
+    for k in 0..g.level.w.life.es.order.len() {
+        let .Some(i) = g.level.w.life.es.slot(g.level.w.life.es.order[k]) else { continue }
+        let id = g.level.w.life.es.cold[i].mob.raiding.raid
+        if id == 0 { continue }
+        let .Some(r) = g.level.w.life.es.raids.find(id) else { continue }
+        let middle = g.level.w.life.es.raids.list[r].center
+        g.level.w.moves.link(dim, mcticket.pack_chunk(middle.0 >> 4, middle.2 >> 4), chunk_at(g.level.w.life.es.hot[i].x, g.level.w.life.es.hot[i].z))
+    }
+}
+
+/// The chunks around the middle of the End, where the portal and the egg are, belong to what is known of the fight, and so does the dragon.
+priv fn Game.note_fight(mut g: Game, flies: bool) {
+    let middle = mcticket.pack_chunk(0, 0)
+    if g.fight_changed() { for (x, z) in [(-1i32, 0i32), (0, -1), (-1, -1)] { g.level.w.moves.link(g.dim, middle, mcticket.pack_chunk(x, z)) } }
+    if !flies { return }
+    for k in 0..g.level.w.life.es.order.len() {
+        let .Some(i) = g.level.w.life.es.slot(g.level.w.life.es.order[k]) else { continue }
+        if g.level.w.life.es.hot[i].type_id == mcentity.TYPE_ENDER_DRAGON { g.level.w.moves.link(g.dim, middle, chunk_at(g.level.w.life.es.hot[i].x, g.level.w.life.es.hot[i].z)) }
+    }
+}
+
+priv fn Game.fight_changed(g: Game) -> bool { !g.level.w.life.objects.fight.is_empty() && g.level.w.life.objects.fight[0].now.dirty }
+
+/// What the level at hand knows beside its chunks and goes with this one: its raids and its dragon fight.
+fn Game.save_beside(mut g: Game, w: Wires, chunk: i64) {
+    let raids = false
+    for r in g.level.w.life.es.raids.list { if mcticket.pack_chunk(r.center.0 >> 4, r.center.2 >> 4) == chunk { raids = true } }
+    if raids { w.stores[0].put_kind(g.dim, saved_raids(g.level.w.life.es.raids), w.formats[0].kinds) }
+    if chunk == mcticket.pack_chunk(0, 0) && g.level.w.kind.dragon_fight { if g.fight_to_save() is .Some(fight) { w.stores[0].put_kind(g.dim, fight, w.formats[0].kinds) } }
+}
+
+/// Raids and the dragon fight of the level at hand, with the chunks they go with.
+fn Game.save_raids_and_fight(mut g: Game, w: Wires) {
+    let middles: Vec<(u8, i64)> = []
+    if !g.level.w.plan.off {
+        g.note_passings()
+        for r in g.level.w.life.es.raids.list { middles.push((g.dim, mcticket.pack_chunk(r.center.0 >> 4, r.center.2 >> 4))) }
+        if g.level.w.kind.dragon_fight && g.fight_changed() { middles.push((g.dim, mcticket.pack_chunk(0, 0))) }
+    }
+    w.stores[0].begin_together()
+    w.stores[0].put_kind(g.dim, saved_raids(g.level.w.life.es.raids), w.formats[0].kinds)
+    if !middles.is_empty() { g.save_joined(w, middles, 0, []) }
+    if g.fight_to_save() is .Some(fight) { w.stores[0].put_kind(g.dim, fight, w.formats[0].kinds) }
+    w.end_together()
+}

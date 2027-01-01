@@ -1,0 +1,194 @@
+// What a command changes in several places belongs together: a command that was typed, sent, or stands in a block, with all the
+// functions it calls, or one function of `#minecraft:tick`; an order. Nobody knows whether it takes something from one place and
+// puts it into another, so the places it changed are saved together or not at all (joint_saving.blood): chunks by their blocks or
+// by who stands in them, players, and what commands keep: scores, storage, boss bars, stopwatches, the schedule.
+//
+// Not when it only did one thing in many places, where nobody could tell a half from a whole: a `fill`, `kill @e`, `give @a`.
+// So an order ties what it changed if two of its lines changed something, or one that moves by itself (`clone ... move`,
+// `execute store`). Effects, attributes, damage and where somebody stands don't count: packs change those in every tick, and nothing
+// is lost or doubled with them. Copying (`clone`, `data modify ... from`, `item replace ... from`, `loot`) takes nothing away, and who is moved
+// by `tp` or `ride` is saved by both chunks anyway (entity_saving.blood).
+namespace bmc
+
+/// Stands for what commands keep where else a chunk stands: as the level and the chunk of a place.
+const KEPT: (u8, i64) = (255, 0)
+
+/// If an order changes more chunks than this, those where it only put blocks by the area stay out: a map that is built anew is no
+/// trade, and all of them would have to be saved in one tick.
+const MOST_ORDERED: u64 = 64
+
+/// The chunks of a level that the running order has changed.
+struct Touched {
+    on: bool
+    /// Since the line began.
+    fresh: bool
+    /// Blocks are put by the area.
+    area: bool
+    /// The last one and how it was touched, as most changes follow each other in one chunk.
+    last: (i64, bool)
+    /// Whether anything else than an area was put there.
+    chunks: mcticket.LongMap<bool>
+}
+
+fn Touched.new() -> Touched { Touched { on: false, fresh: false, area: false, last: (i64.MAX, false), chunks: mcticket.LongMap.new(16) } }
+
+fn Touched.touch(mut t: Touched, chunk: i64) {
+    t.fresh = true
+    let now = (chunk, !t.area)
+    if t.last == now { return }
+    t.last = now
+    t.chunks.insert(chunk, now.1 || (t.chunks.get_cloned(chunk) ?? false))
+}
+
+/// What the running order did beside changing chunks.
+struct Order {
+    on: bool = false
+    line: u32 = 0
+    /// The line moves something by itself.
+    moves: bool = false
+    /// The line changed a player or what commands keep.
+    fresh: bool = false
+    /// The first line that changed anything, and whether the order may have moved something.
+    first: Option<u32> = .None
+    tie: bool = false
+    /// By their connections.
+    people: Vec<u64> = []
+    kept: bool = false
+}
+
+/// The moves of every level, for something short.
+priv fn Game.each_order(mut g: Game, use: |mut Touched| -> ()) {
+    use(mut g.level.w.moves.order)
+    for k in 0..g.parked.len() { use(mut g.parked[k].world.moves.order) }
+}
+
+fn Game.order_begins(mut g: Game) {
+    g.order = Order { on: true }
+    g.each_order({ mut t =>
+        t.on = true
+        t.fresh = false
+        t.area = false
+    })
+}
+
+fn Game.line_begins(mut g: Game, line: u32, moves: bool) {
+    g.line_ends()
+    g.order.line = line
+    g.order.moves = moves
+}
+
+priv fn Game.line_ends(mut g: Game) {
+    let changed = g.order.fresh || g.level.w.moves.order.fresh
+    for k in 0..g.parked.len() { if g.parked[k].world.moves.order.fresh { changed = true } }
+    if !changed { return }
+    g.order.fresh = false
+    g.each_order({ mut t => t.fresh = false })
+    if g.order.moves { g.order.tie = true }
+    if g.order.first is .Some(one) { if one != g.order.line { g.order.tie = true } } else { g.order.first = .Some(g.order.line) }
+}
+
+/// Blocks are put by the area from now on, or no more. One that is moved counts block by block.
+fn Game.orders_area(mut g: Game, on: bool) { if g.order.on { g.level.w.moves.order.area = on && !g.order.moves } }
+
+/// The order changes an entity or a player.
+fn Game.orders(mut g: Game, e: u64) {
+    if !g.order.on { return }
+    if g.find(e) is .Some(_) {
+        g.order.fresh = true
+        if !g.order.people.contains(e) { g.order.people.push(e) }
+        return
+    }
+    let .Some((dim, h)) = g.entity_of(e) else { return }
+    let at: Option<(f64, f64, f64)> = g.world_of(dim).life.es.pos(h)
+    if at is .Some(p) { g.orders_at(dim, p.0, p.2) }
+}
+
+/// The order changes something at a place where no block changes.
+fn Game.orders_at(mut g: Game, dim: u8, x: f64, z: f64) {
+    if !g.order.on { return }
+    let chunk = chunk_at(x, z)
+    if dim == g.dim { g.level.w.moves.order.touch(chunk) } else if dim.to_u64() < g.seats.len() { g.parked[g.seats[dim.to_u64()].to_u64()].world.moves.order.touch(chunk) }
+}
+
+fn Game.orders_kept(mut g: Game) {
+    g.order.fresh = true
+    g.order.kept = true
+}
+
+fn Game.order_ends(mut g: Game) {
+    g.tie_order()
+    g.order = Order {}
+    g.each_order({ mut t =>
+        t.on = false
+        t.last = (i64.MAX, false)
+        if !t.chunks.is_empty() { t.chunks.clear() }
+    })
+}
+
+/// Ties what the order changed up to now: at its end, and before one of its lines saves everything.
+fn Game.tie_order(mut g: Game) {
+    g.line_ends()
+    if !g.order.tie { return }
+    let (kept, people) = (g.order.kept, g.order.people.clone())
+    let places: Vec<((u8, i64), bool)> = []
+    for dim in 0u8..g.level_count() {
+        let here: Vec<(i64, bool)> = []
+        g.world_of(dim).moves.order.chunks.pairs_order_into(mut here)
+        for (chunk, single) in here { places.push(((dim, chunk), single)) }
+    }
+    let many = places.len() > MOST_ORDERED
+    let all: Vec<(u8, i64)> = []
+    for (at, single) in places { if single || !many { all.push(at) } }
+    if kept { all.push(KEPT) }
+    if all.len() + people.len() < 2 { return }
+    // All of them through one of them.
+    let first = if all.is_empty() { KEPT } else { all[0] }
+    for at in all { if at != first { g.tie_places(first, at) } }
+    for conn in people { if g.find(conn) is .Some(i) { g.ties_player(i, first) } }
+}
+
+priv fn Game.tie_places(mut g: Game, a: (u8, i64), b: (u8, i64)) {
+    if b != KEPT {
+        g.link_far(a, b)
+        return
+    }
+    let old = g.visit(a.0)
+    g.level.w.moves.tied.insert(a.1, 1)
+    g.level.w.moves.add_link(a.1, KEPT)
+    let _ = g.visit(old)
+    g.kept_with.insert(a)
+}
+
+priv fn Game.ties_player(mut g: Game, i: u64, place: (u8, i64)) {
+    if place == KEPT {
+        if !g.players[i].moved.contains(KEPT) { g.players[i].moved.push(KEPT) }
+        return
+    }
+    let old = g.visit(place.0)
+    g.note_move(i, place.1)
+    let _ = g.visit(old)
+}
+
+/// Places in the order they came, each once.
+struct Places { all: Vec<(u8, i64)> = [], has: Set<(u8, i64)> = Set.new() }
+
+fn Places.insert(mut p: Places, at: (u8, i64)) { if p.has.insert(at) { p.all.push(at) } }
+
+fn Places.clear(mut p: Places) {
+    p.all.clear()
+    p.has.clear()
+}
+
+/// Puts what commands keep into the store, as far as it changed.
+fn Game.put_kept(mut g: Game, w: Wires) {
+    let .Some(c) = std.mem.replace(mut g.engine, .None) else { return }
+    w.save_engine(mut c.state, g.now_ms.to_i64())
+    g.engine = .Some(c)
+}
+
+/// Saves what commands keep, with all it belongs to.
+fn Game.save_kept(mut g: Game, w: Wires) {
+    w.stores[0].begin_together()
+    g.save_joined(w, [KEPT], 0, [])
+    w.end_together()
+}

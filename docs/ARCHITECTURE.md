@@ -46,6 +46,12 @@ They talk only through bounded channels that carry owned values:
 5. A tick that overruns does not try to catch up forever: like vanilla, it skips ahead and logs it.
 6. With `idle-memory-to-disk` (off by default) `mcrest` puts what is loaded at the start into one stretch of memory, writes it to a file and lets go of it while the server is paused. After a failure the server goes on as if the setting were off.
 
+7. An item that lies still looks at the blocks around it only after one of them changed (`tick_calm_item` in `mcentity/simple.blood`). It
+   asks `World.stirred`, whose numbers come from `ChunkCell.edited`. `write` in `bmc/live_blocks.blood` and `LiveWorld.add_chunk` set it: whoever
+   changes blocks of a loaded chunk in any other way has to set it too.
+8. Links of the locator bar rest until one of the two has gone far enough for what it says to change (`Rests` in `mcsocial/waypoints.blood`).
+   Whatever else decides about them (range, game mode, mount, view) has to be told with `disturbed` or `stirred`.
+
 ## Rules that keep it alive
 1. A Blood trap stops the server for everybody: `mctrap` catches it, writes a crash report, saves the world and stops in
    order (a stack overflow or lack of memory still ends the process at once). So nothing a client, a world file or a config

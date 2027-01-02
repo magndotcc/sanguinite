@@ -24,6 +24,9 @@ They talk only through bounded channels that carry owned values:
 - The tick asks for up to 256 chunks at once (`UNDER_WAY` in `bmc/chunks.blood`; vanilla has 4), because chunks made side by side
   share their neighbours. It takes finished ones in for at most 4 ms at a time (`CHUNK_TIME`), but always a quarter of those that
   wait. Without that limit they come in bursts and the 99th percentile of the tick rises.
+- **Chunks nobody wants any more** leave the world over several ticks (`ChunkService.leaving`, `UNLOAD_TIME`): 3 ms in each, but at
+  least a twentieth of them. Until then they are in the world without ticking; who wants one again finds it there.
+- **How far players are from chunks** is worked out only to the view distance (`DistanceManager.follow_view_only`), not to vanilla's 32.
 - **What new land is made with** (`Land` in `bmc/lands.blood`: the generator, what grows, the names of structures) is never changed.
   When `/reload` brings other tags or templates, a thread of its own makes another one, meanwhile the planner begins no job
   (`Ports.hold`), and then the new one takes its place; the old one goes when the last job with it is done. Threads take the land
@@ -58,7 +61,12 @@ They talk only through bounded channels that carry owned values:
    (`bmc/passing.blood`): hoppers, droppers, pistons and explosions over a chunk's border, carts and mobs that take something along,
    mounts, who goes to another level, claims on beds and workplaces, raids and the dragon fight. Whoever acts says in which chunk it stands
    (`LiveWorld.acts_from`), and a change in another one ties the two; entities are looked at once a tick (`Game.note_passings`). New code that
-   lets something pass otherwise has to tie the chunks itself (`Moves.link`, `Game.link_far`, `Game.note_move`). The files of a group are made
+   lets something pass otherwise has to tie the chunks itself (`Moves.link`, `Game.link_far`, `Game.note_move`). What one command
+   or one function changed in several places is tied as well (`bmc/orders.blood`): chunks, players, and what commands keep (scores, storage, boss
+   bars, stopwatches, the schedule), if two of its lines changed something or one that moves by itself did (`clone ... move`, `execute store`).
+   One line that does the same in many places ties nothing, nor does a copy; of more than 64 chunks those stay out where it only filled an area.
+   Chunks that leave in one tick are held back until who was in them is put beside them, but each is a group of its own (`Store.hold`).
+   What is tied to one that leaves is still in the world, or has left before and was saved with it then: both go into its group. The files of a group are made
    ready beside the old ones; then a note in `world/bmc_unfinished_saves` says which small steps (a region file's header, a renaming) make them count,
    and then these are done. After a kill between two of them the next start does the rest, before anything of the world is read (`mcsave/note.blood`).
    It does so only if the world is still the one that was killed: `session.lock`, `level.dat` and the note itself are the same files with the same times,

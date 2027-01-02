@@ -20,6 +20,12 @@ const MANY_CHANGES: u64 = 64
 /// The net thread lets go of a frame nobody was sent for this many ticks: who stands still has all of theirs. It is made
 /// again when somebody waits for the chunk (`Game.ask_for_frames`).
 const FRAME_KEPT: i64 = 600
+/// Time a tick has to take chunks out of the world, as vanilla's `processUnloads` does it while there is time. Players who jump far or
+/// leave together leave more than a thousand behind, 50 to 120 ms of work. At least this part of them goes in each tick.
+const UNLOAD_TIME: u64 = 3_000_000
+const UNLOAD_SHARE: u64 = 20
+/// So many may wait to be taken out, as in vanilla; what is more goes at once.
+const MOST_LEAVING: u64 = 2000
 /// How often the order in which chunks are made follows the players.
 const REORDER: i64 = 10
 /// Chunks around players that are on their way at once. Vanilla has 4, which leaves the makers one here and one there:
@@ -39,6 +45,8 @@ pub struct ChunkService {
     pub ready: mcticket.LongMap<u8>
     /// Chunks that should be loaded.
     wanted: mcticket.LongMap<u8>
+    /// Chunks nobody wants any more that are still in the world, see `UNLOAD_TIME`: they neither tick nor are sent to anybody.
+    leaving: std.VecDeque<i64> = std.VecDeque.new()
     /// Chunks a worker is framing now.
     flying: mcticket.LongMap<u8>
     /// Loaded chunks that wait for their neighbours or for room in the workers' queue.
@@ -72,6 +80,7 @@ pub fn ChunkService.new(view_distance: i32, simulation_distance: i32, move sourc
 fn new_tickets(view_distance: i32, simulation_distance: i32, move storage: mcticket.TicketStorage) -> mcticket.DistanceManager {
     let tickets = mcticket.DistanceManager.new(storage)
     tickets.set_most_in_execution(UNDER_WAY)
+    tickets.follow_view_only()
     tickets.update_player_tickets(view_distance)
     tickets.update_simulation_distance(simulation_distance)
     tickets
@@ -120,7 +129,7 @@ impl mcticket.Holders for Settled { fn ready_for_saving(h: Settled, chunk: i64) 
 
 /// Whether no chunk is wanted, on its way or to be dropped.
 pub fn ChunkService.is_still(s: ChunkService) -> bool {
-    s.wanted.is_empty() && s.flying.is_empty() && s.framed_now.is_empty() && s.source.finished.is_empty() && s.source.coming.is_empty() && s.tickets.changes.is_empty()
+    s.wanted.is_empty() && s.flying.is_empty() && s.framed_now.is_empty() && s.source.finished.is_empty() && s.source.coming.is_empty() && s.tickets.changes.is_empty() && s.leaving.is_empty()
 }
 
 /// Works through the tickets, then loads, drops and frames chunks.
@@ -145,15 +154,11 @@ fn ChunkService.waits_for(s: ChunkService, world: LiveWorld, chunk: i64) -> bool
 
 /// As `update`, but no ticket grows older and no more chunks tick than before. `time` as `CHUNK_TIME`.
 fn ChunkService.go_on(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWorld>, time: u64 = u64.MAX) needs { std.sys.Clock } {
-    let until = if time == u64.MAX { time } else { std.sys.Clock.now() + time }
     s.light_settled = false
     for chunk in std.mem.take(mut s.framed_now) { s.framed(w, mut l.w, chunk) }
     for _ in 0..TICKET_ROUNDS {
         let more = s.tickets.run_all_updates()
-        l.w.life.gathers = true
         for chunk in s.tickets.take_changed() { s.changed(w, mut l.w, chunk) }
-        l.w.life.gathers = false
-        l.w.life.meant = .None
         for _ in 0..TICKET_STEPS {
             if !s.tickets.run_dispatcher() { break }
             more = true
@@ -165,9 +170,12 @@ fn ChunkService.go_on(mut s: ChunkService, w: Wires, mut l: mcblock.Level<LiveWo
         if !more { break }
     }
     let _ = s.tickets.drop_unloaded()
-    // A chunk is gone from the world by now, so its place among the tickets goes at once as well: nobody else forgets it.
+    // Who wants such a chunk again finds it in the world or asks for it anew, so its place among the tickets goes at once: nobody
+    // else forgets it.
     while s.tickets.unload_next() {}
     let _ = s.tickets.take_unloaded()
+    s.take_out(w, mut l.w, if time == u64.MAX { time } else { std.sys.Clock.now() + std.num.min(time, UNLOAD_TIME) })
+    let until = if time == u64.MAX { time } else { std.sys.Clock.now() + time }
     let share = s.source.finished.len() / 4
     let came = false
     for n in 0u64..LOADS {
@@ -383,14 +391,15 @@ priv fn ChunkService.changed(mut s: ChunkService, w: Wires, mut world: LiveWorld
     if status is .Inaccessible {
         if s.wanted.remove(chunk) {
             s.source.unwant(w, chunk)
-            s.unload(w, mut world, chunk)
+            if world.cells.find(chunk) is .Some(_) { s.leaving.push_back(chunk) }
             s.unready(w, chunk)
         }
         return
     }
     if !s.wanted.contains(chunk) {
         s.wanted.insert(chunk, 1)
-        s.source.want(w, chunk, s.distance(chunk))
+        // One that was about to leave stays.
+        if world.cells.find(chunk) is .None { s.source.want(w, chunk, s.distance(chunk)) }
     }
     let idle = false
     if world.cells.find(chunk) is .Some(i) {
@@ -406,6 +415,23 @@ priv fn ChunkService.changed(mut s: ChunkService, w: Wires, mut world: LiveWorld
     } else {
         s.waiting.push_back(chunk)
     }
+}
+
+/// Takes chunks nobody wants out of the world, until `until`.
+priv fn ChunkService.take_out(mut s: ChunkService, w: Wires, mut world: LiveWorld, until: u64) needs { std.sys.Clock } {
+    if s.leaving.is_empty() { return }
+    world.life.gathers = true
+    let least = if until == u64.MAX { u64.MAX } else { std.num.max(s.leaving.len() / UNLOAD_SHARE + 1, s.leaving.len().saturating_sub(MOST_LEAVING)) }
+    let n: u64 = 0
+    while n < least || std.sys.Clock.now() < until {
+        let .Some(chunk) = s.leaving.pop_front() else { break }
+        // Wanted again, or wanted and left a second time meanwhile.
+        if s.wanted.contains(chunk) || world.cells.find(chunk) is .None { continue }
+        s.unload(w, mut world, chunk)
+        n += 1
+    }
+    world.life.gathers = false
+    world.life.meant = .None
 }
 
 /// Drops a chunk, saving it first when it has to be.
@@ -425,11 +451,13 @@ priv fn ChunkService.lay_by(mut s: ChunkService, w: Wires, mut world: LiveWorld,
     c.rest.entities = world.life.without_ahead(chunk, std.mem.take(mut c.rest.entities))
     if w.saves() && !world.plan.off && world.work.data is .Some(d) {
         // No worker writes it before who was in it, and who moved something there, is put beside it: `save_gone`.
-        if !world.moves.holds { w.stores[0].begin_together() }
+        if !world.moves.holds { w.stores[0].hold() }
         world.moves.holds = true
         world.moves.left.push(chunk)
+        w.stores[0].begin_together()
         w.put_arrived(s.source.dim, c, d.view(), world.time)
         world.points.save_one(w, s.source.dim, chunk)
+        w.stores[0].end_together()
     } else { s.source.put_back(c) }
 }
 

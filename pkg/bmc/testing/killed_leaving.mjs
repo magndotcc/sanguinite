@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Whether a kill while a crowd that its only player left is still being saved loses or doubles anybody:
-// node pkg/bmc/testing/killed_leaving.mjs [seconds] [format]
+// node pkg/bmc/testing/killed_leaving.mjs [seconds] [format] [away]
 // 4,096 stands in 64 chunks are saved; a quarter of them step into the next chunk, all get a mark, the player leaves and the server dies a
 // moment later, while it saves them. After the next start each of them must be there exactly once, on the disk too, with the mark or without. Fails otherwise.
-// `midway` counts the kills that found only a part of them saved: without any the run has shown nothing, and fails too.
+// `midway` counts the kills that found only a part of them saved: without any the run has shown nothing, and fails too. With `away` the player doesn't leave but jumps far away.
 import assert from 'assert/strict'
 import crypto from 'crypto'
 import fs from 'fs'
@@ -13,7 +13,7 @@ import { Server, freePort, sleep } from './server.mjs'
 import { until_ } from './client.mjs'
 import { Rcon } from './rcon.mjs'
 
-const [seconds, format] = [Number(process.argv[2] || 60), process.argv[3] || 'vanilla'], name = 'leaving-' + format + '-' + process.pid
+const [seconds, format] = [Number(process.argv[2] || 60), process.argv[3] || 'vanilla'], away = process.argv[4] === 'away', name = 'leaving-' + format + '-' + process.pid
 const ALL = 4096
 let s, say
 async function open (keep) {
@@ -43,7 +43,8 @@ let near = 150 // Milliseconds after the player left: goes to where the kills fi
 while (Date.now() < end) {
   await say('save-all flush'); await say('execute as @e[tag=steps] at @s run tp @s ~16 ~ ~'); await say('tag @e[tag=crowd] add moved')
   const wait = Math.max(0, near + crypto.randomInt(-60, 61))
-  p.close(); await sleep(wait); await s.stop('SIGKILL'); await open(true); p = await visit()
+  if (away) await say('tp Rita 6000.5 -50 6000.5'); else p.close()
+  await sleep(wait); await s.stop('SIGKILL'); p.close(); await open(true); p = await visit()
   const n = await here(), m = await count('tag=moved'), k = await count('tag=steps')
   seen.kills++; if (m === 0) { seen.before++; near += 40 } else if (m === ALL) { seen.after++; near = Math.max(0, near - 40) } else { seen.midway++; parts.push(m) }
   if (n < ALL) seen.lost++; const twice = s.refused().length; if (n > ALL || twice) seen.doubled++

@@ -81,7 +81,41 @@ struct Link {
     last: mcplay.WaypointBody
     // Whether they were told the same block of it as all others whose link is joint: `Column.at`.
     joint: bool = false
+    // Where it is in the list of its player and in that of its entity: `Rests`.
+    of_player: u32 = 0
+    of_entity: u32 = 0
 }
+
+// How far somebody has gone since they were first looked at, and where they were last.
+@derive(Copy)
+struct Trip {
+    x: f64
+    y: f64
+    z: f64
+    gone: f64 = 0.0
+    // Whether the chunks the player is sent have changed since.
+    stirred: bool = false
+    // Theirs in `Waypoints.rests`: what they see, and behind it who sees them.
+    slot: u64
+}
+
+// The links of a player, or those to an entity, in the order in which they are gone through, and until when each of them rests. A list of its
+// own, so that links at rest need not be read at all.
+struct Rests {
+    // `Waypoints.changes` when the list was made: it counts only as long as that is the same.
+    looked: Option<u64>
+    // The row and the place in it, 32 bits each.
+    links: Vec<u64>
+    // How far whose list this is will have gone in all (`Trip.gone`) when the link has to be looked at again. Below 0 for those that
+    // have to be looked at as well when the entity comes into another block.
+    until: Vec<f64>
+    // Whether one of them may be a direction, or a rider's.
+    turns: bool
+}
+
+fn Rests.new() -> Rests { Rests { looked: .None, links: [], until: [], turns: false } }
+
+fn link_key(row: u64, at: u64) -> u64 { row << 32 | at }
 
 // The joint links to an entity. Most links are, so that a step of the entity needs no look at any of them.
 @derive(Copy)
@@ -115,6 +149,11 @@ pub struct Waypoints {
     calm_watchers: Map<i32, Calm>
     // Grows whenever a link comes or goes.
     changes: u64
+    // Kept only if `skips`.
+    trips: Map<i32, Trip>
+    // Two for each slot of a `Trip`; the first two serve when nothing is skipped.
+    rests: Vec<Rests>
+    free: Vec<u64>
     columns: Map<i32, Column>
     // How many links of a player are joint.
     rows: Map<i32, u64>
@@ -138,14 +177,120 @@ fn is_central(x: f64, y: f64, z: f64) -> bool { x.abs() < CENTRAL && y.abs() < C
 const LEEWAY: f64 = 8.0
 
 pub fn Waypoints.new() -> Waypoints {
-    Waypoints { beacons: mccoll.HashSet.new(), watchers: mccoll.HashSet.new(), links: mccoll.LinkedMap.new(), packet: std.bytes.Bytes.new(), some: [], held: .None, odd: false, skips: false, calm_beacons: Map.new(), calm_watchers: Map.new(), changes: 0, columns: Map.new(), rows: Map.new(), plain: false, looked: .None, seen: 0 }
+    Waypoints { beacons: mccoll.HashSet.new(), watchers: mccoll.HashSet.new(), links: mccoll.LinkedMap.new(), packet: std.bytes.Bytes.new(), some: [], held: .None, odd: false, skips: false, calm_beacons: Map.new(), calm_watchers: Map.new(), changes: 0, trips: Map.new(), rests: [Rests.new(), Rests.new()], free: [], columns: Map.new(), rows: Map.new(), plain: false, looked: .None, seen: 0 }
 }
 
 /// Something but the place of somebody has changed, see `skips`: everybody is looked at again when they move.
 pub fn Waypoints.disturbed(mut w: Waypoints) { w.changes = w.changes.wrapping_add(1) }
 
 /// The view of a player has changed, and `player_moved` is called for them next.
-pub fn Waypoints.stirred(mut w: Waypoints, player: i32) { let _ = w.calm_watchers.remove(player) }
+pub fn Waypoints.stirred(mut w: Waypoints, player: i32) {
+    let _ = w.calm_watchers.remove(player)
+    if w.trips.get_cloned(player) is .Some(t) {
+        t.stirred = true
+        w.trips.insert(player, t)
+    }
+}
+
+// How much the direction Mth.atan2 gives may be off, and more.
+const CRUDE: f64 = 0.0002
+
+// What `Waypoints.trip` says: their slot, how far they have gone in all, and whether they are in the block they were in. `all` if every
+// link has to be looked at: they are in another chunk than before, or are sent other chunks.
+struct Gone { slot: u64, far: f64, inside: bool, all: bool }
+
+// Notes where somebody is now.
+fn Waypoints.trip(mut w: Waypoints, who: i32, x: f64, y: f64, z: f64, entity: bool) -> Gone {
+    let .Some(t) = w.trips.get_cloned(who) else {
+        let slot = w.free.pop() ?? (w.rests.len() / 2)
+        if slot * 2 == w.rests.len() {
+            w.rests.push(Rests.new())
+            w.rests.push(Rests.new())
+        }
+        w.trips.insert(who, Trip { x, y, z, slot })
+        return Gone { slot, far: 0.0, inside: false, all: true }
+    }
+    let (dx, dy, dz) = (x - t.x, y - t.y, z - t.z)
+    // `moved` comes before `player_moved`, which finds nobody gone any further: what it has to know stays until then.
+    let crossed = mcphys.floor(t.x) >> 4 != mcphys.floor(x) >> 4 || mcphys.floor(t.z) >> 4 != mcphys.floor(z) >> 4
+    let inside = mcphys.floor(t.x) == mcphys.floor(x) && mcphys.floor(t.y) == mcphys.floor(y) && mcphys.floor(t.z) == mcphys.floor(z)
+    // Who comes into another chunk mostly sees others than before.
+    let all = crossed || !entity && t.stirred
+    t = Trip { x, y, z, gone: t.gone + (dx * dx + dy * dy + dz * dz).sqrt(), stirred: entity && (crossed || t.stirred), slot: t.slot }
+    w.trips.insert(who, t)
+    Gone { slot: t.slot, far: t.gone, inside, all }
+}
+
+// Somebody is no longer followed.
+fn Waypoints.end_trip(mut w: Waypoints, who: i32) {
+    let .Some(t) = w.trips.remove(who) else { return }
+    w.rests[t.slot * 2] = Rests.new()
+    w.rests[t.slot * 2 + 1] = Rests.new()
+    w.free.push(t.slot)
+}
+
+// Sets until when a link rests in one of the two lists it is in, if that is still right.
+@inline(always)
+fn Waypoints.set_rest(mut w: Waypoints, list: u64, k: u64, key: u64, until: f64, turns: bool) {
+    if w.rests[list].looked != .Some(w.changes) || k >= w.rests[list].links.len() || w.rests[list].links[k] != key { return }
+    w.rests[list].until[k] = until
+    if turns { w.rests[list].turns = true }
+}
+
+// A link that rests no longer: what it says has changed.
+fn Waypoints.wake_link(mut w: Waypoints, row: u64, at: u64) {
+    let (player, entity) = (w.links.map.entries[row].key, w.links.map.entries[row].val.map.entries[at].key)
+    let (m, n) = (w.links.map.entries[row].val.map.entries[at].val.of_player.to_u64(), w.links.map.entries[row].val.map.entries[at].val.of_entity.to_u64())
+    if w.trips.get_cloned(player) is .Some(p) { w.set_rest(p.slot * 2, m, link_key(row, at), 0.0, false) }
+    if w.trips.get_cloned(entity) is .Some(e) { w.set_rest(e.slot * 2 + 1, n, link_key(row, at), 0.0, false) }
+}
+
+// After a look at a link that is right as it is: how far the two may go until it has to be looked at again. Each gets half.
+fn Waypoints.rest_link(mut w: Waypoints, row: u64, at: u64, player: i32, v: Watcher, entity: i32, b: Beacon, last: mcplay.WaypointBody) {
+    let .Some(p) = w.trips.get_cloned(player) else { return }
+    let .Some(e) = w.trips.get_cloned(entity) else { return }
+    let (x, y, z) = (b.x - v.x, b.y - v.y, b.z - v.z)
+    let far = (x * x + y * y + z * z).sqrt()
+    let room = (if b.range < v.range { b.range } else { v.range }) - far * 1.000001 - LEEWAY - 0.01
+    if v.spectator { room = 1.0e9 }
+    // As `is_touchy`: riders may not be passed over in their block either. Of getting on and off `disturbed` tells.
+    let turns = v.rides || last is .Azimuth(_)
+    if last is .Azimuth(told) {
+        let now = direction(v, b).to_f64()
+        // To the next direction that is told, or to where the angle jumps from one end of the circle to the other.
+        let turn = std.num.min(TURN.to_f64() - (now - told.to_f64()).abs(), 3.141592653589793 - now.abs()) - CRUDE
+        room = std.num.min(room, std.num.min(turn * (x * x + z * z).sqrt() * 0.999, far * 0.999999 - REALLY_FAR.to_f64() - 0.01))
+    }
+    // Teams make links of those whose moves nobody follows; and somebody may have gone on without having been followed yet.
+    if !w.beacons.contains(entity) || !w.watchers.contains(player) || p.x != v.x || p.y != v.y || p.z != v.z || e.x != b.x || e.y != b.y || e.z != b.z { room = 0.0 }
+    // What was left of the last time counts no more, also when there is no room now.
+    let (of_player, of_entity) = (0.0f64, 0.0f64)
+    if room > 0.0 {
+        of_player = p.gone + room / 2.0
+        of_entity = e.gone + room / 2.0
+        if last is .Position(_) { of_entity = -of_entity }
+        // Neither may be passed over in the block they once rested in, now that one of their links is a direction: looks at the link saw to
+        // that, which are left out from here on.
+        if turns && !w.calm_watchers.is_empty() { let _ = w.calm_watchers.remove(player) }
+        if turns && !w.calm_beacons.is_empty() { let _ = w.calm_beacons.remove(entity) }
+    }
+    let (m, n) = (w.links.map.entries[row].val.map.entries[at].val.of_player.to_u64(), w.links.map.entries[row].val.map.entries[at].val.of_entity.to_u64())
+    w.set_rest(p.slot * 2, m, link_key(row, at), of_player, turns)
+    w.set_rest(e.slot * 2 + 1, n, link_key(row, at), of_entity, turns)
+}
+
+// Further than anybody goes.
+const NOBODY_RESTS: f64 = 1.0e300
+
+fn low_bits(n: u64) -> u32 { (n & 0xffffffff).to_u32() }
+
+// Begins a list anew, with nobody at rest.
+fn Waypoints.begin_list(mut w: Waypoints, list: u64) {
+    w.rests[list].looked = .Some(w.changes)
+    w.rests[list].links.clear()
+    w.rests[list].until.clear()
+    w.rests[list].turns = false
+}
 
 fn is_calm(all: Map<i32, Calm>, who: i32, at: mcwire.BlockPos, changes: u64) -> bool {
     let .Some(c) = all.get_cloned(who) else { return false }
@@ -179,6 +324,7 @@ pub fn Waypoints.track<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
 pub fn Waypoints.untrack<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
     w.changes = w.changes.wrapping_add(1)
     let _ = w.calm_beacons.remove(entity)
+    w.end_trip(entity)
     // Everyone is told first, and the links go after.
     let c = w.links.cursor()
     while w.links.advance(mut c) {
@@ -229,6 +375,7 @@ pub fn Waypoints.moved<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
     let on = Field.bar_on(f)
     let b = Field.beacon(f, entity)
     let place = block_of(b)
+    let gone = if w.skips { w.trip(entity, b.x, b.y, b.z, true) } else { Gone { slot: 0, far: 0.0, inside: false, all: true } }
     if w.skips && on && w.step_of_plain<F>(mut f, entity, b, place) { return }
     if w.skips && is_calm(w.calm_beacons, entity, place, w.changes) { return }
     let calm = w.skips && on
@@ -236,26 +383,43 @@ pub fn Waypoints.moved<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
     let there = std.mem.take(mut w.some)
     there.clear()
     there.reserve(w.links.len())
-    let linked: u64 = 0
     if on && w.columns.get_cloned(entity) is .Some(column) && steps(column.at, place) != 0 {
         column.next = .Some(place)
         column.there = 0
         w.columns.insert(entity, column)
     }
-    let hint: u64 = 0
-    let c = w.links.cursor()
-    while w.links.advance(mut c) {
-        let .Some(at) = place_in(w.links.map.entries[c.at].val, entity, hint) else { continue }
-        hint = at
-        linked += 1
-        let player = w.links.map.entries[c.at].key
+    let list = gone.slot * 2 + 1
+    let far = gone.far
+    if gone.all || w.rests[list].looked != .Some(w.changes) {
+        far = NOBODY_RESTS
+        w.begin_list(list)
+        let hint: u64 = 0
+        let c = w.links.cursor()
+        while w.links.advance(mut c) {
+            let .Some(at) = place_in(w.links.map.entries[c.at].val, entity, hint) else { continue }
+            hint = at
+            w.links.map.entries[c.at].val.map.entries[at].val.of_entity = low_bits(w.rests[list].links.len())
+            w.rests[list].links.push(link_key(c.at, at))
+            w.rests[list].until.push(0.0)
+        }
+    }
+    let linked = w.rests[list].links.len()
+    for k in 0..linked {
+        let until = w.rests[list].until[k]
+        if until > far || gone.inside && -until > far {
+            if w.rests[list].turns { calm = false }
+            continue
+        }
+        let key = w.rests[list].links[k]
+        let (row, at) = (key >> 32, key & 0xffffffff)
+        let player = w.links.map.entries[row].key
         let v = Field.watcher(f, player)
-        let last = w.said_last(c.at, at, entity)
+        let last = w.said_last(row, at, entity)
         if w.skips && is_touchy(v, b, last) {
             calm = false
             if !w.calm_watchers.is_empty() { let _ = w.calm_watchers.remove(player) }
         }
-        if !unchanged<F>(f, player, v, entity, b, last) { there.push(player) }
+        if !unchanged<F>(f, player, v, entity, b, last) { there.push(player) } else if w.skips { w.rest_link(row, at, player, v, entity, b, last) }
     }
     for player in there {
         if !w.follow<F>(mut f, player, Field.watcher(f, player), entity, b, on) {
@@ -267,7 +431,8 @@ pub fn Waypoints.moved<F: Field>(mut w: Waypoints, mut f: F, entity: i32) {
     w.arrive(entity)
     // Mostly everybody has a link already.
     if !w.odd && linked + (if w.watchers.contains(entity) { 1u64 } else { 0u64 }) == w.watchers.map.len() {
-        if calm { w.calm_beacons.insert(entity, Calm { at: place, changes: w.changes }) }
+        // Not calm: nor is it in the block it rested in before, should it come back there.
+        if calm { w.calm_beacons.insert(entity, Calm { at: place, changes: w.changes }) } else if !w.calm_beacons.is_empty() { let _ = w.calm_beacons.remove(entity) }
         return
     }
     let p = w.watchers.map.cursor()
@@ -282,6 +447,7 @@ pub fn Waypoints.player_moved<F: Field>(mut w: Waypoints, mut f: F, player: i32)
     let on = Field.bar_on(f)
     let v = Field.watcher(f, player)
     let place = mcwire.BlockPos { x: mcphys.floor(v.x), y: mcphys.floor(v.y), z: mcphys.floor(v.z) }
+    let gone = if w.skips { w.trip(player, v.x, v.y, v.z, false) } else { Gone { slot: 0, far: 0.0, inside: false, all: true } }
     if w.skips && on && w.sees_plainly<F>(f, player, v) { return }
     if w.skips && is_calm(w.calm_watchers, player, place, w.changes) { return }
     let calm = w.skips && on
@@ -289,19 +455,35 @@ pub fn Waypoints.player_moved<F: Field>(mut w: Waypoints, mut f: F, player: i32)
     let there = std.mem.take(mut w.some)
     there.clear()
     let linked: u64 = 0
-    if w.links.find(player) is .Some(at) {
-        linked = w.links.map.entries[at].val.len()
+    if w.links.find(player) is .Some(row) {
+        linked = w.links.map.entries[row].val.len()
         there.reserve(linked)
-        let c = w.links.map.entries[at].val.cursor()
-        while w.links.map.entries[at].val.advance(mut c) {
-            let entity = w.links.map.entries[at].val.map.entries[c.at].key
+        let list = gone.slot * 2
+        let far = gone.far
+        if gone.all || w.rests[list].looked != .Some(w.changes) {
+            far = NOBODY_RESTS
+            w.begin_list(list)
+            let c = w.links.map.entries[row].val.cursor()
+            while w.links.map.entries[row].val.advance(mut c) {
+                w.links.map.entries[row].val.map.entries[c.at].val.of_player = low_bits(w.rests[list].links.len())
+                w.rests[list].links.push(link_key(row, c.at))
+                w.rests[list].until.push(0.0)
+            }
+        }
+        for k in 0..w.rests[list].links.len() {
+            if w.rests[list].until[k] > far {
+                if w.rests[list].turns { calm = false }
+                continue
+            }
+            let at = w.rests[list].links[k] & 0xffffffff
+            let entity = w.links.map.entries[row].val.map.entries[at].key
             let b = Field.beacon(f, entity)
-            let last = w.said_last(at, c.at, entity)
+            let last = w.said_last(row, at, entity)
             if w.skips && is_touchy(v, b, last) {
                 calm = false
                 if !w.calm_beacons.is_empty() { let _ = w.calm_beacons.remove(entity) }
             }
-            if !unchanged<F>(f, player, v, entity, b, last) { there.push(entity) }
+            if !unchanged<F>(f, player, v, entity, b, last) { there.push(entity) } else if w.skips { w.rest_link(row, at, player, v, entity, b, last) }
         }
     }
     for entity in there {
@@ -312,7 +494,7 @@ pub fn Waypoints.player_moved<F: Field>(mut w: Waypoints, mut f: F, player: i32)
     }
     w.some = there
     if !w.odd && linked + (if w.beacons.contains(player) { 1u64 } else { 0u64 }) == w.beacons.map.len() {
-        if calm { w.calm_watchers.insert(player, Calm { at: place, changes: w.changes }) }
+        if calm { w.calm_watchers.insert(player, Calm { at: place, changes: w.changes }) } else if !w.calm_watchers.is_empty() { let _ = w.calm_watchers.remove(player) }
         return
     }
     let c = w.beacons.map.cursor()
@@ -422,6 +604,9 @@ fn Waypoints.follow<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watche
             .Some(body) => {
                 let l = joined_link<F>(mut w.packet, mut f, player, entity, body)
                 w.part(row, at)
+                w.wake_link(row, at)
+                l.of_player = w.links.map.entries[row].val.map.entries[at].val.of_player
+                l.of_entity = w.links.map.entries[row].val.map.entries[at].val.of_entity
                 w.links.map.entries[row].val.map.entries[at].val = l
                 w.join(row, at)
             }
@@ -444,6 +629,7 @@ fn Waypoints.follow<F: Field>(mut w: Waypoints, mut f: F, player: i32, v: Watche
     if same { return true }
     w.part(row, at)
     w.links.map.entries[row].val.map.entries[at].val.last = now
+    w.wake_link(row, at)
     w.join(row, at)
     let own = w.links.map.entries[row].val.map.entries[at].val.icon.is_none()
     // All who see a thing's block or chunk are told the same.
